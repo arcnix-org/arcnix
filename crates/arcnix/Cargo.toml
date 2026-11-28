@@ -4,6 +4,7 @@ version.workspace = true
 publish = false
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 rust-version.workspace = true
 description = "A friendly desktop workspace for managing servers over SSH"
 repository.workspace = true
@@ -17,56 +18,56 @@ name = "arcnix"
 path = "src/main.rs"
 
 [dependencies]
-portable-pty = "0.9"
-flate2 = "1"
-hayro = "0.9"
-syntra-office-ui = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
-syntra-export = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
-syntra-doc-engine = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
-tempfile = "3"
-pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
+portable-pty.workspace = true
+flate2.workspace = true
+hayro.workspace = true
+syntra-office-ui.workspace = true
+syntra-export.workspace = true
+syntra-doc-engine.workspace = true
+tempfile.workspace = true
+pulldown-cmark = { workspace = true, features = ["html"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-base64 = "0.22"
-zeroize = { version = "1", features = ["derive"] }
-time = { version = "0.3", features = ["formatting", "local-offset"] }
+base64.workspace = true
+zeroize = { workspace = true, features = ["derive"] }
+time = { workspace = true, features = ["formatting", "local-offset"] }
 arcnix-core = { workspace = true, features = ["bundled-wallpapers"] }
-glory = { version = "0.9.1", default-features = false, features = ["wry"] }
-kartis = "0.3.0"
-sapid = "0.9.1"
-async-channel = "2"
-sha2 = "0.10"
-ssh2 = { version = "0.9.7", features = ["openssl-on-win32", "vendored-openssl"] }
+glory = { workspace = true, features = ["wry"] }
+kartis.workspace = true
+sapid.workspace = true
+async-channel.workspace = true
+sha2.workspace = true
+ssh2 = { workspace = true, features = ["openssl-on-win32", "vendored-openssl"] }
 
-wry = "=0.57.1"
+wry.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = "0.6"
-dispatch2 = "0.3"
-keyring = { version = "3.6.3", features = ["apple-native"] }
-objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSResponder", "NSSavePanel", "NSView", "NSWindow", "block2", "objc2-core-foundation", "objc2-quartz-core"] }
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGPath"] }
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CAShapeLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSNotification", "NSOperation", "NSString", "NSURL", "block2"] }
+block2.workspace = true
+dispatch2.workspace = true
+keyring = { workspace = true, features = ["apple-native"] }
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSPanel", "NSResponder", "NSSavePanel", "NSView", "NSWindow", "block2", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-core-graphics = { workspace = true, features = ["CGPath"] }
+objc2-quartz-core = { workspace = true, features = ["CALayer", "CAShapeLayer", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-foundation = { workspace = true, features = ["NSData", "NSNotification", "NSOperation", "NSString", "NSURL", "block2"] }
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
-tao = "0.37.2"
+tao.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
-webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
-keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+gtk.workspace = true
+webkit2gtk = { workspace = true, features = ["v2_40"] }
+keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust", "vendored"] }
 
 [target.'cfg(windows)'.dependencies]
-keyring-core = "1.0.1"
-windows-native-keyring-store = { version = "1.1.0", default-features = false }
-libloading = "0.8.9"
-directories = "6"
-zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
-webview2-com = "=0.39.1"
-windows = { version = "0.62.2", features = ["Win32_Security_Cryptography", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+keyring-core.workspace = true
+windows-native-keyring-store.workspace = true
+libloading.workspace = true
+directories.workspace = true
+zip = { workspace = true, features = ["deflate-flate2"] }
+webview2-com.workspace = true
+windows = { workspace = true, features = ["Win32_Security_Cryptography", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [target.'cfg(windows)'.build-dependencies]
-winresource = { version = "0.1.31", default-features = false }
+winresource.workspace = true
