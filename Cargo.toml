@@ -6,15 +6,73 @@ resolver = "3"
 version = "0.3.13"
 edition = "2024"
 license = "Apache-2.0"
+license-file = "LICENSE"
 rust-version = "1.100"
 repository = "https://github.com/arcnix-org/arcnix"
 homepage = "https://arcnix.org"
 
 [workspace.dependencies]
 anyhow = "1"
+arcnix-core = { version = "0.3.13", path = "crates/arcnix-core" }
+async-channel = "2"
+base64 = "0.22"
+bitflags = "2"
+block2 = "0.6"
+directories = "6"
+dispatch2 = "0.3"
+flate2 = "1.1.11"
+getrandom = "0.3"
+glory = { version = "0.9.1", default-features = false }
+glory-core = "0.9.1"
+glory-html = "0.9.1"
+glory-render = "0.9.1"
+glory-ui = "0.9.1"
+gtk = "0.18"
+hayro = "0.9"
+image = { version = "0.25.10", default-features = false }
+kartis = "0.3.0"
+keyring = "3.6.3"
+keyring-core = "1.0.1"
+libc = "0.2"
+libloading = "0.8.9"
+libssh2-sys = "0.3.4"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false }
+objc2-core-graphics = { version = "0.3", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false }
+objc2-quartz-core = { version = "0.3", default-features = false }
+openssl-sys = "0.9"
+parking_lot = "0.12"
+percent-encoding = "2"
+portable-pty = "0.9"
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+reqwest = { version = "0.12", default-features = false }
+rustix = "1"
+sapid = "0.9.1"
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-arcnix-core = { version = "0.3.13", path = "crates/arcnix-core" }
+sha2 = "0.10"
+similar = "3.2.1"
+ssh2 = "0.9.7"
+syntra-doc-engine = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
+syntra-export = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
+syntra-office-ui = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
+tao = "=0.37.2"
+tempfile = "3"
+time = "0.3"
+tokio = "1"
+trash = "5.4"
+url = "2"
+webkit2gtk = "2.0.2"
+webview2-com = "=0.39.1"
+windows = "0.62.2"
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+windows-sys = "0.61"
+winresource = { version = "0.1.31", default-features = false }
+wry = "=0.57.1"
+zeroize = "1.8"
+zip = { version = "4.6.1", default-features = false }
 
 [patch.crates-io]
 # Glory 0.9.1 with an optional data directory for the shell WebView.

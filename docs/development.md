@@ -10,6 +10,12 @@ Rust + Glory + Sapid 桌面服务器管理工作台。通过 SSH 管理多台服
 
 `crates/arcnix-core/src/` 按连接、配置、桌面、文件、可观测性、自动化、维护和软件分组。客户端和 core 都用 `software/` 组织软件管理。客户端负责 App Center、Docker 和安装界面，core 负责软件源、包管理器、安装计划和远程操作。嵌入的 Shell 和 Python 程序与调用它们的功能在一起。公开模块通过 `lib.rs` 导出，客户端和集成测试继续使用原有模块路径。
 
+## Cargo 依赖与许可证
+
+所有 Rust crate（包括 `vendor/` 中的本地补丁）的依赖版本、Git 来源与 revision 统一声明在根 `Cargo.toml` 的 `[workspace.dependencies]`。子目录的 `Cargo.toml` 通过 `workspace = true` 继承依赖，仅保留所需的 features、optional 和目标平台条件；关闭默认 features 的设置也在根目录声明。
+
+自有 crate 通过 `license.workspace = true` 和 `license-file.workspace = true` 引用根目录的 Apache-2.0 `LICENSE`，不在 crate 内复制许可证。第三方代码保留其原始许可证和声明。
+
 ## 项目图标
 
 图标源文件为 [`arcnix.svg`](../crates/arcnix/assets/arcnix.svg)，画布为 **512×512**，背景完全透明。四条单层服务器分别倾斜 ±45° 围成菱形，连接中央汇聚节点，表达多台服务器的统一管理。导航栏随主题使用同源的 `arcnix-dark.svg`／`arcnix-light.svg`，Windows 程序文件、窗口与任务栏使用通用蓝绿色版本的多尺寸 ICO。
