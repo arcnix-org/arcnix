@@ -27,7 +27,7 @@ glory-core = "0.9.1"
 glory-html = "0.9.1"
 glory-render = "0.9.1"
 glory-ui = "0.9.1"
-gtk = "0.18"
+gtk = "0.19"
 hayro = "0.9"
 image = { version = "0.25.10", default-features = false }
 kartis = "0.3.0"
@@ -58,19 +58,19 @@ ssh2 = "0.9.7"
 syntra-doc-engine = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
 syntra-export = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
 syntra-office-ui = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
-tao = "=0.37.2"
+tao = "0.38"
 tempfile = "3"
 time = "0.3"
 tokio = "1"
 trash = "5.4"
 url = "2"
-webkit2gtk = "2.0.2"
+webkit2gtk = "3"
 webview2-com = "=0.39.1"
 windows = "0.62.2"
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
 windows-sys = "0.61"
 winresource = { version = "0.1.31", default-features = false }
-wry = "=0.57.1"
+wry = "=0.58.2"
 zeroize = "1.8"
 zip = { version = "4.6.1", default-features = false }
 
@@ -79,5 +79,3 @@ zip = { version = "4.6.1", default-features = false }
 glory-wry = { path = "vendor/glory-wry" }
 # Read SFTP entry names as wire bytes before deciding which can be displayed.
 ssh2 = { path = "vendor/ssh2" }
-# Keep the parent resize handler when a child closes.
-wry = { git = "https://github.com/tauri-apps/wry", rev = "5006b49b3a643b5544263ff9863b797a810d549b" }
