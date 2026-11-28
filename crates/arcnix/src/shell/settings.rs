@@ -68,43 +68,48 @@ where
     let selected = state
         .map(move |s| position(s).map(|index| index.to_string()))
         .with_partial_eq();
-    let language = state
+    let presentation = state
         .map(move |s| {
             vec![if desktop {
-                desktop_system_settings::language(s)
+                (
+                    desktop_system_settings::language(s),
+                    desktop_appearance_ui::dark(s),
+                )
             } else {
-                s.config.settings.language
+                (
+                    s.config.settings.language,
+                    s.config.settings.theme.is_dark(s.system_dark),
+                )
             }]
         })
         .with_partial_eq();
-    row()
-        .class("settings-select-field")
-        .fill(
-            each(language)
-                .key(|language| *language as u8)
-                .children(move |item| {
-                    let language = item.value.get();
-                    let apply = apply.clone();
-                    sapid::native_select(key.clone())
-                        .class(format!("settings-select setting-{slug}"))
-                        .name(i18n::translate_for(title, language))
-                        .placeholder(i18n::translate_for("Custom", language))
-                        .options(options.iter().enumerate().map(|(i, (_, label))| {
-                            sapid::select_option(
-                                i.to_string(),
-                                i18n::translate_for(label, language),
-                            )
-                        }))
-                        .value(selected)
-                        .enabled(state.map(enabled))
-                        .on_value_change(move |key| {
-                            if let Some(key) = key {
-                                apply(key);
-                            }
-                        })
-                }),
-        )
-        .fill(icons::glyph(Icon::Collapse))
+    row().class("settings-select-field").fill(
+        each(presentation)
+            .key(|(language, dark)| *language as u8 * 2 + u8::from(*dark))
+            .children(move |item| {
+                let (language, dark) = item.value.get();
+                let apply = apply.clone();
+                sapid::select(key.clone())
+                    .theme(if dark {
+                        sapid::Theme::dark()
+                    } else {
+                        sapid::Theme::light()
+                    })
+                    .class(format!("settings-select setting-{slug}"))
+                    .name(i18n::translate_for(title, language))
+                    .placeholder(i18n::translate_for("Custom", language))
+                    .options(options.iter().enumerate().map(|(i, (_, label))| {
+                        sapid::select_option(i.to_string(), i18n::translate_for(label, language))
+                    }))
+                    .value(selected)
+                    .enabled(state.map(enabled))
+                    .on_value_change(move |key| {
+                        if let Some(key) = key {
+                            apply(key);
+                        }
+                    })
+            }),
+    )
 }
 
 pub(crate) fn restore_button(
