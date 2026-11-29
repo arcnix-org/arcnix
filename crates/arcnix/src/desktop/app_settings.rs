@@ -31,98 +31,114 @@ fn choice<T: Copy + PartialEq + 'static, L: Into<String> + 'static>(
     ))
 }
 
+fn font_sizes() -> Vec<(u8, String)> {
+    DesktopAppSettings::FONT_SIZES
+        .map(|size| (size, format!("{size} px")))
+        .to_vec()
+}
+
+fn toggle() -> Vec<(bool, &'static str)> {
+    vec![(true, "On"), (false, "Off")]
+}
+
+pub(crate) fn terminal_page(ui: &Ui) -> impl Widget + use<> {
+    col()
+        .class("terminal-settings-page settings-surface")
+        .fill((
+            text()
+                .class("section-title")
+                .content(i18n::desktop::bind("Terminal settings")),
+            col().class("terminal-settings-rows").fill((
+                choice(
+                    ui,
+                    "Color scheme",
+                    vec![
+                        (Theme::System, "Follow system"),
+                        (Theme::Light, "Light"),
+                        (Theme::Dark, "Dark"),
+                    ],
+                    |p| p.terminal.theme,
+                    |p, v| p.terminal.theme = v,
+                ),
+                choice(
+                    ui,
+                    "Terminal palette",
+                    vec![
+                        (TerminalPalette::Arcnix, "Arcnix"),
+                        (TerminalPalette::Solarized, "Solarized"),
+                    ],
+                    |p| p.terminal.palette,
+                    |p, v| p.terminal.palette = v,
+                ),
+                choice(
+                    ui,
+                    "Font size",
+                    font_sizes(),
+                    |p| p.terminal.font_size,
+                    |p, v| p.terminal.font_size = v,
+                ),
+                choice(
+                    ui,
+                    "Font family",
+                    vec![
+                        (TerminalFont::Automatic, "Automatic"),
+                        (TerminalFont::System, "System monospace"),
+                        (TerminalFont::Consolas, "Consolas"),
+                        (TerminalFont::Menlo, "Menlo"),
+                    ],
+                    |p| p.terminal.font_family,
+                    |p, v| p.terminal.font_family = v,
+                ),
+                choice(
+                    ui,
+                    "Cursor style",
+                    vec![
+                        (CursorStyle::Block, "Block"),
+                        (CursorStyle::Bar, "Bar"),
+                        (CursorStyle::Underline, "Underline"),
+                    ],
+                    |p| p.terminal.cursor_style,
+                    |p, v| p.terminal.cursor_style = v,
+                ),
+                choice(
+                    ui,
+                    "Blink cursor",
+                    toggle(),
+                    |p| p.terminal.cursor_blink,
+                    |p, v| p.terminal.cursor_blink = v,
+                ),
+                choice(
+                    ui,
+                    "New tab position",
+                    vec![
+                        (NewTabPosition::End, "At the end"),
+                        (NewTabPosition::AfterCurrent, "After current tab"),
+                    ],
+                    |p| p.terminal.new_tab_position,
+                    |p, v| p.terminal.new_tab_position = v,
+                ),
+            )),
+        ))
+}
+
 pub(crate) fn dialog(ui: Ui) -> impl Widget {
     when(
         ui.state
             .map(|s| matches!(s.dialog, Some(Dialog::AppSettings(_)))),
         move || {
-            let fonts = DesktopAppSettings::FONT_SIZES
-                .map(|size| (size, format!("{size} px")))
-                .to_vec();
-            let toggle = vec![(true, "On"), (false, "Off")];
             let body = match ui.state.with(|s| s.dialog.clone()) {
-                Some(Dialog::AppSettings(WorkspacePage::Terminal)) => fragment((
-                    choice(
-                        &ui,
-                        "Color scheme",
-                        vec![
-                            (Theme::System, "Follow system"),
-                            (Theme::Light, "Light"),
-                            (Theme::Dark, "Dark"),
-                        ],
-                        |p| p.terminal.theme,
-                        |p, v| p.terminal.theme = v,
-                    ),
-                    choice(
-                        &ui,
-                        "Terminal palette",
-                        vec![
-                            (TerminalPalette::Arcnix, "Arcnix"),
-                            (TerminalPalette::Solarized, "Solarized"),
-                        ],
-                        |p| p.terminal.palette,
-                        |p, v| p.terminal.palette = v,
-                    ),
-                    choice(
-                        &ui,
-                        "Font size",
-                        fonts,
-                        |p| p.terminal.font_size,
-                        |p, v| p.terminal.font_size = v,
-                    ),
-                    choice(
-                        &ui,
-                        "Font family",
-                        vec![
-                            (TerminalFont::Automatic, "Automatic"),
-                            (TerminalFont::System, "System monospace"),
-                            (TerminalFont::Consolas, "Consolas"),
-                            (TerminalFont::Menlo, "Menlo"),
-                        ],
-                        |p| p.terminal.font_family,
-                        |p, v| p.terminal.font_family = v,
-                    ),
-                    choice(
-                        &ui,
-                        "Cursor style",
-                        vec![
-                            (CursorStyle::Block, "Block"),
-                            (CursorStyle::Bar, "Bar"),
-                            (CursorStyle::Underline, "Underline"),
-                        ],
-                        |p| p.terminal.cursor_style,
-                        |p, v| p.terminal.cursor_style = v,
-                    ),
-                    choice(
-                        &ui,
-                        "Blink cursor",
-                        toggle,
-                        |p| p.terminal.cursor_blink,
-                        |p, v| p.terminal.cursor_blink = v,
-                    ),
-                    choice(
-                        &ui,
-                        "New tab position",
-                        vec![
-                            (NewTabPosition::End, "At the end"),
-                            (NewTabPosition::AfterCurrent, "After current tab"),
-                        ],
-                        |p| p.terminal.new_tab_position,
-                        |p, v| p.terminal.new_tab_position = v,
-                    ),
-                )),
                 Some(Dialog::AppSettings(WorkspacePage::Editor)) => fragment((
                     choice(
                         &ui,
                         "Font size",
-                        fonts,
+                        font_sizes(),
                         |p| p.editor.font_size,
                         |p, v| p.editor.font_size = v,
                     ),
                     choice(
                         &ui,
                         "Line numbers",
-                        toggle,
+                        toggle(),
                         |p| p.editor.line_numbers,
                         |p, v| p.editor.line_numbers = v,
                     ),

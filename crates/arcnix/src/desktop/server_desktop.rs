@@ -802,10 +802,7 @@ impl Ui {
             }
             WorkspacePage::Files(id) => files_tabs::close_selected(self, id),
             WorkspacePage::Terminal => {
-                let id = self.state.with(|s| s.terminal.id);
-                if id > 0 {
-                    self.terminal_close_tab(id);
-                }
+                self.terminal_close_selected(page.tab_window().unwrap_or_default());
             }
             WorkspacePage::Editor => text_editor::close_selected(self),
             WorkspacePage::Code => self.state.revise(|s| {
@@ -1279,11 +1276,13 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
                                         "icon-button app-settings-button"
                                     })
                                     .on_press(move || {
-                                        ui.open_dialog(if files.is_some() {
-                                            Dialog::FilesSettings
+                                        if page.base() == WorkspacePage::Terminal {
+                                            ui.terminal_show_settings(id);
+                                        } else if files.is_some() {
+                                            ui.open_dialog(Dialog::FilesSettings);
                                         } else {
-                                            Dialog::AppSettings(page.base())
-                                        })
+                                            ui.open_dialog(Dialog::AppSettings(page.base()));
+                                        }
                                     })
                             },
                         ),

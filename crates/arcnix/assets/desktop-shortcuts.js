@@ -67,7 +67,7 @@ const arcnixKeys = (() => {
     const recordButton = '.desktop-shortcut-record';
     const editableFocus = 'input, textarea, select, [contenteditable]';
     const protectedFocus = [
-        '[inert]', '.terminal-module', '.terminal-controls', '.terminal-context-menu',
+        '[inert]', '.terminal-module', '.terminal-controls', '.terminal-context-menu', '.terminal-settings-page',
         '[role=dialog]', '[role=menu]',
     ].join(',');
     let recording;

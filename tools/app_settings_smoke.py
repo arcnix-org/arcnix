@@ -21,12 +21,19 @@ def main():
             dialog = page.get_by_role('dialog', name='Settings', exact=True)
 
             def settings(app_class):
+                nonlocal dialog
                 page.locator(f'.desktop-window.active.app-{app_class} .desktop-window-actions').get_by_role(
                     'button', name='Settings', exact=True).click()
+                dialog = (page.locator('.app-terminal.active .terminal-settings-page') if app_class == 'terminal'
+                          else page.get_by_role('dialog', name='Settings', exact=True))
                 expect(dialog).to_be_visible()
 
             def close_settings():
-                dialog.get_by_role('button', name='Close dialog', exact=True).click()
+                if page.locator('.app-terminal.active .terminal-settings-page').is_visible():
+                    page.locator('.app-terminal.active').get_by_role('button', name='Close settings tab', exact=True).click()
+                else:
+                    dialog.get_by_role('button', name='Close dialog', exact=True).click()
+                expect(dialog).not_to_be_visible()
 
             def choose(label, value):
                 dialog.get_by_role('combobox', name=label, exact=True).click()
@@ -61,6 +68,15 @@ def main():
             red = surface.locator('.xterm-rows .xterm-fg-1').first
             expect(red).to_be_visible()
             settings('terminal')
+            settings('terminal')
+            expect(first.locator('.terminal-settings-tab')).to_have_count(1)
+            expect(page.get_by_role('dialog', name='Settings', exact=True)).to_have_count(0)
+            expect(surface).to_be_hidden()
+            first.locator('.terminal-settings-tab .terminal-tab').press('Control+Tab')
+            expect(red).to_be_visible()
+            surface.locator('.xterm-helper-textarea').press('Control+Shift+Tab')
+            expect(dialog).to_be_visible()
+            expect(first.locator('.terminal-tab-id')).to_have_count(1)
             expect(dialog.get_by_role('radio', name='Follow system')).to_be_checked()
             expect(dialog.get_by_role('radio', name='At the end')).to_be_checked()
             expect(dialog.get_by_role('radio', name='Arcnix')).to_be_checked()
@@ -82,6 +98,11 @@ def main():
             terminal('New Terminal window')
             second = page.locator('.tab-window-app-terminal-1')
             expect(second.locator('.terminal-tab')).to_have_count(1)
+            settings('terminal')
+            expect(first.locator('.terminal-settings-tab')).to_have_count(0)
+            second.locator('.terminal-settings-tab .terminal-tab').press('Control+Shift+w')
+            expect(second.locator('.terminal-settings-tab')).to_have_count(0)
+            expect(second.locator('.xterm-accessibility-tree')).to_contain_text('/Projects')
             terminal('New Terminal tab')
             expect(second.locator('.terminal-tab')).to_have_count(2)
             # Minimize the overlapping second window and explicitly activate the first.
@@ -156,7 +177,23 @@ def main():
             app.file('sample.mp4').dblclick()
             video = page.locator('.remote-player video')
             eventually(lambda: video.evaluate('v => v.readyState >= 2 && v.volume === .4 && v.playbackRate === 1.5'))
-            print('Verified folder routing, live app settings and persistence after relaunch.')
+            app.application('Terminal')
+            settings('terminal')
+            window = page.locator('.desktop-window.active.app-terminal')
+            close_session = window.locator('.terminal-tab-item:not(.terminal-settings-tab) .terminal-tab-close')
+            for remaining in reversed(range(close_session.count())):
+                close_session.last.click()
+                expect(close_session).to_have_count(remaining)
+            expect(dialog).to_be_visible()
+            settings_tab = window.locator('.terminal-settings-tab .terminal-tab')
+            settings_tab.press('Control+Shift+t')
+            expect(window.locator('.xterm-helper-textarea')).to_be_visible()
+            expect(close_session).to_have_count(1)
+            close_session.click()
+            expect(dialog).to_be_visible()
+            settings_tab.press('Control+Shift+w')
+            expect(page.locator('.desktop-window.app-terminal:visible')).to_have_count(0)
+            print('Verified terminal settings tabs, folder routing, live preferences and persistence after relaunch.')
 
 
 if __name__ == '__main__':
