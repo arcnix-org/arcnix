@@ -60,4 +60,4 @@ Windows 终端优先使用系统自带的 Windows PowerShell，也支持安装�
 
 ![阿牛桌面启动 report-worker 容器并查看它的日志，然后切换到卷和端口页面。](docs/media/docker.gif)
 
-[开发说明](docs/development.md) · [更新记录](CHANGELOG.md) · [Apache-2.0 许可证](LICENSE)
+[开发说明](docs/zh-cn/development.md) · [更新记录](CHANGELOG.md) · [Apache-2.0 许可证](LICENSE)

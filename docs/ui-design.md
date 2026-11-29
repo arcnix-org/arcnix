@@ -1,102 +1,102 @@
-# 界面原语与交互约定
+# UI Primitives and Interaction Conventions
 
-## 设计目标
+## Design Goals
 
-主窗口承担导航、文件浏览和传输状态。创建、编辑、导入、认证等需要输入并提交的任务使用独立模态对话框，不将表单插在文件区上方。不以新增常驻按钮作为每个新功能的默认入口。
+The main window handles navigation, file browsing, and transfer status. Tasks that require input and submission, such as creating, editing, importing, and authenticating, use separate modal dialogs; forms are not inserted above the file area. New permanent buttons are not the default entry point for each new feature.
 
-输入框聚焦只改变原有 1px 边框的颜色，不叠加外层 outline、阴影或粗边框；鼠标和键盘聚焦保持一致。按钮键盘焦点使用内侧细线，保留可辨识的焦点状态。
+Input focus only changes the color of the existing 1px border, without stacking an outer outline, shadow, or thick border; mouse and keyboard focus behave identically. Button keyboard focus uses a thin inner line, keeping a recognizable focus state.
 
-字号集中使用 CSS 变量：正文 14px、标签与代码 13px、辅助信息至少 12px、分组标题 16px、页面标题 20px。补充说明放入相邻的 `?`，支持悬停、键盘聚焦和点击固定，移出／外侧点击或 Escape 关闭；提示限制在窗口内。操作对象、实际状态、验证错误及影响当前决定的替换／断开警告仍就地显示。
+Font sizes use CSS variables centrally: body 14px, labels and code 13px, auxiliary information at least 12px, group headings 16px, page titles 20px. Supplementary explanations go into an adjacent `?`, which supports hover, keyboard focus, and click-to-pin, and closes on mouse leave / outside click or Escape; hints are constrained within the window. Operation targets, actual status, validation errors, and replace/disconnect warnings that affect the current decision are still shown in place.
 
-脚本收藏位于 Scripts 内，复用官方／个人列表的星标，不增加全局导航。空心／实心 SVG 同时以形状和颜色区分状态，按钮名称随状态切换“加入收藏／取消收藏”，键盘可操作。收藏页仍按每行实际来源展示安装说明、版本或个人编辑入口，空列表与搜索无结果分别提示。
+Script favorites live inside Scripts and reuse the stars of the official/personal lists, without adding global navigation. Hollow/solid SVGs distinguish state by both shape and color, the button name switches with state between "Add to favorites / Remove from favorites", and it is keyboard operable. The favorites page still shows install instructions, versions, or personal edit entries according to the actual source of each row, and empty lists and searches with no results are indicated separately.
 
-文件、系统软件、资源概览和系统日志分别使用独立工作区。底部“操作日志”记录客户端操作，与远程“系统日志”明确区分；提示中的查看入口应切换到实际承载日志的页面。
+Files, system software, resource overview, and system logs each use a separate workspace. The bottom "Operation log" records client operations and is clearly distinguished from the remote "System log"; view entries in hints should switch to the page that actually hosts the log.
 
-默认语言为英语，支持从 Settings 实时切换简体中文。通用产品文案集中在 `assets/translations.tsv`，Windows 专属的 WSL 文案使用 `assets/translations-wsl.tsv`。不翻译用户命名的站点、分组、路径和远程输出。主题为 Dark／Light，使用统一颜色变量和语义化选中状态。
+The default language is English, with live switching to Simplified Chinese from Settings. General product copy is centralized in `assets/translations.tsv`, and Windows-specific WSL copy uses `assets/translations-wsl.tsv`. User-named sites, groups, paths, and remote output are not translated. Themes are Dark / Light, using unified color variables and semantic selected states.
 
-切换语言更新现有文本，保留应用与导航按钮实例；不通过销毁整棵界面刷新语言。切换后紧接导航操作应立即有效，也不自动补点或强制跳转。
+Switching language updates existing text, preserving the app and navigation button instances; the language is not refreshed by destroying the whole UI tree. A navigation action immediately following the switch should take effect immediately, with no automatic extra click or forced jump.
 
-## 内部桌面的英文大小写
+## English Capitalization in the Internal Desktop
 
-Arcnix 内部桌面采用句式大小写（sentence case）。菜单栏、右键菜单、子菜单、设置分区、对话框标题、按钮、工具提示和可访问名称都遵循同一规则。短语的首词首字母大写，其余普通词小写。例如 `New window`、`Make alias`、`Customize folder…`、`Date & time` 和 `Toggle sidebar`。单词命令写作 `Close`。同一操作从不同入口打开时使用相同的大小写。[Microsoft 大小写指南](https://learn.microsoft.com/en-us/style-guide/capitalization) · [Microsoft 菜单标签指南](https://learn.microsoft.com/en-us/windows/win32/uxguide/cmd-menus#labels)
+The Arcnix internal desktop uses sentence case. Menu bars, context menus, submenus, settings sections, dialog titles, buttons, tooltips, and accessible names all follow the same rule. The first letter of the first word of a phrase is capitalized and other ordinary words are lowercase. For example `New window`, `Make alias`, `Customize folder…`, `Date & time`, and `Toggle sidebar`. Single-word commands are written `Close`. The same action uses the same capitalization when opened from different entry points. [Microsoft capitalization guide](https://learn.microsoft.com/en-us/style-guide/capitalization) · [Microsoft menu label guide](https://learn.microsoft.com/en-us/windows/win32/uxguide/cmd-menus#labels)
 
-应用名、明确引用的页面或位置名、技术名和缩写保留正式拼写。例如 `Open in Code Editor` 指向应用，`Move to Trash` 指向名为 `Trash` 的位置，`Open Markdown preview to the side` 中的 `Markdown` 是格式名。普通界面部件在短语中用小写，如 `Floating dock`。键名、单位和技术标识沿用各自的写法，如 `Ctrl+C`、`SSH`、`macOS`、`MiB`。
+App names, explicitly referenced page or location names, technical names, and abbreviations keep their official spelling. For example `Open in Code Editor` refers to an app, `Move to Trash` refers to a location named `Trash`, and `Markdown` in `Open Markdown preview to the side` is a format name. Ordinary UI parts are lowercase within phrases, such as `Floating dock`. Key names, units, and technical identifiers keep their own forms, such as `Ctrl+C`, `SSH`, `macOS`, `MiB`.
 
-直接编辑 Arcnix 提供的英文文案，同时核对翻译表、可访问名称和使用这些名称的界面测试。文件名、书签、远程输出、第三方编辑器和扩展自带的命令以及网页内容保留来源拼写。宿主系统原生菜单遵循对应平台规范。GNOME 与 Apple 均为原生菜单指定标题式大小写，如 `Always on Top`。[GNOME 菜单指南](https://developer.gnome.org/hig/patterns/controls/menus.html) · [Apple 菜单指南](https://developer.apple.com/design/human-interface-guidelines/menus)
+Edit the English copy provided by Arcnix directly, while checking the translation table, accessible names, and the UI tests that use those names. File names, bookmarks, remote output, commands bundled with third-party editors and extensions, and web content keep their source spelling. Native menus of the host system follow the corresponding platform guidelines. GNOME and Apple both specify title case for native menus, such as `Always on Top`. [GNOME menu guide](https://developer.gnome.org/hig/patterns/controls/menus.html) · [Apple menu guide](https://developer.apple.com/design/human-interface-guidelines/menus)
 
-## 信息层级
+## Information Hierarchy
 
-| 区域 | 内容 | 不承载的内容 |
+| Area | Content | Content it does not carry |
 | --- | --- | --- |
-| 顶栏 | 左侧品牌，右侧模块标签，最右侧为当前服务器、SSH 状态和统一连接操作 | 密码常驻输入、服务器编辑表单、额外的第二层连接工具栏 |
-| 侧栏 | 搜索、分组与服务器导航、新建和导入入口、底部 Settings | 常驻编辑/删除按钮、分组名称和导入路径表单 |
-| 文件区 | 对称的本地/远程面板、路径、目录列表和选择相关操作 | 与服务器配置无关的表单 |
-| 底部活动区 | 传输、操作日志两个视图 | 同时展开的多层工具条和日志卡片 |
-| 模态层 | 单一任务的标题、字段、就地反馈、取消和主要提交动作 | 与当前任务无关的工作台工具 |
+| Top bar | Brand on the left, module tabs on the right, and on the far right the current server, SSH status, and unified connection action | Permanent password input, server edit form, an extra second-level connection toolbar |
+| Sidebar | Search, group and server navigation, create and import entries, Settings at the bottom | Permanent edit/delete buttons, group name and import path forms |
+| File area | Symmetric local/remote panels, paths, directory lists, and selection-related actions | Forms unrelated to server configuration |
+| Bottom activity area | Two views: transfers and operation log | Multi-level toolbars and log cards expanded at the same time |
+| Modal layer | Title, fields, in-place feedback, cancel, and primary submit action for a single task | Workbench tools unrelated to the current task |
 
-## 视觉原语
+## Visual Primitives
 
-- 以统一间距刻度组织页面：4px 基础单位，控件间距通常 8px，区域留白 16–24px。控件高度、边框、圆角、字号与焦点环由统一 CSS 类控制。
-- 按钮区分主要动作、普通动作、无边框的轻量动作、图标动作和危险动作。一个任务只突出一个主要动作。不要为每个动作重复不同的填充色和边框。
-- 关闭统一使用 Sapid `CloseButton`，导航、刷新、更多、筛选、展开/收起、队列取消/重试等通用工具动作使用 `ActionIcon`。图标按钮不含可见文字，必须有准确的中文可访问名称和悬停/键盘提示。
-- 保存、连接、上传/下载、新建等需要明确意图的主要动作保留文字；文字前需要图标时使用同一套 SVG，不拼接箭头、加号等字符。所有图标采用 24×24 画布、统一线宽和 16px 显示尺寸，按钮使用 30px 命中区域。
-- 表单标签始终可见，字段上下排列或按语义组成两列；端口使用紧凑宽度，主机占剩余宽度。
-- 私钥路径保留手动输入，并在同一行提供 Browse…；打开系统文件选择窗口，成功回填，取消保留原值。
-- Settings 使用独立工作区，分为 General、Appearance、Files 和 Monitoring，不增加顶部业务标签。修改成功保存后才应用，错误就地显示。
-- 列表以行与轻量分隔线组织，不为每行再嵌一张独立卡片。选中、悬停、焦点、禁用状态各自有明确且统一的表现。
-- 双栏面板的路径、筛选、列标题、底部选择状态采用一致的顺序。字号与列宽一致。目录名可以打开目录，普通文件不出现不可用的“打开”按钮。
-- 左右文件栏间使用 10px 命中区和居中的细分隔线，可拖动；比例按服务器单独保存，切换与重启恢复，窄窗口仅调整当前展示，不覆盖已保存偏好。
-- 所有滚动区统一使用 6px 滚动条，隐藏箭头，轨道透明；滑块低对比度，悬停时加深。
-- 文件冲突采用统一模态，展示两边元数据、覆盖／跳过和明确应用范围。默认跳过，关闭或取消会结束队列；未来连接规则按服务器和方向保存，并有重置入口。
-- 名称、大小、修改时间列标题直接承担排序，不再并列“排序字段”和“升/降序”的循环按钮。
-- 筛选是按需展开的工具，不让每个面板始终承载一整排辅助按钮。
+- Pages are organized on a unified spacing scale: 4px base unit, control spacing typically 8px, area padding 16–24px. Control height, border, corner radius, font size, and focus ring are controlled by unified CSS classes.
+- Buttons distinguish primary actions, normal actions, borderless lightweight actions, icon actions, and dangerous actions. One task highlights only one primary action. Do not repeat different fill colors and borders for every action.
+- Closing consistently uses Sapid `CloseButton`; generic tool actions such as navigation, refresh, more, filter, expand/collapse, and queue cancel/retry use `ActionIcon`. Icon buttons contain no visible text and must have accurate Chinese accessible names and hover/keyboard hints.
+- Primary actions that need explicit intent, such as save, connect, upload/download, and create, keep text; when an icon is needed before the text, use the same SVG set, and do not concatenate characters such as arrows or plus signs. All icons use a 24×24 canvas, uniform stroke width, and 16px display size, with buttons using a 30px hit area.
+- Form labels are always visible, with fields stacked vertically or arranged in two columns by semantics; the port uses a compact width and the host takes the remaining width.
+- The private key path keeps manual input, and provides Browse… on the same row; it opens the system file picker, fills back on success, and keeps the original value on cancel.
+- Settings uses a separate workspace, divided into General, Appearance, Files, and Monitoring, without adding top business tabs. Changes are applied only after saving succeeds, and errors are shown in place.
+- Lists are organized as rows with light separators, without embedding another standalone card in each row. Selected, hover, focus, and disabled states each have a clear and consistent appearance.
+- The path, filter, column headers, and bottom selection status of the dual-pane panels use a consistent order. Font size and column width are consistent. Directory names can open the directory, and ordinary files do not show an unusable "Open" button.
+- A 10px hit area and a centered thin divider line are used between the left and right file panes, and can be dragged; the ratio is saved per server, restored on switch and restart, and a narrow window only adjusts the current display without overwriting the saved preference.
+- All scroll areas uniformly use a 6px scrollbar with arrows hidden and a transparent track; the thumb is low-contrast and darkens on hover.
+- File conflicts use a unified modal, showing metadata on both sides, overwrite/skip, and an explicit scope of application. The default is skip, and closing or canceling ends the queue; future connection rules are saved per server and direction, with a reset entry.
+- The name, size, and modification time column headers directly handle sorting, and no longer sit alongside a cycling "sort field" and "ascending/descending" button.
+- Filtering is a tool expanded on demand, so that each panel does not always carry a whole row of auxiliary buttons.
 
-## 字号与按需帮助
+## Font Size and On-Demand Help
 
-正文与普通按钮为 14px，字段标签为 13px，辅助信息最小 12px，代码为 13px，区域／页面标题为 16–20px。使用 `--font-*` 变量统一调整，同时检查控件高度、表格列宽和窄窗口换行；不以整体缩放代替排版。
+Body and ordinary buttons are 14px, field labels 13px, auxiliary information minimum 12px, code 13px, and area/page titles 16–20px. Use the `--font-*` variables to adjust uniformly, while checking control heights, table column widths, and narrow-window wrapping; overall scaling is not used in place of typography.
 
-使用 `help_ui` 在标题或控件旁提供圆形 `?`。默认不展示说明；悬停或键盘聚焦可查看，点击固定，再次点击、点击外部或 Esc 关闭。打开提示时 Esc 先关闭提示，保留当前表单；滚动、窗口变化或原控件卸载时关闭。提示保持在视口内，可移动鼠标进入阅读，支持可访问名称和描述关联。自定义参数说明按用户原文展示。
+Use `help_ui` to provide a circular `?` beside titles or controls. Explanations are not shown by default; hover or keyboard focus shows them, click pins them, and clicking again, clicking outside, or Esc closes them. When a hint is open, Esc closes the hint first, keeping the current form; scrolling, window changes, or unmounting of the original control close it. The hint stays within the viewport, the mouse can move into it to read, and accessible name and description association are supported. Custom parameter descriptions are shown as the user's original text.
 
-使用方法、工具依赖、保存范围等说明集中到相关提示。执行计划、目标范围、实际状态、错误及不可撤销操作的简短风险提示直接展示，不要求用户先打开帮助才能做出决定。
+Explanations of usage, tool dependencies, saving scope, and so on are collected in the relevant hints. Execution plans, target scope, actual status, errors, and brief risk notices for irreversible operations are shown directly, without requiring the user to open help before making a decision.
 
-## 服务器与分组
+## Servers and Groups
 
-Servers 内的总览入口汇总带采样时间的本地记录，不新增图标导航层。问题、待核验及备份覆盖分别展示，原连接控制与单机工具留在服务器工作区；返回当前工作区保留连接和终端。搜索／标签筛选与分页保留已选目标，隐藏数量包含其他页；记录缺失不展示为零或健康。逐策略详情和使用说明收进 `?`。
+The overview entry inside Servers aggregates local records with sampling times, without adding an icon navigation layer. Issues, pending verification, and backup coverage are shown separately, and the original connection controls and single-machine tools remain in the server workspace; returning to the current workspace keeps the connection and terminal. Search / tag filtering and pagination keep the selected targets, and the hidden count includes other pages; missing records are not shown as zero or healthy. Per-policy details and usage instructions are put into `?`.
 
-- 新建/编辑服务器使用同一种模态原语，标题区分“新建服务器”和“编辑服务器”。取消不保存，不影响现有连接。
-- 认证方式使用可直接选择的“密码/私钥”分段控件；只有私钥方式显示私钥字段。分组使用明确的选项列表，避免“点击切换到下一项”的隐式选择。
-- 每个服务器条目由“选择服务器”和独立的“更多操作”按钮组成；不嵌套按钮。
-- `…` 默认不显示，鼠标悬停条目、键盘焦点进入条目或菜单已打开时显示。隐藏状态保留可聚焦性，支持键盘用户通过 Tab 发现菜单。
-- 编辑和删除属于菜单指向的服务器，不依赖另一个全局选中状态。删除先打开包含具体服务器名称的确认对话框。
-- 分组新建/改名和 SSH 配置导入也使用相同的对话框结构，避免长期占据侧栏。
+- Creating/editing a server uses the same modal primitive, with the title distinguishing "New server" and "Edit server". Cancel does not save and does not affect existing connections.
+- The authentication method uses a directly selectable "Password / Private key" segmented control; only the private key method shows the private key field. Groups use an explicit option list, avoiding the implicit selection of "click to switch to the next item".
+- Each server entry consists of "Select server" and a separate "More actions" button; buttons are not nested.
+- `…` is not shown by default, and is shown when the mouse hovers over the entry, keyboard focus enters the entry, or the menu is open. The hidden state keeps focusability, so keyboard users can discover the menu via Tab.
+- Edit and delete belong to the server the menu points to, and do not depend on another global selected state. Delete first opens a confirmation dialog containing the specific server name.
+- Group create/rename and SSH config import also use the same dialog structure, avoiding permanently occupying the sidebar.
 
-## 文件、队列与反馈
+## Files, Queue, and Feedback
 
-- 文件/目录选择和打开目录是两个明确动作，选择状态不依赖仅可见的颜色。
-- 上传和下载放在各自源面板的操作区。未连接、无选择或目录尚未成功读取时，动作必须有适当的禁用状态或明确反馈。
-- 新建目录和重命名通过文件面板的更多菜单进入对话框，不共享一条悬空的“新建/重命名名称”输入框。
-- 队列暂停只停止后续调度，不暗示当前传输被暂停。取消、失败、完成保留其原有语义。
-- 表单验证错误就地显示，保留输入。系统与网络错误写入日志；当前任务不能仅依靠用户切换日志视图才知道失败。
-- 操作日志与传输使用同一活动区；服务器资源统一使用顶部“资源概览”，避免将多个低优先级面板垂直叠在主要文件区下方。
+- File/directory selection and opening a directory are two distinct actions, and the selected state does not rely on color alone.
+- Upload and download are placed in the action area of their respective source panels. When not connected, nothing is selected, or the directory has not been read successfully, actions must have an appropriate disabled state or clear feedback.
+- Create directory and rename enter a dialog through the file panel's more menu, and do not share a dangling "new/rename name" input box.
+- Queue pause only stops subsequent scheduling and does not imply that the current transfer is paused. Cancel, failure, and completion keep their original semantics.
+- Form validation errors are shown in place, keeping the input. System and network errors are written to the log; the current task must not rely solely on the user switching the log view to know of a failure.
+- The operation log and transfers use the same activity area; server resources uniformly use the top "Resource overview", avoiding stacking several low-priority panels vertically beneath the main file area.
 
-## 桌面宿主的交互边界
+## Interaction Boundaries of the Desktop Host
 
-当前 Glory Wry `0.7.0` 支持普通 View、Button、Input、Check、键盘命令、输入提交、焦点操作和 inert 语义，但不支持高级 Layer、Select、focus_scope 和 menu metadata。因此使用 Rust 构建的普通控件、命名分组与 CSS 定位实现对话框/弹出操作列表，不调用宿主明确拒绝的组件能力。
+The current Glory Wry `0.7.0` supports ordinary View, Button, Input, Check, keyboard commands, input submission, focus operations, and inert semantics, but does not support advanced Layer, Select, focus_scope, and menu metadata. Therefore dialogs / popup action lists are implemented with plain controls built in Rust, named groups, and CSS positioning, without calling component capabilities the host explicitly rejects.
 
-Wry 当前不支持默认 Graphic 图标绘制。`icons.rs` 通过 Sapid 的图标插槽填充装饰 SVG mask，保留 `CloseButton`/`ActionIcon` 的按钮、禁用和焦点行为，颜色继承 currentColor。图标资源位于 `assets/icons`，构建时嵌入，不加载外部资源；不直接使用文字标签冒充图标。
+Wry currently does not support default Graphic icon drawing. `icons.rs` fills decorative SVG masks through Sapid's icon slots, preserving the button, disabled, and focus behavior of `CloseButton`/`ActionIcon`, with the color inheriting currentColor. Icon assets are in `assets/icons`, embedded at build time, and no external resources are loaded; text labels are not used directly to pass for icons.
 
-- `Escape` 通过祖先 `keyboard` 监听与 `KeyboardCommand::Dismiss` 处理，优先关闭当前菜单/对话框。
-- 路径栏 Enter 通过输入的 `commit` 事件处理。避免同时添加全局 Submit 与字段 commit 导致重复提交。
-- 对话框出现时，使后台区域 `Semantics.inert = true`；遮罩不进入正常 Tab 顺序；将初始焦点移入对话框，关闭后恢复到有效触发控件。
-- 对话框使用 `Role::Dialog` 与可访问名称。当前宿主的完整原生模态 Layer/focus scope 尚不支持；不能把视觉遮罩等同于完整的原生模态可访问性支持。
-- 隐藏的视图/菜单不可继续接受点击或键盘输入。弹出菜单不能被侧栏的滚动裁剪隐藏；窄窗口与长列表需实际检查。
+- `Escape` is handled through an ancestor `keyboard` listener and `KeyboardCommand::Dismiss`, closing the current menu/dialog first.
+- Enter in the path bar is handled through the input's `commit` event. Avoid adding both a global Submit and a field commit, which would cause duplicate submission.
+- When a dialog appears, set `Semantics.inert = true` on the background area; the backdrop does not enter the normal Tab order; initial focus moves into the dialog, and after closing it is restored to a valid trigger control.
+- Dialogs use `Role::Dialog` and an accessible name. The current host does not yet support a full native modal Layer/focus scope; a visual backdrop must not be equated with full native modal accessibility support.
+- Hidden views/menus can no longer accept clicks or keyboard input. Popup menus must not be clipped and hidden by sidebar scrolling; narrow windows and long lists need to be actually checked.
 
-## 验收场景
+## Acceptance Scenarios
 
-1. 空配置窗口只显示清晰的新建入口和文件工作区，不显示无对象的编辑/删除按钮或任何配置输入表单。
-2. 新建服务器为单独模态层；密码方式不显示私钥字段；错误在对话框内提示；取消后文件区布局不变化。
-3. 至少两个服务器时，悬停 A 的 `…` 后编辑/删除始终作用于 A，即使当前选中 B。
-4. 菜单可通过按钮开启，Escape 和外侧点击关闭；键盘焦点可以发现仅悬停显示的更多按钮。
-5. 打开对话框后后台控件不能操作；关闭后可继续从原位置导航。
-6. 窗口缩小时，文件区保有可用高度，对话框内部可滚动，提交按钮可访问，底部活动区不抢占整个工作台。
-7. 选择文件、进入目录、上传下载、排序筛选、重命名、新建目录、队列暂停/重试和日志查看均保留原有实际功能。
+1. An empty-configuration window shows only a clear create entry and the file workspace, with no edit/delete buttons for nonexistent objects and no configuration input forms.
+2. Creating a server is a separate modal layer; the password method does not show the private key field; errors are shown within the dialog; after cancel the file area layout does not change.
+3. With at least two servers, after hovering over A's `…`, edit/delete always act on A, even if B is currently selected.
+4. The menu can be opened via the button and closed by Escape and outside click; keyboard focus can discover the more button that is shown only on hover.
+5. After a dialog opens, background controls cannot be operated; after closing, navigation can continue from the original position.
+6. When the window shrinks, the file area keeps a usable height, the dialog scrolls internally, the submit button is accessible, and the bottom activity area does not take over the whole workbench.
+7. Selecting files, entering directories, upload/download, sorting and filtering, rename, create directory, queue pause/retry, and log viewing all keep their original actual functionality.
