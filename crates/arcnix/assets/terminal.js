@@ -219,7 +219,7 @@
         return module && module.getClientRects().length && !module.closest('[inert],[hidden]') ? module : null;
     }
     function terminalTarget(target) {
-        if(!(target instanceof Element) || !terminalModule(target))return null;
+        if(!(target instanceof Element) || target.closest('.terminal-settings-tab') || !terminalModule(target))return null;
         return target.closest('.terminal-tab-item') || target.closest('.terminal-surface');
     }
     function openContext(target,event,keyboard=false) {
@@ -291,6 +291,11 @@
             handledKeys.add(event);event.preventDefault();event.stopImmediatePropagation();return true;
         }
         if(event.target.closest('[role=dialog]'))return false;
+        const win = event.target.closest('.desktop-window.active.app-terminal');
+        if (win?.querySelector('.terminal-settings-page') &&
+            event.target.closest('.terminal-settings-page,.terminal-controls,.app-settings-button')) {
+            return shortcutKey(event, tabCommands);
+        }
         const menu=event.target.closest('.terminal-context-menu');
         if(!menu && !terminalModule(event.target))return false;
         const copyKey = arcnixKeys.matches(event, 'terminal_copy', 'Ctrl+Shift+C');
@@ -322,16 +327,19 @@
         }
         handledKeys.add(event);event.preventDefault();event.stopImmediatePropagation();return true;
     }
-    const terminalCommands = [
+    const tabCommands = [
         ['terminal_next_tab', 'Ctrl+Tab', 'next_tab'],
         ['terminal_previous_tab', 'Ctrl+Shift+Tab', 'previous_tab'],
         ['terminal_new_tab', 'Ctrl+Shift+T', 'new_tab'],
         ['terminal_close_tab', 'Ctrl+Shift+W', 'close_tab'],
+    ];
+    const terminalCommands = [
+        ...tabCommands,
         ['terminal_select_all', 'Ctrl+Shift+A', 'select_all'],
         ['terminal_clear', 'Ctrl+Shift+L', 'clear'],
     ];
-    function shortcutKey(event) {
-        const action = terminalCommands.find(([id, fallback]) => arcnixKeys.matches(event, id, fallback))?.[2];
+    function shortcutKey(event, commands = terminalCommands) {
+        const action = commands.find(([id, fallback]) => arcnixKeys.matches(event, id, fallback))?.[2];
         if(!action)return false;
         const state=metadata();
         if(!state)return false;
@@ -391,6 +399,10 @@
     }
     function scan() {
         scheduled=false;
+        const settingsTab = document.querySelector('.desktop-window.active .terminal-settings-tab [aria-pressed=true]');
+        if (settingsTab && (document.activeElement === document.body || document.activeElement?.closest('.terminal-surface,.app-settings-button'))) {
+            settingsTab.focus({preventScroll:true});
+        }
         const source=document.querySelector(".terminal-state"),surface=document.querySelector(".terminal-surface");
         const epochs=JSON.parse(document.querySelector(".terminal-workspace-epochs")?.textContent || "[]");
         for(const current of engines.values())if(!epochs.includes(current.epoch))dispose(current);

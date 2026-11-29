@@ -171,6 +171,9 @@ pub fn focus(s: &mut State, window: WorkspacePage) {
 pub fn forget(s: &mut State, window: WorkspacePage) {
     let id = window.tab_window().unwrap_or_default();
     match window.base() {
+        WorkspacePage::Terminal => {
+            s.terminal.settings_tabs.remove(&id);
+        }
         WorkspacePage::Office => {
             s.office.remove_window(id);
             s.office_viewports.remove(&id);
@@ -250,8 +253,18 @@ fn move_tab(ui: &Ui, request: Move) {
         let groups = groups_mut(s, request.app)?;
         let dest = groups.transfer(request.tab, request.target, request.before);
         let destination = page(request.app, dest);
-        if dest != request.source && groups.tabs(request.source).is_empty() {
-            server_desktop::remove_window(s, source);
+        let source_empty = groups.tabs(request.source).is_empty();
+        if request.app == DesktopApp::Terminal {
+            s.terminal.show_session_tab(dest);
+        }
+        if dest != request.source && source_empty {
+            if request.app == DesktopApp::Terminal
+                && let Some(selected) = s.terminal.settings_tabs.get_mut(&request.source)
+            {
+                *selected = true;
+            } else {
+                server_desktop::remove_window(s, source);
+            }
         }
         server_desktop::select_app(s, destination);
         Some(destination)
