@@ -83,6 +83,10 @@ pub struct DesktopAppSettings {
 pub struct TerminalAppearance {
     #[serde(skip_serializing_if = "system_theme")]
     pub theme: Theme,
+    #[serde(skip_serializing_if = "is_default")]
+    pub palette: TerminalPalette,
+    #[serde(skip_serializing_if = "is_default")]
+    pub new_tab_position: NewTabPosition,
     pub font_size: u8,
     pub font_family: TerminalFont,
     pub cursor_style: CursorStyle,
@@ -91,6 +95,26 @@ pub struct TerminalAppearance {
 
 fn system_theme(theme: &Theme) -> bool {
     *theme == Theme::System
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalPalette {
+    #[default]
+    Arcnix,
+    Solarized,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewTabPosition {
+    #[default]
+    End,
+    AfterCurrent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +149,8 @@ impl Default for TerminalAppearance {
     fn default() -> Self {
         Self {
             theme: Theme::System,
+            palette: TerminalPalette::default(),
+            new_tab_position: NewTabPosition::default(),
             font_size: 13,
             font_family: TerminalFont::Automatic,
             cursor_style: CursorStyle::Block,
@@ -785,8 +811,12 @@ mod tests {
         assert_eq!(prefs.app_settings, DesktopAppSettings::default());
         let legacy: TerminalAppearance = serde_json::from_str(r#"{"font_size":15}"#)?;
         assert_eq!(legacy.theme, Theme::System);
+        assert_eq!(legacy.palette, TerminalPalette::Arcnix);
+        assert_eq!(legacy.new_tab_position, NewTabPosition::End);
         assert!(serde_json::to_value(legacy)?.get("theme").is_none());
         prefs.app_settings.terminal.theme = Theme::Dark;
+        prefs.app_settings.terminal.palette = TerminalPalette::Solarized;
+        prefs.app_settings.terminal.new_tab_position = NewTabPosition::AfterCurrent;
         prefs.app_settings.terminal.font_family = TerminalFont::Consolas;
         prefs.app_settings.terminal.cursor_blink = false;
         prefs.app_settings.editor.font_size = 18;

@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicU64;
+
 use crate::*;
 
 pub(crate) fn select<T, L, O, R, W>(
@@ -25,7 +27,10 @@ where
             .collect::<Vec<_>>(),
     );
     let slug = title.to_ascii_lowercase().replace(' ', "-");
-    let key = format!("{}-{slug}", if desktop { "desktop" } else { "local" });
+    // A settings window and an app dialog can mount identically titled controls together.
+    static NEXT_CONTROL_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_CONTROL_ID.fetch_add(1, Ordering::Relaxed);
+    let key = format!("setting-{id}");
     let values = options.clone();
     let position = move |s: &State| {
         let current = read(s);

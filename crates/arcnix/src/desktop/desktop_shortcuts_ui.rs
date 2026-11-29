@@ -311,9 +311,7 @@ fn matching_shortcut(s: &State, query: &str, group: &str, label: &str, action: S
     .to_lowercase();
     let keys = keys(s);
     let chords: Vec<_> = keys
-        .binding(action)
-        .into_iter()
-        .chain(keys.additions(action).iter().map(String::as_str))
+        .configured_chords(action)
         .map(|chord| keys.preset.display(chord).to_lowercase())
         .collect();
     query.split_whitespace().all(|word| {
@@ -486,7 +484,7 @@ fn shortcut_controls(ui: Ui, terms: Bond<String>, search: impl Widget) -> impl W
                                     }))),
                                     text().class("desktop-key-recording").content(i18n::bind("Press shortcut…")),
                                 )),
-                            each(state.map(move |s| keys(s).additions(action).to_vec()))
+                            each(state.map(move |s| keys(s).extra_chords(action).map(str::to_owned).collect::<Vec<_>>()))
                                 .key(|chord| chord.clone())
                                 .children({
                                     let ui = ui.clone();
@@ -505,7 +503,7 @@ fn shortcut_controls(ui: Ui, terms: Bond<String>, search: impl Widget) -> impl W
                                                 )),
                                             close_action("Remove shortcut").class("icon-button")
                                                 .enabled(state.map(editing))
-                                                .on_press(move || change(&remove, |keys, _| { keys.remove_extra(action, &old); Ok(()) })),
+                                                .on_press(move || change(&remove, |keys, preset| { keys.remove_extra(preset, action, &old); Ok(()) })),
                                         ))
                                     }
                                 }),

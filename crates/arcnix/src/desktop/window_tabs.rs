@@ -44,8 +44,15 @@ impl Groups {
     }
 
     pub fn add(&mut self, tab: u64) {
-        let group = self.windows.entry(self.current).or_default();
-        group.tabs.push(tab);
+        self.insert_before(self.current, tab, None);
+    }
+
+    pub fn insert_before(&mut self, window: u32, tab: u64, before: Option<u64>) {
+        let group = self.windows.entry(window).or_default();
+        let index = before
+            .and_then(|next| group.tabs.iter().position(|&id| id == next))
+            .unwrap_or(group.tabs.len());
+        group.tabs.insert(index, tab);
         group.selected = Some(tab);
     }
 
@@ -70,14 +77,7 @@ impl Groups {
     fn transfer(&mut self, tab: u64, target: Option<u32>, before: Option<u64>) -> u32 {
         let target = target.unwrap_or_else(|| self.new_window());
         self.remove(tab);
-        let group = self.windows.entry(target).or_default();
-        let index = group
-            .tabs
-            .iter()
-            .position(|id| Some(*id) == before)
-            .unwrap_or(group.tabs.len());
-        group.tabs.insert(index, tab);
-        group.selected = Some(tab);
+        self.insert_before(target, tab, before);
         target
     }
 }

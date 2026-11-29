@@ -1,4 +1,6 @@
-use arcnix_core::server_apps::{CursorStyle, DesktopAppSettings, TerminalFont};
+use arcnix_core::server_apps::{
+    CursorStyle, DesktopAppSettings, NewTabPosition, TerminalFont, TerminalPalette,
+};
 
 use crate::*;
 
@@ -53,6 +55,16 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                     ),
                     choice(
                         &ui,
+                        "Terminal palette",
+                        vec![
+                            (TerminalPalette::Arcnix, "Arcnix"),
+                            (TerminalPalette::Solarized, "Solarized"),
+                        ],
+                        |p| p.terminal.palette,
+                        |p, v| p.terminal.palette = v,
+                    ),
+                    choice(
+                        &ui,
                         "Font size",
                         fonts,
                         |p| p.terminal.font_size,
@@ -87,6 +99,16 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                         toggle,
                         |p| p.terminal.cursor_blink,
                         |p, v| p.terminal.cursor_blink = v,
+                    ),
+                    choice(
+                        &ui,
+                        "New tab position",
+                        vec![
+                            (NewTabPosition::End, "At the end"),
+                            (NewTabPosition::AfterCurrent, "After current tab"),
+                        ],
+                        |p| p.terminal.new_tab_position,
+                        |p, v| p.terminal.new_tab_position = v,
                     ),
                 )),
                 Some(Dialog::AppSettings(WorkspacePage::Editor)) => fragment((

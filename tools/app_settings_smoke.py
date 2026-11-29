@@ -10,6 +10,7 @@ def main():
     out = ROOT / 'artifacts/app-settings' / str(time.time_ns())
     with Peer(out / 'peer') as peer:
         (peer.root / 'Projects').mkdir()
+        (peer.root / 'Notes').mkdir()
         (peer.root / 'note.txt').write_text('First line\nSecond line')
         subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
                         'color=size=160x90:rate=6', '-t', '6', '-c:v', 'libx264',
@@ -27,9 +28,13 @@ def main():
             def close_settings():
                 dialog.get_by_role('button', name='Close dialog', exact=True).click()
 
-            def terminal(destination):
+            def choose(label, value):
+                dialog.get_by_role('combobox', name=label, exact=True).click()
+                page.get_by_role('option', name=value, exact=True).click()
+
+            def terminal(destination, folder='Projects'):
                 app.application('Files')
-                app.file('Projects').click(button='right')
+                app.file(folder).click(button='right')
                 menu = page.locator('.file-context-menu:visible')
                 expect(menu.get_by_role('button', name='Open folder', exact=True)).to_have_count(0)
                 menu.get_by_role('button', name='Open in', exact=True).hover()
@@ -41,7 +46,7 @@ def main():
                 active.locator('.xterm-helper-textarea').focus()
                 page.keyboard.type('pwd')
                 page.keyboard.press('Enter')
-                expect(active.locator('.xterm-accessibility-tree')).to_contain_text('/Projects')
+                expect(active.locator('.xterm-accessibility-tree')).to_contain_text('/' + folder)
 
             terminal('New Terminal tab')
             first = page.locator('.tab-window-app-terminal-0')
@@ -50,14 +55,26 @@ def main():
                                 r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as key:
                 native = 'light' if winreg.QueryValueEx(key, 'AppsUseLightTheme')[0] else 'dark'
             expect(surface).to_have_attribute('data-terminal-scheme', native)
+            surface.locator('.xterm-helper-textarea').focus()
+            page.keyboard.type('ansi')
+            page.keyboard.press('Enter')
+            red = surface.locator('.xterm-rows .xterm-fg-1').first
+            expect(red).to_be_visible()
             settings('terminal')
             expect(dialog.get_by_role('radio', name='Follow system')).to_be_checked()
+            expect(dialog.get_by_role('radio', name='At the end')).to_be_checked()
+            expect(dialog.get_by_role('radio', name='Arcnix')).to_be_checked()
             for scheme, color in [('Light', 'rgb(237, 241, 245)'), ('Dark', 'rgb(25, 33, 43)')]:
                 dialog.get_by_role('radio', name=scheme, exact=True).check()
                 expect(surface).to_have_css('background-color', color)
                 expect(surface.locator('.xterm-viewport')).to_have_css('background-color', color)
-            dialog.get_by_role('combobox', name='Font size').select_option(label='18 px')
-            dialog.get_by_role('combobox', name='Font family').select_option(label='Consolas')
+            dialog.get_by_role('radio', name='Solarized').check()
+            for scheme, color in [('Light', 'rgb(253, 246, 227)'), ('Dark', 'rgb(0, 43, 54)')]:
+                dialog.get_by_role('radio', name=scheme, exact=True).check()
+                expect(surface.locator('.xterm-viewport')).to_have_css('background-color', color)
+                expect(red).to_have_css('color', 'rgb(220, 50, 47)')
+            choose('Font size', '18 px')
+            choose('Font family', 'Consolas')
             dialog.get_by_role('radio', name='Underline', exact=True).check()
             dialog.get_by_role('radio', name='Off', exact=True).check()
             close_settings()
@@ -74,13 +91,24 @@ def main():
             terminal('New Terminal tab')
             expect(first.locator('.terminal-tab')).to_have_count(2)
             expect(second.locator('.terminal-tab')).to_have_count(2)
+            tabs = first.locator('.terminal-tab')
+            tabs.first.click()
+            terminal('New Terminal tab', 'Notes')
+            expect(tabs).to_have_text(['/Projects', '/Projects', '/Notes'])
+            tabs.first.click()
+            settings('terminal')
+            dialog.get_by_role('radio', name='After current tab').check()
+            close_settings()
+            terminal('New Terminal tab', 'Notes')
+            expect(tabs).to_have_text(['/Projects', '/Notes', '/Projects', '/Notes'])
+            expect(second.locator('.terminal-tab')).to_have_count(2)
 
             app.application('Files')
             app.file('note.txt').dblclick()
             editor = page.locator('.desktop-window.app-editor.active')
             expect(editor.locator('textarea.remote-editor-content')).to_be_visible()
             settings('editor')
-            dialog.get_by_role('combobox', name='Font size').select_option(label='20 px')
+            choose('Font size', '20 px')
             dialog.get_by_role('radio', name='Off', exact=True).check()
             close_settings()
             expect(editor.locator('textarea.remote-editor-content')).to_have_css('font-size', '20px')
@@ -91,8 +119,8 @@ def main():
             video = page.locator('.remote-player video')
             eventually(lambda: video.evaluate('v => v.readyState >= 2'))
             settings('player')
-            dialog.get_by_role('combobox', name='Default volume').select_option(label='40%')
-            dialog.get_by_role('combobox', name='Playback speed').select_option(label='1.5×')
+            choose('Default volume', '40%')
+            choose('Playback speed', '1.5×')
             close_settings()
             eventually(lambda: video.evaluate('v => v.volume === .4 && v.playbackRate === 1.5'))
 
@@ -101,18 +129,27 @@ def main():
             app.connect()
             page = app.page
             dialog = page.get_by_role('dialog', name='Settings', exact=True)
+            # Keep both Color scheme controls mounted when opening Terminal settings.
+            app.application('Settings')
+            appearance = page.locator('.desktop-window.app-settings.active')
+            appearance.get_by_role('button', name='Appearance', exact=True).click()
+            expect(appearance.get_by_role('radiogroup', name='Color scheme')).to_be_visible()
             app.application('Terminal')
+            expect(page.locator('.terminal-tab')).to_have_text(
+                ['/Projects', '/Notes', '/Projects', '/Notes', '/Projects', '/Projects'])
             settings('terminal')
+            expect(dialog.get_by_role('radio', name='After current tab')).to_be_checked()
+            expect(dialog.get_by_role('radio', name='Solarized')).to_be_checked()
             expect(dialog.get_by_role('radio', name='Dark', exact=True)).to_be_checked()
             dialog.get_by_role('radio', name='Follow system').check()
             expect(page.locator('.terminal-surface')).to_have_attribute('data-terminal-scheme', native)
-            expect(dialog.get_by_role('combobox', name='Font size').locator('option:checked')).to_have_text('18 px')
+            expect(dialog.get_by_role('combobox', name='Font size')).to_have_text('18 px')
             expect(dialog.get_by_role('radio', name='Off', exact=True)).to_be_checked()
             close_settings()
             app.application('Files')
             app.file('note.txt').dblclick()
             settings('editor')
-            expect(dialog.get_by_role('combobox', name='Font size').locator('option:checked')).to_have_text('20 px')
+            expect(dialog.get_by_role('combobox', name='Font size')).to_have_text('20 px')
             expect(dialog.get_by_role('radio', name='Off', exact=True)).to_be_checked()
             close_settings()
             app.application('Files')
