@@ -1,151 +1,151 @@
-# 运维增强进度与边界
+# Operations Enhancement Progress and Boundaries
 
-本文件延续本次改进报告，并记录用户后续明确的边界：客户端是辅助运维工具，允许随时关闭和升级。本次不做要求客户端常驻的定时调度、持续监控和自动维护。长任务交由服务器工具持有执行过程、日志和结果。
+This file continues this improvement report and records the boundaries the user later made explicit: the client is an auxiliary operations tool that may be closed and upgraded at any time. This round does not include scheduled dispatch, continuous monitoring, or automatic maintenance that requires the client to stay resident. Long tasks leave the execution process, logs, and results to server-side tools.
 
-优先增强批量操作的可靠性、恢复能力和发行版适配，再增加更多操作入口。服务器端可以使用 systemd、restic、数据库原生客户端等现成工具；不为每项功能另建桌面后台执行器，也不要求安装 Arcnix 常驻 Agent。
+Priority goes to enhancing the reliability, recovery ability, and distribution adaptation of batch operations, before adding more operation entries. The server side can use existing tools such as systemd, restic, and native database clients; no separate desktop background executor is built for each feature, and no resident Arcnix Agent is required to be installed.
 
-## 执行归属与验收原则
+## Execution Ownership and Acceptance Principles
 
-| 操作类型 | 执行与保存位置 | 客户端关闭后的行为 |
+| Operation type | Where it runs and is stored | Behavior after the client closes |
 | --- | --- | --- |
-| 查询资源、日志、列表和配置差异 | 客户端按需发起 SSH 查询 | 查询停止，下次打开重新获取；旧数据标明时间 |
-| 安装、导出、备份、恢复和配置发布 | 服务器接收完整请求后执行，服务器保存日志和结果 | 已接收任务独立完成；重新连接只查询原任务 |
-| 尚未提交或提交确认丢失 | 分别显示待提交或结果未知 | 不宣称已经运行，不自动重复提交 |
-| 定时备份、持续监控、自动处置 | 本次排除 | 后续若做，计划、状态和执行必须归服务器工具持有 |
+| Querying resources, logs, lists, and configuration differences | The client initiates SSH queries on demand | The query stops and is fetched again next time it is opened; old data is labeled with its time |
+| Install, export, backup, restore, and configuration release | The server executes after receiving the complete request, and the server saves logs and results | Accepted tasks finish independently; reconnecting only queries the original task |
+| Not yet submitted, or submission confirmation lost | Shown as pending submission or result unknown respectively | Not claimed to have run, and not automatically resubmitted |
+| Scheduled backup, continuous monitoring, automatic remediation | Excluded this round | If done later, the plan, state, and execution must be owned by server-side tools |
 
-多目标操作区分提交并发与运行并发。当前并发数限制预检查／提交连接；服务器接收后释放名额，因此运行中的任务可能更多。需要“第一台成功后再执行下一台”的灰度发布时，应另做服务器端编排与持久状态，不能让桌面轮询成为下一步能否开始的前提。
+Multi-target operations distinguish submission concurrency from run concurrency. The current concurrency limit applies to pre-check / submission connections; slots are released once the server has accepted a task, so more tasks may be running. When a gradual rollout of "run the next one after the first succeeds" is needed, server-side orchestration and persistent state should be built separately, and desktop polling must not be a prerequisite for whether the next step can begin.
 
-客户端退出独立性不等于服务器重启恢复能力。长任务是否支持服务器重启、工具升级、异常终止和重试，需要逐类明确；未知结果先核验，不能简单归为失败后重跑。通用脚本也不承诺幂等、模拟和回滚。
+Independence from client exit is not the same as server reboot recovery. Whether a long task supports server reboot, tool upgrade, abnormal termination, and retry must be made explicit per category; unknown results are verified first and cannot simply be classed as failed and rerun. General scripts also make no promise of idempotence, simulation, or rollback.
 
-## 当前交付对照
+## Current Delivery Mapping
 
-| 报告中的方向 | 本轮可用能力 | 验收范围 |
+| Direction in the report | Capability available this round | Acceptance scope |
 | --- | --- | --- |
-| 全局入口与单机工作区 | Servers 首位；脚本、任务、备份、诊断和配置独立进入；文件、终端、软件、服务、资源和日志保留在服务器内 | 真实桌面导航、已连接工作区、语言与主题切换 |
-| 官方／个人脚本与批量安装 | 11 个内置模板，个人脚本、类型参数、预设、收藏和审核分享；最多 32 个冻结目标，预检查、提交及逐项安装核验 | 双／多目标界面、真实 APT 及安装结果；发行版和架构范围按实际记录 |
-| 任务归属与重新查询 | 服务器 systemd 执行、日志和结果；本地历史及独立服务器记录；未知先核验、操作互斥及独立审核停止 | 真实 Linux 生命周期、桌面退出后完成、重启查询和调用身份核对 |
-| 数据保护 | 目录及数据库导出、restic 快照、保留预览、新目录／新库恢复、异机恢复和带验收条件的演练；客户端配置另有手动备份 | 真实 restic、PostgreSQL／MariaDB；备份、完整性检查和恢复验证分别记录 |
-| 按需维护与排障 | 配置对比／发布／版本恢复，磁盘／inode、失败服务、日志、已删除文件、TCP、名称解析及 TLS；服务器总览和连接期资源曲线 | 原生工具专项及实际桌面流程，旧数据和未知项保留采样时间及原因 |
-| 界面可读性 | 说明归入悬停／点击 `?`；正文 14px，标签／代码 13px，辅助文字至少 12px | 中英文、明暗主题、900px 窄窗口、键盘操作及真实截图 |
+| Global entries and single-machine workspace | Servers first; scripts, tasks, backups, diagnostics, and configuration entered independently; files, terminal, software, services, resources, and logs remain inside the server | Real desktop navigation, connected workspace, language and theme switching |
+| Official / personal scripts and batch installation | 11 built-in templates, personal scripts, typed parameters, presets, favorites, and reviewed sharing; up to 32 frozen targets, pre-check, submission, and per-item install verification | Dual / multi-target UI, real APT and install results; distribution and architecture scope recorded as actually tested |
+| Task ownership and re-query | Server-side systemd execution, logs, and results; local history and independent server records; unknown verified first, operation mutual exclusion, and independently reviewed stop | Real Linux lifecycle, completion after desktop exit, query after restart, and caller identity check |
+| Data protection | Directory and database export, restic snapshots, retention preview, restore to new directory / new database, cross-machine restore, and drills with acceptance conditions; client configuration has a separate manual backup | Real restic, PostgreSQL / MariaDB; backup, integrity check, and restore verification recorded separately |
+| On-demand maintenance and troubleshooting | Configuration compare / release / version restore, disk / inode, failed services, logs, deleted files, TCP, name resolution, and TLS; server overview and during-connection resource curves | Dedicated native tool tests and real desktop flows; old data and unknown items keep sampling time and reason |
+| UI readability | Explanations go into hover / click `?`; body 14px, label / code 13px, auxiliary text at least 12px | Chinese and English, dark and light themes, 900px narrow window, keyboard operation, and real screenshots |
 
-逐项证据和实际支持范围见 [验证记录](validation.md)。分阶段发布、跨服务器依赖、应用版本部署、容器／Compose、专用 SSH／防火墙恢复和团队协作继续作为后续路线；无人值守能力仍须由服务器工具持有状态和执行。
+Item-by-item evidence and the actual supported scope are in the [validation record](validation.md). Staged release, cross-server dependencies, application version deployment, containers / Compose, dedicated SSH / firewall recovery, and team collaboration remain follow-up routes; unattended capabilities must still have state and execution owned by server-side tools.
 
-已知问题继续保留：较早在运维／配置恢复中偶发进入其他页面的情况尚未定位。已修复并单独复验的是语言切换重建根节点导致的点击丢失；连续检查通过不代表所有历史跳页均已解决。后文保留原始证据、继续完善项及适配矩阵。
+Known issue remains: an earlier occasional case of landing on another page during operations / configuration restore has not been located. What has been fixed and separately re-verified is the click loss caused by the root node being rebuilt on language switch; consecutive passing checks do not mean all historical page jumps are resolved. Later sections keep the original evidence, items still being refined, and the adaptation matrix.
 
-## 已完成并验证
+## Completed and Verified
 
-- 全局导航依次为 Servers、Scripts、Tasks、Backups、Diagnostics、Configurations，Settings 在底部。单机文件、终端、服务、软件、资源和日志留在服务器工作区。
-- 服务器支持独立的环境及最多 16 个标签，本地配置保存，空字段兼容旧格式；服务器搜索及共享目标搜索包含分类，批量任务和当前文件对比可组合完整值环境／标签筛选。仅修改分类保持当前 SSH、传输及浏览位置，已审核目标不随标签重新匹配，不改变主机信任或策略范围。
-- Servers 内提供本地记录总览，展示诊断的磁盘／inode、故障服务、问题及采集时间，汇总所有已分配策略的当前备份确认；区分过期、未确认、缺失和时间异常。支持标签筛选、跨页选择及审核后批量诊断，保留原工作区，不新增后台探测；实时健康、备份 RPO 或持续告警仍需服务器工具独立提供。
-- 全局官方脚本／自定义脚本库、现有命令库复用、新建／编辑／删除／复制，以及类型校验、默认值和明确允许字段的本地参数预设。预设按脚本和来源隔离，变更后失效，分享不含预设值。
-- 脚本支持星标及统一收藏列表，按来源区分官方与个人脚本，使用当前定义、支持搜索和正常多目标审核。编辑／重命名保留，复制不继承，个人删除不影响同标识官方引用；收藏随客户端配置备份，不随脚本分享包传播。
-- 统一任务目标表单支持多词搜索、分组／未分组筛选、可见目标批量选择及隐藏选择复核；保留筛选期间的内存凭据，取消选择清除对应凭据，选择及预检查双重核对信任、作用范围、32 台上限与重复端点。
-- 独立 SSH 连接上的多服务器预检查、APT 精确包及模拟计划、提交并发限制、提交确认、停止尚未开始的提交。
-- 服务器端 systemd 任务、原用户或 root 工作负载、远程日志和退出结果落盘。
-- 持久批次历史、客户端重启后结果未知、按原主机身份重新连接查询，不重复提交。
-- Windows 任务历史替换可等待最多 250ms 的短暂读取占用；持续占用仍保留旧文件和提交保护，不重复远程工作。
-- 最近批次可选择多个原目标一次查询，查询并发为 1–8；核对原地址、账户和当前信任指纹，按目标保留状态及失败。凭据仅用于本次读取，取消或取消选择时清除；不重复执行任务，不启动持续监视，查询结果不改变用户当前页面。
-- 最近任务标注当前快照的客户端接收时间，失败和重启保留原时间，旧历史明确标注未记录；该时间不证明任务完成，也不新增心跳写盘或持续监视。
-- 已取消或明确未提交的目标不会因预检查保存了目录而发出结果查询；单目标、批次及请求复用同一提交边界。不确定的排队／提交历史在重启后保留未知并允许核验，不自动重放。
-- 侧栏、任务准备、服务器选择及更新通知统一清理离开页面的临时访问数据；从备份浏览进入任务审核后的执行使用冻结请求，不再依赖保留旧页面凭据。
-- 已通过 Rust 检查／单元测试、真实 WebView 流程、原导航回归和真实 WSL systemd 生命周期验证；详见 validation.md。
+- Global navigation is, in order, Servers, Scripts, Tasks, Backups, Diagnostics, Configurations, with Settings at the bottom. Single-machine files, terminal, services, software, resources, and logs stay in the server workspace.
+- Servers support independent environments and up to 16 labels, saved in local configuration, with empty fields compatible with the old format; server search and shared target search include categories, and batch tasks and current-file comparison can combine complete-value environment / label filters. Changing only the category keeps the current SSH, transfer, and browsing position; reviewed targets are not re-matched by label, and host trust and policy scope are unchanged.
+- Servers provides a local record overview, showing the diagnosed disk / inode, failed services, issues, and collection time, and summarizing the current backup confirmation of all assigned policies; it distinguishes expired, unconfirmed, missing, and time-anomalous. It supports label filtering, cross-page selection, and batch diagnostics after review, keeping the original workspace and adding no background probing; real-time health, backup RPO, or continuous alerting still need to be provided independently by server-side tools.
+- A global official script / custom script library, reuse of the existing command library, create / edit / delete / copy, and local parameter presets with type validation, defaults, and explicitly allowed fields. Presets are isolated by script and source, invalidated after changes, and sharing does not include preset values.
+- Scripts support stars and a unified favorites list, distinguishing official and personal scripts by source, using current definitions, supporting search and normal multi-target review. Edit / rename are kept, copies do not inherit, and deleting a personal script does not affect official references with the same identifier; favorites are backed up with the client configuration and not propagated in script sharing packages.
+- The unified task target form supports multi-word search, group / ungrouped filtering, batch selection of visible targets, and review of hidden selections; in-memory credentials are kept during filtering and deselecting clears the corresponding credentials; selection and pre-check double-check trust, scope of effect, the 32-server limit, and duplicate endpoints.
+- Multi-server pre-check on independent SSH connections, APT exact-package and simulated plans, submission concurrency limits, submission confirmation, and stopping submissions that have not yet started.
+- Server-side systemd tasks, original-user or root workloads, with remote logs and exit results written to disk.
+- Persistent batch history, results unknown after client restart, reconnecting by original host identity to query, with no duplicate submission.
+- Windows task history replacement can wait up to 250ms for a brief read lock; sustained locking still keeps the old file and the submission protection, without repeating remote work.
+- Recent batches can select multiple original targets for a single query, with query concurrency of 1–8; the original address, account, and current trust fingerprint are verified, and status and failures are kept per target. Credentials are used only for this read and cleared on cancel or deselect; tasks are not re-executed, no continuous watching is started, and query results do not change the user's current page.
+- Recent tasks are annotated with the client receipt time of the current snapshot; failures and restarts keep the original time, and old history is explicitly labeled as not recorded; this time does not prove task completion, and no heartbeat disk writes or continuous watching are added.
+- Targets that were canceled or explicitly not submitted do not issue a result query just because a pre-check saved a directory; single targets, batches, and requests reuse the same submission boundary. Uncertain queued / submitted history stays unknown after restart and allows verification, without automatic replay.
+- Sidebar, task preparation, server selection, and update notifications uniformly clear temporary access data upon leaving the page; execution after entering task review from backup browsing uses a frozen request and no longer depends on keeping old-page credentials.
+- Passed Rust checks / unit tests, real WebView flows, original navigation regression, and real WSL systemd lifecycle verification; see validation.md for details.
 
-- 全局备份策略、手动备份、初始化、完整性检查、带服务器标签的快照列表、恢复到新目录并校验、保留策略预览与执行。仓库密码只引用服务器文件；不部署本地常驻调度。
-- 快照文件已支持按需分页浏览、路径导航及跨目录选择恢复；选中路径按字面处理，预检查和执行双重核验后恢复到新目录，确认记录保留精确范围与来源。浏览无需 SFTP，关闭／导航清除凭据和私有详情，不增加常驻或定时调度。
-- 使用真实 restic 与 systemd 验证目录备份、中文数据恢复、拒绝覆盖与符号链接绕过、完整性检查和按来源保留快照。
+- Global backup policies, manual backup, initialization, integrity checks, snapshot lists with server labels, restore to a new directory with verification, and retention policy preview and execution. The repository password only references a server file; no local resident scheduler is deployed.
+- Snapshot files now support on-demand paged browsing, path navigation, and cross-directory selective restore; selected paths are handled literally, pre-check and execution double-verify before restoring to a new directory, and the confirmation record keeps the exact scope and source. Browsing does not need SFTP, closing / navigating clears credentials and private details, and no resident or scheduled dispatch is added.
+- Verified with real restic and systemd: directory backup, Chinese data restore, refusal to overwrite and symbolic link bypass, integrity checks, and retaining snapshots by source.
 
-- PostgreSQL 自定义归档与新库恢复、MySQL/MariaDB 事务一致性 SQL 导出；认证仅引用服务器文件，失败导出不创建快照。
-- 独立持久的备份／完整性检查／文件恢复／数据库恢复确认记录，保留快照、仓库、恢复目标、服务器身份和策略版本；后续失败不抹除成功记录。
-- PostgreSQL、MySQL 兼容客户端及 Python 3 的官方安装模板，官方模板共 11 个。
-- 参数化命令从单机入口复用全局参数表单；官方模板可按当前界面语言搜索。
-- 数据库阶段通过 96 项 Rust 单元测试、48 组界面回归及真实 PostgreSQL／MariaDB／restic／systemd 集成检查，验证范围和未覆盖项见 validation.md。
+- PostgreSQL custom archives with restore to a new database, MySQL/MariaDB transactionally consistent SQL export; authentication only references server files, and a failed export creates no snapshot.
+- Independent persistent confirmation records for backup / integrity check / file restore / database restore, keeping the snapshot, repository, restore target, server identity, and policy version; later failures do not erase success records.
+- Official install templates for PostgreSQL, MySQL-compatible clients, and Python 3; there are 11 official templates in total.
+- Parameterized commands reuse the global parameter form from the single-machine entry; official templates can be searched by the current UI language.
+- The database stage passed 96 Rust unit tests, 48 UI regression groups, and real PostgreSQL / MariaDB / restic / systemd integration checks; verification scope and uncovered items are in validation.md.
 
-- 单机资源页增加连接期间 CPU／内存／网络曲线，可选 1／5／15 分钟、暂停、清除及鼠标／键盘读取样本。缺失或失败显示间断，历史仅存本次连接内存；离开页不继续发采样请求，连接变化时清空，不增加桌面常驻依赖。
+- The single-machine resource page adds during-connection CPU / memory / network curves, with 1 / 5 / 15 minutes selectable, pause, clear, and mouse / keyboard sample reading. Missing or failed samples are shown as gaps, history lives only in memory for this connection; leaving the page no longer sends sampling requests, it is cleared on connection change, and no resident desktop dependency is added.
 
-- 跨服务器按需诊断：磁盘／inode 阈值、失败服务、预期 TCP 监听、本地 PEM 到期、Nginx／OpenSSH 默认或指定文件校验，汇总问题、无法判断项及处理建议。
-- 已增加从所选服务器发起的直接 TLS 核验：独立地址／端口和验证名称、DNS SNI、IP SAN、服务器 OpenSSL CA 信任链、有效期及到期阈值。原端点与检查范围保存在服务器记录，重启后查询、总览和离线报告均可复用；不等同于 HTTP 健康、所有负载均衡节点或吊销检查，域名台账及续期仍待单独设计。
-- 按需诊断支持服务器系统名称解析和可选必需 IP 地址，保留主机名末尾点号、明确来源视角及预期范围；解析失败、超时和超限保留无法判断，任务独立保存。DNS、hosts 与缓存不混称为单独 DNS 服务器结论，不自动修改解析配置。
-- 磁盘／inode 发现可按需排查已删除但仍被进程打开的普通文件；独立服务器记录保留入口。按设备／inode 去重，展示已分配块、逻辑大小及最多八个持有者；权限与有界扫描的遗漏明确保留。独立短连接可取消，不读取正文、不截断文件、不终止进程，不把观察大小当作可释放空间。
-- 诊断保存检查范围和参数，重启后查询原任务；提供缺失工具安装、目录统计及原服务器工作区入口，不自动清理、重启、重载或续期。
-- 诊断阶段通过 99 项 Rust 单元测试、65 组界面回归和真实 Linux／Nginx／systemd 集成检查；OpenSSH 及不同发行版矩阵仍待继续验收。
+- Cross-server on-demand diagnostics: disk / inode thresholds, failed services, expected TCP listeners, local PEM expiry, Nginx / OpenSSH default or specified file validation, summarizing issues, undeterminable items, and handling suggestions.
+- Direct TLS verification initiated from the selected server has been added: independent address / port and verification name, DNS SNI, IP SAN, the server's OpenSSL CA trust chain, validity period, and expiry threshold. The original endpoint and check scope are saved in the server record, reusable after restart for queries, overview, and offline reports; it is not equivalent to HTTP health, all load balancer nodes, or revocation checks, and domain ledgers and renewal still await separate design.
+- On-demand diagnostics support the server's system name resolution and optional required IP addresses, keeping the trailing dot of host names, an explicit source perspective, and expected scope; resolution failures, timeouts, and overruns remain undeterminable, and tasks are saved independently. DNS, hosts, and cache are not conflated as a standalone DNS server conclusion, and resolution configuration is not modified automatically.
+- Disk / inode findings can investigate on demand ordinary files that are deleted but still held open by processes; independent server records keep the entry point. Deduplicated by device / inode, showing allocated blocks, logical size, and up to eight holders; omissions from permissions and bounded scans are explicitly kept. Independent short connections are cancelable, do not read content, do not truncate files, do not terminate processes, and do not treat observed size as reclaimable space.
+- Diagnostics save the check scope and parameters, and query the original task after restart; entries are provided for missing tool installation, directory statistics, and the original server workspace, with no automatic cleanup, restart, reload, or renewal.
+- The diagnostics stage passed 99 Rust unit tests, 65 UI regression groups, and real Linux / Nginx / systemd integration checks; the OpenSSH and distribution matrix still awaits further acceptance.
 
-- 全局配置中心支持多服务器当前文件对比：独立短连接读取同一路径、选择基准、区分原始字节内容与属主／权限差异；失败或停止的旧快照不参与新对比。完整且未隐藏的基准可复制到空发布草稿，再走独立审核。只读查询不依赖桌面常驻，也不需要 SFTP／systemd。发布草稿已支持正文参数、默认值及逐服务器覆盖，按目标冻结候选摘要，重启后恢复使用各自记录；多路径及多文件模板仍属后续范围。
-- 配置草稿支持明确丢弃及升级保护：正文、默认值、参数模式或非默认设置仍在内存时，手动／自动重启安装均等待，更新页可返回草稿；丢弃确认只清除本地草稿，不影响已提交服务器任务和版本。
-- 全局配置发布：逐服务器差异、私有候选、原始版本备份、原生／自定义校验、原子替换、重载、有限时的健康检查和失败恢复。完整 Nginx 配置内置适配，其他应用需要明确的自定义命令。
-- 服务器保存执行器、候选、原始文件、阶段和私有日志；配置正文和差异不进入本地任务历史。客户端关闭后已提交的健康检查和恢复继续运行。
-- 从服务器记录恢复旧版本时重新生成差异并备份当前状态，支持后来手工修改或已删除的目标；文件恢复与服务恢复分别报告。当前范围为单个文件，不覆盖引用文件树及任意命令副作用。
-- 已提交任务不再占用整段运行期间的桌面调度名额；配置发布观察到失败后停止尚未开始的提交，已接收目标各自完成或恢复，不承诺跨服务器原子发布。
-- 配置阶段通过 100 项 Rust 单元测试、86 组界面回归及真实 Nginx／systemd 文件发布恢复检查，具体范围和待验收项见 [验证记录](validation.md)。
+- The global configuration center supports current-file comparison across multiple servers: independent short connections read the same path, a baseline is chosen, and raw byte content is distinguished from owner / permission differences; old snapshots that failed or were stopped do not participate in a new comparison. A complete and unhidden baseline can be copied into an empty release draft and then goes through independent review. Read-only queries do not depend on desktop residence and need neither SFTP nor systemd. Release drafts now support body parameters, defaults, and per-server overrides, freeze candidate digests per target, and restore the respective records for use after restart; multi-path and multi-file templates remain future scope.
+- Configuration drafts support explicit discard and upgrade protection: while the body, defaults, parameter schema, or non-default settings are still in memory, manual / automatic restart installation both wait, and the update page can return to the draft; discard confirmation only clears the local draft and does not affect submitted server tasks and versions.
+- Global configuration release: per-server differences, private candidates, original version backup, native / custom validation, atomic replacement, reload, health checks when time-limited, and failure recovery. A complete Nginx configuration has a built-in adapter; other applications need an explicit custom command.
+- The server stores the executor, candidates, original files, stages, and private logs; configuration bodies and differences do not enter local task history. After the client closes, submitted health checks and recovery continue to run.
+- Restoring an old version from a server record regenerates the difference and backs up the current state, supporting targets later modified manually or deleted; file restore and service restore are reported separately. The current scope is a single file, not covering referenced file trees and arbitrary command side effects.
+- Submitted tasks no longer occupy a desktop scheduling slot for the whole run; after a configuration release observes a failure it stops submissions that have not started, accepted targets each finish or recover, and cross-server atomic release is not promised.
+- The configuration stage passed 100 Rust unit tests, 86 UI regression groups, and real Nginx / systemd file release recovery checks; specific scope and items awaiting acceptance are in the [validation record](validation.md).
 
-- 全局变更任务新增服务器操作锁：预检查核验，实际执行再次加锁，跨客户端重启、实例及 SSH 账户拦截重叠执行；按需诊断可并行。锁由服务器进程持有，不需要桌面清理或额外常驻执行器。
-- 操作锁阶段通过 100 项 Rust 单元测试、95 组界面回归，以及真实 systemd 跨用户冲突、任务结束／强制终止释放、restic、数据库和诊断集成验证。保护范围不含旧执行器任务及原单机软件／命令路径。
+- Global change tasks add a server operation lock: pre-check verifies, actual execution locks again, blocking overlapping execution across client restarts, instances, and SSH accounts; on-demand diagnostics can run in parallel. The lock is held by a server process and needs no desktop cleanup or extra resident executor.
+- The operation lock stage passed 100 Rust unit tests, 95 UI regression groups, and real systemd cross-user conflict, release on task end / forced termination, restic, database, and diagnostics integration verification. The protection scope does not include old-executor tasks and the original single-machine software / command paths.
 
-- Software／Operations 的安装、索引更新、服务变更和全部保存命令已统一迁入服务器任务与冲突锁；入口预选当前服务器，可扩展多目标。移除旧工作区直接执行通道，只读查询继续按需运行。
-- 入口统一阶段通过 97 项单元测试、2 项真实回环只读 worker 测试、118 组界面检查及真实 systemd 私有服务的类型化启停／重启验证。旧执行器已提交的存量任务仍需单独核验。
+- Install, index update, service change, and all saved commands in Software / Operations have been unified into server tasks and conflict locks; the entry preselects the current server and can be extended to multiple targets. The old direct workspace execution channel is removed, and read-only queries continue to run on demand.
+- The entry unification stage passed 97 unit tests, 2 real loopback read-only worker tests, 118 UI check groups, and real systemd private-service typed start / stop / restart verification. Existing tasks submitted by the old executor still need separate verification.
 
-- 综合桌面回归已适配当前导航、分组树和服务器任务流程；基础模式 18 组、扩展模式 27 组均通过（扩展包含基础范围），保留键盘、原生剪贴板、真实 SFTP 数据、取消保护与跨进程分栏检查，并复验 RSA 信任兼容及隔离运行时。
+- The comprehensive desktop regression has been adapted to the current navigation, group tree, and server task flow; basic mode 18 groups and extended mode 27 groups all passed (extended includes the basic scope), keeping keyboard, native clipboard, real SFTP data, cancellation protection, and cross-process split checks, and re-verifying RSA trust compatibility and the isolated runtime.
 
-- 任务中心可按多个 SSH 账户浏览服务器记录、每页 100 条及有界日志；本地批次被淘汰或客户端重启后仍可找回，新任务保存安全元数据并兼容旧记录。查询独立于工作区，不需要 SFTP 或 sudo；只按需读取，不重复提交，也不补写备份成功确认。
-- 服务状态优先于旧结果，不完整响应保留旧快照；服务管理器不可用仍可读取日志，结果保持未知。直接链接目录、符号／硬链接文件及无效元数据受到检查；账户任务可跨页选择并独立审核批量停止，容量、预览及独立审核清理见下文。
+- The task center can browse server records across multiple SSH accounts, 100 per page, with bounded logs; local batches evicted or after client restart can still be found, and new tasks store safe metadata and remain compatible with old records. Queries are independent of the workspace, need neither SFTP nor sudo; they are read only on demand, not resubmitted, and do not backfill backup success confirmations.
+- Service status takes precedence over old results, and incomplete responses keep the old snapshot; when the service manager is unavailable, logs can still be read and the result stays unknown. Directly linked directories, symbolic / hard link files, and invalid metadata are checked; account tasks can be selected across pages and have batch stop reviewed independently; capacity, preview, and independent cleanup review are described below.
 
-- 配置中心可跨服务器浏览 root 私有恢复记录、当前与原始文件的差异、已保存阶段及私有日志，并提供记录目录块占用摘要；不能完整计量的内容明确标注。浏览不需要 SFTP，不执行保存的命令，也不补写本地成功确认。
-- 原本地发布批次淘汰后，仍可为原服务器重新审核恢复；活动、停止中或状态不明的源任务，以及无法验证的备份不得恢复。普通日志及配置详情刷新失败保留旧快照，配置重新核验成功前禁用恢复。
+- The configuration center can browse root-private recovery records across servers, the differences between current and original files, saved stages, and private logs, and provides a block usage summary of the record directory; content that cannot be fully measured is explicitly labeled. Browsing needs no SFTP, does not execute saved commands, and does not backfill local success confirmations.
+- After the original local release batch is evicted, recovery can still be re-reviewed for the original server; active, stopping, or status-unknown source tasks, and backups that cannot be verified, must not be restored. Refresh failures of ordinary logs and configuration details keep the old snapshot, and recovery is disabled until configuration re-verification succeeds.
 
-- 全局记录存储已提供账户任务及配置目录占用、逻辑字节、保留参数与最多 100 个跨页选中记录的精确清理预览。活动、未知、被引用、最新原始备份及不安全结构受保护；无法完整核验引用时保护所有候选。只读预览不删除文件、截断日志、停止服务或创建本地任务历史。
+- Global record storage now provides account task and configuration directory usage, logical bytes, retention parameters, and an exact cleanup preview of up to 100 cross-page selected records. Active, unknown, referenced, the latest original backup, and unsafe structures are protected; when references cannot be fully verified, all candidates are protected. The read-only preview does not delete files, truncate logs, stop services, or create local task history.
 
-- 预览候选可进入独立的多服务器清理审核，固定原身份并重新认证，由服务器冻结计划、重新核验并逐文件清理；操作锁、配置登记锁和路径锁协调恢复来源。中断时保留私有暂存区和逐项报告，不自动重试，不依赖客户端常驻，也不承诺通用撤销或服务器重启恢复。
+- Preview candidates can enter an independent multi-server cleanup review, which fixes the original identity and re-authenticates; the server freezes the plan, re-verifies, and cleans file by file; the operation lock, configuration registration lock, and path lock coordinate recovery sources. On interruption the private staging area and per-item report are kept, with no automatic retry, no dependence on client residence, and no promise of general undo or server reboot recovery.
 
-- 全局清理报告可跨服务器分页查看保存阶段、实际服务状态及原位置／暂存文件元数据；本地批次丢失后仍可核查。新任务保存移动前目录身份，旧残留不虚构证明；读取失败保留快照，导航和忘记操作清除私有详情与凭据，不运行冻结程序或续跑任务。
+- Global cleanup reports can be viewed in pages across servers, showing saved stages, actual service status, and original location / staging file metadata; they can still be checked after the local batch is lost. New tasks save the directory identity before moving, and old leftovers are not given fabricated proof; read failures keep the snapshot, navigation and forget operations clear private details and credentials, and frozen programs are not run and tasks are not resumed.
 
-- 已停止且可证明的残留可独立审核并提交服务器私有导出，源文件保留；选择完成导出后，另行审核并完整校验导出字节与元数据，再移除源暂存文件。中断后保留余项，新任务可重新核验后处理；不恢复已删除数据、业务原路径或原权限，不自动续跑。两类任务均支持多服务器且不依赖客户端常驻。
+- Leftovers that are stopped and provable can be independently reviewed and submitted for a server-private export, with the source files kept; after choosing the completed export, the exported bytes and metadata are separately reviewed and fully verified, and then the source staging files are removed. After interruption the remaining items are kept, and a new task can re-verify and process them; deleted data, business original paths, or original permissions are not restored, and there is no automatic resumption. Both kinds of tasks support multiple servers and do not depend on client residence.
 
-- 已完成且停止的导出可从关联报告或独立导出库存下载为 ZIP，包含数据、原始元数据及审计依据，不要求 SFTP，也不依赖原暂存区仍存在。传输核对字节及最终回执后才发布本地文件；取消或客户端关闭保留服务器副本，不自动重试，不覆盖本地同名文件。
+- Completed and stopped exports can be downloaded as ZIP from the associated report or the independent export inventory, containing data, original metadata, and audit basis, requiring no SFTP and not depending on the original staging area still existing. The local file is published only after the transfer verifies bytes and the final receipt; cancel or client close keeps the server copy, with no automatic retry and no overwriting of a local file of the same name.
 
-- 账户任务支持跨服务器、跨页选择最多 100 个活动任务，重新认证并只读核验原账户、记录、systemd 调用及 cgroup 身份，再显式提交已通过核验的范围。停止批次独立于普通运行队列，不被目标持有的运维锁阻塞；未提交目标可取消，已接收控制任务由服务器继续完成。
-- 停止请求不等于停止完成：服务器确认原进程和整个原 cgroup 均已退出后逐项报告，身份变化、拒绝或无法确认单独保留；同名替代运行不沿用旧计划。结果可从最近批次或独立服务器记录查询，缺失或不匹配报告不因退出 0 而成功；说明置于 `?`，保留部分变更风险提示。
+- Account tasks support selecting up to 100 active tasks across servers and pages, re-authenticating and read-only verifying the original account, record, systemd invocation, and cgroup identity, then explicitly submitting the verified scope. Stop batches are independent of the normal run queue and not blocked by operation locks held by the target; unsubmitted targets can be canceled, and accepted control tasks are completed by the server.
+- A stop request is not the same as stop completion: after the server confirms that the original process and the whole original cgroup have exited, it reports item by item; identity changes, refusals, or unconfirmed cases are kept separately; a same-name replacement run does not reuse the old plan. Results can be queried from recent batches or independent server records; missing or mismatched reports do not succeed because of exit 0; explanations are placed in `?`, keeping the partial-change risk notice.
 
-- 诊断结果可从最近批次或独立服务器任务日志导出离线 HTML。先固定保存快照、选择服务器并预览，默认排除检查明细及全部执行脚本；未知、范围缺失或不匹配不会成为已核验结论，保存不覆盖已有文件，不产生服务器请求。
-- 新采集器保存系统、内核／架构及相关工具的实际版本输出，旧报告明确显示未记录；界面置于 `?`，分享报告一并保留采样、接收及导出时间。支持中文与英文，HTML 不含脚本或外部资源。
+- Diagnostic results can be exported as offline HTML from recent batches or independent server task logs. The saved snapshot is fixed first, a server is selected, and a preview is shown; by default check details and all execution scripts are excluded; unknown, missing scope, or mismatched items do not become verified conclusions, saving does not overwrite existing files, and no server request is made.
+- The new collector saves the actual version output of the system, kernel / architecture, and related tools; old reports explicitly show not recorded; the UI places this in `?`, and shared reports keep the sampling, receipt, and export times together. Chinese and English are supported, and the HTML contains no scripts or external resources.
 
-- 故障服务诊断可直接打开独立日志弹窗，从已保存的完整报告提取服务名，按诊断采样前后各 15 分钟或最近时段有限读取。原工作区保持连接，管理员读取需明确选择；说明收在 `?`。支持独立服务器记录，不依赖本地历史或客户端常驻。
-- TCP 端口发现及独立记录可按需查看当前网络命名空间的监听地址、可见 PID 与 cgroup 服务线索；预填原端口，独立连接和可选管理员读取，核对 PID 起始时间／描述符并标记覆盖限制。无进程明细不判为空闲，cgroup 不替代服务状态；失败保留原快照，不自动停止进程或变更服务。
+- Failed-service diagnostics can directly open an independent log popup, extracting the service name from the saved complete report and reading in a bounded way 15 minutes before and after the diagnostic sampling, or the most recent period. The original workspace stays connected, and administrator reads require explicit choice; explanations are collected in `?`. Independent server records are supported, not depending on local history or client residence.
+- TCP port discovery and independent records can view on demand the listening addresses of the current network namespace, visible PIDs, and cgroup service clues; the original port is prefilled, with an independent connection and optional administrator read, verifying PID start time / descriptors and marking coverage limits. Absence of process details is not judged as idle, cgroup does not replace service status; failures keep the original snapshot, and processes are not stopped nor services changed automatically.
 
-## 继续完善
+## Further Refinement
 
-客户端自身配置已提供手动备份及审核恢复：保存服务器、分类、脚本、允许记忆的参数预设、备份策略／确认和偏好，文件内容与会话凭据另管。恢复保留本机信任及原配置字节，可修复损坏的启动配置；任务历史和发布草稿独立保留。入口位于设置常规页，不增加全局导航或后台调度；补充说明收进 `?`。
+The client's own configuration already provides manual backup and reviewed restore: it saves servers, categories, scripts, parameter presets allowed to be remembered, backup policies / confirmations, and preferences, while file contents and session credentials are managed separately. Restore keeps local trust and the original configuration bytes, and can repair a corrupted startup configuration; task history and release drafts are retained independently. The entry is on the Settings General page, adding no global navigation or background scheduling; supplementary explanations are collected in `?`.
 
-安装模板已增加系统／架构及已有软件包预检查、明确的缺失安装／升级策略、逐目标变更摘要、dpkg 前置守卫、运行时环境重核对、逐包安装状态与模板专用检查。结果保存在服务器原日志，可从本地任务或独立服务器记录查询；安装、程序检查及服务状态分别展示。不完整报告保留未知，安装失败不自动回滚或重试。后续仍需扩展真实发行版、架构及软件版本矩阵，继续验收更多依赖、APT 配置及升级场景。
+Install templates have added system / architecture and existing-package pre-checks, explicit missing-install / upgrade policies, per-target change summaries, dpkg precondition guards, runtime environment re-verification, per-package install status, and template-specific checks. Results are saved in the server's original log and can be queried from local tasks or independent server records; installation, program checks, and service status are shown separately. Incomplete reports stay unknown, and failed installs are not automatically rolled back or retried. Later work still needs to extend the real distribution, architecture, and software version matrix, and continue to accept more dependency, APT configuration, and upgrade scenarios.
 
-优先级表示后续实施顺序，不将下表全部内容作为本次已完成功能。
+Priority indicates the later implementation order; not everything in the table below is treated as a feature completed this round.
 
-| 优先级 | 增强方向与实际问题 | 建议方案与验收点 |
+| Priority | Enhancement direction and actual problem | Suggested approach and acceptance points |
 | --- | --- | --- |
-| P0 | 任务核验与重叠操作：结果未知仍需确认实际状态 | 新任务及原软件／运维入口已使用服务器操作锁；演练提交前保存公开请求，缺失最终报告也能从独立记录找回目标和验收条件。最近任务已在读取前后核对服务状态／调用身份，与独立账户记录共用退出字节及状态判定；运行／停止、冲突或状态不可用不再因保存的 0 提前成功。新退出回执已绑定任务编号及 systemd 运行实例，最近查询和独立服务器记录均核对前后状态；新查询将旧数字结果保留为可读、未确认，清理继续保护其证据。继续完善更多阶段证明及按资源识别冲突，锁空闲或请求存在不能替代结果确认 |
-| P0 | 偶发页面切换／点击未生效 | 语言切换后的点击丢失已定位：原根节点按语言整体重建，已发送的旧按钮事件被正确拒绝；现改为文本原位更新并保持导航身份。运维与配置恢复中早先意外进入备份页或配置页的情况仍需核对；已有输入／IPC／Rust 跟踪曾捕获实际配置按钮点击，不能用本次修复解释全部旧现象。保留证据并串行复验，不强制跳页或自动重试点击 |
-| P0 | 记录保留与恢复依据：本地最近十批不能代表全部远程工作 | 已支持账户任务及 root 配置浏览、占用、精确预览、服务器清理、私有报告核查，以及分别审核的残留导出和核验移除；审计／导出记录自身可查看容量和保留预览，未被引用且完整停止的清理审计可另行审核后由服务器清理，结果独立保留。审计清理详情可独立核对逐文件确认、待确认项、原位置及暂存残留；完成导出支持从库存独立核验后下载 ZIP，包含数据及元数据，服务器副本保留。导出副本及审计清理依据仍受保护；继续完善它们的保留、来源指针协调和明确范围的人工恢复。未知或部分执行先核验，不递归清空目录 |
-| P1 | 脚本实用性：同一安装在不同发行版结果不同 | 已有目标筛选、环境／已有包预检查、模板版本、逐项安装核验，以及可编辑分享副本、脚本专用的审核导入导出、参数类型及本地预设；已有默认保护、升级审核和实际 dpkg 动作核验；继续补齐真实版本／架构及 APT 配置矩阵；其他包管理器单独适配验收 |
-| P1 | 备份可用性：有快照但不知道能否恢复 | 已支持快照文件浏览、选定恢复、目录／PostgreSQL 新目标恢复、带明确文件／表条件的恢复演练，以及来源离线或配置删除时通过独立访问端向策略外目标恢复；继续完善未知来源发现、环境准备、SFTP／S3、Oracle MySQL 与授权矩阵。仓库回收先做空间与删除预览，区分备份成功、仓库检查成功、恢复验证成功 |
-| P1 | 配置恢复体验：旧版本与真实生效状态难以核对 | 已可浏览恢复记录、当前差异及保存的校验／健康条件，并重新审核恢复；已通过 Ubuntu 24.04 amd64 的真实 OpenSSH／SFTP＋密码 sudo 单文件发布、断开后完成、版本恢复、健康失败回退和过期预览拒绝；继续补齐其他发行版／架构、SSH 认证及 Nginx 内置适配的矩阵。多文件发布需要单独设计，不能直接套用单文件承诺 |
-| P2 | 排障效率：多个服务器日志和结论分散 | 已支持同次服务器任务检查多份证书及 Nginx／OpenSSH 配置，逐项绑定保存路径，并通过真实 OpenSSH 校验；已提供离线 HTML 报告、捕获时间、未知结果标识及相关工具版本；最近批次与无本地历史的服务器日志均可导出，新任务把原检查清单保存在服务器；旧记录未保存的范围明确保留未核验。已可从故障服务发现打开原服务器对应 journal，以诊断采样前后时段或当前时段按需读取；独立短连接保留现有工作区，未知采集明确标记，不完整或范围不符的报告不提供入口。未知项保留原因，不自动执行建议 |
+| P0 | Task verification and overlapping operations: unknown results still need the actual state confirmed | New tasks and the original software / operations entries already use the server operation lock; drills save the public request before submission, so even without a final report the target and acceptance conditions can be recovered from independent records. Recent tasks already check service state / invocation identity before and after reading, and share the exit byte and state judgment with independent account records; running / stopping, conflicting, or state-unavailable cases no longer succeed early because of a saved 0. New exit receipts are bound to the task number and the systemd run instance, and both recent queries and independent server records check state before and after; new queries keep old numeric results as readable but unconfirmed, and cleanup continues to protect their evidence. Continue to refine more stage proofs and resource-based conflict identification; an idle lock or an existing request cannot replace result confirmation |
+| P0 | Occasional page switch / click not taking effect | The click loss after language switch has been located: the original root node was rebuilt wholesale per language, and already-sent old button events were correctly rejected; it is now changed to in-place text updates keeping navigation identity. The earlier cases of unexpectedly landing on the backup page or configuration page during operations and configuration restore still need to be checked; input / IPC / Rust tracing once captured an actual configuration button click, so this fix cannot explain all old phenomena. Keep the evidence and re-verify serially, without forcing page jumps or automatically retrying clicks |
+| P0 | Record retention and recovery basis: the local latest ten batches cannot represent all remote work | Supported: account tasks and root configuration browsing, usage, exact preview, server cleanup, private report checking, as well as separately reviewed leftover export and verified removal; the audit / export records themselves can show capacity and retention preview, and cleanup audits that are unreferenced and completely stopped can be separately reviewed and then cleaned by the server, with results kept independently. Audit cleanup details can independently check per-file confirmation, pending items, original locations, and staging leftovers; completed exports support independent verification from the inventory and then download as ZIP, containing data and metadata, with the server copy kept. Export copies and audit cleanup basis are still protected; continue to refine their retention, source pointer coordination, and manual recovery with explicit scope. Unknown or partial execution is verified first, and directories are not emptied recursively |
+| P1 | Script usefulness: the same install gives different results on different distributions | Already available: target filtering, environment / existing-package pre-checks, template versions, per-item install verification, as well as editable shared copies, script-specific reviewed import and export, parameter types, and local presets; existing-default protection, upgrade review, and actual dpkg action verification; continue to fill in the real version / architecture and APT configuration matrix; other package managers are adapted and accepted separately |
+| P1 | Backup usability: there are snapshots but it is unknown whether they can be restored | Supported: snapshot file browsing, selective restore, directory / PostgreSQL restore to a new target, restore drills with explicit file / table conditions, and restore to targets outside the policy through an independent access endpoint when the source is offline or the configuration is deleted; continue to refine unknown-source discovery, environment preparation, SFTP / S3, Oracle MySQL, and the authorization matrix. Repository reclamation starts with space and deletion previews, distinguishing backup success, repository check success, and restore verification success |
+| P1 | Configuration restore experience: old versions and real effective state are hard to verify | Can already browse recovery records, current differences, and saved validation / health conditions, and re-review the restore; passed real OpenSSH / SFTP + password sudo single-file release on Ubuntu 24.04 amd64, completion after disconnect, version restore, rollback on health failure, and rejection of expired previews; continue to fill in the matrix of other distributions / architectures, SSH authentication, and the Nginx built-in adapter. Multi-file release needs separate design and cannot directly reuse the single-file promise |
+| P2 | Troubleshooting efficiency: logs and conclusions scattered across multiple servers | Supported: checking multiple certificates and Nginx / OpenSSH configurations in the same server task, binding the saved path item by item, and validating through real OpenSSH; offline HTML reports, capture times, unknown-result markers, and related tool versions are provided; recent batches and server logs without local history can both be exported, and new tasks save the original check list on the server; scope not saved in old records is explicitly kept unverified. The corresponding journal of the original server can be opened from failed-service findings, read on demand for the period before and after the diagnostic sampling or the current period; independent short connections keep the existing workspace, unknown collections are explicitly marked, and incomplete or out-of-scope reports offer no entry. Unknown items keep their reason, and suggestions are not executed automatically |
 
-## 常见运维场景与便捷操作
+## Common Operations Scenarios and Convenience Actions
 
-下表为具体增强方向，沿用“选择目标 → 预检查 → 审核计划 → 服务器执行 → 查询结果”的流程，避免堆放没有结果核验的命令按钮。
+The table below lists concrete enhancement directions, following the flow "select targets → pre-check → review plan → server executes → query result", avoiding piles of command buttons without result verification.
 
-| 场景 | 便捷操作 | 必须具备的结果与限制 |
+| Scenario | Convenience action | Required results and limits |
 | --- | --- | --- |
-| 新服务器初始化 | 选择经过适配的工具安装模板，填写版本、目录和服务参数，批量预检查 | 显示包变更、配置影响和权限；分别检查安装完成、服务状态与应用健康。保留现有数据，升级与全新安装分别处理 |
-| 磁盘或 inode 用尽 | 已可诊断后统计目录及排查已删除文件占用；继续完善日志／容器空间和清理候选 | 已删除文件按设备／inode 去重，显示可见持有者及读取限制；不自动终止进程或将观察块数视为可释放空间。清理先核对精确对象，不默认删除数据库目录、容器卷或未核对的备份，也不启动周期清理 |
-| 服务启动失败 | 已提供故障服务日志、配置校验及 TCP 监听／进程排查，继续关联近期变更 | 服务线索与实际状态分开，重启与重载仍是单独确认的操作；修复后重新检查，不能用命令退出码替代应用健康 |
-| 数据误删或错误发布 | 选择快照／版本，预览恢复内容，默认恢复到新目录或新库 | 保留当前数据和恢复依据；校验恢复内容，明确应用接管是后续步骤。配置恢复可复用现有发布流程 |
-| TLS 证书将到期 | 已可检查本地 PEM 及对外实际直接 TLS；后续按需调用已有 ACME 工具并核验续期 | 当前从所选服务器核对链、域名／IP、有效期及到期阈值；实际网络、时钟及 CA 库属于该服务器视角。证书密钥和续期状态留在服务器，不增加后台续期调度 |
-| 系统补丁与维护 | 展示包更新计划、服务影响和是否需要重启，按目标生成维护记录 | 长安装由服务器执行；重启另行确认，重连后核验结果。跨服务器分阶段维护需要服务器端编排后再做 |
-| SSH／防火墙变更 | 未来提供专用预检查、备份及服务器端限时恢复方案 | 当前不提供通用一键修改；必须能在客户端断开后自行恢复，并验证新的连接入口，不能只依赖原 SSH 会话仍存活 |
+| New server initialization | Select an adapted tool install template, fill in version, directory, and service parameters, and batch pre-check | Show package changes, configuration impact, and permissions; separately check install completion, service status, and application health. Keep existing data, and handle upgrade and fresh install separately |
+| Disk or inode exhaustion | Can already diagnose, then count directories and investigate deleted-file usage; continue to refine log / container space and cleanup candidates | Deleted files are deduplicated by device / inode, showing visible holders and read limits; processes are not terminated automatically and observed block counts are not treated as reclaimable space. Cleanup first verifies exact objects, does not by default delete database directories, container volumes, or unverified backups, and does not start periodic cleanup |
+| Service startup failure | Failed-service logs, configuration validation, and TCP listener / process investigation are provided; continue to correlate recent changes | Service clues are separate from actual status, and restart and reload remain separately confirmed operations; re-check after repair, and command exit codes cannot replace application health |
+| Accidental data deletion or bad release | Select a snapshot / version, preview restore content, and restore to a new directory or new database by default | Keep current data and the restore basis; verify restored content, and make clear that application takeover is a later step. Configuration restore can reuse the existing release flow |
+| TLS certificate about to expire | Can already check local PEM and the actual external direct TLS; later, call existing ACME tools on demand and verify renewal | Currently checks the chain, domain / IP, validity period, and expiry threshold from the selected server; the actual network, clock, and CA store belong to that server's perspective. Certificate keys and renewal state stay on the server, with no background renewal scheduling added |
+| System patching and maintenance | Show package update plans, service impact, and whether a reboot is needed, generating maintenance records per target | Long installs are executed by the server; reboot is confirmed separately, and the result is verified after reconnecting. Cross-server staged maintenance needs server-side orchestration before being done |
+| SSH / firewall changes | Future: provide dedicated pre-check, backup, and a server-side time-limited recovery scheme | No general one-click modification is provided now; it must be able to recover on its own after the client disconnects, and verify the new connection entry, and cannot rely only on the original SSH session still being alive |
 
-服务器独立执行可基于现成的 [systemd transient service](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)；快照文件浏览可基于 [restic ls](https://restic.readthedocs.io/en/stable/045_working_with_repos.html#listing-files-in-a-snapshot)。应用发布需采用各应用自己的校验与生效机制，例如 [Nginx 配置重载](https://nginx.org/en/docs/control.html#reconfiguration)，再增加独立的应用健康检查。
+Independent server execution can be based on the existing [systemd transient service](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html); snapshot file browsing can be based on [restic ls](https://restic.readthedocs.io/en/stable/045_working_with_repos.html#listing-files-in-a-snapshot). Application release should use each application's own validation and activation mechanism, such as [Nginx configuration reload](https://nginx.org/en/docs/control.html#reconfiguration), plus a separate application health check.
 
-## 本次排除
+## Excluded This Round
 
-- 依赖桌面后台进程的定时备份、全天告警、持续采集、自动修复。
-- 云端或本地常驻执行器、团队权限与集中托管服务。
-- 未经真实发行版验证的包管理器写操作、任意脚本的通用模拟与通用回滚承诺。
+- Scheduled backup, round-the-clock alerting, continuous collection, and automatic repair that depend on a desktop background process.
+- Cloud or local resident executors, team permissions, and centrally hosted services.
+- Package manager write operations not verified on real distributions, and general simulation and general rollback promises for arbitrary scripts.

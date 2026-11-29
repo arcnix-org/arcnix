@@ -1,53 +1,53 @@
-# 服务器管理工作台
+# Server Management Workbench
 
-Arcnix 的定位是通过 SSH 驱动常见服务器管理操作的桌面应用。文件传输属于其中一个模块，软件管理、资源监控、服务和日志应有各自清晰的工作区，不把所有功能挤到文件工具栏中。
+Arcnix is positioned as a desktop application that drives common server management operations over SSH. File transfer is one module; software management, resource monitoring, services, and logs should each have their own clear workspace, rather than crowding all features into the file toolbar.
 
-## 已实现：系统软件
+## Implemented: System Software
 
-- 自动识别 Linux 发行版、APT / DNF / YUM / APK / Pacman、root 与 sudo 可用性。
-- 当前完整实现 Debian / Ubuntu APT：搜索、查看已安装包及版本、安装模拟预览、确认安装、更新软件源索引。
-- 软件管理只需要 SSH；SFTP 子系统可缺省，不影响命令执行和软件管理。
-- UI 不发送任意命令：后端生成类型化计划并绑定会话和预览请求标识，确认只能消费同一会话中的计划一次，切换服务器后计划失效。
-- 输入严格校验并引用；通过 apt-cache 元数据验证精确包名，避免 apt 的旧式正则回退。安装模拟拒绝 Remv，执行继续使用 --no-remove。
-- sudo 密码仅传入 stdin，显示命令和计划不含秘密。输出按字节流过滤原样凭据，覆盖跨分块和 UTF-8 边界。客户端不会持久化该密码。
-- 支持后台任务的服务器通过 systemd 执行软件变更，Arcnix 保存日志和退出结果。后台任务不可用时，应用中心可将系统包或 Snap 命令填入新终端，用户核对后按回车执行，完成后手动刷新清单。浏览目录和查询软件来源使用当前账号。
-- 提交使用独立连接，已接收任务不依赖当前工作区或客户端常驻。断开、切换服务器或关闭客户端后，重新连接查询原任务；提交确认丢失保留未知，不自动重复执行。安装状态、服务检查和应用健康分别核验。
+- Automatically detects the Linux distribution, APT / DNF / YUM / APK / Pacman, and root and sudo availability.
+- Debian / Ubuntu APT is currently fully implemented: search, view installed packages and versions, install simulation preview, confirm install, and update the package source index.
+- Software management only requires SSH; the SFTP subsystem may be absent without affecting command execution and software management.
+- The UI does not send arbitrary commands: the backend generates a typed plan bound to the session and the preview request identifier; confirmation can consume a plan in the same session only once, and plans become invalid after switching servers.
+- Input is strictly validated and quoted; exact package names are verified through apt-cache metadata, avoiding apt's legacy regex fallback. Install simulation rejects Remv, and execution continues to use --no-remove.
+- The sudo password is passed only via stdin; displayed commands and plans contain no secrets. Output is filtered by byte stream for verbatim credentials, covering chunk and UTF-8 boundaries. The client does not persist this password.
+- On servers that support background tasks, software changes are executed through systemd, and Arcnix saves the log and exit result. When background tasks are unavailable, the App Center can fill the system package or Snap command into a new terminal; the user checks it and presses Enter to run it, then refreshes the inventory manually after completion. Browsing directories and querying software sources use the current account.
+- Submission uses a separate connection; an accepted task does not depend on the current workspace or on the client staying open. After disconnecting, switching servers, or closing the client, reconnect to query the original task; if the submission confirmation is lost it stays unknown and is not automatically re-executed. Installation status, service checks, and application health are verified separately.
 
-更新软件源索引和升级已安装包是两个不同操作。安装默认保留已有包；明确选择升级／配置已有包后，重新预检查并审核逐项变更。当前没有卸载、无人值守全系统升级或完整系统回滚承诺。
+Updating the package source index and upgrading installed packages are two different operations. Installation keeps existing packages by default; after explicitly choosing to upgrade/configure existing packages, a pre-check is re-run and item-by-item changes are reviewed. There is currently no uninstall, unattended full-system upgrade, or full system rollback promise.
 
-## 已实现：资源概览与系统日志
+## Implemented: Resource Overview and System Logs
 
-资源模块读取 Linux 的 `/proc/stat`、`meminfo`、`loadavg`、`uptime`、`net/dev` 和 `df -Pk`，采用类型化快照，并为缺失指标保留不可用状态。CPU 使用率和网络速率由同一连接的连续快照计算；首个快照等待下一次采样，不填充模拟值。数值与表格之外，连接期间的 CPU、内存及网络趋势可选 1／5／15 分钟，支持鼠标及键盘查看样本、暂停和清除历史。时间轴使用客户端单调时钟，速率使用服务器计数；缺失、失败、暂停、切页和重启不补零或跨段连线。历史最多 15 分钟、1,024 次读取，仅存在当前连接的内存中，连接变化或客户端关闭后清除。
+The resource module reads Linux `/proc/stat`, `meminfo`, `loadavg`, `uptime`, `net/dev`, and `df -Pk`, uses typed snapshots, and keeps an unavailable state for missing metrics. CPU usage and network rates are computed from consecutive snapshots on the same connection; the first snapshot waits for the next sample, and no simulated values are filled in. Besides values and tables, CPU, memory, and network trends during the connection can be viewed over 1 / 5 / 15 minutes, with mouse and keyboard support for inspecting samples, pausing, and clearing history. The timeline uses the client's monotonic clock and rates use server counters; missing data, failures, pauses, page switches, and restarts are not zero-filled or connected across segments. History is at most 15 minutes and 1,024 reads, exists only in memory for the current connection, and is cleared when the connection changes or the client closes.
 
-日志模块读取 journalctl 的 JSON 快照，支持时间范围、服务单元和级别查询；也可查看固定白名单内当前账户可读的传统日志文件。查询参数校验后生成只读命令，无任意路径或 shell 输入，不自动 sudo。日志数量和响应大小受限，多行消息作为文本显示，错误和权限提示保留。
+The log module reads journalctl JSON snapshots and supports queries by time range, service unit, and level; it can also view traditional log files within a fixed allowlist that the current account can read. Query parameters are validated and then used to generate read-only commands, with no arbitrary path or shell input and no automatic sudo. The number of log entries and response size are limited, multi-line messages are displayed as text, and errors and permission hints are kept.
 
-两个模块只在当前页面自动刷新，单个模块最多一个待处理请求。SSH 仍为串行工作通道；文件传输或系统任务占用连接时，采样可能延后，不积累定时请求。切换连接清空旧数据，过期响应按连接代数和请求标识拒绝。
+Both modules auto-refresh only on the current page, with at most one pending request per module. SSH remains a serial work channel; when file transfers or system tasks occupy the connection, sampling may be delayed, and timed requests do not accumulate. Switching connections clears old data, and stale responses are rejected by connection generation and request identifier.
 
-依据：[Linux proc](https://www.kernel.org/doc/html/latest/filesystems/proc.html)、[journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html)。
+References: [Linux proc](https://www.kernel.org/doc/html/latest/filesystems/proc.html), [journalctl](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html).
 
-## 服务、命令与全局入口
+## Services, Commands, and Global Entries
 
-服务页已实现已加载 systemd 服务列表、筛选、状态和对应日志；启动／停止／重启预选当前服务器，也可在统一任务表单中增加目标。自定义多行命令可保存后用于不同服务器，交互程序仍由终端运行。
+The services page has implemented the loaded systemd service list, filtering, status, and corresponding logs; start/stop/restart preselect the current server, and targets can also be added in the unified task form. Custom multi-line commands can be saved and then used on different servers, while interactive programs are still run by the terminal.
 
-左侧以 Servers 为首个入口，脚本、任务、备份、诊断及配置属于全局能力；文件、软件、服务、资源和系统日志留在服务器工作区。配置中心另外提供多服务器当前文件对比，不需要切换已连接的工作区。长操作由服务器执行，按需查询可随客户端关闭结束，不增加客户端常驻调度。
+On the left, Servers is the first entry; scripts, tasks, backups, diagnostics, and configuration are global capabilities; files, software, services, resources, and system logs stay in the server workspace. The configuration center additionally provides current-file comparison across multiple servers without needing to switch the connected workspace. Long operations are executed by the server, on-demand queries can end when the client closes, and no client-resident scheduling is added.
 
-## 后续模块
+## Later Modules
 
-1. 资源适配：现有连接期间曲线已支持 Linux；其他远程系统及额外指标需分别适配。不增加离线采集或常驻监控。
-2. 其他包管理器适配：DNF / YUM、APK、Pacman，在各自真实环境验证查询、预览和权限模型后开放执行。
-3. 其他常见维护任务：通过独立操作适配器提供预览、权限、任务日志和结果，逐项明确验证范围。
+1. Resource adaptation: the existing during-connection curves already support Linux; other remote systems and additional metrics need separate adaptation. No offline collection or resident monitoring is added.
+2. Other package manager adaptation: DNF / YUM, APK, Pacman; execution is opened only after querying, preview, and permission models are verified in their respective real environments.
+3. Other common maintenance tasks: provide preview, permissions, task logs, and results through independent operation adapters, with the verification scope made explicit item by item.
 
-这些后续能力没有以模拟图表或不可用按钮展示在当前产品中。
+These later capabilities are not shown in the current product as simulated charts or unavailable buttons.
 
-## 命令依据
+## Command References
 
-当前 APT 操作依据官方手册：
+Current APT operations are based on the official manuals:
 
-- [Debian apt-get](https://manpages.debian.org/testing/apt/apt-get.8.en.html)：模拟运行、安装、更新索引和 --no-remove。
-- [Debian apt-cache](https://manpages.debian.org/testing/apt/apt-cache.8.en.html)：软件包搜索和元数据查询。
-- [Debian dpkg-query](https://manpages.debian.org/testing/dpkg/dpkg-query.1.en.html)：已安装包状态、版本和结构化字段。
-- [Sudo 手册](https://www.sudo.ws/docs/man/sudo.man/)：非交互与 stdin 密码参数。
+- [Debian apt-get](https://manpages.debian.org/testing/apt/apt-get.8.en.html): simulated runs, install, update index, and --no-remove.
+- [Debian apt-cache](https://manpages.debian.org/testing/apt/apt-cache.8.en.html): package search and metadata queries.
+- [Debian dpkg-query](https://manpages.debian.org/testing/dpkg/dpkg-query.1.en.html): installed package status, version, and structured fields.
+- [Sudo manual](https://www.sudo.ws/docs/man/sudo.man/): non-interactive and stdin password options.
 
-## 验证边界
+## Verification Boundaries
 
-当前逐阶段测试、桌面验收、真实 Linux／OpenSSH 验收及未覆盖矩阵见 [验证记录](validation.md)。固定响应或合成 SSH 不代表全部发行版、认证方式和真实包管理环境；已通过的真实环境与版本在对应验收段落单独列出。
+Current stage-by-stage tests, desktop acceptance, real Linux / OpenSSH acceptance, and the uncovered matrix are in the [validation record](validation.md). Fixed responses or synthetic SSH do not represent all distributions, authentication methods, and real package management environments; real environments and versions that have passed are listed separately in the corresponding acceptance sections.

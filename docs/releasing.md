@@ -147,10 +147,10 @@ formatting settings. Compilation, Clippy and tests use **Rust 1.100.0**.
 Arcnix distributes new versions through GitHub Releases. Both workspace crates
 set `publish = false` in their Cargo manifests.
 
-## 发布说明
+## Release Notes
 
-- 推送匹配工作区版本的 `v*` tag 后，发布流程在五个平台上运行原生测试、构建和打包。普通 CI 会在 Intel Mac 上构建并验证 DMG，测试产物保留七天。
-- macOS 为 Apple Silicon 和 Intel Mac 分别提供 `.dmg`，打开后将 `Arcnix.app` 拖到「应用程序」。Windows 提供 `-setup.exe` 安装器和便携 ZIP，Linux 提供 x64 和 ARM64 的 tar.gz。全部通过后发布 GitHub Release 附件和 `SHA256SUMS`。
-- macOS 目前仅临时签名，未经公证；Linux 包依赖系统 GTK 3、WebKitGTK 4.1 和 glibc 2.39+。原生文件选择、剪贴板当前仍以 Windows 为实现平台。
-- 新版本通过 GitHub Releases 分发，两个工作区 crate 均已禁用 Cargo 发布。
-- 已存在的 tag 不会被移动；本次配置更新不触发发布。新版本先更新版本与锁文件，普通 CI 通过后再推送新 tag。
+- After a `v*` tag matching the workspace version is pushed, the release workflow runs native tests, builds, and packaging on five platforms. Normal CI builds and verifies the DMG on an Intel Mac, and test artifacts are kept for seven days.
+- macOS provides separate `.dmg` files for Apple Silicon and Intel Macs; after opening one, drag `Arcnix.app` to "Applications". Windows provides a `-setup.exe` installer and a portable ZIP, and Linux provides tar.gz for x64 and ARM64. After everything passes, the GitHub Release assets and `SHA256SUMS` are published.
+- macOS is currently only ad-hoc signed and not notarized; Linux packages depend on the system GTK 3, WebKitGTK 4.1, and glibc 2.39+. Native file selection and clipboard are currently still implemented only on Windows.
+- New versions are distributed through GitHub Releases, and both workspace crates have Cargo publishing disabled.
+- Existing tags are not moved; this configuration update does not trigger a release. For a new version, first update the version and lock file, then push a new tag after normal CI passes.

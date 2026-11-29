@@ -1,11 +1,11 @@
-# OpenSSH 站点导入
+# OpenSSH Site Import
 
-核心 API：`ssh_config::import_file(&Path) -> Result<ImportReport>` 和 `parse_config(&str) -> Result<ImportReport>`。报告包含 `servers: Vec<ServerProfile>`、`warnings: Vec<String>`，不会自动保存配置，也不会发起网络连接或执行配置中的命令。
+Core API: `ssh_config::import_file(&Path) -> Result<ImportReport>` and `parse_config(&str) -> Result<ImportReport>`. The report contains `servers: Vec<ServerProfile>` and `warnings: Vec<String>`. It does not save configuration automatically, make network connections, or execute commands from the configuration.
 
-支持明确的 `Host` 别名、多别名、通配符默认块和 `!` 排除模式；主机匹配不区分 ASCII 大小写。依照文件顺序应用首个匹配值，支持 `HostName`、`User`、`Port`、`IdentityFile`。通配符本身不会生成站点，重复别名只导入一次。缺少 User 时采用当前本机用户名，默认端口 22，默认远程路径 `.`。
+Explicit `Host` aliases, multiple aliases, wildcard default blocks, and `!` exclusion patterns are supported; host matching is ASCII case-insensitive. The first matching value is applied in file order, for `HostName`, `User`, `Port`, and `IdentityFile`. A wildcard by itself does not produce a site, and duplicate aliases are imported only once. When User is missing, the current local username is used; the default port is 22 and the default remote path is `.`.
 
-支持引号、注释、`Key=value`，保留普通 Windows 路径中的反斜杠。IdentityFile 可展开当前用户的 `~`、`%d`、`%h`、`%n`、`%r`、`%p`、`%%`；不展开环境变量或执行命令。存在多个 IdentityFile 时只选首个，后续可在服务器编辑器修改。密钥文件只记录路径，导入时不打开它。
+Quotes, comments, and `Key=value` are supported, and backslashes in ordinary Windows paths are preserved. IdentityFile can expand the current user's `~`, `%d`, `%h`, `%n`, `%r`, `%p`, and `%%`; environment variables are not expanded and commands are not executed. When there are multiple IdentityFile entries, only the first is chosen; later ones can be changed in the server editor. Only the path of a key file is recorded; the file is not opened during import.
 
-包含 Include 或 Match 的文件整体跳过并显示警告，以免遗漏跳板机或条件规则。有效匹配的 ProxyJump、ProxyCommand、CertificateFile、IdentityAgent、RemoteCommand、LocalCommand（非 none）会使对应站点被跳过，绝不会自动绕过代理直接连接。其他选项不导入并在报告中列出，连接采用 Arcnix 自身的设置和指纹信任机制；导入不能完全替代 OpenSSH 的全部配置行为。
+A file containing Include or Match is skipped as a whole with a warning, so that jump hosts or conditional rules are not missed. A validly matching ProxyJump, ProxyCommand, CertificateFile, IdentityAgent, RemoteCommand, or LocalCommand (other than none) causes the corresponding site to be skipped; Arcnix never bypasses the proxy to connect directly. Other options are not imported and are listed in the report; connections use Arcnix's own settings and fingerprint trust mechanism. Import cannot fully replace all of OpenSSH's configuration behavior.
 
-文件限制为 UTF-8、1 MiB、512 个明确别名和 8192 条选项。无效站点单独跳过并报告原因，语法损坏返回错误。导入的密码／私钥口令为空，不能从配置恢复秘密。
+Files are limited to UTF-8, 1 MiB, 512 explicit aliases, and 8192 options. Invalid sites are skipped individually with the reason reported; broken syntax returns an error. The password / private key passphrase of imported sites is empty; secrets cannot be recovered from the configuration.
