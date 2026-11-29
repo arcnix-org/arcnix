@@ -2594,6 +2594,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             })),
             initialization_script: Some(
                 [
+                    // First: later scripts query `:popover-open` at startup.
+                    include_str!("../assets/popover-fallback.js"),
                     #[cfg(not(windows))]
                     include_str!("../assets/system-theme.js"),
                     include_str!("../assets/desktop-frame.js"),
