@@ -802,7 +802,13 @@ impl Ui {
             }
             WorkspacePage::Files(id) => files_tabs::close_selected(self, id),
             WorkspacePage::Terminal => {
-                self.terminal_close_selected(page.tab_window().unwrap_or_default());
+                if let Some(id) = self.state.with(|s| {
+                    s.terminal
+                        .groups
+                        .selected(page.tab_window().unwrap_or_default())
+                }) {
+                    self.terminal_close_tab(id);
+                }
             }
             WorkspacePage::Editor => text_editor::close_selected(self),
             WorkspacePage::Code => self.state.revise(|s| {
@@ -1169,7 +1175,10 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
     let pick = ui.clone();
     let monitor_tools = ui.clone();
     let content = match page.base() {
-        WorkspacePage::Terminal => fragment(terminal::window_page(ui, id)),
+        WorkspacePage::Terminal => fragment((
+            terminal::window_page(ui.clone(), id),
+            app_settings::terminal_drawer(&ui, id),
+        )),
         WorkspacePage::Files(id) => fragment(files_tabs::window_content(ui, id)),
         WorkspacePage::Monitor => fragment(monitor_ui::page(ui)),
         WorkspacePage::AppCenter => fragment(app_center_ui::page(ui)),
@@ -1267,7 +1276,16 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
                                 ),
                             move || {
                                 let ui = files_settings.clone();
-                                sapid::button()
+                                let button = sapid::button();
+                                let button =
+                                    if page.base() == WorkspacePage::Terminal {
+                                        button.pressed(state.map(move |s| {
+                                            s.terminal.settings_drawers.contains(&id)
+                                        }))
+                                    } else {
+                                        button
+                                    };
+                                button
                                     .name(i18n::desktop::bind("Settings"))
                                     .fill(icons::glyph(Icon::Settings))
                                     .class(if files.is_some() {
@@ -1277,7 +1295,7 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
                                     })
                                     .on_press(move || {
                                         if page.base() == WorkspacePage::Terminal {
-                                            ui.terminal_show_settings(id);
+                                            ui.terminal_toggle_settings(id);
                                         } else if files.is_some() {
                                             ui.open_dialog(Dialog::FilesSettings);
                                         } else {

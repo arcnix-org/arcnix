@@ -41,13 +41,26 @@ fn toggle() -> Vec<(bool, &'static str)> {
     vec![(true, "On"), (false, "Off")]
 }
 
-pub(crate) fn terminal_page(ui: &Ui) -> impl Widget + use<> {
+pub(crate) fn terminal_drawer(ui: &Ui, window: u32) -> impl Widget + use<> {
+    let close = ui.clone();
     col()
-        .class("terminal-settings-page settings-surface")
+        .class(ui.state.map(move |s| {
+            if s.terminal.settings_drawers.contains(&window) {
+                "terminal-settings-drawer settings-surface open"
+            } else {
+                "terminal-settings-drawer settings-surface"
+            }
+            .to_owned()
+        }))
         .fill((
-            text()
-                .class("section-title")
-                .content(i18n::desktop::bind("Terminal settings")),
+            row().class("terminal-settings-heading").fill((
+                text()
+                    .class("section-title")
+                    .content(i18n::desktop::bind("Terminal settings")),
+                i18n::desktop::close_action("Close terminal settings")
+                    .class("icon-button terminal-settings-dismiss")
+                    .on_press(move || close.terminal_toggle_settings(window)),
+            )),
             col().class("terminal-settings-rows").fill((
                 choice(
                     ui,

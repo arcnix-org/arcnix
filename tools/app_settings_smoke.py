@@ -1,9 +1,19 @@
 """Check per-app settings, persistence and folder-to-terminal window routing."""
+import re
 import subprocess
 import time
 import winreg
 
 from desktop_fixture import Desktop, Peer, ROOT, eventually, expect
+
+
+def contrast(foreground, background):
+    def luminance(rgb):
+        channels = [int(n) / 255 for n in re.fullmatch(r'rgb\((\d+), (\d+), (\d+)\)', rgb).groups()]
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+    light, dark = sorted((luminance(foreground), luminance(background)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
 
 
 def main():
@@ -24,13 +34,13 @@ def main():
                 nonlocal dialog
                 page.locator(f'.desktop-window.active.app-{app_class} .desktop-window-actions').get_by_role(
                     'button', name='Settings', exact=True).click()
-                dialog = (page.locator('.app-terminal.active .terminal-settings-page') if app_class == 'terminal'
+                dialog = (page.locator('.app-terminal.active .terminal-settings-drawer') if app_class == 'terminal'
                           else page.get_by_role('dialog', name='Settings', exact=True))
                 expect(dialog).to_be_visible()
 
             def close_settings():
-                if page.locator('.app-terminal.active .terminal-settings-page').is_visible():
-                    page.locator('.app-terminal.active').get_by_role('button', name='Close settings tab', exact=True).click()
+                if page.locator('.app-terminal.active .terminal-settings-drawer').is_visible():
+                    page.locator('.app-terminal.active').get_by_role('button', name='Close terminal settings', exact=True).click()
                 else:
                     dialog.get_by_role('button', name='Close dialog', exact=True).click()
                 expect(dialog).not_to_be_visible()
@@ -65,30 +75,51 @@ def main():
             surface.locator('.xterm-helper-textarea').focus()
             page.keyboard.type('ansi')
             page.keyboard.press('Enter')
-            red = surface.locator('.xterm-rows .xterm-fg-1').first
+            rows = surface.locator('.xterm-rows')
+            red = rows.get_by_text('RED', exact=True)
+            parameter = rows.get_by_text('--version', exact=True)
             expect(red).to_be_visible()
+            full_width = surface.bounding_box()['width']
             settings('terminal')
-            settings('terminal')
-            expect(first.locator('.terminal-settings-tab')).to_have_count(1)
             expect(page.get_by_role('dialog', name='Settings', exact=True)).to_have_count(0)
-            expect(surface).to_be_hidden()
-            first.locator('.terminal-settings-tab .terminal-tab').press('Control+Tab')
             expect(red).to_be_visible()
-            surface.locator('.xterm-helper-textarea').press('Control+Shift+Tab')
-            expect(dialog).to_be_visible()
-            expect(first.locator('.terminal-tab-id')).to_have_count(1)
+            expect(first.locator('.terminal-tab')).to_have_count(1)
+            def drawer_fits():
+                shell, drawer = surface.bounding_box(), dialog.bounding_box()
+                return (0 < shell['width'] < full_width and shell['x'] + shell['width'] <= drawer['x'] + 1
+                        and 0 < drawer['width'] <= 260 and dialog.evaluate('el => el.scrollWidth <= el.clientWidth'))
+            eventually(drawer_fits)
+            follow_system = dialog.get_by_text('Follow system', exact=True)
+            assert follow_system.evaluate("""el => {
+                const range = document.createRange();
+                range.selectNodeContents(document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode());
+                return new Set([...range.getClientRects()].map(rect => rect.top)).size === 1;
+            }""")
+            first.locator('.app-settings-button').click()
+            expect(dialog).to_be_hidden()
+            eventually(lambda: surface.bounding_box()['width'] == full_width)
+            settings('terminal')
             expect(dialog.get_by_role('radio', name='Follow system')).to_be_checked()
             expect(dialog.get_by_role('radio', name='At the end')).to_be_checked()
             expect(dialog.get_by_role('radio', name='Arcnix')).to_be_checked()
-            for scheme, color in [('Light', 'rgb(237, 241, 245)'), ('Dark', 'rgb(25, 33, 43)')]:
-                dialog.get_by_role('radio', name=scheme, exact=True).check()
-                expect(surface).to_have_css('background-color', color)
-                expect(surface.locator('.xterm-viewport')).to_have_css('background-color', color)
-            dialog.get_by_role('radio', name='Solarized').check()
-            for scheme, color in [('Light', 'rgb(253, 246, 227)'), ('Dark', 'rgb(0, 43, 54)')]:
-                dialog.get_by_role('radio', name=scheme, exact=True).check()
-                expect(surface.locator('.xterm-viewport')).to_have_css('background-color', color)
-                expect(red).to_have_css('color', 'rgb(220, 50, 47)')
+            for palette, colors in [
+                ('Arcnix', ['rgb(237, 241, 245)', 'rgb(25, 33, 43)']),
+                ('Solarized', ['rgb(253, 246, 227)', 'rgb(0, 43, 54)']),
+            ]:
+                dialog.get_by_role('radio', name=palette, exact=True).check()
+                for scheme, color in zip(('Light', 'Dark'), colors):
+                    dialog.get_by_role('radio', name=scheme, exact=True).check()
+                    expect(surface.locator('.xterm-viewport')).to_have_css('background-color', color)
+                    for token in (red, parameter):
+                        eventually(lambda: contrast(token.evaluate("e => getComputedStyle(e).color"), color) >= 4.5)
+                    surface.locator('.xterm-helper-textarea').press('Control+Shift+a')
+                    # Selected glyphs themselves carry the DOM renderer's selection colors.
+                    selected = rows.locator('.xterm-decoration-top').filter(has_text='--version')
+                    expect(selected).to_be_visible()
+                    fg, bg = selected.evaluate("e => [getComputedStyle(e).color, getComputedStyle(e).backgroundColor]")
+                    assert contrast(fg, bg) >= 4.5 and contrast(bg, color) >= 3, (palette, scheme, fg, bg)
+                    surface.locator('.xterm-screen').click(position={'x': 12, 'y': 10})
+                    expect(selected).to_have_count(0)
             choose('Font size', '18 px')
             choose('Font family', 'Consolas')
             dialog.get_by_role('radio', name='Underline', exact=True).check()
@@ -99,12 +130,22 @@ def main():
             second = page.locator('.tab-window-app-terminal-1')
             expect(second.locator('.terminal-tab')).to_have_count(1)
             settings('terminal')
-            expect(first.locator('.terminal-settings-tab')).to_have_count(0)
-            second.locator('.terminal-settings-tab .terminal-tab').press('Control+Shift+w')
-            expect(second.locator('.terminal-settings-tab')).to_have_count(0)
+            expect(first.locator('.terminal-settings-drawer')).to_be_hidden()
+            second.locator('.terminal-settings-dismiss').press('Escape')
+            expect(dialog).to_be_hidden()
+            expect(second.locator('.xterm-helper-textarea')).to_be_focused()
             expect(second.locator('.xterm-accessibility-tree')).to_contain_text('/Projects')
+            settings('terminal')
             terminal('New Terminal tab')
             expect(second.locator('.terminal-tab')).to_have_count(2)
+            expect(dialog).to_be_visible()
+            second.locator('.terminal-tab').first.click()
+            expect(second.locator('.terminal-tab').first).to_have_attribute('aria-pressed', 'true')
+            expect(dialog).to_be_visible()
+            dialog.get_by_role('radio', name='Arcnix').press('Control+Tab')
+            expect(second.locator('.terminal-tab').last).to_have_attribute('aria-pressed', 'true')
+            expect(dialog).to_be_visible()
+            close_settings()
             # Minimize the overlapping second window and explicitly activate the first.
             second.locator('.window-minimize').click()
             page.locator('.desktop-window.app-files.active .window-minimize').click()
@@ -180,20 +221,15 @@ def main():
             app.application('Terminal')
             settings('terminal')
             window = page.locator('.desktop-window.active.app-terminal')
-            close_session = window.locator('.terminal-tab-item:not(.terminal-settings-tab) .terminal-tab-close')
+            close_session = window.locator('.terminal-tab-item .terminal-tab-close')
             for remaining in reversed(range(close_session.count())):
                 close_session.last.click()
                 expect(close_session).to_have_count(remaining)
-            expect(dialog).to_be_visible()
-            settings_tab = window.locator('.terminal-settings-tab .terminal-tab')
-            settings_tab.press('Control+Shift+t')
-            expect(window.locator('.xterm-helper-textarea')).to_be_visible()
-            expect(close_session).to_have_count(1)
-            close_session.click()
-            expect(dialog).to_be_visible()
-            settings_tab.press('Control+Shift+w')
             expect(page.locator('.desktop-window.app-terminal:visible')).to_have_count(0)
-            print('Verified terminal settings tabs, folder routing, live preferences and persistence after relaunch.')
+            app.application('Terminal')
+            expect(window.locator('.xterm-helper-textarea')).to_be_visible()
+            expect(window.locator('.terminal-settings-drawer')).to_be_hidden()
+            print('Verified terminal settings drawer, live terminal preview, folder routing and persistence after relaunch.')
 
 
 if __name__ == '__main__':

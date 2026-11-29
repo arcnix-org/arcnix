@@ -7,12 +7,12 @@
     let terminalMenu = null;
     const palettes = {
         light: {
-            background:'#edf1f5', foreground:'#253341', cursor:'#245e94', cursorAccent:'#edf1f5', selectionBackground:'#457bb74d',
+            background:'#edf1f5', foreground:'#253341', cursor:'#245e94', cursorAccent:'#edf1f5', selectionBackground:'#38628a', selectionForeground:'#ffffff',
             black:'#283340', red:'#a23435', green:'#286438', yellow:'#805711', blue:'#275f9e', magenta:'#823e88', cyan:'#216771', white:'#a8b1ba',
             brightBlack:'#526170', brightRed:'#b4323a', brightGreen:'#237545', brightYellow:'#916415', brightBlue:'#256db3', brightMagenta:'#954b9b', brightCyan:'#147484', brightWhite:'#dce2e8'
         },
         dark: {
-            background:'#19212b', foreground:'#dce4ec', cursor:'#8cc4ff', cursorAccent:'#19212b', selectionBackground:'#78a9db55',
+            background:'#19212b', foreground:'#dce4ec', cursor:'#8cc4ff', cursorAccent:'#19212b', selectionBackground:'#8cb8dd', selectionForeground:'#102334',
             black:'#323e4c', red:'#ee8080', green:'#87c997', yellow:'#dfbc76', blue:'#81ade3', magenta:'#c799d4', cyan:'#79c4ca', white:'#c1ccd6',
             brightBlack:'#8796a6', brightRed:'#ffa2a0', brightGreen:'#a7deb1', brightYellow:'#f3d49a', brightBlue:'#a4caff', brightMagenta:'#dfb6e9', brightCyan:'#9adee2', brightWhite:'#edf3fa'
         }
@@ -23,8 +23,8 @@
         brightBlack:'#002b36', brightRed:'#cb4b16', brightGreen:'#586e75', brightYellow:'#657b83', brightBlue:'#839496', brightMagenta:'#6c71c4', brightCyan:'#93a1a1', brightWhite:'#fdf6e3'
     };
     const solarized = {
-        light: {...solarizedAnsi, background:'#fdf6e3', foreground:'#657b83', cursor:'#586e75', cursorAccent:'#fdf6e3', selectionBackground:'#eee8d5'},
-        dark: {...solarizedAnsi, background:'#002b36', foreground:'#839496', cursor:'#93a1a1', cursorAccent:'#002b36', selectionBackground:'#073642'}
+        light: {...solarizedAnsi, background:'#fdf6e3', foreground:'#657b83', cursor:'#586e75', cursorAccent:'#fdf6e3', selectionBackground:'#526d73', selectionForeground:'#fffdf6'},
+        dark: {...solarizedAnsi, background:'#002b36', foreground:'#839496', cursor:'#93a1a1', cursorAccent:'#002b36', selectionBackground:'#aabbbb', selectionForeground:'#002b36'}
     };
     function applyPalette(current, surface, {dark, palette: name}) {
         const scheme = dark ? 'dark' : 'light';
@@ -115,7 +115,8 @@
         const wrapper = document.createElement("div");
         wrapper.className="terminal-owned-surface";
         surface.appendChild(wrapper);
-        const term = new Terminal({fontFamily:metadata.font_family,fontSize:metadata.font_size,cursorStyle:metadata.cursor_style,cursorBlink:metadata.cursor_blink,scrollback:5000,convertEol:false,screenReaderMode:true,allowProposedApi:false,disableStdin:true,rightClickSelectsWord:false,linkHandler:{activate:()=>{}}});
+        // Keep shell-supplied foregrounds readable, including ANSI bright black on Solarized Dark.
+        const term = new Terminal({minimumContrastRatio:5,fontFamily:metadata.font_family,fontSize:metadata.font_size,cursorStyle:metadata.cursor_style,cursorBlink:metadata.cursor_blink,scrollback:5000,convertEol:false,screenReaderMode:true,allowProposedApi:false,disableStdin:true,rightClickSelectsWord:false,linkHandler:{activate:()=>{}}});
         const addon = new FitAddon.FitAddon();
         term.loadAddon(addon);
         term.open(wrapper);
@@ -219,7 +220,7 @@
         return module && module.getClientRects().length && !module.closest('[inert],[hidden]') ? module : null;
     }
     function terminalTarget(target) {
-        if(!(target instanceof Element) || target.closest('.terminal-settings-tab') || !terminalModule(target))return null;
+        if(!(target instanceof Element) || !terminalModule(target))return null;
         return target.closest('.terminal-tab-item') || target.closest('.terminal-surface');
     }
     function openContext(target,event,keyboard=false) {
@@ -291,11 +292,13 @@
             handledKeys.add(event);event.preventDefault();event.stopImmediatePropagation();return true;
         }
         if(event.target.closest('[role=dialog]'))return false;
-        const win = event.target.closest('.desktop-window.active.app-terminal');
-        if (win?.querySelector('.terminal-settings-page') &&
-            event.target.closest('.terminal-settings-page,.terminal-controls,.app-settings-button')) {
-            return shortcutKey(event, tabCommands);
+        const drawer = event.target.closest('.terminal-settings-drawer.open');
+        if (drawer && event.key === 'Escape' && !event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey
+            && !drawer.querySelector('[aria-expanded=true]')) {
+            drawer.querySelector('.terminal-settings-dismiss').click();
+            handledKeys.add(event); event.preventDefault(); event.stopImmediatePropagation(); return true;
         }
+        if (drawer) return shortcutKey(event, tabCommands);
         const menu=event.target.closest('.terminal-context-menu');
         if(!menu && !terminalModule(event.target))return false;
         const copyKey = arcnixKeys.matches(event, 'terminal_copy', 'Ctrl+Shift+C');
@@ -399,9 +402,9 @@
     }
     function scan() {
         scheduled=false;
-        const settingsTab = document.querySelector('.desktop-window.active .terminal-settings-tab [aria-pressed=true]');
-        if (settingsTab && (document.activeElement === document.body || document.activeElement?.closest('.terminal-surface,.app-settings-button'))) {
-            settingsTab.focus({preventScroll:true});
+        const trigger = document.activeElement;
+        if (trigger?.matches('.app-terminal.active .app-settings-button[aria-pressed=true]')) {
+            trigger.closest('.app-terminal').querySelector('.terminal-settings-drawer.open .terminal-settings-dismiss')?.focus({preventScroll: true});
         }
         const source=document.querySelector(".terminal-state"),surface=document.querySelector(".terminal-surface");
         const epochs=JSON.parse(document.querySelector(".terminal-workspace-epochs")?.textContent || "[]");

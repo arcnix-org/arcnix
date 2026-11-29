@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 use arcnix_core::server_apps::{NewTabPosition, TerminalPalette};
 use base64::Engine;
@@ -50,8 +50,7 @@ pub struct SessionState {
 #[derive(Clone, Default)]
 pub struct TerminalState {
     pub(crate) groups: window_tabs::Groups,
-    // An entry exists while the window's Settings tab is open. Its value tracks selection.
-    pub(crate) settings_tabs: BTreeMap<u32, bool>,
+    pub(crate) settings_drawers: BTreeSet<u32>,
     active: SessionState,
     background: Vec<SessionState>,
     next_id: u64,
@@ -70,16 +69,6 @@ impl std::ops::DerefMut for TerminalState {
     }
 }
 impl TerminalState {
-    pub(crate) fn settings_selected(&self, window: u32) -> bool {
-        self.settings_tabs.get(&window) == Some(&true)
-    }
-
-    pub(crate) fn show_session_tab(&mut self, window: u32) {
-        if let Some(selected) = self.settings_tabs.get_mut(&window) {
-            *selected = false;
-        }
-    }
-
     fn session_mut(&mut self, id: u64) -> Option<&mut SessionState> {
         if self.active.id == id {
             Some(&mut self.active)
@@ -112,9 +101,6 @@ impl TerminalState {
     }
 
     pub(crate) fn window_title(&self, window: u32) -> Option<String> {
-        if self.settings_selected(window) {
-            return Some(i18n::translate("Settings"));
-        }
         let selected = self.groups.selected(window)?;
         self.tabs(window)
             .iter()
@@ -305,7 +291,6 @@ impl Ui {
         if self.state.with(|s| {
             navigation::workspace_visible(s)
                 && s.workspace_page.base() == WorkspacePage::Terminal
-                && !s.terminal.settings_selected(s.terminal.groups.current)
                 && s.terminal.status == Status::Idle
                 && s.server_apps.discover_pending.is_none()
                 && s.server_apps.preferences_pending.is_none()
@@ -448,13 +433,11 @@ impl Ui {
             }
             terminal.next_id += 1;
             let id = terminal.next_id;
-            let from_settings = terminal.settings_selected(terminal.groups.current);
-            terminal.show_session_tab(terminal.groups.current);
             let groups = &mut terminal.groups;
             let window = groups.current;
             // Reconnecting replaces a tab in place. Only new tabs use the insertion preference.
             let before = previous.or_else(|| {
-                if from_settings || position != NewTabPosition::AfterCurrent {
+                if position != NewTabPosition::AfterCurrent {
                     return None;
                 }
                 let selected = groups.selected(window)?;
@@ -521,41 +504,23 @@ impl Ui {
         self.state.revise(|s| {
             s.terminal.menu = None;
             s.terminal.select(id);
-            s.terminal.show_session_tab(s.terminal.groups.current);
         });
         self.remember_desktop_layout();
         self.terminal_enter();
     }
-    pub(crate) fn terminal_show_settings(&self, window: u32) {
-        self.state.revise(|s| {
-            s.terminal.menu = None;
-            s.terminal.settings_tabs.insert(window, true);
-        });
-    }
-
-    pub(crate) fn terminal_close_settings(&self, window: u32) {
-        let closed_window = self.state.revise(|s| {
-            s.terminal.settings_tabs.remove(&window);
-            let empty = s.terminal.groups.tabs(window).is_empty();
-            if empty {
-                server_desktop::remove_window(
-                    s,
-                    window_tabs::page(arcnix_core::server_apps::DesktopApp::Terminal, window),
-                );
+    pub(crate) fn terminal_toggle_settings(&self, window: u32) {
+        let closed = self.state.revise(|s| {
+            let terminal = &mut s.terminal;
+            terminal.menu = None;
+            if terminal.settings_drawers.remove(&window) {
+                terminal.groups.selected(window)
+            } else {
+                terminal.settings_drawers.insert(window);
+                None
             }
-            empty
         });
-        if closed_window {
-            self.desktop_enter();
-        } else {
-            self.terminal_enter();
-        }
-    }
-    pub(crate) fn terminal_close_selected(&self, window: u32) {
-        if self.state.with(|s| s.terminal.settings_selected(window)) {
-            self.terminal_close_settings(window);
-        } else if let Some(id) = self.state.with(|s| s.terminal.groups.selected(window)) {
-            self.terminal_close_tab(id);
+        if let Some(id) = closed {
+            self.terminal_ui_command(id, "focus");
         }
     }
     pub(crate) fn terminal_remove_tab(&self, id: u64) {
@@ -575,15 +540,8 @@ impl Ui {
         self.send(Action::Terminal(TerminalAction::Close { id }));
     }
     pub(crate) fn terminal_close_tab(&self, id: u64) {
-        let closing_window = self.state.revise(|s| {
+        let closing_window = self.state.with(|s| {
             let groups = &s.terminal.groups;
-            if let Some(window) = groups.owner(id)
-                && groups.tabs(window) == [id]
-                && let Some(selected) = s.terminal.settings_tabs.get_mut(&window)
-            {
-                *selected = true;
-                return None;
-            }
             s.workbench.apps.iter().copied().find(|page| {
                 page.base() == WorkspacePage::Terminal
                     && groups.tabs(page.tab_window().unwrap()) == [id]
@@ -626,22 +584,13 @@ impl Ui {
         self.terminal_open(100, 30, directory, true);
     }
     fn terminal_cycle(&self, delta: isize) {
-        let window = self.state.with(|s| s.terminal.groups.current);
         let target = self.state.with(|s| {
-            let tabs = s.terminal.groups.tabs(window);
-            let index = if s.terminal.settings_selected(window) {
-                tabs.len()
-            } else {
-                tabs.iter().position(|&id| id == s.terminal.id)?
-            };
-            let count = tabs.len() + usize::from(s.terminal.settings_tabs.contains_key(&window));
-            let next = (index as isize + delta).rem_euclid(count as isize) as usize;
-            Some(tabs.get(next).copied())
+            let tabs = s.terminal.tabs(s.terminal.groups.current);
+            let index = tabs.iter().position(|tab| tab.id == s.terminal.id)?;
+            Some(tabs[(index as isize + delta).rem_euclid(tabs.len() as isize) as usize].id)
         });
-        if let Some(Some(id)) = target {
+        if let Some(id) = target {
             self.terminal_switch(id);
-        } else if target == Some(None) {
-            self.terminal_show_settings(window);
         }
     }
     pub(crate) fn terminal_ui_command(&self, id: u64, kind: &str) {
@@ -875,15 +824,8 @@ fn handle_input(ui: &Ui, json: String) {
             if id == current && ui.state.with(|s| visible(s) && s.dialog.is_none()) =>
         {
             match action.as_str() {
-                "new_tab" => {
-                    let selected = ui
-                        .state
-                        .with(|s| s.terminal.groups.selected(s.terminal.groups.current));
-                    ui.terminal_new_tab(selected.unwrap_or_default());
-                }
-                "close_tab" => {
-                    ui.terminal_close_selected(ui.state.with(|s| s.terminal.groups.current))
-                }
+                "new_tab" => ui.terminal_new_tab(id),
+                "close_tab" if id > 0 => ui.terminal_close_tab(id),
                 "next_tab" => ui.terminal_cycle(1),
                 "previous_tab" => ui.terminal_cycle(-1),
                 "select_all" => ui.terminal_ui_command(id, "select_all"),
@@ -962,7 +904,6 @@ pub(crate) fn tab_limit_message() -> String {
 fn tabs(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let new_tab = ui.clone();
-    let settings = ui.clone();
     row()
         .class(state.map(|s| {
             if s.terminal_available() {
@@ -973,81 +914,44 @@ fn tabs(ui: Ui, window: u32) -> impl Widget {
             .to_owned()
         }))
         .fill((
-            row()
-                .class("terminal-tab-list window-tab-strip")
-                .fill(
-                    each(state.map(move |s| s.terminal.tabs(window)))
-                        .key(|tab| tab.id)
-                        .children(move |item| {
-                            let tab = item.value;
-                            let select = ui.clone();
-                            let close = ui.clone();
-                            row().class("terminal-tab-item window-tab-item").fill((
-                                text()
-                                    .class("terminal-tab-id window-tab-id")
-                                    .content(tab.map(|tab| tab.id.to_string())),
-                                sapid::button()
-                                    .pressed(state.map(move |s| {
-                                        !s.terminal.settings_selected(window)
-                                            && s.terminal.groups.selected(window)
-                                                == Some(tab.get().id)
-                                    }))
-                                    .class(state.map(move |s| {
-                                        if !s.terminal.settings_selected(window)
-                                            && s.terminal.groups.selected(window)
-                                                == Some(tab.get().id)
-                                        {
-                                            "terminal-tab window-tab-select active"
-                                        } else {
-                                            "terminal-tab window-tab-select"
-                                        }
-                                        .to_owned()
-                                    }))
-                                    .name(tab.map(tab_label))
-                                    .label(tab.map(tab_label))
-                                    .on_press(move || select.terminal_switch(tab.get().id)),
-                                close_action("关闭终端标签")
-                                    .class("icon-button terminal-tab-close")
-                                    .on_press(move || close.terminal_close_tab(tab.get().id)),
-                            ))
-                        }),
-                )
-                .fill(when(
-                    state.map(move |s| s.terminal.settings_tabs.contains_key(&window)),
-                    move || {
-                        let open = settings.clone();
-                        let close = settings.clone();
-                        row()
-                            .class("terminal-tab-item window-tab-item terminal-settings-tab")
-                            .fill((
-                                sapid::button()
-                                    .class(state.map(move |s| {
-                                        if s.terminal.settings_selected(window) {
-                                            "terminal-tab window-tab-select active"
-                                        } else {
-                                            "terminal-tab window-tab-select"
-                                        }
-                                        .to_owned()
-                                    }))
-                                    .pressed(
-                                        state.map(move |s| s.terminal.settings_selected(window)),
-                                    )
-                                    .label(i18n::bind("Settings"))
-                                    .on_press(move || open.terminal_show_settings(window)),
-                                close_action("Close settings tab")
-                                    .class("icon-button terminal-tab-close")
-                                    .on_press(move || close.terminal_close_settings(window)),
-                            ))
-                    },
-                )),
+            row().class("terminal-tab-list window-tab-strip").fill(
+                each(state.map(move |s| s.terminal.tabs(window)))
+                    .key(|tab| tab.id)
+                    .children(move |item| {
+                        let tab = item.value;
+                        let select = ui.clone();
+                        let close = ui.clone();
+                        row().class("terminal-tab-item window-tab-item").fill((
+                            text()
+                                .class("terminal-tab-id window-tab-id")
+                                .content(tab.map(|tab| tab.id.to_string())),
+                            sapid::button()
+                                .pressed(state.map(move |s| {
+                                    s.terminal.groups.selected(window) == Some(tab.get().id)
+                                }))
+                                .class(state.map(move |s| {
+                                    if s.terminal.groups.selected(window) == Some(tab.get().id) {
+                                        "terminal-tab window-tab-select active"
+                                    } else {
+                                        "terminal-tab window-tab-select"
+                                    }
+                                    .to_owned()
+                                }))
+                                .name(tab.map(tab_label))
+                                .label(tab.map(tab_label))
+                                .on_press(move || select.terminal_switch(tab.get().id)),
+                            close_action("关闭终端标签")
+                                .class("icon-button terminal-tab-close")
+                                .on_press(move || close.terminal_close_tab(tab.get().id)),
+                        ))
+                    }),
+            ),
             server_desktop::tab_overflow(),
             icon_action("新建终端标签", Icon::Plus)
                 .class("icon-button terminal-new-tab")
                 .enabled(state.map(State::terminal_available))
                 .on_press(move || {
-                    let id = new_tab
-                        .state
-                        .with(|s| s.terminal.groups.selected(window).unwrap_or_default());
+                    let id = new_tab.state.with(|s| s.terminal.id);
                     new_tab.terminal_new_tab(id);
                 }),
         ))
@@ -1125,48 +1029,41 @@ fn packets(state: Cage<State>, window: u32) -> impl Widget {
 
 pub(crate) fn window_page(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
-    let settings = ui.clone();
     let live = ui.clone();
-    fragment((
-        when(
-            state.map(move |s| s.terminal.groups.current == window),
-            move || page(live.clone(), window),
-        )
-        .otherwise(move || {
-            let ui = ui.clone();
-            col().class("terminal-module terminal-parked").fill((
-                text()
-                    .class("hidden terminal-parked-key")
-                    .content(state.map(move |s| {
-                        format!(
-                            "{}:{}",
-                            s.epoch,
-                            s.terminal.groups.selected(window).unwrap_or_default()
-                        )
-                    })),
-                packets(state, window),
-                input()
-                    .class("terminal-output-ack hidden")
-                    .on(value_changed, move |event| {
-                        if let Event::ValueChanged { value, .. } = event
-                            && value.len() <= 128
-                            && let Ok((epoch, id, packet)) =
-                                serde_json::from_str::<(u64, u64, u64)>(&value)
-                            && state.with(|s| {
-                                s.epoch == epoch && s.terminal.groups.selected(window) == Some(id)
-                            })
-                        {
-                            consume(&ui, id, packet);
-                        }
-                    }),
-                view().class("terminal-parked-surface"),
-            ))
-        }),
-        when(
-            state.map(move |s| s.terminal.settings_selected(window)),
-            move || app_settings::terminal_page(&settings),
-        ),
-    ))
+    when(
+        state.map(move |s| s.terminal.groups.current == window),
+        move || page(live.clone(), window),
+    )
+    .otherwise(move || {
+        let ui = ui.clone();
+        col().class("terminal-module terminal-parked").fill((
+            text()
+                .class("hidden terminal-parked-key")
+                .content(state.map(move |s| {
+                    format!(
+                        "{}:{}",
+                        s.epoch,
+                        s.terminal.groups.selected(window).unwrap_or_default()
+                    )
+                })),
+            packets(state, window),
+            input()
+                .class("terminal-output-ack hidden")
+                .on(value_changed, move |event| {
+                    if let Event::ValueChanged { value, .. } = event
+                        && value.len() <= 128
+                        && let Ok((epoch, id, packet)) =
+                            serde_json::from_str::<(u64, u64, u64)>(&value)
+                        && state.with(|s| {
+                            s.epoch == epoch && s.terminal.groups.selected(window) == Some(id)
+                        })
+                    {
+                        consume(&ui, id, packet);
+                    }
+                }),
+            view().class("terminal-parked-surface"),
+        ))
+    })
 }
 fn page(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;

@@ -506,7 +506,7 @@ class Authentication(paramiko.ServerInterface):
                             elif command == "size":
                                 channel.sendall((str(self.terminal_size[0]) + "x" + str(self.terminal_size[1]) + "\r\n").encode())
                             elif command == "ansi":
-                                channel.sendall(b"\x1b[31mRED\x1b[0m\r\n")
+                                channel.sendall(b"\x1b[31mRED\x1b[0m\r\n\x1b[93mpython \x1b[90m--version\x1b[0m\r\n")
                             elif command == "osc52":
                                 channel.sendall(b"\x1b]52;c;YmFkLWNsaXBib2FyZA==\x07")
                             elif command == "unicode":
