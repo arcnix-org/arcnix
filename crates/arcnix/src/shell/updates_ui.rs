@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use arcnix_core::updates::{self, Check, Prepared, Release, Source};
+use arcnix_core::updates::{self, Check, Package, Prepared, Release, Source};
 
 use crate::*;
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -192,6 +192,10 @@ pub(crate) fn tick(ui: &Ui) {
             && supported()
             && s.config.settings.updates.install_when_idle
             && s.updates.phase == Phase::Ready
+            && s.updates
+                .prepared
+                .as_ref()
+                .is_some_and(|p| p.package == Package::Portable)
             && idle(s)
             && !s.updates.deferred
             && s.updates
@@ -233,8 +237,19 @@ fn check(ui: &Ui) {
     };
     let controller = ui.update_controller.clone();
     std::thread::spawn(move || {
-        let result = updates::check(&controller.source, env!("CARGO_PKG_VERSION"))
-            .map_err(|e| format!("{e:#}"));
+        let result = (|| -> anyhow::Result<Check> {
+            let package = if supported() {
+                let exe = std::env::current_exe()?;
+                update_install::package_for_directory(
+                    exe.parent()
+                        .ok_or_else(|| anyhow::anyhow!("Missing installation directory"))?,
+                )?
+            } else {
+                Package::Portable
+            };
+            updates::check_package(&controller.source, env!("CARGO_PKG_VERSION"), package)
+        })()
+        .map_err(|e| format!("{e:#}"));
         let _ = controller
             .events
             .send_blocking(Event::Checked(serial, result));
@@ -342,6 +357,7 @@ pub(crate) fn event(ui: &Ui, event: Event) {
                     }
                     let unchanged = s.updates.release.as_ref().is_some_and(|known| {
                         known.version == release.version
+                            && known.package == release.package
                             && known.asset.as_ref().map(|a| &a.digest)
                                 == release.asset.as_ref().map(|a| &a.digest)
                     });
@@ -537,16 +553,18 @@ fn controls(ui: Ui) -> impl Widget {
                 }))
             },
         ),
-        sapid::button()
-            .class("button")
-            .label(i18n::bind("Check now"))
-            .enabled(state.map(|s| {
-                !matches!(
-                    s.updates.phase,
-                    Phase::Checking | Phase::Downloading | Phase::Applying
-                )
-            }))
-            .on_press(move || check(&check_ui)),
+        row().class("choice-list").fill(
+            sapid::button()
+                .class("button")
+                .label(i18n::bind("Check now"))
+                .enabled(state.map(|s| {
+                    !matches!(
+                        s.updates.phase,
+                        Phase::Checking | Phase::Downloading | Phase::Applying
+                    )
+                }))
+                .on_press(move || check(&check_ui)),
+        ),
         release_controls(ui, false),
     ))
 }
@@ -661,11 +679,11 @@ fn release_controls(ui: Ui, confirming: bool) -> impl Widget {
                                 },
                             ))
                         }))),
-                    btn("Cancel download", move || {
+                    row().class("choice-list").fill(btn("Cancel download", move || {
                         cancel
                             .state
                             .with(|s| s.updates.cancel.store(true, Ordering::Relaxed))
-                    }),
+                    })),
                 ))
             },
         ),
@@ -684,7 +702,11 @@ fn release_controls(ui: Ui, confirming: bool) -> impl Widget {
         ),
         when(
             state.map(move |s| confirming && s.updates.phase == Phase::Ready),
-            || text().content(i18n::bind("Arcnix will restart to install this update.")),
+            move || text().content(i18n::bind(state.map(|s| {
+                if s.updates.prepared.as_ref().is_some_and(|p| p.package == Package::WindowsSetup) {
+                    "Windows Setup will ask for administrator approval. Arcnix will reopen afterwards."
+                } else { "Arcnix will restart to install this update." }.to_owned()
+            }))),
         ),
         row().class("choice-list").fill((
             btn("Open releases", move || {

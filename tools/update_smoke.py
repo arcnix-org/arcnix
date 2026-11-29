@@ -25,6 +25,7 @@ class ReleaseServer:
     def __init__(self, payload, current):
         self.payload = payload
         self.current = current
+        self.setup = None
         self.mode = 'good'
         self.stopped = threading.Event()
         owner = self
@@ -38,8 +39,15 @@ class ReleaseServer:
                         version = owner.current if owner.mode == 'current' else '9.9.9'
                         digest = '0' * 64 if owner.mode == 'corrupt' else hashlib.sha256(owner.payload).hexdigest()
                         assets = [] if owner.mode == 'missing' else [dict(name=f'arcnix-v{version}-windows-amd64.zip', state='uploaded', size=len(owner.payload), digest='sha256:'+digest, browser_download_url=owner.base+'/candidate.zip')]
+                        if owner.setup is not None:
+                            assets.append(dict(name=f'arcnix-v{version}-windows-amd64-setup.exe', state='uploaded',
+                                               size=len(owner.setup), digest='sha256:'+hashlib.sha256(owner.setup).hexdigest(),
+                                               browser_download_url=owner.base+'/setup.exe'))
                         data = json.dumps(dict(tag_name='v'+version, html_url=owner.base+'/release', body='Owned update fixture', assets=assets)).encode()
                         self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+                    elif self.path == '/setup.exe' and owner.setup is not None:
+                        self.send_response(200); self.send_header('Content-Length', str(len(owner.setup))); self.end_headers()
+                        self.wfile.write(owner.setup)
                     else:
                         self.send_response(200); self.send_header('Content-Length', str(len(owner.payload))); self.end_headers()
                         self.wfile.write(owner.payload[:1024]); self.wfile.flush()
@@ -72,6 +80,29 @@ def build_stub(out, name, version='9.9.9', fail=False):
     source = out/(name+'.rs'); binary=out/(name+'.exe')
     source.write_text(STUB.replace('VERSION', version).replace('FAIL', str(fail).lower()))
     subprocess.run(['rustc', str(source), '--edition=2024', '-o', str(binary)], cwd=ROOT, check=True, capture_output=True)
+    return binary.read_bytes()
+
+
+def build_setup_fixture(out):
+    # Exercise setup handoff on an owned ACL-restricted directory without UAC or registry writes.
+    source = out/'fixture-setup.rs'
+    source.write_text(r'''use std::{env, fs, path::PathBuf};
+fn main() {
+    let args: Vec<_> = env::args().skip(1).collect();
+    assert!(args.iter().any(|a| a == "/ALLUSERS"));
+    assert!(args.iter().any(|a| a == "/NORESTART"));
+    let dir = PathBuf::from(args.iter().find_map(|a| a.strip_prefix("/DIR=")).unwrap());
+    assert!(!dir.to_string_lossy().starts_with(r"\\?\"), "Inno rejects verbatim paths");
+    let expected = fs::canonicalize(env::var_os("ARCNIX_FIXTURE_INSTALL_DIR").unwrap()).unwrap();
+    assert_eq!(fs::canonicalize(&dir).unwrap(), expected);
+    if env::var_os("ARCNIX_FIXTURE_CANCEL_SETUP").is_some() { std::process::exit(2); }
+    fs::write(dir.join("arcnix.exe"), include_bytes!("healthy.exe")).unwrap();
+}
+''')
+    binary = out/'fixture-setup.exe'
+    subprocess.run(['rustc', str(source), '--edition=2024', '-C', 'link-arg=/MANIFEST:EMBED',
+                    '-C', "link-arg=/MANIFESTUAC:level='asInvoker' uiAccess='false'",
+                    '-o', str(binary)], cwd=out, check=True, capture_output=True)
     return binary.read_bytes()
 
 
@@ -144,7 +175,16 @@ def main():
                 assert sha(app.binary)==original and not (app.out/'updates/ready.json').exists()
                 server.mode='stalled'; check(panel); expect(panel.get_by_role('button',name='Download update',exact=True)).to_be_enabled()
                 panel.get_by_role('button',name='Download update',exact=True).click(); expect(panel.locator('.update-status')).to_contain_text('Downloading')
-                start=time.monotonic(); panel.get_by_role('button',name='Cancel download',exact=True).click()
+                def compact(container, label):
+                    button = container.get_by_role('button', name=label, exact=True)
+                    return button.bounding_box()['width'] + 20 < container.locator('.update-progress').bounding_box()['width']
+                assert compact(panel, 'Cancel download') and compact(panel, 'Check now')
+                icon.click()
+                expect(dialog.locator('.update-progress')).to_be_visible()
+                assert compact(dialog, 'Cancel download')
+                app.screenshot('download-progress.png')
+                start=time.monotonic(); dialog.get_by_role('button',name='Cancel download',exact=True).click()
+                dialog.get_by_role('button', name='Later', exact=True).click()
                 expect(panel.locator('.update-error')).to_contain_text('canceled', timeout=4000)
                 assert time.monotonic()-start<4 and sha(app.binary)==original
                 checks.append('Handles missing/current/uninstallable releases, refuses corrupt checksums, and cancels a stalled network read promptly without replacing the application')
@@ -153,6 +193,39 @@ def main():
                 assert app.process.poll() is None and sha(app.binary)==original
                 checks.append('Rejects a verified executable whose reported version differs from the release before shutting down the application')
             server.payload=portable(good)
+            server.setup = build_setup_fixture(out)
+            for cancelled in (False, True):
+                app = desktop('setup-cancel' if cancelled else 'setup-success', automatic=True)
+                install_dir = app.out/'Protected Arcnix'
+                install_dir.mkdir()
+                app.binary = Path(app.binary).rename(install_dir/'arcnix.exe')
+                app.extra_env['ARCNIX_FIXTURE_INSTALL_DIR'] = str(install_dir)
+                if cancelled:
+                    app.extra_env['ARCNIX_FIXTURE_CANCEL_SETUP'] = '1'
+                # Deny creation in this directory only. The fixture can still write the existing EXE.
+                sid = subprocess.check_output(['whoami', '/user', '/fo', 'csv', '/nh'], text=True).strip().split('","')[-1].strip('"')
+                subprocess.run(['icacls', str(install_dir), '/deny', f'*{sid}:(WD)'], check=True, capture_output=True)
+                try:
+                    with app:
+                        panel = settings(app); check(panel)
+                        expect(panel.locator('.update-status')).to_have_text('Update verified and ready to install', timeout=20000)
+                        ready = json.loads((app.out/'updates/ready.json').read_text())
+                        assert Path(ready['executable']).name == 'setup.exe'
+                        expect(app.page.locator('.update-banner')).not_to_be_visible()
+                        install(panel)
+                        if cancelled:
+                            failure = eventually(lambda: json.loads((app.out/'updates/failure.json').read_text()), timeout=45)
+                            assert 'Windows Setup' in failure['message'] and sha(app.binary) == original
+                            app.process.wait(timeout=10)
+                            eventually(lambda: any(pid != app.process.pid for pid in owned_processes(install_dir)), timeout=20)
+                        else:
+                            receipt = eventually(lambda: json.loads((app.out/'updates/setup-installed.json').read_text()), timeout=45)
+                            assert receipt['pid'] in owned_processes(install_dir) and sha(app.binary) == hashlib.sha256(good).hexdigest()
+                finally:
+                    owned_processes(app.out, True)
+                    subprocess.run(['icacls', str(install_dir), '/remove:d', f'*{sid}'], check=True, capture_output=True)
+            checks.append('A real write denial selects the verified setup, waits for confirmation, and reopens the updated or original executable after setup succeeds or is cancelled')
+            server.setup = None
             with desktop('confirmation', defaults=True) as app:
                 page = app.page
                 rail = page.locator('.rail-bottom')

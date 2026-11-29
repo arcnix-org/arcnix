@@ -3705,3 +3705,6 @@ Redis 未配置明文端口或 Unix 套接字	Redis has no configured plaintext 
 恢复终端默认快捷键	Restore default shortcuts for Terminal
 恢复文件管理默认快捷键	Restore default shortcuts for Files
 恢复代码编辑器默认快捷键	Restore default shortcuts for Code Editor
+Windows 安装程序将请求管理员授权，随后会重新打开 Arcnix。	Windows Setup will ask for administrator approval. Arcnix will reopen afterwards.
+本次发布不包含 Windows 安装程序	This release does not include the Windows installer
+安装目录权限已更改。请重新检查更新以下载 Windows 安装程序。	Installation permissions changed. Check for updates again to download Windows Setup.

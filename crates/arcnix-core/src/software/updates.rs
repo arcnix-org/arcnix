@@ -124,8 +124,16 @@ pub struct Asset {
     pub size: u64,
     pub digest: String,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Package {
+    #[default]
+    Portable,
+    WindowsSetup,
+}
+
 #[derive(Clone, Debug)]
 pub struct Release {
+    pub package: Package,
     pub version: String,
     pub notes: String,
     pub page: String,
@@ -140,6 +148,8 @@ pub enum Check {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Prepared {
+    #[serde(default)]
+    pub package: Package,
     pub executable: PathBuf,
     pub digest: String,
     pub version: String,
@@ -166,6 +176,9 @@ struct ApiAsset {
 }
 
 pub fn check(source: &Source, current: &str) -> Result<Check> {
+    check_package(source, current, Package::Portable)
+}
+pub fn check_package(source: &Source, current: &str, package: Package) -> Result<Check> {
     let response = source
         .client()?
         .get(source.api.clone())
@@ -190,9 +203,9 @@ pub fn check(source: &Source, current: &str) -> Result<Check> {
         bytes.len() <= 2 * 1024 * 1024,
         "Update response exceeds size limit"
     );
-    parse(source, current, &bytes)
+    parse(source, current, &bytes, package)
 }
-fn parse(source: &Source, current: &str, bytes: &[u8]) -> Result<Check> {
+fn parse(source: &Source, current: &str, bytes: &[u8], package: Package) -> Result<Check> {
     let release: ApiRelease = serde_json::from_slice(bytes)?;
     ensure!(
         !release.draft && !release.prerelease,
@@ -222,7 +235,11 @@ fn parse(source: &Source, current: &str, bytes: &[u8]) -> Result<Check> {
                 || page.as_str() == format!("{REPOSITORY}/releases/tag/v{version}")),
         "Release page is not trusted"
     );
-    let expected = format!("arcnix-v{version}-windows-amd64.zip");
+    let suffix = match package {
+        Package::Portable => "windows-amd64.zip",
+        Package::WindowsSetup => "windows-amd64-setup.exe",
+    };
+    let expected = format!("arcnix-v{version}-{suffix}");
     let selected = release
         .assets
         .into_iter()
@@ -257,10 +274,15 @@ fn parse(source: &Source, current: &str, bytes: &[u8]) -> Result<Check> {
             None
         }
     } else {
-        reason = "This release does not include the Windows portable ZIP".into();
+        reason = match package {
+            Package::Portable => "This release does not include the Windows portable ZIP",
+            Package::WindowsSetup => "This release does not include the Windows installer",
+        }
+        .into();
         None
     };
     Ok(Check::Available(Release {
+        package,
         version: version.to_string(),
         notes: release
             .body
@@ -363,11 +385,27 @@ fn cached_update(
     }
     let cached: Prepared = serde_json::from_slice(&fs::read(receipt).ok()?).ok()?;
     let stage = cached.executable.parent()?;
-    if cached.version != release.version
+    if cached.package != release.package
+        || cached.version != release.version
         || stage.parent()? != root
         || fs::canonicalize(stage).ok()? != stage
-        || cached.executable.file_name()? != "candidate.exe"
     {
+        return None;
+    }
+    if release.package == Package::WindowsSetup {
+        let metadata = fs::symlink_metadata(&cached.executable).ok()?;
+        if cached.executable.file_name()? != "setup.exe"
+            || !metadata.is_file()
+            || metadata.len() != asset.size
+            || cached.digest != asset.digest
+        {
+            return None;
+        }
+        let mut file = fs::File::open(&cached.executable).ok()?;
+        return (copy_hashed(&mut file, std::io::sink(), asset.size, check).ok()? == asset.digest)
+            .then_some(cached);
+    }
+    if cached.executable.file_name()? != "candidate.exe" {
         return None;
     }
     let archive_path = stage.join("portable.zip");
@@ -476,26 +514,36 @@ pub fn prepare(
     let stage = root.join(crate::new_id());
     fs::create_dir(&stage)?;
     let archive = stage.join("portable.zip");
-    let candidate = stage.join("candidate.exe");
+    let candidate = stage.join(match release.package {
+        Package::Portable => "candidate.exe",
+        Package::WindowsSetup => "setup.exe",
+    });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let temporary_receipt = root.join(format!("ready-{}.tmp", crate::new_id()));
     let result = runtime.block_on(async {
-        let mut output = fetch(source, asset, &archive, &check, &mut progress).await?;
-        output.rewind()?;
-        check()?;
-        let mut executable = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&candidate)?;
-        let executable_digest =
-            read_portable_executable(output, &release.version, &mut executable, &check)?;
-        executable.sync_all()?;
-        drop(executable);
-        validate_executable(&candidate)?;
+        let executable_digest = if release.package == Package::WindowsSetup {
+            fetch(source, asset, &candidate, &check, &mut progress).await?;
+            asset.digest.clone()
+        } else {
+            let mut output = fetch(source, asset, &archive, &check, &mut progress).await?;
+            output.rewind()?;
+            check()?;
+            let mut executable = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&candidate)?;
+            let digest =
+                read_portable_executable(output, &release.version, &mut executable, &check)?;
+            executable.sync_all()?;
+            drop(executable);
+            validate_executable(&candidate)?;
+            digest
+        };
         check()?;
         let prepared = Prepared {
+            package: release.package,
             executable: candidate.clone(),
             digest: executable_digest,
             version: release.version.clone(),
@@ -522,13 +570,29 @@ mod tests {
     fn refuses_downgrades_and_prereleases_and_cross_repository_assets() {
         let source = Source::github();
         assert!(matches!(
-            parse(&source, "1.0.0", &response("v0.9.0")).unwrap(),
+            parse(&source, "1.0.0", &response("v0.9.0"), Package::Portable).unwrap(),
             Check::Current
         ));
-        assert!(parse(&source, "1.0.0", &response("v1.1.0-beta.1")).is_err());
+        assert!(
+            parse(
+                &source,
+                "1.0.0",
+                &response("v1.1.0-beta.1"),
+                Package::Portable
+            )
+            .is_err()
+        );
         let mut value: serde_json::Value = serde_json::from_slice(&response("v1.1.0")).unwrap();
         value["html_url"] = "https://example.com/update".into();
-        assert!(parse(&source, "1.0.0", &serde_json::to_vec(&value).unwrap()).is_err());
+        assert!(
+            parse(
+                &source,
+                "1.0.0",
+                &serde_json::to_vec(&value).unwrap(),
+                Package::Portable
+            )
+            .is_err()
+        );
         assert!(!valid_digest("deadbeef"));
         assert!(valid_digest(&"ab".repeat(32)));
     }
@@ -547,7 +611,12 @@ mod tests {
         release["assets"] = serde_json::json!([asset("exe")]);
         let source = Source::github();
         let available = |value: &serde_json::Value| -> Result<Release> {
-            let Check::Available(result) = parse(&source, "1.0.0", &serde_json::to_vec(value)?)?
+            let Check::Available(result) = parse(
+                &source,
+                "1.0.0",
+                &serde_json::to_vec(value)?,
+                Package::Portable,
+            )?
             else {
                 bail!("Expected an available release");
             };
@@ -568,6 +637,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn setup_selection_requires_the_matching_release_asset_and_digest() -> Result<()> {
+        let tag = "v1.1.0";
+        let name = format!("arcnix-{tag}-windows-amd64-setup.exe");
+        let url = format!("{REPOSITORY}/releases/download/{tag}/{name}");
+        let mut release: serde_json::Value = serde_json::from_slice(&response(tag))?;
+        release["assets"] = serde_json::json!([{
+            "name": name, "browser_download_url": url, "size": 128,
+            "state": "uploaded", "digest": format!("sha256:{}", "ab".repeat(32))
+        }]);
+        let select = |value: &serde_json::Value| -> Result<Release> {
+            let Check::Available(result) = parse(
+                &Source::github(),
+                "1.0.0",
+                &serde_json::to_vec(value)?,
+                Package::WindowsSetup,
+            )?
+            else {
+                bail!("Expected an available release")
+            };
+            Ok(result)
+        };
+        assert_eq!(select(&release)?.asset.unwrap().url, url);
+        release["assets"][0]["digest"] = serde_json::Value::Null;
+        assert!(select(&release)?.asset.is_none());
+        release["assets"][0]["browser_download_url"] =
+            format!("{REPOSITORY}/releases/download/v1.0.0/{name}").into();
+        assert!(select(&release).is_err());
+        Ok(())
+    }
     fn payload() -> Vec<u8> {
         let mut data = vec![0u8; 256];
         data[..2].copy_from_slice(b"MZ");
@@ -602,6 +701,7 @@ mod tests {
         });
         let source = Source::loopback(&format!("http://{address}/latest")).unwrap();
         let release = Release {
+            package: Package::Portable,
             version: "9.9.9".into(),
             notes: String::new(),
             page: format!("http://{address}/release"),

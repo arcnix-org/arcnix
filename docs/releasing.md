@@ -50,7 +50,7 @@ for development or replacement. To stage it for a developer build, run
 
 ## Desktop update channel
 
-Windows x64 updates use the same portable ZIP offered for manual downloads.
+Windows x64 updates in writable application directories use the portable ZIP.
 The updater selects the exact `arcnix-vVERSION-windows-amd64.zip` asset from
 the pinned stable GitHub release and verifies its size and GitHub API SHA-256
 digest before opening it. Only `arcnix-vVERSION-windows-amd64/arcnix.exe` is
@@ -60,7 +60,7 @@ The ZIP and staged binary are revalidated before cache reuse.
 
 Clients through 0.3.1 expect a standalone executable. Install the first
 ZIP-aware version manually once using the installer or portable ZIP. Subsequent
-updates use the portable ZIP in-app. Historical releases keep their assets.
+updates can be downloaded in-app. Historical releases keep their assets.
 
 Only Windows x64 supports automatic replacement. Other platforms expose the
 release page. The desktop checks for stable releases while running, starting
@@ -77,15 +77,19 @@ Automatic download and unattended installation have separate preferences.
 
 Verified files are staged beside the configuration under `updates`. A trusted
 copy of the current program validates the plan and acknowledges readiness before
-the current process exits. Installation requires a writable application folder,
-no SSH connection, no pending transfers or tasks, and no unsaved editor work.
-If unattended installation is enabled, a deferrable 30-second countdown starts
+the current process exits. Installation requires no SSH connection, no pending transfers or tasks, and no unsaved editor work.
+For ZIP updates, if unattended installation is enabled, a deferrable 30-second countdown starts
 when the app is idle. On confirmation or expiry, the helper replaces the executable, preserves `arcnix.exe.previous`,
 starts the new program with the same configuration, and requires a startup
 acknowledgement within 30 seconds. An early exit or missing acknowledgement
 restores/restarts the old program. Failure details survive restart and suppress
-automatic retries of that version. Release assets are never executed before
-their API digest, architecture and reported version have been checked.
+automatic retries of that version.
+
+When the application directory denies file creation, the client downloads the
+matching Windows setup executable and verifies its size and GitHub SHA-256 digest.
+Installation waits for a user confirmation. Setup handles Windows elevation and
+updates the original directory. The unelevated helper checks the installed version
+and reopens Arcnix with the same configuration, including after a cancelled setup.
 
 Validate replacement and rollback only on disposable copies:
 

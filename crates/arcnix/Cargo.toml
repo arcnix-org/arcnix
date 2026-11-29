@@ -64,6 +64,7 @@ keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust", 
 keyring-core.workspace = true
 windows-native-keyring-store.workspace = true
 libloading.workspace = true
+dunce.workspace = true
 directories.workspace = true
 zip = { workspace = true, features = ["deflate-flate2"] }
 webview2-com.workspace = true
