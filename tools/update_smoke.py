@@ -203,7 +203,8 @@ def main():
                 if cancelled:
                     app.extra_env['ARCNIX_FIXTURE_CANCEL_SETUP'] = '1'
                 # Deny creation in this directory only. The fixture can still write the existing EXE.
-                sid = subprocess.check_output(['whoami', '/user', '/fo', 'csv', '/nh'], text=True).strip().split('","')[-1].strip('"')
+                sid = subprocess.check_output(['whoami', '/user'], text=True).split()[-1]
+                assert sid.startswith('S-1-')
                 subprocess.run(['icacls', str(install_dir), '/deny', f'*{sid}:(WD)'], check=True, capture_output=True)
                 try:
                     with app:
