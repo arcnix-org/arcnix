@@ -227,6 +227,11 @@ impl Scheme {
 }
 
 impl Preset {
+    fn default_extra(self, action: Action) -> Option<&'static str> {
+        (cfg!(windows) && self == Self::Windows && action == Action::TerminalPaste)
+            .then_some("Ctrl+V")
+    }
+
     pub fn default_key(self, action: Action) -> &'static str {
         if self == Self::MacOs {
             match action {
@@ -283,6 +288,8 @@ pub struct Profile {
     additions: BTreeMap<Action, Vec<String>>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     disabled: BTreeSet<Action>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    paste_alias_removed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +367,7 @@ impl<'a> Keymap<'a> {
     pub fn modified(self, action: Action) -> bool {
         self.overridden(action)
             || !self.additions(action).is_empty()
+            || (action == Action::TerminalPaste && self.profile.paste_alias_removed)
             || self.profile.disabled.contains(&action)
     }
 
@@ -373,18 +381,27 @@ impl<'a> Keymap<'a> {
         }
         let default = self.preset.default_key(action);
         // Existing custom shortcuts take precedence over defaults added by a newer preset.
-        let in_scope = |other: Action| other.scope() == action.scope();
-        let shadowed = self
-            .profile
+        (!self.explicit_chord(action.scope(), default)).then_some(default)
+    }
+
+    fn explicit_chord(self, scope: Scope, chord: &str) -> bool {
+        self.profile
             .overrides
             .iter()
-            .any(|(&other, key)| in_scope(other) && key.as_deref() == Some(default))
+            .any(|(&other, key)| other.scope() == scope && key.as_deref() == Some(chord))
             || self
                 .profile
                 .additions
                 .iter()
-                .any(|(&other, keys)| in_scope(other) && keys.iter().any(|key| key == default));
-        (!shadowed).then_some(default)
+                .any(|(&other, keys)| other.scope() == scope && keys.iter().any(|key| key == chord))
+    }
+
+    fn paste_alias(self, action: Action) -> Option<&'static str> {
+        let chord = self.preset.default_extra(action)?;
+        (!self.profile.paste_alias_removed
+            && self.binding(action) == Some(self.preset.default_key(action))
+            && !self.explicit_chord(action.scope(), chord))
+        .then_some(chord)
     }
 
     pub fn additions(self, action: Action) -> &'a [String] {
@@ -395,10 +412,16 @@ impl<'a> Keymap<'a> {
             .unwrap_or_default()
     }
 
-    fn configured_chords(self, action: Action) -> impl Iterator<Item = &'a str> {
-        self.binding(action)
+    pub fn extra_chords(self, action: Action) -> impl Iterator<Item = &'a str> {
+        self.paste_alias(action)
             .into_iter()
             .chain(self.additions(action).iter().map(String::as_str))
+    }
+
+    pub fn configured_chords(self, action: Action) -> impl Iterator<Item = &'a str> {
+        self.binding(action)
+            .into_iter()
+            .chain(self.extra_chords(action))
     }
 
     pub fn chords(self, action: Action) -> impl Iterator<Item = &'a str> {
@@ -456,9 +479,19 @@ impl Profile {
                 .is_none_or(|owner| owner == action),
             "This shortcut is already in use."
         );
+        if let Some(extra) = preset.default_extra(action) {
+            ensure!(
+                keys.configured_action(action.scope(), extra)
+                    .is_none_or(|owner| owner == action),
+                "This shortcut is already in use."
+            );
+        }
         self.overrides.remove(&action);
         self.additions.remove(&action);
         self.disabled.remove(&action);
+        if action == Action::TerminalPaste {
+            self.paste_alias_removed = false;
+        }
         Ok(())
     }
 
@@ -466,6 +499,9 @@ impl Profile {
         self.overrides.retain(|action, _| action.scope() != scope);
         self.additions.retain(|action, _| action.scope() != scope);
         self.disabled.retain(|action| action.scope() != scope);
+        if scope == Scope::Terminal {
+            self.paste_alias_removed = false;
+        }
     }
 
     pub fn set_enabled(&mut self, preset: Preset, action: Action, enabled: bool) -> Result<()> {
@@ -493,6 +529,7 @@ impl Profile {
             validate_chord(preset, action, chord)?;
             ensure!(
                 keys.binding(action) == Some(chord)
+                    || keys.paste_alias(action) == Some(chord)
                     || keys.configured_action(action.scope(), chord).is_none(),
                 "This shortcut is already in use."
             );
@@ -530,23 +567,36 @@ impl Profile {
             preset,
             profile: self,
         };
-        let index = keys
-            .additions(action)
-            .iter()
-            .position(|key| key == previous)
-            .ok_or_else(|| anyhow::anyhow!("This shortcut has changed."))?;
+        ensure!(
+            keys.extra_chords(action).any(|key| key == previous),
+            "This shortcut has changed."
+        );
         if previous != chord {
             validate_chord(preset, action, &chord)?;
             ensure!(
                 keys.configured_action(action.scope(), &chord).is_none(),
                 "This shortcut is already in use."
             );
-            self.additions.get_mut(&action).unwrap()[index] = chord;
+            if preset.default_extra(action) == Some(previous) {
+                self.paste_alias_removed = true;
+            }
+            if let Some(value) = self
+                .additions
+                .get_mut(&action)
+                .and_then(|extras| extras.iter_mut().find(|value| value.as_str() == previous))
+            {
+                *value = chord;
+            } else {
+                self.additions.entry(action).or_default().push(chord);
+            }
         }
         Ok(())
     }
 
-    pub fn remove_extra(&mut self, action: Action, chord: &str) {
+    pub fn remove_extra(&mut self, preset: Preset, action: Action, chord: &str) {
+        if preset.default_extra(action) == Some(chord) {
+            self.paste_alias_removed = true;
+        }
         if let Some(keys) = self.additions.get_mut(&action) {
             keys.retain(|key| key != chord);
             if keys.is_empty() {
@@ -605,6 +655,46 @@ fn validate_chord(preset: Preset, action: Action, chord: &str) -> Result<()> {
 mod tests {
     use super::*;
     const WIN: Preset = Preset::Windows;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paste_alias_respects_existing_bindings_and_edits() -> Result<()> {
+        let paste = Action::TerminalPaste;
+        let open = Action::TerminalNewTab;
+        let mut saved: Shortcuts = serde_json::from_str(r#"{"terminal_new_tab":"Ctrl+V"}"#)?;
+        saved.validate()?;
+        assert_eq!(
+            saved.resolved(WIN).action(Scope::Terminal, "Ctrl+V"),
+            Some(open)
+        );
+        saved.profile_mut(WIN).reset(WIN, open)?;
+        assert_eq!(
+            saved.resolved(WIN).action(Scope::Terminal, "Ctrl+V"),
+            Some(paste)
+        );
+        let profile = saved.profile_mut(WIN);
+        assert!(profile.add(WIN, open, "Ctrl+V".into()).is_err());
+        profile.replace_extra(WIN, paste, "Ctrl+V", "F8".into())?;
+        profile.add(WIN, open, "Ctrl+V".into())?;
+        assert!(profile.reset(WIN, paste).is_err());
+        let mut loaded: Shortcuts = serde_json::from_str(&serde_json::to_string(&saved)?)?;
+        loaded.validate()?;
+        assert_eq!(
+            loaded.resolved(WIN).chords(paste).collect::<Vec<_>>(),
+            ["Ctrl+Shift+V", "F8"]
+        );
+        loaded.profile_mut(WIN).reset_scope(Scope::Terminal);
+        loaded.profile_mut(WIN).remove_extra(WIN, paste, "Ctrl+V");
+        assert_eq!(loaded.resolved(WIN).action(Scope::Terminal, "Ctrl+V"), None);
+        loaded.profile_mut(WIN).reset(WIN, paste)?;
+        assert_eq!(
+            loaded.resolved(WIN).chords(paste).collect::<Vec<_>>(),
+            ["Ctrl+Shift+V", "Ctrl+V"]
+        );
+        assert!(!loaded.resolved(WIN).modified(paste));
+        assert_eq!(loaded.resolved(Preset::MacOs).binding(open), Some("Ctrl+V"));
+        Ok(())
+    }
 
     #[test]
     fn defaults_overrides_and_disabling_round_trip() -> Result<()> {

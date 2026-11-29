@@ -17,17 +17,27 @@
             brightBlack:'#8796a6', brightRed:'#ffa2a0', brightGreen:'#a7deb1', brightYellow:'#f3d49a', brightBlue:'#a4caff', brightMagenta:'#dfb6e9', brightCyan:'#9adee2', brightWhite:'#edf3fa'
         }
     };
-    function applyPalette(current, surface, dark) {
+    // Ethan Schoonover's Solarized ANSI mapping, https://ethanschoonover.com/solarized/
+    const solarizedAnsi = {
+        black:'#073642', red:'#dc322f', green:'#859900', yellow:'#b58900', blue:'#268bd2', magenta:'#d33682', cyan:'#2aa198', white:'#eee8d5',
+        brightBlack:'#002b36', brightRed:'#cb4b16', brightGreen:'#586e75', brightYellow:'#657b83', brightBlue:'#839496', brightMagenta:'#6c71c4', brightCyan:'#93a1a1', brightWhite:'#fdf6e3'
+    };
+    const solarized = {
+        light: {...solarizedAnsi, background:'#fdf6e3', foreground:'#657b83', cursor:'#586e75', cursorAccent:'#fdf6e3', selectionBackground:'#eee8d5'},
+        dark: {...solarizedAnsi, background:'#002b36', foreground:'#839496', cursor:'#93a1a1', cursorAccent:'#002b36', selectionBackground:'#073642'}
+    };
+    function applyPalette(current, surface, {dark, palette: name}) {
         const scheme = dark ? 'dark' : 'light';
-        const palette = palettes[scheme];
-        if (surface.dataset.terminalScheme !== scheme) {
+        const palette = (name === 'solarized' ? solarized : palettes)[scheme];
+        if (surface.dataset.terminalScheme !== scheme || surface.dataset.terminalPalette !== name) {
             surface.dataset.terminalScheme = scheme;
+            surface.dataset.terminalPalette = name;
             surface.style.setProperty('--terminal-background', palette.background);
             surface.style.setProperty('--terminal-foreground', palette.foreground);
         }
-        if (current.theme !== scheme) {
+        if (current.theme !== palette) {
             current.term.options.theme = palette;
-            current.theme = scheme;
+            current.theme = palette;
         }
     }
     function metadata() {
@@ -200,16 +210,9 @@
         if(engine?.term.hasSelection()) emit({kind:"copy",id:engine.id,text:engine.term.getSelection()});
     }
     function matchesPaste(event) {
-        if (navigator.platform === 'Win32' && window.arcnixChordMatches(event, 'Ctrl+V')) {
-            const layout = arcnixKeys.state();
-            const bindings = layout?.bindings;
-            // The Windows alias follows the default. Explicit terminal bindings take priority.
-            if (!bindings || (layout.preset === 'windows' && bindings.terminal_paste[0] === 'Ctrl+Shift+V'
-                && !Object.entries(bindings).some(([id, key]) => id.startsWith('terminal_') && key.includes('Ctrl+V')))) {
-                return true;
-            }
-        }
-        return arcnixKeys.matches(event, 'terminal_paste', 'Ctrl+Shift+V');
+        // WSL's standalone terminal has no desktop keymap.
+        const fallback = navigator.platform === 'Win32' ? ['Ctrl+Shift+V', 'Ctrl+V'] : 'Ctrl+Shift+V';
+        return arcnixKeys.matches(event, 'terminal_paste', fallback);
     }
     function terminalModule(target) {
         const module=target instanceof Element ? (target.closest('.terminal-module') || (target.closest('.terminal-controls') ? document.querySelector('.terminal-module:not(.hidden)') : null)) : null;
@@ -419,7 +422,7 @@
             const surface = parked.querySelector('.terminal-parked-surface');
             if (!cached || cached === engine || !parked.getClientRects().length) continue;
             if (cached.wrapper.parentElement !== surface) surface.replaceChildren(cached.wrapper);
-            applyPalette(cached, surface, metadata.dark);
+            applyPalette(cached, surface, metadata);
             const input = parked.querySelector('.terminal-output-ack');
             renderPackets(cached, parked, current => {
                 if (!input.isConnected || current.ackPacket <= current.sentAckPacket) return;
@@ -429,7 +432,7 @@
             });
         }
         const term=engine.term;
-        applyPalette(engine, surface, metadata.dark);
+        applyPalette(engine, surface, metadata);
         if(engine.status!==metadata.status){
             engine.status=metadata.status;
             term.options.disableStdin=metadata.status!=="running";

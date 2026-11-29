@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use arcnix_core::server_apps::{NewTabPosition, TerminalPalette};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
@@ -157,16 +158,12 @@ pub(crate) fn directory_supported(directory: &str) -> bool {
     arcnix_core::terminal::validate_directory(directory).is_ok()
 }
 pub(crate) fn layout(s: &State) -> arcnix_core::server_apps::TerminalLayout {
-    let mut sessions = s
-        .terminal
-        .background
-        .iter()
-        .chain((s.terminal.id > 0).then_some(&s.terminal.active))
-        .collect::<Vec<_>>();
-    sessions.sort_by_key(|v| v.id);
+    let groups = &s.terminal.groups;
     arcnix_core::server_apps::TerminalLayout {
-        tabs: sessions
-            .iter()
+        tabs: groups
+            .window_ids()
+            .flat_map(|window| groups.tabs(window))
+            .filter_map(|id| s.terminal.session(*id))
             .filter(|v| !v.persistent_id.is_empty())
             .map(|v| arcnix_core::server_apps::TerminalTab {
                 id: v.persistent_id.clone(),
@@ -273,6 +270,7 @@ enum Input {
 #[derive(Serialize)]
 struct Metadata<'a> {
     dark: bool,
+    palette: TerminalPalette,
     font_family: &'static str,
     font_size: u8,
     cursor_style: arcnix_core::server_apps::CursorStyle,
@@ -410,6 +408,10 @@ impl Ui {
             return;
         }
         let (id, previous) = self.state.revise(|s| {
+            let position = server_apps_ui::current(s)
+                .app_settings
+                .terminal
+                .new_tab_position;
             let terminal = &mut s.terminal;
             terminal.menu = None;
             let name = if keep_active {
@@ -430,10 +432,24 @@ impl Ui {
             }
             terminal.next_id += 1;
             let id = terminal.next_id;
+            let groups = &mut terminal.groups;
+            let window = groups.current;
+            // Reconnecting replaces a tab in place. Only new tabs use the insertion preference.
+            let before = previous.or_else(|| {
+                if position != NewTabPosition::AfterCurrent {
+                    return None;
+                }
+                let selected = groups.selected(window)?;
+                groups
+                    .tabs(window)
+                    .windows(2)
+                    .find(|pair| pair[0] == selected)
+                    .map(|pair| pair[1])
+            });
+            groups.insert_before(window, id, before);
             if let Some(old) = previous {
-                terminal.groups.remove(old);
+                groups.remove(old);
             }
-            terminal.groups.add(id);
             terminal.active = SessionState {
                 id,
                 persistent_id,
@@ -1074,6 +1090,7 @@ fn page(ui: Ui, window: u32) -> impl Widget {
                 let prefs = &server_apps_ui::current(s).app_settings;
                 serde_json::to_string(&Metadata {
                     dark: prefs.terminal.theme.is_dark(s.system_dark),
+                    palette: prefs.terminal.palette,
                     font_family: prefs.terminal.font_family.css(),
                     font_size: prefs.terminal.font_size,
                     cursor_style: prefs.terminal.cursor_style,
