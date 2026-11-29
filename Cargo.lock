@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "arcnix"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "anyhow",
  "arcnix-core",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "arcnix-core"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

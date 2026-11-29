@@ -141,6 +141,30 @@ def main():
             dialog = panel.page.get_by_role('dialog', name='Software update', exact=True)
             dialog.get_by_role('button', name='Restart and install', exact=True).click()
         try:
+            for name, target in [('installed', version), ('older', '0.0.1'), ('pending', '9.9.9')]:
+                app = desktop('failure-' + name, automatic=True)
+                record = app.out/'updates/failure.json'
+                record.parent.mkdir(exist_ok=True)
+                message = 'Application directory is not writable'
+                record.write_text(json.dumps({'version': target, 'message': message}))
+                server.mode = 'good' if name == 'pending' else 'current'
+                with app:
+                    panel = settings(app)
+                    banner = app.page.locator('.update-banner')
+                    if name == 'pending':
+                        expect(banner).to_be_visible()
+                        check(panel)
+                        expect(panel.locator('.update-status')).to_have_text('A new version is available')
+                        expect(panel.locator('.update-error')).to_have_text(message)
+                    else:
+                        expect(banner).not_to_be_visible()
+                        expect(panel.locator('.update-error')).not_to_be_visible()
+                        check(panel)
+                        expect(panel.locator('.update-status')).to_have_text('You are using the latest stable version')
+                        expect(banner).not_to_be_visible()
+                        expect(panel.locator('.update-error')).not_to_be_visible()
+            server.mode = 'good'
+            checks.append('Startup and update checks ignore failures for installed or older versions and preserve a newer failed update for manual retry')
             readonly = desktop('readonly')
             invalid_config = b'{"version":1,"config":'
             readonly.config.write_bytes(invalid_config)

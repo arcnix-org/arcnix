@@ -143,9 +143,11 @@ pub(crate) fn restore(ui: &Ui) {
     if let Ok(bytes) = std::fs::read(root(ui).join("failure.json"))
         && bytes.len() < 32768
         && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(version) = value["version"].as_str()
+        && updates::is_newer_stable_version(version, env!("CARGO_PKG_VERSION")).unwrap_or(false)
     {
         ui.state.revise(|s| {
-            s.updates.failed_version = value["version"].as_str().map(str::to_owned);
+            s.updates.failed_version = Some(version.to_owned());
             s.updates.error = value["message"]
                 .as_str()
                 .unwrap_or("Previous update failed")
@@ -338,6 +340,7 @@ pub(crate) fn event(ui: &Ui, event: Event) {
             ui.state.revise(|s| match result {
                 Ok(Check::Current) => {
                     s.updates.phase = Phase::Current;
+                    s.updates.error.clear();
                     s.updates.prepared = None;
                     s.updates.release = None;
                 }

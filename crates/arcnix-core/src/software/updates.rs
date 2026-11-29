@@ -205,26 +205,27 @@ pub fn check_package(source: &Source, current: &str, package: Package) -> Result
     );
     parse(source, current, &bytes, package)
 }
+pub fn is_newer_stable_version(candidate: &str, current: &str) -> Result<bool> {
+    let version = Version::parse(candidate)?;
+    ensure!(
+        version.pre.is_empty() && version.build.is_empty(),
+        "Only stable version tags can be installed"
+    );
+    let installed = Version::parse(current)?;
+    Ok((version.major, version.minor, version.patch)
+        > (installed.major, installed.minor, installed.patch))
+}
 fn parse(source: &Source, current: &str, bytes: &[u8], package: Package) -> Result<Check> {
     let release: ApiRelease = serde_json::from_slice(bytes)?;
     ensure!(
         !release.draft && !release.prerelease,
         "Only published stable releases can be installed"
     );
-    let version = Version::parse(
-        release
-            .tag_name
-            .strip_prefix('v')
-            .context("Release tag must start with v")?,
-    )?;
-    ensure!(
-        version.pre.is_empty() && version.build.is_empty(),
-        "Only stable version tags can be installed"
-    );
-    let installed = Version::parse(current)?;
-    if (version.major, version.minor, version.patch)
-        <= (installed.major, installed.minor, installed.patch)
-    {
+    let version = release
+        .tag_name
+        .strip_prefix('v')
+        .context("Release tag must start with v")?;
+    if !is_newer_stable_version(version, current)? {
         return Ok(Check::Current);
     }
     ensure!(release.assets.len() <= 100, "Too many update assets");
