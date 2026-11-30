@@ -1431,6 +1431,12 @@ fn archives_are_created_and_extracted_on_the_server() -> Result<()> {
             arcnix_core::remote::file_permission_denied(&error),
             "{error:#}"
         );
+        // Reported by the helper itself, not through the SFTP fallback.
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Operation stopped") && !message.contains("Python 3"),
+            "{message}"
+        );
     }
 
     // Without Python 3: ZIPs fall back to Arcnix, tar.gz explains why it cannot.

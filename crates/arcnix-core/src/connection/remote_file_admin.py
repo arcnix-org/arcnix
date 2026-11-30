@@ -21,7 +21,7 @@ USER_MODE = False
 # In user mode a byte on stderr tells Arcnix the helper started and is alive,
 # so it can check for cancellation while a long archive operation runs.
 HEARTBEAT = b'\x06'
-last_beat = [0.0]
+last_beat = [float('-inf')]  # the first check always beats
 UMASK = os.umask(0o022)
 os.umask(UMASK)
 DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
