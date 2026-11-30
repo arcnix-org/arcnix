@@ -182,7 +182,11 @@ pub enum Action {
         preview: bool,
         cancel: Arc<AtomicBool>,
     },
-    ChangePermissionsAsAdmin(remote::PermissionsRetry, zeroize::Zeroizing<String>),
+    ChangePermissionsAsAdmin(
+        remote::PermissionsRetry,
+        zeroize::Zeroizing<String>,
+        Arc<AtomicBool>,
+    ),
     TransferInteractive {
         job: TransferJob,
         cancel: Arc<AtomicBool>,
@@ -1466,7 +1470,7 @@ pub(crate) fn start_with_limiter(
                 Action::OpenPdf(..) => Some(8),
                 Action::Trash { .. } => Some(4),
                 Action::Delete { .. } => Some(0),
-                Action::ChangePermissionsAsAdmin(retry, _) if retry.preview => Some(9),
+                Action::ChangePermissionsAsAdmin(retry, ..) if retry.preview => Some(9),
                 Action::Permissions { .. }
                 | Action::ChangePermissions { preview: false, .. }
                 | Action::ChangePermissionsAsAdmin(..) => Some(1),
@@ -1993,16 +1997,21 @@ pub(crate) fn start_with_limiter(
                                     )?;
                                 }
                             }
-                            Action::ChangePermissionsAsAdmin(mut retry, password) => {
+                            Action::ChangePermissionsAsAdmin(mut retry, password, cancel) => {
                                 file_completed = true;
-                                let result =
-                                    remote.change_permissions_as_admin(&retry, &password, || {
+                                let result = remote.change_permissions_as_admin(
+                                    &retry,
+                                    &password,
+                                    &cancel,
+                                    || {
                                         anyhow::ensure!(
-                                            generation.load(Ordering::Acquire) == epoch,
-                                            "Connection changed"
+                                            generation.load(Ordering::Acquire) == epoch
+                                                && !cancel.load(Ordering::Relaxed),
+                                            "Permission update canceled or connection changed"
                                         );
                                         Ok(())
-                                    });
+                                    },
+                                );
                                 if password.is_empty()
                                     && result
                                         .as_ref()
