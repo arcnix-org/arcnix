@@ -24,6 +24,7 @@ fn profile() -> Result<ServerProfile> {
         "Integration fixture must use a loopback address"
     );
     Ok(ServerProfile {
+        id: "loopback-fixture".into(),
         host: addr.ip().to_string(),
         port: addr.port(),
         username: "arcnix".into(),
@@ -1311,6 +1312,309 @@ fn planned_transfers_refuse_changed_sources_and_cancel_before_copy() -> Result<(
         .plan_transfer(TransferDirection::Download, &local, &remote, &cancel)
         .unwrap_err();
     assert!(error.is::<TransferCancelled>());
+    Ok(())
+}
+
+fn fixture_root() -> Result<PathBuf> {
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&fs::read(std::env::var("ARCNIX_TEST_FIXTURE")?)?)?;
+    Ok(fs::canonicalize(
+        fixture["root"].as_str().context("Missing fixture root")?,
+    )?)
+}
+
+/// Resume partials (`.arcnix-<destination>-<source>.part`) in `directory`.
+fn resume_partials(directory: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let resume = name
+            .strip_prefix(".arcnix-")
+            .and_then(|rest| rest.strip_suffix(".part"))
+            .and_then(|core| core.split_once('-'))
+            .is_some_and(|(destination, source)| {
+                [destination, source]
+                    .iter()
+                    .all(|part| part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+            });
+        if resume {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+/// A resumed attempt drops this much of the partial's end (`DISCARD_BYTES`).
+const DISCARD: u64 = 1024 * 1024;
+
+fn pattern(size: usize, seed: usize) -> Vec<u8> {
+    (0..size).map(|i| ((i * 31 + seed) % 251) as u8).collect()
+}
+
+struct Attempt {
+    result: Result<arcnix_core::transfer::TransferSummary>,
+    first_done: Option<u64>,
+    sent: u64,
+}
+
+/// Copies one planned file, cancelling once `stop_at` bytes have been sent.
+fn attempt(
+    session: &RemoteSession,
+    direction: arcnix_core::TransferDirection,
+    file: &arcnix_core::transfer::PlannedFile,
+    stop_at: Option<u64>,
+) -> Attempt {
+    let cancel = AtomicBool::new(false);
+    let mut first_done = None;
+    let mut sent = 0;
+    let result = session.copy_planned_file(
+        direction,
+        file,
+        &cancel,
+        &mut |done, total, actual| {
+            assert!(done <= total);
+            first_done.get_or_insert(done);
+            sent = actual;
+            if stop_at.is_some_and(|limit| actual >= limit) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+        &mut |_| Ok(arcnix_core::transfer::ConflictAction::Overwrite),
+    );
+    Attempt {
+        result,
+        first_done,
+        sent,
+    }
+}
+
+#[test]
+#[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
+fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
+    use arcnix_core::TransferDirection::Upload;
+    const SIZE: usize = 12 * 1024 * 1024;
+    const STOP: u64 = 5 * 1024 * 1024;
+    let session = connect()?;
+    let root = fixture_root()?;
+    let temp = Temp::new()?;
+    let folder = format!("/resume-upload-{}", new_id());
+    session.mkdir(&folder)?;
+    let server_folder = root.join(folder.trim_start_matches('/'));
+    let source = temp.join("disk.img");
+    fs::write(&source, pattern(SIZE, 1))?;
+    let remote = format!("{folder}/disk.img");
+    let cancel = AtomicBool::new(false);
+
+    // An interrupted attempt keeps its partial.
+    let plan = session.plan_transfer(Upload, &source, &remote, &cancel)?;
+    let first = attempt(&session, Upload, &plan.files[0], Some(STOP));
+    assert!(first.result.unwrap_err().is::<TransferCancelled>());
+    let partials = resume_partials(&server_folder)?;
+    assert_eq!(partials.len(), 1);
+    let kept = fs::metadata(&partials[0])?.len();
+    assert!((STOP..SIZE as u64).contains(&kept), "kept {kept} bytes");
+
+    // The next attempt continues from it, minus the discarded end, and sends
+    // only the remainder.
+    let second = attempt(&session, Upload, &plan.files[0], None);
+    second.result?;
+    assert_eq!(second.first_done, Some(kept - DISCARD));
+    assert_eq!(second.sent, SIZE as u64 - (kept - DISCARD));
+    assert_eq!(
+        fs::read(server_folder.join("disk.img"))?,
+        fs::read(&source)?
+    );
+    assert!(resume_partials(&server_folder)?.is_empty());
+
+    // A hole or garbage within the discarded end is harmless...
+    let target = format!("{folder}/hole.img");
+    let plan = session.plan_transfer(Upload, &source, &target, &cancel)?;
+    assert!(
+        attempt(&session, Upload, &plan.files[0], Some(STOP))
+            .result
+            .is_err()
+    );
+    let partial = resume_partials(&server_folder)?.remove(0);
+    let mut bytes = fs::read(&partial)?;
+    let length = bytes.len() as u64;
+    *bytes.last_mut().unwrap() ^= 0xff;
+    fs::write(&partial, bytes)?;
+    let resumed = attempt(&session, Upload, &plan.files[0], None);
+    resumed.result?;
+    assert_eq!(resumed.first_done, Some(length - DISCARD));
+    assert_eq!(
+        fs::read(server_folder.join("hole.img"))?,
+        fs::read(&source)?
+    );
+
+    // ...but a partial that differs from the source before it restarts from zero.
+    let target = format!("{folder}/tail.img");
+    let plan = session.plan_transfer(Upload, &source, &target, &cancel)?;
+    assert!(
+        attempt(&session, Upload, &plan.files[0], Some(STOP))
+            .result
+            .is_err()
+    );
+    let partial = resume_partials(&server_folder)?.remove(0);
+    let mut bytes = fs::read(&partial)?;
+    let compared = bytes.len() - DISCARD as usize - 1;
+    bytes[compared] ^= 0xff;
+    fs::write(&partial, bytes)?;
+    let restarted = attempt(&session, Upload, &plan.files[0], None);
+    restarted.result?;
+    assert_eq!(restarted.first_done, Some(0));
+    assert_eq!(restarted.sent, SIZE as u64);
+    assert_eq!(
+        fs::read(server_folder.join("tail.img"))?,
+        fs::read(&source)?
+    );
+
+    // A changed source gets a new partial; the old version's partial is swept.
+    let target = format!("{folder}/changed.img");
+    let plan = session.plan_transfer(Upload, &source, &target, &cancel)?;
+    assert!(
+        attempt(&session, Upload, &plan.files[0], Some(STOP))
+            .result
+            .is_err()
+    );
+    let old = resume_partials(&server_folder)?.remove(0);
+    // The old large partial also needs sweeping when the new source is small.
+    let changed = pattern(1024, 2);
+    fs::write(&source, &changed)?;
+    let plan = session.plan_transfer(Upload, &source, &target, &cancel)?;
+    let fresh = attempt(&session, Upload, &plan.files[0], None);
+    fresh.result?;
+    assert_eq!(fresh.first_done, Some(0));
+    assert!(!old.exists());
+    assert_eq!(fs::read(server_folder.join("changed.img"))?, changed);
+    assert!(resume_partials(&server_folder)?.is_empty());
+
+    // A failure other than a lost connection or a cancel removes the partial:
+    // here the source shrinks while it is being read.
+    let target = format!("{folder}/shrunk.img");
+    let shrinking = temp.join("shrinking.img");
+    fs::write(&shrinking, pattern(SIZE, 5))?;
+    let plan = session.plan_transfer(Upload, &shrinking, &target, &cancel)?;
+    let mut shrunk = false;
+    let failed = session.copy_planned_file(
+        Upload,
+        &plan.files[0],
+        &cancel,
+        &mut |_, _, actual| {
+            if actual >= STOP && !shrunk {
+                shrunk = true;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&shrinking)
+                    .and_then(|file| file.set_len(STOP + 1024 * 1024))
+                    .unwrap();
+            }
+        },
+        &mut |_| Ok(arcnix_core::transfer::ConflictAction::Overwrite),
+    );
+    let error = failed.unwrap_err();
+    assert!(!error.is::<TransferCancelled>(), "{error:#}");
+    assert!(resume_partials(&server_folder)?.is_empty());
+
+    // An explicit discard removes a partial a cancel kept.
+    fs::write(&source, pattern(SIZE, 2))?;
+    let target = format!("{folder}/discarded.img");
+    let plan = session.plan_transfer(Upload, &source, &target, &cancel)?;
+    assert!(
+        attempt(&session, Upload, &plan.files[0], Some(STOP))
+            .result
+            .is_err()
+    );
+    assert_eq!(resume_partials(&server_folder)?.len(), 1);
+    session.discard_planned_partial(Upload, &plan.files[0])?;
+    assert!(resume_partials(&server_folder)?.is_empty());
+    // Discarding again (nothing left) is not an error.
+    session.discard_planned_partial(Upload, &plan.files[0])?;
+
+    // Small files keep the old behaviour: no partial survives a cancel.
+    let small = temp.join("small.bin");
+    fs::write(&small, pattern(2 * 1024 * 1024, 3))?;
+    let plan = session.plan_transfer(Upload, &small, &format!("{folder}/small.bin"), &cancel)?;
+    assert!(
+        attempt(&session, Upload, &plan.files[0], Some(1024 * 1024))
+            .result
+            .is_err()
+    );
+    let leftovers = fs::read_dir(&server_folder)?
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+        .count();
+    assert_eq!(leftovers, 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
+fn large_planned_downloads_resume_after_a_dropped_connection() -> Result<()> {
+    use arcnix_core::TransferDirection::Download;
+    const SIZE: usize = 12 * 1024 * 1024;
+    let root = fixture_root()?;
+    let temp = Temp::new()?;
+    let session = connect()?;
+    let remote = format!("/resume-fixture-drop-once-{}.img", new_id());
+    let content = pattern(SIZE, 4);
+    fs::write(root.join(remote.trim_start_matches('/')), &content)?;
+    let local = temp.join("download.img");
+    let plan = session.plan_transfer(Download, &local, &remote, &AtomicBool::new(false))?;
+
+    // The server drops the SSH connection part-way through the read.
+    let marker = root
+        .parent()
+        .context("fixture root has no parent")?
+        .join("drop-transfer-after");
+    fs::write(&marker, (4 * 1024 * 1024).to_string())?;
+    let dropped = attempt(&session, Download, &plan.files[0], None);
+    let error = dropped.result.unwrap_err();
+    assert!(
+        arcnix_core::transport_error::is_connection_error(&error),
+        "{error:#}"
+    );
+    assert!(!marker.exists());
+    let partials = resume_partials(&temp.0)?;
+    assert_eq!(partials.len(), 1);
+    let kept = fs::metadata(&partials[0])?.len();
+    assert!(kept > DISCARD && kept < SIZE as u64);
+
+    // A different saved server must not reuse the partial even if paths,
+    // size and mtime match. Cancelling its download must leave ours intact.
+    let mut other = profile()?;
+    other.id = "other-fixture".into();
+    let pending = PendingConnection::open(&other)?;
+    let key = pending.fingerprint().to_owned();
+    let other_session = pending.authenticate("arcnix-test", &key)?;
+    let other_plan =
+        other_session.plan_transfer(Download, &local, &remote, &AtomicBool::new(false))?;
+    let separate = attempt(
+        &other_session,
+        Download,
+        &other_plan.files[0],
+        Some(DISCARD),
+    );
+    assert!(separate.result.unwrap_err().is::<TransferCancelled>());
+    assert_eq!(separate.first_done, Some(0));
+    RemoteSession::discard_disconnected_download(&other, &key, &other_plan.files[0])?;
+    assert_eq!(resume_partials(&temp.0)?, partials);
+
+    // A new session continues the same partial.
+    let resumed = attempt(&connect()?, Download, &plan.files[0], None);
+    resumed.result?;
+    assert_eq!(resumed.first_done, Some(kept - DISCARD));
+    assert_eq!(resumed.sent, SIZE as u64 - (kept - DISCARD));
+    assert_eq!(fs::read(&local)?, content);
+    assert!(resume_partials(&temp.0)?.is_empty());
+    // A crash after no-overwrite publication can leave the partial linked
+    // to the destination. A later interrupted overwrite must preserve it.
+    fs::hard_link(&local, &partials[0])?;
+    let interrupted = attempt(&connect()?, Download, &plan.files[0], Some(DISCARD));
+    assert!(interrupted.result.unwrap_err().is::<TransferCancelled>());
+    assert_eq!(interrupted.first_done, Some(0));
+    assert_eq!(fs::read(&local)?, content);
     Ok(())
 }
 

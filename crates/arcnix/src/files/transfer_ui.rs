@@ -314,7 +314,7 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
             )),
             (
                 btn("取消队列", move || {
-                    cancel.cancel_all();
+                    cancel.cancel_all(true);
                     cancel.close_dialog();
                 }),
                 sapid::button()
