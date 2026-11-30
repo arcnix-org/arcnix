@@ -381,12 +381,22 @@ def publish(work, dest, stem, suffix, ext):
     raise ValueError('No unused destination name is available')
 
 
-def load_archive(request):
-    """Archive code travels in the digest-checked private request, which keeps
-    this program within the SSH request size limit."""
-    require(request['action']['kind'] in ARCHIVE_KINDS and isinstance(request.get('archive'), str),
-            'Missing archive support')
-    exec(compile(request['archive'], '<arcnix-archive>', 'exec'), globals())
+def load_extension(request):
+    """Archive and permission code travels in the digest-checked private
+    request, which keeps this program within the SSH request size limit."""
+    require(isinstance(request.get('extension'), str), 'Missing helper extension')
+    exec(compile(request['extension'], '<arcnix-extension>', 'exec'), globals())
+
+
+def run_request(request):
+    """Operations that need an extension, shared by the root and user modes."""
+    if request['operation'] == 'permissions':
+        load_extension(request)
+        return change_permissions(request['targets'], request['change'], request['preview'])
+    require(request['operation'] == 'manage', 'Unknown file operation')
+    if request['action']['kind'] in ARCHIVE_KINDS:
+        load_extension(request)
+    return manage(request['action'], request['targets'])
 
 
 def manage(action, targets):
@@ -478,12 +488,10 @@ def run(path, digest):
     require(len(data) <= REQUEST_LIMIT and hashlib.sha256(data).hexdigest() == digest,
             'File request changed or is unavailable to the SSH shell')
     request = json.loads(data)
-    if request['operation'] == 'manage' and request['action']['kind'] in ARCHIVE_KINDS:
-        load_archive(request)
+    if request['operation'] in ('manage', 'permissions'):
+        return run_request(request)
     if request['operation'] == 'read':
         return read_text(request['path'])
-    if request['operation'] == 'manage':
-        return manage(request['action'], request['targets'])
     if request['operation'] == 'delete':
         return delete(request['targets'])
     require(request['operation'] == 'save', 'Unknown administrator file operation')
@@ -491,7 +499,7 @@ def run(path, digest):
 
 
 def run_user(path, digest):
-    """Archive operations on the SSH user's own files, without sudo."""
+    """Archive and permission operations as the SSH user, without sudo."""
     global USER_MODE
     USER_MODE = True
     check_client()  # first heartbeat: the helper runs
@@ -504,10 +512,7 @@ def run_user(path, digest):
             data = source.read(REQUEST_LIMIT + 1)
     require(len(data) <= REQUEST_LIMIT and hashlib.sha256(data).hexdigest() == digest,
             'File request changed or is unavailable')
-    request = json.loads(data)
-    require(request['operation'] == 'manage', 'Unknown file operation')
-    load_archive(request)
-    return manage(request['action'], request['targets'])
+    return run_request(json.loads(data))
 
 
 def permission_denied(error):

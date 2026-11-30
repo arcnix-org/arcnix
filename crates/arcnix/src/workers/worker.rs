@@ -174,6 +174,19 @@ pub enum Action {
         mode: u32,
         cancel: Arc<AtomicBool>,
     },
+    /// Recursive or ownership changes through the server's file helper;
+    /// `preview` only counts the entries.
+    ChangePermissions {
+        targets: Vec<arcnix_core::deletion::Target>,
+        change: arcnix_core::permissions::Change,
+        preview: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    ChangePermissionsAsAdmin(
+        remote::PermissionsRetry,
+        zeroize::Zeroizing<String>,
+        Arc<AtomicBool>,
+    ),
     TransferInteractive {
         job: TransferJob,
         cancel: Arc<AtomicBool>,
@@ -291,6 +304,8 @@ pub enum Update {
     Alive,
     FileMetadata(Result<arcnix_core::permissions::Metadata, String>),
     Permissions(Result<usize, String>),
+    PermissionsPreview(Result<arcnix_core::permissions::Counts, String>),
+    PermissionsAdminRequired(remote::PermissionsRetry),
     DeletionProgress(arcnix_core::deletion::Progress),
     Operations(crate::operations_worker::Event),
     Terminal(crate::terminal_worker::Event),
@@ -1455,7 +1470,11 @@ pub(crate) fn start_with_limiter(
                 Action::OpenPdf(..) => Some(8),
                 Action::Trash { .. } => Some(4),
                 Action::Delete { .. } => Some(0),
-                Action::Permissions { .. } => Some(1),
+                Action::ChangePermissionsAsAdmin(retry, ..) if retry.preview => Some(9),
+                Action::Permissions { .. }
+                | Action::ChangePermissions { preview: false, .. }
+                | Action::ChangePermissionsAsAdmin(..) => Some(1),
+                Action::ChangePermissions { preview: true, .. } => Some(9),
                 Action::FileMetadata(_) => Some(2),
                 Action::CodeFile(_) | Action::AttachCodePage { .. } => Some(3),
                 Action::TextRead { .. } | Action::TextSave { .. } | Action::TextSaveAs { .. } => {
@@ -1933,6 +1952,85 @@ pub(crate) fn start_with_limiter(
                                     })?;
                                 }
                             }
+                            Action::ChangePermissions {
+                                targets,
+                                change,
+                                preview,
+                                cancel,
+                            } => {
+                                file_completed = true;
+                                let check = || {
+                                    anyhow::ensure!(
+                                        generation.load(Ordering::Acquire) == epoch
+                                            && !cancel.load(Ordering::Relaxed),
+                                        "Permission update canceled or connection changed"
+                                    );
+                                    Ok(())
+                                };
+                                let result =
+                                    remote.change_permissions(&targets, &change, preview, &check);
+                                if let Err(error) = &result
+                                    && remote::file_permission_denied(error)
+                                    && check().is_ok()
+                                {
+                                    match remote.prepare_permissions_retry(targets, change, preview)
+                                    {
+                                        Ok(retry) => send(Update::PermissionsAdminRequired(retry)),
+                                        Err(reason) => {
+                                            let message = format!("{error:#}. {reason:#}");
+                                            send(if preview {
+                                                Update::PermissionsPreview(Err(message))
+                                            } else {
+                                                Update::Permissions(Err(message))
+                                            });
+                                        }
+                                    }
+                                } else if preview {
+                                    publish_file_result(result, |result| {
+                                        send(Update::PermissionsPreview(result))
+                                    })?;
+                                } else {
+                                    publish_file_result(
+                                        result
+                                            .map(|counts| (counts.files + counts.folders) as usize),
+                                        |result| send(Update::Permissions(result)),
+                                    )?;
+                                }
+                            }
+                            Action::ChangePermissionsAsAdmin(mut retry, password, cancel) => {
+                                file_completed = true;
+                                let result = remote.change_permissions_as_admin(
+                                    &retry,
+                                    &password,
+                                    &cancel,
+                                    || {
+                                        anyhow::ensure!(
+                                            generation.load(Ordering::Acquire) == epoch
+                                                && !cancel.load(Ordering::Relaxed),
+                                            "Permission update canceled or connection changed"
+                                        );
+                                        Ok(())
+                                    },
+                                );
+                                if password.is_empty()
+                                    && result
+                                        .as_ref()
+                                        .is_err_and(|e| e.is::<remote::SudoPasswordRequired>())
+                                {
+                                    retry.needs_password = true;
+                                    send(Update::PermissionsAdminRequired(retry));
+                                } else if retry.preview {
+                                    publish_file_result(result, |result| {
+                                        send(Update::PermissionsPreview(result))
+                                    })?;
+                                } else {
+                                    publish_file_result(
+                                        result
+                                            .map(|counts| (counts.files + counts.folders) as usize),
+                                        |result| send(Update::Permissions(result)),
+                                    )?;
+                                }
+                            }
                             Action::ResolveFileAlias(path) => {
                                 file_completed = true;
                                 publish_file_result(remote.resolve_file_alias(&path), |result| {
@@ -2016,6 +2114,7 @@ pub(crate) fn start_with_limiter(
                                 result: Err(FileFailure::ordinary(message)),
                             },
                             1 => Update::Permissions(Err(message)),
+                            9 => Update::PermissionsPreview(Err(message)),
                             3 => Update::CodeFile(Err(message)),
                             4 => Update::Trash {
                                 remote: true,

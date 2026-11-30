@@ -2795,6 +2795,23 @@ Linux 目录	Linux directory
 以管理员身份压缩以下项目。	Compress the following items as administrator.
 以管理员身份将以下项目压缩为 tar.gz。	Create a tar.gz archive of the following items as administrator.
 以管理员身份解压此压缩包。	Extract this archive as administrator.
+以管理员身份修改以下项目的权限或所有者。	Change permissions or ownership of the following items as administrator.
+应用到文件夹内的所有项目	Apply to all items inside the folders
+修改方式	Change
+统一权限	Same mode for all
+文件与文件夹分开	Separate file and folder modes
+按位修改	Change bits
+文件权限（八进制）	File mode (octal)
+新所有者	New owner
+新组	New group
+不修改	Unchanged
+将修改 {folders} 个文件夹和 {files} 个文件	Will change {folders} folders and {files} files
+；跳过 {count} 个链接或特殊项目	; skipping {count} links or special items
+以管理员身份统计所选项目。	Count the selected items as administrator.
+修改所选项目及其中的所有内容；不跟随符号链接，也不进入其他文件系统。	Changes the selected items and everything inside them; links are not followed and other filesystems are not entered.
+正在统计受影响的项目…	Counting affected items…
+应用更改	Apply changes
+统计受影响的项目	Count affected items
 以管理员身份创建符号链接。	Create symbolic links as administrator.
 服务器要求进行 sudo 认证。密码不会保存。	The server requires sudo authentication. The password is not saved.
 此操作需要管理员权限。请关闭对话框后重试剩余项目。	Administrator permission required. Close the dialog and retry the remaining items.

@@ -11,12 +11,14 @@ pub(crate) enum Retry {
     CodeSave(u64, arcnix_core::remote::AdminTextRetry),
     Read(text_editor::Surface, arcnix_core::remote::AdminTextRetry),
     CodeRead(u64, arcnix_core::remote::AdminTextRetry),
+    Permissions(arcnix_core::remote::PermissionsRetry),
 }
 
 impl Retry {
     fn needs_password(&self) -> bool {
         match self {
             Self::Manage(r) => r.needs_password,
+            Self::Permissions(r) => r.needs_password,
             Self::Read(_, r) | Self::CodeRead(_, r) | Self::Save(_, r) | Self::CodeSave(_, r) => {
                 r.needs_password
             }
@@ -67,6 +69,9 @@ pub(crate) fn reset(s: &mut State) {
 }
 
 fn editor_dialog(s: &State, retry: &Retry) -> Option<Dialog> {
+    if matches!(retry, Retry::Permissions(_)) {
+        return s.properties.is_some().then_some(Dialog::FileProperties);
+    }
     (matches!(
         retry,
         Retry::Save(text_editor::Surface::Transfer, _)
@@ -123,6 +128,9 @@ fn submit(ui: &Ui) {
                 code_workbench::retry_read(ui, serial, r, prompt.password)
             }
             Retry::Manage(retry) => file_actions::retry_as_admin(ui, retry, prompt.password),
+            Retry::Permissions(retry) => {
+                file_properties::retry_as_admin(ui, retry, prompt.password)
+            }
             Retry::Delete(targets) => {
                 ui.state.revise(|s| {
                     s.dialog = Some(Dialog::DeleteFiles {
@@ -172,6 +180,8 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                 arcnix_core::remote::FileAction::Extract(_) => "Extract this archive as administrator.",
                                 _ => "Create symbolic links as administrator.",
                             },
+                            Retry::Permissions(r) if r.preview => "Count the selected items as administrator.",
+                            Retry::Permissions(_) => "Change permissions or ownership of the following items as administrator.",
                             Retry::Read(..) | Retry::CodeRead(..) => "You do not have permission to read this file.",
                             Retry::Delete(_) => {
                                 "Permanently delete the selected remote items as administrator."
@@ -197,6 +207,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                     }
                                     paths
                                 }
+                                Some(Retry::Permissions(retry)) => retry.targets.iter().map(|t| display_path(&t.path)).collect::<Vec<_>>().join("\n"),
                                 Some(Retry::Read(_, r) | Retry::CodeRead(_, r)) => display_path(&r.path),
                                 Some(Retry::Delete(targets)) => targets
                                     .iter()

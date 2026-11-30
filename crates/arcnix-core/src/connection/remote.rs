@@ -32,7 +32,8 @@ mod recycle;
 mod resume;
 pub use file_actions::{DesktopDrop, FileAction, is_archive_name};
 pub use file_admin::{
-    AdminTextRetry, ManagedFileRetry, SudoPasswordRequired, file_permission_denied,
+    AdminTextRetry, ManagedFileRetry, PermissionsRetry, SudoPasswordRequired,
+    file_permission_denied,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(15);

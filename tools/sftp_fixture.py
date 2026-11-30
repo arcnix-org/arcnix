@@ -36,7 +36,7 @@ ARCHIVE_PREFIX = ('export LC_ALL=C; command -v python3 >/dev/null 2>&1 || exit 8
 
 
 def archive_reply(server, channel, text):
-    """Archive actions: run the repository's own file helper, never the
+    """Archive and permission actions: run the repository's own file helper, never the
     command text, on the request with its server paths mapped into the
     fixture root. A `no-python3` marker beside the root simulates a server
     without Python 3, and `old-python3` one whose Python cannot run it."""
@@ -67,14 +67,19 @@ def archive_reply(server, channel, text):
     if hashlib.sha256(data).hexdigest() != digest:
         return finish(1, err=b'File request changed or is unavailable')
     request = json.loads(data)
-    if (request.get('operation') != 'manage'
-            or request.get('action', {}).get('kind') not in ('compress', 'compress_tar_gz', 'extract')
-            or request.get('archive') != helper.with_name('remote_archive.py').read_text(encoding='utf-8')):
-        return finish(1, err=b'Unexpected fixture archive request')
+    if request.get('operation') == 'permissions':
+        module = 'remote_permissions.py'
+    elif (request.get('operation') == 'manage'
+          and request.get('action', {}).get('kind') in ('compress', 'compress_tar_gz', 'extract')):
+        module = 'remote_archive.py'
+    else:
+        return finish(1, err=b'Unexpected fixture operation')
+    if request.get('extension') != helper.with_name(module).read_text(encoding='utf-8'):
+        return finish(1, err=b'Unexpected fixture helper extension')
     mapped = lambda path: str(root) + path.rstrip('/') if path != '/' else str(root)
     for target in request['targets']:
         target['path'] = mapped(target['path'])
-    if request['action'].get('destination') is not None:
+    if request.get('action', {}).get('destination') is not None:
         request['action']['destination'] = mapped(request['action']['destination'])
     payload = json.dumps(request).encode()
     with tempfile.TemporaryDirectory() as folder:
@@ -781,7 +786,7 @@ class Authentication(paramiko.ServerInterface):
         def reply():
             # Deliberately does not execute arbitrary commands on the developer's machine.
             text = command.decode()
-            if text.startswith('# arcnix:files:archive\n'):
+            if text.startswith('# arcnix:files:helper\n'):
                 return archive_reply(self, channel, text)
             if self.username == "arcnix-windows":
                 from server_apps_fixture import windows_inventory_reply
