@@ -584,11 +584,10 @@ impl RemoteSession {
                     if let Some((done, percent)) = parse_progress(&pending[..end]) {
                         started = true;
                         // Unknown (0) until rsync reports a percentage.
-                        let total = if percent > 0 {
-                            (done.saturating_mul(100) / percent).max(done)
-                        } else {
-                            0
-                        };
+                        let total = done
+                            .saturating_mul(100)
+                            .checked_div(percent)
+                            .map_or(0, |total| total.max(done));
                         progress(done, total);
                     }
                     pending.drain(..=end);
