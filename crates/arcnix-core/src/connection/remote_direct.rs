@@ -161,21 +161,32 @@ fn parse_progress(text: &str) -> Option<(u64, u64)> {
 
 /// Waits for and holds `~/.ssh/.arcnix-keys.lock` while `body` edits
 /// authorized_keys, so concurrent copies from one account never lose each
-/// other's changes. The lock is released explicitly, never by a trap, so it
-/// does not depend on when a shell runs traps; `body` must release it
-/// (`rmdir "$lock"`) before any early exit. A lock older than a minute is
+/// other's changes. The lock file is created by the shell itself with
+/// noclobber (an exclusive open): `mkdir` is not exclusive everywhere, as
+/// some coreutils check for the folder before creating it. The lock is
+/// released explicitly, never by a trap; `body` must release it
+/// (`rm -f "$lock"`) before any early exit. A lock older than a minute is
 /// from an interrupted run.
 fn with_keys_lock(body: &str) -> String {
     format!(
         "lock=\"$HOME/.ssh/.arcnix-keys.lock\"\ntries=0\n\
-         until mkdir \"$lock\" 2>/dev/null; do\n\
+         until (set -C; : > \"$lock\") 2>/dev/null; do\n\
            tries=$((tries + 1))\n\
-           if [ \"$tries\" -ge 10 ]; then find \"$HOME/.ssh/\" -maxdepth 1 -name .arcnix-keys.lock -type d -mmin +1 -exec rmdir {{}} + 2>/dev/null || true; fi\n\
+           if [ \"$tries\" -ge 10 ]; then find \"$HOME/.ssh/\" -maxdepth 1 -name .arcnix-keys.lock -type f -mmin +1 -exec rm -f {{}} + 2>/dev/null || true; fi\n\
            [ \"$tries\" -lt 75 ] || {{ echo 'authorized_keys is busy' >&2; exit 84; }}\n\
            sleep 1\n\
-         done\n{body}\nrmdir \"$lock\""
+         done\n{body}\nrm -f \"$lock\""
     )
 }
+
+/// Creates the private folder `$dir` and checks that it is new: some
+/// `mkdir` implementations succeed on an existing folder, which must never
+/// be reused.
+const MAKE_PRIVATE_FOLDER: &str = "mkdir -m 700 \"$dir\"\n\
+     [ -d \"$dir\" ] && [ ! -L \"$dir\" ] \
+     && [ -n \"$(find \"$dir\" -maxdepth 0 -user \"$(id -u)\" -perm 700)\" ] \
+     && [ -z \"$(ls -A \"$dir\")\" ] \
+     || { echo 'Cannot create a private temporary folder' >&2; exit 85; }";
 
 /// The SSH options both the probe and rsync use to reach the source: only
 /// the temporary key, only the verified host key, no user configuration.
@@ -225,7 +236,7 @@ fn destination_prepare(folder: &str, known_host: &str, key_folder: &str) -> Stri
          for tool in rsync ssh ssh-keygen; do command -v \"$tool\" >/dev/null 2>&1 || {{ echo \"$tool is not installed on the destination server\" >&2; exit 81; }}; done\n\
          [ -d {folder} ] || {{ echo 'The destination folder does not exist' >&2; exit 82; }}\n\
          find /tmp/ -maxdepth 1 -name 'arcnix-direct-key.*' -type d -user \"$(id -u)\" -mmin +1440 -exec rm -rf {{}} + 2>/dev/null || true\n\
-         dir={key_folder}\nmkdir -m 700 \"$dir\"\n\
+         dir={key_folder}\n{MAKE_PRIVATE_FOLDER}\n\
          ssh-keygen -q -t ed25519 -N '' -C arcnix-direct -f \"$dir/key\" >/dev/null\n\
          printf '%s\\n' {known} > \"$dir/known_hosts\"\n\
          cat \"$dir/key.pub\"",
@@ -278,7 +289,7 @@ fn destination_copy(
 fn rewrite_keys(arguments: &str) -> String {
     with_keys_lock(&format!(
         "tmp=\"$HOME/.ssh/.arcnix-keys.$$\"\n\
-         if awk {arguments} \"$keys\" > \"$tmp\" && mv -f \"$tmp\" \"$keys\"; then :; else rm -f \"$tmp\"; rmdir \"$lock\"; exit 83; fi"
+         if awk {arguments} \"$keys\" > \"$tmp\" && mv -f \"$tmp\" \"$keys\"; then :; else rm -f \"$tmp\"; rm -f \"$lock\"; exit 83; fi"
     ))
 }
 
@@ -304,7 +315,7 @@ fn source_prepare(parent: &str, name: &str, key: &str, marker: &str, folder: &st
          now=$(date +%s)\nkeys=\"$HOME/.ssh/authorized_keys\"\n\
          [ -d \"$HOME/.ssh\" ] || mkdir -m 700 \"$HOME/.ssh\"\n\
          find /tmp/ -maxdepth 1 -name 'arcnix-direct-source.*' -type d -user \"$(id -u)\" -mmin +{stale} -exec rm -rf {{}} + 2>/dev/null || true\n\
-         dir={folder}\nmkdir -m 700 \"$dir\"\n\
+         dir={folder}\n{MAKE_PRIVATE_FOLDER}\n\
          expires=$((now + {KEY_WINDOW}))\n\
          printf '%s\\n' \"$expires\" > \"$dir/expires\"\n\
          printf '%s' {serve} > \"$dir/serve\"\n\
@@ -687,11 +698,11 @@ mod tests {
                 .1;
             // Every exit while holding the lock releases it first.
             for (index, _) in locked.match_indices("exit ") {
-                assert!(locked[..index].ends_with("rmdir \"$lock\"; "), "{script}");
+                assert!(locked[..index].ends_with("rm -f \"$lock\"; "), "{script}");
             }
             assert!(
-                locked.trim_end().ends_with("rmdir \"$lock\"")
-                    || locked.contains("rmdir \"$lock\"\n"),
+                locked.trim_end().ends_with("rm -f \"$lock\"")
+                    || locked.contains("rm -f \"$lock\"\n"),
                 "{script}"
             );
         }
@@ -932,6 +943,21 @@ mod tests {
             format!("{mine}\n{other}\n")
         );
         assert!(!Path::new(&missing).exists());
+
+        // An existing folder is never reused, whatever mkdir reports.
+        let taken = private_folder(SOURCE_FOLDER);
+        fs::create_dir(&taken).unwrap();
+        fs::write(Path::new(&taken).join("planted"), "x").unwrap();
+        let (code, ..) = run_source(
+            &source_prepare(parent, "file x", "ssh-ed25519 AAAAkey3", marker, &taken),
+            &home,
+        );
+        assert_ne!(code, 0);
+        assert_eq!(
+            fs::read_to_string(&keys).unwrap(),
+            format!("{mine}\n{other}\n")
+        );
+        let _ = fs::remove_dir_all(&taken);
 
         // Copies running at once from one account keep each other's keys.
         // Runs are traced with `sh -x` so a failure shows how they interleaved.
