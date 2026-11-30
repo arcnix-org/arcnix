@@ -764,7 +764,8 @@ SSH 保活	SSH keepalive
 单个文件大小上限	Maximum size per file
 保留的旧日志文件数	Old log files to keep
 当前文件写满后会新建日志文件。旧文件数量超过上限时，将删除最早的文件。	When a file fills up, Arcnix starts a new one and removes the oldest files beyond this limit.
-恢复日志默认设置	Restore logging defaults
+恢复本次会话记录默认设置	Restore session activity defaults
+恢复本地日志默认设置	Restore local log defaults
 选择文件夹	Select folder
 默认本地目录	Default local directory
 记住此服务器的浏览位置	Remember browsing locations for this server
@@ -1932,6 +1933,7 @@ SIGKILL 会立即结束此进程，未保存的数据可能丢失。此进程的
 无法获取网络命名空间身份，已禁用强制结束	Network namespace identity is unavailable; force ending is disabled
 显示上次的端口快照	Showing the previous port snapshot
 桌面	Desktop
+连接桌面	Connect to desktop
 传输文件	Transfer files
 终端、资源、软件与服务，尽在服务器桌面。	Terminal, resources, software and services in one desktop.
 在本地与服务器之间浏览、上传和下载文件。	Browse, upload and download between your computer and server.

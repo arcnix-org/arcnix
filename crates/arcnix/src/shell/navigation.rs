@@ -560,9 +560,10 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                             let ui = ui.clone();
                             move || connection_controls(ui.clone())
                         }),
-                        when(state.map(|s| s.navigation != Page::Servers), || {
-                            text().class("header-product").content("Arcnix")
-                        }),
+                        when(
+                            state.map(|s| !matches!(s.navigation, Page::Servers | Page::Settings)),
+                            || text().class("header-product").content("Arcnix"),
+                        ),
                     )),
                 col().class("workspace-content").fill((
                     when(

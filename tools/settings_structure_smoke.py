@@ -65,6 +65,7 @@ def main():
             for category,titles in expected.items():
                 app.settings(category)
                 expect(page.locator('.page-header-title')).to_have_text(category)
+                expect(page.locator('.header-product')).to_have_count(0)
                 expect(page.locator('.settings-section:visible .settings-section-title')).to_have_text(titles)
                 expect(page.locator('.settings-page .software-error:visible')).to_have_count(0)
                 if category!='Updates': expect(page.locator('.update-panel')).not_to_be_visible()
@@ -98,9 +99,9 @@ def main():
             expect(page.locator('.local-log-feedback')).to_contain_text('Automatically save logs to this computer')
             assert not (out/'logs').exists()
             app.settings('Logging')
-            restore_log = page.get_by_role('button', name='Restore logging defaults', exact=True)
-            expect(restore_log).to_be_disabled()
-            expect(page.locator('.settings-section:visible .settings-restore')).to_have_count(0)
+            headings = page.locator('.settings-section:visible .settings-card-heading')
+            expect(headings.filter(has_text='Session activity').get_by_role('button', name='Restore session activity defaults')).to_be_disabled()
+            expect(headings.filter(has_text='Local log').get_by_role('button', name='Restore local log defaults')).to_be_disabled()
             page.get_by_role('button', name='View session activity', exact=True).click()
             expect(page.locator('.notifications-page')).to_be_visible()
             app.settings('Logging')
@@ -175,14 +176,23 @@ def main():
             current_log = good/'arcnix.log'
             previous_bytes = current_log.read_bytes()
             page.get_by_role('checkbox', name='在新记录前显示时间', exact=True).uncheck()
-            page.get_by_role('combobox', name='单个文件大小上限', exact=True).select_option(label='50 MiB')
-            page.get_by_role('combobox', name='保留的旧日志文件数', exact=True).select_option(label='5')
+            for name, option in [('单个文件大小上限', '50 MiB'), ('保留的旧日志文件数', '5')]:
+                page.get_by_role('combobox', name=name, exact=True).click()
+                page.get_by_role('option', name=option, exact=True).click()
             page.get_by_role('textbox', name='保存文件夹', exact=True).fill(str(out/'unsaved'))
             before_restore = json.loads(app.config.read_bytes())['config']['settings']
-            restore_log = page.get_by_role('button', name='恢复日志默认设置', exact=True)
+            restore_activity = page.get_by_role('button', name='恢复本次会话记录默认设置', exact=True)
+            restore_log = page.get_by_role('button', name='恢复本地日志默认设置', exact=True)
+            restore_activity.click()
+            expect(restore_activity).to_be_disabled()
+            expect(page.get_by_role('textbox', name='保存文件夹', exact=True)).to_have_value(str(out/'unsaved'))
+            assert json.loads(app.config.read_bytes())['config']['settings']['logging'] == dict(before_restore['logging'], timestamps=True)
+            page.get_by_role('checkbox', name='在新记录前显示时间', exact=True).uncheck()
             restore_log.click()
             expect(restore_log).to_be_disabled()
             expect(page.get_by_role('switch', name='自动保存日志到本机', exact=True)).not_to_be_checked()
+            expect(page.get_by_role('checkbox', name='在新记录前显示时间', exact=True)).not_to_be_checked()
+            restore_activity.click()
             expect(page.get_by_role('checkbox', name='在新记录前显示时间', exact=True)).to_be_checked()
             expect(page.get_by_role('textbox', name='保存文件夹', exact=True)).not_to_be_visible()
             after_restore = json.loads(app.config.read_bytes())['config']['settings']
@@ -201,7 +211,7 @@ def main():
             expect(track).not_to_have_css('background-color', 'rgba(0, 0, 0, 0)')
             expect(page.get_by_role('textbox', name='保存文件夹', exact=True)).to_have_value(str(out/'logs'))
             page.screenshot(path=str(out/'logging-chinese-light-on.png'), animations='disabled')
-            checks.append('One scoped reset restores all log preferences and clears the folder draft while preserving saved log contents and other settings')
+            checks.append('Each logging section restores its own defaults while preserving saved log contents and other settings')
     result=dict(passed=len(checks),checks=checks,artifacts=str(out)); (out/'results.json').write_text(json.dumps(result,indent=2)); print(json.dumps(result))
 
 

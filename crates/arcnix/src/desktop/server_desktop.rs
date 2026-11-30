@@ -1027,9 +1027,9 @@ pub(crate) fn entry(ui: Ui, tab: Tab) -> impl Widget {
     };
     sapid::button()
         .class(if tab == Tab::Desktop {
-            "workspace-entry overview-connect entry-desktop"
+            "workspace-entry overview-connect"
         } else {
-            "workspace-entry overview-transfer entry-files"
+            "workspace-entry overview-transfer"
         })
         .name(i18n::bind(tab.label()))
         .fill((
@@ -1701,7 +1701,6 @@ pub(crate) fn desktop(ui: Ui) -> impl Widget {
 
 pub(crate) fn reconnect(ui: Ui) -> impl Widget {
     let state = ui.state;
-    let connect = ui.clone();
     col().class("workspace-reconnect").fill((
         icons::glyph(Icon::Server),
         text().class("page-title").content(i18n::bind(
@@ -1723,9 +1722,8 @@ pub(crate) fn reconnect(ui: Ui) -> impl Widget {
                 }
                 .to_owned()
             }))),
-        btn("连接", move || connect.request_connect())
+        btn("连接", move || ui.request_connect())
             .class("button primary")
             .enabled(state.map(|s| !s.connecting)),
-        btn("Home", move || ui.open_workbench(Tab::Home)).class("button quiet"),
     ))
 }

@@ -337,13 +337,21 @@ pub(crate) fn transfers(ui: Ui) -> impl Widget {
 pub(crate) fn logging(ui: Ui) -> impl Widget {
     let export = ui.clone();
     let activity = ui.clone();
-    let state = ui.state;
-    let restore = ui.clone();
+    let writable = ui.writable;
     fragment((
-        settings::panel(
+        settings::panel_with_action(
             &ui,
             navigation::SettingsSection::Logging,
             "Session activity",
+            settings::restore_local_defaults(
+                &ui,
+                false,
+                "Restore session activity defaults",
+                |s, defaults| s.logging.timestamps = defaults.logging.timestamps,
+            )
+            .enabled(ui.state.map(move |s| {
+                writable.get() && s.config.settings.logging.timestamps != LogSettings::default().timestamps
+            })),
             col().class("preferences-stack").fill((
                 text().class("subtle").content(i18n::bind(
                     "Review recent connections, transfers, and other actions from this session. The activity list is cleared when you quit Arcnix.",
@@ -381,24 +389,6 @@ pub(crate) fn logging(ui: Ui) -> impl Widget {
             )),
         ),
         log_files(ui),
-        when(state.map(|s| s.settings_section == navigation::SettingsSection::Logging), move || {
-            let restore = restore.clone();
-            let writable = restore.writable;
-            row().class("choice-list").fill(
-                settings::restore_button(false, "Restore logging defaults", move || {
-                    restore.update_preferences(|s| s.logging = LogSettings::default());
-                    if restore.state.with(|s| s.settings.error.is_empty()) {
-                        restore.state.revise(|s| {
-                            s.settings.log_directory_draft = None;
-                            s.settings.log_error.clear();
-                            s.settings.open_log_feedback.clear();
-                        });
-                    }
-                }).enabled(state.map(move |s| writable.get() &&
-                    (s.config.settings.logging != LogSettings::default() || s.settings.log_directory_draft.is_some())
-                )),
-            )
-        }),
     ))
 }
 pub(crate) fn open_local_log_button(ui: &Ui) -> sapid::Button {
@@ -437,11 +427,33 @@ fn log_files(ui: Ui) -> impl Widget {
     let apply_directory = ui.clone();
     let browse = ui.clone();
     let save = ui.clone();
+    let restore = ui.clone();
+    let writable = ui.writable;
+    let local_log_defaults = |timestamps| LogSettings {
+        timestamps,
+        ..LogSettings::default()
+    };
     let fallback = local_display(ui.logger.directory());
-    settings::panel(
+    settings::panel_with_action(
         &ui,
         navigation::SettingsSection::Logging,
         "Local log",
+        settings::restore_button(false, "Restore local log defaults", move || {
+            restore.update_preferences(|s| s.logging = local_log_defaults(s.logging.timestamps));
+            if restore.state.with(|s| s.settings.error.is_empty()) {
+                restore.state.revise(|s| {
+                    s.settings.log_directory_draft = None;
+                    s.settings.log_error.clear();
+                    s.settings.open_log_feedback.clear();
+                });
+            }
+        })
+        .enabled(ui.state.map(move |s| {
+            let logging = &s.config.settings.logging;
+            writable.get()
+                && (*logging != local_log_defaults(logging.timestamps)
+                    || s.settings.log_directory_draft.is_some())
+        })),
         col().class("preferences-stack").fill((
             row().class("choice-list settings-choices log-save-switch").fill(
                 sapid::switch()
