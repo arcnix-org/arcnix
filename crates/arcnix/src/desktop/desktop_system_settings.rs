@@ -130,8 +130,14 @@ pub(crate) fn region(ui: Ui) -> impl Widget {
                 "Auto follows the Arcnix app language. This setting applies only to this desktop.",
             )),
         )),
-        col().class("desktop-settings-group").fill(settings::section_heading("Numbers and file sizes", true, preferences_ui::restore_file_size_defaults(&ui, true)))
-        .fill(settings::card(preferences_ui::size_options(&ui, true))),
+        col()
+            .class("desktop-settings-group")
+            .fill(settings::section_heading(
+                "Numbers and file sizes",
+                true,
+                preferences_ui::restore_file_size_defaults(&ui, true),
+            ))
+            .fill(settings::card(preferences_ui::size_options(&ui, true))),
         settings::feedback(&ui, |s| s.settings.error.clone(), "error"),
     ))
 }

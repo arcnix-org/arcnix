@@ -1847,7 +1847,9 @@ pub(crate) fn layout_controls(ui: Ui) -> impl Widget {
 }
 
 pub(crate) fn icon_settings(ui: Ui) -> impl Widget {
-    col().class("desktop-settings-group").fill(settings::section_heading(
+    col()
+        .class("desktop-settings-group")
+        .fill(settings::section_heading(
             "Desktop icons & info",
             true,
             settings::restore_desktop_defaults(&ui, "Restore default desktop icons", |prefs| {
@@ -1860,28 +1862,28 @@ pub(crate) fn icon_settings(ui: Ui) -> impl Widget {
                 appearance.layout.icon_size = defaults.layout.icon_size;
             }),
         ))
-    .fill(settings::card((
-        settings_row(
-            "Desktop icon size",
-            icon_size_control(
-                &ui,
+        .fill(settings::card((
+            settings_row(
                 "Desktop icon size",
-                "icon-size-control desktop-size-control",
-                |prefs| prefs.layout.icon_pixels(),
-                |prefs, value| prefs.layout.set_icon_pixels(value),
+                icon_size_control(
+                    &ui,
+                    "Desktop icon size",
+                    "icon-size-control desktop-size-control",
+                    |prefs| prefs.layout.icon_pixels(),
+                    |prefs, value| prefs.layout.set_icon_pixels(value),
+                ),
             ),
-        ),
-        settings_dialog_link(ui.clone(), "System app icons", Dialog::DesktopIcons),
-        settings_row(
-            "Show server info",
-            toggle(
-                &ui,
+            settings_dialog_link(ui.clone(), "System app icons", Dialog::DesktopIcons),
+            settings_row(
                 "Show server info",
-                |p| p.show_server,
-                |p, show| p.show_server = show,
+                toggle(
+                    &ui,
+                    "Show server info",
+                    |p| p.show_server,
+                    |p, show| p.show_server = show,
+                ),
             ),
-        ),
-    )))
+        )))
 }
 
 pub(crate) fn icon_grid_class(s: &State) -> String {
