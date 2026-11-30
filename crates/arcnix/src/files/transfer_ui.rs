@@ -237,11 +237,7 @@ fn file_details(ui: &Ui, source: bool) -> impl Widget + use<> {
                             &c.info.destination_path
                         };
                         let local = source == (c.info.direction == TransferDirection::Upload);
-                        if source && local {
-                            s.files_uploads
-                                .source_label(&c.job_id, Path::new(path))
-                                .unwrap_or_else(|| local_display(Path::new(path)))
-                        } else if local {
+                        if local {
                             local_display(Path::new(path))
                         } else {
                             path.clone()

@@ -1,16 +1,8 @@
-//! Stages files dropped into the WebView and handles Files-to-local-disk drops.
-use std::fs;
-use std::io::Write;
-
+//! Upload native filesystem drops and download Files selections through the transfer queue.
 use anyhow::{Context, Result, ensure};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 
 use crate::*;
-
-const CHUNK_BYTES: usize = 256 * 1024;
-const MAX_PACKET_BYTES: usize = CHUNK_BYTES.div_ceil(3) * 4 + 1024;
 
 pub(crate) fn choose_download(ui: &Ui, entries: Vec<FileEntry>) {
     if !entries.is_empty() && ui.state.with(|s| s.local_desktop.is_none()) {
@@ -122,164 +114,6 @@ pub(crate) fn download_dialog(ui: Ui) -> impl Widget {
     )
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Uploads {
-    pending: Option<Batch>,
-    staged: HashMap<String, StagedSource>,
-    ack: String,
-}
-
-#[derive(Clone)]
-struct StagedSource {
-    folder: Arc<tempfile::TempDir>,
-    desktop: bool,
-}
-
-impl Uploads {
-    pub fn is_desktop_drop(&self, id: &str) -> bool {
-        self.staged.get(id).is_some_and(|source| source.desktop)
-    }
-
-    pub fn abort(&mut self) {
-        self.pending = None;
-    }
-
-    pub fn source_label(&self, id: &str, path: &Path) -> Option<String> {
-        let relative = path.strip_prefix(self.staged.get(id)?.folder.path()).ok()?;
-        Some(local_display(relative))
-    }
-
-    pub fn retry(&mut self, old: &str, new: String) {
-        if let Some(staged) = self.staged.remove(old) {
-            self.staged.insert(new, staged);
-        }
-    }
-
-    pub fn finish(&mut self, id: &str, status: &TransferStatus) {
-        if *status == TransferStatus::Completed {
-            self.staged.remove(id);
-        }
-    }
-
-    pub fn retain(&mut self, jobs: &[TransferJob]) {
-        self.staged
-            .retain(|id, _| jobs.iter().any(|job| &job.id == id));
-    }
-}
-
-#[derive(Clone)]
-struct Batch {
-    id: u64,
-    epoch: u64,
-    server: String,
-    destination: String,
-    desktop: bool,
-    current: Option<PendingFile>,
-    roots: Vec<Root>,
-    names: HashSet<String>,
-}
-
-#[derive(Clone)]
-struct Root {
-    name: String,
-    folder: Arc<tempfile::TempDir>,
-    size: u64,
-}
-
-#[derive(Clone)]
-struct PendingFile {
-    handle: Arc<fs::File>,
-    remaining: u64,
-    modified_ms: Option<u64>,
-}
-
-impl Batch {
-    fn add(&mut self, parts: &[String], file: Option<(u64, Option<u64>)>) -> Result<()> {
-        ensure!(self.current.is_none(), "Previous file is incomplete");
-        ensure!(
-            !parts.is_empty() && parts.iter().all(|part| safe_local_name(part)),
-            "无效的拖入路径"
-        );
-        let root_name = parts[0].as_str();
-        let children = &parts[1..];
-        if children.is_empty() {
-            ensure!(
-                self.names.insert(root_name.to_owned()),
-                "Duplicate dropped item: {root_name}"
-            );
-            let mut builder = tempfile::Builder::new();
-            builder.prefix("arcnix-upload-");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                builder.permissions(fs::Permissions::from_mode(0o700));
-            }
-            let folder = builder.tempdir()?;
-            self.roots.push(Root {
-                name: root_name.into(),
-                folder: Arc::new(folder),
-                size: 0,
-            });
-        }
-        let root = self
-            .roots
-            .last_mut()
-            .filter(|root| root.name == root_name)
-            .context("Missing dropped parent folder")?;
-        let mut path = root.folder.path().join(root_name);
-        path.extend(children);
-        let relative = parts.join("/");
-        if let Some((size, modified_ms)) = file {
-            let handle =
-                fs::File::create_new(path).with_context(|| format!("Cannot stage {relative}"))?;
-            root.size = root.size.checked_add(size).context("Drop is too large")?;
-            self.current = Some(PendingFile {
-                handle: Arc::new(handle),
-                remaining: size,
-                modified_ms,
-            });
-        } else {
-            fs::create_dir(path).with_context(|| format!("Cannot stage folder {relative}"))?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Deserialize)]
-struct Packet {
-    id: u64,
-    serial: u64,
-    #[serde(flatten)]
-    event: DropEvent,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum DropEvent {
-    Begin {
-        epoch: u64,
-        server: String,
-        directory: String,
-        desktop: bool,
-    },
-    Directory {
-        path: Vec<String>,
-    },
-    File {
-        path: Vec<String>,
-        size: u64,
-        modified_ms: Option<u64>,
-    },
-    Chunk {
-        data: String,
-    },
-    FinishFile,
-    Commit,
-    Abort {
-        reason: Option<String>,
-    },
-}
-
 pub(crate) fn upload_ready(s: &State) -> bool {
     s.local_desktop.is_none()
         && s.connected
@@ -293,248 +127,163 @@ pub(crate) fn upload_ready(s: &State) -> bool {
                 && s.workbench.files.location == files_tabs::Location::Directory)
 }
 
-fn receive(s: &mut State, packet: Packet) -> Result<bool> {
-    if let DropEvent::Begin {
-        epoch,
-        server,
-        directory,
-        desktop,
-    } = packet.event
-    {
-        ensure!(
-            s.files_uploads.pending.is_none(),
-            "Another drop is being prepared"
-        );
-        ensure!(
-            epoch == s.epoch && s.selected.as_ref() == Some(&server),
-            "SSH session changed"
-        );
-        let destination = if desktop {
-            remote_join(
-                desktop_customization_ui::upload_home(s).context("Desktop is unavailable")?,
-                "Desktop",
-            )
-        } else {
-            ensure!(
-                upload_ready(s) && directory == s.remote_path,
-                "Remote folder changed"
-            );
-            s.remote_path.clone()
-        };
-        s.files_uploads.pending = Some(Batch {
-            id: packet.id,
-            epoch,
-            server,
-            destination,
-            desktop,
-            names: HashSet::new(),
-            roots: Vec::new(),
-            current: None,
-        });
-        return Ok(false);
-    }
-
-    let batch = s.files_uploads.pending.as_mut().context("No active drop")?;
-    ensure!(
-        batch.id == packet.id
-            && batch.epoch == s.epoch
-            && Some(&batch.server) == s.selected.as_ref()
-            && s.connected
-            && s.sftp_available,
-        "SSH session changed"
-    );
-    match packet.event {
-        DropEvent::Begin { .. } => unreachable!(),
-        DropEvent::Directory { path } => batch.add(&path, None)?,
-        DropEvent::File {
-            path,
-            size,
-            modified_ms,
-        } => batch.add(&path, Some((size, modified_ms)))?,
-        DropEvent::Chunk { data } => {
-            let file = batch.current.as_mut().context("No active file")?;
-            let bytes = STANDARD.decode(data)?;
-            ensure!(
-                !bytes.is_empty()
-                    && bytes.len() <= CHUNK_BYTES
-                    && bytes.len() as u64 <= file.remaining,
-                "Unexpected file chunk length"
-            );
-            (&*file.handle).write_all(&bytes)?;
-            file.remaining -= bytes.len() as u64;
-        }
-        DropEvent::FinishFile => {
-            let file = batch.current.take().context("No active file")?;
-            ensure!(file.remaining == 0, "Incomplete file");
-            if let Some(time) = file.modified_ms.and_then(|ms| {
-                std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms))
-            }) {
-                file.handle.set_modified(time)?;
-            }
-        }
-        DropEvent::Commit => {
-            ensure!(
-                batch.current.is_none() && !batch.roots.is_empty(),
-                "Incomplete file drop"
-            );
-            let batch = s.files_uploads.pending.take().unwrap();
-            let jobs = batch
-                .roots
-                .into_iter()
-                .map(|root| {
-                    let id = new_id();
-                    let job = TransferJob {
-                        local_path: root.folder.path().join(&root.name),
-                        remote_path: remote_join(&batch.destination, &root.name),
-                        id: id.clone(),
-                        server_id: batch.server.clone(),
-                        direction: TransferDirection::Upload,
-                        total_bytes: root.size,
-                        transferred_bytes: 0,
-                        status: TransferStatus::Queued,
-                    };
-                    s.files_uploads.staged.insert(
-                        id,
-                        StagedSource {
-                            folder: root.folder,
-                            desktop: batch.desktop,
-                        },
-                    );
-                    job
-                })
-                .collect();
-            enqueue_transfers(s, jobs);
-            return Ok(true);
-        }
-        DropEvent::Abort { reason } => {
-            s.files_uploads.abort();
-            if let Some(reason) = reason {
-                anyhow::bail!("{reason}");
-            }
-        }
-    }
-    Ok(false)
+#[derive(Deserialize)]
+pub(crate) struct Destination {
+    epoch: u64,
+    server: String,
+    directory: String,
+    desktop: bool,
 }
 
-fn handle(ui: &Ui, value: String) {
-    if value.len() > MAX_PACKET_BYTES {
-        return;
-    }
-    let Ok(packet) = serde_json::from_str::<Packet>(&value) else {
-        return;
+pub(crate) type DropSender = async_channel::Sender<Result<(Destination, Vec<PathBuf>)>>;
+
+fn enqueue(s: &mut State, target: Destination, paths: Vec<PathBuf>) -> Result<()> {
+    ensure!(
+        s.epoch == target.epoch && s.selected.as_ref() == Some(&target.server),
+        "SSH session changed"
+    );
+    let destination = if target.desktop {
+        remote_join(
+            desktop_customization_ui::upload_home(s).context("Desktop is unavailable")?,
+            "Desktop",
+        )
+    } else {
+        ensure!(
+            upload_ready(s) && s.remote_path == target.directory,
+            "Remote folder changed"
+        );
+        target.directory
     };
-    let id = packet.id;
-    let serial = packet.serial;
-    let aborting = matches!(packet.event, DropEvent::Abort { reason: None });
-    let result = ui.state.revise(|s| {
-        let result = receive(s, packet);
-        if result.is_err()
-            && s.files_uploads
-                .pending
-                .as_ref()
-                .is_some_and(|batch| batch.id == id)
-        {
-            s.files_uploads.abort();
-        }
-        s.files_uploads.ack = format!("{id}:{serial}:{}", u8::from(result.is_ok()));
-        result
-    });
-    match result {
-        Ok(true) => ui.schedule(),
-        Ok(false) => {}
-        Err(error) if !aborting => ui.error(format!("无法上传拖入的文件：{error:#}")),
-        Err(_) => {}
+    ensure!(!paths.is_empty(), "Cannot read a dropped item");
+    let mut jobs = Vec::with_capacity(paths.len());
+    let mut names = HashSet::new();
+    for path in paths {
+        ensure!(path.is_absolute(), "Cannot read a dropped item");
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|name| safe_local_name(name))
+            .context("Invalid dropped path")?;
+        ensure!(
+            names.insert(name.to_owned()),
+            "Duplicate dropped item: {name}"
+        );
+        jobs.push(TransferJob {
+            remote_path: remote_join(&destination, name),
+            local_path: path,
+            id: new_id(),
+            server_id: target.server.clone(),
+            direction: TransferDirection::Upload,
+            total_bytes: 0,
+            transferred_bytes: 0,
+            status: TransferStatus::Queued,
+        });
     }
+    if target.desktop {
+        s.desktop_uploads
+            .extend(jobs.iter().map(|job| job.id.clone()));
+    }
+    enqueue_transfers(s, jobs);
+    Ok(())
+}
+
+pub(crate) fn listen(ui: &Ui) -> glory::ui::Result<DropSender> {
+    let (tx, rx) = async_channel::unbounded::<Result<(Destination, Vec<PathBuf>)>>();
+    let uploads = ui.clone();
+    ui.scope.spawn(async move {
+        while let Ok(drop) = rx.recv().await {
+            match drop
+                .and_then(|(target, paths)| uploads.state.revise(|s| enqueue(s, target, paths)))
+            {
+                Ok(()) => uploads.schedule(),
+                Err(error) => uploads.error(format!("无法上传拖入的文件：{error:#}")),
+            }
+        }
+    })?;
+    Ok(tx)
 }
 
 pub(crate) fn bridge(ui: Ui) -> impl Widget {
-    let state = ui.state;
     fragment((
-        text()
-            .class("files-upload-state hidden")
-            .content(state.map(|s| {
-                serde_json::json!({"epoch":s.epoch, "server":s.selected, "directory":s.remote_path})
-                    .to_string()
-            })),
-        input()
-            .class("files-upload-input hidden")
-            .value("")
-            .on(value_changed, move |event| {
-                if let Event::ValueChanged { value, .. } = event {
-                    handle(&ui, value);
-                }
-            }),
-        text()
-            .class("files-upload-ack hidden")
-            .content(state.map(|s| s.files_uploads.ack.clone())),
+        text().class("files-upload-state hidden").content(ui.state.map(|s| {
+            serde_json::json!({"epoch": s.epoch, "server": s.selected, "directory": s.remote_path}).to_string()
+        })),
+        btn("Cannot read a dropped item", move || ui.error("Cannot read a dropped item"))
+            .class("files-upload-error hidden"),
     ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[cfg(windows)]
+pub(crate) fn windows_drop(
+    view: &wry::WebView,
+    drops: DropSender,
+) -> Result<(), glory::wry::shell::ShellError> {
+    use std::os::windows::ffi::OsStringExt;
 
-    #[test]
-    fn interrupted_drop_does_not_publish_a_partial_tree() -> Result<()> {
-        let mut state = State::new(AppConfig::default(), String::new(), String::new());
-        state.connected = true;
-        state.sftp_available = true;
-        state.selected = Some("server".into());
-        state.files_uploads.pending = Some(Batch {
-            id: 1,
-            epoch: state.epoch,
-            server: "server".into(),
-            destination: "/incoming".into(),
-            desktop: false,
-            roots: vec![],
-            names: HashSet::new(),
-            current: None,
-        });
-        let mut serial = 0;
-        let mut send = |s: &mut State, event| {
-            serial += 1;
-            receive(
-                s,
-                Packet {
-                    id: 1,
-                    serial,
-                    event,
-                },
-            )
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2File, ICoreWebView2WebMessageReceivedEventArgs2,
+    };
+    use webview2_com::{CoTaskMemPWSTR, WebMessageReceivedEventHandler};
+    use windows::core::{Interface, PWSTR};
+    use wry::WebViewExtWindows;
+
+    // Wry also listens for string messages. Only WebView2 file objects supply paths.
+    let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| unsafe {
+        let Some(args) = args else { return Ok(()) };
+        // Ordinary renderer messages have no additional objects. Do not copy their payloads.
+        let Ok(objects) = args
+            .cast::<ICoreWebView2WebMessageReceivedEventArgs2>()
+            .and_then(|args| args.AdditionalObjects())
+        else {
+            return Ok(());
         };
-        send(
-            &mut state,
-            DropEvent::Directory {
-                path: vec!["tree".into()],
-            },
-        )?;
-        let staging = state.files_uploads.pending.as_ref().unwrap().roots[0]
-            .folder
-            .path()
-            .to_owned();
-        for invalid in ["..", ".", "a/b", "a\\b", ""] {
-            assert!(
-                send(
-                    &mut state,
-                    DropEvent::Directory {
-                        path: vec!["tree".into(), invalid.into()]
-                    }
-                )
-                .is_err()
-            );
-        }
-        send(
-            &mut state,
-            DropEvent::File {
-                path: vec!["tree".into(), "partial".into()],
-                size: 10,
-                modified_ms: None,
-            },
-        )?;
-        assert!(send(&mut state, DropEvent::Commit).is_err());
-        state.files_uploads.abort();
-        assert!(!staging.exists());
-        assert!(state.jobs.is_empty());
+        let mut text = PWSTR::null();
+        args.TryGetWebMessageAsString(&mut text)?;
+        let text = CoTaskMemPWSTR::from(text).to_string();
+        let Some(target) = text.strip_prefix("glory:native:upload:") else {
+            return Ok(());
+        };
+        let drop = (|| -> Result<_> {
+            let target = serde_json::from_str::<Destination>(target)?;
+            let mut count = 0;
+            objects.Count(&mut count)?;
+            ensure!(count > 0, "Cannot read a dropped item");
+            let paths = (0..count)
+                .map(|index| -> Result<PathBuf> {
+                    let file: ICoreWebView2File = objects.GetValueAtIndex(index)?.cast()?;
+                    let mut path = PWSTR::null();
+                    file.Path(&mut path)?;
+                    let path = CoTaskMemPWSTR::from(path);
+                    Ok(std::ffi::OsString::from_wide(path.as_ref().as_pcwstr().as_wide()).into())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((target, paths))
+        })();
+        let _ = drops.try_send(drop);
         Ok(())
+    }));
+    let mut token = 0;
+    unsafe { view.webview().add_WebMessageReceived(&handler, &mut token) }
+        .map_err(|e| glory::wry::shell::ShellError(e.to_string()))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn webkit_drop(
+    view: &wry::WebView,
+    paths: Vec<PathBuf>,
+    (x, y): (i32, i32),
+    drops: &DropSender,
+) {
+    let sender = drops.clone();
+    let script = format!("window.arcnixUploadDestinationAt({x},{y})");
+    if let Err(error) = view.evaluate_script_with_callback(&script, move |value| {
+        // Null means the pointer landed outside an upload surface.
+        if let Ok(Some(target)) = serde_json::from_str::<Option<Destination>>(&value) {
+            let _ = sender.try_send(Ok((target, paths.clone())));
+        }
+    }) {
+        let _ = drops.try_send(Err(anyhow::anyhow!(
+            "Cannot locate the upload destination: {error}"
+        )));
     }
 }

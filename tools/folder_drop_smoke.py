@@ -1,4 +1,5 @@
 """Exercise external directory drops through WebView2 and loopback SFTP."""
+import hashlib
 import re
 import time
 
@@ -14,6 +15,8 @@ def drop(page, target, *paths):
     data = dict(items=[], files=[str(path) for path in paths], dragOperationsMask=1)
     try:
         for event in ('dragEnter', 'dragOver', 'drop'):
+            if event == 'drop':
+                released = time.perf_counter()
             session.send('Input.dispatchDragEvent', dict(type=event, data=data,
                          x=box['x'] + box['width'] / 2, y=box['y'] + box['height'] / 2))
             if event == 'dragOver':
@@ -21,6 +24,84 @@ def drop(page, target, *paths):
                 expect(target.locator('> .file-drop-hint')).to_be_visible()
     finally:
         session.detach()
+    return released
+
+
+def verify_direct_uploads(app, peer, local):
+    page = app.page
+    # External drops should only transfer top-level File handles across the WebView boundary.
+    page.evaluate("""() => {
+        window.uploadReads = 0;
+        const count = (prototype, method) => {
+            const original = prototype[method];
+            if (original) prototype[method] = function(...args) {
+                window.uploadReads++;
+                return original.apply(this, args);
+            };
+        };
+        count(Blob.prototype, 'arrayBuffer');
+        count(Blob.prototype, 'slice');
+        count(DataTransferItem.prototype, 'webkitGetAsEntry');
+    }""")
+    bulk = local / 'bulk folder'
+    bulk.mkdir()
+    for i in range(128):
+        (bulk / f'dir-{i:03}').mkdir()
+    marker = bulk / 'first.txt'
+    marker.write_bytes(b'before drop')
+    large = bulk / 'large.bin'
+    chunk = bytes(range(256)) * 4096
+    digest = hashlib.sha256()
+    with large.open('wb') as stream:
+        for _ in range(96):
+            stream.write(chunk)
+            digest.update(chunk)
+    app.workspace('Transfer files')
+    page.get_by_role('button', name='Pause queue', exact=True).click()
+    remote_pane = page.locator('.remote-slot:visible .file-pane')
+    released = drop(page, remote_pane, bulk)
+    job = page.locator('.queue-job').filter(has_text=bulk.name)
+    expect(job.locator('.job-status')).to_have_text('Queued')
+    queued = time.perf_counter() - released
+    # Resuming must read the original path, including changes since the drop.
+    marker.write_bytes(b'changed after drop, before resume')
+    target = peer.root / bulk.name
+    assert not target.exists()
+    resumed = time.perf_counter()
+    page.get_by_role('button', name='Resume queue', exact=True).click()
+    eventually(lambda: (target / marker.name).read_bytes() == marker.read_bytes(), timeout=90)
+    first = time.perf_counter() - resumed
+    expect(job.locator('.job-status')).to_have_text('Completed', timeout=180000)
+    with (target / large.name).open('rb') as stream:
+        assert hashlib.file_digest(stream, 'sha256').digest() == digest.digest()
+    assert {p.name for p in target.iterdir()} == {p.name for p in bulk.iterdir()}
+    print(f'96 MiB and 128 empty directories: queued in {queued:.2f}s; '
+          f'first file verified {first:.2f}s after resume; SHA-256 matched.', flush=True)
+
+    small = local / 'small files'
+    small.mkdir()
+    for group in range(40):
+        folder = small / f'group-{group:02}'
+        folder.mkdir()
+        for index in range(30):
+            (folder / f'{index:02}.txt').write_bytes(f'{group}/{index}'.encode() * 64)
+    app.workspace('Desktop')
+    # Close the Files window used by the overwrite scenario so the desktop receives the drop.
+    page.locator('.desktop-window.app-files:visible .window-minimize').click()
+    desktop = page.locator('.desktop-canvas:visible')
+    released = drop(page, desktop, small)
+    target = peer.root / 'home/arcnix/Desktop' / small.name
+    eventually(lambda: (target / 'group-00/00.txt').is_file(), timeout=90)
+    first = time.perf_counter() - released
+    page.locator('.workspace-header .desktop-transfers').get_by_role('button', name=re.compile('^Upload details')).click()
+    job = page.get_by_role('dialog', name='Upload details').locator('.queue-job').filter(has_text=small.name)
+    expect(job.locator('.job-status')).to_have_text('Completed', timeout=300000)
+    elapsed = time.perf_counter() - released
+    expected = {p.relative_to(small): p.read_bytes() for p in small.rglob('*.txt')}
+    assert {p.relative_to(target): p.read_bytes() for p in target.rglob('*.txt')} == expected
+    assert page.evaluate('window.uploadReads') == 0
+    print(f'{len(expected)} small files: first file verified {first:.2f}s after drop; '
+          f'completed in {elapsed:.2f}s; every path and byte matched.', flush=True)
 
 
 def main():
@@ -31,7 +112,7 @@ def main():
     (nested / 'empty').mkdir(parents=True)
     (nested / 'same.txt').write_bytes(b'incoming')
     (tree / 'same.txt').write_bytes(b'top level')
-    # Chromium returns at most 100 entries per directory read.
+    # Include more entries than a browser directory reader returns in one batch.
     for index in range(102):
         (tree / f'empty-{index:03}').mkdir()
     loose = local / 'loose.txt'
@@ -58,7 +139,7 @@ def main():
             conflict = page.get_by_role('dialog', name='Destination file exists')
             expect(conflict).to_be_visible(timeout=60000)
             expect(conflict).to_contain_text('/目录/nested/same.txt')
-            assert 'arcnix-upload-' not in conflict.inner_text()
+            expect(conflict).to_contain_text(str(nested / 'same.txt'))
             assert old.read_bytes() == b'original'
             conflict.get_by_role('button', name='Skip file', exact=True).click()
             eventually(lambda: (remote / 'same.txt').read_bytes() == b'top level')
@@ -111,6 +192,8 @@ def main():
             job = page.get_by_role('dialog', name='Upload details').locator('.queue-job').filter(has_text=incoming.name)
             expect(job.locator('.job-status')).to_have_text('Completed', timeout=20000)
             assert existing.read_bytes() == b''
+            page.get_by_role('dialog', name='Upload details').get_by_role('button', name='Close', exact=True).click()
+            verify_direct_uploads(app, peer, local)
             assert not errors, errors
     print('External folder drops, merge, skip, overwrite and both type conflicts passed.')
 

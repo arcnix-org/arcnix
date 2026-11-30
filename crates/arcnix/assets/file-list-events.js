@@ -164,85 +164,23 @@
         const drop = target instanceof Element && target.closest('.files-download-drop');
         return drop && !drop.closest('[inert],.hidden,[hidden]') && drop.getClientRects().length;
     }
-    function filesUploadTarget(event) {
-        if (favoriteDrag || fileDrag || !event.dataTransfer?.types.includes('Files')) return null;
-        const pane = validPane(event.target);
+    function uploadSurface(element) {
+        if (!element || favoriteDrag || fileDrag) return null;
+        const pane = validPane(element);
         if (pane?.classList.contains('files-upload-ready')) return pane;
-        const canvas = event.target.closest?.('.desktop-canvas.files-upload-ready');
-        return canvas && !event.target.closest('.desktop-window,.desktop-shortcut,.desktop-dock-zone,.desktop-context-menu,.window-overview,[inert],[hidden],.hidden') ? canvas : null;
+        const canvas = element.closest?.('.desktop-canvas.files-upload-ready');
+        return canvas && !element.closest('.desktop-window,.desktop-shortcut,.desktop-dock-zone,.desktop-context-menu,.window-overview,[inert],[hidden],.hidden') ? canvas : null;
     }
-    let staging = false;
-    async function stageUpload(target, items) {
-        const bridge = document.querySelector('.files-upload-input');
-        const ack = document.querySelector('.files-upload-ack');
-        const snapshot = JSON.parse(document.querySelector('.files-upload-state').textContent);
-        const id = ++sequence;
-        let serial = 0;
-        const transmit = event => new Promise((resolve, reject) => {
-            if (!bridge.isConnected) { reject(); return; }
-            const prefix = `${id}:${++serial}:`;
-            const observer = new MutationObserver(() => {
-                if (!ack.textContent.startsWith(prefix)) return;
-                observer.disconnect();
-                clearTimeout(timeout);
-                if (ack.textContent === prefix + '1') resolve();
-                else reject();
-            });
-            const timeout = setTimeout(() => { observer.disconnect(); reject(new Error('Upload preparation timed out')); }, 10000);
-            observer.observe(ack, {childList: true, subtree: true, characterData: true});
-            bridge.value = JSON.stringify({id, serial, ...event});
-            bridge.dispatchEvent(new Event('input', {bubbles: true}));
-        });
-        async function stage(item, parent) {
-            if (!item) throw new Error('Cannot read a dropped item');
-            const path = [...parent, item.name];
-            if (item.isDirectory) {
-                await transmit({kind: 'directory', path});
-                const reader = item.createReader();
-                while (true) {
-                    const children = await new Promise((ok, fail) => reader.readEntries(ok, fail));
-                    if (!children.length) break;
-                    for (const child of children) await stage(child, path);
-                }
-            } else {
-                const file = item.isFile ? await new Promise((ok, fail) => item.file(ok, fail)) : item;
-                if (!file.size) await file.slice(0, 0).arrayBuffer();
-                await transmit({kind: 'file', path, size: file.size, modified_ms: file.lastModified >= 0 ? file.lastModified : null});
-                const chunkSize = 256 * 1024;
-                for (let offset = 0; offset < file.size; offset += chunkSize) {
-                    const bytes = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer());
-                    let data;
-                    if (bytes.toBase64) {
-                        data = bytes.toBase64();
-                    } else {
-                        let binary = '';
-                        for (let start = 0; start < bytes.length; start += 32768) {
-                            binary += String.fromCharCode(...bytes.subarray(start, start + 32768));
-                        }
-                        data = btoa(binary);
-                    }
-                    await transmit({kind: 'chunk', data});
-                }
-                await transmit({kind: 'finish_file'});
-            }
-        }
-        staging = true;
-        target.setAttribute('data-upload-preparing', '');
-        try {
-            await transmit({kind: 'begin', ...snapshot, desktop: target.classList.contains('desktop-canvas')});
-            if (!items.length) throw new Error('Cannot read a dropped item');
-            for (const item of items) await stage(item, []);
-            await transmit({kind: 'commit'});
-        } catch (error) {
-            if (bridge.isConnected) {
-                bridge.value = JSON.stringify({id, serial: ++serial, kind: 'abort', reason: error?.message});
-                bridge.dispatchEvent(new Event('input', {bubbles: true}));
-            }
-        } finally {
-            target.removeAttribute('data-upload-preparing');
-            staging = false;
-        }
+    function filesUploadTarget(event) {
+        return event.dataTransfer?.types.includes('Files') && uploadSurface(event.target);
     }
+    function uploadDestination(surface) {
+        if (!surface) return null;
+        const state = JSON.parse(document.querySelector('.files-upload-state').textContent);
+        return {...state, desktop: surface.classList.contains('desktop-canvas')};
+    }
+    // WebKit supplies the original paths to the host and the drop point in view coordinates.
+    window.arcnixUploadDestinationAt = (x, y) => uploadDestination(uploadSurface(document.elementFromPoint(x, y)));
     document.addEventListener('dragstart', event => {
         const row = event.target instanceof Element && event.target.closest('.file-row,.files-favorite-row,.files-inactive-draggable');
         if (!row) return;
@@ -308,9 +246,9 @@
         if (upload) {
             event.preventDefault();
             event.stopImmediatePropagation();
-            event.dataTransfer.dropEffect = staging ? 'none' : 'copy';
+            event.dataTransfer.dropEffect = 'copy';
             clearDropTarget();
-            if (!staging) upload.setAttribute('data-file-drop-target', 'true');
+            upload.setAttribute('data-file-drop-target', 'true');
             return;
         }
         if (!fileDrag) {
@@ -358,14 +296,16 @@
             event.preventDefault();
             event.stopImmediatePropagation();
             clearDropTarget();
-            if (!staging) {
-                // Capture handles while the drag data store is still readable.
-                const data = event.dataTransfer;
-                const items = data.items?.length ? Array.from(data.items)
-                    .filter(item => item.kind === 'file')
-                    .map(item => item.getAsEntry?.() || item.webkitGetAsEntry?.() || item.getAsFile())
-                    : Array.from(data.files);
-                void stageUpload(upload, items);
+            if (window.chrome?.webview) {
+                try {
+                    // Pass native-backed top-level objects only, including directory objects.
+                    const files = Array.from(event.dataTransfer.files);
+                    if (!files.length) throw new Error('Empty drop');
+                    window.chrome.webview.postMessageWithAdditionalObjects(
+                        'glory:native:upload:' + JSON.stringify(uploadDestination(upload)), files);
+                } catch {
+                    document.querySelector('.files-upload-error')?.click();
+                }
             }
             return;
         }

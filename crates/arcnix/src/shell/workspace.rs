@@ -261,7 +261,6 @@ fn pane(ui: Ui, remote: bool, compact: bool) -> impl Widget {
         }
         class
     })).fill((
-        text().class("file-prepare-hint").content(i18n::bind_in(compact, "正在准备上传…")),
         text().class("file-drop-hint").content(i18n::bind_in(compact, if remote {
             "松开以上传到当前远程目录。同名文件夹将合并，同名文件按冲突设置处理。"
         } else {
@@ -548,7 +547,8 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                             s.jobs.retain(|j| {
                                 matches!(j.status, TransferStatus::Running | TransferStatus::Queued)
                             });
-                            s.files_uploads.retain(&s.jobs);
+                            s.desktop_uploads
+                                .retain(|id| s.jobs.iter().any(|job| &job.id == id));
                             s.transfer_meters
                                 .retain(|id, _| s.jobs.iter().any(|j| &j.id == id));
                             s.transfer_details
