@@ -1497,3 +1497,82 @@ fn archives_are_created_and_extracted_on_the_server() -> Result<()> {
     assert_eq!(names(&local.join("old-python"))?, ["site.zip"]);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
+fn permissions_change_recursively_on_the_server() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use arcnix_core::permissions::{Change, Counts, ModeChange};
+    let session = connect()?;
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&fs::read(std::env::var("ARCNIX_TEST_FIXTURE")?)?)?;
+    let root = fs::canonicalize(fixture["root"].as_str().context("Missing fixture root")?)?;
+    let check = || Ok(());
+    let folder = format!("/permissions-{}", new_id());
+    session.mkdir(&folder)?;
+    let local = root.join(folder.trim_start_matches('/'));
+    fs::create_dir_all(local.join("site/assets"))?;
+    fs::write(local.join("site/index.html"), b"x")?;
+    fs::write(local.join("site/assets/app.js"), b"x")?;
+    let target = arcnix_core::deletion::Target {
+        path: format!("{folder}/site"),
+        directory: true,
+        symlink: false,
+        size: 0,
+        modified: None,
+    };
+    let mode = |path: &str| -> Result<u32> {
+        Ok(fs::symlink_metadata(local.join(path))?.permissions().mode() & 0o7777)
+    };
+    let change = Change {
+        recursive: true,
+        modes: ModeChange::Set {
+            file: Some(0o640),
+            folder: Some(0o750),
+        },
+        owner: None,
+        group: None,
+    };
+    let counts =
+        session.change_permissions(std::slice::from_ref(&target), &change, true, &check)?;
+    assert_eq!(
+        counts,
+        Counts {
+            files: 2,
+            folders: 2,
+            skipped: 0
+        }
+    );
+    assert_ne!(mode("site/index.html")?, 0o640);
+    session.change_permissions(std::slice::from_ref(&target), &change, false, &check)?;
+    assert_eq!(mode("site")?, 0o750);
+    assert_eq!(mode("site/assets/app.js")?, 0o640);
+
+    let symbolic = Change {
+        modes: ModeChange::Symbolic {
+            expression: "o+r".into(),
+        },
+        ..change.clone()
+    };
+    session.change_permissions(std::slice::from_ref(&target), &symbolic, false, &check)?;
+    assert_eq!(mode("site/assets/app.js")?, 0o644);
+
+    // Giving the files to root needs administrator rights.
+    if std::os::unix::fs::MetadataExt::uid(&fs::metadata(&local)?) != 0 {
+        let chown = Change {
+            modes: ModeChange::Keep,
+            owner: Some("0".into()),
+            ..change
+        };
+        let error = session
+            .change_permissions(std::slice::from_ref(&target), &chown, false, &check)
+            .unwrap_err();
+        assert!(
+            arcnix_core::remote::file_permission_denied(&error),
+            "{error:#}"
+        );
+    }
+    Ok(())
+}

@@ -1,5 +1,5 @@
 """Archive support for remote_file_admin.py: ZIP and tar.gz creation and
-checked extraction. Executed inside that helper's globals (see load_archive),
+checked extraction. Executed inside that helper's globals (see load_extension),
 so it uses its path, staging and ownership helpers."""
 import contextlib
 import os

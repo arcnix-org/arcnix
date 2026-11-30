@@ -1119,6 +1119,8 @@ impl Ui {
             Update::DeletionProgress(progress)=>file_context::deletion_progress(events,response.serial,progress),
             Update::FileMetadata(result)=>file_properties::metadata(events,response.serial,result),
             Update::Permissions(result)=>file_properties::finished(events,response.serial,result),
+            Update::PermissionsPreview(result)=>file_properties::previewed(events,response.serial,result),
+            Update::PermissionsAdminRequired(retry)=>file_properties::offer_admin(events,response.serial,retry),
             Update::CodeFile(reply)=>state.revise(|s|code_workbench::reply(s,response.serial,reply)),
             Update::TextFile(reply) if state.with(|s|s.code.pending.contains_key(&response.serial))=>state.revise(|s|code_workbench::document_reply(s,response.serial,reply)),
             Update::TextFile(reply)=>text_editor::event(events,response.serial,reply),

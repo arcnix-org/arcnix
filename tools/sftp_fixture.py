@@ -36,7 +36,7 @@ ARCHIVE_PREFIX = ('export LC_ALL=C; command -v python3 >/dev/null 2>&1 || exit 8
 
 
 def archive_reply(server, channel, text):
-    """Archive actions: run the repository's own file helper, never the
+    """Archive and permission actions: run the repository's own file helper, never the
     command text, on the request with its server paths mapped into the
     fixture root. A `no-python3` marker beside the root simulates a server
     without Python 3, and `old-python3` one whose Python cannot run it."""
@@ -70,7 +70,7 @@ def archive_reply(server, channel, text):
     mapped = lambda path: str(root) + path.rstrip('/') if path != '/' else str(root)
     for target in request['targets']:
         target['path'] = mapped(target['path'])
-    if request['action'].get('destination') is not None:
+    if request.get('action', {}).get('destination') is not None:
         request['action']['destination'] = mapped(request['action']['destination'])
     payload = json.dumps(request).encode()
     with tempfile.TemporaryDirectory() as folder:
@@ -777,7 +777,7 @@ class Authentication(paramiko.ServerInterface):
         def reply():
             # Deliberately does not execute arbitrary commands on the developer's machine.
             text = command.decode()
-            if text.startswith('# arcnix:files:archive\n'):
+            if text.startswith('# arcnix:files:helper\n'):
                 return archive_reply(self, channel, text)
             if self.username == "arcnix-windows":
                 from server_apps_fixture import windows_inventory_reply

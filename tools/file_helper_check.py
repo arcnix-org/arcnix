@@ -1,10 +1,10 @@
-"""Checks the server-side archive helper without SSH.
+"""Checks the server-side file helper without SSH.
 
 Runs crates/arcnix-core/src/connection/remote_file_admin.py in user mode, the
 way Arcnix does over SSH, on a temporary folder: ZIP and tar.gz round trips,
-free names, and refusal of unsafe archives.
+free names, refusal of unsafe archives, and recursive permission changes.
 
-Run: python3 tools/archive_helper_check.py
+Run: python3 tools/file_helper_check.py
 """
 import hashlib
 import io
@@ -21,11 +21,21 @@ from pathlib import Path
 CONNECTION = Path(__file__).resolve().parents[1] / 'crates/arcnix-core/src/connection'
 HELPER = CONNECTION / 'remote_file_admin.py'
 ARCHIVE = (CONNECTION / 'remote_archive.py').read_text(encoding='utf-8')
+PERMISSIONS = (CONNECTION / 'remote_permissions.py').read_text(encoding='utf-8')
 
 
 def call(root, action, targets):
-    data = json.dumps({'operation': 'manage', 'action': action, 'targets': targets,
-                       'archive': ARCHIVE}).encode()
+    return run(root, {'operation': 'manage', 'action': action, 'targets': targets,
+                      'extension': ARCHIVE})[:2]
+
+
+def permissions(root, targets, change, preview=False):
+    return run(root, {'operation': 'permissions', 'targets': targets, 'change': change,
+                      'preview': preview, 'extension': PERMISSIONS})
+
+
+def run(root, request):
+    data = json.dumps(request).encode()
     request = root / '.request'
     fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'wb') as output:
@@ -36,7 +46,8 @@ def call(root, action, targets):
                                 capture_output=True, text=True, timeout=60)
     finally:
         request.unlink()
-    return result.returncode, result.stderr.strip()
+    error = result.stderr.replace('\x06', '').strip()
+    return result.returncode, error, result.stdout.strip()
 
 
 def target(path):
@@ -156,7 +167,67 @@ def main():
         expect(sorted(os.listdir(cases / 'dotted')) == ['dotted-a.txt', 'dotted-b.txt'], 'dotted')
         expect(not (root / 'evil').exists() and not (root.parent / 'x').exists(), 'escaped write')
         check_publish_without_renameat2(root)
-    print('archive helper checks passed')
+        check_permissions(root)
+    print('file helper checks passed')
+
+
+def mode(path):
+    return oct(path.lstat().st_mode & 0o7777)
+
+
+def check_permissions(root):
+    tree = root / 'perm' / 'site'
+    (tree / 'assets').mkdir(parents=True)
+    (tree / 'index.html').write_text('x')
+    (tree / 'assets' / 'app.js').write_text('x')
+    outside = root / 'outside.txt'
+    outside.write_text('x')
+    outside.chmod(0o600)
+    (tree / 'link').symlink_to(outside)
+    change = lambda modes, recursive=True, owner=None, group=None: {
+        'recursive': recursive, 'modes': modes, 'owner': owner, 'group': group}
+    separate = change({'kind': 'set', 'file': 0o640, 'folder': 0o750})
+    code, error, out = permissions(root, [target(tree)], separate, preview=True)
+    expect(code == 0 and json.loads(out) == {'files': 2, 'folders': 2, 'skipped': 1},
+           f'preview: {error or out}')
+    expect(mode(tree / 'index.html') != '0o640', 'preview changed a mode')
+    code, error, out = permissions(root, [target(tree)], separate)
+    expect(code == 0, f'separate modes: {error}')
+    expect([mode(tree), mode(tree / 'assets'), mode(tree / 'index.html'), mode(tree / 'assets' / 'app.js')]
+           == ['0o750', '0o750', '0o640', '0o640'], 'separate modes applied')
+    expect(mode(outside) == '0o600', 'a link target was changed')
+    # Folders stay traversable until their contents are changed.
+    locked = change({'kind': 'set', 'file': 0o400, 'folder': 0o500})
+    code, error, _ = permissions(root, [target(tree)], locked)
+    expect(code == 0 and mode(tree / 'assets' / 'app.js') == '0o400' and mode(tree / 'assets') == '0o500',
+           f'restrictive folder mode: {error}')
+    code, error, _ = permissions(root, [target(tree)], change({'kind': 'symbolic', 'expression': 'u+w,g+rX'}))
+    expect(code == 0, f'symbolic: {error}')
+    expect([mode(tree), mode(tree / 'index.html')] == ['0o750', '0o640'], 'symbolic applied')
+    expect(mode(outside) == '0o600', 'a link target was changed')
+    # Symbolic results match the Rust implementation's test cases.
+    namespace = {'require': lambda condition, message: None}
+    exec(compile(PERMISSIONS, 'remote_permissions.py', 'exec'), namespace)
+    apply = lambda value, directory, expression: namespace['apply_symbolic'](
+        value, directory, namespace['parse_symbolic'](expression))
+    for value, directory, expression, expected in [
+            (0o644, False, 'u+x', 0o744), (0o777, False, 'go-w', 0o755), (0o640, False, 'a+X', 0o640),
+            (0o640, True, 'a+X', 0o751), (0o2775, True, 'g=rx', 0o2755), (0o4755, False, 'u=rw', 0o655),
+            (0o755, False, 'o=', 0o750), (0o600, False, '+t', 0o1600)]:
+        expect(apply(value, directory, expression) == expected, f'symbolic {expression} on {oct(value)}')
+    # Refusals: top-level folders, unknown accounts, invalid expressions.
+    for targets, bad, reason in [
+            ([{'path': '/tmp', 'directory': True, 'symlink': False, 'size': 0, 'modified': None}],
+             separate, 'top-level folder'),
+            ([target(tree)], change({'kind': 'keep'}, owner='no-such-user-arcnix'), 'Unknown user'),
+            ([target(tree)], change({'kind': 'symbolic', 'expression': 'u+q'}), 'Invalid symbolic mode')]:
+        code, error, _ = permissions(root, targets, bad)
+        expect(code != 0 and reason in error, f'{reason} was not refused: {error}')
+    # Giving files to another user needs root: exit 13 asks for the administrator retry.
+    if os.geteuid() != 0:
+        code, error, _ = permissions(root, [target(tree / 'index.html')],
+                                     change({'kind': 'keep'}, recursive=False, owner='0'))
+        expect(code == 13, f'chown as a normal user: {code} {error}')
 
 
 def check_publish_without_renameat2(root):

@@ -40,7 +40,13 @@ enum Request<'a> {
         /// Archive support for the helper, kept out of the command so it stays
         /// within the SSH request size limit; covered by the request digest.
         #[serde(skip_serializing_if = "Option::is_none")]
-        archive: Option<&'static str>,
+        extension: Option<&'static str>,
+    },
+    Permissions {
+        targets: &'a [crate::deletion::Target],
+        change: &'a crate::permissions::Change,
+        preview: bool,
+        extension: &'static str,
     },
     Delete {
         targets: &'a [crate::deletion::Target],
@@ -80,6 +86,15 @@ impl std::error::Error for HelperUnavailable {}
 /// runs; see `check_client` in `remote_file_admin.py`.
 const HEARTBEAT: char = '\u{6}';
 
+/// A permission change to retry through sudo after the SSH user was denied.
+#[derive(Clone)]
+pub struct PermissionsRetry {
+    pub targets: Vec<crate::deletion::Target>,
+    pub change: crate::permissions::Change,
+    stage: String,
+    pub needs_password: bool,
+}
+
 #[derive(Clone)]
 pub struct ManagedFileRetry {
     pub action: FileAction,
@@ -94,6 +109,8 @@ pub struct AdminTextRetry {
     stage: String,
     pub needs_password: bool,
 }
+
+const PERMISSIONS_EXTENSION: &str = include_str!("remote_permissions.py");
 
 fn archive_source(action: &FileAction) -> Option<&'static str> {
     matches!(
@@ -157,7 +174,7 @@ impl RemoteSession {
             Request::Manage {
                 action: &action,
                 targets: &targets,
-                archive: archive_source(&action),
+                extension: archive_source(&action),
             },
         )?;
         Ok(ManagedFileRetry {
@@ -266,7 +283,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
             Request::Manage {
                 action: &retry.action,
                 targets: &retry.targets,
-                archive: archive_source(&retry.action),
+                extension: archive_source(&retry.action),
             },
             &retry.stage,
             password,
@@ -346,11 +363,87 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         targets: &[crate::deletion::Target],
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
-        let request = serde_json::to_vec(&Request::Manage {
-            action,
+        self.run_file_helper(
+            Request::Manage {
+                action,
+                targets,
+                extension: archive_source(action),
+            },
+            check,
+        )
+    }
+
+    /// Changes permissions and ownership through the file helper as the SSH
+    /// user. With `preview`, only counts the entries the change would visit.
+    pub fn change_permissions(
+        &self,
+        targets: &[crate::deletion::Target],
+        change: &crate::permissions::Change,
+        preview: bool,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<crate::permissions::Counts> {
+        change.validate()?;
+        self.run_file_helper(
+            Request::Permissions {
+                targets,
+                change,
+                preview,
+                extension: PERMISSIONS_EXTENSION,
+            },
+            check,
+        )
+    }
+
+    pub fn prepare_permissions_retry(
+        &self,
+        targets: Vec<crate::deletion::Target>,
+        change: crate::permissions::Change,
+    ) -> Result<PermissionsRetry> {
+        change.validate()?;
+        let stage = self.admin_stage()?;
+        self.check_admin_policy(
+            &stage,
+            Request::Permissions {
+                targets: &targets,
+                change: &change,
+                preview: false,
+                extension: PERMISSIONS_EXTENSION,
+            },
+        )?;
+        Ok(PermissionsRetry {
             targets,
-            archive: archive_source(action),
-        })?;
+            change,
+            stage,
+            needs_password: false,
+        })
+    }
+
+    pub fn change_permissions_as_admin(
+        &self,
+        retry: &PermissionsRetry,
+        password: &str,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<crate::permissions::Counts> {
+        self.run_file_admin_at(
+            Request::Permissions {
+                targets: &retry.targets,
+                change: &retry.change,
+                preview: false,
+                extension: PERMISSIONS_EXTENSION,
+            },
+            &retry.stage,
+            password,
+            &AtomicBool::new(false),
+            &check,
+        )
+    }
+
+    fn run_file_helper<T: DeserializeOwned>(
+        &self,
+        request: Request<'_>,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<T> {
+        let request = serde_json::to_vec(&request)?;
         ensure!(
             request.len() <= 8 * 1024 * 1024,
             "File selection is too large"
@@ -360,7 +453,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
             let program = shell_path(include_str!("remote_file_admin.py"));
             let digest = format!("{:x}", Sha256::digest(&request));
             let command = format!(
-                "# arcnix:files:archive\nexport LC_ALL=C; command -v python3 >/dev/null 2>&1 || exit 82; exec python3 -I -c {program} --user {} {}",
+                "# arcnix:files:helper\nexport LC_ALL=C; command -v python3 >/dev/null 2>&1 || exit 82; exec python3 -I -c {program} --user {} {}",
                 shell_path(&stage),
                 shell_path(&digest)
             );
@@ -369,7 +462,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
                 None,
                 Duration::from_secs(3600),
                 None,
-                false,
+                true,
                 |_, _| check(),
             ) {
                 Ok(output) => output,
@@ -385,7 +478,8 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
             let message = output.stderr.replace(HEARTBEAT, "");
             let message = message.trim();
             match output.exit_code {
-                0 => Ok(()),
+                0 => serde_json::from_str(output.stdout.trim())
+                    .context("Invalid file helper response"),
                 82 => Err(HelperUnavailable(String::new()).into()),
                 // Failing before its first heartbeat: an old Python or a shell
                 // that cannot run the command, not a failed file operation.
@@ -432,9 +526,9 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         let timeout = if matches!(
             request,
             Request::Manage {
-                archive: Some(_),
+                extension: Some(_),
                 ..
-            }
+            } | Request::Permissions { .. }
         ) {
             Duration::from_secs(3600)
         } else {
