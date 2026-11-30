@@ -161,21 +161,19 @@ fn parse_progress(text: &str) -> Option<(u64, u64)> {
 
 /// Waits for and holds `~/.ssh/.arcnix-keys.lock` while `body` edits
 /// authorized_keys, so concurrent copies from one account never lose each
-/// other's changes. A lock older than a minute is from an interrupted run.
-///
-/// `body` must not start subshells (`$(…)`, pipelines, `( … )`): dash runs
-/// the EXIT trap when such a subshell ends, which would release the lock
-/// while the body is still editing.
+/// other's changes. The lock is released explicitly, never by a trap, so it
+/// does not depend on when a shell runs traps; `body` must release it
+/// (`rmdir "$lock"`) before any early exit. A lock older than a minute is
+/// from an interrupted run.
 fn with_keys_lock(body: &str) -> String {
     format!(
         "lock=\"$HOME/.ssh/.arcnix-keys.lock\"\ntries=0\n\
          until mkdir \"$lock\" 2>/dev/null; do\n\
            tries=$((tries + 1))\n\
-           if [ \"$tries\" -eq 10 ]; then find \"$HOME/.ssh/\" -maxdepth 1 -name .arcnix-keys.lock -type d -mmin +1 -exec rmdir {{}} + 2>/dev/null || true; fi\n\
-           [ \"$tries\" -lt 30 ] || {{ echo 'authorized_keys is busy' >&2; exit 84; }}\n\
+           if [ \"$tries\" -ge 10 ]; then find \"$HOME/.ssh/\" -maxdepth 1 -name .arcnix-keys.lock -type d -mmin +1 -exec rmdir {{}} + 2>/dev/null || true; fi\n\
+           [ \"$tries\" -lt 75 ] || {{ echo 'authorized_keys is busy' >&2; exit 84; }}\n\
            sleep 1\n\
-         done\n\
-         trap 'rmdir \"$lock\" 2>/dev/null' EXIT\ntrap 'exit 1' HUP INT TERM\n{body}"
+         done\n{body}\nrmdir \"$lock\""
     )
 }
 
@@ -251,15 +249,15 @@ fn destination_copy(
 ) -> String {
     let destination = format!("{}/", folder.trim_end_matches('/'));
     format!(
-        "# arcnix:direct:copy\nd={key}\ntrap 'rm -rf \"$d\"' EXIT\ntrap '' PIPE\n\
+        "# arcnix:direct:copy\nd={key}\ntrap '' PIPE\n\
          export LC_ALL=C\nunset RSYNC_PROTECT_ARGS RSYNC_OLD_ARGS RSYNC_RSH\n\
          rsync {options} --no-inc-recursive --info=progress2 -e {ssh} {source} {destination} </dev/null &\n\
          pid=$!\n\
          while kill -0 \"$pid\" 2>/dev/null; do\n\
-           printf '\\006' >&2 || {{ kill \"$pid\" 2>/dev/null; wait \"$pid\"; exit 130; }}\n\
+           printf '\\006' >&2 || {{ kill \"$pid\" 2>/dev/null; wait \"$pid\"; rm -rf \"$d\"; exit 130; }}\n\
            sleep 1\n\
          done\n\
-         wait \"$pid\"",
+         wait \"$pid\"\nstatus=$?\nrm -rf \"$d\"\nexit \"$status\"",
         key = shell_path(key_folder),
         // Keeping existing items also keeps the permissions and times of
         // existing folders that the copy merges into.
@@ -274,14 +272,13 @@ fn destination_copy(
     )
 }
 
-/// Rewrites the source's authorized_keys with `awk {arguments}` through a
-/// private file in the same folder and an atomic rename, so an interruption
-/// never truncates it. Runs under `with_keys_lock`, which makes the fixed
-/// temporary name safe and rules out `mktemp`'s command substitution.
+/// Rewrites the source's authorized_keys with `awk {arguments}` under
+/// `with_keys_lock`, through this process's private file in the same folder
+/// and an atomic rename, so an interruption never truncates it.
 fn rewrite_keys(arguments: &str) -> String {
     with_keys_lock(&format!(
-        "tmp=\"$HOME/.ssh/.arcnix-keys.tmp\"\nrm -f \"$tmp\"\n\
-         if awk {arguments} \"$keys\" > \"$tmp\"; then mv -f \"$tmp\" \"$keys\"; else rm -f \"$tmp\"; exit 83; fi"
+        "tmp=\"$HOME/.ssh/.arcnix-keys.$$\"\n\
+         if awk {arguments} \"$keys\" > \"$tmp\" && mv -f \"$tmp\" \"$keys\"; then :; else rm -f \"$tmp\"; rmdir \"$lock\"; exit 83; fi"
     ))
 }
 
@@ -306,11 +303,7 @@ fn source_prepare(parent: &str, name: &str, key: &str, marker: &str, folder: &st
          [ -e {source} ] || {{ echo 'The source no longer exists' >&2; exit 82; }}\n\
          now=$(date +%s)\nkeys=\"$HOME/.ssh/authorized_keys\"\n\
          [ -d \"$HOME/.ssh\" ] || mkdir -m 700 \"$HOME/.ssh\"\n\
-         find /tmp/ -maxdepth 1 -name 'arcnix-direct-source.*' -type d -user \"$(id -u)\" | while read -r old; do\n\
-           expires=$(cat \"$old/expires\" 2>/dev/null) || expires=0\n\
-           case $expires in ''|*[!0-9]*) expires=0;; esac\n\
-           if [ \"$expires\" -lt \"$now\" ]; then rm -rf \"$old\"; fi\n\
-         done\n\
+         find /tmp/ -maxdepth 1 -name 'arcnix-direct-source.*' -type d -user \"$(id -u)\" -mmin +{stale} -exec rm -rf {{}} + 2>/dev/null || true\n\
          dir={folder}\nmkdir -m 700 \"$dir\"\n\
          expires=$((now + {KEY_WINDOW}))\n\
          printf '%s\\n' \"$expires\" > \"$dir/expires\"\n\
@@ -320,6 +313,9 @@ fn source_prepare(parent: &str, name: &str, key: &str, marker: &str, folder: &st
          [ -f \"$keys\" ] && [ ! -L \"$keys\" ] || {{ echo 'authorized_keys is not a regular file' >&2; exit 82; }}\n\
          {edit}",
         key = shell_path(key),
+        // Folders of runs whose key has expired; a newer one may belong to a
+        // copy that is starting right now.
+        stale = KEY_WINDOW / 60 + 5,
         source = shell_path(&format!("{}/{name}", parent.trim_end_matches('/'))),
         serve = shell_path(&serve),
         folder = shell_path(folder),
@@ -658,9 +654,22 @@ mod tests {
     }
 
     #[test]
-    fn locked_edits_start_no_subshells() {
-        // dash runs the EXIT trap, which releases the lock, when a subshell
-        // ends; macOS's sh does not, so check the scripts' text everywhere.
+    fn locked_edits_release_the_lock_without_traps() {
+        // Shells differ in when they run traps; nothing may depend on it.
+        for script in [
+            source_prepare(
+                "/srv",
+                "site",
+                "ssh-ed25519 AAAAkey3",
+                "arcnix-direct:x:",
+                "/tmp/f",
+            ),
+            source_bind("arcnix-direct:x:", "192.0.2.7", "/tmp/f"),
+            source_cleanup("arcnix-direct:x:", "/tmp/f"),
+            destination_copy("/tmp/k", "ssh", "site", "/srv", false),
+        ] {
+            assert!(!script.contains("EXIT"), "{script}");
+        }
         for script in [
             source_prepare(
                 "/srv",
@@ -672,12 +681,17 @@ mod tests {
             source_bind("arcnix-direct:x:", "192.0.2.7", "/tmp/f"),
             source_cleanup("arcnix-direct:x:", "/tmp/f"),
         ] {
-            let locked = script.split_once("trap 'rmdir").expect("takes the lock").1;
-            assert!(!locked.contains("$(") && !locked.contains("`"), "{script}");
+            let locked = script
+                .split_once("sleep 1\ndone\n")
+                .expect("takes the lock")
+                .1;
+            // Every exit while holding the lock releases it first.
+            for (index, _) in locked.match_indices("exit ") {
+                assert!(locked[..index].ends_with("rmdir \"$lock\"; "), "{script}");
+            }
             assert!(
-                !locked
-                    .lines()
-                    .any(|line| line.contains(" | ") || line.trim_start().starts_with('(')),
+                locked.trim_end().ends_with("rmdir \"$lock\"")
+                    || locked.contains("rmdir \"$lock\"\n"),
                 "{script}"
             );
         }
@@ -807,14 +821,23 @@ mod tests {
     /// Runs a source script with `sh` as the SSH user would, in a private home.
     #[cfg(unix)]
     fn run_source(script: &str, home: &Path) -> (i32, String, String) {
+        run_shell(script, home, false)
+    }
+
+    /// Like `run_source`; with `trace`, stderr carries the shell's `-x` trace.
+    #[cfg(unix)]
+    fn run_shell(script: &str, home: &Path, trace: bool) -> (i32, String, String) {
         use std::os::unix::fs::PermissionsExt;
         let bin = home.join("bin");
-        fs::create_dir_all(&bin).unwrap();
         let fake = bin.join("rsync");
-        fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        // Written once: concurrent runs must not rewrite it under each other.
+        if !fake.exists() {
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let output = std::process::Command::new("/bin/sh")
-            .arg("-c")
+            .arg(if trace { "-xc" } else { "-c" })
             .arg(script)
             .env("HOME", home)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
@@ -911,6 +934,27 @@ mod tests {
         assert!(!Path::new(&missing).exists());
 
         // Copies running at once from one account keep each other's keys.
+        // Runs are traced with `sh -x` so a failure shows how they interleaved.
+        let run_all = |scripts: &[String]| {
+            let runs = std::thread::scope(|scope| {
+                let handles = scripts
+                    .iter()
+                    .map(|script| scope.spawn(|| run_shell(script, &home, true)))
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let traces = runs
+                .iter()
+                .enumerate()
+                .map(|(index, (code, _, trace))| format!("--- run {index}: exit {code}\n{trace}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(runs.iter().all(|(code, ..)| *code == 0), "{traces}");
+            traces
+        };
         let markers = (0..4)
             .map(|index| {
                 (
@@ -919,35 +963,32 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let scripts = markers
-            .iter()
-            .map(|(marker, folder)| {
-                source_prepare(parent, "file x", "ssh-ed25519 AAAAkey3", marker, folder)
-            })
-            .collect::<Vec<_>>();
-        std::thread::scope(|scope| {
-            for script in &scripts {
-                let home = &home;
-                scope.spawn(move || assert_eq!(run_source(script, home).0, 0));
-            }
-        });
+        let traces = run_all(
+            &markers
+                .iter()
+                .map(|(marker, folder)| {
+                    source_prepare(parent, "file x", "ssh-ed25519 AAAAkey3", marker, folder)
+                })
+                .collect::<Vec<_>>(),
+        );
         let text = fs::read_to_string(&keys).unwrap();
         for (marker, _) in &markers {
-            assert_eq!(text.matches(marker.as_str()).count(), 1, "{marker}");
+            assert_eq!(
+                text.matches(marker.as_str()).count(),
+                1,
+                "{marker}\n{text}\n{traces}"
+            );
         }
-        let scripts = markers
-            .iter()
-            .map(|(marker, folder)| source_cleanup(marker, folder))
-            .collect::<Vec<_>>();
-        std::thread::scope(|scope| {
-            for script in &scripts {
-                let home = &home;
-                scope.spawn(move || assert_eq!(run_source(script, home).0, 0));
-            }
-        });
+        let traces = run_all(
+            &markers
+                .iter()
+                .map(|(marker, folder)| source_cleanup(marker, folder))
+                .collect::<Vec<_>>(),
+        );
         assert_eq!(
             fs::read_to_string(&keys).unwrap(),
-            format!("{mine}\n{other}\n")
+            format!("{mine}\n{other}\n"),
+            "{traces}"
         );
         let _ = fs::remove_dir_all(&home);
     }
