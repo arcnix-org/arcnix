@@ -74,7 +74,12 @@ struct Bin {
 
 impl Bin {
     fn locate(remote: &RemoteSession) -> Result<Self> {
-        let sftp_home = path_string(&remote.sftp()?.realpath(Path::new("."))?)?;
+        let sftp_home = path_string(
+            &remote
+                .sftp()?
+                .realpath(Path::new("."))
+                .context("Cannot resolve the SFTP home directory")?,
+        )?;
         ensure!(
             sftp_home == "/" || absolute(&sftp_home),
             "Invalid SFTP home directory"
@@ -347,7 +352,16 @@ fn mounts(sftp: &Sftp) -> Result<Vec<String>> {
         }
     };
     let mut bytes = Vec::new();
-    file.take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    if let Err(e) = file.take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes) {
+        // Volume Trash is a best-effort extra. procfs files report size 0 over SFTP, and
+        // some servers answer the read with a non-standard status, so only a lost
+        // connection should fail the whole listing.
+        let e = anyhow::Error::from(e).context("Cannot read /proc/self/mountinfo");
+        if crate::transport_error::is_connection_error(&e) {
+            return Err(e);
+        }
+        return Ok(Vec::new());
+    }
     let text = String::from_utf8_lossy(&bytes);
     ensure!(
         text.len() <= 2 * 1024 * 1024,

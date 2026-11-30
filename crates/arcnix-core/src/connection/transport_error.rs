@@ -103,4 +103,16 @@ mod tests {
             Some(lost())
         )));
     }
+    #[test]
+    fn unknown_codes_keep_their_number_in_the_message() {
+        let sftp = ssh2::Error::from_errno(ssh2::ErrorCode::SFTP(0));
+        assert_eq!(sftp.message(), "unknown error (SFTP(0))");
+        let session = ssh2::Error::from_errno(ssh2::ErrorCode::Session(-9999));
+        assert_eq!(session.message(), "unknown error (Session(-9999))");
+        // The io::Error conversion keeps only the message, which is what reaches the UI.
+        let io_error: std::io::Error = ssh2::Error::from_errno(ssh2::ErrorCode::SFTP(0)).into();
+        assert_eq!(io_error.to_string(), "unknown error (SFTP(0))");
+        let missing = ssh2::Error::from_errno(ssh2::ErrorCode::SFTP(2));
+        assert_eq!(missing.message(), "no such file");
+    }
 }
