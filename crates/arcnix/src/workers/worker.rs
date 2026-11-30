@@ -297,7 +297,8 @@ pub enum Update {
     Alive,
     FileMetadata(Result<arcnix_core::permissions::Metadata, String>),
     Permissions(Result<usize, String>),
-    PermissionsPreview(Result<arcnix_core::permissions::Counts, String>),
+    /// A failed count says whether permission was denied.
+    PermissionsPreview(Result<arcnix_core::permissions::Counts, (String, bool)>),
     PermissionsAdminRequired(remote::PermissionsRetry),
     DeletionProgress(arcnix_core::deletion::Progress),
     Operations(crate::operations_worker::Event),
@@ -1961,8 +1962,12 @@ pub(crate) fn start_with_limiter(
                                 let result =
                                     remote.change_permissions(&targets, &change, preview, &check);
                                 if preview {
+                                    let denied =
+                                        result.as_ref().is_err_and(remote::file_permission_denied);
                                     publish_file_result(result, |result| {
-                                        send(Update::PermissionsPreview(result))
+                                        send(Update::PermissionsPreview(
+                                            result.map_err(|error| (error, denied)),
+                                        ))
                                     })?;
                                 } else if let Err(error) = &result
                                     && remote::file_permission_denied(error)
@@ -2090,7 +2095,7 @@ pub(crate) fn start_with_limiter(
                                 result: Err(FileFailure::ordinary(message)),
                             },
                             1 => Update::Permissions(Err(message)),
-                            9 => Update::PermissionsPreview(Err(message)),
+                            9 => Update::PermissionsPreview(Err((message, false))),
                             3 => Update::CodeFile(Err(message)),
                             4 => Update::Trash {
                                 remote: true,

@@ -12,6 +12,7 @@ PERMISSION_LIMIT = 1000000
 DEPTH_LIMIT = 128
 # Kernel and device trees are never changed recursively.
 VIRTUAL_TREES = ('proc', 'sys', 'dev', 'run')
+PROC_FD = os.path.isdir('/proc/self/fd')
 WHO = {'u': 0o4700, 'g': 0o2070, 'o': 0o1007, 'a': 0o7777}
 PERMS = {'r': 0o444, 'w': 0o222, 'x': 0o111, 's': 0o6000, 't': 0o1000}
 
@@ -66,31 +67,59 @@ def account(value, lookup, kind):
     if value is None:
         return -1
     if value.isdigit():
-        return int(value)
+        number = int(value)
+        require(number < 2**32 - 1, f'Invalid {kind} id: {value!r}')
+        return number
     try:
         return lookup(value)
     except KeyError:
         raise ValueError(f'Unknown {kind} on this server: {value!r}') from None
 
 
-def set_mode(parent, name, info, mode):
-    """chmod without following a link swapped in after the entry was read."""
-    if hasattr(os, 'O_PATH'):
-        fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
-        try:
-            now = os.fstat(fd)
-            require((now.st_dev, now.st_ino) == (info.st_dev, info.st_ino)
-                    and not stat.S_ISLNK(now.st_mode), f'Entry changed: {name!r}')
-            try:
-                os.chmod(f'/proc/self/fd/{fd}', mode)
-                return
-            except FileNotFoundError:
-                pass  # no /proc: fall back to the checked name
-        finally:
-            os.close(fd)
-        os.chmod(name, mode, dir_fd=parent)
-    else:
-        os.chmod(name, mode, dir_fd=parent, follow_symlinks=False)
+class Entry:
+    """A checked handle on one directory entry. On Linux an O_PATH descriptor
+    pins the inode, and changes go through /proc/self/fd so a link swapped in
+    after the check cannot redirect them. As root without /proc the change
+    fails closed; elsewhere it uses the no-follow calls of the platform."""
+
+    def __init__(self, parent, name, info):
+        self.parent, self.name, self.fd = parent, name, None
+        if hasattr(os, 'O_PATH'):
+            self.fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+            now = os.fstat(self.fd)
+            if identity(now)[:2] != identity(info)[:2] or stat.S_IFMT(now.st_mode) != stat.S_IFMT(info.st_mode):
+                os.close(self.fd)
+                raise ValueError(f'Entry changed: {name!r}')
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+
+    def stat(self):
+        if self.fd is not None:
+            return os.fstat(self.fd)
+        return os.stat(self.name, dir_fd=self.parent, follow_symlinks=False)
+
+    def pinned(self):
+        if PROC_FD:
+            return f'/proc/self/fd/{self.fd}'
+        require(USER_MODE, 'Changing permissions as administrator requires /proc on this server')
+        return None
+
+    def chown(self, uid, gid):
+        if self.fd is not None and self.pinned():
+            os.chown(self.pinned(), uid, gid)
+        else:
+            # lchown never follows a link; the SSH user cannot gain anything here.
+            os.chown(self.name, uid, gid, dir_fd=self.parent, follow_symlinks=False)
+
+    def chmod(self, mode):
+        if self.fd is None:
+            os.chmod(self.name, mode, dir_fd=self.parent, follow_symlinks=False)
+        elif self.pinned():
+            os.chmod(self.pinned(), mode)
+        else:
+            os.chmod(self.name, mode, dir_fd=self.parent)  # user mode only
 
 
 def change_permissions(targets, change, preview):
@@ -108,8 +137,7 @@ def change_permissions(targets, change, preview):
     require(kind != 'keep' or owning, 'Nothing to change')
     counts = {'files': 0, 'folders': 0, 'skipped': 0}
 
-    def new_mode(info, directory):
-        current = stat.S_IMODE(info.st_mode)
+    def new_mode(current, directory):
         if kind == 'symbolic':
             return apply_symbolic(current, directory, clauses)
         if kind == 'set':
@@ -126,34 +154,49 @@ def change_permissions(targets, change, preview):
         if not (directory or stat.S_ISREG(info.st_mode)):
             counts['skipped'] += 1  # links, devices, sockets, FIFOs
             return
+        if owning and not USER_MODE and not directory and info.st_nlink > 1:
+            # A hard link may lead outside the selection; root never chowns it.
+            counts['skipped'] += 1
+            return
         counts['folders' if directory else 'files'] += 1
-        mode = new_mode(info, directory)
         descend = directory and recursive and info.st_dev == device
+        mode = None
         if not preview:
-            if owning:
-                os.chown(name, uid, gid, dir_fd=parent, follow_symlinks=False)
-            if mode is not None and descend and mode & 0o700 != 0o700:
-                # Keep the folder usable until its contents are changed.
-                set_mode(parent, name, info, mode | 0o700)
-            elif mode is not None:
-                set_mode(parent, name, info, mode)
+            entry = Entry(parent, name, info)
+            try:
+                if owning:
+                    entry.chown(uid, gid)
+                # Computed after chown, which clears set-id bits on files.
+                mode = new_mode(stat.S_IMODE(entry.stat().st_mode), directory)
+                if mode is not None:
+                    # Keep a folder usable until its contents are changed.
+                    entry.chmod(mode | 0o700 if descend else mode)
+            finally:
+                entry.close()
         if descend:
             fd = os.open(name, DIRECTORY, dir_fd=parent)
             try:
-                require((os.fstat(fd).st_dev, os.fstat(fd).st_ino) == (info.st_dev, info.st_ino),
-                        f'Folder changed: {name!r}')
+                require(identity(os.fstat(fd))[:2] == identity(info)[:2], f'Folder changed: {name!r}')
                 with os.scandir(fd) as entries:
                     children = [(entry.name, entry.stat(follow_symlinks=False)) for entry in entries]
                 for child, child_info in children:
                     visit(fd, child, child_info, depth + 1, device)
             finally:
                 os.close(fd)
-            if not preview and mode is not None and mode & 0o700 != 0o700:
-                set_mode(parent, name, info, mode)
+            if mode is not None and mode & 0o700 != 0o700:
+                entry = Entry(parent, name, info)
+                try:
+                    entry.chmod(mode)
+                finally:
+                    entry.close()
         elif directory and recursive:
             counts['skipped'] += 1  # another filesystem is mounted here
 
-    for target in targets:
+    paths = [target['path'].rstrip('/') for target in targets]
+    for target, path in zip(targets, paths):
+        # A selection inside another selected folder is already covered.
+        if recursive and any(path.startswith(other + '/') for other in paths if other != path):
+            continue
         parts = path_parts(target['path'])
         if recursive or owning:
             require(len(parts) >= 2, f'Refusing to change a top-level folder: {target["path"]!r}')

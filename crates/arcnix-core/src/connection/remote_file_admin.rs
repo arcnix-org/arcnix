@@ -112,6 +112,17 @@ pub struct AdminTextRetry {
 
 const PERMISSIONS_EXTENSION: &str = include_str!("remote_permissions.py");
 
+/// The helper prints its JSON result on one line, last; a login shell may
+/// print a banner before it.
+fn last_line(output: &str) -> &str {
+    output
+        .trim_end()
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .trim()
+}
+
 fn archive_source(action: &FileAction) -> Option<&'static str> {
     matches!(
         action,
@@ -478,7 +489,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
             let message = output.stderr.replace(HEARTBEAT, "");
             let message = message.trim();
             match output.exit_code {
-                0 => serde_json::from_str(output.stdout.trim())
+                0 => serde_json::from_str(last_line(&output.stdout))
                     .context("Invalid file helper response"),
                 82 => Err(HelperUnavailable(String::new()).into()),
                 // Failing before its first heartbeat: an old Python or a shell
@@ -576,7 +587,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
                 let message = if password.is_empty() { message.to_owned() } else { message.replace(password, "[redacted]") };
                 bail!("Administrator file operation failed: {message}");
             }
-            serde_json::from_slice(&response).context("Invalid administrator file operation response")
+            serde_json::from_str(last_line(&String::from_utf8_lossy(&response))).context("Invalid administrator file operation response")
         });
         // Preserve the operation result even if SFTP becomes unavailable during cleanup.
         let _ = sftp.unlink(Path::new(&stage));
@@ -596,5 +607,15 @@ mod tests {
         assert!(command.len() < 30 * 1024, "{} bytes", command.len());
         assert!(archive_source(&FileAction::Extract("/srv".into())).is_some());
         assert!(archive_source(&FileAction::Copy(None)).is_none());
+    }
+
+    #[test]
+    fn helper_results_are_read_from_the_last_line() {
+        assert_eq!(last_line("null\n"), "null");
+        assert_eq!(
+            last_line("Welcome to the server\n{\"files\": 1}\n\n"),
+            "{\"files\": 1}"
+        );
+        assert_eq!(last_line(""), "");
     }
 }

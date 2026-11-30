@@ -172,10 +172,14 @@ fn change(p: &Editor) -> std::result::Result<Change, String> {
             file: Some(permissions::parse(&p.file_mode).map_err(|e| e.to_string())?),
             folder: Some(mode()?),
         },
-        _ if p.recursive || p.dirty => {
+        // Modes change only after an edit, so an ownership-only change
+        // leaves them alone, recursive or not.
+        _ if p.dirty => {
             let mode = mode()?;
             ModeChange::Set {
-                file: Some(mode),
+                // Set-id and sticky bits mean something else on files; applied
+                // to a whole tree they belong to folders only.
+                file: Some(if p.recursive { mode & !0o7000 } else { mode }),
                 folder: Some(mode),
             }
         }
@@ -231,7 +235,7 @@ fn save_with_helper(ui: &Ui) {
     }
 }
 
-pub(crate) fn previewed(ui: &Ui, serial: u64, result: std::result::Result<Counts, String>) {
+pub(crate) fn previewed(ui: &Ui, serial: u64, result: std::result::Result<Counts, (String, bool)>) {
     ui.state.revise(|s| {
         let Some(p) = s.properties.as_mut().filter(|p| p.pending == Some(serial)) else {
             return;
@@ -239,9 +243,17 @@ pub(crate) fn previewed(ui: &Ui, serial: u64, result: std::result::Result<Counts
         p.pending = None;
         p.cancel = None;
         s.file_pending = None;
-        // A failed count (often an unreadable folder) still allows applying,
-        // which offers the administrator retry when permission is denied.
-        p.preview = Some(result);
+        match result {
+            Ok(counts) => p.preview = Some(Ok(counts)),
+            // An unreadable item still allows applying, which offers the
+            // administrator retry; other errors (an unknown user, a refused
+            // folder) would only repeat, so the user corrects the input.
+            Err((error, true)) => p.preview = Some(Err(error)),
+            Err((error, false)) => p.error = error,
+        }
+        if s.dialog != Some(Dialog::FileProperties) {
+            s.properties = None;
+        }
     });
     ui.schedule();
 }
@@ -488,6 +500,7 @@ fn edit(ui: &Ui, apply: impl FnOnce(&mut Editor)) {
             apply(p);
             p.saved = false;
             p.preview = None;
+            p.error.clear();
         }
     });
 }
@@ -580,9 +593,9 @@ fn scope_controls(ui: Ui) -> impl Widget {
                             edit(&scheme, |p| {
                                 p.scheme = next;
                                 if next == Scheme::Separate && p.file_mode.is_empty() {
-                                    // Files rarely need the execute bits folders use.
+                                    // Files rarely need the execute or special bits folders use.
                                     p.file_mode = permissions::parse(&p.mode)
-                                        .map(|m| format!("{:04o}", m & !0o111))
+                                        .map(|m| format!("{:04o}", m & 0o666))
                                         .unwrap_or_default();
                                 }
                             })
@@ -748,4 +761,65 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
         )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn editor(mode: &str, dirty: bool, recursive: bool, owner: &str) -> Editor {
+        Editor {
+            remote: true,
+            entries: Vec::new(),
+            epoch: 0,
+            metadata_request: None,
+            metadata: None,
+            mode: mode.into(),
+            dirty,
+            blocked: false,
+            error: String::new(),
+            saved: false,
+            pending: None,
+            cancel: None,
+            recursive,
+            scheme: Scheme::Same,
+            file_mode: String::new(),
+            symbolic: String::new(),
+            owner: owner.into(),
+            group: String::new(),
+            preview: None,
+        }
+    }
+
+    #[test]
+    fn ownership_only_changes_keep_modes_even_recursively() {
+        let change = change(&editor("0755", false, true, "www-data")).unwrap();
+        assert_eq!(change.modes, ModeChange::Keep);
+        assert_eq!(change.owner.as_deref(), Some("www-data"));
+        assert!(uses_helper(&editor("0755", false, false, "www-data")));
+        assert!(!uses_helper(&editor("0755", true, false, "")));
+        // Nothing edited: nothing to change.
+        assert!(super::change(&editor("0755", false, true, "")).is_err());
+    }
+
+    #[test]
+    fn recursive_same_mode_keeps_special_bits_on_folders_only() {
+        let change = change(&editor("2775", true, true, "")).unwrap();
+        assert_eq!(
+            change.modes,
+            ModeChange::Set {
+                file: Some(0o775),
+                folder: Some(0o2775)
+            }
+        );
+        // The selected items alone get exactly the mode entered.
+        let change = super::change(&editor("4755", true, false, "")).unwrap();
+        assert_eq!(
+            change.modes,
+            ModeChange::Set {
+                file: Some(0o4755),
+                folder: Some(0o4755)
+            }
+        );
+    }
 }

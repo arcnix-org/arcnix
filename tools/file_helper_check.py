@@ -215,12 +215,16 @@ def check_permissions(root):
             (0o640, True, 'a+X', 0o751), (0o2775, True, 'g=rx', 0o2755), (0o4755, False, 'u=rw', 0o655),
             (0o755, False, 'o=', 0o750), (0o600, False, '+t', 0o1600)]:
         expect(apply(value, directory, expression) == expected, f'symbolic {expression} on {oct(value)}')
+    # A selection inside another selected folder is counted once.
+    code, error, out = permissions(root, [target(tree), target(tree / 'assets')], separate, preview=True)
+    expect(code == 0 and json.loads(out)['files'] == 2, f'nested selection: {error or out}')
     # Refusals: top-level folders, unknown accounts, invalid expressions.
     for targets, bad, reason in [
             ([{'path': '/tmp', 'directory': True, 'symlink': False, 'size': 0, 'modified': None}],
              separate, 'top-level folder'),
             ([target(tree)], change({'kind': 'keep'}, owner='no-such-user-arcnix'), 'Unknown user'),
-            ([target(tree)], change({'kind': 'symbolic', 'expression': 'u+q'}), 'Invalid symbolic mode')]:
+            ([target(tree)], change({'kind': 'symbolic', 'expression': 'u+q'}), 'Invalid symbolic mode'),
+            ([target(tree)], change({'kind': 'keep'}, owner='99999999999999999999'), 'Invalid user id')]:
         code, error, _ = permissions(root, targets, bad)
         expect(code != 0 and reason in error, f'{reason} was not refused: {error}')
     # Giving files to another user needs root: exit 13 asks for the administrator retry.
