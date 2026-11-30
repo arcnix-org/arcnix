@@ -162,6 +162,10 @@ fn parse_progress(text: &str) -> Option<(u64, u64)> {
 /// Waits for and holds `~/.ssh/.arcnix-keys.lock` while `body` edits
 /// authorized_keys, so concurrent copies from one account never lose each
 /// other's changes. A lock older than a minute is from an interrupted run.
+///
+/// `body` must not start subshells (`$(…)`, pipelines, `( … )`): dash runs
+/// the EXIT trap when such a subshell ends, which would release the lock
+/// while the body is still editing.
 fn with_keys_lock(body: &str) -> String {
     format!(
         "lock=\"$HOME/.ssh/.arcnix-keys.lock\"\ntries=0\n\
@@ -171,7 +175,7 @@ fn with_keys_lock(body: &str) -> String {
            [ \"$tries\" -lt 30 ] || {{ echo 'authorized_keys is busy' >&2; exit 84; }}\n\
            sleep 1\n\
          done\n\
-         trap 'rmdir \"$lock\" 2>/dev/null' EXIT\n{body}"
+         trap 'rmdir \"$lock\" 2>/dev/null' EXIT\ntrap 'exit 1' HUP INT TERM\n{body}"
     )
 }
 
@@ -272,12 +276,13 @@ fn destination_copy(
 
 /// Rewrites the source's authorized_keys with `awk {arguments}` through a
 /// private file in the same folder and an atomic rename, so an interruption
-/// never truncates it.
+/// never truncates it. Runs under `with_keys_lock`, which makes the fixed
+/// temporary name safe and rules out `mktemp`'s command substitution.
 fn rewrite_keys(arguments: &str) -> String {
-    format!(
-        "tmp=$(mktemp \"$HOME/.ssh/.arcnix-keys.XXXXXX\")\n\
+    with_keys_lock(&format!(
+        "tmp=\"$HOME/.ssh/.arcnix-keys.tmp\"\nrm -f \"$tmp\"\n\
          if awk {arguments} \"$keys\" > \"$tmp\"; then mv -f \"$tmp\" \"$keys\"; else rm -f \"$tmp\"; exit 83; fi"
-    )
+    ))
 }
 
 /// Installs the temporary key on the source, unbound to an address, after
@@ -287,19 +292,13 @@ fn source_prepare(parent: &str, name: &str, key: &str, marker: &str, folder: &st
     let serve = SERVE
         .replace("@PARENT@", &shell_path(parent))
         .replace("@NAME@", &shell_path(name));
-    let sweep = rewrite_keys(&format!(
-        "-v now=\"$now\" {}",
+    // One pass drops expired keys of interrupted runs and appends the new
+    // key; awk ends every line, including a last line without a newline.
+    let edit = rewrite_keys(&format!(
+        "-v now=\"$now\" -v line=\"$line\" {}",
         shell_path(
-            "{ n = split($NF, p, \":\"); if (n == 3 && p[1] == \"arcnix-direct\" && p[3] ~ /^[0-9]+$/ && p[3] + 0 < now) next; print }"
+            "{ n = split($NF, p, \":\"); if (n == 3 && p[1] == \"arcnix-direct\" && p[3] ~ /^[0-9]+$/ && p[3] + 0 < now) next; print } END { print line }"
         )
-    ));
-    let edit = with_keys_lock(&format!(
-        "[ -e \"$keys\" ] || {{ : > \"$keys\"; chmod 600 \"$keys\"; }}\n\
-         [ -f \"$keys\" ] && [ ! -L \"$keys\" ] || {{ echo 'authorized_keys is not a regular file' >&2; exit 82; }}\n\
-         {sweep}\n\
-         if [ -s \"$keys\" ] && [ -n \"$(tail -c 1 \"$keys\")\" ]; then printf '\\n' >> \"$keys\"; fi\n\
-         printf '%s\\n' \"no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding,command=\\\"/bin/sh $dir/serve\\\" \"{key}\" {marker}$expires\" >> \"$keys\"",
-        key = shell_path(key),
     ));
     format!(
         "# arcnix:direct:source-prepare\nset -eu\numask 077\nexport LC_ALL=C\n\
@@ -316,7 +315,11 @@ fn source_prepare(parent: &str, name: &str, key: &str, marker: &str, folder: &st
          expires=$((now + {KEY_WINDOW}))\n\
          printf '%s\\n' \"$expires\" > \"$dir/expires\"\n\
          printf '%s' {serve} > \"$dir/serve\"\n\
+         line=\"no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding,command=\\\"/bin/sh $dir/serve\\\" \"{key}\" {marker}$expires\"\n\
+         [ -e \"$keys\" ] || {{ : > \"$keys\"; chmod 600 \"$keys\"; }}\n\
+         [ -f \"$keys\" ] && [ ! -L \"$keys\" ] || {{ echo 'authorized_keys is not a regular file' >&2; exit 82; }}\n\
          {edit}",
+        key = shell_path(key),
         source = shell_path(&format!("{}/{name}", parent.trim_end_matches('/'))),
         serve = shell_path(&serve),
         folder = shell_path(folder),
@@ -330,7 +333,7 @@ fn source_bind(marker: &str, address: &str, folder: &str) -> String {
     ));
     format!(
         "# arcnix:direct:source-bind\nset -eu\numask 077\nexport LC_ALL=C\nkeys=\"$HOME/.ssh/authorized_keys\"\n{}\n: > {}/ready",
-        with_keys_lock(&rewrite_keys(&bind)),
+        rewrite_keys(&bind),
         shell_path(folder)
     )
 }
@@ -342,7 +345,7 @@ fn source_cleanup(marker: &str, folder: &str) -> String {
         "# arcnix:direct:source-cleanup\numask 077\nexport LC_ALL=C\nrm -rf {}\nkeys=\"$HOME/.ssh/authorized_keys\"\n\
          if [ -f \"$keys\" ] && [ ! -L \"$keys\" ]; then\n{}\nfi",
         shell_path(folder),
-        with_keys_lock(&remove),
+        remove,
     )
 }
 
@@ -652,6 +655,32 @@ mod tests {
         );
         assert!(probed_address("arcnix-direct 10.0.0.2\" x\n").is_err());
         assert!(probed_address("hello\n").is_err());
+    }
+
+    #[test]
+    fn locked_edits_start_no_subshells() {
+        // dash runs the EXIT trap, which releases the lock, when a subshell
+        // ends; macOS's sh does not, so check the scripts' text everywhere.
+        for script in [
+            source_prepare(
+                "/srv",
+                "site",
+                "ssh-ed25519 AAAAkey3",
+                "arcnix-direct:x:",
+                "/tmp/f",
+            ),
+            source_bind("arcnix-direct:x:", "192.0.2.7", "/tmp/f"),
+            source_cleanup("arcnix-direct:x:", "/tmp/f"),
+        ] {
+            let locked = script.split_once("trap 'rmdir").expect("takes the lock").1;
+            assert!(!locked.contains("$(") && !locked.contains("`"), "{script}");
+            assert!(
+                !locked
+                    .lines()
+                    .any(|line| line.contains(" | ") || line.trim_start().starts_with('(')),
+                "{script}"
+            );
+        }
     }
 
     #[test]
