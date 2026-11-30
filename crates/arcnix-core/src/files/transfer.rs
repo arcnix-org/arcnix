@@ -3,14 +3,26 @@ use std::path::PathBuf;
 
 use crate::TransferDirection;
 
+/// Where a relayed transfer reads from: a path on another connected server.
+/// A relay writes to its job's server like an upload, but never touches the
+/// local disk.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RelaySource {
+    /// The source server's profile id.
+    pub server_id: String,
+    pub path: String,
+}
+
 /// A source file frozen by a validated transfer directory scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedFile {
     pub relative_path: String,
+    /// Empty for a relayed file, which reads from `relay` instead.
     pub local_path: PathBuf,
     pub remote_path: String,
     pub size: u64,
     pub source_modified: Option<u64>,
+    pub relay: Option<RelaySource>,
 }
 
 /// Directory creation is completed before the files are dispatched to workers.

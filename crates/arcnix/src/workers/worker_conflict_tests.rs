@@ -114,6 +114,7 @@ impl Bridge {
                 total_bytes: 0,
                 transferred_bytes: 0,
                 status: TransferStatus::Queued,
+                relay: None,
             },
             cancel,
             discard: Arc::default(),

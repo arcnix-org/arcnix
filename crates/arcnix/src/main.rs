@@ -99,6 +99,13 @@ enum Dialog {
         destination: String,
         entries: Vec<FileEntry>,
     },
+    /// Relay `paths` on server `source` into `destination` on `target`.
+    SendToServer {
+        source: String,
+        paths: Vec<String>,
+        target: String,
+        destination: String,
+    },
     Server,
     LocalDemo,
     Group {
@@ -353,6 +360,7 @@ define_state! {
         settings: settings::SettingsState = Default::default(),
         system_dark: bool = true,
         transfer_details: HashMap<String, transfer_details::Details> = Default::default(),
+        file_clipboard: Option<file_actions::Clipboard> = None,
         batch_ids: HashMap<String, String> = HashMap::new(),
         transfer_now: std::time::Instant = std::time::Instant::now(),
         transfer_meters: HashMap<String, transfer_progress::Meter> = HashMap::new(),
@@ -1595,6 +1603,7 @@ impl Ui {
                     total_bytes: if f.is_dir { 0 } else { f.size },
                     transferred_bytes: 0,
                     status: TransferStatus::Queued,
+                    relay: None,
                 })
                 .collect::<Vec<_>>()
         });
@@ -2344,6 +2353,7 @@ fn app(ui: Ui) -> impl Widget {
                 transfer_ui::dialogs(ui.clone()),
                 workspace::transfer_progress_dialog(ui.clone()),
                 files_transfer::download_dialog(ui.clone()),
+                files_transfer::send_dialog(ui.clone()),
             )),
             when(state.map(|s| s.fingerprint.is_some()), move || {
                 let trust = trust.clone();

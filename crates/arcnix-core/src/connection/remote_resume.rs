@@ -39,9 +39,18 @@ impl Identity {
     fn for_file(scope: &str, direction: TransferDirection, file: &PlannedFile) -> Self {
         let local = file.local_path.as_os_str().as_encoded_bytes();
         let local = digest(&[local]);
-        let (destination, source) = match direction {
-            TransferDirection::Upload => (file.remote_path.as_str(), local.as_str()),
-            TransferDirection::Download => (local.as_str(), file.remote_path.as_str()),
+        // A relayed file writes to this server like an upload; its source is
+        // bound to the server it is read from.
+        let relayed = file
+            .relay
+            .as_ref()
+            .map(|relay| digest(&["relay", &relay.server_id, &relay.path]));
+        let (destination, source) = match (direction, &relayed) {
+            (TransferDirection::Upload, Some(source)) => {
+                (file.remote_path.as_str(), source.as_str())
+            }
+            (TransferDirection::Upload, None) => (file.remote_path.as_str(), local.as_str()),
+            (TransferDirection::Download, _) => (local.as_str(), file.remote_path.as_str()),
         };
         Self {
             scope: scope.to_owned(),
@@ -260,7 +269,7 @@ impl RemoteSession {
         &self,
         remote: &str,
         identity: &Identity,
-        input: &mut fs::File,
+        input: &mut (impl Read + Seek),
     ) -> Result<(String, u64, ssh2::File)> {
         let sftp = self.sftp()?;
         let parent = remote_parent(remote)?;
@@ -612,6 +621,7 @@ mod tests {
             remote_path: "/srv/data/disk.img".into(),
             size: RESUME_MIN_BYTES,
             source_modified: Some(10),
+            relay: None,
         };
         let upload = Identity::planned("endpoint", TransferDirection::Upload, &file).unwrap();
         assert_eq!(
@@ -633,6 +643,36 @@ mod tests {
             ..file
         };
         assert!(Identity::planned("endpoint", TransferDirection::Upload, &small).is_none());
+    }
+
+    #[test]
+    fn relayed_identities_bind_the_source_server() {
+        let relayed = |server: &str| PlannedFile {
+            relative_path: "disk.img".into(),
+            local_path: PathBuf::new(),
+            remote_path: "/srv/data/disk.img".into(),
+            size: RESUME_MIN_BYTES,
+            source_modified: Some(10),
+            relay: Some(crate::transfer::RelaySource {
+                server_id: server.into(),
+                path: "/home/me/disk.img".into(),
+            }),
+        };
+        let name = |file: &PlannedFile| {
+            Identity::planned("endpoint", TransferDirection::Upload, file)
+                .unwrap()
+                .name()
+        };
+        let first = name(&relayed("first"));
+        // Same destination prefix, so a relay sweeps an upload's stale partial.
+        assert_eq!(first[..PREFIX_LEN], name(&relayed("second"))[..PREFIX_LEN]);
+        assert_ne!(first, name(&relayed("second")));
+        let upload = PlannedFile {
+            local_path: PathBuf::from("/home/me/disk.img"),
+            relay: None,
+            ..relayed("first")
+        };
+        assert_ne!(first, name(&upload));
     }
 
     #[test]

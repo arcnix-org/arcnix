@@ -23,7 +23,6 @@ pub(crate) struct Windows {
     live: Option<u32>,
     next_tab: u64,
     pub location: Location,
-    pub clipboard: Vec<String>,
     refreshes: BTreeMap<u64, String>,
 }
 

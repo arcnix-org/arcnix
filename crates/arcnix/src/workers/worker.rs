@@ -2463,6 +2463,7 @@ mod tests {
                     total_bytes: 0,
                     transferred_bytes: 0,
                     status: TransferStatus::Queued,
+                    relay: None,
                 },
                 Arc::new(AtomicBool::new(false)),
             ),
@@ -2504,6 +2505,7 @@ mod tests {
                     total_bytes: 0,
                     transferred_bytes: 0,
                     status: TransferStatus::Queued,
+                    relay: None,
                 },
                 Arc::new(AtomicBool::new(false)),
             ),
@@ -2534,6 +2536,7 @@ mod tests {
             total_bytes: 0,
             transferred_bytes: 0,
             status: TransferStatus::Queued,
+            relay: None,
         };
         tx.send(Request {
             epoch: 2,

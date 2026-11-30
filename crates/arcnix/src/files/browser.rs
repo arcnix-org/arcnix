@@ -108,6 +108,7 @@ mod tests {
             total_bytes: 10,
             transferred_bytes: 5,
             status: TransferStatus::Cancelled,
+            relay: None,
         };
         let mut jobs = vec![make("a", "one"), make("b", "one"), make("c", "two")];
         retry(&mut jobs, &HashSet::from(["b".into()]), Some("one"), None);

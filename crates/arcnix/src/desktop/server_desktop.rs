@@ -488,6 +488,7 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
                     | Dialog::FileElevation
                     | Dialog::TransferProgress(_)
                     | Dialog::FilesDownload { .. }
+                    | Dialog::SendToServer { .. }
                     | Dialog::TransferDefaults
                     | Dialog::TransferConflict
             )

@@ -498,6 +498,38 @@ fn pause_button(ui: Ui, job: Cage<TransferJob>, paused: bool) -> impl Widget {
     })
 }
 
+pub(crate) fn server_name(s: &State, id: &str) -> String {
+    s.config
+        .servers
+        .iter()
+        .find(|p| p.id == id)
+        .map_or_else(|| id.to_owned(), |p| p.name.clone())
+}
+
+/// A queue row's title: the item's name, and for a relay "source → destination".
+fn job_name(s: &State, job: &TransferJob) -> String {
+    match &job.relay {
+        Some(relay) => format!(
+            "⇄ {}  {} → {}",
+            relay.path.rsplit('/').next().unwrap_or(&relay.path),
+            server_name(s, &relay.server_id),
+            server_name(s, &job.server_id)
+        ),
+        None => format!(
+            "{} {}",
+            if job.direction == TransferDirection::Upload {
+                "↑"
+            } else {
+                "↓"
+            },
+            job.local_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ),
+    }
+}
+
 fn queue_job_visible(s: &State, job: &TransferJob, direction: Option<TransferDirection>) -> bool {
     match direction {
         Some(direction) => {
@@ -576,20 +608,9 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                     col().class("queue-job").fill((
                         row().class("queue-row").fill((
                             transfer_details::toggle(ui.clone(), job),
-                            text().class("job-name").content(job.map(|j| {
-                                format!(
-                                    "{} {}",
-                                    if j.direction == TransferDirection::Upload {
-                                        "↑"
-                                    } else {
-                                        "↓"
-                                    },
-                                    j.local_path
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                )
-                            })),
+                            text()
+                                .class("job-name")
+                                .content(state.map(move |s| job_name(s, &job.get()))),
                             col().class("job-transfer").fill((
                                 row().class("job-progress-heading").fill(
                                     text().class("job-status").content(i18n::bind(state.map(
@@ -1129,6 +1150,7 @@ mod transfer_indicator_tests {
             remote_path: "/picture.png".into(),
             direction,
             status: TransferStatus::Running,
+            relay: None,
             total_bytes: 100,
             transferred_bytes: 50,
         };
