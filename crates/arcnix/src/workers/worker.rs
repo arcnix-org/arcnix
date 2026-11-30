@@ -368,6 +368,9 @@ pub enum Update {
         mpsc::Sender<ConflictDecision>,
     ),
     TransferReport(String, arcnix_core::transfer::TransferSummary),
+    /// A message about a running transfer for the log, such as a direct copy
+    /// falling back to the relay.
+    TransferNotice(String, String),
 }
 pub struct Response {
     pub epoch: u64,

@@ -510,10 +510,15 @@ pub(crate) fn server_name(s: &State, id: &str) -> String {
 fn job_name(s: &State, job: &TransferJob) -> String {
     match &job.relay {
         Some(relay) => format!(
-            "⇄ {}  {} → {}",
+            "⇄ {}  {} → {}{}",
             relay.path.rsplit('/').next().unwrap_or(&relay.path),
             server_name(s, &relay.server_id),
-            server_name(s, &job.server_id)
+            server_name(s, &job.server_id),
+            if s.direct_copies.contains_key(&job.id) {
+                " (rsync)"
+            } else {
+                ""
+            }
         ),
         None => format!(
             "{} {}",
@@ -581,6 +586,8 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                             });
                             s.desktop_uploads
                                 .retain(|id| s.jobs.iter().any(|job| &job.id == id));
+                            s.direct_copies
+                                .retain(|id, _| s.jobs.iter().any(|job| &job.id == id));
                             s.transfer_meters
                                 .retain(|id, _| s.jobs.iter().any(|j| &j.id == id));
                             s.transfer_details

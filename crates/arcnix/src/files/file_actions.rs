@@ -140,6 +140,8 @@ pub(crate) fn send_to_server(ui: &Ui) {
             paths,
             target,
             destination,
+            direct: false,
+            replace: false,
         })
     });
     if let Some(dialog) = dialog {

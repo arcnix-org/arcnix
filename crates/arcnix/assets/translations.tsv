@@ -3756,3 +3756,7 @@ Windows 安装程序将请求管理员授权，随后会重新打开 Arcnix。	W
 未选择任何项目	Nothing is selected
 不能复制服务器的根目录	Cannot copy a server's root folder
 重复的项目：{name}	Duplicate item: {name}
+直接复制不可用，改为经由 Arcnix 中转：{message}	Direct copy is unavailable; relaying through Arcnix instead: {message}
+使用 rsync 在服务器之间直接复制	Copy directly between the servers with rsync
+替换内容不同的已有文件	Replace existing files that differ
+当目标服务器能访问源服务器的 SSH 端口且两者都安装了 rsync 时速度更快。复制期间会在源服务器的 authorized_keys 中添加一个临时密钥，它只能通过 rsync 读取所选项目，只能从目标服务器的地址使用，有效期 15 分钟，复制结束后即删除。密钥对保存在目标服务器的私有临时文件夹中。任何检查失败时，改为经由 Arcnix 中转。符号链接按链接复制，暂停不适用。	Faster when the destination can reach the source's SSH port and both have rsync. For the copy, a temporary key is added to authorized_keys on the source server. It can only read the selected items with rsync, only from the destination's address, and only for 15 minutes; it is removed when the copy ends. The key pair stays in a private temporary folder on the destination. If a check fails, the items are relayed through Arcnix instead. Symbolic links are copied as links, and Pause does not apply.

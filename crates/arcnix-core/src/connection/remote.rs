@@ -20,6 +20,8 @@ use crate::{
     AuthMethod, CommandOutput, FileEntry, ServerInfo, ServerProfile, TransferDirection, new_id,
 };
 
+#[path = "remote_direct.rs"]
+mod direct;
 #[path = "remote_file_actions.rs"]
 mod file_actions;
 #[path = "remote_file_admin.rs"]
@@ -32,6 +34,7 @@ mod recycle;
 mod relay;
 #[path = "remote_resume.rs"]
 mod resume;
+pub use direct::DirectCopy;
 pub use file_actions::{DesktopDrop, FileAction, is_archive_name};
 pub use file_admin::{
     AdminTextRetry, ManagedFileRetry, PermissionsRetry, SudoPasswordRequired,
@@ -2596,6 +2599,52 @@ impl RemoteSession {
         require_complete_input: bool,
         cancel: Option<&AtomicBool>,
         retain_stdout: bool,
+        on_output: impl FnMut(CommandStream, &[u8]) -> Result<()>,
+    ) -> Result<CommandOutput> {
+        self.exec_stream_inner(
+            command,
+            stdin,
+            timeout,
+            false,
+            require_complete_input,
+            cancel,
+            retain_stdout,
+            on_output,
+        )
+    }
+
+    /// Streams a command that may run for longer than an hour. It fails only
+    /// when no output arrives for `idle`, so the command must write
+    /// regularly, for example a heartbeat.
+    pub(crate) fn exec_stream_idle(
+        &self,
+        command: &str,
+        idle: Duration,
+        cancel: &AtomicBool,
+        on_output: impl FnMut(CommandStream, &[u8]) -> Result<()>,
+    ) -> Result<CommandOutput> {
+        self.exec_stream_inner(
+            command,
+            &[],
+            idle,
+            true,
+            false,
+            Some(cancel),
+            true,
+            on_output,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_stream_inner(
+        &self,
+        command: &str,
+        stdin: &[u8],
+        timeout: Duration,
+        idle: bool,
+        require_complete_input: bool,
+        cancel: Option<&AtomicBool>,
+        retain_stdout: bool,
         mut on_output: impl FnMut(CommandStream, &[u8]) -> Result<()>,
     ) -> Result<CommandOutput> {
         ensure!(!command.contains('\0'), "Command contains NUL");
@@ -2603,7 +2652,7 @@ impl RemoteSession {
             (Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&timeout),
             "Command timeout must be between 1 second and 1 hour"
         );
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
         let _restore = BlockingRestore {
             session: &self.session,
             blocking: self.session.is_blocking(),
@@ -2672,6 +2721,9 @@ impl RemoteSession {
                             }
                             on_output(kind, &buffer[..count])?;
                             advanced = true;
+                            if idle {
+                                deadline = Instant::now() + timeout;
+                            }
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                         Err(error) => {
