@@ -180,6 +180,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                 arcnix_core::remote::FileAction::Extract(_) => "Extract this archive as administrator.",
                                 _ => "Create symbolic links as administrator.",
                             },
+                            Retry::Permissions(r) if r.preview => "Count the selected items as administrator.",
                             Retry::Permissions(_) => "Change permissions or ownership of the following items as administrator.",
                             Retry::Read(..) | Retry::CodeRead(..) => "You do not have permission to read this file.",
                             Retry::Delete(_) => {

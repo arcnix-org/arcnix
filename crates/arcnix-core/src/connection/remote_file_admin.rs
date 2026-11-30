@@ -89,6 +89,7 @@ const HEARTBEAT: char = '\u{6}';
 /// A permission change to retry through sudo after the SSH user was denied.
 #[derive(Clone)]
 pub struct PermissionsRetry {
+    pub preview: bool,
     pub targets: Vec<crate::deletion::Target>,
     pub change: crate::permissions::Change,
     stage: String,
@@ -409,6 +410,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         &self,
         targets: Vec<crate::deletion::Target>,
         change: crate::permissions::Change,
+        preview: bool,
     ) -> Result<PermissionsRetry> {
         change.validate()?;
         let stage = self.admin_stage()?;
@@ -417,11 +419,12 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
             Request::Permissions {
                 targets: &targets,
                 change: &change,
-                preview: false,
+                preview,
                 extension: PERMISSIONS_EXTENSION,
             },
         )?;
         Ok(PermissionsRetry {
+            preview,
             targets,
             change,
             stage,
@@ -433,18 +436,19 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         &self,
         retry: &PermissionsRetry,
         password: &str,
+        cancel: &AtomicBool,
         check: impl Fn() -> Result<()>,
     ) -> Result<crate::permissions::Counts> {
         self.run_file_admin_at(
             Request::Permissions {
                 targets: &retry.targets,
                 change: &retry.change,
-                preview: false,
+                preview: retry.preview,
                 extension: PERMISSIONS_EXTENSION,
             },
             &retry.stage,
             password,
-            &AtomicBool::new(false),
+            cancel,
             &check,
         )
     }

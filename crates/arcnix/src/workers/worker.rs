@@ -300,8 +300,7 @@ pub enum Update {
     Alive,
     FileMetadata(Result<arcnix_core::permissions::Metadata, String>),
     Permissions(Result<usize, String>),
-    /// A failed count says whether permission was denied.
-    PermissionsPreview(Result<arcnix_core::permissions::Counts, (String, bool)>),
+    PermissionsPreview(Result<arcnix_core::permissions::Counts, String>),
     PermissionsAdminRequired(remote::PermissionsRetry),
     DeletionProgress(arcnix_core::deletion::Progress),
     Operations(crate::operations_worker::Event),
@@ -1467,6 +1466,7 @@ pub(crate) fn start_with_limiter(
                 Action::OpenPdf(..) => Some(8),
                 Action::Trash { .. } => Some(4),
                 Action::Delete { .. } => Some(0),
+                Action::ChangePermissionsAsAdmin(retry, _) if retry.preview => Some(9),
                 Action::Permissions { .. }
                 | Action::ChangePermissions { preview: false, .. }
                 | Action::ChangePermissionsAsAdmin(..) => Some(1),
@@ -1965,24 +1965,26 @@ pub(crate) fn start_with_limiter(
                                 };
                                 let result =
                                     remote.change_permissions(&targets, &change, preview, &check);
-                                if preview {
-                                    let denied =
-                                        result.as_ref().is_err_and(remote::file_permission_denied);
-                                    publish_file_result(result, |result| {
-                                        send(Update::PermissionsPreview(
-                                            result.map_err(|error| (error, denied)),
-                                        ))
-                                    })?;
-                                } else if let Err(error) = &result
+                                if let Err(error) = &result
                                     && remote::file_permission_denied(error)
                                     && check().is_ok()
                                 {
-                                    match remote.prepare_permissions_retry(targets, change) {
+                                    match remote.prepare_permissions_retry(targets, change, preview)
+                                    {
                                         Ok(retry) => send(Update::PermissionsAdminRequired(retry)),
-                                        Err(reason) => send(Update::Permissions(Err(format!(
-                                            "{error:#}. {reason:#}"
-                                        )))),
+                                        Err(reason) => {
+                                            let message = format!("{error:#}. {reason:#}");
+                                            send(if preview {
+                                                Update::PermissionsPreview(Err(message))
+                                            } else {
+                                                Update::Permissions(Err(message))
+                                            });
+                                        }
                                     }
+                                } else if preview {
+                                    publish_file_result(result, |result| {
+                                        send(Update::PermissionsPreview(result))
+                                    })?;
                                 } else {
                                     publish_file_result(
                                         result
@@ -2008,6 +2010,10 @@ pub(crate) fn start_with_limiter(
                                 {
                                     retry.needs_password = true;
                                     send(Update::PermissionsAdminRequired(retry));
+                                } else if retry.preview {
+                                    publish_file_result(result, |result| {
+                                        send(Update::PermissionsPreview(result))
+                                    })?;
                                 } else {
                                     publish_file_result(
                                         result
@@ -2099,7 +2105,7 @@ pub(crate) fn start_with_limiter(
                                 result: Err(FileFailure::ordinary(message)),
                             },
                             1 => Update::Permissions(Err(message)),
-                            9 => Update::PermissionsPreview(Err((message, false))),
+                            9 => Update::PermissionsPreview(Err(message)),
                             3 => Update::CodeFile(Err(message)),
                             4 => Update::Trash {
                                 remote: true,

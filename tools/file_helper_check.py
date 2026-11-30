@@ -184,11 +184,12 @@ def check_permissions(root):
     outside.write_text('x')
     outside.chmod(0o600)
     (tree / 'link').symlink_to(outside)
+    os.link(outside, tree / 'hard-link')
     change = lambda modes, recursive=True, owner=None, group=None: {
         'recursive': recursive, 'modes': modes, 'owner': owner, 'group': group}
     separate = change({'kind': 'set', 'file': 0o640, 'folder': 0o750})
     code, error, out = permissions(root, [target(tree)], separate, preview=True)
-    expect(code == 0 and json.loads(out) == {'files': 2, 'folders': 2, 'skipped': 1},
+    expect(code == 0 and json.loads(out) == {'files': 2, 'folders': 2, 'skipped': 2},
            f'preview: {error or out}')
     expect(mode(tree / 'index.html') != '0o640', 'preview changed a mode')
     code, error, out = permissions(root, [target(tree)], separate)
@@ -197,6 +198,16 @@ def check_permissions(root):
            == ['0o750', '0o750', '0o640', '0o640'], 'separate modes applied')
     expect(mode(outside) == '0o600', 'a link target was changed')
     # Folders stay traversable until their contents are changed.
+    # Simulate a same-device mount at assets without requiring mount privileges.
+    namespace = {'__name__': 'arcnix_helper'}
+    exec(compile(HELPER.read_text(encoding='utf-8'), str(HELPER), 'exec'), namespace)
+    exec(compile(PERMISSIONS, 'remote_permissions.py', 'exec'), namespace)
+    namespace['USER_MODE'] = True
+    namespace['Entry'].mount_id = lambda entry: 2 if entry.name == 'assets' else 1
+    for preview in (True, False):
+        counts = namespace['change_permissions']([target(tree)], change({'kind': 'set', 'file': 0o600, 'folder': 0o700}), preview)
+        expect(counts == {'folders': 1, 'files': 1, 'skipped': 3}, f'mount counted twice: {counts}')
+    expect(mode(tree / 'assets') == '0o750' and mode(tree / 'assets/app.js') == '0o640', 'changed a mounted tree')
     locked = change({'kind': 'set', 'file': 0o400, 'folder': 0o500})
     code, error, _ = permissions(root, [target(tree)], locked)
     expect(code == 0 and mode(tree / 'assets' / 'app.js') == '0o400' and mode(tree / 'assets') == '0o500',
@@ -229,6 +240,17 @@ def check_permissions(root):
         expect(code != 0 and reason in error, f'{reason} was not refused: {error}')
     # Giving files to another user needs root: exit 13 asks for the administrator retry.
     if os.geteuid() != 0:
+        restricted = root / 'restricted'
+        child = restricted / 'unreadable'
+        child.mkdir(parents=True)
+        restricted.chmod(0o700)
+        child.chmod(0)
+        try:
+            code, _, _ = permissions(root, [target(restricted)],
+                                     change({'kind': 'set', 'file': 0o644, 'folder': 0o755}))
+            expect(code == 13 and mode(restricted) == '0o700', 'failed traversal changed parent mode')
+        finally:
+            child.chmod(0o700)
         code, error, _ = permissions(root, [target(tree / 'index.html')],
                                      change({'kind': 'keep'}, recursive=False, owner='0'))
         expect(code == 13, f'chown as a normal user: {code} {error}')

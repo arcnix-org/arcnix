@@ -28,8 +28,8 @@ pub(crate) struct Editor {
     symbolic: String,
     owner: String,
     group: String,
-    /// Counted entries for the current change, or why counting failed.
-    preview: Option<std::result::Result<Counts, String>>,
+    /// A successful count for the current change.
+    preview: Option<Counts>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,7 +235,7 @@ fn save_with_helper(ui: &Ui) {
     }
 }
 
-pub(crate) fn previewed(ui: &Ui, serial: u64, result: std::result::Result<Counts, (String, bool)>) {
+pub(crate) fn previewed(ui: &Ui, serial: u64, result: std::result::Result<Counts, String>) {
     ui.state.revise(|s| {
         let Some(p) = s.properties.as_mut().filter(|p| p.pending == Some(serial)) else {
             return;
@@ -244,12 +244,8 @@ pub(crate) fn previewed(ui: &Ui, serial: u64, result: std::result::Result<Counts
         p.cancel = None;
         s.file_pending = None;
         match result {
-            Ok(counts) => p.preview = Some(Ok(counts)),
-            // An unreadable item still allows applying, which offers the
-            // administrator retry; other errors (an unknown user, a refused
-            // folder) would only repeat, so the user corrects the input.
-            Err((error, true)) => p.preview = Some(Err(error)),
-            Err((error, false)) => p.error = error,
+            Ok(counts) => p.preview = Some(counts),
+            Err(error) => p.error = error,
         }
         if s.dialog != Some(Dialog::FileProperties) {
             s.properties = None;
@@ -267,6 +263,10 @@ pub(crate) fn offer_admin(ui: &Ui, serial: u64, retry: arcnix_core::remote::Perm
         p.pending = None;
         p.cancel = None;
         s.file_pending = None;
+        if s.dialog != Some(Dialog::FileProperties) {
+            s.properties = None;
+            return Some(());
+        }
         file_elevation::show(s, file_elevation::Retry::Permissions(retry));
         Some(())
     });
@@ -280,11 +280,17 @@ pub(crate) fn retry_as_admin(
     retry: arcnix_core::remote::PermissionsRetry,
     password: zeroize::Zeroizing<String>,
 ) {
-    let serial = ui.send(Action::ChangePermissionsAsAdmin(retry, password));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let serial = ui.send(Action::ChangePermissionsAsAdmin(
+        retry,
+        password,
+        cancel.clone(),
+    ));
     ui.state.revise(|s| {
         s.file_pending = Some(serial);
         if let Some(p) = &mut s.properties {
             p.pending = Some(serial);
+            p.cancel = Some(cancel);
             p.error.clear();
         }
     });
@@ -655,7 +661,7 @@ fn scope_controls(ui: Ui) -> impl Widget {
 /// What the next press of the save button does, for its label and feedback.
 fn preview_text(p: &Editor, language: arcnix_core::Language) -> String {
     match &p.preview {
-        Some(Ok(counts)) => {
+        Some(counts) => {
             let mut text = i18n::translate_for(
                 &format!(
                     "将修改 {} 个文件夹和 {} 个文件",
@@ -671,7 +677,6 @@ fn preview_text(p: &Editor, language: arcnix_core::Language) -> String {
             }
             text
         }
-        Some(Err(error)) => i18n::translate_for(&format!("无法统计全部项目：{error}"), language),
         None => String::new(),
     }
 }

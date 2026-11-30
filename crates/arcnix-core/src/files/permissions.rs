@@ -96,10 +96,16 @@ impl Change {
                 self.owner.is_some() || self.group.is_some(),
                 "Nothing to change"
             ),
-            ModeChange::Set { file, folder } => ensure!(
-                file.is_some() || folder.is_some(),
-                "Enter a file or folder mode"
-            ),
+            ModeChange::Set { file, folder } => {
+                ensure!(
+                    file.is_some() || folder.is_some(),
+                    "Enter a file or folder mode"
+                );
+                ensure!(
+                    file.iter().chain(folder).all(|mode| *mode <= 0o7777),
+                    "Invalid mode"
+                );
+            }
             ModeChange::Symbolic { expression } => {
                 parse_symbolic(expression)?;
             }
