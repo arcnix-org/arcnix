@@ -171,9 +171,6 @@ pub fn focus(s: &mut State, window: WorkspacePage) {
 pub fn forget(s: &mut State, window: WorkspacePage) {
     let id = window.tab_window().unwrap_or_default();
     match window.base() {
-        WorkspacePage::Terminal => {
-            s.terminal.settings_drawers.remove(&id);
-        }
         WorkspacePage::Office => {
             s.office.remove_window(id);
             s.office_viewports.remove(&id);

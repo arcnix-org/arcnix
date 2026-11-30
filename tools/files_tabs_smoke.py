@@ -44,9 +44,17 @@ def main():
             expect(hidden_dir).to_have_count(0)
             prefs = json.loads(app.config.read_bytes())['config']['settings']
             assert not prefs['show_hidden_files']
+            path = active.locator('.files-window-tools .path-location')
+            path_bounds = path.bounding_box()
             active.locator('.files-new-tab + .files-settings').click()
-            settings = page.get_by_role('dialog', name='Settings')
-            close = settings.get_by_role('button', name='Close dialog', exact=True)
+            settings = active.get_by_role('group', name='Files settings', exact=True)
+            expect(settings).to_be_visible()
+            assert path.bounding_box() == path_bounds
+            expect(page.get_by_role('dialog')).to_have_count(0)
+            for row in settings.locator('.folder-default-row').all():
+                assert row.evaluate("""el => el.children[0].getBoundingClientRect().bottom <=
+                    el.children[1].getBoundingClientRect().top + 1""")
+            close = settings.get_by_role('button', name='Close Files settings', exact=True)
             close.hover()
             page.mouse.down()
             try:
@@ -71,7 +79,8 @@ def main():
             expect(show_hidden).not_to_be_checked()
             show_hidden.check()
             expect(show_hidden).to_be_checked()
-            settings.get_by_role('button', name='Done').click()
+            close.click()
+            assert path.bounding_box() == path_bounds
             expect(dotfile).to_be_visible()
             expect(hidden_dir).to_be_visible()
             assert json.loads(app.config.read_text(encoding='utf-8'))['config']['settings']['show_hidden_files']
@@ -127,6 +136,11 @@ def main():
             expect(note).to_be_visible()
             inactive = page.locator('.app-files.desktop-window:not(.hidden):not(.active)')
             expect(inactive.locator('.files-tab-select')).to_have_text('/')
+            active.locator('.files-settings').click()
+            expect(settings.get_by_role('slider', name='File icon size')).to_be_visible()
+            expect(inactive.locator('.app-settings-drawer')).to_be_hidden()
+            close.press('Escape')
+            expect(settings).to_be_hidden()
             target = inactive.locator('.files-tab-select').bounding_box()
             press_tab(active.locator('.files-tab-select'))
             page.mouse.move(target['x'] + 6, target['y'] + target['height'] / 2, steps=14)
@@ -237,7 +251,7 @@ def main():
             size = settings.get_by_role('slider', name='File icon size')
             size.press('Home')
             size.press('ArrowRight')
-            settings.get_by_role('button', name='Done', exact=True).click()
+            close.click()
             icon_size(25)
             active.locator('.files-sidebar').get_by_role('button', name='Filesystem', exact=True).click()
             icon_size(64)

@@ -64,10 +64,31 @@ const arcnixKeys = (() => {
         event.stopImmediatePropagation();
     }, true);
 
+    const settingsButton = '.desktop-window-actions button:is(.app-settings-button,.files-settings)';
+    new MutationObserver(changes => {
+        for (const {target} of changes) {
+            if (!target.matches(settingsButton)) continue;
+            const drawer = target.closest('.desktop-window').querySelector('.app-settings-drawer');
+            if (target.getAttribute('aria-pressed') === 'true' && target === document.activeElement) {
+                drawer?.querySelector('.app-settings-dismiss')?.focus({preventScroll: true});
+            } else if (target.getAttribute('aria-pressed') === 'false' && drawer?.contains(document.activeElement)) {
+                target.focus({preventScroll: true});
+            }
+        }
+    }).observe(document, {subtree: true, attributes: true, attributeFilter: ['aria-pressed']});
+    window.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
+        const drawer = event.target.closest?.('.app-settings-drawer.open');
+        if (!drawer || drawer.querySelector('[aria-expanded=true]')) return;
+        drawer.querySelector('.app-settings-dismiss').click();
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }, true);
+
     const recordButton = '.desktop-shortcut-record';
     const editableFocus = 'input, textarea, select, [contenteditable]';
     const protectedFocus = [
-        '[inert]', '.terminal-module', '.terminal-controls', '.terminal-context-menu', '.terminal-settings-drawer',
+        '[inert]', '.terminal-module', '.terminal-controls', '.terminal-context-menu', '.app-settings-drawer',
         '[role=dialog]', '[role=menu]',
     ].join(',');
     let recording;

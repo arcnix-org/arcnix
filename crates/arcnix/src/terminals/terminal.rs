@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use arcnix_core::server_apps::{NewTabPosition, TerminalPalette};
 use base64::Engine;
@@ -50,7 +50,6 @@ pub struct SessionState {
 #[derive(Clone, Default)]
 pub struct TerminalState {
     pub(crate) groups: window_tabs::Groups,
-    pub(crate) settings_drawers: BTreeSet<u32>,
     active: SessionState,
     background: Vec<SessionState>,
     next_id: u64,
@@ -507,21 +506,6 @@ impl Ui {
         });
         self.remember_desktop_layout();
         self.terminal_enter();
-    }
-    pub(crate) fn terminal_toggle_settings(&self, window: u32) {
-        let closed = self.state.revise(|s| {
-            let terminal = &mut s.terminal;
-            terminal.menu = None;
-            if terminal.settings_drawers.remove(&window) {
-                terminal.groups.selected(window)
-            } else {
-                terminal.settings_drawers.insert(window);
-                None
-            }
-        });
-        if let Some(id) = closed {
-            self.terminal_ui_command(id, "focus");
-        }
     }
     pub(crate) fn terminal_remove_tab(&self, id: u64) {
         self.state.revise(|s| {
