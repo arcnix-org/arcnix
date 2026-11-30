@@ -2,7 +2,7 @@
 # reports the client's address (before the key is bound to it) and then
 # serves the one planned source read-only: rsync's sender, from a fixed
 # folder and name, with option letters limited to -rlpt. The client's path
-# and any long options are refused. @PARENT@ and @NAME@ are shell-quoted; the
+# and any long options are refused. The generated assignments are shell-quoted; the
 # name is passed as ./name so a leading '-' is never read as an option.
 d=$(dirname "$0")
 now=$(date +%s)
@@ -29,5 +29,5 @@ flags=${rest%%' '*}
 case ${rest#"$flags"} in ' . '*) ;; *) refuse ;; esac
 case $flags in '' | *[!A-Za-z.]*) refuse ;; esac
 case ${flags%%e*} in '' | *[!lrpt]*) refuse ;; esac
-cd @PARENT@ || exit 1
-exec rsync --server --sender "-$flags" . ./@NAME@
+cd "$parent" || exit 1
+exec rsync --server --sender "-$flags" . "./$name"

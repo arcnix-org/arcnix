@@ -75,7 +75,7 @@ impl Address {
 /// Private folders of the source (forced command) and the destination (key
 /// pair). Distinct prefixes keep each side's sweep away from the other's
 /// folders when one account is both.
-const SOURCE_FOLDER: &str = "/tmp/arcnix-direct-source.";
+const SOURCE_FOLDER: &str = ".ssh/arcnix-direct-source.";
 const KEY_FOLDER: &str = "/tmp/arcnix-direct-key.";
 
 /// A new private folder name, `<prefix><10 hex digits>`. Arcnix chooses it,
@@ -289,17 +289,26 @@ fn destination_copy(
 fn rewrite_keys(arguments: &str) -> String {
     with_keys_lock(&format!(
         "tmp=\"$HOME/.ssh/.arcnix-keys.$$\"\n\
-         if awk {arguments} \"$keys\" > \"$tmp\" && mv -f \"$tmp\" \"$keys\"; then :; else rm -f \"$tmp\"; rm -f \"$lock\"; exit 83; fi"
+         input=\"$keys\"\n\
+         if [ -L \"$keys\" ] || {{ [ -e \"$keys\" ] && [ ! -f \"$keys\" ]; }}; then echo 'authorized_keys is not a regular file' >&2; rm -f \"$lock\"; exit 82; fi\n\
+         [ -f \"$input\" ] || input=/dev/null\n\
+         if awk {arguments} \"$input\" > \"$tmp\" && mv -f \"$tmp\" \"$keys\"; then :; else rm -f \"$tmp\"; rm -f \"$lock\"; exit 83; fi"
     ))
+}
+
+fn serve_script(parent: &str, name: &str) -> String {
+    format!(
+        "parent={}\nname={}\n{SERVE}",
+        shell_path(parent),
+        shell_path(name)
+    )
 }
 
 /// Installs the temporary key on the source, unbound to an address, after
 /// removing expired keys and folders of interrupted runs. `folder` holds the
 /// forced command.
 fn source_prepare(parent: &str, name: &str, key: &str, marker: &str, folder: &str) -> String {
-    let serve = SERVE
-        .replace("@PARENT@", &shell_path(parent))
-        .replace("@NAME@", &shell_path(name));
+    let serve = serve_script(parent, name);
     // One pass drops expired keys of interrupted runs and appends the new
     // key; awk ends every line, including a last line without a newline.
     let edit = rewrite_keys(&format!(
@@ -309,19 +318,17 @@ fn source_prepare(parent: &str, name: &str, key: &str, marker: &str, folder: &st
         )
     ));
     format!(
-        "# arcnix:direct:source-prepare\nset -eu\numask 077\nexport LC_ALL=C\n\
+        "# arcnix:direct:source-prepare\nset -eu\ncd \"$HOME\"\numask 077\nexport LC_ALL=C\n\
          command -v rsync >/dev/null 2>&1 || {{ echo 'rsync is not installed on the source server' >&2; exit 81; }}\n\
          [ -e {source} ] || {{ echo 'The source no longer exists' >&2; exit 82; }}\n\
          now=$(date +%s)\nkeys=\"$HOME/.ssh/authorized_keys\"\n\
-         [ -d \"$HOME/.ssh\" ] || mkdir -m 700 \"$HOME/.ssh\"\n\
-         find /tmp/ -maxdepth 1 -name 'arcnix-direct-source.*' -type d -user \"$(id -u)\" -mmin +{stale} -exec rm -rf {{}} + 2>/dev/null || true\n\
+         mkdir -p -m 700 \"$HOME/.ssh\"\n\
+         find \"$HOME/.ssh/\" -maxdepth 1 -name 'arcnix-direct-source.*' -type d -user \"$(id -u)\" -mmin +{stale} -exec rm -rf {{}} + 2>/dev/null || true\n\
          dir={folder}\n{MAKE_PRIVATE_FOLDER}\n\
          expires=$((now + {KEY_WINDOW}))\n\
          printf '%s\\n' \"$expires\" > \"$dir/expires\"\n\
          printf '%s' {serve} > \"$dir/serve\"\n\
          line=\"no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding,command=\\\"/bin/sh $dir/serve\\\" \"{key}\" {marker}$expires\"\n\
-         [ -e \"$keys\" ] || {{ : > \"$keys\"; chmod 600 \"$keys\"; }}\n\
-         [ -f \"$keys\" ] && [ ! -L \"$keys\" ] || {{ echo 'authorized_keys is not a regular file' >&2; exit 82; }}\n\
          {edit}",
         key = shell_path(key),
         // Folders of runs whose key has expired; a newer one may belong to a
@@ -339,7 +346,7 @@ fn source_bind(marker: &str, address: &str, folder: &str) -> String {
         "{{ if (index($NF, \"{marker}\") == 1) print \"from=\\\"{address}\\\",\" $0; else print }}"
     ));
     format!(
-        "# arcnix:direct:source-bind\nset -eu\numask 077\nexport LC_ALL=C\nkeys=\"$HOME/.ssh/authorized_keys\"\n{}\n: > {}/ready",
+        "# arcnix:direct:source-bind\nset -eu\ncd \"$HOME\"\numask 077\nexport LC_ALL=C\nkeys=\"$HOME/.ssh/authorized_keys\"\n{}\n: > {}/ready",
         rewrite_keys(&bind),
         shell_path(folder)
     )
@@ -349,10 +356,9 @@ fn source_bind(marker: &str, address: &str, folder: &str) -> String {
 fn source_cleanup(marker: &str, folder: &str) -> String {
     let remove = rewrite_keys(&shell_path(&format!("index($NF, \"{marker}\") != 1")));
     format!(
-        "# arcnix:direct:source-cleanup\numask 077\nexport LC_ALL=C\nrm -rf {}\nkeys=\"$HOME/.ssh/authorized_keys\"\n\
-         if [ -f \"$keys\" ] && [ ! -L \"$keys\" ]; then\n{}\nfi",
+        "# arcnix:direct:source-cleanup\nset -eu\ncd \"$HOME\"\numask 077\nexport LC_ALL=C\nkeys=\"$HOME/.ssh/authorized_keys\"\n\
+         if [ -f \"$keys\" ]; then\n{remove}\nfi\nrm -rf {}",
         shell_path(folder),
-        remove,
     )
 }
 
@@ -527,7 +533,15 @@ impl RemoteSession {
             )
         })();
         // Also after a prepare step that failed part-way.
-        let _ = from.exec_keys(&source_cleanup(&marker, &source_folder));
+        let cleanup = from.exec_keys(&source_cleanup(&marker, &source_folder));
+        if matches!(result, Ok(DirectCopy::Copied)) {
+            let output = cleanup.context("Copy completed but temporary key cleanup failed")?;
+            ensure!(
+                output.exit_code == 0,
+                "Copy completed but temporary key cleanup failed: {}",
+                reason(&output, "Cannot remove the temporary key")
+            );
+        }
         result
     }
 
@@ -739,7 +753,7 @@ mod tests {
         let bin = root.join("bin");
         fs::create_dir_all(&folder).unwrap();
         fs::create_dir_all(&bin).unwrap();
-        fs::create_dir_all(root.join("src dir")).unwrap();
+        fs::create_dir_all(root.join("src @NAME@ dir")).unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -748,10 +762,8 @@ mod tests {
         if ready {
             fs::write(folder.join("ready"), "").unwrap();
         }
-        let parent = root.join("src dir");
-        let script = SERVE
-            .replace("@PARENT@", &shell_path(parent.to_str().unwrap()))
-            .replace("@NAME@", &shell_path("it's"));
+        let parent = root.join("src @NAME@ dir");
+        let script = serve_script(parent.to_str().unwrap(), "it's");
         fs::write(folder.join("serve"), script).unwrap();
         let fake = bin.join("rsync");
         fs::write(&fake, "#!/bin/sh\nprintf '%s|' \"$PWD\" \"$@\"\n").unwrap();
@@ -895,7 +907,7 @@ mod tests {
         let text = fs::read_to_string(&keys).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines[..2], [mine, other.as_str()]);
-        let expires = fs::read_to_string(format!("{folder}/expires")).unwrap();
+        let expires = fs::read_to_string(home.join(&folder).join("expires")).unwrap();
         assert_eq!(
             lines[2],
             format!(
@@ -906,9 +918,8 @@ mod tests {
         );
         assert_eq!(lines.len(), 3);
         assert!(text.ends_with('\n'));
-        let serve = fs::read_to_string(format!("{folder}/serve")).unwrap();
-        assert!(serve.contains(&format!("cd {}", shell_path(parent))));
-        assert!(serve.contains("exec rsync --server --sender \"-$flags\" . ./'file x'"));
+        let serve = fs::read_to_string(home.join(&folder).join("serve")).unwrap();
+        assert_eq!(serve, serve_script(parent, "file x"));
         assert!(!home.join(".ssh/.arcnix-keys.lock").exists());
         assert_eq!(
             fs::metadata(&keys).unwrap().permissions().mode() & 0o777,
@@ -921,7 +932,7 @@ mod tests {
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines[..2], [mine, other.as_str()]);
         assert!(lines[2].starts_with("from=\"192.0.2.7\",no-agent-forwarding,"));
-        assert!(Path::new(&folder).join("ready").exists());
+        assert!(home.join(&folder).join("ready").exists());
 
         let (code, _, stderr) = run_source(&source_cleanup(marker, &folder), &home);
         assert_eq!(code, 0, "{stderr}");
@@ -929,7 +940,7 @@ mod tests {
             fs::read_to_string(&keys).unwrap(),
             format!("{mine}\n{other}\n")
         );
-        assert!(!Path::new(&folder).exists());
+        assert!(!home.join(&folder).exists());
 
         // A missing source is refused before anything is written.
         let missing = private_folder(SOURCE_FOLDER);
@@ -942,12 +953,12 @@ mod tests {
             fs::read_to_string(&keys).unwrap(),
             format!("{mine}\n{other}\n")
         );
-        assert!(!Path::new(&missing).exists());
+        assert!(!home.join(&missing).exists());
 
         // An existing folder is never reused, whatever mkdir reports.
         let taken = private_folder(SOURCE_FOLDER);
-        fs::create_dir(&taken).unwrap();
-        fs::write(Path::new(&taken).join("planted"), "x").unwrap();
+        fs::create_dir(home.join(&taken)).unwrap();
+        fs::write(home.join(&taken).join("planted"), "x").unwrap();
         let (code, ..) = run_source(
             &source_prepare(parent, "file x", "ssh-ed25519 AAAAkey3", marker, &taken),
             &home,
@@ -957,7 +968,7 @@ mod tests {
             fs::read_to_string(&keys).unwrap(),
             format!("{mine}\n{other}\n")
         );
-        let _ = fs::remove_dir_all(&taken);
+        let _ = fs::remove_dir_all(home.join(&taken));
 
         // Copies running at once from one account keep each other's keys.
         // Runs are traced with `sh -x` so a failure shows how they interleaved.
