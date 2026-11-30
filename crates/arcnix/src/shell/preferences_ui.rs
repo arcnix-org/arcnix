@@ -50,7 +50,7 @@ fn check(
     write: fn(&mut AppSettings, bool),
 ) -> sapid::Checkbox {
     sapid::checkbox()
-        .class("preference-check")
+        .class("preference-check preference-item")
         .name(i18n::bind(name))
         .label(i18n::bind(name))
         .checked(ui.state.map(move |s| read(&s.config.settings)))
@@ -86,6 +86,7 @@ pub(crate) fn display(ui: Ui) -> impl Widget {
             &ui,
             navigation::SettingsSection::Files,
             "File sizes",
+            None,
             restore_file_size_defaults(&ui, false),
             size_options(&ui, false),
         ),
@@ -93,6 +94,7 @@ pub(crate) fn display(ui: Ui) -> impl Widget {
             &ui,
             navigation::SettingsSection::Files,
             "Dates and times",
+            None,
             settings::restore_local_defaults(
                 &ui,
                 false,
@@ -115,13 +117,13 @@ pub(crate) fn restore_file_size_defaults(ui: &Ui, desktop: bool) -> sapid::Butto
     })
 }
 
-fn setting_field(
+pub(super) fn setting_field(
     desktop: bool,
     title: &'static str,
     control: impl Widget + 'static,
 ) -> impl Widget {
     row()
-        .class("preference-select-row")
+        .class("preference-select-row preference-item")
         .fill((text().content(i18n::bind_in(desktop, title)), control))
 }
 
@@ -225,12 +227,12 @@ pub(crate) fn date_options(ui: &Ui) -> impl Widget + use<> {
 }
 pub(crate) fn connection(ui: Ui) -> impl Widget {
     settings::panel_with_action(&ui,navigation::SettingsSection::Connection,"Timeout and keepalive",
+        Some("Connection changes apply on the next connection. Commands and file changes are never replayed automatically."),
         settings::restore_local_defaults(&ui, false, "Restore connection defaults", |s, defaults| s.connection = defaults.connection), col().class("preferences-stack").fill((
         setting_field(false, "Connection timeout", preference_select(&ui, false, "Connection timeout",
             [5u32,15,30,60,120].map(|n| (n,format!("{n} seconds"))), |s| s.connection.timeout_seconds, |s,n| s.connection.timeout_seconds=n)),
         setting_field(false, "SSH keepalive", preference_select(&ui, false, "SSH keepalive",
             [0u32,15,30,60].map(|n| (n,if n==0 {"Disabled".into()} else {format!("{n} seconds")})), |s| s.connection.keepalive_seconds, |s,n| s.connection.keepalive_seconds=n)),
-        text().class("subtle").content(i18n::bind("Connection changes apply on the next connection. Commands and file changes are never replayed automatically.")),
     )))
 }
 fn policy(ui: Ui, direction: TransferDirection) -> impl Widget {
@@ -281,6 +283,7 @@ pub(crate) fn transfers(ui: Ui) -> impl Widget {
             &ui,
             navigation::SettingsSection::Transfers,
             "Concurrent transfers",
+            Some("Choose 1–16 simultaneous files (default 5). Uploads and downloads share this limit. Lowering it lets active files finish before more start."),
             settings::restore_button(false, "Restore default transfer limit", move || {
                 restore.update_preferences(|s| s.transfer_concurrency = AppSettings::default().transfer_concurrency);
                 if restore.state.with(|s| s.settings.error.is_empty()) {
@@ -321,15 +324,14 @@ pub(crate) fn transfers(ui: Ui) -> impl Widget {
                             }
                         }),
                 )),
-                text().class("subtle").content(i18n::bind("Choose 1–16 simultaneous files (default 5). Uploads and downloads share this limit. Lowering it lets active files finish before more start.")),
             )),
         ),
         settings::panel_with_action(&ui,navigation::SettingsSection::Transfers,"Existing files",
+            Some("Default behavior when a destination already exists. Server and session choices override these defaults."),
             settings::restore_local_defaults(&ui, false, "Restore file conflict defaults", |s, defaults| {
                 s.upload_conflict = defaults.upload_conflict;
                 s.download_conflict = defaults.download_conflict;
             }), col().class("preferences-stack").fill((
-            text().class("subtle").content(i18n::bind("Default behavior when a destination already exists. Server and session choices override these defaults.")),
             policy(ui.clone(),TransferDirection::Upload),policy(ui.clone(),TransferDirection::Download),
         ))),
     ))
@@ -343,6 +345,7 @@ pub(crate) fn logging(ui: Ui) -> impl Widget {
             &ui,
             navigation::SettingsSection::Logging,
             "Session activity",
+            Some("Review recent connections, transfers, and other actions from this session. The activity list is cleared when you quit Arcnix."),
             settings::restore_local_defaults(
                 &ui,
                 false,
@@ -353,9 +356,6 @@ pub(crate) fn logging(ui: Ui) -> impl Widget {
                 writable.get() && s.config.settings.logging.timestamps != LogSettings::default().timestamps
             })),
             col().class("preferences-stack").fill((
-                text().class("subtle").content(i18n::bind(
-                    "Review recent connections, transfers, and other actions from this session. The activity list is cleared when you quit Arcnix.",
-                )),
                 check(
                     ui.clone(),
                     "Include the time in new entries",
@@ -438,6 +438,7 @@ fn log_files(ui: Ui) -> impl Widget {
         &ui,
         navigation::SettingsSection::Logging,
         "Local log",
+        None,
         settings::restore_button(false, "Restore local log defaults", move || {
             restore.update_preferences(|s| s.logging = local_log_defaults(s.logging.timestamps));
             if restore.state.with(|s| s.settings.error.is_empty()) {
@@ -455,7 +456,7 @@ fn log_files(ui: Ui) -> impl Widget {
                     || s.settings.log_directory_draft.is_some())
         })),
         col().class("preferences-stack").fill((
-            row().class("choice-list settings-choices log-save-switch").fill(
+            row().class("choice-list settings-choices log-save-switch preference-item").fill(
                 sapid::switch()
                     .size(sapid::Size::Small)
                     .label_position(sapid::SwitchLabelPosition::Before)
@@ -472,14 +473,14 @@ fn log_files(ui: Ui) -> impl Widget {
             col()
                 .class(ui.state.map(|s| {
                     if s.config.settings.logging.write_file {
-                        "preferences-stack log-file-options"
+                        "preferences-stack log-file-options preference-item"
                     } else {
                         "hidden"
                     }
                     .to_owned()
                 }))
                 .fill((
-                    label("Save logs in"),
+                    text().class("field-label preference-item").content(i18n::bind("Save logs in")),
                     row().class("file-picker-field").fill((
                         input()
                             .name(i18n::bind("Save logs in"))

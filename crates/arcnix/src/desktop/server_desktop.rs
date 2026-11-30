@@ -1,5 +1,5 @@
 //! Browser-style server tabs and the desktop application shell.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use arcnix_core::server_apps::{DesktopApp, DesktopWindow, WindowBounds};
 
@@ -37,6 +37,7 @@ pub(crate) struct Workbench {
     desktop_page: WorkspacePage,
     pub(crate) overview: Option<DesktopApp>,
     pub apps: Vec<WorkspacePage>,
+    pub(super) settings_drawers: BTreeSet<WorkspacePage>,
     stack: Vec<WorkspacePage>,
     desktop_restore: Vec<WorkspacePage>,
     slots: BTreeMap<WorkspacePage, usize>,
@@ -54,6 +55,7 @@ impl Default for Workbench {
             desktop_page: WorkspacePage::Desktop,
             overview: None,
             apps: Vec::new(),
+            settings_drawers: BTreeSet::new(),
             stack: Vec::new(),
             desktop_restore: Vec::new(),
             slots: BTreeMap::new(),
@@ -479,8 +481,6 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
                     | Dialog::TerminalRename { .. }
                     | Dialog::TerminatePortProcess
                     | Dialog::CustomizeFolder { .. }
-                    | Dialog::AppSettings(_)
-                    | Dialog::FilesSettings
                     | Dialog::FileProperties
                     | Dialog::Trash { remote: true }
                     | Dialog::FileColumns { remote: true }
@@ -541,6 +541,7 @@ pub(crate) fn remove_window(s: &mut State, page: WorkspacePage) {
     if page == WorkspacePage::Settings {
         desktop_customization_ui::close_settings_search(s);
     }
+    s.workbench.settings_drawers.remove(&page);
     s.workbench.apps.retain(|&open| open != page);
     if let Some(app) = s.workbench.overview
         && !s.workbench.apps.iter().any(|p| app_id(*p) == Some(app))
@@ -1108,7 +1109,7 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
     let maximize = ui.clone();
     let close = ui.clone();
     let add_tab = ui.clone();
-    let files_settings = ui.clone();
+    let settings_ui = ui.clone();
     let id = page.tab_window().unwrap_or_default();
     let browse_document = ui.clone();
     let browse_video = ui.clone();
@@ -1175,11 +1176,9 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
     };
     let pick = ui.clone();
     let monitor_tools = ui.clone();
+    let drawer = app_settings::drawer(&ui, page);
     let content = match page.base() {
-        WorkspacePage::Terminal => fragment((
-            terminal::window_page(ui.clone(), id),
-            app_settings::terminal_drawer(&ui, id),
-        )),
+        WorkspacePage::Terminal => fragment(terminal::window_page(ui.clone(), id)),
         WorkspacePage::Files(id) => fragment(files_tabs::window_content(ui, id)),
         WorkspacePage::Monitor => fragment(monitor_ui::page(ui)),
         WorkspacePage::AppCenter => fragment(app_center_ui::page(ui)),
@@ -1276,17 +1275,13 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
                                         | WorkspacePage::Editor
                                 ),
                             move || {
-                                let ui = files_settings.clone();
-                                let button = sapid::button();
-                                let button =
-                                    if page.base() == WorkspacePage::Terminal {
-                                        button.pressed(state.map(move |s| {
-                                            s.terminal.settings_drawers.contains(&id)
-                                        }))
-                                    } else {
-                                        button
-                                    };
-                                button
+                                let ui = settings_ui.clone();
+                                sapid::button()
+                                    .pressed(
+                                        state.map(move |s| {
+                                            s.workbench.settings_drawers.contains(&page)
+                                        }),
+                                    )
                                     .name(i18n::desktop::bind("Settings"))
                                     .fill(icons::glyph(Icon::Settings))
                                     .class(if files.is_some() {
@@ -1294,15 +1289,7 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
                                     } else {
                                         "icon-button app-settings-button"
                                     })
-                                    .on_press(move || {
-                                        if page.base() == WorkspacePage::Terminal {
-                                            ui.terminal_toggle_settings(id);
-                                        } else if files.is_some() {
-                                            ui.open_dialog(Dialog::FilesSettings);
-                                        } else {
-                                            ui.open_dialog(Dialog::AppSettings(page.base()));
-                                        }
-                                    })
+                                    .on_press(move || app_settings::toggle(&ui, page))
                             },
                         ),
                         when(
@@ -1354,7 +1341,9 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
                             .on_press(move || close.close_desktop_app(page)),
                     )),
                 )),
-            col().class("desktop-window-content").fill(content),
+            col()
+                .class("desktop-window-content")
+                .fill((content, drawer)),
             resize_handles(),
             when(
                 state.map(move |s| {

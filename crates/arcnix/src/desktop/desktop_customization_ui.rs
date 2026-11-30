@@ -1443,7 +1443,7 @@ const SETTINGS_SECTIONS: [(SettingsPage, &str, Icon, &[&str]); 10] = [
         SettingsPage::Region,
         "Region & language",
         Icon::Browser,
-        &["Desktop language", "Numbers and file sizes"],
+        &["Display language", "Numbers and file sizes"],
     ),
     (
         SettingsPage::DateTime,
@@ -1806,21 +1806,17 @@ fn choices<T: Copy + PartialEq + 'static>(
 
 pub(crate) fn layout_controls(ui: Ui) -> impl Widget {
     col()
-        .class("desktop-settings-card desktop-settings-rows")
-        .fill((
-            settings::section_heading(
-                "Desktop layout",
-                true,
-                settings::restore_desktop_defaults(
-                    &ui,
-                    "Restore default desktop layout",
-                    |prefs| {
-                        let defaults = Layout::default();
-                        prefs.appearance.layout.flow = defaults.flow;
-                        prefs.appearance.layout.direction = defaults.direction;
-                    },
-                ),
-            ),
+        .class("desktop-settings-group desktop-settings-rows")
+        .fill(settings::section_heading(
+            "Desktop layout",
+            true,
+            settings::restore_desktop_defaults(&ui, "Restore default desktop layout", |prefs| {
+                let defaults = Layout::default();
+                prefs.appearance.layout.flow = defaults.flow;
+                prefs.appearance.layout.direction = defaults.direction;
+            }),
+        ))
+        .fill(settings::card((
             settings_row(
                 "Icon arrangement",
                 choices(
@@ -1847,13 +1843,12 @@ pub(crate) fn layout_controls(ui: Ui) -> impl Widget {
                     |prefs, value| prefs.layout.direction = value,
                 ),
             ),
-        ))
+        )))
 }
 
 pub(crate) fn icon_settings(ui: Ui) -> impl Widget {
-    col().class("desktop-settings-card").fill((
-        settings::section_heading(
-            "Desktop icons",
+    col().class("desktop-settings-group").fill(settings::section_heading(
+            "Desktop icons & info",
             true,
             settings::restore_desktop_defaults(&ui, "Restore default desktop icons", |prefs| {
                 let appearance = &mut prefs.appearance;
@@ -1864,7 +1859,8 @@ pub(crate) fn icon_settings(ui: Ui) -> impl Widget {
                 appearance.layout.size = defaults.layout.size;
                 appearance.layout.icon_size = defaults.layout.icon_size;
             }),
-        ),
+        ))
+    .fill(settings::card((
         settings_row(
             "Desktop icon size",
             icon_size_control(
@@ -1885,10 +1881,7 @@ pub(crate) fn icon_settings(ui: Ui) -> impl Widget {
                 |p, show| p.show_server = show,
             ),
         ),
-        text().class("subtle").content(i18n::bind(
-            "Drag from Files. Ctrl copies, Shift moves, and Alt or Ctrl+Shift creates a shortcut.",
-        )),
-    ))
+    )))
 }
 
 pub(crate) fn icon_grid_class(s: &State) -> String {
@@ -1955,17 +1948,17 @@ pub(crate) fn dock_settings(ui: Ui) -> impl Widget {
         dock_icons_settings(ui.clone()),
         dock_status_settings(ui.clone()),
         col()
-            .class("desktop-settings-card desktop-settings-rows")
-            .fill((
-                settings::section_heading(
-                    "Launcher",
-                    true,
-                    settings::restore_desktop_defaults(&ui, "Restore launcher defaults", |prefs| {
-                        let defaults = Dock::default();
-                        prefs.appearance.dock.launcher_locations = defaults.launcher_locations;
-                        prefs.appearance.dock.launcher_power = defaults.launcher_power;
-                    }),
-                ),
+            .class("desktop-settings-group desktop-settings-rows")
+            .fill(settings::section_heading(
+                "Launcher",
+                true,
+                settings::restore_desktop_defaults(&ui, "Restore launcher defaults", |prefs| {
+                    let defaults = Dock::default();
+                    prefs.appearance.dock.launcher_locations = defaults.launcher_locations;
+                    prefs.appearance.dock.launcher_power = defaults.launcher_power;
+                }),
+            ))
+            .fill(settings::card((
                 settings_row(
                     "Show locations",
                     toggle(
@@ -1986,25 +1979,25 @@ pub(crate) fn dock_settings(ui: Ui) -> impl Widget {
                         ),
                     )
                 }),
-            )),
+            ))),
     ))
 }
 
 fn dock_layout(ui: Ui) -> impl Widget {
     col()
-        .class("desktop-settings-card desktop-settings-rows dock-layout-settings")
-        .fill((
-            settings::section_heading(
-                "Dock layout",
-                true,
-                settings::restore_desktop_defaults(&ui, "Restore default dock layout", |prefs| {
-                    let defaults = Dock::default();
-                    let dock = &mut prefs.appearance.dock;
-                    dock.position = defaults.position;
-                    dock.panel_mode = defaults.panel_mode;
-                    dock.auto_hide = defaults.auto_hide;
-                }),
-            ),
+        .class("desktop-settings-group desktop-settings-rows dock-layout-settings")
+        .fill(settings::section_heading(
+            "Dock layout",
+            true,
+            settings::restore_desktop_defaults(&ui, "Restore default dock layout", |prefs| {
+                let defaults = Dock::default();
+                let dock = &mut prefs.appearance.dock;
+                dock.position = defaults.position;
+                dock.panel_mode = defaults.panel_mode;
+                dock.auto_hide = defaults.auto_hide;
+            }),
+        ))
+        .fill(settings::card((
             settings_row(
                 "Dock position",
                 choices(
@@ -2038,57 +2031,50 @@ fn dock_layout(ui: Ui) -> impl Widget {
                     |p, hide| p.dock.auto_hide = hide,
                 ),
             ),
-        ))
+        )))
 }
 
 fn dock_overview_settings(ui: Ui) -> impl Widget {
     col()
-        .class("desktop-settings-card desktop-settings-rows")
-        .fill((
-            settings::section_heading(
-                "App window overview",
-                true,
-                settings::restore_desktop_defaults(
-                    &ui,
-                    "Restore default window overview",
-                    |prefs| {
-                        let defaults = Dock::default();
-                        prefs.appearance.dock.overview_active_click =
-                            defaults.overview_active_click;
-                    },
-                ),
-            ),
-            settings_row(
-                "Click the active app",
-                toggle(
-                    &ui,
-                    "Click the active app",
-                    |p| p.dock.overview_active_click,
-                    |p, value| p.dock.overview_active_click = value,
-                ),
-            ),
+        .class("desktop-settings-group desktop-settings-rows")
+        .fill(settings::section_heading(
+            "App window overview",
+            true,
+            settings::restore_desktop_defaults(&ui, "Restore default window overview", |prefs| {
+                let defaults = Dock::default();
+                prefs.appearance.dock.overview_active_click = defaults.overview_active_click;
+            }),
         ))
+        .fill(settings::card(settings_row(
+            "Click the active app",
+            toggle(
+                &ui,
+                "Click the active app",
+                |p| p.dock.overview_active_click,
+                |p, value| p.dock.overview_active_click = value,
+            ),
+        )))
 }
 
 fn dock_icons_settings(ui: Ui) -> impl Widget {
     let alignment = ui.clone();
     let state = ui.state;
     col()
-        .class("desktop-settings-card desktop-settings-rows dock-icons-settings")
-        .fill((
-            settings::section_heading(
-                "Dock icons",
-                true,
-                settings::restore_desktop_defaults(&ui, "Restore default dock icons", |prefs| {
-                    let defaults = Dock::default();
-                    let dock = &mut prefs.appearance.dock;
-                    dock.order = defaults.order;
-                    restore_system_pins(dock);
-                    dock.size = defaults.size;
-                    dock.icon_size = defaults.icon_size;
-                    dock.panel_centered = defaults.panel_centered;
-                }),
-            ),
+        .class("desktop-settings-group desktop-settings-rows dock-icons-settings")
+        .fill(settings::section_heading(
+            "Dock icons",
+            true,
+            settings::restore_desktop_defaults(&ui, "Restore default dock icons", |prefs| {
+                let defaults = Dock::default();
+                let dock = &mut prefs.appearance.dock;
+                dock.order = defaults.order;
+                restore_system_pins(dock);
+                dock.size = defaults.size;
+                dock.icon_size = defaults.icon_size;
+                dock.panel_centered = defaults.panel_centered;
+            }),
+        ))
+        .fill(settings::card((
             when(state.map(panel_mode), move || {
                 settings_row(
                     "App icon alignment",
@@ -2128,23 +2114,23 @@ fn dock_icons_settings(ui: Ui) -> impl Widget {
                 ),
             ),
             settings_dialog_link(ui, "System app icons", Dialog::DockShortcuts),
-        ))
+        )))
 }
 
 fn dock_status_settings(ui: Ui) -> impl Widget {
     let state = ui.state;
     let status = ui.clone();
     col()
-        .class("desktop-settings-card desktop-settings-rows dock-status-settings")
-        .fill((
-            settings::section_heading(
-                "Status bar",
-                true,
-                settings::restore_desktop_defaults(&ui, "Restore status bar defaults", |prefs| {
-                    prefs.appearance.dock.floating_status = Dock::default().floating_status;
-                    prefs.clock = Default::default();
-                }),
-            ),
+        .class("desktop-settings-group desktop-settings-rows dock-status-settings")
+        .fill(settings::section_heading(
+            "Status bar",
+            true,
+            settings::restore_desktop_defaults(&ui, "Restore status bar defaults", |prefs| {
+                prefs.appearance.dock.floating_status = Dock::default().floating_status;
+                prefs.clock = Default::default();
+            }),
+        ))
+        .fill(settings::card((
             when(state.map(|s| !panel_mode(s)), move || {
                 settings_row(
                     "Show dock status bar",
@@ -2160,7 +2146,7 @@ fn dock_status_settings(ui: Ui) -> impl Widget {
                 state.map(|s| panel_mode(s) || floating_dock_status(s)),
                 move || desktop_system_settings::dock_clock_settings(ui.clone()),
             ),
-        ))
+        )))
 }
 
 pub(crate) fn wallpaper_controls(ui: Ui) -> impl Widget {
@@ -2169,28 +2155,28 @@ pub(crate) fn wallpaper_controls(ui: Ui) -> impl Widget {
     let add = ui.clone();
     let ready = state.map(server_apps_ui::preferences_ready);
     col()
-        .class("desktop-settings-card wallpaper-settings")
+        .class("desktop-settings-group wallpaper-settings")
         .role(Role::Group)
         .name(i18n::bind("Wallpaper"))
-        .fill((
-            settings::section_heading(
-                "Wallpaper",
-                true,
-                row().class("wallpaper-actions").fill((
-                    i18n::text_action("Add Wallpaper", Icon::Plus)
-                        .class("button with-icon")
-                        .enabled(state.map(|s| {
-                            server_apps_ui::preferences_ready(s)
-                                && s.sftp_available
-                                && !wallpaper_ui::busy(s)
-                        }))
-                        .on_press(move || wallpaper_ui::browse(&add)),
-                    settings::restore_button(true, "Restore theme wallpaper", move || {
-                        desktop_appearance_ui::set_background(&restore_wallpaper, None)
-                    })
-                    .enabled(ready),
-                )),
-            ),
+        .fill(settings::section_heading(
+            "Wallpaper",
+            true,
+            row().class("wallpaper-actions").fill((
+                i18n::text_action("Add Wallpaper", Icon::Plus)
+                    .class("button with-icon")
+                    .enabled(state.map(|s| {
+                        server_apps_ui::preferences_ready(s)
+                            && s.sftp_available
+                            && !wallpaper_ui::busy(s)
+                    }))
+                    .on_press(move || wallpaper_ui::browse(&add)),
+                settings::restore_button(true, "Restore theme wallpaper", move || {
+                    desktop_appearance_ui::set_background(&restore_wallpaper, None)
+                })
+                .enabled(ready),
+            )),
+        ))
+        .fill(settings::card((
             row().class("wallpaper-choices").fill(
                 each(state.map(|s| {
                     BUILT_IN_WALLPAPERS
@@ -2287,5 +2273,5 @@ pub(crate) fn wallpaper_controls(ui: Ui) -> impl Widget {
             text().class("error wallpaper-error").content(i18n::bind(
                 state.map(|s| s.server_apps.wallpapers.error.clone()),
             )),
-        ))
+        )))
 }

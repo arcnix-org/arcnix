@@ -117,8 +117,6 @@ enum Dialog {
     },
     Import,
     Connect,
-    AppSettings(WorkspacePage),
-    FilesSettings,
     FileProperties,
     FileColumns {
         remote: bool,
@@ -1995,18 +1993,12 @@ fn modal_with_header(
         let desktop_language = ui.state.with(|s| {
             (matches!(
                 s.dialog,
-                Some(
-                    Dialog::FileProperties
-                        | Dialog::FilesSettings
-                        | Dialog::FileElevation
-                        | Dialog::DeleteFiles { .. }
-                )
+                Some(Dialog::FileProperties | Dialog::FileElevation | Dialog::DeleteFiles { .. })
             ) && server_desktop::owns_dialog(s))
                 || matches!(
                     s.dialog,
                     Some(
                         Dialog::DesktopTimeZone
-                            | Dialog::AppSettings(_)
                             | Dialog::Launcher
                             | Dialog::SystemPower(..)
                             | Dialog::OpenDesktopFile(_)
@@ -2080,8 +2072,6 @@ fn modal_with_header(
                                 Some(
                                     Dialog::ConfigureNetwork
                                     | Dialog::FileAssociation { .. }
-                                    | Dialog::FilesSettings
-                                    | Dialog::AppSettings(_)
                                     | Dialog::TransferDefaults
                                     | Dialog::ConfigurationBackup
                                     | Dialog::ConfigurationRestore,
@@ -2322,7 +2312,6 @@ fn app(ui: Ui) -> impl Widget {
                     updates_ui::overlay(ui.clone()),
                 )),
                 servers::dialogs(ui.clone()),
-                settings::files_dialog(ui.clone()),
                 fragment((
                     desktop_file_picker::dialog(ui.clone()),
                     office_reader::confirm_save_dialog(ui.clone()),
@@ -2332,7 +2321,6 @@ fn app(ui: Ui) -> impl Widget {
                 fragment((
                     fragment((
                         desktop_system_settings::time_zone_dialog(ui.clone()),
-                        app_settings::dialog(ui.clone()),
                         desktop_customization_ui::shortcut_settings_dialog(ui.clone()),
                         desktop_apps::dialog(ui.clone()),
                         desktop_power::dialog(ui.clone()),

@@ -5,7 +5,7 @@ from ctypes import wintypes
 import json
 import time
 from server_apps_fixture import read_desktop_settings
-from desktop_fixture import Desktop, Peer, ROOT, expect, eventually
+from desktop_fixture import select_app_language, Desktop, Peer, ROOT, expect, eventually
 
 
 def native_window(pid):
@@ -602,7 +602,7 @@ def main():
             assert prefs()['windows']['player']['bounds'] == player_bounds
             app.application('Files')
             app.settings('General')
-            p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            select_app_language(p, '简体中文')
             app.servers()
             expect(p.locator('.files-sidebar').get_by_role('button', name='下载文件夹', exact=True)).to_be_visible()
             assert not errors, errors

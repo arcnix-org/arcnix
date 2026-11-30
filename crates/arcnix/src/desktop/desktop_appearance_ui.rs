@@ -294,57 +294,59 @@ pub(crate) fn controls(ui: Ui) -> impl Widget {
     col()
         .class("desktop-settings-pane desktop-appearance")
         .fill((
-            col().class("desktop-settings-card").fill((
-                settings::section_heading(
+            col()
+                .class("desktop-settings-group")
+                .fill(settings::section_heading(
                     "Themes",
                     true,
                     settings::restore_button(true, "Restore default theme", move || {
                         select_preset(&restore_theme, Preset::default());
                     })
                     .enabled(ready),
-                ),
-                row()
-                    .class("theme-preset-grid")
-                    .role(Role::Group)
-                    .name(i18n::bind("Themes"))
-                    .fill(fragment(
-                        Preset::ALL
-                            .into_iter()
-                            .map(|preset| {
-                                let choose = ui.clone();
-                                col().class("theme-preview-choice").fill((
-                                    thumbnail(preset),
-                                    sapid::button()
-                                        .class("button theme-preset-select")
-                                        .label(i18n::bind(preset.label()))
-                                        .pressed(state.map(move |s| selected(s).base == preset))
-                                        .enabled(ready)
-                                        .on_press(move || select_preset(&choose, preset)),
-                                ))
-                            })
-                            .collect::<Vec<_>>(),
-                    )),
-            )),
+                ))
+                .fill(settings::card(
+                    row()
+                        .class("theme-preset-grid")
+                        .role(Role::Group)
+                        .name(i18n::bind("Themes"))
+                        .fill(fragment(
+                            Preset::ALL
+                                .into_iter()
+                                .map(|preset| {
+                                    let choose = ui.clone();
+                                    col().class("theme-preview-choice").fill((
+                                        thumbnail(preset),
+                                        sapid::button()
+                                            .class("button theme-preset-select")
+                                            .label(i18n::bind(preset.label()))
+                                            .pressed(state.map(move |s| selected(s).base == preset))
+                                            .enabled(ready)
+                                            .on_press(move || select_preset(&choose, preset)),
+                                    ))
+                                })
+                                .collect::<Vec<_>>(),
+                        )),
+                )),
             col()
-                .class("desktop-settings-card desktop-settings-rows appearance-color-settings")
-                .fill((
-                    settings::section_heading(
-                        "Colors",
-                        true,
-                        settings::restore_button(true, "Restore theme colors", move || {
-                            edit(&restore_colors, |prefs| {
-                                let overrides = &mut prefs.overrides;
-                                overrides.mode = None;
-                                overrides.accent = None;
-                                overrides.colors.clear();
-                                for style in [&mut overrides.light, &mut overrides.dark] {
-                                    style.accent = None;
-                                    style.colors.clear();
-                                }
-                            });
-                        })
-                        .enabled(ready),
-                    ),
+                .class("desktop-settings-group desktop-settings-rows appearance-color-settings")
+                .fill(settings::section_heading(
+                    "Colors",
+                    true,
+                    settings::restore_button(true, "Restore theme colors", move || {
+                        edit(&restore_colors, |prefs| {
+                            let overrides = &mut prefs.overrides;
+                            overrides.mode = None;
+                            overrides.accent = None;
+                            overrides.colors.clear();
+                            for style in [&mut overrides.light, &mut overrides.dark] {
+                                style.accent = None;
+                                style.colors.clear();
+                            }
+                        });
+                    })
+                    .enabled(ready),
+                ))
+                .fill(settings::card((
                     settings_row(
                         "Color scheme",
                         options(
@@ -361,7 +363,7 @@ pub(crate) fn controls(ui: Ui) -> impl Widget {
                     ),
                     settings_row("Accent color", accent_controls(ui.clone())),
                     accent_choices(ui.clone()),
-                )),
+                ))),
             icon_controls(ui.clone()),
             crate::desktop_customization_ui::wallpaper_controls(ui),
         ))
@@ -371,19 +373,19 @@ fn icon_controls(ui: Ui) -> impl Widget {
     let state = ui.state;
     let restore = ui.clone();
     col()
-        .class("desktop-settings-card desktop-settings-rows appearance-icon-settings")
-        .fill((
-            settings::section_heading(
-                "Icons",
-                true,
-                settings::restore_button(true, "Restore theme icons", move || {
-                    edit(&restore, |prefs| {
-                        prefs.overrides.icon_family = None;
-                        prefs.overrides.icons = None;
-                    });
-                })
-                .enabled(state.map(choices_ready)),
-            ),
+        .class("desktop-settings-group desktop-settings-rows appearance-icon-settings")
+        .fill(settings::section_heading(
+            "Icons",
+            true,
+            settings::restore_button(true, "Restore theme icons", move || {
+                edit(&restore, |prefs| {
+                    prefs.overrides.icon_family = None;
+                    prefs.overrides.icons = None;
+                });
+            })
+            .enabled(state.map(choices_ready)),
+        ))
+        .fill(settings::card((
             settings_row(
                 "Icon family",
                 options(
@@ -409,5 +411,5 @@ fn icon_controls(ui: Ui) -> impl Widget {
                     )
                 },
             ),
-        ))
+        )))
 }

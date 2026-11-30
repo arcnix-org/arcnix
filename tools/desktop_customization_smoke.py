@@ -301,7 +301,7 @@ def main():
             menu('Desktop settings').click()
             expect(settings().get_by_role('button', name='Desktop', exact=True)).to_have_attribute('aria-pressed', 'true')
             settings().get_by_role('button', name='Dock', exact=True).click()
-            expect(settings().locator('.desktop-settings-card .section-title')).to_have_text(
+            expect(settings().locator('.desktop-settings-group .section-title')).to_have_text(
                 ['Dock layout', 'App window overview', 'Dock icons', 'Status bar', 'Launcher'])
             settings().get_by_text('Dock layout', exact=True).dblclick(position={'x': 8, 'y': 8})
             assert not p.evaluate('window.getSelection().toString()')
@@ -365,7 +365,7 @@ def main():
                     scheme.get_by_role('radio', name=mode, exact=True).check()
                     check_wallpaper(art, f'{slug}-{mode.lower()}')
                     check_wallpaper(gallery_swatch, f'{slug}-{mode.lower()}')
-            themes = settings().locator('.desktop-settings-card').filter(
+            themes = settings().locator('.desktop-settings-group').filter(
                 has=p.get_by_role('group', name='Themes', exact=True),
             )
             themes.get_by_role('button', name='Restore default theme', exact=True).click()

@@ -1,6 +1,6 @@
 """Verify help interactions and readable layouts in the owned desktop."""
 import json, time
-from desktop_fixture import Peer, Desktop, expect, ROOT
+from desktop_fixture import select_app_language, Peer, Desktop, expect, ROOT
 
 out = ROOT/'artifacts/help-readability-ui'/str(time.time_ns())
 checks = []
@@ -89,7 +89,7 @@ with Peer(out/'peer') as peer:
         p.keyboard.press('Escape')
         p.locator('.setting-theme:visible').get_by_role('radio', name='Dark', exact=True).check()
         expect(p.locator('.app')).to_have_class('app theme-dark')
-        p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        select_app_language(p, '简体中文')
         expect(p.locator('.page-header-title')).to_have_text('常规')
         p.locator('.rail-scripts').click()
         expect(p.locator('.page-header-title')).to_have_text('运维脚本')

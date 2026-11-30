@@ -522,6 +522,7 @@ fn text_field(
     row().class("permission-mode-row").fill((
         text().content(i18n::workspace_label(state, label)),
         sapid::text_field()
+            .unstyled()
             .class("permission-text")
             .name(i18n::workspace_label(state, label))
             .placeholder(i18n::workspace_label(state, placeholder))

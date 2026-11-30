@@ -199,6 +199,13 @@ impl Error {
                 _ => "unknown error",
             },
         };
+        if msg == "unknown error" {
+            // Keep the numeric code: a bare "unknown error" cannot be diagnosed.
+            return Error {
+                code,
+                msg: Cow::Owned(format!("unknown error ({})", code)),
+            };
+        }
         Error::new(code, msg)
     }
 

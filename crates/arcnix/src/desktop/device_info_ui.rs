@@ -68,13 +68,13 @@ pub(crate) fn details(ui: Ui) -> impl Widget {
     let power = ui.clone();
     col().class("desktop-settings-pane").fill((
         col()
-            .class("desktop-settings-card desktop-settings-rows")
-            .fill((
-                settings::section_heading(
-                    "Device",
-                    true,
-                    desktop_power::menu(power, desktop_power::MenuLocation::General),
-                ),
+            .class("desktop-settings-group desktop-settings-rows")
+            .fill(settings::section_heading(
+                "Device",
+                true,
+                desktop_power::menu(power, desktop_power::MenuLocation::General),
+            ))
+            .fill(settings::card((
                 when(
                     state.map(|s| s.server_apps.device.pending.is_some()),
                     || text().class("subtle").content(i18n::bind("Loading…")),
@@ -114,16 +114,18 @@ pub(crate) fn details(ui: Ui) -> impl Widget {
                         ))
                     },
                 ),
-            )),
+            ))),
         when(
             state.map(|s| s.server_apps.device.snapshot.is_some()),
             move || {
                 col()
-                    .class("desktop-settings-card desktop-settings-rows")
-                    .fill((
+                    .class("desktop-settings-group desktop-settings-rows")
+                    .fill(
                         text()
                             .class("section-title")
                             .content(i18n::bind("System information")),
+                    )
+                    .fill(settings::card((
                         field("Operating system", |info, _| info.os.clone()),
                         field("OS version", |info, _| info.version.clone()),
                         field("Architecture", |info, _| info.architecture.clone()),
@@ -137,7 +139,7 @@ pub(crate) fn details(ui: Ui) -> impl Widget {
                             }),
                             move || field("Kernel version", |info, _| info.kernel.clone()),
                         ),
-                    ))
+                    )))
             },
         ),
     ))

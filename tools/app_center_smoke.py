@@ -1,6 +1,6 @@
 """Application-first catalog, source selection and merged installed inventory."""
 import json,time,re
-from desktop_fixture import Desktop,Peer,ROOT,expect,eventually, set_desktop_mode
+from desktop_fixture import select_app_language, Desktop,Peer,ROOT,expect,eventually, set_desktop_mode
 from docker_desktop_smoke import seed
 
 def main():
@@ -233,7 +233,7 @@ def main():
                 p.set_viewport_size(dict(width=width,height=800));assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 app.screenshot(f'app-center-dark-{width}.png')
             p.set_viewport_size(dict(width=1440,height=980))
-            app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check();app.servers()
+            app.settings('General');select_app_language(p, '简体中文');app.servers()
             p.get_by_role('textbox',name='搜索应用',exact=True).fill('数据库');expect(p.locator('.app-center-app-card')).to_have_count(3)
             p.get_by_role('textbox',name='搜索应用',exact=True).fill('');app.screenshot('app-center-chinese.png')
             assert not errors,errors

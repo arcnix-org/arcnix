@@ -110,7 +110,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                     let prompt = i18n::bind("Enter the server address shown above to confirm shutdown");
                     col().class("field").fill((
                         text().class("field-label").content(prompt.clone()),
-                        sapid::text_field().name(prompt).value(typed)
+                        sapid::text_field().unstyled().name(prompt).value(typed)
                             .on_value_change(move |value| typed.revise(|input| *input = value)),
                     ))
                 }),

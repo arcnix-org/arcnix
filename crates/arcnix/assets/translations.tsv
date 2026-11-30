@@ -380,6 +380,7 @@ SSH 已连接，但 SFTP 不可用（服务器未启用或当前账号无访问�
 应用设置	Application settings
 常规	General
 语言	Language
+语言与主题	Language & Theme
 外观	Appearance
 主题	Theme
 深色	Dark
@@ -401,7 +402,6 @@ SSH 已连接，但 SFTP 不可用（服务器未启用或当前账号无访问�
 在所有文件夹中显示隐藏项，包括点号开头的文件和文件夹，以及 Windows 本机带有隐藏属性的项目。	Show hidden items across all folders, including dotfiles and local Windows items with the Hidden attribute.
 仅在资源页面打开时刷新数值。	Refresh resource values only while the Resources page is open.
 偏好设置保存在此计算机上。文件分栏和冲突选择仍按服务器独立保存。	Preferences are saved on this computer. File pane sizes and conflict choices remain separate for each server.
-更改会自动保存。	Changes are saved automatically.
 无法保存设置：{error}	Could not save settings: {error}
 浏览…	Browse…
 浏览私钥文件	Browse for a private key
@@ -2622,11 +2622,11 @@ Player 无法识别受支持的视频格式	Player could not identify a supporte
 横向排列	Horizontal
 从左到右	Left to right
 从右到左	Right to left
-桌面图标	Desktop icons
+桌面图标与信息	Desktop icons & info
 桌面图标大小	Desktop icon size
 搜索设置	Search settings
 没有匹配的设置	No matching settings
-可从文件拖到桌面。Ctrl 复制，Shift 移动，Alt 或 Ctrl+Shift 创建快捷方式。	Drag from Files. Ctrl copies, Shift moves, and Alt or Ctrl+Shift creates a shortcut.
+从文件窗口拖到桌面默认会移动项目。按住 Ctrl 可复制，Shift 可移动，Alt 或 Ctrl+Shift 可创建快捷方式。	Drag from Files to the desktop to move items. Hold Ctrl to copy, Shift to move, or Alt or Ctrl+Shift to create a shortcut.
 状态栏	Status bar
 主题	Themes
 自定义	Customize
@@ -2636,6 +2636,11 @@ Player 无法识别受支持的视频格式	Player could not identify a supporte
 终端调色板	Terminal palette
 终端设置	Terminal settings
 关闭终端设置	Close terminal settings
+关闭文件设置	Close Files settings
+文本编辑器设置	Text Editor settings
+关闭文本编辑器设置	Close Text Editor settings
+播放器设置	Player settings
+关闭播放器设置	Close Player settings
 新标签位置	New tab position
 末尾	At the end
 当前标签之后	After current tab
@@ -2691,8 +2696,8 @@ Player 无法识别受支持的视频格式	Player could not identify a supporte
 区域与语言	Region & language
 日期与时间	Date & time
 界面语言	Interface language
-桌面语言	Desktop language
-仅影响当前 Arcnix 桌面的界面语言。服务器的系统语言独立管理。	Changes the display language of this Arcnix desktop only. The server manages its system language separately.
+显示语言	Display language
+选择“自动”会跟随 Arcnix 应用的语言。此设置仅对当前桌面生效。	Auto follows the Arcnix app language. This setting applies only to this desktop.
 服务器未安装选中的语言环境	The selected language is not installed on the server
 服务器的 LC_ALL 覆盖了默认语言。请移除该覆盖后再修改。	The server locale has an LC_ALL override. Remove it before changing the default language.
 无法读取服务器语言：{}	Cannot read the server locale: {}
@@ -3718,7 +3723,6 @@ Redis 未配置明文端口或 Unix 套接字	Redis has no configured plaintext 
 恢复默认时间格式	Restore default time format
 使用应用的刷新间隔	Use application refresh interval
 恢复默认文件关联	Restore default file associations
-恢复此文件类型的默认应用	Restore default app for this file type
 恢复默认文件夹图标	Restore default folder icon
 恢复默认显示列	Restore default columns
 恢复更新默认设置	Restore update defaults
@@ -3729,7 +3733,7 @@ Redis 未配置明文端口或 Unix 套接字	Redis has no configured plaintext 
 恢复文件冲突默认处理方式	Restore file conflict defaults
 使用应用的传输默认设置	Use application transfer defaults
 恢复文件视图默认设置	Restore file view defaults
-恢复默认语言	Restore default language
+恢复默认语言和主题	Restore default language and theme
 关闭诊断模式	Turn off diagnostics
 恢复隐藏文件默认设置	Restore hidden file defaults
 恢复默认刷新间隔	Restore default refresh interval

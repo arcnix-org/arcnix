@@ -24,10 +24,10 @@ pub(crate) fn language(s: &State) -> Language {
 }
 
 impl Ui {
-    fn change_desktop_language(&self, value: Language) {
+    fn change_desktop_language(&self, value: Option<Language>) {
         let mut prefs = self.state.with(server_apps_ui::desired);
-        if prefs.language != Some(value) {
-            prefs.language = Some(value);
+        if prefs.language != value {
+            prefs.language = value;
             self.queue_desktop_preferences(prefs);
         }
     }
@@ -109,19 +109,29 @@ pub(crate) fn time_zone_reply(ui: &Ui, result: std::result::Result<Reply, String
 
 pub(crate) fn region(ui: Ui) -> impl Widget {
     col().class("desktop-settings-pane desktop-region").fill((
-        col().class("desktop-settings-card").fill((
-            settings::section_heading("Desktop language", true, settings::restore_desktop_defaults(&ui, "Use application language", |prefs| prefs.language = None)),
-            settings::select(&ui, true, "Desktop language",
-                [(Language::English, "English"), (Language::SimplifiedChinese, "简体中文")],
-                language, server_apps_ui::preferences_ready, |ui, lang| ui.change_desktop_language(lang)),
+        settings::card((
+            settings_row(
+                "Display language",
+                settings::select_control(
+                    &ui,
+                    true,
+                    ("Display language", settings::ControlStyle::Dropdown),
+                    [
+                        (None, "Auto"),
+                        (Some(Language::English), "English"),
+                        (Some(Language::SimplifiedChinese), "简体中文"),
+                    ],
+                    |s| server_apps_ui::current(s).language,
+                    server_apps_ui::preferences_ready,
+                    Ui::change_desktop_language,
+                ),
+            ),
             text().class("subtle").content(i18n::bind(
-                "Changes the display language of this Arcnix desktop only. The server manages its system language separately.",
+                "Auto follows the Arcnix app language. This setting applies only to this desktop.",
             )),
         )),
-        col().class("desktop-settings-card").fill((
-            settings::section_heading("Numbers and file sizes", true, preferences_ui::restore_file_size_defaults(&ui, true)),
-            preferences_ui::size_options(&ui, true),
-        )),
+        col().class("desktop-settings-group").fill(settings::section_heading("Numbers and file sizes", true, preferences_ui::restore_file_size_defaults(&ui, true)))
+        .fill(settings::card(preferences_ui::size_options(&ui, true))),
         settings::feedback(&ui, |s| s.settings.error.clone(), "error"),
     ))
 }
@@ -364,22 +374,7 @@ pub(crate) fn date_time(ui: Ui) -> impl Widget {
                         settings_row("Time zone", time_zone_controls(choose_zone.clone()))
                     }),
                 )),
-            col()
-                .class("desktop-settings-card desktop-settings-rows")
-                .fill((
-                    settings::section_heading(
-                        "Time format",
-                        true,
-                        settings::restore_desktop_defaults(
-                            &ui,
-                            "Restore default time format",
-                            |prefs| prefs.clock.format = ClockFormat::default(),
-                        ),
-                    ),
-                    row()
-                        .class("desktop-setting-controls choice-list")
-                        .fill(time_format_choices(&ui)),
-                )),
+            settings::card(settings_row("Time format", time_format_choices(&ui))),
         ))
 }
 

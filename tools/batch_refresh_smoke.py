@@ -1,7 +1,7 @@
 """Read original multi-server results after restart, with bounded query concurrency."""
 from contextlib import ExitStack
 import copy, json, re, time
-from desktop_fixture import Peer, Desktop, expect, eventually, ROOT
+from desktop_fixture import select_app_language, Peer, Desktop, expect, eventually, ROOT
 
 out = ROOT/'artifacts/batch-refresh-ui'/str(time.time_ns())
 checks = []
@@ -168,7 +168,7 @@ with ExitStack() as stack:
         p.locator('.rail-tasks').click();no_pending(p)
         passed('Query completions update history while preserving the page the user chose')
 
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        app.settings('General');select_app_language(p, '简体中文')
         expect(p.locator('.page-header-title')).to_have_text('常规')
         p.locator('.rail-tasks').click();p.set_viewport_size(dict(width=900,height=700))
         d=open_query(p,'查询批次结果')

@@ -1,7 +1,7 @@
 """Snapshot receive times stay truthful across queries, failures and restart."""
 import json,time
 from datetime import datetime,timezone
-from desktop_fixture import Peer,Desktop,expect,eventually,ROOT
+from desktop_fixture import select_app_language, Peer,Desktop,expect,eventually,ROOT
 
 out=ROOT/'artifacts/task-read-time-ui'/str(time.time_ns())
 checks=[]
@@ -100,7 +100,7 @@ with Peer(out/'peer-a') as a,Peer(out/'peer-b') as b:
         assert [t['result_read_at'] for t in history(app)[0]['targets']]==[latest_a,latest_b]
         passed('UTC and local display preferences reformat the same stored receive time without a new query')
 
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        app.settings('General');select_app_language(p, '简体中文')
         expect(p.locator('.page-header-title')).to_have_text('常规')
         p.locator('.rail-tasks').click();p.set_viewport_size(dict(width=900,height=700))
         target=p.locator('.task-target').first

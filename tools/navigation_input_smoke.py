@@ -1,6 +1,6 @@
 """Correlate rapid locale/viewport transitions with rail input delivery."""
 import argparse,json,os,re,time
-from desktop_fixture import Desktop,expect,ROOT
+from desktop_fixture import select_app_language, Desktop,expect,ROOT
 
 parser=argparse.ArgumentParser();parser.add_argument('--rounds',type=int,default=60);parser.add_argument('--transition',choices=['locale','viewport','locale_viewport','theme_viewport'],default='locale_viewport');args=parser.parse_args()
 assert 10<=args.rounds<=200
@@ -34,7 +34,7 @@ with Desktop(out/'desktop',config) as app:
         locale=args.transition.startswith('locale')
         p.locator('.settings-link').click();active(p,'settings-link')
         p.locator('.context-links').get_by_role('button',name='General' if not locale or n%2==0 else '常规',exact=True).click()
-        if locale:p.locator('.setting-language:visible').get_by_role('radio', name='简体中文' if n%2==0 else 'English', exact=True).check()
+        if locale:select_app_language(p, '简体中文' if n%2==0 else 'English')
         if args.transition=='theme_viewport':p.locator('.setting-theme:visible').get_by_role('radio', name='Dark' if n%2==0 else 'Light', exact=True).check()
         if args.transition!='locale':p.set_viewport_size(dict(width=900 if n%2==0 else 1440,height=700 if n%2==0 else 980))
         p.locator('.rail-tasks').click();active(p,'rail-tasks')

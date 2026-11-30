@@ -509,7 +509,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
     let other = state.map(filesystems);
     col().class("disks-page").fill((
         row().class("disks-toolbar").fill((
-            sapid::text_field().class("disk-filter").name(i18n::bind("Filter disks and mounts"))
+            sapid::text_field().unstyled().class("disk-filter").name(i18n::bind("Filter disks and mounts"))
                 .placeholder(i18n::bind("Filter disks and mounts")).value(state.map(|s| s.disks.filter.clone()))
                 .on_value_change(move |value| state.revise(|s| s.disks.filter = value)),
             icon_action("Refresh disks", Icon::Refresh).enabled(state.map(ready)).on_press(move || refresh.disks_refresh()),
