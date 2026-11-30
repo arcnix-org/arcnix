@@ -116,6 +116,7 @@ impl Bridge {
                 status: TransferStatus::Queued,
             },
             cancel,
+            discard: Arc::default(),
             paused: Arc::default(),
             policy: None,
         })?;

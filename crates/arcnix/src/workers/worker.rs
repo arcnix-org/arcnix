@@ -186,6 +186,8 @@ pub enum Action {
     TransferInteractive {
         job: TransferJob,
         cancel: Arc<AtomicBool>,
+        /// Set before `cancel` when the user cancels: discard resume partials.
+        discard: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
         policy: Option<arcnix_core::transfer::ConflictAction>,
     },
@@ -232,6 +234,7 @@ impl Action {
         Self::TransferInteractive {
             job,
             cancel,
+            discard: Arc::default(),
             paused: Arc::default(),
             policy: None,
         }
@@ -947,7 +950,7 @@ pub(crate) fn start_with_limiter(
                 if let Some(message) = lost.into_inner() {
                     session = None;
                     pending = None;
-                    transfers.reset();
+                    transfers.release();
                     send(Update::ConnectionLost(message));
                 }
                 continue;
@@ -1254,7 +1257,7 @@ pub(crate) fn start_with_limiter(
                 {
                     session = None;
                     pending = None;
-                    transfers.reset();
+                    transfers.release();
                     package_environment = None;
                     send(Update::ConnectionLost(format!("{error:#}")));
                 }
@@ -1281,7 +1284,7 @@ pub(crate) fn start_with_limiter(
                     if arcnix_core::transport_error::is_connection_error(&error) {
                         session = None;
                         pending = None;
-                        transfers.reset();
+                        transfers.release();
                         send(Update::ConnectionLost(format!("{error:#}")));
                     }
                     send(Update::Operations(crate::operations_worker::Event::Failed(
@@ -1339,7 +1342,7 @@ pub(crate) fn start_with_limiter(
                     if arcnix_core::transport_error::is_connection_error(&error) {
                         session = None;
                         pending = None;
-                        transfers.reset();
+                        transfers.release();
                         package_environment = None;
                         send(Update::ConnectionLost(format!("{error:#}")));
                     }
@@ -1387,7 +1390,7 @@ pub(crate) fn start_with_limiter(
                     if arcnix_core::transport_error::is_connection_error(&error) {
                         session = None;
                         pending = None;
-                        transfers.reset();
+                        transfers.release();
                         package_environment = None;
                         send(Update::ConnectionLost(format!("{error:#}")));
                     }
@@ -1435,7 +1438,7 @@ pub(crate) fn start_with_limiter(
                     if arcnix_core::transport_error::is_connection_error(&error) {
                         session = None;
                         pending = None;
-                        transfers.reset();
+                        transfers.release();
                         package_environment = None;
                         send(Update::ConnectionLost(format!("{error:#}")));
                     }
@@ -1451,11 +1454,12 @@ pub(crate) fn start_with_limiter(
             if let Action::TransferInteractive {
                 job,
                 cancel,
+                discard,
                 paused,
                 policy,
             } = action
             {
-                transfers.submit(epoch, serial, job, cancel, paused, policy);
+                transfers.submit(epoch, serial, job, cancel, discard, paused, policy);
                 continue;
             }
             let browsing = matches!(action, Action::Remote(_));
@@ -2111,7 +2115,7 @@ pub(crate) fn start_with_limiter(
                     if had_session && arcnix_core::transport_error::is_connection_error(&error) {
                         session = None;
                         pending = None;
-                        transfers.reset();
+                        transfers.release();
                         send(Update::ConnectionLost(format!("{error:#}")));
                     }
                     continue;
@@ -2119,7 +2123,7 @@ pub(crate) fn start_with_limiter(
                 if had_session && arcnix_core::transport_error::is_connection_error(&error) {
                     session = None;
                     pending = None;
-                    transfers.reset();
+                    transfers.release();
                     send(Update::ConnectionLost(format!("{error:#}")));
                 } else if let Some(parent) = child_path {
                     send(Update::Children {

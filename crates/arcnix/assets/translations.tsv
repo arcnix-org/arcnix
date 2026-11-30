@@ -365,6 +365,7 @@ SSH 已连接，但 SFTP 不可用（服务器未启用或当前账号无访问�
 清除已结束的传输	Clear finished transfers
 等待中	Queued
 等待文件冲突处理	Waiting for a file conflict decision
+连接中断，正在重新连接（第 {attempt} 次）	Connection lost, reconnecting (attempt {attempt})
 已跳过 {} 个文件	Skipped {} files
 已完成 · 跳过 {} 个文件	Completed · Skipped {} files
 已取消	Canceled

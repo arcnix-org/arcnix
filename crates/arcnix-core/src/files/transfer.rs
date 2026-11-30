@@ -26,6 +26,8 @@ pub enum FileStatus {
     Queued,
     Running,
     Waiting,
+    /// The file's SSH connection was lost; reconnect attempt N is in progress.
+    Reconnecting(u32),
     Completed,
     Skipped,
     Cancelled,
@@ -46,7 +48,7 @@ pub enum ConflictAction {
     Skip,
     Cancel,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferConflict {
     pub direction: TransferDirection,
     pub source_path: String,
