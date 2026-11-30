@@ -110,6 +110,35 @@ def main():
                 expect(menu).not_to_be_visible()
 
             running()
+            # The renderer mounts the menu before the next animation frame can place it.
+            page.evaluate('''() => {
+                const observer = new MutationObserver(() => {
+                    const menu = document.querySelector('.terminal-context-menu');
+                    if (!menu || getComputedStyle(menu).visibility !== 'visible') return;
+                    const {left, top} = menu.getBoundingClientRect();
+                    window.firstVisibleTerminalMenu = [left, top];
+                    observer.disconnect();
+                });
+                observer.observe(document.body, {subtree: true, childList: true, attributes: true});
+            }''')
+            overflow = page.locator('.terminal-overflow:visible')
+            tooltip_visible = """button => {
+                const tip = getComputedStyle(button, '::after');
+                return tip.display !== 'none' && tip.visibility === 'visible' && Number(tip.opacity) > 0;
+            }"""
+            overflow.hover()
+            eventually(lambda: overflow.evaluate(tooltip_visible))
+            page.mouse.down()
+            assert not overflow.evaluate(tooltip_visible), 'Tooltip still visible on press'
+            page.mouse.up()
+            expect(menu).to_be_visible()
+            expect(menu.locator('button:enabled').first).to_be_focused()
+            box = menu.bounding_box()
+            assert page.evaluate('window.firstVisibleTerminalMenu') == [box['x'], box['y']], box
+            assert not overflow.evaluate(tooltip_visible), 'Tooltip still visible with menu open'
+            page.keyboard.press('Escape')
+            expect(menu).to_be_hidden()
+            checks.append('Pressing the title-bar button dismisses its hover tooltip and opens the menu at its final position')
             keyboard.focus()
             page.keyboard.type('checksum key-')
             cdp = page.context.new_cdp_session(page)

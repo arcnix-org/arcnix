@@ -515,6 +515,7 @@ input,textarea,select{font:inherit}input{height:36px}textarea{line-height:1.6}
   max-height: calc(var(--desktop-frame-height) - 16px);
 }
 .desktop-canvas .terminal-context-menu { --desktop-menu-min: 248px; }
+.terminal-context-menu:not([data-positioned]) { visibility: hidden; }
 :is(.file-context-menu, .file-actions-menu) > .file-menu-group { flex: none; }
 :is(.file-context-menu, .file-actions-menu) > .file-menu-group + .file-menu-group {
   border-block-start: 1px solid var(--line);
@@ -1931,6 +1932,11 @@ input,textarea,select{font:inherit}input{height:36px}textarea{line-height:1.6}
 .terminal-controls .terminal-tab-close{width:20px!important;height:20px!important;min-width:20px!important;padding:3px!important}
 .terminal-controls .terminal-status{font-size:12px;white-space:nowrap}.terminal-controls .terminal-status.running{display:none}
 .terminal-controls .icon-button{width:25px!important;height:25px!important;min-width:25px!important;padding:4px!important}
+/* Hide the tip before the menu takes hover and its CSS anchor disappears. */
+.terminal-controls .terminal-overflow:is(:active, :focus:not(:focus-visible), :not(:hover, :focus-visible))::after,
+.app-terminal:has(.terminal-context-menu) .terminal-overflow::after {
+  opacity: 0; visibility: hidden; transition: none;
+}
 .desktop-window-content:has(>.terminal-module:not(.hidden)){padding:0}.desktop-window-content>.terminal-module{border:0;border-radius:0}
 .app-terminal > .desktop-window-content {
   position: relative;

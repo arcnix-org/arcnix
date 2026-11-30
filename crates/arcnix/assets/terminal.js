@@ -271,6 +271,7 @@
         const box=menu.getBoundingClientRect();
         menu.style.left=`${Math.max(frame.left+8,Math.min(terminalMenu.x,frame.right-box.width-8))}px`;
         menu.style.top=`${Math.max(frame.top+8,Math.min(terminalMenu.y,frame.bottom-box.height-8))}px`;
+        menu.toggleAttribute('data-positioned', true);
         if(terminalMenu.focus){
             const first=menu.querySelector('.terminal-menu-action:not(:disabled)');
             if(first)first.focus({preventScroll:true});else menu.focus({preventScroll:true});
