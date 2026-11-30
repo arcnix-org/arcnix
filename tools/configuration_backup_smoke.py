@@ -1,7 +1,7 @@
 """Full local snapshots, reviewed replacement, busy guards and corrupt recovery."""
 import copy,hashlib,json,time
 from pathlib import Path
-from desktop_fixture import Peer,Desktop,expect,eventually,ROOT
+from desktop_fixture import select_app_language, Peer,Desktop,expect,eventually,ROOT
 
 out=ROOT/'artifacts/configuration-backup-ui'/str(time.time_ns());checks=[];exports=out/'exports';exports.mkdir(parents=True)
 def passed(label):checks.append(label);print(label,flush=True)
@@ -83,7 +83,7 @@ with Peer(out/'alpha',io_delay=.04) as a,Peer(out/'beta') as b:
         large=copy.deepcopy(candidate)
         for profile in large['config']['servers']:profile['initial_remote_path']='/'+'中'*10000
         large_path=exports/'large.json';large_path.write_text(json.dumps(large,ensure_ascii=False),encoding='utf-8');d=restore_dialog(app,large_path);review(d);d.get_by_role('button',name='Show configuration preview',exact=True).click();expect(d.locator('.configuration-backup-json')).to_contain_text('Preview truncated at 64 KiB');assert len(d.locator('.configuration-backup-json').text_content().encode())<66000;cancel(d)
-        app.settings('General');p.locator('.setting-theme:visible').get_by_role('radio', name='Dark', exact=True).check();p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check();p.set_viewport_size(dict(width=900,height=700))
+        app.settings('General');p.locator('.setting-theme:visible').get_by_role('radio', name='Dark', exact=True).check();select_app_language(p, '简体中文');p.set_viewport_size(dict(width=900,height=700))
         help(p,p.get_by_role('button',name='帮助：配置备份',exact=True),'可读 JSON');p.get_by_role('button',name='恢复配置…',exact=True).click();d=p.get_by_role('dialog',name='恢复配置',exact=True);d.get_by_role('textbox',name='配置备份文件',exact=True).fill(str(source));d.get_by_role('button',name='读取配置备份',exact=True).click();d.get_by_role('button',name='审核配置替换',exact=True).click()
         expect(d.locator('.configuration-backup-counts')).to_contain_text('服务器 3 · 分组 1 · 脚本 1');assert p.evaluate('document.documentElement.scrollWidth<=innerWidth');assert not d.locator('*:visible').evaluate_all("els=>els.filter(el=>!el.children.length&&el.textContent.trim()&&parseFloat(getComputedStyle(el).fontSize)<12).map(el=>el.textContent)")
         button=d.get_by_role('button',name='恢复已审核配置',exact=True);box=button.bounding_box();assert box['y']+box['height']<=700;app.screenshot('restore-chinese-dark-900.png');d.get_by_role('button',name='取消',exact=True).click()

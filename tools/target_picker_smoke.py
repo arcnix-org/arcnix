@@ -1,6 +1,6 @@
 """Owned desktop checks for scoped, searchable and reviewable task target sets."""
 import json,re,time
-from desktop_fixture import Peer,Desktop,expect,ROOT
+from desktop_fixture import select_app_language, Peer,Desktop,expect,ROOT
 
 out=ROOT/'artifacts/target-picker-ui'
 def row(d,name):
@@ -64,7 +64,7 @@ with Peer(out/'peer-a') as a,Peer(out/'peer-b') as b,Peer(out/'peer-c') as c:
         expect(d.locator('.target-choice')).to_have_count(2);expect(d.locator('.target-choice.active')).to_have_count(2);expect(d.locator('.target-group-filters').get_by_role('button',name='Capacity',exact=True)).to_have_count(0)
         group(d,'Production 生产');expect(d.locator('.target-choice')).to_have_count(1);expect(d.get_by_role('button',name='Check targets',exact=True)).to_be_disabled();d.get_by_role('button',name='Clear all selections',exact=True).click();d.get_by_role('button',name='Select visible trusted servers',exact=True).click();d.get_by_role('button',name='Review selected servers',exact=True).click();expect(d.locator('.target-choice')).to_have_count(1);expect(d.locator('.target-choice')).to_contain_text('Alpha');d.get_by_role('button',name='Cancel',exact=True).click();assert app.config.with_suffix('.tasks.json').read_text()==before
         d=run_script(app);search(d,'Alpha');row(d,'Alpha').locator('.target-choice').click();row(d,'Alpha').get_by_role('textbox',name='SSH password or key passphrase',exact=True).fill('arcnix-test');row(d,'Alpha').get_by_role('textbox',name='Administrator password (optional)',exact=True).fill('fixture-admin-secret');d.get_by_role('button',name='Cancel',exact=True).click()
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check();expect(p.locator('.page-header-title')).to_have_text('常规');p.locator('.rail-scripts').click();p.locator('.context-links').get_by_role('button',name='我的脚本',exact=True).click();p.locator('.script-row').filter(has_text='Target selection fixture').get_by_role('button',name='在服务器上运行…',exact=True).click();d=p.get_by_role('dialog',name='选择服务器运行脚本',exact=True)
+        app.settings('General');select_app_language(p, '简体中文');expect(p.locator('.page-header-title')).to_have_text('常规');p.locator('.rail-scripts').click();p.locator('.context-links').get_by_role('button',name='我的脚本',exact=True).click();p.locator('.script-row').filter(has_text='Target selection fixture').get_by_role('button',name='在服务器上运行…',exact=True).click();d=p.get_by_role('dialog',name='选择服务器运行脚本',exact=True)
         d.get_by_role('textbox',name='搜索目标服务器',exact=True).fill('生产');expect(d.locator('.target-choice')).to_have_count(2);d.get_by_role('button',name='选择当前可见的已信任服务器',exact=True).click();expect(d.get_by_role('textbox',name='SSH 密码或私钥口令',exact=True)).to_have_value('');expect(d.locator('.target-selection-summary')).to_contain_text('已选目标: 1 / 32')
         p.set_viewport_size(dict(width=900,height=700));assert p.evaluate('document.documentElement.scrollWidth <= innerWidth');app.screenshot('target-picker-chinese.png')
         assert 'fixture-admin-secret' not in app.config.read_text() and 'target_filter' not in app.config.read_text()

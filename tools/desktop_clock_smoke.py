@@ -22,8 +22,7 @@ def set_clock(peer, epoch, offset, dock, *, zone='', **preferences):
 
 def main():
     language_scope = (
-        'Changes the display language of this Arcnix desktop only. '
-        'The server manages its system language separately.'
+        'Auto follows the Arcnix app language. This setting applies only to this desktop.'
     )
     out = ROOT / 'artifacts/desktop-clock' / f'run-{time.time_ns()}'
     out.mkdir(parents=True)
@@ -108,11 +107,10 @@ def main():
             button('Date & time').click()
             format_panel = panel.locator('.desktop-date-time')
             format_choices = format_panel.get_by_role('radiogroup', name='Time format')
-            restore_format = format_panel.get_by_role('button', name='Restore default time format', exact=True)
-            def right_edge(control):
-                box = control.bounding_box()
-                return box['x'] + box['width']
-            assert abs(right_edge(format_choices) - right_edge(restore_format)) < 2
+            format_row = format_panel.locator('.desktop-settings-card .desktop-setting-row').filter(
+                has=page.get_by_role('radiogroup', name='Time format', exact=True))
+            expect(format_row.locator('.desktop-setting-label')).to_have_text('Time format')
+            expect(format_panel.get_by_role('button', name='Restore default time format')).to_have_count(0)
             preview = panel.locator('.desktop-time-preview')
             expect(preview).to_have_attribute('title', 'Server time (UTC-07:00)')
             expect(zone).to_have_text('America/Phoenix')
@@ -139,8 +137,9 @@ def main():
             expect(results.get_by_text('No matching time zones')).to_be_visible()
             picker.get_by_role('button', name='Close dialog', exact=True).click()
             expect(picker).to_have_count(0)
-            expect(panel.locator('.setting-time-format:visible').get_by_role('radio', checked=True)).to_have_accessible_name('AM / PM')
-            panel.locator('.setting-time-format:visible').get_by_role('radio', name='24-hour', exact=True).check()
+            expect(format_choices.get_by_role('radio')).to_have_count(2)
+            expect(format_choices.get_by_role('radio', checked=True)).to_have_accessible_name('AM / PM')
+            format_choices.get_by_role('radio', name='24-hour', exact=True).check()
             expect(status).to_be_hidden()
             expect(preview.locator('.desktop-panel-time')).to_have_text(re.compile(r'^15:17:[0-5]\d$'))
             expect(clock.locator('.desktop-panel-time')).to_have_text(re.compile(r'^15:17:[0-5]\d$'))
@@ -148,10 +147,11 @@ def main():
             panel.screenshot(path=str(out / 'date-and-time.png'))
             button('Dock').click()
             clock_settings = panel.locator('.dock-clock-settings')
-            expect(clock_settings.locator('.setting-time-format:visible').get_by_role('radio', checked=True)).to_have_accessible_name('24-hour')
-            clock_settings.locator('.setting-time-format:visible').get_by_role('radio', name='AM / PM', exact=True).check()
+            dock_format = clock_settings.get_by_role('radiogroup', name='Time format')
+            expect(dock_format.get_by_role('radio', name='24-hour', exact=True)).to_be_checked()
+            dock_format.get_by_role('radio', name='AM / PM', exact=True).check()
             expect(clock.locator('.desktop-panel-time')).to_have_text(re.compile(r'^3:17:[0-5]\d\s+PM$'))
-            clock_settings.locator('.setting-time-format:visible').get_by_role('radio', name='24-hour', exact=True).check()
+            dock_format.get_by_role('radio', name='24-hour', exact=True).check()
             expect(clock.locator('.desktop-panel-time')).to_have_text(re.compile(r'^15:17:[0-5]\d$'))
             date = clock_settings.get_by_role('switch', name='Date', exact=True)
             seconds = clock_settings.get_by_role('switch', name='Seconds', exact=True)
@@ -294,20 +294,28 @@ def main():
 
             button('Region & language').click()
             expect(panel.locator('.setting-file-size-units:visible')).to_be_visible()
-            expect(panel.locator('.setting-desktop-language:visible').get_by_role('radio', checked=True)).to_have_accessible_name('English')
+            expect(panel.locator('.setting-display-language:visible')).to_have_text('Auto')
             expect(panel.get_by_text(language_scope, exact=True)).to_be_visible()
-            panel.locator('.setting-desktop-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            panel.locator('.setting-display-language:visible').click()
+            page.get_by_role('option', name='简体中文', exact=True).click()
             eventually(lambda: read_desktop_settings(west_prefs).get('language') == 'SimplifiedChinese')
             expect(button('区域与语言')).to_have_attribute('aria-pressed', 'true')
-            expect(panel.get_by_text('仅影响当前 Arcnix 桌面的界面语言。服务器的系统语言独立管理。', exact=True)).to_be_visible()
+            expect(panel.get_by_text('选择“自动”会跟随 Arcnix 应用的语言。此设置仅对当前桌面生效。', exact=True)).to_be_visible()
             expect(panel.locator('.setting-file-size-units:visible')).to_be_visible()
             expect(page.locator('.workbench-tabs').get_by_role('button', name='Desktop', exact=True)).to_be_visible()
             expect(page.locator('.desktop-shortcuts').get_by_role('button', name='终端', exact=True)).to_be_visible()
             assert locale.read_text(encoding='utf-8') == system_locale
             log = (west.root / 'server-app-queries.jsonl').read_text(encoding='utf-8')
             assert '# arcnix:desktop:locale' not in log and '# arcnix:desktop:set-locale' not in log
-            panel.locator('.setting-desktop-language:visible').get_by_role('radio', name='English', exact=True).check()
+            panel.locator('.setting-display-language:visible').click()
+            page.get_by_role('option', name='English', exact=True).click()
             expect(button('Region & language')).to_have_attribute('aria-pressed', 'true')
+
+            eventually(lambda: read_desktop_settings(west_prefs).get('language') == 'English')
+            panel.get_by_role('combobox', name='Display language').click()
+            page.get_by_role('option', name='Auto', exact=True).click()
+            expect(panel.get_by_role('combobox', name='Display language')).to_have_text('Auto')
+            eventually(lambda: read_desktop_settings(west_prefs).get('language') is None)
 
             set_desktop_mode(panel, 'Dark')
             page.locator('.workbench-tabs').get_by_role('button', name='Fullscreen desktop').click()
@@ -353,7 +361,8 @@ def main():
             expect(zone).to_have_count(0)
             button('Region & language').click()
             expect(panel.get_by_text(language_scope, exact=True)).to_be_visible()
-            panel.locator('.setting-desktop-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            panel.locator('.setting-display-language:visible').click()
+            page.get_by_role('option', name='简体中文', exact=True).click()
             eventually(lambda: read_desktop_settings(east_prefs).get('language') == 'SimplifiedChinese')
             expect(button('区域与语言')).to_have_attribute('aria-pressed', 'true')
             assert json.loads(app.config.read_text(encoding='utf-8'))['config']['settings']['language'] == 'English'

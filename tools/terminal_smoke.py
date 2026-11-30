@@ -3,6 +3,7 @@ from pathlib import Path
 import json, os, socket, subprocess, sys, time, urllib.request, re, hashlib
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'artifacts/python'))
+from desktop_fixture import select_app_language
 from playwright.sync_api import sync_playwright, expect
 
 def main():
@@ -101,7 +102,7 @@ def main():
             expect(reader).to_contain_text('after-upload')
             checks.append('Terminal history/session survive module changes and an actual SFTP upload')
             page.locator('.settings-link').click()
-            page.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            select_app_language(page, '简体中文')
             expect(page.locator('.context-title')).to_have_text('设置')
             page.locator('.rail-servers').click()
             (output/'language.txt').write_text(page.locator('body').inner_text(),encoding='utf-8')
@@ -112,7 +113,7 @@ def main():
             command('echo after-language-change')
             expect(reader).to_contain_text('after-language-change')
             page.locator('.settings-link').click()
-            page.locator('.setting-language:visible').get_by_role('radio', name='English', exact=True).check()
+            select_app_language(page, 'English')
             expect(page.locator('.context-title')).to_have_text('Settings')
             page.locator('.rail-servers').click()
             page.get_by_role('button',name='Terminal',exact=True).click()

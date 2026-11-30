@@ -4,7 +4,7 @@ import re
 import time
 
 from server_apps_fixture import desktop_mode, desktop_settings_dir, read_desktop_settings
-from desktop_fixture import Desktop, Peer, ROOT, close_dialog, eventually, expect, set_desktop_mode
+from desktop_fixture import select_app_language, Desktop, Peer, ROOT, close_dialog, eventually, expect, set_desktop_mode
 
 
 def seed():
@@ -314,7 +314,7 @@ def main():
             expect(page.locator('.connection-state')).to_have_text('SSH connected')
             docker()
             app.settings('General')
-            page.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            select_app_language(page, '简体中文')
             app.servers()
             expect(page.locator('.docker-tabs')).to_contain_text('容器')
             expect(page.locator('.desktop-dock .app-settings')).to_have_accessible_name('设置')

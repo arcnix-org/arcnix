@@ -1,7 +1,7 @@
 """Private export ZIPs through real desktop SSH streams, without SFTP."""
 import base64,json,time,zipfile
 from pathlib import Path
-from desktop_fixture import Peer,Desktop,expect,eventually,ROOT
+from desktop_fixture import select_app_language, Peer,Desktop,expect,eventually,ROOT
 out=ROOT/'artifacts/export-download-ui'/str(time.time_ns());checks=[]
 payload=bytes(range(256))*4096
 def passed(message):checks.append(message);print(message,flush=True)
@@ -71,7 +71,7 @@ with Peer(out/'peer-a') as a,Peer(out/'peer-b') as b:
         for partial in local.glob('.arcnix-export-*.partial'):assert partial.parent==local;partial.unlink()
         passed('Forced client closure never creates a final ZIP or changes the server copy; a fresh authenticated session can download it again without replaying an export task')
         p.get_by_role('button',name='Back to cleanup reports',exact=True).click();ga=p.locator('.cleanup-report-group').first;ga.get_by_role('button',name='Inspect cleanup report',exact=True).click();expect(ga.locator('.residual-recovery-row')).to_have_count(1);ga.locator('.residual-recovery-row').get_by_role('button',name='Download export…',exact=True).click();d=p.get_by_role('dialog');ready(d);d.get_by_role('button',name='Cancel',exact=True).click()
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check();expect(p.locator('.page-header-title')).to_have_text('常规');p.set_viewport_size(dict(width=900,height=700));p=connect(app,False,True);d=open_export(p,zh=True);ready(d,True)
+        app.settings('General');select_app_language(p, '简体中文');expect(p.locator('.page-header-title')).to_have_text('常规');p.set_viewport_size(dict(width=900,height=700));p=connect(app,False,True);d=open_export(p,zh=True);ready(d,True)
         tip=d.get_by_role('button',name='帮助：下载导出',exact=True);tip.hover();expect(p.get_by_role('tooltip')).to_contain_text('服务器副本保留');p.keyboard.press('Escape');tip.click();expect(p.get_by_role('tooltip')).to_be_visible();p.keyboard.press('Escape');expect(p.get_by_role('tooltip')).not_to_be_visible();assert p.evaluate('document.documentElement.scrollWidth<=innerWidth');assert d.evaluate('e=>e.scrollWidth<=e.clientWidth');assert not d.evaluate("e=>[...e.querySelectorAll('*')].filter(x=>!x.children.length&&x.textContent.trim()&&x.getClientRects().length&&parseFloat(getComputedStyle(x).fontSize)>0&&parseFloat(getComputedStyle(x).fontSize)<12).map(x=>x.textContent)");app.screenshot('download-chinese-narrow.png');d.get_by_role('button',name='取消',exact=True).click()
         assert not app.config.with_suffix('.tasks.json').exists()
         for peer in [a,b]:assert json.loads((peer.root/'export-download-fixture.json').read_text())==original[peer][0] and json.loads((peer.root/'audit-storage-fixture.json').read_text())==original[peer][1]

@@ -21,7 +21,7 @@ def main():
             app.application('Settings')
             page = app.page
             settings = page.locator('.desktop-settings-page')
-            expect(settings.locator('.desktop-settings-card .section-title')).to_have_text([
+            expect(settings.locator('.desktop-settings-group .section-title')).to_have_text([
                 'Device', 'System information', 'Resource refresh interval', 'Server desktop'])
             power = settings.get_by_role('button', name='Power options', exact=True)
 

@@ -611,22 +611,20 @@ pub(crate) fn settings(ui: Ui, desktop: bool) -> impl Widget {
     let rows = state.map(matching_extensions).with_partial_eq();
     col().class("file-association-settings").fill((
         row().class("file-association-toolbar").fill((
-            col().class("file-association-filter-field").fill((
-                text()
-                    .class("field-label")
-                    .content(i18n::bind_in(desktop, "Search extensions")),
-                input()
-                    .class("file-association-filter")
-                    .name(i18n::bind_in(desktop, "Search extensions"))
-                    .value(state.map(|s| s.settings.file_association_filter.clone()))
-                    .on(value_changed, move |event| {
-                        if let Event::ValueChanged { value, .. } = event
-                            && value.len() <= 64
-                        {
-                            state.revise(|s| s.settings.file_association_filter = value);
-                        }
-                    }),
-            )),
+            text()
+                .class("field-label")
+                .content(i18n::bind_in(desktop, "Search extensions")),
+            input()
+                .class("file-association-filter")
+                .name(i18n::bind_in(desktop, "Search extensions"))
+                .value(state.map(|s| s.settings.file_association_filter.clone()))
+                .on(value_changed, move |event| {
+                    if let Event::ValueChanged { value, .. } = event
+                        && value.len() <= 64
+                    {
+                        state.revise(|s| s.settings.file_association_filter = value);
+                    }
+                }),
             text_action("Add extension", Icon::Plus).on_press(move || {
                 let extension = state.with(|s| {
                     normalize(&s.settings.file_association_filter)
@@ -902,24 +900,10 @@ pub(crate) fn settings_dialog(ui: Ui) -> impl Widget {
     when(
         state.map(|s| matches!(s.dialog, Some(Dialog::FileAssociation { .. }))),
         move || {
-            let restore = ui.clone();
             let done = ui.clone();
-            modal_with_header(
+            modal(
                 ui.clone(),
                 "File association",
-                settings::restore_button(
-                    state.with(server_desktop::visible),
-                    "Restore default app for this file type",
-                    move || {
-                        if let Some(ext) = state.with(edited_extension) {
-                            set_default(&restore, &ext, None);
-                        }
-                    },
-                )
-                .enabled(state.map(|s| {
-                    edited_extension(s)
-                        .is_some_and(|ext| explicit_default(&s.config.settings, &ext).is_some())
-                })),
                 (
                     when(
                         state.map(|s| {

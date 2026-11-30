@@ -1,7 +1,7 @@
 """Workspace package/service/command entries use durable global server tasks."""
 import json, time
 import re
-from desktop_fixture import Peer, Desktop, expect, ROOT
+from desktop_fixture import select_app_language, Peer, Desktop, expect, ROOT
 
 out = ROOT/'artifacts/workspace-tasks-ui'
 
@@ -171,7 +171,7 @@ with Peer(out/'peer-a') as a, Peer(out/'peer-b') as b:
         p.get_by_role('button',name='Commands',exact=True).click()
         p.locator('.snippet-row').filter(has_text='Hold operation').get_by_role('button',name='Run command…',exact=True).click()
         check(app,'Failed');expect(p.locator('.task-output')).to_contain_text('require a running systemd')
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        app.settings('General');select_app_language(p, '简体中文')
         expect(p.locator('.page-header-title')).to_have_text('常规')
         p.locator('.rail-servers').click()
         p.get_by_role('button',name='运维操作',exact=True).click()

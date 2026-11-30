@@ -5,7 +5,7 @@ import time
 import winreg
 from pathlib import Path
 
-from desktop_fixture import Desktop, ROOT, eventually, expect
+from desktop_fixture import select_app_language, Desktop, ROOT, eventually, expect
 
 
 def main():
@@ -47,7 +47,7 @@ def main():
         eventually(lambda: saved() == 'System')
         app.screenshot('follow-system.png')
 
-        app.page.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        select_app_language(app.page, '简体中文')
         expect(choices.get_by_role('radio', checked=True)).to_have_accessible_name('跟随系统')
         check(native)
         app.stop()

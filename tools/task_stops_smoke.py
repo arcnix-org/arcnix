@@ -1,6 +1,6 @@
 """Independent reviewed stop batches; synthetic SSH peers never run shell jobs."""
 import json,time
-from desktop_fixture import Peer,Desktop,expect,eventually,ROOT
+from desktop_fixture import select_app_language, Peer,Desktop,expect,eventually,ROOT
 
 out=ROOT/'artifacts/task-stops-ui'/str(time.time_ns());checks=[]
 def passed(text):checks.append(text);print(text,flush=True)
@@ -108,7 +108,7 @@ with Peer(out/'alpha') as a,Peer(out/'beta') as b:
         # A delayed inspection must not resurrect a dismissed review.
         (a.root/'stops-result-wrong').unlink();(a.root/'stops-inspect-slow').touch();d=review(p);d.get_by_role('button',name='Inspect selected tasks',exact=True).click();d.get_by_role('button',name='Close',exact=True).click();time.sleep(2.3);expect(p.get_by_role('dialog')).to_have_count(0)
         # Readability and help at a narrower Chinese viewport.
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check();p.set_viewport_size(dict(width=900,height=780));p.locator('.rail-tasks').click();p.get_by_role('button',name='服务器记录',exact=True).click();p.get_by_role('button',name='连接服务器记录…',exact=True).click();c=p.get_by_role('dialog',name='连接服务器记录',exact=True);c.get_by_role('textbox',name='SSH 密码或私钥口令',exact=True).first.fill('arcnix-test');c.get_by_role('button',name='读取服务器记录',exact=True).click();expect(c).not_to_be_visible();g=p.locator('.server-record-group').first;expect(row(g,'alpha-0100')).to_be_visible(timeout=20000);row(g,'alpha-0100').get_by_role('button',name='选择任务',exact=True).click();p.get_by_role('button',name='审核选中任务的停止…',exact=True).click()
+        app.settings('General');select_app_language(p, '简体中文');p.set_viewport_size(dict(width=900,height=780));p.locator('.rail-tasks').click();p.get_by_role('button',name='服务器记录',exact=True).click();p.get_by_role('button',name='连接服务器记录…',exact=True).click();c=p.get_by_role('dialog',name='连接服务器记录',exact=True);c.get_by_role('textbox',name='SSH 密码或私钥口令',exact=True).first.fill('arcnix-test');c.get_by_role('button',name='读取服务器记录',exact=True).click();expect(c).not_to_be_visible();g=p.locator('.server-record-group').first;expect(row(g,'alpha-0100')).to_be_visible(timeout=20000);row(g,'alpha-0100').get_by_role('button',name='选择任务',exact=True).click();p.get_by_role('button',name='审核选中任务的停止…',exact=True).click()
         d=p.get_by_role('dialog',name='停止服务器任务',exact=True);expect(d).to_be_visible();tip=d.get_by_role('button',name='帮助：停止服务器任务',exact=True);tip.hover();expect(p.get_by_role('tooltip')).to_contain_text('客户端关闭');tip.click();p.mouse.move(890,770);expect(p.get_by_role('tooltip')).to_be_visible()
         assert p.evaluate('document.documentElement.scrollWidth<=innerWidth')
         assert not d.locator('*:visible').evaluate_all("els=>els.filter(el=>!el.children.length&&el.textContent.trim()&&parseFloat(getComputedStyle(el).fontSize)<12).map(el=>el.textContent)")

@@ -1,6 +1,6 @@
 """Cross-client changing-operation exclusion in WebView."""
 import json, time
-from desktop_fixture import Peer, Desktop, expect, ROOT
+from desktop_fixture import select_app_language, Peer, Desktop, expect, ROOT
 
 out = ROOT/'artifacts/task-coordination-ui'
 
@@ -67,7 +67,7 @@ with Peer(out/'peer') as peer:
         expect(p.locator('.task-status')).to_have_text(['Ready'], timeout=20000)
         p.get_by_role('button', name='Execute ready targets', exact=True).click()
         expect(p.locator('.task-status')).to_have_text(['Succeeded'], timeout=20000)
-        first.settings('General'); p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        first.settings('General'); select_app_language(p, '简体中文')
         expect(p.locator('.page-header-title')).to_have_text('常规')
         p.locator('.rail-scripts').click()
         expect(p.locator('.page-header-title')).to_have_text('运维脚本')

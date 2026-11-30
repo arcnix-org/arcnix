@@ -15,6 +15,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "artifacts/python"))
+from desktop_fixture import select_app_language
 from playwright.sync_api import sync_playwright, expect
 from PIL import Image
 
@@ -165,7 +166,7 @@ def main():
             page.set_viewport_size(dict(width=1440, height=980))
             page.locator(".settings-link").click()
             page.locator(".context-sidebar").get_by_role("button", name="General", exact=True).click()
-            page.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            select_app_language(page, '简体中文')
             expect(page.locator(".context-title")).to_have_text("设置")
             page.locator(".rail-logo").click()
             expect(page.locator(".context-title")).to_have_text("设置")

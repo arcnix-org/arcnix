@@ -3,6 +3,7 @@ from pathlib import Path
 import ctypes,json,os,socket,subprocess,sys,time,urllib.request
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'artifacts/python'))
+from desktop_fixture import select_app_language
 from playwright.sync_api import sync_playwright,expect
 
 def clipboard():
@@ -188,7 +189,7 @@ def main(binary=None):
                 page.locator('.host-select').nth(1).click();page.locator('.overview-transfer').click();expect(page.locator('.connection-state')).to_have_text('SSH connected')
                 expect(right.locator('.pane-summary').first).to_contain_text('Unavailable')
                 blank(right);expect(menu.get_by_role('button',name='New file',exact=True)).to_be_disabled();expect(menu.get_by_role('button',name='New folder',exact=True)).to_be_disabled();expect(menu.get_by_role('button',name='Refresh',exact=True)).to_be_disabled();expect(menu.get_by_role('button',name='Visible columns',exact=True)).to_be_focused();page.keyboard.press('Escape');expect(menu).to_have_count(0)
-                page.locator('.settings-link').click();page.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check();expect(page.locator('.context-title')).to_have_text('设置');page.locator('.rail-servers').click();left.get_by_role('button',name='alpha.txt',exact=True).click(button='right');expect(menu.get_by_role('button',name='属性',exact=True)).to_be_visible();expect(menu.get_by_role('button',name='刷新',exact=True)).to_have_count(0);page.screenshot(path=str(out/'menu-chinese.png'));page.keyboard.press('Escape')
+                page.locator('.settings-link').click();select_app_language(page, '简体中文');expect(page.locator('.context-title')).to_have_text('设置');page.locator('.rail-servers').click();left.get_by_role('button',name='alpha.txt',exact=True).click(button='right');expect(menu.get_by_role('button',name='属性',exact=True)).to_be_visible();expect(menu.get_by_role('button',name='刷新',exact=True)).to_have_count(0);page.screenshot(path=str(out/'menu-chinese.png'));page.keyboard.press('Escape')
                 blank(left);expect(menu.get_by_role('button',name='刷新',exact=True)).to_be_visible();page.keyboard.press('Escape')
                 left.get_by_role('button',name='平铺图标',exact=True).click()
                 (local/'新建文件夹').write_bytes(b'keep')

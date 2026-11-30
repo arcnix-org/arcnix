@@ -3,7 +3,7 @@ import json
 import re
 import time
 
-from desktop_fixture import Desktop, Peer, ROOT, expect, eventually
+from desktop_fixture import select_app_language, Desktop, Peer, ROOT, expect, eventually
 from files_transfer_smoke import drop_to_local
 
 
@@ -417,7 +417,7 @@ def main():
                 page.get_by_role('button', name='Exit desktop fullscreen', exact=True).click()
             page.set_viewport_size(dict(width=1440, height=980))
             app.settings('General')
-            page.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            select_app_language(page, '简体中文')
             app.servers()
             expect(tabs.locator('.workbench-tab-select')).to_have_text(['首页', '传输文件', '桌面'])
             expect(tabs.get_by_role('button', name='全屏桌面', exact=True)).to_be_visible()

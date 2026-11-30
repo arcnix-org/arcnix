@@ -20,7 +20,7 @@ WORKSPACE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WORKSPACE / "artifacts" / "python"))
 from playwright.sync_api import sync_playwright, expect
 from ui_locale import install, tr
-from desktop_fixture import Peer, executable
+from desktop_fixture import select_app_language, Peer, executable
 install()
 
 
@@ -511,13 +511,13 @@ def main(fixture, output, package_checks):
             expect(page.get_by_role("button", name="已安装 curl", exact=True)).to_be_visible()
             assert "Connected" in page.locator(".host-row.selected .host-address").inner_text()
             page.locator(".settings-link").click()
-            page.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            select_app_language(page, '简体中文')
             expect(page.locator(".page-header-title")).to_have_text(re.compile("^常规$"))
             page.locator(".rail-servers").click()
             expect(page.locator(".connection-state")).to_have_text(re.compile(r"^SSH 已连接$"))
             expect(page.locator(".software-environment")).to_contain_text("Ubuntu 24.04 LTS")
             page.locator(".settings-link").click()
-            page.locator('.setting-language:visible').get_by_role('radio', name='English', exact=True).check()
+            select_app_language(page, 'English')
             expect(page.locator(".page-header-title")).to_have_text("General")
             page.locator(".rail-servers").click()
             expect(page.locator(".connection-state")).to_have_text("SSH 已连接")
