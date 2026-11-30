@@ -340,27 +340,28 @@ impl Bin {
 
 // SFTP has no mount enumeration request. On Linux the SFTP process's mount
 // namespace describes the paths it can actually see (including bind mounts).
-fn mounts(sftp: &Sftp) -> Result<Vec<String>> {
-    let file = match sftp.open(Path::new("/proc/self/mountinfo")) {
+fn mounts(remote: &RemoteSession, listing: bool) -> Result<Vec<String>> {
+    let mut file = match remote.sftp()?.open(Path::new("/proc/self/mountinfo")) {
         Ok(file) => file,
+        Err(e) if e.code() == ssh2::ErrorCode::SFTP(2) => return Ok(Vec::new()),
         Err(e) => {
-            let e = anyhow::Error::from(e);
-            if crate::transport_error::is_connection_error(&e) {
-                return Err(e);
+            let error = anyhow::Error::from(e);
+            if listing && !crate::transport_error::is_connection_error(&error) {
+                return Ok(Vec::new());
             }
-            return Ok(Vec::new());
+            return Err(error.context("Cannot open /proc/self/mountinfo"));
         }
     };
     let mut bytes = Vec::new();
-    if let Err(e) = file.take(2 * 1024 * 1024 + 1).read_to_end(&mut bytes) {
-        // Volume Trash is a best-effort extra. procfs files report size 0 over SFTP, and
-        // some servers answer the read with a non-standard status, so only a lost
-        // connection should fail the whole listing.
-        let e = anyhow::Error::from(e).context("Cannot read /proc/self/mountinfo");
-        if crate::transport_error::is_connection_error(&e) {
-            return Err(e);
+    if let Err(e) = (&mut file)
+        .take(2 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+    {
+        let error = crate::transport_error::stream_error(&remote.session, e);
+        if listing && !crate::transport_error::is_connection_error(&error) {
+            return Ok(Vec::new());
         }
-        return Ok(Vec::new());
+        return Err(error.context("Cannot read /proc/self/mountinfo"));
     }
     let text = String::from_utf8_lossy(&bytes);
     ensure!(
@@ -427,7 +428,7 @@ impl RemoteSession {
     ) -> Result<Vec<Item>> {
         check()?;
         let home = Bin::locate(self)?;
-        let points = mounts(self.sftp()?)?;
+        let points = mounts(self, matches!(operation, Operation::List))?;
         let volume_of = |path: &str| points.iter().find(|m| within(path, m));
         match operation {
             Operation::List => {

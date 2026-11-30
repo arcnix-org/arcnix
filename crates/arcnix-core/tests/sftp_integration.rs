@@ -1323,6 +1323,59 @@ fn fixture_root() -> Result<PathBuf> {
     )?)
 }
 
+#[test]
+#[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
+fn trash_mount_read_failures_only_degrade_listing() -> Result<()> {
+    use arcnix_core::{deletion::Target, recycle::Operation};
+    let root = fixture_root()?;
+    let session = connect()?;
+    let table = root.join("proc/self/mountinfo");
+    fs::create_dir_all(table.parent().unwrap())?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&table)?;
+    let target = |name: &str| -> Result<Target> {
+        let file = root.join(name);
+        fs::write(&file, b"sample")?;
+        Ok(Target {
+            path: format!("/{name}"),
+            directory: false,
+            symlink: false,
+            size: 6,
+            modified: Some(
+                fs::metadata(file)?
+                    .modified()?
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs(),
+            ),
+        })
+    };
+    let saved = target(&format!("saved-{}", new_id()))?;
+    session.recycle(&Operation::Move(vec![saved.clone()]), || Ok(()))?;
+    let untouched = target(&format!("untouched-{}", new_id()))?;
+    let marker = root.parent().unwrap().join("mount-read-failure");
+    fs::write(&marker, "ordinary")?;
+    let result = (|| -> Result<()> {
+        let items = session.recycle(&Operation::List, || Ok(()))?;
+        assert!(items.iter().any(|i| i.original == saved.path));
+        let error = session
+            .recycle(&Operation::Move(vec![untouched.clone()]), || Ok(()))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Cannot read /proc/self/mountinfo"));
+        assert!(root.join(untouched.path.trim_start_matches('/')).is_file());
+        fs::write(&marker, "disconnect")?;
+        let error = session.recycle(&Operation::List, || Ok(())).unwrap_err();
+        assert!(
+            arcnix_core::transport_error::is_connection_error(&error),
+            "{error:#}"
+        );
+        Ok(())
+    })();
+    fs::remove_file(marker)?;
+    result
+}
+
 /// Resume partials (`.arcnix-<destination>-<source>.part`) in `directory`.
 fn resume_partials(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
