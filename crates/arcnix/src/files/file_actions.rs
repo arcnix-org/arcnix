@@ -66,12 +66,41 @@ pub(crate) fn make_alias(ui: &Ui) {
     start(ui, FileAction::Alias, ui.state.with(selected));
 }
 
-pub(crate) fn compress(ui: &Ui) {
+fn compress(ui: &Ui, action: fn(String) -> FileAction) {
     if let Some((dir, paths)) = ui
         .state
         .with(|s| Some((current_folder(s)?.to_owned(), selected(s))))
     {
-        start(ui, FileAction::Compress(dir), paths);
+        start(ui, action(dir), paths);
+    }
+}
+
+pub(crate) fn compress_zip(ui: &Ui) {
+    compress(ui, FileAction::Compress);
+}
+
+pub(crate) fn compress_tar_gz(ui: &Ui) {
+    compress(ui, FileAction::CompressTarGz);
+}
+
+/// The selected archive, when exactly one ZIP, tar or tar.gz file is selected.
+pub(crate) fn extractable(s: &State) -> Option<String> {
+    let [item] = file_context::targets(s, true).try_into().ok()?;
+    let name = item.path.rsplit('/').next()?.to_ascii_lowercase();
+    (!item.directory
+        && !item.symlink
+        && [".zip", ".tar", ".tar.gz", ".tgz"]
+            .iter()
+            .any(|extension| name.len() > extension.len() && name.ends_with(extension)))
+    .then_some(item.path)
+}
+
+pub(crate) fn extract(ui: &Ui) {
+    if let Some((dir, path)) = ui
+        .state
+        .with(|s| Some((current_folder(s)?.to_owned(), extractable(s)?)))
+    {
+        start(ui, FileAction::Extract(dir), vec![path]);
     }
 }
 

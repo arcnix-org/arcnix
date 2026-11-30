@@ -554,7 +554,8 @@ fn edit_actions(ui: Ui, remote: bool) -> impl Widget {
                         ("复制", file_actions::copy as fn(&Ui), false),
                         ("Duplicate", file_actions::duplicate, true),
                         ("Make alias", file_actions::make_alias, true),
-                        ("Compress", file_actions::compress, true),
+                        ("Compress as ZIP", file_actions::compress_zip, true),
+                        ("Compress as tar.gz", file_actions::compress_tar_gz, true),
                     ]
                     .into_iter()
                     .map(|(label, run, writes)| {
@@ -576,6 +577,20 @@ fn edit_actions(ui: Ui, remote: bool) -> impl Widget {
                     })
                     .collect::<Vec<_>>(),
                 )
+            }
+        }),
+        when(state.map(move |s| remote && s.workspace_page.is_files()), {
+            let ui = ui.clone();
+            move || {
+                let extract = ui.clone();
+                menu_button(state, "Extract", None)
+                    .enabled(state.map(|s| {
+                        file_actions::available(s) && file_actions::extractable(s).is_some()
+                    }))
+                    .on_press(move || {
+                        close(&extract);
+                        file_actions::extract(&extract);
+                    })
             }
         }),
         when(state.map(move |s| remote && s.workspace_page.is_files()), {

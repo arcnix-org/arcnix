@@ -168,6 +168,8 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                 arcnix_core::remote::FileAction::Copy(Some(_)) => "Copy the following items as administrator.",
                                 arcnix_core::remote::FileAction::Copy(None) => "Duplicate the following items as administrator.",
                                 arcnix_core::remote::FileAction::Compress(_) => "Compress the following items as administrator.",
+                                arcnix_core::remote::FileAction::CompressTarGz(_) => "Create a tar.gz archive of the following items as administrator.",
+                                arcnix_core::remote::FileAction::Extract(_) => "Extract this archive as administrator.",
                                 _ => "Create symbolic links as administrator.",
                             },
                             Retry::Read(..) | Retry::CodeRead(..) => "You do not have permission to read this file.",
@@ -190,7 +192,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                             match s.file_elevation.as_ref().map(|p| &p.retry) {
                                 Some(Retry::Manage(retry)) => {
                                     let mut paths = retry.targets.iter().map(|t| display_path(&t.path)).collect::<Vec<_>>().join("\n");
-                                    if let arcnix_core::remote::FileAction::Copy(Some(dir)) | arcnix_core::remote::FileAction::Compress(dir) | arcnix_core::remote::FileAction::AliasIn(dir) = &retry.action {
+                                    if let arcnix_core::remote::FileAction::Copy(Some(dir)) | arcnix_core::remote::FileAction::Compress(dir) | arcnix_core::remote::FileAction::CompressTarGz(dir) | arcnix_core::remote::FileAction::Extract(dir) | arcnix_core::remote::FileAction::AliasIn(dir) = &retry.action {
                                         paths.push_str(&format!("\n{}  {}", i18n::translate_for("Destination", i18n::workspace_language(s)), display_path(dir)));
                                     }
                                     paths

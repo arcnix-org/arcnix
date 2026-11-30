@@ -22,6 +22,7 @@ jobs:
       - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - run: python3 -m py_compile tools/check_release.py tools/package_release.py
       - run: python3 tools/redis_e2e_verify.py --helper-only
+      - run: python3 tools/archive_helper_check.py
 
   format:
     name: Rustfmt
