@@ -370,12 +370,9 @@ fn finish_send(ui: &Ui) {
     }) else {
         return;
     };
-    let ready = ui.state.with(|s| {
-        s.selected.as_ref() == Some(&source)
-            && file_actions::relay_servers(s)
-                .iter()
-                .any(|(id, _)| *id == target)
-    });
+    let ready = ui
+        .state
+        .with(|s| s.selected.as_ref() == Some(&source) && file_actions::relay_server(s, &target));
     if !ready {
         ui.state.revise(|s| {
             s.dialog_error = "Both servers must stay connected. Select the items again.".into()
@@ -386,8 +383,11 @@ fn finish_send(ui: &Ui) {
         .state
         .revise(|s| queue_relay(s, &source, &paths, &target, &destination));
     match queued {
+        // The relay runs in the destination's session, where its queue row and
+        // any conflict prompt appear, so show that server.
         Ok(()) => {
             ui.close_dialog();
+            ui.activate_server(target);
             ui.schedule();
         }
         Err(error) => ui.state.revise(|s| s.dialog_error = format!("{error:#}")),

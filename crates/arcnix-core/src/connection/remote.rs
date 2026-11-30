@@ -211,6 +211,12 @@ struct TreeEntry {
     modified: Option<u64>,
 }
 
+/// A scanned remote transfer source.
+enum RemoteSource {
+    File { size: u64, modified: Option<u64> },
+    Folder(TreePlan),
+}
+
 #[derive(Default)]
 struct TreePlan {
     entries: Vec<TreeEntry>,
@@ -1094,6 +1100,47 @@ impl RemoteSession {
         })
     }
 
+    /// Inspects a remote transfer source: a regular file, or a folder whose
+    /// tree is scanned with names validated for the destination (local for a
+    /// download) and whose subfolders are rechecked after the scan.
+    pub(super) fn scan_remote_source(
+        &self,
+        root: &str,
+        for_download: bool,
+        cancel: &AtomicBool,
+    ) -> Result<RemoteSource> {
+        check_cancel(cancel)?;
+        validate_path(root)?;
+        let metadata = self
+            .sftp()?
+            .lstat(Path::new(root))
+            .context("Cannot inspect transfer source")?;
+        ensure!(!metadata.file_type().is_symlink(), "不传输符号链接");
+        ensure!(
+            metadata.is_dir() || metadata.is_file(),
+            "Transfer source must be a regular file or directory"
+        );
+        if metadata.is_file() {
+            return Ok(RemoteSource::File {
+                size: metadata.size.context("Remote file size unavailable")?,
+                modified: metadata.mtime,
+            });
+        }
+        let mut scanned = TreePlan::default();
+        self.scan_remote_tree(root, "", 0, cancel, &mut scanned, for_download)?;
+        for item in scanned.entries.iter().filter(|item| item.directory) {
+            check_cancel(cancel)?;
+            let metadata = self
+                .sftp()?
+                .lstat(Path::new(&tree_remote(root, &item.relative)))?;
+            ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "Source directory changed during transfer"
+            );
+        }
+        Ok(RemoteSource::Folder(scanned))
+    }
+
     /// Prevalidates download names and types, then prepares all destination
     /// directories, including empty ones, before returning the file manifest.
     pub fn prepare_download(
@@ -1102,35 +1149,24 @@ impl RemoteSession {
         local: &Path,
         cancel: &AtomicBool,
     ) -> Result<TransferPlan> {
-        check_cancel(cancel)?;
-        validate_path(remote)?;
-        let metadata = self
-            .sftp()?
-            .lstat(Path::new(remote))
-            .context("Cannot inspect download source")?;
-        ensure!(!metadata.file_type().is_symlink(), "不传输符号链接");
-        ensure!(
-            metadata.is_dir() || metadata.is_file(),
-            "Download source must be a regular file or directory"
-        );
-        if metadata.is_file() {
-            let size = metadata.size.context("Remote file size unavailable")?;
-            return Ok(TransferPlan {
-                files: vec![PlannedFile {
-                    relative_path: remote.rsplit('/').next().unwrap_or(remote).to_owned(),
-                    local_path: local.to_owned(),
-                    remote_path: remote.to_owned(),
-                    size,
-                    source_modified: metadata.mtime,
-                    relay: None,
-                }],
-                total_bytes: size,
-                is_directory: false,
-                merged_directory: false,
-            });
-        }
-        let mut scanned = TreePlan::default();
-        self.scan_remote(remote, "", 0, cancel, &mut scanned)?;
+        let scanned = match self.scan_remote_source(remote, true, cancel)? {
+            RemoteSource::File { size, modified } => {
+                return Ok(TransferPlan {
+                    files: vec![PlannedFile {
+                        relative_path: remote.rsplit('/').next().unwrap_or(remote).to_owned(),
+                        local_path: local.to_owned(),
+                        remote_path: remote.to_owned(),
+                        size,
+                        source_modified: modified,
+                        relay: None,
+                    }],
+                    total_bytes: size,
+                    is_directory: false,
+                    merged_directory: false,
+                });
+            }
+            RemoteSource::Folder(scanned) => scanned,
+        };
         let mut files = Vec::new();
         let mut directories = Vec::new();
         for item in &scanned.entries {
@@ -1138,11 +1174,6 @@ impl RemoteSession {
             let source = tree_remote(remote, &item.relative);
             let destination = tree_local(local, &item.relative);
             if item.directory {
-                let metadata = self.sftp()?.lstat(Path::new(&source))?;
-                ensure!(
-                    metadata.is_dir() && !metadata.file_type().is_symlink(),
-                    "Source directory changed during transfer"
-                );
                 directories.push(destination);
             } else {
                 files.push(PlannedFile {

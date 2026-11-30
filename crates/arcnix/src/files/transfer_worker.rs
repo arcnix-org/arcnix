@@ -83,6 +83,20 @@ struct ConnectFailure {
 
 /// Opens a session with `access`: the run's server, or a relay's source.
 fn connect(run: &Run, access: &Credentials) -> std::result::Result<RemoteSession, ConnectFailure> {
+    let remote = open_session(access, || run.check())?;
+    run.check().map_err(|error| ConnectFailure {
+        error,
+        retry: false,
+    })?;
+    Ok(remote)
+}
+
+/// Opens an SFTP session with `access`, calling `check` between the
+/// handshake and authentication.
+fn open_session(
+    access: &Credentials,
+    check: impl FnOnce() -> Result<()>,
+) -> std::result::Result<RemoteSession, ConnectFailure> {
     let permanent = |error| ConnectFailure {
         error,
         retry: false,
@@ -95,7 +109,7 @@ fn connect(run: &Run, access: &Credentials) -> std::result::Result<RemoteSession
                 || arcnix_core::transport_error::is_connection_error(&error),
             error,
         })?;
-    run.check().map_err(permanent)?;
+    check().map_err(permanent)?;
     let remote = pending
         .authenticate(&access.secret, &access.fingerprint)
         .map_err(|error| ConnectFailure {
@@ -107,7 +121,6 @@ fn connect(run: &Run, access: &Credentials) -> std::result::Result<RemoteSession
             "SFTP is unavailable for this connection"
         )));
     }
-    run.check().map_err(permanent)?;
     Ok(remote)
 }
 struct Credentials {
@@ -525,7 +538,12 @@ impl Pool {
                     sessions.drop_stale();
                     let task = match rx.lock().unwrap().recv_timeout(Duration::from_millis(50)) {
                         Ok(task) => task,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        // An idle thread closes its relay source session, so
+                        // pools do not hold idle connections to other servers.
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            sessions.source = None;
+                            continue;
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     let run = task.run();
@@ -704,12 +722,22 @@ impl Pool {
                                     };
                                     // A partial survives a cancel for the next attempt
                                     // unless the user asked to discard it. Partials of
-                                    // uploads and relays live on the destination.
+                                    // uploads and relays live on the destination, which
+                                    // may still be reachable after a relay lost only
+                                    // its source.
                                     if run.discarding() {
                                         if let Some((_, remote)) = &sessions.destination {
                                             let _ = remote
                                                 .discard_planned_partial(run.job.direction, file);
-                                        } else if run.job.direction == TransferDirection::Download {
+                                        } else if run.job.direction == TransferDirection::Upload {
+                                            if let Ok(remote) = open_session(&run.access, || Ok(()))
+                                            {
+                                                let _ = remote.discard_planned_partial(
+                                                    run.job.direction,
+                                                    file,
+                                                );
+                                            }
+                                        } else {
                                             let _ = RemoteSession::discard_disconnected_download(
                                                 &run.access.profile,
                                                 &run.access.fingerprint,

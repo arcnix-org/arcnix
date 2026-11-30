@@ -98,9 +98,10 @@ impl Seek for SourceReader<'_> {
 }
 
 impl RemoteSession {
-    /// Scans `source` on the `from` session and creates the destination
-    /// folders under `destination` on this server, like an upload plan. The
-    /// returned files can be copied on independent pairs of sessions.
+    /// Scans `source` on the `from` session like a download plan and creates
+    /// the destination folders under `destination` on this server like an
+    /// upload plan. The returned files can be copied on independent pairs of
+    /// sessions.
     pub fn plan_relay(
         &self,
         from: &RemoteSession,
@@ -121,47 +122,37 @@ impl RemoteSession {
         destination: &str,
         cancel: &AtomicBool,
     ) -> Result<TransferPlan> {
-        check_cancel(cancel)?;
-        validate_path(&source.path)?;
         validate_path(destination)?;
-        let metadata = from
-            .sftp()?
-            .lstat(Path::new(&source.path))
-            .context("Cannot inspect relay source")?;
-        ensure!(!metadata.file_type().is_symlink(), "不传输符号链接");
-        ensure!(
-            metadata.is_dir() || metadata.is_file(),
-            "Relay source must be a regular file or directory"
-        );
         let relayed = |path: String| {
             Some(RelaySource {
                 server_id: source.server_id.clone(),
                 path,
             })
         };
-        if metadata.is_file() {
-            let size = metadata.size.context("Remote file size unavailable")?;
-            return Ok(TransferPlan {
-                files: vec![PlannedFile {
-                    relative_path: source
-                        .path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&source.path)
-                        .to_owned(),
-                    local_path: PathBuf::new(),
-                    remote_path: destination.to_owned(),
-                    size,
-                    source_modified: metadata.mtime,
-                    relay: relayed(source.path.clone()),
-                }],
-                total_bytes: size,
-                is_directory: false,
-                merged_directory: false,
-            });
-        }
-        let mut scanned = TreePlan::default();
-        from.scan_remote_tree(&source.path, "", 0, cancel, &mut scanned, false)?;
+        // Names are checked as remote names: they are created on this server.
+        let scanned = match from.scan_remote_source(&source.path, false, cancel)? {
+            RemoteSource::File { size, modified } => {
+                return Ok(TransferPlan {
+                    files: vec![PlannedFile {
+                        relative_path: source
+                            .path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&source.path)
+                            .to_owned(),
+                        local_path: PathBuf::new(),
+                        remote_path: destination.to_owned(),
+                        size,
+                        source_modified: modified,
+                        relay: relayed(source.path.clone()),
+                    }],
+                    total_bytes: size,
+                    is_directory: false,
+                    merged_directory: false,
+                });
+            }
+            RemoteSource::Folder(scanned) => scanned,
+        };
         let mut files = Vec::new();
         let mut directories = Vec::new();
         for item in &scanned.entries {

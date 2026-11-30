@@ -47,20 +47,29 @@ pub(crate) fn copy(ui: &Ui) {
     });
 }
 
-/// Other connected servers with SFTP, which a relay can read from or write to.
+/// Whether a background session can take part in a relay: a connected
+/// server with SFTP.
+fn relay_ready(session: &ServerSession) -> bool {
+    session.connected && session.sftp_available && session.local_desktop.is_none()
+}
+
+/// Whether `id` is another connected server a relay can read from or write to.
+pub(crate) fn relay_server(s: &State, id: &str) -> bool {
+    s.selected.as_deref() != Some(id)
+        && s.parked.get(&Some(id.to_owned())).is_some_and(relay_ready)
+        && s.config.servers.iter().any(|p| p.id == id)
+}
+
+/// Other connected servers with SFTP and their names, sorted by name.
 pub(crate) fn relay_servers(s: &State) -> Vec<(String, String)> {
     let mut servers = s
         .parked
         .iter()
-        .filter(|(id, session)| {
-            id.is_some()
-                && *id != &s.selected
-                && session.connected
-                && session.sftp_available
-                && session.local_desktop.is_none()
-        })
-        .filter_map(|(id, _)| {
+        .filter_map(|(id, session)| {
             let id = id.as_ref()?;
+            if !relay_ready(session) || s.selected.as_ref() == Some(id) {
+                return None;
+            }
             let name = s.config.servers.iter().find(|p| &p.id == id)?.name.clone();
             Some((id.clone(), name))
         })
@@ -71,10 +80,7 @@ pub(crate) fn relay_servers(s: &State) -> Vec<(String, String)> {
 
 fn clipboard_ready(s: &State) -> bool {
     s.file_clipboard.as_ref().is_some_and(|clipboard| {
-        Some(&clipboard.server_id) == s.selected.as_ref()
-            || relay_servers(s)
-                .iter()
-                .any(|(id, _)| *id == clipboard.server_id)
+        Some(&clipboard.server_id) == s.selected.as_ref() || relay_server(s, &clipboard.server_id)
     })
 }
 
@@ -115,7 +121,11 @@ pub(crate) fn paste(ui: &Ui) {
 }
 
 pub(crate) fn can_send_to_server(s: &State) -> bool {
-    has_selection(s) && s.selected.is_some() && !relay_servers(s).is_empty()
+    has_selection(s)
+        && s.selected.is_some()
+        && s.parked
+            .iter()
+            .any(|(id, session)| id.is_some() && *id != s.selected && relay_ready(session))
 }
 
 /// Opens "Send to server…" for the selection.
