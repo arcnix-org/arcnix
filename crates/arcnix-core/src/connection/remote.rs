@@ -1106,7 +1106,7 @@ impl RemoteSession {
     /// Inspects a remote transfer source: a regular file, or a folder whose
     /// tree is scanned with names validated for the destination (local for a
     /// download) and whose subfolders are rechecked after the scan.
-    pub(super) fn scan_remote_source(
+    fn scan_remote_source(
         &self,
         root: &str,
         for_download: bool,
