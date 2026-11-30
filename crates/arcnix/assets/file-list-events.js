@@ -164,66 +164,23 @@
         const drop = target instanceof Element && target.closest('.files-download-drop');
         return drop && !drop.closest('[inert],.hidden,[hidden]') && drop.getClientRects().length;
     }
+    function uploadSurface(element) {
+        if (!element || favoriteDrag || fileDrag) return null;
+        const pane = validPane(element);
+        if (pane?.classList.contains('files-upload-ready')) return pane;
+        const canvas = element.closest?.('.desktop-canvas.files-upload-ready');
+        return canvas && !element.closest('.desktop-window,.desktop-shortcut,.desktop-dock-zone,.desktop-context-menu,.window-overview,[inert],[hidden],.hidden') ? canvas : null;
+    }
     function filesUploadTarget(event) {
-        const pane = validPane(event.target);
-        return !favoriteDrag && !fileDrag && pane?.classList.contains('files-upload-ready')
-            && event.dataTransfer?.types.includes('Files') ? pane : null;
+        return event.dataTransfer?.types.includes('Files') && uploadSurface(event.target);
     }
-    let staging = false;
-    async function stageUpload(pane, files) {
-        const panel = pane.closest('.remote-files');
-        const bridge = panel.querySelector('.files-upload-input');
-        const ack = panel.querySelector('.files-upload-ack');
-        const snapshot = JSON.parse(panel.querySelector('.files-favorites-state').textContent);
-        const id = ++sequence;
-        let serial = 0;
-        const transmit = event => new Promise((resolve, reject) => {
-            if (!bridge.isConnected) { reject(); return; }
-            const prefix = `${id}:${++serial}:`;
-            const observer = new MutationObserver(() => {
-                if (!ack.textContent.startsWith(prefix)) return;
-                observer.disconnect();
-                clearTimeout(timeout);
-                if (ack.textContent === prefix + '1') resolve();
-                else reject();
-            });
-            const timeout = setTimeout(() => { observer.disconnect(); reject(); }, 10000);
-            observer.observe(ack, {childList: true, subtree: true, characterData: true});
-            bridge.value = JSON.stringify({id, serial, ...event});
-            bridge.dispatchEvent(new Event('input', {bubbles: true}));
-        });
-        staging = true;
-        try {
-            await transmit({kind: 'begin', ...snapshot});
-            for (const file of files) {
-                await transmit({kind: 'file', name: file.name, size: file.size});
-                const chunkSize = 256 * 1024;
-                for (let offset = 0; offset < file.size; offset += chunkSize) {
-                    const bytes = new Uint8Array(await file.slice(offset, offset + chunkSize).arrayBuffer());
-                    let data;
-                    if (bytes.toBase64) {
-                        data = bytes.toBase64();
-                    } else {
-                        let binary = '';
-                        for (let start = 0; start < bytes.length; start += 32768) {
-                            binary += String.fromCharCode(...bytes.subarray(start, start + 32768));
-                        }
-                        data = btoa(binary);
-                    }
-                    await transmit({kind: 'chunk', data});
-                }
-                await transmit({kind: 'finish_file'});
-            }
-            await transmit({kind: 'commit'});
-        } catch {
-            if (bridge.isConnected) {
-                bridge.value = JSON.stringify({id, serial: ++serial, kind: 'abort'});
-                bridge.dispatchEvent(new Event('input', {bubbles: true}));
-            }
-        } finally {
-            staging = false;
-        }
+    function uploadDestination(surface) {
+        if (!surface) return null;
+        const state = JSON.parse(document.querySelector('.files-upload-state').textContent);
+        return {...state, desktop: surface.classList.contains('desktop-canvas')};
     }
+    // WebKit supplies the original paths to the host and the drop point in view coordinates.
+    window.arcnixUploadDestinationAt = (x, y) => uploadDestination(uploadSurface(document.elementFromPoint(x, y)));
     document.addEventListener('dragstart', event => {
         const row = event.target instanceof Element && event.target.closest('.file-row,.files-favorite-row,.files-inactive-draggable');
         if (!row) return;
@@ -289,11 +246,15 @@
         if (upload) {
             event.preventDefault();
             event.stopImmediatePropagation();
-            event.dataTransfer.dropEffect = staging ? 'none' : 'copy';
-            if (!staging) upload.setAttribute('data-file-drop-target', 'true');
+            event.dataTransfer.dropEffect = 'copy';
+            clearDropTarget();
+            upload.setAttribute('data-file-drop-target', 'true');
             return;
         }
-        if (!fileDrag) return;
+        if (!fileDrag) {
+            if (event.dataTransfer?.types.includes('Files')) clearDropTarget();
+            return;
+        }
         clearDropTarget();
         const pane = dropPane(event.target);
         event.preventDefault();
@@ -303,7 +264,7 @@
     document.addEventListener('dragleave', event => {
         if (favoriteIndicator && (!(event.relatedTarget instanceof Node) || !favoriteIndicator.contains(event.relatedTarget))) clearFavoriteIndicator();
         if (fileTarget && (!(event.relatedTarget instanceof Node) || !fileTarget.contains(event.relatedTarget))) clearFileTarget();
-        const pane = validPane(event.target);
+        const pane = event.target.closest?.('[data-file-drop-target]');
         if (pane && (!(event.relatedTarget instanceof Node) || !pane.contains(event.relatedTarget))) {
             pane.removeAttribute('data-file-drop-target');
         }
@@ -335,10 +296,17 @@
             event.preventDefault();
             event.stopImmediatePropagation();
             clearDropTarget();
-            const files = [...event.dataTransfer.items]
-                .filter(item => item.kind === 'file' && !item.webkitGetAsEntry?.()?.isDirectory)
-                .map(item => item.getAsFile()).filter(Boolean);
-            if (!staging && files.length) void stageUpload(upload, files);
+            if (window.chrome?.webview) {
+                try {
+                    // Pass native-backed top-level objects only, including directory objects.
+                    const files = Array.from(event.dataTransfer.files);
+                    if (!files.length) throw new Error('Empty drop');
+                    window.chrome.webview.postMessageWithAdditionalObjects(
+                        'glory:native:upload:' + JSON.stringify(uploadDestination(upload)), files);
+                } catch {
+                    document.querySelector('.files-upload-error')?.click();
+                }
+            }
             return;
         }
         if (!fileDrag) return;

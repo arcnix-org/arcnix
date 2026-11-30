@@ -1600,10 +1600,13 @@ pub(crate) fn desktop(ui: Ui) -> impl Widget {
             })),
             fullscreen_bar(ui.clone()),
             col()
-                .class("desktop-canvas")
+                .class(state.map(|s| if desktop_customization_ui::upload_home(s).is_some() {
+                    "desktop-canvas files-upload-ready"
+                } else { "desktop-canvas" }.to_owned()))
                 .name(i18n::desktop::bind("Desktop"))
                 .focus(FocusMode::Programmatic)
                 .fill((
+                    text().class("file-drop-hint").content(i18n::desktop::bind("松开以上传到服务器桌面。同名文件夹将合并，同名文件按冲突设置处理。")),
                     desktop_customization_ui::wallpaper(ui.clone()),
                     when(
                         state.map(|s| desktop_customization_ui::appearance(s).show_server),

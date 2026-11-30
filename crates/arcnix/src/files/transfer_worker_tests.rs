@@ -129,7 +129,7 @@ fn roundtrip_with_limit(
         Arc::new(AtomicBool::new(false)),
         Arc::default(),
         Arc::default(),
-        None,
+        Default::default(),
     );
     let mut active = HashSet::new();
     let mut completed = HashSet::new();
@@ -350,7 +350,7 @@ fn directory_file_pool_obeys_default_and_custom_limits_and_cancels_queued_files(
         cancel.clone(),
         Arc::default(),
         Arc::default(),
-        None,
+        Default::default(),
     );
     let mut prompts = Vec::new();
     loop {
@@ -406,7 +406,10 @@ fn directory_file_pool_obeys_default_and_custom_limits_and_cancels_queued_files(
         Arc::new(AtomicBool::new(false)),
         Arc::default(),
         Arc::default(),
-        Some(ConflictAction::Overwrite),
+        crate::transfer_worker::Options {
+            policy: Some(ConflictAction::Overwrite),
+            ..Default::default()
+        },
     );
     loop {
         match receive(&events)?.update {
@@ -479,7 +482,7 @@ fn dropped_connection_reconnects_and_resumes_the_file() -> Result<()> {
         Arc::new(AtomicBool::new(false)),
         Arc::default(),
         Arc::default(),
-        None,
+        Default::default(),
     );
     let mut reconnects = Vec::new();
     let mut sent = 0;
@@ -565,7 +568,7 @@ fn cancel_gated_upload(
         cancel.clone(),
         discard_flag.clone(),
         Arc::default(),
-        None,
+        Default::default(),
     );
     let deadline = Instant::now() + Duration::from_secs(15);
     while !started.exists() {
