@@ -1488,6 +1488,47 @@ fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
     assert_eq!(fs::read(server_folder.join("changed.img"))?, changed);
     assert!(resume_partials(&server_folder)?.is_empty());
 
+    // A failure other than a lost connection or a cancel removes the partial:
+    // here the source shrinks while it is being read.
+    let target = format!("{folder}/shrunk.img");
+    let shrinking = temp.join("shrinking.img");
+    fs::write(&shrinking, pattern(SIZE, 5))?;
+    let plan = session.plan_transfer(Upload, &shrinking, &target, &cancel)?;
+    let mut shrunk = false;
+    let failed = session.copy_planned_file(
+        Upload,
+        &plan.files[0],
+        &cancel,
+        &mut |_, _, actual| {
+            if actual >= STOP && !shrunk {
+                shrunk = true;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&shrinking)
+                    .and_then(|file| file.set_len(STOP + 1024 * 1024))
+                    .unwrap();
+            }
+        },
+        &mut |_| Ok(arcnix_core::transfer::ConflictAction::Overwrite),
+    );
+    let error = failed.unwrap_err();
+    assert!(!error.is::<TransferCancelled>(), "{error:#}");
+    assert!(resume_partials(&server_folder)?.is_empty());
+
+    // An explicit discard removes a partial a cancel kept.
+    let target = format!("{folder}/discarded.img");
+    let plan = session.plan_transfer(Upload, &source, &target, &cancel)?;
+    assert!(
+        attempt(&session, Upload, &plan.files[0], Some(STOP))
+            .result
+            .is_err()
+    );
+    assert_eq!(resume_partials(&server_folder)?.len(), 1);
+    session.discard_planned_partial(Upload, &plan.files[0])?;
+    assert!(resume_partials(&server_folder)?.is_empty());
+    // Discarding again (nothing left) is not an error.
+    session.discard_planned_partial(Upload, &plan.files[0])?;
+
     // Small files keep the old behaviour: no partial survives a cancel.
     let small = temp.join("small.bin");
     fs::write(&small, pattern(2 * 1024 * 1024, 3))?;

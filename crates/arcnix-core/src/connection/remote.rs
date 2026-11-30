@@ -2300,15 +2300,8 @@ impl RemoteSession {
             })
         })();
         drop(output);
-        // Keep a resumable partial after a failure unless the source has
-        // changed, since then no later attempt can continue it.
-        let keep = result.is_err()
-            && identity.is_some()
-            && fs::symlink_metadata(local).is_ok_and(|now| {
-                now.len() == metadata.len() && local_modified(&now) == local_modified(&metadata)
-            });
         // A late Skip also leaves a fully copied partial to clean up.
-        if !keep {
+        if !(identity.is_some() && resume::keep_partial(&result)) {
             let _ = self.sftp()?.unlink(Path::new(&partial));
         }
         result
@@ -2395,21 +2388,9 @@ impl RemoteSession {
         let (partial, offset, mut output) = match &identity {
             Some(identity) => self.open_download_partial(local, identity, &mut input)?,
             None => {
-                let parent = local
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let partial = parent.join(format!(".arcnix-{}.part", new_id()));
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let output = options
-                    .open(&partial)
-                    .context("Cannot create local partial file")?;
+                let partial =
+                    resume::local_parent(local).join(format!(".arcnix-{}.part", new_id()));
+                let output = resume::create_local_partial(&partial)?;
                 (partial, 0, output)
             }
         };
@@ -2464,17 +2445,7 @@ impl RemoteSession {
             })
         })();
         drop(output);
-        // Keep a resumable partial after a failure unless the source is known
-        // to have changed; an unreachable server keeps it for the next attempt.
-        let keep = result.is_err()
-            && identity.is_some()
-            && !self
-                .sftp()
-                .is_ok_and(|sftp| match sftp.lstat(Path::new(remote)) {
-                    Ok(now) => now.size != metadata.size || now.mtime != metadata.mtime,
-                    Err(error) => error.code() == ErrorCode::SFTP(2),
-                });
-        if keep {
+        if identity.is_some() && resume::keep_partial(&result) {
             return result;
         }
         let cleanup = fs::remove_file(&partial);

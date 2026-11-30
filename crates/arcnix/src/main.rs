@@ -337,6 +337,8 @@ define_state! {
         import_path: String = String::new(),
         jobs: Vec<TransferJob> = vec![],
         transfer_pauses: HashMap<String, Arc<AtomicBool>> = HashMap::new(),
+        // Set with a job's cancel when the user cancels it: discard partials.
+        transfer_discards: HashMap<String, Arc<AtomicBool>> = HashMap::new(),
         inflight_transfers: HashSet<String> = HashSet::new(),
         logs: String = String::new(),
         navigation: navigation::Page = Default::default(),
@@ -472,7 +474,7 @@ impl Ui {
     ) {
         use arcnix_core::transfer::ConflictAction;
         if decision.action == ConflictAction::Cancel {
-            self.cancel_all();
+            self.cancel_all(true);
             return;
         }
         self.state.revise(|s| match decision.scope {
@@ -762,7 +764,7 @@ impl Ui {
             .with(|s| s.dialog == Some(Dialog::TransferConflict))
             && let Some(pending) = self.state.revise(|s| s.transfer_conflict.take())
         {
-            self.cancel_all();
+            self.cancel_all(true);
             let _ = pending.reply.send(worker::ConflictDecision {
                 action: arcnix_core::transfer::ConflictAction::Cancel,
                 scope: worker::ConflictScope::ThisFile,
@@ -1074,7 +1076,7 @@ impl Ui {
                 });
                 events.player.close(events);
                 #[cfg(any(windows, target_os = "linux"))]
-                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();s.transfer_conflict=None;s.transfer_conflicts.clear();s.files_uploads.abort();for (id,c) in &s.cancels{c.store(true,Ordering::Relaxed);s.transfer_pauses.remove(id);}if s.dialog==Some(Dialog::TransferConflict){s.dialog=None;}s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
+                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();s.transfer_conflict=None;s.transfer_conflicts.clear();s.files_uploads.abort();/* Running transfers keep their own SSH sessions and reconnect; queued ones are cancelled below. */if s.dialog==Some(Dialog::TransferConflict){s.dialog=None;}s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
             Update::TransferConflict(id,info,reply)=>transfer_ui::show(events,id,info,reply),
             Update::TransferPlan(id,plan)=>state.revise(|s|transfer_details::plan(s,&id,&plan)),
             Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
@@ -1088,6 +1090,7 @@ impl Ui {
                     s.transfer_now=std::time::Instant::now();
                     if let Some(m)=s.transfer_meters.get_mut(&id){m.finish(s.transfer_now);}
                     s.transfer_pauses.remove(&id);
+                    s.transfer_discards.remove(&id);
                     let cancelled=s.cancels.remove(&id).is_some_and(|c|c.load(Ordering::Relaxed));
                     if let Some(job)=s.jobs.iter_mut().find(|j|j.id==id){job.status=finished_status(result,cancelled);let status=job.status.clone();s.files_uploads.finish(&id,&status);transfer_details::finish(s,&id,&status);}
                 });
@@ -1233,7 +1236,7 @@ impl Ui {
             if profile.connection.is_none() {
                 profile.connection = Some(self.state.with(|s| s.config.settings.connection));
             }
-            self.cancel_all();
+            self.cancel_all(false);
             self.player.close(self);
             #[cfg(any(windows, target_os = "linux"))]
             self.close_web_browser();
@@ -1292,7 +1295,7 @@ impl Ui {
             self.error("系统软件任务正在执行，请等待完成后断开连接");
             return;
         }
-        self.cancel_all();
+        self.cancel_all(false);
         self.player.close(self);
         #[cfg(any(windows, target_os = "linux"))]
         self.close_web_browser();
@@ -1367,13 +1370,19 @@ impl Ui {
         });
         self.send(Action::Disconnect);
     }
-    fn cancel_all(&self) {
+    /// `discard` is true when the user cancels: interrupted files lose their
+    /// resume partials. Connecting or disconnecting keeps them for a retry.
+    fn cancel_all(&self, discard: bool) {
         self.state.revise(|s| {
             s.transfer_now = std::time::Instant::now();
 
             s.files_uploads.abort();
             for (id, cancel) in &s.cancels {
-                cancel.store(true, Ordering::Relaxed);
+                if discard && let Some(flag) = s.transfer_discards.get(id) {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                // Release: a worker acquiring `cancel` also sees `discard`.
+                cancel.store(true, Ordering::Release);
                 s.transfer_pauses.remove(id);
                 if let Some(meter) = s.transfer_meters.get_mut(id) {
                     meter.finish(s.transfer_now);
@@ -1645,18 +1654,21 @@ impl Ui {
                 );
                 let cancel = Arc::new(AtomicBool::new(false));
                 s.cancels.insert(job.id.clone(), cancel.clone());
+                let discard = Arc::new(AtomicBool::new(false));
+                s.transfer_discards.insert(job.id.clone(), discard.clone());
                 let paused = s.transfer_pauses.entry(job.id.clone()).or_default().clone();
-                next.push((job.clone(), cancel, paused));
+                next.push((job.clone(), cancel, discard, paused));
             }
             next
         });
-        for (job, cancel, paused) in next {
+        for (job, cancel, discard, paused) in next {
             let policy = self
                 .state
                 .with(|s| transfer_ui::policy(s, &job.id, job.direction));
             self.send(Action::TransferInteractive {
                 job,
                 cancel,
+                discard,
                 paused,
                 policy,
             });

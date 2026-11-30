@@ -54,10 +54,9 @@ pub(crate) fn update(s: &mut State, id: &str, progress: FileProgress) {
         return;
     }
     file.total_bytes = file.total_bytes.max(progress.total_bytes);
-    file.transferred_bytes = file
-        .transferred_bytes
-        .max(progress.transferred_bytes)
-        .min(file.total_bytes);
+    // Events arrive in order; a restarted file or a resume that drops the
+    // partial's unverified end legitimately moves backwards.
+    file.transferred_bytes = progress.transferred_bytes.min(file.total_bytes);
     file.status = progress.status;
 }
 

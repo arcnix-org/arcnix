@@ -1,16 +1,19 @@
 //! Resumable transfer partials. A large file is staged in a hidden partial
 //! beside its destination whose name binds the destination and the frozen
-//! source identity (path, size, modification time). A failed attempt keeps the
-//! partial; the next attempt for the same source and destination drops the
-//! partial's last `DISCARD_BYTES` and continues after comparing the preceding
-//! `TAIL_BYTES` with the source, so a partial written from a different source
-//! version is never appended to.
+//! source identity (path, size, modification time). An attempt that loses its
+//! connection or is cancelled keeps the partial; other failures (a full disk,
+//! a permission error) remove it, and so does a user's explicit cancel through
+//! `discard_partial`. The next attempt for the same source and destination
+//! drops the partial's last `DISCARD_BYTES` and continues after comparing the
+//! preceding `TAIL_BYTES` with the source, so a partial written from a
+//! different source version is never appended to. Planning a transfer removes
+//! partials that older source versions left for the planned destinations.
+use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
 
 use super::*;
 
-/// Smaller files restart from zero: resuming them saves little, and skipping
-/// the directory sweep keeps many-file transfers fast.
+/// Smaller files restart from zero: resuming them saves little.
 pub(crate) const RESUME_MIN_BYTES: u64 = 8 * 1024 * 1024;
 /// Bytes compared with the source before the resume point.
 const TAIL_BYTES: u64 = 1024 * 1024;
@@ -20,9 +23,8 @@ const TAIL_BYTES: u64 = 1024 * 1024;
 const DISCARD_BYTES: u64 = 1024 * 1024;
 /// Upper bound on directory entries inspected when removing stale partials.
 const SWEEP_LIMIT: usize = 100_000;
-/// A resume partial nothing has written to for this long was abandoned
-/// (e.g. a cancelled transfer that was never started again).
-const ABANDONED_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// Length of `.arcnix-<16 hex>-`, the part of a name naming its destination.
+const PREFIX_LEN: usize = ".arcnix-".len() + 17;
 
 /// The frozen source a partial was written from.
 pub(crate) struct Identity {
@@ -48,6 +50,17 @@ impl Identity {
         })
     }
 
+    /// The identity of a planned file, if it is large enough to resume. It
+    /// equals the one the copy derives, since the copy rechecks the plan.
+    pub(crate) fn planned(direction: TransferDirection, file: &PlannedFile) -> Option<Self> {
+        let local = file.local_path.to_string_lossy();
+        let (destination, source) = match direction {
+            TransferDirection::Upload => (file.remote_path.as_str(), local.as_ref()),
+            TransferDirection::Download => (local.as_ref(), file.remote_path.as_str()),
+        };
+        Self::new(destination, source, file.size, file.source_modified)
+    }
+
     /// `.arcnix-<destination>-` names every partial for this destination.
     fn prefix(&self) -> String {
         format!(".arcnix-{}-", digest(&["destination", &self.destination]))
@@ -62,16 +75,17 @@ impl Identity {
             digest(&["source", &self.source, &size, &modified])
         )
     }
+}
 
-    /// A partial to remove before this transfer starts: another source
-    /// version's partial for the same destination, or any abandoned resume
-    /// partial in the folder. `modified` is the entry's modification time.
-    fn stale(&self, name: &str, current: &str, modified: Option<u64>, now: u64) -> bool {
-        name != current
-            && resume_partial(name)
-            && (name.starts_with(&self.prefix())
-                || modified.is_some_and(|time| now.saturating_sub(time) >= ABANDONED_SECONDS))
-    }
+/// Planned partial names in one folder, keyed by their destination prefix.
+type Planned = HashMap<String, String>;
+
+/// A partial an older source version left for a planned destination.
+fn stale(name: &str, planned: &Planned) -> bool {
+    resume_partial(name)
+        && planned
+            .get(&name[..PREFIX_LEN])
+            .is_some_and(|current| current != name)
 }
 
 /// Whether `name` has the `.arcnix-<16 hex>-<16 hex>.part` form of a resume
@@ -86,12 +100,6 @@ fn resume_partial(name: &str) -> bool {
     let hex = |part: &str| part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit());
     core.split_once('-')
         .is_some_and(|(destination, source)| hex(destination) && hex(source))
-}
-
-fn now_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.as_secs())
 }
 
 fn digest(parts: &[&str]) -> String {
@@ -165,6 +173,15 @@ impl<T: Seek> Seek for SessionIo<'_, T> {
     }
 }
 
+/// Whether a failed attempt's partial stays for the next attempt: only after
+/// a lost connection or a cancel. A full disk, a permission error or a changed
+/// source would only leave a hidden file behind, so those remove it.
+pub(crate) fn keep_partial<T>(result: &Result<T>) -> bool {
+    result.as_ref().is_err_and(|error| {
+        error.is::<TransferCancelled>() || crate::transport_error::is_connection_error(error)
+    })
+}
+
 fn remote_parent(path: &str) -> Result<&str> {
     let (parent, name) = path
         .rsplit_once('/')
@@ -180,13 +197,13 @@ fn remote_child(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
 }
 
-fn local_parent(path: &Path) -> &Path {
+pub(crate) fn local_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn create_local_partial(path: &Path) -> Result<fs::File> {
+pub(crate) fn create_local_partial(path: &Path) -> Result<fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -212,7 +229,6 @@ impl RemoteSession {
         let parent = remote_parent(remote)?;
         let name = identity.name();
         let partial = remote_child(parent, &name);
-        self.sweep_remote_partials(parent, identity, &name);
         match sftp.lstat(Path::new(&partial)) {
             Ok(stat) if stat.is_file() && stat.size.is_some_and(|size| size <= identity.size) => {
                 let length = stat.size.unwrap_or(0);
@@ -289,7 +305,6 @@ impl RemoteSession {
         let parent = local_parent(local);
         let name = identity.name();
         let partial = parent.join(&name);
-        sweep_local_partials(parent, identity, &name);
         match fs::symlink_metadata(&partial) {
             Ok(stat) if stat.is_file() && stat.len() <= identity.size => {
                 let length = stat.len();
@@ -344,15 +359,50 @@ impl RemoteSession {
         Ok((partial, 0, file))
     }
 
-    /// Removes partials another version of the source left for this
-    /// destination. Best effort: a failure only leaves a hidden file behind.
-    fn sweep_remote_partials(&self, parent: &str, identity: &Identity, current: &str) {
+    /// Removes partials older source versions left for the plan's
+    /// destinations, listing each destination folder once. Best effort: a
+    /// failure only leaves a hidden file behind.
+    pub fn sweep_stale_partials(&self, direction: TransferDirection, plan: &TransferPlan) {
+        let identities = plan
+            .files
+            .iter()
+            .filter_map(|file| Some((file, Identity::planned(direction, file)?)));
+        match direction {
+            TransferDirection::Upload => {
+                let mut folders: HashMap<&str, Planned> = HashMap::new();
+                for (file, identity) in identities {
+                    if let Ok(parent) = remote_parent(&file.remote_path) {
+                        folders
+                            .entry(parent)
+                            .or_default()
+                            .insert(identity.prefix(), identity.name());
+                    }
+                }
+                for (folder, planned) in folders {
+                    self.sweep_remote_folder(folder, &planned);
+                }
+            }
+            TransferDirection::Download => {
+                let mut folders: HashMap<&Path, Planned> = HashMap::new();
+                for (file, identity) in identities {
+                    folders
+                        .entry(local_parent(&file.local_path))
+                        .or_default()
+                        .insert(identity.prefix(), identity.name());
+                }
+                for (folder, planned) in folders {
+                    sweep_local_folder(folder, &planned);
+                }
+            }
+        }
+    }
+
+    fn sweep_remote_folder(&self, folder: &str, planned: &Planned) {
         let Ok(sftp) = self.sftp() else { return };
-        let Ok(mut directory) = sftp.opendir(Path::new(parent)) else {
+        let Ok(mut directory) = sftp.opendir(Path::new(folder)) else {
             return;
         };
-        let now = now_seconds();
-        let mut stale = Vec::new();
+        let mut found = Vec::new();
         for _ in 0..SWEEP_LIMIT {
             let Ok((name, stat)) = directory.readdir_bytes() else {
                 break;
@@ -360,37 +410,54 @@ impl RemoteSession {
             if let Ok(name) = String::from_utf8(name)
                 && stat.is_file()
                 && !stat.file_type().is_symlink()
-                && identity.stale(&name, current, stat.mtime, now)
+                && stale(&name, planned)
             {
-                stale.push(name);
+                found.push(name);
             }
         }
         drop(directory);
-        for name in stale {
-            let _ = sftp.unlink(Path::new(&remote_child(parent, &name)));
+        for name in found {
+            let _ = sftp.unlink(Path::new(&remote_child(folder, &name)));
+        }
+    }
+
+    /// Deletes the partial a planned file would resume from, after the user
+    /// explicitly cancelled it. A missing partial is not an error.
+    pub fn discard_partial(&self, direction: TransferDirection, file: &PlannedFile) -> Result<()> {
+        let Some(identity) = Identity::planned(direction, file) else {
+            return Ok(());
+        };
+        match direction {
+            TransferDirection::Upload => {
+                let partial = remote_child(remote_parent(&file.remote_path)?, &identity.name());
+                match self.sftp()?.unlink(Path::new(&partial)) {
+                    Err(error) if error.code() != ErrorCode::SFTP(2) => {
+                        Err(error).context("Cannot remove remote partial file")
+                    }
+                    _ => Ok(()),
+                }
+            }
+            TransferDirection::Download => {
+                match fs::remove_file(local_parent(&file.local_path).join(identity.name())) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        Err(error).context("Cannot remove local partial file")
+                    }
+                    _ => Ok(()),
+                }
+            }
         }
     }
 }
 
-fn sweep_local_partials(parent: &Path, identity: &Identity, current: &str) {
-    let Ok(entries) = fs::read_dir(parent) else {
+fn sweep_local_folder(folder: &Path, planned: &Planned) {
+    let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
-    let now = now_seconds();
     for entry in entries.take(SWEEP_LIMIT).flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !resume_partial(&name) || name == current {
-            continue;
-        }
-        let Ok(stat) = entry.metadata() else { continue };
-        let modified = stat
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|time| time.as_secs());
-        if stat.is_file() && identity.stale(&name, current, modified, now) {
+        if let Some(name) = entry.file_name().to_str()
+            && stale(name, planned)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -421,6 +488,7 @@ mod tests {
             name,
             identity("/home/me/disk.img", RESUME_MIN_BYTES, Some(10)).name()
         );
+        let planned = Planned::from([(base.prefix(), name.clone())]);
         for other in [
             identity("/home/me/other.img", RESUME_MIN_BYTES, Some(10)),
             identity("/home/me/disk.img", RESUME_MIN_BYTES + 1, Some(10)),
@@ -430,7 +498,7 @@ mod tests {
             let other = other.name();
             assert_ne!(name, other);
             // Same destination: an old version's partial is swept.
-            assert!(base.stale(&other, &name, Some(NOW), NOW));
+            assert!(stale(&other, &planned));
         }
         let elsewhere = Identity::new(
             "/srv/data/other.img",
@@ -440,18 +508,42 @@ mod tests {
         )
         .unwrap()
         .name();
-        // Another destination's partial is kept while it is recent...
-        assert!(!base.stale(&elsewhere, &name, Some(NOW - 60), NOW));
-        assert!(!base.stale(&elsewhere, &name, None, NOW));
-        // ...and swept once abandoned.
-        assert!(base.stale(&elsewhere, &name, Some(NOW - ABANDONED_SECONDS), NOW));
-        assert!(!base.stale(&name, &name, Some(0), NOW));
-        // Non-resume Arcnix files (random-name partials) are never swept here.
-        assert!(!base.stale(".arcnix-0123456789abcdef.part", &name, Some(0), NOW));
-        assert!(!base.stale(".arcnix-new-ABCDEFGH", &name, Some(0), NOW));
+        // Another destination's partial, possibly in use by another transfer,
+        // and the planned partial itself are kept.
+        assert!(!stale(&elsewhere, &planned));
+        assert!(!stale(&name, &planned));
+        // Non-resume Arcnix files (random-name partials) are never swept.
+        assert!(!stale(".arcnix-0123456789abcdef.part", &planned));
+        assert!(!stale(".arcnix-new-ABCDEFGH", &planned));
     }
 
-    const NOW: u64 = 2_000_000_000;
+    #[test]
+    fn planned_identities_match_the_copy_direction() {
+        let file = PlannedFile {
+            relative_path: "disk.img".into(),
+            local_path: PathBuf::from("/home/me/disk.img"),
+            remote_path: "/srv/data/disk.img".into(),
+            size: RESUME_MIN_BYTES,
+            source_modified: Some(10),
+        };
+        let upload = Identity::planned(TransferDirection::Upload, &file).unwrap();
+        assert_eq!(
+            upload.name(),
+            identity(
+                &file.local_path.to_string_lossy(),
+                RESUME_MIN_BYTES,
+                Some(10)
+            )
+            .name()
+        );
+        let download = Identity::planned(TransferDirection::Download, &file).unwrap();
+        assert_ne!(upload.name(), download.name());
+        let small = PlannedFile {
+            size: RESUME_MIN_BYTES - 1,
+            ..file
+        };
+        assert!(Identity::planned(TransferDirection::Upload, &small).is_none());
+    }
 
     #[test]
     fn recognizes_only_resume_partial_names() {

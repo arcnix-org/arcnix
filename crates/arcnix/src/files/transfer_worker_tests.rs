@@ -128,6 +128,7 @@ fn roundtrip_with_limit(
         transfer,
         Arc::new(AtomicBool::new(false)),
         Arc::default(),
+        Arc::default(),
         None,
     );
     let mut active = HashSet::new();
@@ -342,7 +343,15 @@ fn directory_file_pool_obeys_default_and_custom_limits_and_cancels_queued_files(
     let transfer = job(&profile, &source, &remote);
     let id = transfer.id.clone();
     let cancel = Arc::new(AtomicBool::new(false));
-    pool.submit(91, 30, transfer, cancel.clone(), Arc::default(), None);
+    pool.submit(
+        91,
+        30,
+        transfer,
+        cancel.clone(),
+        Arc::default(),
+        Arc::default(),
+        None,
+    );
     let mut prompts = Vec::new();
     loop {
         match receive(&events)?.update {
@@ -395,6 +404,7 @@ fn directory_file_pool_obeys_default_and_custom_limits_and_cancels_queued_files(
         31,
         fresh,
         Arc::new(AtomicBool::new(false)),
+        Arc::default(),
         Arc::default(),
         Some(ConflictAction::Overwrite),
     );
@@ -465,6 +475,7 @@ fn dropped_connection_reconnects_and_resumes_the_file() -> Result<()> {
         transfer,
         Arc::new(AtomicBool::new(false)),
         Arc::default(),
+        Arc::default(),
         None,
     );
     let mut reconnects = Vec::new();
@@ -514,6 +525,113 @@ fn dropped_connection_reconnects_and_resumes_the_file() -> Result<()> {
     ensure!(
         fs::read(server_root.join(remote.trim_start_matches('/')))? == content,
         "resumed upload differs from the source"
+    );
+    Ok(())
+}
+
+/// Starts a gated upload, cancels it once the fixture holds the first write,
+/// and returns after the job finishes.
+fn cancel_gated_upload(
+    pool: &Pool,
+    events: &async_channel::Receiver<Response>,
+    job: TransferJob,
+    gate: &Path,
+    discard: bool,
+) -> Result<()> {
+    let started = gate.with_extension("started");
+    let _ = fs::remove_file(&started);
+    fs::write(gate, b"")?;
+    let id = job.id.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let discard_flag = Arc::new(AtomicBool::new(false));
+    pool.submit(
+        93,
+        50,
+        job,
+        cancel.clone(),
+        discard_flag.clone(),
+        Arc::default(),
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !started.exists() {
+        ensure!(Instant::now() < deadline, "upload never reached the gate");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    discard_flag.store(discard, Ordering::Relaxed);
+    cancel.store(true, Ordering::Release);
+    fs::remove_file(gate)?;
+    loop {
+        let event = receive_until(events, deadline)?.context("cancel timed out")?;
+        if let Update::Finished(actual, result) = event.update {
+            ensure!(actual == id && result.is_err(), "cancelled upload finished");
+            return Ok(());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires tools/sftp_fixture.py, ARCNIX_TEST_SSH_ADDR and ARCNIX_TEST_FIXTURE"]
+fn user_cancel_discards_resume_partials_and_other_cancels_keep_them() -> Result<()> {
+    const SIZE: usize = 12 * 1024 * 1024;
+    let address: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;
+    ensure!(address.ip().is_loopback(), "fixture must be loopback");
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&fs::read(std::env::var("ARCNIX_TEST_FIXTURE")?)?)?;
+    let server_root = fs::canonicalize(fixture["root"].as_str().context("Missing fixture root")?)?;
+    // Holds the first write to a new Arcnix partial until it is removed.
+    let gate = server_root
+        .parent()
+        .context("fixture root has no parent")?
+        .join("pause-office-upload");
+    let profile = ServerProfile {
+        id: new_id(),
+        host: address.ip().to_string(),
+        port: address.port(),
+        username: "arcnix".into(),
+        ..Default::default()
+    };
+    let pending = PendingConnection::open(&profile)?;
+    let fingerprint = pending.fingerprint().to_owned();
+    let session = pending.authenticate("arcnix-test", &fingerprint)?;
+    let (send, events) = async_channel::bounded(256);
+    let mut pool = Pool::new(send, Arc::new(AtomicU64::new(93)));
+    pool.attach(
+        93,
+        profile.clone(),
+        fingerprint,
+        Zeroizing::new("arcnix-test".into()),
+    );
+    let root = Temp::new()?;
+    let source = root.0.join("large.img");
+    fs::write(&source, vec![7u8; SIZE])?;
+    let folder = format!("/pool-discard-{}", new_id());
+    session.mkdir(&folder)?;
+    let server_folder = server_root.join(folder.trim_start_matches('/'));
+    let partials = || -> Result<usize> {
+        Ok(fs::read_dir(&server_folder)?
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .count())
+    };
+    let remote = format!("{folder}/large.img");
+
+    // A cancel the user did not ask to discard (e.g. reconnecting) keeps it.
+    cancel_gated_upload(
+        &pool,
+        &events,
+        job(&profile, &source, &remote),
+        &gate,
+        false,
+    )?;
+    ensure!(partials()? == 1, "a plain cancel removed the partial");
+
+    // The user's cancel removes it.
+    let _ = fs::remove_file(&gate);
+    cancel_gated_upload(&pool, &events, job(&profile, &source, &remote), &gate, true)?;
+    ensure!(
+        partials()? == 0,
+        "the user's cancel left the partial behind"
     );
     Ok(())
 }
