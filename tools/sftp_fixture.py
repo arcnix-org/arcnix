@@ -1393,6 +1393,7 @@ class DelayedHandle(paramiko.SFTPHandle):
     delay = 0
     range_trace = None
     upload_gate = None
+    mount_read_failure = None
     # A file holding a byte offset: the first transfer stream (an upload
     # partial, or a download of a path containing "fixture-drop-once") that
     # reaches it drops the SSH connection, then the file is removed.
@@ -1416,6 +1417,10 @@ class DelayedHandle(paramiko.SFTPHandle):
             return paramiko.SFTP_FAILURE
         return paramiko.SFTPAttributes.from_stat(os.fstat(stream.fileno()))
     def read(self, offset, length):
+        if self.mount_read_failure and self.mount_read_failure.exists():
+            if self.mount_read_failure.read_text() == "disconnect":
+                self.transport.close()
+            return paramiko.SFTP_FAILURE
         if self.drop_at(offset):
             return paramiko.SFTP_FAILURE
         if self.delay: time.sleep(self.delay)
@@ -1568,6 +1573,9 @@ class Files(paramiko.SFTPServerInterface):
             mode = "r+b" if flags & os.O_RDWR else ("wb" if flags & os.O_WRONLY else "rb")
             stream = os.fdopen(fd, mode)
             handle = DelayedHandle(flags)
+            if path == "/proc/self/mountinfo":
+                handle.mount_read_failure = self.root.parent / "mount-read-failure"
+                handle.transport = self.transport
             if flags & os.O_WRONLY and Path(path).name.startswith('.arcnix-') and path.endswith('.part'):
                 handle.upload_gate = self.root.parent / 'pause-office-upload'
                 handle.transport = self.transport
