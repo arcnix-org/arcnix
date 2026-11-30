@@ -67,6 +67,10 @@ def archive_reply(server, channel, text):
     if hashlib.sha256(data).hexdigest() != digest:
         return finish(1, err=b'File request changed or is unavailable')
     request = json.loads(data)
+    if (request.get('operation') != 'manage'
+            or request.get('action', {}).get('kind') not in ('compress', 'compress_tar_gz', 'extract')
+            or request.get('archive') != helper.with_name('remote_archive.py').read_text(encoding='utf-8')):
+        return finish(1, err=b'Unexpected fixture archive request')
     mapped = lambda path: str(root) + path.rstrip('/') if path != '/' else str(root)
     for target in request['targets']:
         target['path'] = mapped(target['path'])
