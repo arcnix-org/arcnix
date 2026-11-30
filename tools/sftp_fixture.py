@@ -1330,12 +1330,31 @@ class DelayedHandle(paramiko.SFTPHandle):
     delay = 0
     range_trace = None
     upload_gate = None
+    # A file holding a byte offset: the first transfer stream (an upload
+    # partial, or a download of a path containing "fixture-drop-once") that
+    # reaches it drops the SSH connection, then the file is removed.
+    drop_marker = None
+    def drop_at(self, offset):
+        marker = self.drop_marker
+        if marker is None:
+            return False
+        try:
+            limit = int(marker.read_text())
+            if offset < limit:
+                return False
+            marker.unlink()
+        except (OSError, ValueError):
+            return False
+        self.transport.close()
+        return True
     def stat(self):
         stream = getattr(self, 'readfile', None) or getattr(self, 'writefile', None)
         if stream is None:
             return paramiko.SFTP_FAILURE
         return paramiko.SFTPAttributes.from_stat(os.fstat(stream.fileno()))
     def read(self, offset, length):
+        if self.drop_at(offset):
+            return paramiko.SFTP_FAILURE
         if self.delay: time.sleep(self.delay)
         data = super().read(offset, length)
         if self.range_trace and isinstance(data, bytes):
@@ -1343,6 +1362,8 @@ class DelayedHandle(paramiko.SFTPHandle):
                 trace.write(f'{offset} {len(data)}\n')
         return data
     def write(self, offset, data):
+        if self.drop_at(offset):
+            return paramiko.SFTP_FAILURE
         if self.upload_gate and self.upload_gate.exists():
             self.upload_gate.with_suffix('.started').touch()
             deadline = time.monotonic() + 20
@@ -1486,6 +1507,12 @@ class Files(paramiko.SFTPServerInterface):
             handle = DelayedHandle(flags)
             if flags & os.O_WRONLY and Path(path).name.startswith('.arcnix-') and path.endswith('.part'):
                 handle.upload_gate = self.root.parent / 'pause-office-upload'
+                handle.transport = self.transport
+            partial = Path(path).name.startswith('.arcnix-') and path.endswith('.part')
+            if (partial and flags & (os.O_WRONLY | os.O_RDWR)) or (
+                not flags & (os.O_WRONLY | os.O_RDWR) and 'fixture-drop-once' in path
+            ):
+                handle.drop_marker = self.root.parent / 'drop-transfer-after'
                 handle.transport = self.transport
             trace = self.root.parent / 'video-reads.txt'
             if path.lower().endswith(('.mp4', '.mkv')) and trace.exists():

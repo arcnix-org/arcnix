@@ -26,6 +26,8 @@ pub enum FileStatus {
     Queued,
     Running,
     Waiting,
+    /// The file's SSH connection was lost; reconnect attempt N is in progress.
+    Reconnecting(u32),
     Completed,
     Skipped,
     Cancelled,

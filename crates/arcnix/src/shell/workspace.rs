@@ -607,6 +607,15 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                                 {
                                                     "等待文件冲突处理".into()
                                                 }
+                                                TransferStatus::Running
+                                                    if transfer_details::reconnecting(s, &j.id)
+                                                        .is_some() =>
+                                                {
+                                                    transfer_details::reconnecting_label(
+                                                        transfer_details::reconnecting(s, &j.id)
+                                                            .unwrap_or(1),
+                                                    )
+                                                }
                                                 TransferStatus::Running if j.total_bytes == 0 => {
                                                     "正在准备传输…".into()
                                                 }

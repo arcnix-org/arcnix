@@ -28,6 +28,8 @@ mod file_admin;
 mod file_pager;
 #[path = "remote_recycle.rs"]
 mod recycle;
+#[path = "remote_resume.rs"]
+mod resume;
 pub use file_actions::{DesktopDrop, FileAction};
 pub use file_admin::{
     AdminTextRetry, ManagedFileRetry, SudoPasswordRequired, file_permission_denied,
@@ -1156,6 +1158,7 @@ impl RemoteSession {
     /// Rechecks the scanned source before using the existing conflict-aware,
     /// atomic single-file copy. The caller may use a different SSH connection
     /// for each file, while retaining one manifest and progress index.
+    /// Large files resume from the partial a failed attempt left behind.
     pub fn transfer_planned_file(
         &self,
         direction: TransferDirection,
@@ -1176,12 +1179,13 @@ impl RemoteSession {
                         && local_modified(&metadata) == file.source_modified,
                     "Source file changed after directory scan"
                 );
-                self.upload_with_conflicts_stats(
+                self.upload_file(
                     &file.local_path,
                     &file.remote_path,
                     cancel,
                     progress,
                     on_conflict,
+                    true,
                 )
             }
             TransferDirection::Download => {
@@ -1193,12 +1197,13 @@ impl RemoteSession {
                         && metadata.mtime == file.source_modified,
                     "Source file changed after directory scan"
                 );
-                self.download_with_conflicts_stats(
+                self.download_file(
                     &file.remote_path,
                     &file.local_path,
                     cancel,
                     progress,
                     on_conflict,
+                    true,
                 )
             }
         }
@@ -2172,8 +2177,22 @@ impl RemoteSession {
         local: &Path,
         remote: &str,
         cancel: &AtomicBool,
+        progress: impl FnMut(u64, u64, u64),
+        on_conflict: impl FnMut(&TransferConflict) -> Result<ConflictAction>,
+    ) -> Result<TransferSummary> {
+        self.upload_file(local, remote, cancel, progress, on_conflict, false)
+    }
+
+    /// `resumable` keeps a large file's partial after a failure and continues
+    /// it on the next attempt; see `remote_resume.rs`.
+    fn upload_file(
+        &self,
+        local: &Path,
+        remote: &str,
+        cancel: &AtomicBool,
         mut progress: impl FnMut(u64, u64, u64),
         mut on_conflict: impl FnMut(&TransferConflict) -> Result<ConflictAction>,
+        resumable: bool,
     ) -> Result<TransferSummary> {
         validate_path(remote)?;
         check_cancel(cancel)?;
@@ -2205,23 +2224,42 @@ impl RemoteSession {
             });
         }
         let mut input = fs::File::open(local).context("Cannot open upload source")?;
-        let partial = remote_partial(remote)?;
-        let mut output = self
-            .sftp()?
-            .open_mode(
-                Path::new(&partial),
-                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
-                0o600,
-                OpenType::File,
-            )
-            .context("Cannot create remote partial file")?;
+        let identity = resumable
+            .then(|| {
+                resume::Identity::new(
+                    remote,
+                    &local.to_string_lossy(),
+                    metadata.len(),
+                    local_modified(&metadata),
+                )
+            })
+            .flatten();
+        let (partial, offset, mut output) = match &identity {
+            Some(identity) => self.open_upload_partial(remote, identity, &mut input)?,
+            None => {
+                let partial = remote_partial(remote)?;
+                let output = self
+                    .sftp()?
+                    .open_mode(
+                        Path::new(&partial),
+                        OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
+                        0o600,
+                        OpenType::File,
+                    )
+                    .context("Cannot create remote partial file")?;
+                (partial, 0, output)
+            }
+        };
         let result: Result<TransferSummary> = (|| {
             copy_with_progress(
                 &mut input,
-                &mut output,
-                metadata.len(),
+                &mut resume::SessionIo {
+                    inner: &mut output,
+                    session: &self.session,
+                },
+                metadata.len() - offset,
                 cancel,
-                &mut |done, total| progress(done, total, done),
+                &mut |done, total| progress(offset + done, offset + total, done),
             )?;
             output.flush()?;
             output.close()?;
@@ -2262,8 +2300,17 @@ impl RemoteSession {
             })
         })();
         drop(output);
+        // Keep a resumable partial after a failure unless the source has
+        // changed, since then no later attempt can continue it.
+        let keep = result.is_err()
+            && identity.is_some()
+            && fs::symlink_metadata(local).is_ok_and(|now| {
+                now.len() == metadata.len() && local_modified(&now) == local_modified(&metadata)
+            });
         // A late Skip also leaves a fully copied partial to clean up.
-        let _ = self.sftp()?.unlink(Path::new(&partial));
+        if !keep {
+            let _ = self.sftp()?.unlink(Path::new(&partial));
+        }
         result
     }
     pub fn download_with_conflicts(
@@ -2288,8 +2335,22 @@ impl RemoteSession {
         remote: &str,
         local: &Path,
         cancel: &AtomicBool,
+        progress: impl FnMut(u64, u64, u64),
+        on_conflict: impl FnMut(&TransferConflict) -> Result<ConflictAction>,
+    ) -> Result<TransferSummary> {
+        self.download_file(remote, local, cancel, progress, on_conflict, false)
+    }
+
+    /// `resumable` keeps a large file's partial after a failure and continues
+    /// it on the next attempt; see `remote_resume.rs`.
+    fn download_file(
+        &self,
+        remote: &str,
+        local: &Path,
+        cancel: &AtomicBool,
         mut progress: impl FnMut(u64, u64, u64),
         mut on_conflict: impl FnMut(&TransferConflict) -> Result<ConflictAction>,
+        resumable: bool,
     ) -> Result<TransferSummary> {
         validate_path(remote)?;
         check_cancel(cancel)?;
@@ -2327,28 +2388,41 @@ impl RemoteSession {
             .sftp()?
             .open(Path::new(remote))
             .context("Cannot open remote file")?;
-        let parent = local
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let partial = parent.join(format!(".arcnix-{}.part", new_id()));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut output = options
-            .open(&partial)
-            .context("Cannot create local partial file")?;
+        let size = metadata.size.unwrap_or(0);
+        let identity = resumable
+            .then(|| resume::Identity::new(&local.to_string_lossy(), remote, size, metadata.mtime))
+            .flatten();
+        let (partial, offset, mut output) = match &identity {
+            Some(identity) => self.open_download_partial(local, identity, &mut input)?,
+            None => {
+                let parent = local
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let partial = parent.join(format!(".arcnix-{}.part", new_id()));
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let output = options
+                    .open(&partial)
+                    .context("Cannot create local partial file")?;
+                (partial, 0, output)
+            }
+        };
         let result: Result<TransferSummary> = (|| {
             copy_with_progress(
-                &mut input,
+                &mut resume::SessionIo {
+                    inner: &mut input,
+                    session: &self.session,
+                },
                 &mut output,
-                metadata.size.unwrap_or(0),
+                size - offset,
                 cancel,
-                &mut |done, total| progress(done, total, done),
+                &mut |done, total| progress(offset + done, offset + total, done),
             )?;
             output.flush()?;
             output.sync_all()?;
@@ -2390,6 +2464,19 @@ impl RemoteSession {
             })
         })();
         drop(output);
+        // Keep a resumable partial after a failure unless the source is known
+        // to have changed; an unreachable server keeps it for the next attempt.
+        let keep = result.is_err()
+            && identity.is_some()
+            && !self
+                .sftp()
+                .is_ok_and(|sftp| match sftp.lstat(Path::new(remote)) {
+                    Ok(now) => now.size != metadata.size || now.mtime != metadata.mtime,
+                    Err(error) => error.code() == ErrorCode::SFTP(2),
+                });
+        if keep {
+            return result;
+        }
         let cleanup = fs::remove_file(&partial);
         let summary = result?;
         // A replace consumes the partial, while no-overwrite publication links it.

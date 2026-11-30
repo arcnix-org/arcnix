@@ -52,6 +52,27 @@ pub(crate) fn overlap(left: &TransferJob, right: &TransferJob) -> bool {
 }
 
 const WORKERS: usize = 16;
+/// Reconnect attempts after a file's SSH connection is lost. The count starts
+/// again whenever the file made progress since the previous loss.
+const RECONNECT_ATTEMPTS: u32 = 5;
+
+/// Delay before reconnect attempt `attempt` (1-based): 2, 4, 8, 16, 30 s.
+fn reconnect_delay(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << attempt.clamp(1, 5)).min(30))
+}
+
+fn connect(run: &Run) -> Result<RemoteSession> {
+    let access = &run.access;
+    let pending = PendingConnection::open_for_known_host(&access.profile, &access.fingerprint)?;
+    run.check()?;
+    let remote = pending.authenticate(&access.secret, &access.fingerprint)?;
+    ensure!(
+        remote.sftp_available(),
+        "SFTP is unavailable for this connection"
+    );
+    run.check()?;
+    Ok(remote)
+}
 struct Credentials {
     epoch: u64,
     profile: ServerProfile,
@@ -194,6 +215,7 @@ impl Run {
         let done = done.min(total);
         let mut aggregate = self.progress.lock().unwrap();
         let meter = &mut aggregate.files[index];
+        let previous_done = meter.done;
         let done_delta = done.saturating_sub(meter.done);
         let actual_delta = actual.saturating_sub(meter.actual);
         meter.done = done;
@@ -202,7 +224,11 @@ impl Run {
         if emit_file {
             meter.emitted = Instant::now();
         }
-        aggregate.done = aggregate.done.saturating_add(done_delta);
+        // A restarted file can move backwards; keep the total equal to the sum.
+        aggregate.done = aggregate
+            .done
+            .saturating_add(done_delta)
+            .saturating_sub(previous_done.saturating_sub(done));
         aggregate.actual = aggregate.actual.saturating_add(actual_delta);
         // Send while holding this lock so concurrent callbacks cannot publish an
         // older aggregate after a newer one and make progress move backwards.
@@ -225,6 +251,35 @@ impl Run {
                 plan.total_bytes,
                 aggregate.actual,
             ));
+        }
+    }
+    /// Bytes this file has actually sent so far, across copy attempts.
+    fn actual(&self, index: usize) -> u64 {
+        self.progress.lock().unwrap().files[index].actual
+    }
+    fn done(&self, index: usize) -> u64 {
+        self.progress.lock().unwrap().files[index].done
+    }
+    /// Waits out the reconnect delay, then opens a new session. Failed
+    /// connection attempts count toward `attempt`.
+    fn reconnect(&self, index: usize, attempt: &mut u32) -> Result<RemoteSession> {
+        loop {
+            *attempt += 1;
+            self.state(index, FileStatus::Reconnecting(*attempt));
+            let until = Instant::now() + reconnect_delay(*attempt);
+            while Instant::now() < until {
+                self.check()?;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            match connect(self) {
+                Ok(remote) => return Ok(remote),
+                Err(error)
+                    if self.stop.load(Ordering::Relaxed) || *attempt >= RECONNECT_ATTEMPTS =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
         }
     }
     fn state(&self, index: usize, status: FileStatus) {
@@ -357,20 +412,7 @@ impl Pool {
                             .is_none_or(|(access, _)| !Arc::ptr_eq(access, &run.access))
                         {
                             connection = None;
-                            let access = &run.access;
-                            let pending = PendingConnection::open_for_known_host(
-                                &access.profile,
-                                &access.fingerprint,
-                            )?;
-                            run.check()?;
-                            let remote =
-                                pending.authenticate(&access.secret, &access.fingerprint)?;
-                            ensure!(
-                                remote.sftp_available(),
-                                "SFTP is unavailable for this connection"
-                            );
-                            run.check()?;
-                            connection = Some((run.access.clone(), remote));
+                            connection = Some((run.access.clone(), connect(run)?));
                         }
                         Ok(permit)
                     })();
@@ -412,23 +454,56 @@ impl Pool {
                         Task::File(run, index, reply) => {
                             run.state(index, FileStatus::Running);
                             let file = &run.plan.get().unwrap().files[index];
-                            let result = remote.copy_planned_file(
-                                run.job.direction,
-                                file,
-                                &run.stop,
-                                &mut |done, _, actual| {
-                                    run.file_progress(
-                                        index,
-                                        done,
-                                        actual,
-                                        FileStatus::Running,
-                                        false,
-                                    );
-                                    // The copy checks the stop flag before writing the next block.
-                                    let _ = run.wait_if_paused();
-                                },
-                                &mut |conflict| run.resolve(index, conflict),
-                            );
+                            let mut remote = remote;
+                            let mut attempt = 0;
+                            let mut furthest_loss = 0;
+                            let result = loop {
+                                let base = run.actual(index);
+                                let result = remote.copy_planned_file(
+                                    run.job.direction,
+                                    file,
+                                    &run.stop,
+                                    &mut |done, _, actual| {
+                                        run.file_progress(
+                                            index,
+                                            done,
+                                            base + actual,
+                                            FileStatus::Running,
+                                            false,
+                                        );
+                                        // The copy checks the stop flag before writing the next
+                                        // block.
+                                        let _ = run.wait_if_paused();
+                                    },
+                                    &mut |conflict| run.resolve(index, conflict),
+                                );
+                                let Err(error) = &result else { break result };
+                                if run.stop.load(Ordering::Relaxed)
+                                    || !arcnix_core::transport_error::is_connection_error(error)
+                                {
+                                    break result;
+                                }
+                                // Large files resume from their partial on the new session.
+                                // Only progress past the furthest loss restores attempts,
+                                // so a connection failing behind it cannot retry forever.
+                                let done = run.done(index);
+                                if done > furthest_loss {
+                                    attempt = 0;
+                                    furthest_loss = done;
+                                }
+                                if attempt >= RECONNECT_ATTEMPTS {
+                                    break result;
+                                }
+                                connection = None;
+                                match run.reconnect(index, &mut attempt) {
+                                    Ok(session) => {
+                                        connection = Some((run.access.clone(), session));
+                                        remote = &connection.as_ref().unwrap().1;
+                                        run.state(index, FileStatus::Running);
+                                    }
+                                    Err(error) => break Err(error),
+                                }
+                            };
                             match &result {
                                 Ok(summary) if summary.skipped_files > 0 => run.file_progress(
                                     index,
@@ -440,7 +515,7 @@ impl Pool {
                                 Ok(_) => run.file_progress(
                                     index,
                                     file.size,
-                                    file.size,
+                                    run.actual(index),
                                     FileStatus::Completed,
                                     true,
                                 ),

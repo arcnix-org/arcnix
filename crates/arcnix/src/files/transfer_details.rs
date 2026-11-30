@@ -75,6 +75,26 @@ pub(crate) fn waiting(s: &State, id: &str) -> bool {
             .any(|file| file.status == FileStatus::Running)
 }
 
+/// The latest reconnect attempt while no file of the job is transferring.
+pub(crate) fn reconnecting(s: &State, id: &str) -> Option<u32> {
+    let details = s.transfer_details.get(id)?;
+    if details
+        .files
+        .iter()
+        .any(|file| file.status == FileStatus::Running)
+    {
+        return None;
+    }
+    details
+        .files
+        .iter()
+        .filter_map(|file| match file.status {
+            FileStatus::Reconnecting(attempt) => Some(attempt),
+            _ => None,
+        })
+        .max()
+}
+
 pub(crate) fn finish(s: &mut State, id: &str, status: &TransferStatus) {
     let Some(details) = s.transfer_details.get_mut(id) else {
         return;
@@ -125,11 +145,16 @@ fn status_label(status: &FileStatus) -> String {
         FileStatus::Queued => "等待中".into(),
         FileStatus::Running => "正在传输".into(),
         FileStatus::Waiting => "等待文件冲突处理".into(),
+        FileStatus::Reconnecting(attempt) => reconnecting_label(*attempt),
         FileStatus::Completed => "已完成".into(),
         FileStatus::Skipped => "已跳过".into(),
         FileStatus::Cancelled => "已取消".into(),
         FileStatus::Failed(error) => format!("失败：{error}"),
     }
+}
+
+pub(crate) fn reconnecting_label(attempt: u32) -> String {
+    format!("连接中断，正在重新连接（第 {attempt} 次）")
 }
 
 pub(crate) fn toggle(ui: Ui, job: Cage<TransferJob>) -> impl Widget {

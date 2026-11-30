@@ -420,3 +420,100 @@ fn directory_file_pool_obeys_default_and_custom_limits_and_cancels_queued_files(
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires tools/sftp_fixture.py, ARCNIX_TEST_SSH_ADDR and ARCNIX_TEST_FIXTURE"]
+fn dropped_connection_reconnects_and_resumes_the_file() -> Result<()> {
+    const SIZE: usize = 12 * 1024 * 1024;
+    let address: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;
+    ensure!(address.ip().is_loopback(), "fixture must be loopback");
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&fs::read(std::env::var("ARCNIX_TEST_FIXTURE")?)?)?;
+    let server_root = fs::canonicalize(fixture["root"].as_str().context("Missing fixture root")?)?;
+    let marker = server_root
+        .parent()
+        .context("fixture root has no parent")?
+        .join("drop-transfer-after");
+    let profile = ServerProfile {
+        id: new_id(),
+        host: address.ip().to_string(),
+        port: address.port(),
+        username: "arcnix".into(),
+        ..Default::default()
+    };
+    let fingerprint = PendingConnection::open(&profile)?.fingerprint().to_owned();
+    let (send, events) = async_channel::bounded(256);
+    let mut pool = Pool::new(send, Arc::new(AtomicU64::new(92)));
+    pool.attach(
+        92,
+        profile.clone(),
+        fingerprint,
+        Zeroizing::new("arcnix-test".into()),
+    );
+    let root = Temp::new()?;
+    let source = root.0.join("large.img");
+    let content: Vec<u8> = (0..SIZE).map(|i| (i % 253) as u8).collect();
+    fs::write(&source, &content)?;
+    let remote = format!("/pool-reconnect-{}.img", new_id());
+    // The server drops the upload's connection once 4 MiB have been written.
+    fs::write(&marker, (4 * 1024 * 1024).to_string())?;
+    let transfer = job(&profile, &source, &remote);
+    let id = transfer.id.clone();
+    pool.submit(
+        92,
+        40,
+        transfer,
+        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+        None,
+    );
+    let mut reconnects = Vec::new();
+    let mut sent = 0;
+    let mut summary = None;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let event = receive_until(&events, deadline)?.context("reconnect test timed out")?;
+        match event.update {
+            Update::TransferFile(actual, progress) => {
+                ensure!(actual == id, "wrong transfer");
+                if let FileStatus::Reconnecting(attempt) = progress.status {
+                    reconnects.push(attempt);
+                }
+            }
+            Update::TransferReport(actual, report) => {
+                ensure!(actual == id, "wrong transfer report");
+                summary = Some(report);
+            }
+            Update::Finished(actual, result) => {
+                ensure!(actual == id, "wrong transfer finished");
+                result.map_err(anyhow::Error::msg)?;
+                break;
+            }
+            Update::Progress(actual, _, _, bytes) => {
+                ensure!(actual == id, "wrong transfer progress");
+                sent = bytes;
+            }
+            Update::TransferPlan(..) => {}
+            _ => bail!("unexpected reconnect event"),
+        }
+    }
+    ensure!(!marker.exists(), "the fixture never dropped the connection");
+    ensure!(
+        reconnects == [1],
+        "expected one reconnect, saw {reconnects:?}"
+    );
+    // Restarting would send the 4 MiB before the drop plus all 12 MiB again.
+    ensure!(
+        (SIZE as u64..SIZE as u64 + 2 * 1024 * 1024).contains(&sent),
+        "expected the file to resume, but {sent} bytes were sent"
+    );
+    ensure!(
+        summary.is_some_and(|report| report.transferred_files == 1),
+        "missing transfer report"
+    );
+    ensure!(
+        fs::read(server_root.join(remote.trim_start_matches('/')))? == content,
+        "resumed upload differs from the source"
+    );
+    Ok(())
+}
