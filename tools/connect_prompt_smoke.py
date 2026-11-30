@@ -32,11 +32,26 @@ def main():
                 app.workspace('Home')
                 page.locator('.overview-transfer').click()
 
+            def open_from_menu(name, command, tab):
+                row = page.locator('.host-row').filter(has=page.get_by_text(name, exact=True))
+                row.locator('.host-select').click(button='right')
+                row.get_by_role('button', name=command, exact=True).click()
+                expect(page.locator('.host-row.selected .host-name')).to_have_text(name)
+                expect(page.locator('.workbench-tab.active .workbench-tab-select')).to_have_text(tab)
+                expect(row.locator('.context-popover')).to_have_count(0)
+
             def disconnect():
                 page.get_by_role('button', name='Disconnect', exact=True).click()
                 expect(state).to_have_text('SSH disconnected')
 
-            start('Unencrypted key')
+            select('Password login')
+            expect(page.locator('.connection-controls button')).to_have_count(0)
+            cards = page.locator('.workspace-entries .workspace-entry')
+            expect(cards).to_have_count(2)
+            for prop in ('background-color', 'border-color', 'box-shadow'):
+                expect(cards.first).to_have_css(prop, cards.last.evaluate(
+                    '(el, prop) => getComputedStyle(el).getPropertyValue(prop)', prop))
+            open_from_menu('Unencrypted key', 'Connect to desktop', 'Desktop')
             expect(state).to_have_text('SSH connected')
             expect(dialog).to_have_count(0)
             select('Password login')
@@ -46,13 +61,15 @@ def main():
             expect(state).to_have_text('SSH connected')
             expect(dialog).to_have_count(0)
             disconnect()
+            expect(page.locator('.workspace-reconnect button')).to_have_text(['Connect'])
+            expect(page.locator('.connection-controls button')).to_have_count(0)
             select('Password login')
             select('Unencrypted key')
             expect(state).to_have_text('SSH disconnected')
             expect(dialog).to_have_count(0)
             print('Switching servers preserves the SSH session until explicitly disconnected.')
 
-            start('Password login')
+            open_from_menu('Password login', 'Transfer files', 'Transfer files')
             expect(dialog).to_be_visible()
             expect(dialog).to_contain_text('Password')
             dialog.get_by_role('textbox', name='Password or key passphrase', exact=True).fill('arcnix-test')

@@ -523,12 +523,12 @@ impl Ui {
         self.save();
         self.log("该服务器的文件冲突处理已恢复为全局默认设置");
     }
-    fn select_server(&self, id: String, connect_now: bool) {
+    fn activate_server(&self, id: String) -> bool {
         if self.state.with(|s| {
             s.selected.as_ref() != Some(&id)
                 && (s.system_task_running || !s.config.available_servers().any(|p| p.id == id))
         }) {
-            return;
+            return false;
         }
         if self.state.with(|s| s.selected.as_ref() != Some(&id)) {
             self.switch_session(Some(id));
@@ -537,6 +537,13 @@ impl Ui {
             navigation::change_page(s, navigation::Page::Servers, "select-server");
             dismiss_menus(s);
         });
+        true
+    }
+
+    fn select_server(&self, id: String, connect_now: bool) {
+        if !self.activate_server(id) {
+            return;
+        }
         self.desktop_enter();
         if connect_now && self.state.with(|s| !s.connection_active() && !s.connecting) {
             self.request_connect();
@@ -2148,43 +2155,21 @@ fn connection_controls(ui: Ui) -> impl Widget {
                 }
                 .to_string()
             }))),
-        sapid::button()
-            .class(state.map(|s| {
-                if s.connected || s.connecting {
-                    "button connection-button"
-                } else {
-                    "button primary connection-button"
-                }
-                .to_string()
-            }))
-            .label(i18n::bind(state.map(|s| {
-                if s.connected {
-                    "断开连接"
-                } else if s.connecting {
-                    "取消连接"
-                } else if s.local_desktop.is_none() && s.config.available_servers().next().is_none()
-                {
-                    "添加服务器"
-                } else {
-                    "Desktop"
-                }
-                .to_string()
-            })))
-            .enabled(state.map(|s| {
-                !s.system_task_running
-                    && (s.selected.is_some() || s.config.available_servers().next().is_none())
-            }))
-            .on_press(move || {
-                if state.with(|s| s.connected || s.connecting) {
-                    ui.disconnect();
-                } else if state.with(|s| {
-                    s.local_desktop.is_none() && s.config.available_servers().next().is_none()
-                }) {
-                    servers::new_server(&ui);
-                } else {
-                    ui.open_workbench(server_desktop::Tab::Desktop);
-                }
-            }),
+        when(state.map(|s| s.connected || s.connecting), move || {
+            let ui = ui.clone();
+            sapid::button()
+                .class("button connection-button")
+                .label(i18n::bind(state.map(|s| {
+                    if s.connected {
+                        "断开连接"
+                    } else {
+                        "取消连接"
+                    }
+                    .to_owned()
+                })))
+                .enabled(state.map(|s| !s.system_task_running))
+                .on_press(move || ui.disconnect())
+        }),
     ))
 }
 

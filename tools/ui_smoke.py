@@ -770,7 +770,7 @@ def main(fixture, output, package_checks):
             edit_dialog.get_by_role("textbox", name="用户名", exact=True).fill("arcnix-nosftp")
             edit_dialog.get_by_role("button", name="保存服务器", exact=True).click()
             expect(edit_dialog).to_have_count(0)
-            page.locator(".connection-button").click()
+            host_action("连接桌面")
             expect(page.locator(".connection-state")).to_have_text("SSH 已连接")
             page.get_by_role("button", name="文件管理", exact=True).click()
             expect(page.locator(".remote-slot .pane-heading .pane-summary")).to_have_text("SFTP · 不可用")

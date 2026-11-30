@@ -632,6 +632,7 @@ fn server_rows(ui: Ui, group: Option<String>) -> impl Widget {
                                 let connect = connect.clone();
                                 let reset = reset.clone();
                                 let forget = connect.clone();
+                                let workspace = connect.clone();
                                 col().class("context-popover").fill((
                                     sapid::button()
                                         .class("menu-item")
@@ -657,6 +658,30 @@ fn server_rows(ui: Ui, group: Option<String>) -> impl Widget {
                                             }
                                             connect.state.revise(|s| s.host_menu = None);
                                         }),
+                                    when(value.map(|p| p.direct_wsl().is_none()), move || {
+                                        let entry = |label, tab| {
+                                            let ui = workspace.clone();
+                                            btn(label, move || {
+                                                let profile = value.get();
+                                                if ui.activate_server(profile.id) {
+                                                    state.revise(|s| s.group = profile.group_id);
+                                                    ui.open_workbench(tab);
+                                                }
+                                            })
+                                            .class("menu-item")
+                                            .enabled(
+                                                state.map(move |s| {
+                                                    !s.system_task_running
+                                                        || s.selected.as_deref()
+                                                            == Some(&value.get().id)
+                                                }),
+                                            )
+                                        };
+                                        fragment((
+                                            entry("连接桌面", server_desktop::Tab::Desktop),
+                                            entry("传输文件", server_desktop::Tab::TransferFiles),
+                                        ))
+                                    }),
                                     when(
                                         state.map(move |s| {
                                             ssh_credentials::SUPPORTED
