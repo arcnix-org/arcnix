@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use arcnix_core::file_capabilities::FileTransfers;
-use arcnix_core::remote::{PendingConnection, RemoteSession, TransferCancelled};
+use arcnix_core::remote::{DirectCopy, PendingConnection, RemoteSession, TransferCancelled};
 use arcnix_core::transfer::{
     ConflictAction, FileProgress, FileStatus, RelaySource, TransferPlan, TransferSummary,
 };
@@ -303,6 +303,10 @@ struct Aggregate {
 pub(crate) struct Options {
     pub policy: Option<ConflictAction>,
     pub desktop_upload: bool,
+    /// For a relay: try a direct rsync copy between the servers first.
+    /// `Some(true)` replaces existing files that differ; `Some(false)` keeps
+    /// them.
+    pub direct: Option<bool>,
 }
 
 struct Run {
@@ -310,6 +314,8 @@ struct Run {
     access: Arc<Credentials>,
     /// A relay's source server.
     source: Option<Arc<Credentials>>,
+    /// See `Options::direct`.
+    direct: Option<bool>,
     serial: u64,
     job: TransferJob,
     cancel: Arc<AtomicBool>,
@@ -482,11 +488,16 @@ impl Run {
         }
     }
 }
+/// The outcome of a direct copy: `Ok(None)` when copied, `Ok(Some(reason))`
+/// when it was unavailable and the relay should run instead.
+type DirectReply = std::result::Result<Option<String>, String>;
+
 enum Task {
     Plan(
         Arc<Run>,
         mpsc::Sender<std::result::Result<TransferPlan, String>>,
     ),
+    Direct(Arc<Run>, mpsc::Sender<DirectReply>),
     File(
         Arc<Run>,
         usize,
@@ -496,7 +507,7 @@ enum Task {
 impl Task {
     fn run(&self) -> &Arc<Run> {
         match self {
-            Self::Plan(run, _) | Self::File(run, ..) => run,
+            Self::Plan(run, _) | Self::Direct(run, _) | Self::File(run, ..) => run,
         }
     }
 }
@@ -586,6 +597,9 @@ impl Pool {
                                 Task::Plan(_, reply) => {
                                     let _ = reply.send(Err(format!("{error:#}")));
                                 }
+                                Task::Direct(_, reply) => {
+                                    let _ = reply.send(Err(format!("{error:#}")));
+                                }
                                 Task::File(run, index, reply) => {
                                     let status = if run.stop.load(Ordering::Relaxed) {
                                         FileStatus::Cancelled
@@ -627,6 +641,26 @@ impl Pool {
                                 sessions.lost();
                             }
                             let _ = reply.send(result.map_err(|error| format!("{error:#}")));
+                        }
+                        Task::Direct(run, reply) => {
+                            let result = direct_copy(&run, &sessions);
+                            // A check that failed on a lost connection comes back as
+                            // unavailable; the relay that follows reconnects. An rsync
+                            // error leaves both sessions usable.
+                            if match &result {
+                                Ok(DirectCopy::Copied) => false,
+                                Ok(DirectCopy::Unavailable(_)) => true,
+                                Err(error) => {
+                                    arcnix_core::transport_error::is_connection_error(error)
+                                }
+                            } {
+                                sessions.lost();
+                            }
+                            let _ = reply.send(match result {
+                                Ok(DirectCopy::Copied) => Ok(None),
+                                Ok(DirectCopy::Unavailable(reason)) => Ok(Some(reason)),
+                                Err(error) => Err(format!("{error:#}")),
+                            });
                         }
                         Task::File(run, index, reply) => {
                             run.state(index, FileStatus::Running);
@@ -844,6 +878,7 @@ impl Pool {
         };
         let run = Arc::new(Run {
             access,
+            direct: options.direct.filter(|_| source.is_some()),
             source,
             serial,
             job,
@@ -886,7 +921,79 @@ fn enqueue(tx: &mpsc::SyncSender<Task>, mut task: Task) -> Result<()> {
         }
     }
 }
+/// Copies a relay's source straight from its server with rsync. Progress
+/// counts the bytes rsync reports, without a file list.
+fn direct_copy(run: &Run, sessions: &Sessions) -> Result<DirectCopy> {
+    let (Some(relay), Some(source), Some(access), Some(replace)) = (
+        &run.job.relay,
+        sessions.source(run),
+        &run.source,
+        run.direct,
+    ) else {
+        return Ok(DirectCopy::Unavailable("Not a relay".into()));
+    };
+    // The job copies the source's name into the destination's folder.
+    let (folder, name) = run.job.remote_path.rsplit_once('/').unwrap_or_default();
+    if relay.path.rsplit('/').next() != Some(name) {
+        return Ok(DirectCopy::Unavailable(
+            "The destination name differs from the source".into(),
+        ));
+    }
+    let folder = if folder.is_empty() { "/" } else { folder };
+    let mut emitted: Option<Instant> = None;
+    let mut copied = 0;
+    let result = sessions.destination().direct_copy(
+        source,
+        &access.profile,
+        relay,
+        folder,
+        replace,
+        &run.stop,
+        |done, total| {
+            copied = done;
+            if emitted.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+                emitted = Some(Instant::now());
+                run.send(Update::Progress(run.job.id.clone(), done, total, done));
+            }
+        },
+    );
+    // The last progress line may have been throttled away.
+    if matches!(result, Ok(DirectCopy::Copied)) {
+        run.send(Update::Progress(run.job.id.clone(), copied, copied, copied));
+    }
+    result
+}
+
+/// Runs a direct copy when the job asks for one. Returns whether it copied
+/// everything; otherwise the caller relays.
+fn try_direct(tx: &mpsc::SyncSender<Task>, run: &Arc<Run>) -> Result<bool> {
+    if run.direct.is_none() {
+        return Ok(false);
+    }
+    let (reply, answer) = mpsc::channel();
+    enqueue(tx, Task::Direct(run.clone(), reply))?;
+    let outcome = loop {
+        let _ = run.check(); // Propagate cancellation to the copy.
+        match answer.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => break result.map_err(anyhow::Error::msg)?,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Transfer workers stopped"),
+        }
+    };
+    run.check()?;
+    match outcome {
+        None => Ok(true),
+        Some(reason) => {
+            run.send(Update::TransferNotice(run.job.id.clone(), reason));
+            Ok(false)
+        }
+    }
+}
+
 fn run_job(tx: &mpsc::SyncSender<Task>, run: &Arc<Run>) -> Result<()> {
+    if try_direct(tx, run)? {
+        return Ok(());
+    }
     let (reply, answer) = mpsc::channel();
     enqueue(tx, Task::Plan(run.clone(), reply))?;
     let plan = loop {

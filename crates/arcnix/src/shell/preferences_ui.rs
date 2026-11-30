@@ -226,14 +226,55 @@ pub(crate) fn date_options(ui: &Ui) -> impl Widget + use<> {
     ))
 }
 pub(crate) fn connection(ui: Ui) -> impl Widget {
-    settings::panel_with_action(&ui,navigation::SettingsSection::Connection,"Timeout and keepalive",
-        Some("Connection changes apply on the next connection. Commands and file changes are never replayed automatically."),
-        settings::restore_local_defaults(&ui, false, "Restore connection defaults", |s, defaults| s.connection = defaults.connection), col().class("preferences-stack").fill((
-        setting_field(false, "Connection timeout", preference_select(&ui, false, "Connection timeout",
-            [5u32,15,30,60,120].map(|n| (n,format!("{n} seconds"))), |s| s.connection.timeout_seconds, |s,n| s.connection.timeout_seconds=n)),
-        setting_field(false, "SSH keepalive", preference_select(&ui, false, "SSH keepalive",
-            [0u32,15,30,60].map(|n| (n,if n==0 {"Disabled".into()} else {format!("{n} seconds")})), |s| s.connection.keepalive_seconds, |s,n| s.connection.keepalive_seconds=n)),
-    )))
+    settings::panel_with_action(
+        &ui,
+        navigation::SettingsSection::Connection,
+        "Timeout and keepalive",
+        Some(
+            "Connection changes apply on the next connection. Commands and file changes are never replayed automatically.",
+        ),
+        settings::restore_local_defaults(
+            &ui,
+            false,
+            "Restore connection defaults",
+            |s, defaults| s.connection = defaults.connection,
+        ),
+        col().class("preferences-stack").fill((
+            setting_field(
+                false,
+                "Connection timeout",
+                preference_select(
+                    &ui,
+                    false,
+                    "Connection timeout",
+                    [5u32, 15, 30, 60, 120].map(|n| (n, format!("{n} seconds"))),
+                    |s| s.connection.timeout_seconds,
+                    |s, n| s.connection.timeout_seconds = n,
+                ),
+            ),
+            setting_field(
+                false,
+                "SSH keepalive",
+                preference_select(
+                    &ui,
+                    false,
+                    "SSH keepalive",
+                    [0u32, 15, 30, 60].map(|n| {
+                        (
+                            n,
+                            if n == 0 {
+                                "Disabled".into()
+                            } else {
+                                format!("{n} seconds")
+                            },
+                        )
+                    }),
+                    |s| s.connection.keepalive_seconds,
+                    |s, n| s.connection.keepalive_seconds = n,
+                ),
+            ),
+        )),
+    )
 }
 fn policy(ui: Ui, direction: TransferDirection) -> impl Widget {
     let uploads = direction == TransferDirection::Upload;
@@ -283,11 +324,17 @@ pub(crate) fn transfers(ui: Ui) -> impl Widget {
             &ui,
             navigation::SettingsSection::Transfers,
             "Concurrent transfers",
-            Some("Choose 1–16 simultaneous files (default 5). Uploads and downloads share this limit. Lowering it lets active files finish before more start."),
+            Some(
+                "Choose 1–16 simultaneous files (default 5). Uploads and downloads share this limit. Lowering it lets active files finish before more start.",
+            ),
             settings::restore_button(false, "Restore default transfer limit", move || {
-                restore.update_preferences(|s| s.transfer_concurrency = AppSettings::default().transfer_concurrency);
+                restore.update_preferences(|s| {
+                    s.transfer_concurrency = AppSettings::default().transfer_concurrency
+                });
                 if restore.state.with(|s| s.settings.error.is_empty()) {
-                    restore.state.revise(|s| s.settings.transfer_concurrency_draft = None);
+                    restore
+                        .state
+                        .revise(|s| s.settings.transfer_concurrency_draft = None);
                     restore.schedule();
                 }
             }),
@@ -298,42 +345,73 @@ pub(crate) fn transfers(ui: Ui) -> impl Widget {
                         .class("transfer-concurrency-input")
                         .name(i18n::bind("Maximum simultaneous files"))
                         .value(ui.state.map(|s| {
-                            s.settings.transfer_concurrency_draft.clone().unwrap_or_else(|| {
-                                s.config.settings.transfer_concurrency.to_string()
-                            })
+                            s.settings
+                                .transfer_concurrency_draft
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    s.config.settings.transfer_concurrency.to_string()
+                                })
                         }))
                         .on(value_changed, move |event| {
                             if let Event::ValueChanged { value, .. } = event {
-                                edit.state.revise(|s| s.settings.transfer_concurrency_draft = Some(value));
+                                edit.state.revise(|s| {
+                                    s.settings.transfer_concurrency_draft = Some(value)
+                                });
                             }
                         }),
                     sapid::button()
                         .class("button")
                         .label(i18n::bind("Apply transfer limit"))
-                        .enabled(ui.state.map(|s| s.settings.transfer_concurrency_draft.is_some()))
+                        .enabled(
+                            ui.state
+                                .map(|s| s.settings.transfer_concurrency_draft.is_some()),
+                        )
                         .on_press(move || {
-                            let value = apply.state.with(|s| s.settings.transfer_concurrency_draft.clone().unwrap_or_default());
+                            let value = apply.state.with(|s| {
+                                s.settings
+                                    .transfer_concurrency_draft
+                                    .clone()
+                                    .unwrap_or_default()
+                            });
                             let Ok(limit) = value.trim().parse::<u8>() else {
-                                apply.state.revise(|s| s.settings.error = "Concurrent transfers must be between 1 and 16".into());
+                                apply.state.revise(|s| {
+                                    s.settings.error =
+                                        "Concurrent transfers must be between 1 and 16".into()
+                                });
                                 return;
                             };
                             apply.update_preferences(|s| s.transfer_concurrency = limit);
                             if apply.state.with(|s| s.settings.error.is_empty()) {
-                                apply.state.revise(|s| s.settings.transfer_concurrency_draft = None);
+                                apply
+                                    .state
+                                    .revise(|s| s.settings.transfer_concurrency_draft = None);
                                 apply.schedule();
                             }
                         }),
                 )),
             )),
         ),
-        settings::panel_with_action(&ui,navigation::SettingsSection::Transfers,"Existing files",
-            Some("Default behavior when a destination already exists. Server and session choices override these defaults."),
-            settings::restore_local_defaults(&ui, false, "Restore file conflict defaults", |s, defaults| {
-                s.upload_conflict = defaults.upload_conflict;
-                s.download_conflict = defaults.download_conflict;
-            }), col().class("preferences-stack").fill((
-            policy(ui.clone(),TransferDirection::Upload),policy(ui.clone(),TransferDirection::Download),
-        ))),
+        settings::panel_with_action(
+            &ui,
+            navigation::SettingsSection::Transfers,
+            "Existing files",
+            Some(
+                "Default behavior when a destination already exists. Server and session choices override these defaults.",
+            ),
+            settings::restore_local_defaults(
+                &ui,
+                false,
+                "Restore file conflict defaults",
+                |s, defaults| {
+                    s.upload_conflict = defaults.upload_conflict;
+                    s.download_conflict = defaults.download_conflict;
+                },
+            ),
+            col().class("preferences-stack").fill((
+                policy(ui.clone(), TransferDirection::Upload),
+                policy(ui.clone(), TransferDirection::Download),
+            )),
+        ),
     ))
 }
 pub(crate) fn logging(ui: Ui) -> impl Widget {
@@ -345,7 +423,9 @@ pub(crate) fn logging(ui: Ui) -> impl Widget {
             &ui,
             navigation::SettingsSection::Logging,
             "Session activity",
-            Some("Review recent connections, transfers, and other actions from this session. The activity list is cleared when you quit Arcnix."),
+            Some(
+                "Review recent connections, transfers, and other actions from this session. The activity list is cleared when you quit Arcnix.",
+            ),
             settings::restore_local_defaults(
                 &ui,
                 false,
@@ -353,7 +433,8 @@ pub(crate) fn logging(ui: Ui) -> impl Widget {
                 |s, defaults| s.logging.timestamps = defaults.logging.timestamps,
             )
             .enabled(ui.state.map(move |s| {
-                writable.get() && s.config.settings.logging.timestamps != LogSettings::default().timestamps
+                writable.get()
+                    && s.config.settings.logging.timestamps != LogSettings::default().timestamps
             })),
             col().class("preferences-stack").fill((
                 check(
@@ -361,9 +442,12 @@ pub(crate) fn logging(ui: Ui) -> impl Widget {
                     "Include the time in new entries",
                     |s| s.logging.timestamps,
                     |s, v| s.logging.timestamps = v,
-                ).enabled(ui.writable),
+                )
+                .enabled(ui.writable),
                 row().class("choice-list").fill((
-                    btn("View session activity", move || activity.navigate(navigation::Page::Notifications)),
+                    btn("View session activity", move || {
+                        activity.navigate(navigation::Page::Notifications)
+                    }),
                     sapid::button()
                         .class("button export-log")
                         .label(i18n::bind("Export session log…"))
@@ -378,14 +462,20 @@ pub(crate) fn logging(ui: Ui) -> impl Widget {
                                 }
                                 Ok(())
                             }) {
-                                Ok(()) => export.state.revise(|s| s.settings.log_export_error.clear()),
+                                Ok(()) => {
+                                    export.state.revise(|s| s.settings.log_export_error.clear())
+                                }
                                 Err(e) => export
                                     .state
                                     .revise(|s| s.settings.log_export_error = e.to_string()),
                             }
                         }),
                 )),
-                settings::feedback(&ui, |s| s.settings.log_export_error.clone(), "software-error"),
+                settings::feedback(
+                    &ui,
+                    |s| s.settings.log_export_error.clone(),
+                    "software-error",
+                ),
             )),
         ),
         log_files(ui),

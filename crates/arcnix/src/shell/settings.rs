@@ -376,7 +376,11 @@ fn language_and_theme(ui: &Ui) -> impl Widget + use<> {
         |_| true,
         Ui::change_theme,
     );
-    fn setting(title: &'static str, help: &'static str, control: impl Widget + 'static) -> impl Widget {
+    fn setting(
+        title: &'static str,
+        help: &'static str,
+        control: impl Widget + 'static,
+    ) -> impl Widget {
         row().class("preference-select-row preference-item").fill((
             row().class("preference-label-help").fill((
                 text().content(i18n::bind(title)),
@@ -390,12 +394,21 @@ fn language_and_theme(ui: &Ui) -> impl Widget + use<> {
         navigation::SettingsSection::General,
         "Language & Theme",
         None,
-        restore_local_defaults(ui, false, "Restore default language and theme", |s, defaults| {
-            s.language = defaults.language;
-            s.theme = defaults.theme;
-        }),
+        restore_local_defaults(
+            ui,
+            false,
+            "Restore default language and theme",
+            |s, defaults| {
+                s.language = defaults.language;
+                s.theme = defaults.theme;
+            },
+        ),
         col().class("preferences-stack").fill((
-            setting("Language", "Choose the language used throughout the application.", language),
+            setting(
+                "Language",
+                "Choose the language used throughout the application.",
+                language,
+            ),
             setting("Theme", "Choose a color theme.", theme),
         )),
     )

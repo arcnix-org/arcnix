@@ -807,3 +807,88 @@ fn relays_borrow_the_source_server_and_resume_after_a_drop() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires tools/sftp_fixture.py, ARCNIX_TEST_SSH_ADDR and ARCNIX_TEST_FIXTURE"]
+fn unavailable_direct_copies_fall_back_to_the_relay() -> Result<()> {
+    let address: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;
+    ensure!(address.ip().is_loopback(), "fixture must be loopback");
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&fs::read(std::env::var("ARCNIX_TEST_FIXTURE")?)?)?;
+    let server_root = fs::canonicalize(fixture["root"].as_str().context("Missing fixture root")?)?;
+    let profile = || ServerProfile {
+        id: new_id(),
+        host: address.ip().to_string(),
+        port: address.port(),
+        username: "arcnix".into(),
+        ..Default::default()
+    };
+    let (source, destination) = (profile(), profile());
+    let fingerprint = PendingConnection::open(&source)?.fingerprint().to_owned();
+    let limiter = Arc::new(crate::transfer_worker::Limiter::default());
+    let (source_send, _source_events) = async_channel::bounded(256);
+    let mut source_pool =
+        Pool::with_limiter(source_send, Arc::new(AtomicU64::new(95)), limiter.clone());
+    source_pool.attach(
+        95,
+        source.clone(),
+        fingerprint.clone(),
+        Zeroizing::new("arcnix-test".into()),
+    );
+    let (send, events) = async_channel::bounded(256);
+    let mut pool = Pool::with_limiter(send, Arc::new(AtomicU64::new(96)), limiter);
+    pool.attach(
+        96,
+        destination.clone(),
+        fingerprint,
+        Zeroizing::new("arcnix-test".into()),
+    );
+    let file = format!("/direct-source-{}.txt", new_id());
+    fs::write(server_root.join(file.trim_start_matches('/')), b"relayed")?;
+    let target = format!("/direct-copy-{}.txt", new_id());
+    let transfer = relay_job(&destination, &source, &file, &target);
+    let id = transfer.id.clone();
+    // The fixture runs no shell commands, so the direct copy's checks fail.
+    pool.submit(
+        96,
+        60,
+        transfer,
+        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+        Arc::default(),
+        crate::transfer_worker::Options {
+            direct: Some(false),
+            ..Default::default()
+        },
+    );
+    let mut notices = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let event = receive_until(&events, deadline)?.context("fallback test timed out")?;
+        match event.update {
+            Update::TransferNotice(actual, message) => {
+                ensure!(actual == id, "wrong transfer notice");
+                ensure!(notices.is_empty(), "the relay must start after one notice");
+                notices.push(message);
+            }
+            Update::Finished(actual, result) => {
+                ensure!(actual == id, "wrong transfer finished");
+                result.map_err(anyhow::Error::msg)?;
+                break;
+            }
+            Update::TransferPlan(..)
+            | Update::TransferFile(..)
+            | Update::Progress(..)
+            | Update::TransferReport(..) => {
+                ensure!(!notices.is_empty(), "the relay ran before the direct copy");
+            }
+            _ => bail!("unexpected fallback event"),
+        }
+    }
+    ensure!(notices.len() == 1, "expected one fallback notice");
+    ensure!(
+        fs::read(server_root.join(target.trim_start_matches('/')))? == b"relayed",
+        "the fallback relay did not copy the file"
+    );
+    Ok(())
+}

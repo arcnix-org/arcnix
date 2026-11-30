@@ -306,6 +306,7 @@ fn queue_relay(
     paths: &[String],
     target: &str,
     directory: &str,
+    direct: Option<bool>,
 ) -> Result<()> {
     ensure!(source != target, "Choose a different server");
     ensure!(
@@ -337,6 +338,10 @@ fn queue_relay(
             }),
         });
     }
+    if let Some(replace) = direct {
+        s.direct_copies
+            .extend(jobs.iter().map(|job| (job.id.clone(), replace)));
+    }
     enqueue_transfers(s, jobs);
     Ok(())
 }
@@ -346,7 +351,7 @@ fn queue_relay(
 pub(crate) fn relay(ui: &Ui, source: &str, paths: &[String], target: &str, directory: &str) {
     match ui
         .state
-        .revise(|s| queue_relay(s, source, paths, target, directory))
+        .revise(|s| queue_relay(s, source, paths, target, directory, None))
     {
         Ok(()) => ui.schedule(),
         Err(error) => ui.error(format!("无法复制到其他服务器：{error:#}")),
@@ -354,17 +359,20 @@ pub(crate) fn relay(ui: &Ui, source: &str, paths: &[String], target: &str, direc
 }
 
 fn finish_send(ui: &Ui) {
-    let Some((source, paths, target, destination)) = ui.state.with(|s| match &s.dialog {
+    let Some((source, paths, target, destination, direct)) = ui.state.with(|s| match &s.dialog {
         Some(Dialog::SendToServer {
             source,
             paths,
             target,
             destination,
+            direct,
+            replace,
         }) => Some((
             source.clone(),
             paths.clone(),
             target.clone(),
             destination.trim().to_owned(),
+            direct.then_some(*replace),
         )),
         _ => None,
     }) else {
@@ -381,7 +389,7 @@ fn finish_send(ui: &Ui) {
     }
     let queued = ui
         .state
-        .revise(|s| queue_relay(s, &source, &paths, &target, &destination));
+        .revise(|s| queue_relay(s, &source, &paths, &target, &destination, direct));
     match queued {
         // The relay runs in the destination's session, where its queue row and
         // any conflict prompt appear, so show that server.
@@ -483,6 +491,7 @@ pub(crate) fn send_dialog(ui: Ui) -> impl Widget {
                             })
                             .on(commit, move |_| finish_send(&enter)),
                     )),
+                    direct_option(state),
                 )),
                 (
                     btn("取消", move || cancel.close_dialog()),
@@ -496,6 +505,50 @@ pub(crate) fn send_dialog(ui: Ui) -> impl Widget {
     )
 }
 
+/// The "copy directly" option of Send to server and what it writes.
+fn direct_option(state: Cage<State>) -> impl Widget {
+    let set = move |change: fn(&mut bool, &mut bool)| {
+        state.revise(|s| {
+            if let Some(Dialog::SendToServer {
+                direct, replace, ..
+            }) = &mut s.dialog
+            {
+                change(direct, replace);
+            }
+        })
+    };
+    let flag = move |pick: fn(bool, bool) -> bool| {
+        state.map(move |s| match &s.dialog {
+            Some(Dialog::SendToServer {
+                direct, replace, ..
+            }) => pick(*direct, *replace),
+            _ => false,
+        })
+    };
+    col().class("field").fill((
+        sapid::checkbox()
+            .label(i18n::bind("Copy directly between the servers with rsync"))
+            .checked(flag(|direct, _| direct))
+            .on_checked_change(move |_| set(|direct, _| *direct = !*direct)),
+        when(flag(|direct, _| direct), move || {
+            col().class("form-stack").fill((
+                text().class("subtle").content(i18n::bind(
+                    "Faster when the destination can reach the source's SSH port and both have rsync. \
+                     For the copy, a temporary key is added to authorized_keys on the source server. \
+                     It can only read the selected items with rsync, only from the destination's address, \
+                     and only for 15 minutes; it is removed when the copy ends. The key pair stays in a private \
+                     temporary folder on the destination. If a check fails, the items are relayed through Arcnix \
+                     instead. Symbolic links are copied as links, and Pause does not apply.",
+                )),
+                sapid::checkbox()
+                    .label(i18n::bind("Replace existing files that differ"))
+                    .checked(flag(|_, replace| replace))
+                    .on_checked_change(move |_| set(|_, replace| *replace = !*replace)),
+            ))
+        }),
+    ))
+}
+
 #[cfg(test)]
 mod relay_tests {
     use super::*;
@@ -504,7 +557,7 @@ mod relay_tests {
     fn relays_queue_uploads_that_read_from_the_source_server() {
         let mut s = State::new(AppConfig::default(), String::new(), String::new());
         let paths = vec!["/srv/site".to_owned(), "/srv/notes.txt".to_owned()];
-        queue_relay(&mut s, "a", &paths, "b", "/backup/").unwrap();
+        queue_relay(&mut s, "a", &paths, "b", "/backup/", None).unwrap();
         assert_eq!(s.jobs.len(), 2);
         let job = &s.jobs[0];
         assert_eq!(job.server_id, "b");
@@ -530,8 +583,13 @@ mod relay_tests {
             ("a", vec![], "b", "/backup"),
         ] {
             let paths = paths.into_iter().map(str::to_owned).collect::<Vec<_>>();
-            assert!(queue_relay(&mut s, source, &paths, target, directory).is_err());
+            assert!(queue_relay(&mut s, source, &paths, target, directory, Some(false)).is_err());
         }
         assert_eq!(s.jobs.len(), 2);
+        assert!(s.direct_copies.is_empty());
+
+        // A direct copy is remembered per job, with its choice for existing files.
+        queue_relay(&mut s, "a", &paths[..1], "b", "/backup", Some(true)).unwrap();
+        assert_eq!(s.direct_copies.get(&s.jobs[2].id), Some(&true));
     }
 }

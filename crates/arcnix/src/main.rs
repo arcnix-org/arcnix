@@ -105,6 +105,10 @@ enum Dialog {
         paths: Vec<String>,
         target: String,
         destination: String,
+        /// Try a direct rsync copy between the servers first.
+        direct: bool,
+        /// With `direct`, replace existing files that differ.
+        replace: bool,
     },
     Server,
     LocalDemo,
@@ -359,6 +363,11 @@ define_state! {
         system_dark: bool = true,
         transfer_details: HashMap<String, transfer_details::Details> = Default::default(),
         file_clipboard: Option<file_actions::Clipboard> = None,
+        // Relays that try a direct rsync copy first, by job id; the value
+        // replaces existing files that differ.
+        direct_copies: HashMap<String, bool> = HashMap::new(),
+        // Direct copies that fell back to the relay, by job id.
+        direct_relayed: HashSet<String> = HashSet::new(),
         batch_ids: HashMap<String, String> = HashMap::new(),
         transfer_now: std::time::Instant = std::time::Instant::now(),
         transfer_meters: HashMap<String, transfer_progress::Meter> = HashMap::new(),
@@ -1093,6 +1102,7 @@ impl Ui {
             Update::TransferConflict(id,info,reply)=>transfer_ui::show(events,id,info,reply),
             Update::TransferPlan(id,plan)=>state.revise(|s|transfer_details::plan(s,&id,&plan)),
             Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
+            Update::TransferNotice(id,message)=>{state.revise(|s|{s.direct_relayed.insert(id);});events.log(format!("直接复制不可用，改为经由 Arcnix 中转：{message}"));},
             Update::TransferReport(id,summary)=>{events.log(format!("传输结果：写入 {} 个文件，跳过 {} 个文件",summary.transferred_files,summary.skipped_files));state.revise(|s|{s.transfer_summaries.insert(id,summary);});},
             Update::Progress(id,done,total,actual)=>state.revise(|s|{s.transfer_now=std::time::Instant::now();if let Some(m)=s.transfer_meters.get_mut(&id){m.observe(actual,s.transfer_now);}
                 if let Some(job)=s.jobs.iter_mut().find(|j|j.id==id){job.transferred_bytes=done;job.total_bytes=total;}}),
@@ -1186,7 +1196,12 @@ impl Ui {
                     s.batch_ids.insert(new.clone(), batch);
                 }
                 if s.desktop_uploads.remove(&old) {
-                    s.desktop_uploads.insert(new);
+                    s.desktop_uploads.insert(new.clone());
+                }
+                // A retry tries the direct copy again.
+                s.direct_relayed.remove(&old);
+                if let Some(replace) = s.direct_copies.remove(&old) {
+                    s.direct_copies.insert(new, replace);
                 }
             }
             s.transfer_meters
@@ -1684,6 +1699,7 @@ impl Ui {
             let options = self.state.with(|s| transfer_worker::Options {
                 policy: transfer_ui::policy(s, &job.id, job.direction),
                 desktop_upload: s.desktop_uploads.contains(&job.id),
+                direct: s.direct_copies.get(&job.id).copied(),
             });
             self.send(Action::TransferInteractive {
                 job,

@@ -1326,7 +1326,8 @@ fn fixture_root() -> Result<PathBuf> {
 #[test]
 #[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
 fn trash_mount_read_failures_only_degrade_listing() -> Result<()> {
-    use arcnix_core::{deletion::Target, recycle::Operation};
+    use arcnix_core::deletion::Target;
+    use arcnix_core::recycle::Operation;
     let root = fixture_root()?;
     let session = connect()?;
     let table = root.join("proc/self/mountinfo");
