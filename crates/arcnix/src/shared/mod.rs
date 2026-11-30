@@ -6,4 +6,5 @@ pub(crate) mod help_ui;
 pub(crate) mod i18n;
 pub(crate) mod icons;
 pub(crate) mod log_text;
+pub(crate) mod scoped_css;
 pub(crate) mod splitter;

@@ -2636,8 +2636,12 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             width: 1440.,
             height: 980.,
             css: format!(
-                "@layer sapid-settings {{ @scope (.settings-segment-field, .settings-select-field) {{ {} }} }}\n{}\n{}\n{}\n{}\n{}",
-                sapid::STRUCTURAL_CSS,
+                // Not `@scope`: WKWebView on macOS 13 is WebKit 16, which drops the whole block.
+                "@layer sapid-settings {{ {} }}\n{}\n{}\n{}\n{}\n{}",
+                scoped_css::scope(
+                    sapid::STRUCTURAL_CSS,
+                    ".settings-segment-field, .settings-select-field"
+                ),
                 APP_CSS,
                 icons::css(),
                 folder_icons::css(),
