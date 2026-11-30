@@ -33,6 +33,10 @@ def main(fixture, output, package_checks):
     host, fixture_port = fixture["address"].rsplit(":", 1)
     assert host == "127.0.0.1"
     profiles = [dict(id=identifier, name=name, group_id=group, host=host, port=int(fixture_port), username="arcnix", auth="PrivateKey", private_key=fixture["client_key_ed25519"], initial_remote_path="/") for identifier,name,group in [("development","开发服务器","dev"),("production","生产服务器","prod")]]
+    removed = output / ("portable-" + str(time.time_ns()))
+    removed.mkdir()
+    removed.rmdir()
+    profiles[0]["locations"] = dict(last_local=str(removed))
     config = output / "config.json"
     import paramiko
     transport = paramiko.Transport((host, int(fixture_port)))
@@ -122,6 +126,10 @@ def main(fixture, output, package_checks):
             expect(rail_buttons.nth(index)).to_have_accessible_name(section)
         workspace()
         expect(page.locator(".local-slot .file-row")).to_have_count(3)
+        saved = json.loads(config.read_text(encoding="utf-8"))["config"]
+        restored = next(p for p in saved["servers"] if p["id"] == profiles[0]["id"])
+        assert local.samefile(restored["locations"]["last_local"])
+        assert local.samefile(saved["local_directory"])
 
         local_pane = page.locator(".local-slot")
         local_path = local_pane.locator(".breadcrumb.current")

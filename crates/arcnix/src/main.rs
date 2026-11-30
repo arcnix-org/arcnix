@@ -595,31 +595,33 @@ impl Ui {
     }
 
     fn switch_session(&self, target: Option<String>) {
-        let load_transfer_directory = self.state.revise(|s| {
+        let restore_paths = self.state.revise(|s| {
             let saved = s.parked.remove(&target);
             let profile = s
                 .config
                 .servers
                 .iter()
                 .find(|p| Some(&p.id) == target.as_ref());
-            let load_transfer_directory = saved.is_none() && profile.is_some();
+            let mut restore_paths = None;
             let mut incoming = saved.unwrap_or_else(|| {
-                let location = profile
-                    .and_then(|p| {
-                        p.locations
-                            .remember_paths
-                            .then_some(p.locations.last_local.as_ref())
-                            .flatten()
-                            .or(p.locations.local_directory.as_ref())
-                    })
-                    .or(s.config.local_directory.as_ref());
-                let mut session = ServerSession::new(
-                    location
-                        .map(|path| local_display(path))
-                        .unwrap_or_else(|| s.local_path.clone()),
-                );
-                session.file_split =
-                    f64::from(profile.and_then(|p| p.file_pane_ratio).unwrap_or(500)) / 1000.0;
+                let global = s
+                    .config
+                    .local_directory
+                    .as_deref()
+                    .unwrap_or(Path::new(&s.local_path));
+                let mut session = ServerSession::new(local_display(global));
+                if let Some(profile) = profile {
+                    let locations = &profile.locations;
+                    let mut paths = Vec::new();
+                    if locations.remember_paths {
+                        paths.extend(locations.last_local.clone());
+                    }
+                    paths.extend(locations.local_directory.clone());
+                    paths.push(global.to_owned());
+                    session.local_path = local_display(&paths[0]);
+                    session.file_split = f64::from(profile.file_pane_ratio.unwrap_or(500)) / 1000.0;
+                    restore_paths = Some(paths);
+                }
                 session.selected = target;
                 session
             });
@@ -640,10 +642,11 @@ impl Ui {
                 s.web_browser.viewports.clear();
             }
             s.parked.insert(incoming.selected.clone(), incoming);
-            load_transfer_directory
+            restore_paths
         });
-        if load_transfer_directory {
-            self.refresh(false);
+        if let Some(paths) = restore_paths {
+            let serial = self.send(Action::RestoreLocal(paths));
+            self.state.revise(|s| s.local_request = serial);
         }
     }
 
@@ -988,7 +991,9 @@ impl Ui {
     fn worker_response(&self, response: worker::Response) {
         let state = self.state;
         let events = self;
-        if !accepts_response(state.with(|s|s.epoch),response.epoch) && !matches!(&response.update, Update::Children {remote:false,..}|Update::Trash{..}|Update::Deleted{..}|Update::Permissions(_)|Update::CredentialNotice(_)){return;}
+        // Local listings are scoped by the session worker and local_request. Connecting
+        // SSH can advance the remote epoch while the first local listing is in flight.
+        if !accepts_response(state.with(|s|s.epoch),response.epoch) && !matches!(&response.update, Update::Local(..)|Update::BrowseError{remote:false,..}|Update::Children {remote:false,..}|Update::Trash{..}|Update::Deleted{..}|Update::Permissions(_)|Update::CredentialNotice(_)){return;}
         match response.update {
             #[cfg(windows)]
             Update::WslFiles(result)=>wsl_workspace::receive(events,response.serial,result),

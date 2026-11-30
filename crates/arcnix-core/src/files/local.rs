@@ -138,12 +138,44 @@ pub(crate) fn hidden_attribute(metadata: &fs::Metadata) -> bool {
 }
 
 pub fn list_dir(path: &Path) -> Result<(PathBuf, Vec<FileEntry>)> {
+    list_first_available_dir([path])
+}
+
+/// Restore a browser location in preference order. Once a directory opens,
+/// errors reading its entries belong to that listing and must reach the caller.
+pub fn list_first_available_dir<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<(PathBuf, Vec<FileEntry>)> {
+    let mut first_error = None;
+    let mut unavailable = std::collections::HashSet::new();
+    for path in paths {
+        if unavailable.contains(path) {
+            continue;
+        }
+        match open_dir(path) {
+            Ok((directory, items)) => return list_entries(directory, items),
+            Err(error) => {
+                first_error.get_or_insert(error);
+                unavailable.insert(path);
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| anyhow::anyhow!("No local directory available")))
+}
+
+fn open_dir(path: &Path) -> Result<(PathBuf, fs::ReadDir)> {
     let directory = fs::canonicalize(path)
         .with_context(|| format!("Cannot open local directory {}", path.display()))?;
+    let items = fs::read_dir(&directory)
+        .with_context(|| format!("Cannot list local directory {}", path.display()))?;
+    Ok((directory, items))
+}
+
+fn list_entries(directory: PathBuf, items: fs::ReadDir) -> Result<(PathBuf, Vec<FileEntry>)> {
     let mut entries = Vec::new();
-    let read_error = || format!("Cannot list local directory {}", path.display());
-    for item in fs::read_dir(&directory).with_context(read_error)? {
-        let item = item.with_context(read_error)?;
+    for item in items {
+        let item =
+            item.with_context(|| format!("Cannot list local directory {}", directory.display()))?;
         let item_path = item.path();
         let metadata = fs::symlink_metadata(&item_path)
             .with_context(|| format!("Cannot read metadata for {}", item_path.display()))?;
@@ -432,6 +464,32 @@ mod tests {
         assert_eq!(delete(&root.targets()?)?, 1);
         assert!(!link.exists());
         assert_eq!(fs::read(outside.0.join("keep"))?, b"must survive");
+        Ok(())
+    }
+    #[test]
+    fn restores_the_first_available_local_directory_after_removal() -> Result<()> {
+        let root = Sandbox::new()?;
+        let remembered = root.0.join("portable");
+        let replaced = root.0.join("former-directory");
+        let fallback = root.0.join("fallback");
+        fs::create_dir(&remembered)?;
+        fs::write(&replaced, b"file")?;
+        fs::create_dir(&fallback)?;
+        fs::write(fallback.join("marker"), b"")?;
+        let paths = [remembered.as_path(), replaced.as_path(), fallback.as_path()];
+        assert_eq!(
+            list_first_available_dir(paths)?.0,
+            fs::canonicalize(&remembered)?
+        );
+        fs::remove_dir(&remembered)?;
+        let (directory, entries) = list_first_available_dir(paths)?;
+        assert_eq!(directory, fs::canonicalize(&fallback)?);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "marker");
+        let error =
+            list_first_available_dir([remembered.as_path(), replaced.as_path()]).unwrap_err();
+        assert!(error.to_string().contains(remembered.to_str().unwrap()));
+        assert!(list_dir(&remembered).is_err());
         Ok(())
     }
     #[test]
