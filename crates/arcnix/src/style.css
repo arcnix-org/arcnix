@@ -1979,6 +1979,12 @@ input,textarea,select{font:inherit}input{height:36px}textarea{line-height:1.6}
 .app-settings-rows .default-file-size .icon-size-slider { flex: 1; min-width: 0; }
 /* Let the longer label use the space left by shorter options in the same row. */
 .app-settings-rows .settings-segmented .sapid-radio-group-items { grid-auto-columns: auto; }
+/* Drawer controls can mount while the window is scaling. Paint the highlight on the label
+   so its bounds follow the option throughout the animation and after resizing. */
+.app-settings-rows .settings-segmented .sapid-segment-indicator { display: none; }
+.app-settings-rows .settings-segmented .sapid-segment:has(input:checked) {
+  background: var(--sp-segment-indicator) !important;
+}
 .app-settings-rows .settings-select-field { width: 100%; }
 @media (prefers-reduced-motion: reduce) {
   .app-settings-drawer { transition: none; }

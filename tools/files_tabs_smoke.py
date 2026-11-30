@@ -45,11 +45,12 @@ def main():
             prefs = json.loads(app.config.read_bytes())['config']['settings']
             assert not prefs['show_hidden_files']
             path = active.locator('.files-window-tools .path-location')
-            path_bounds = path.bounding_box()
+            path_layout = 'el => [el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight]'
+            path_bounds = path.evaluate(path_layout)
             active.locator('.files-new-tab + .files-settings').click()
             settings = active.get_by_role('group', name='Files settings', exact=True)
             expect(settings).to_be_visible()
-            assert path.bounding_box() == path_bounds
+            assert path.evaluate(path_layout) == path_bounds, (path_bounds, path.evaluate(path_layout))
             expect(page.get_by_role('dialog')).to_have_count(0)
             for row in settings.locator('.folder-default-row').all():
                 assert row.evaluate("""el => el.children[0].getBoundingClientRect().bottom <=
@@ -80,7 +81,7 @@ def main():
             show_hidden.check()
             expect(show_hidden).to_be_checked()
             close.click()
-            assert path.bounding_box() == path_bounds
+            assert path.evaluate(path_layout) == path_bounds, (path_bounds, path.evaluate(path_layout))
             expect(dotfile).to_be_visible()
             expect(hidden_dir).to_be_visible()
             assert json.loads(app.config.read_text(encoding='utf-8'))['config']['settings']['show_hidden_files']
@@ -245,7 +246,16 @@ def main():
             app.file('Projects').dblclick()
             expect(pane).to_have_class(re.compile(r'\bdetails-view\b'))
             active.locator('.files-settings').click()
-            settings.get_by_role('radio', name='Icon grid', exact=True).check()
+            modes = settings.get_by_role('radiogroup', name='View mode')
+            for mode in ('Detailed list', 'Icon grid'):
+                radio = modes.get_by_role('radio', name=mode, exact=True)
+                radio.check()
+                expect(radio).to_be_checked()
+                assert radio.evaluate("""el => {
+                    const label = el.closest('label');
+                    return getComputedStyle(label).backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+                        !label.parentElement.querySelector('.sapid-segment-indicator').getClientRects().length;
+                }""")
             settings.get_by_role('radio', name='Modified', exact=True).check()
             settings.get_by_role('checkbox', name='Type', exact=True).check()
             size = settings.get_by_role('slider', name='File icon size')
