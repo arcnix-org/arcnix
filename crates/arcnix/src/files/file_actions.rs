@@ -86,13 +86,9 @@ pub(crate) fn compress_tar_gz(ui: &Ui) {
 /// The selected archive, when exactly one ZIP, tar or tar.gz file is selected.
 pub(crate) fn extractable(s: &State) -> Option<String> {
     let [item] = file_context::targets(s, true).try_into().ok()?;
-    let name = item.path.rsplit('/').next()?.to_ascii_lowercase();
-    (!item.directory
-        && !item.symlink
-        && [".zip", ".tar", ".tar.gz", ".tgz"]
-            .iter()
-            .any(|extension| name.len() > extension.len() && name.ends_with(extension)))
-    .then_some(item.path)
+    let name = item.path.rsplit('/').next()?;
+    (!item.directory && !item.symlink && arcnix_core::remote::is_archive_name(name))
+        .then_some(item.path)
 }
 
 pub(crate) fn extract(ui: &Ui) {

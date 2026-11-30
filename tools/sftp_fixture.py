@@ -39,7 +39,7 @@ def archive_reply(server, channel, text):
     """Archive actions: run the repository's own file helper, never the
     command text, on the request with its server paths mapped into the
     fixture root. A `no-python3` marker beside the root simulates a server
-    without Python 3."""
+    without Python 3, and `old-python3` one whose Python cannot run it."""
     import subprocess
     import tempfile
     def finish(code, out=b'', err=b''):
@@ -60,6 +60,9 @@ def archive_reply(server, channel, text):
         return finish(2, err=b'unexpected archive command')
     if (root.parent / 'no-python3').exists():
         return finish(82)
+    if (root.parent / 'old-python3').exists():
+        # Fails before the helper's first heartbeat, like Python < 3.4 rejecting -I.
+        return finish(2, err=b'Unknown option: -I\n')
     data = (root / stage.lstrip('/')).read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
         return finish(1, err=b'File request changed or is unavailable')

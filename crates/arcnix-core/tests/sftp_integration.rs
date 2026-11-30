@@ -1314,14 +1314,18 @@ fn planned_transfers_refuse_changed_sources_and_cancel_before_copy() -> Result<(
     Ok(())
 }
 
-/// Removes the fixture's `no-python3` marker even when an assertion fails.
+/// Removes a fixture marker (`no-python3`, `old-python3`) even when an
+/// assertion fails.
 struct NoPython(PathBuf);
 impl NoPython {
     fn new(root: &Path) -> Result<Self> {
+        Self::marker(root, "no-python3")
+    }
+    fn marker(root: &Path, name: &str) -> Result<Self> {
         let marker = root
             .parent()
             .context("fixture root has no parent")?
-            .join("no-python3");
+            .join(name);
         fs::write(&marker, b"")?;
         Ok(Self(marker))
     }
@@ -1459,5 +1463,31 @@ fn archives_are_created_and_extracted_on_the_server() -> Result<()> {
         fs::read(fallback.join("site/index.html"))?,
         b"<h1>fixture</h1>\n"
     );
+
+    // A helper that fails before its first heartbeat (an old Python, a shell
+    // that cannot run the command) also falls back for ZIPs.
+    let old = format!("{folder}/old-python");
+    session.mkdir(&old)?;
+    {
+        let _marker = NoPython::marker(&root, "old-python3")?;
+        session.apply_file_action(
+            FileAction::Compress(old.clone()),
+            std::slice::from_ref(&site),
+            &check,
+        )?;
+        let error = session
+            .apply_file_action(
+                FileAction::CompressTarGz(old.clone()),
+                std::slice::from_ref(&site),
+                &check,
+            )
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Python 3") && message.contains("Unknown option"),
+            "{message}"
+        );
+    }
+    assert_eq!(names(&local.join("old-python"))?, ["site.zip"]);
     Ok(())
 }

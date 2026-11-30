@@ -5,6 +5,11 @@ use super::*;
 #[path = "remote_archive.rs"]
 mod archive;
 
+/// Whether `name` is a ZIP, tar or tar.gz archive that Extract accepts.
+pub fn is_archive_name(name: &str) -> bool {
+    archive::format(name).is_ok()
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(tag = "kind", content = "destination", rename_all = "snake_case")]
 pub enum FileAction {
@@ -399,7 +404,7 @@ impl RemoteSession {
             })
             .collect();
         match self.run_file_helper_as_user(operation, &targets, check) {
-            Err(error) if error.is::<super::file_admin::PythonUnavailable>() => match operation {
+            Err(error) if error.is::<super::file_admin::HelperUnavailable>() => match operation {
                 FileAction::Compress(_) => self.archive_files(dir, roots, check),
                 FileAction::Extract(_) if archive::format(roots[0].2)?.0 == archive::Kind::Zip => {
                     self.extract_zip(dir, roots[0].0, &roots[0].3, check)

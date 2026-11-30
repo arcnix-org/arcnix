@@ -28,7 +28,7 @@ mod file_admin;
 mod file_pager;
 #[path = "remote_recycle.rs"]
 mod recycle;
-pub use file_actions::{DesktopDrop, FileAction};
+pub use file_actions::{DesktopDrop, FileAction, is_archive_name};
 pub use file_admin::{
     AdminTextRetry, ManagedFileRetry, SudoPasswordRequired, file_permission_denied,
 };

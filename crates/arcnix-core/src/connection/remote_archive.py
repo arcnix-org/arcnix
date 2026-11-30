@@ -38,7 +38,7 @@ class BlockReader:
     """A file object over a generator of byte blocks, for tarfile.addfile."""
 
     def __init__(self, blocks):
-        self.blocks, self.pending = blocks, b''
+        self.blocks, self.pending = blocks, bytearray()
 
     def read(self, size=-1):
         while size < 0 or len(self.pending) < size:
@@ -46,7 +46,9 @@ class BlockReader:
             if block is None:
                 break
             self.pending += block
-        data, self.pending = (self.pending, b'') if size < 0 else (self.pending[:size], self.pending[size:])
+        size = len(self.pending) if size < 0 else min(size, len(self.pending))
+        data = bytes(self.pending[:size])
+        del self.pending[:size]
         return data
 
 
@@ -83,24 +85,45 @@ def archive_format(name):
 
 
 def member_parts(name):
+    """Path components without '.' and empty parts. An empty result is the
+    archive root itself ('./', written by `tar -C dir .`)."""
     require('\0' not in name and chr(92) not in name and not name.startswith('/'),
             f'Unsafe archive entry: {name!r}')
     parts = [part for part in name.split('/') if part not in ('', '.')]
-    require(parts and '..' not in parts, f'Unsafe archive entry: {name!r}')
+    require('..' not in parts, f'Unsafe archive entry: {name!r}')
     return parts
 
 
-def link_inside(parts, target):
-    """A symbolic link must stay inside the extracted folder."""
-    require(target and '\0' not in target and not target.startswith('/'),
-            f'Archive link points outside the folder: {"/".join(parts)!r}')
-    depth = len(parts) - 1
-    for part in target.split('/'):
-        if part == '..':
-            depth -= 1
-            require(depth >= 0, f'Archive link points outside the folder: {"/".join(parts)!r}')
-        elif part not in ('', '.'):
-            depth += 1
+def check_links(members, bound):
+    """Every link must resolve inside the published folder, following the
+    archive's own links (so a chain cannot step outside). `bound` is the
+    number of leading components that must stay: 1 when the single top-level
+    folder is published as itself, else 0."""
+    links = {tuple(m.parts): m.target for m in members if m.kind == 'link'}
+    for path, target in links.items():
+        outside = f'Archive link points outside the folder: {"/".join(path)!r}'
+        stack, pending, hops = list(path[:-1]), [target], 0
+        while pending:
+            text = pending.pop()
+            require(text and '\0' not in text and not text.startswith('/'), outside)
+            for index, part in enumerate(text.split('/')):
+                if part in ('', '.'):
+                    continue
+                if part == '..':
+                    require(len(stack) > bound, outside)
+                    stack.pop()
+                    continue
+                stack.append(part)
+                nested = links.get(tuple(stack))
+                if nested is not None:
+                    hops += 1
+                    require(hops <= 40, f'Archive links form a loop: {"/".join(path)!r}')
+                    stack.pop()
+                    rest = '/'.join(text.split('/')[index + 1:])
+                    if rest:
+                        pending.append(rest)
+                    pending.append(nested)
+                    break
 
 
 class Member:
@@ -115,6 +138,9 @@ def zip_members(archive):
         require(not entry.flag_bits & 1, 'Encrypted ZIP entries are not supported')
         parts = member_parts(entry.filename)
         mode = entry.external_attr >> 16
+        if not parts:
+            require(entry.is_dir(), f'Unsafe archive entry: {entry.filename!r}')
+            continue
         mtime = time.mktime(entry.date_time + (0, 0, -1))
         if stat.S_ISLNK(mode):
             require(entry.file_size <= 4096, 'Archive link target is too long')
@@ -123,7 +149,9 @@ def zip_members(archive):
         elif entry.is_dir():
             members.append(Member(parts, 'dir', mode=stat.S_IMODE(mode) or 0o755, mtime=mtime))
         else:
-            require(mode == 0 or stat.S_ISREG(mode), f'Unsupported archive entry: {entry.filename!r}')
+            # Some tools store permission bits without a file type.
+            require(stat.S_IFMT(mode) in (0, stat.S_IFREG),
+                    f'Unsupported archive entry: {entry.filename!r}')
             members.append(Member(parts, 'file', entry.file_size, stat.S_IMODE(mode) or 0o644,
                                   mtime, source=entry))
     return members
@@ -134,6 +162,9 @@ def tar_members(archive):
     for entry in archive:
         check_client()
         parts = member_parts(entry.name)
+        if not parts:
+            require(entry.isdir(), f'Unsafe archive entry: {entry.name!r}')
+            continue
         if entry.isdir():
             members.append(Member(parts, 'dir', mode=entry.mode, mtime=entry.mtime))
         elif entry.isreg():
@@ -155,8 +186,6 @@ def check_members(members):
         require(path not in seen, f'Archive entry appears twice: {"/".join(path)!r}')
         seen[path] = member.kind
         parents.update(path[:index] for index in range(1, len(path)))
-        if member.kind == 'link':
-            link_inside(member.parts, member.target)
     for parent in parents:
         require(seen.get(parent, 'dir') == 'dir',
                 f'Archive entry is used as a folder: {"/".join(parent)!r}')
@@ -252,7 +281,6 @@ def extract(source, info, work, dest):
     """
     import tarfile
     import zipfile
-    import zlib
     kind, stem = archive_format(source[1])
     fd = open_source(source[0], source[1], info)
     try:
@@ -272,6 +300,7 @@ def extract(source, info, work, dest):
             top = next(iter(tops)) if len(tops) == 1 else None
             top_kind = next((m.kind for m in members if m.parts == [top]), 'dir') if top else None
             single = top_kind in ('dir', 'file')
+            check_links(members, 1 if top_kind == 'dir' else 0)
             for member in members:
                 member.parts = ['candidate'] + (member.parts[1:] if single else member.parts)
             if top_kind != 'file':
@@ -296,8 +325,10 @@ def extract(source, info, work, dest):
                     if member.kind != 'file':
                         write_member(work, member, None)
             require(stamp(os.fstat(fd)) == stamp(info), 'Archive changed while extracting')
-    except (zipfile.BadZipFile, tarfile.TarError, EOFError, zlib.error, UnicodeDecodeError) as error:
-        raise ValueError(f'The archive is damaged or unsupported: {error}') from error
+    except (OSError, ValueError):
+        raise
+    except Exception as error:  # zipfile, tarfile, zlib, lzma and struct report damage variously
+        raise ValueError(f'The archive is damaged or unsupported: {error!r}') from error
     finish_folders(work, members)
     if top_kind != 'file' and not any(m.parts == ['candidate'] for m in members):
         folder = os.open('candidate', DIRECTORY, dir_fd=work)

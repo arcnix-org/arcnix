@@ -31,6 +31,7 @@ pub(super) fn format(name: &str) -> Result<(Kind, &str)> {
 }
 
 /// Path components of an archive entry; `.` and empty components are dropped.
+/// An empty result is the archive root itself (`./` from `tar -C dir .`).
 fn member_parts(name: &str) -> Result<Vec<String>> {
     ensure!(
         !name.contains(['\0', '\\']) && !name.starts_with('/'),
@@ -42,7 +43,7 @@ fn member_parts(name: &str) -> Result<Vec<String>> {
         .map(str::to_owned)
         .collect();
     ensure!(
-        !parts.is_empty() && !parts.iter().any(|part| part == ".."),
+        !parts.iter().any(|part| part == ".."),
         "Unsafe archive entry: {name:?}"
     );
     Ok(parts)
@@ -137,6 +138,10 @@ impl RemoteSession {
             let file = zip.by_index_raw(index)?;
             ensure!(!file.encrypted(), "Encrypted ZIP entries are not supported");
             let parts = member_parts(file.name())?;
+            if parts.is_empty() {
+                ensure!(file.is_dir(), "Unsafe archive entry: {:?}", file.name());
+                continue;
+            }
             let mode = file.unix_mode().unwrap_or(0);
             ensure!(
                 mode & 0o170000 != 0o120000,
@@ -168,6 +173,7 @@ impl RemoteSession {
         sftp.mkdir(Path::new(&stage), 0o700)
             .context("Cannot create staging folder")?;
         let mut created = vec![(stage.clone(), true)];
+        let mut folders = HashSet::new();
         let candidate = tree_remote(&stage, "candidate");
         let result = (|| {
             if !matches!(layout, Layout::Single { file: true, .. }) {
@@ -189,7 +195,7 @@ impl RemoteSession {
                     if last && entry.kind == EntryKind::File {
                         break;
                     }
-                    if !created.iter().any(|(known, _)| known == &path) {
+                    if folders.insert(path.clone()) {
                         sftp.mkdir(Path::new(&path), 0o755)?;
                         created.push((path.clone(), true));
                     }
@@ -263,7 +269,9 @@ mod tests {
     #[test]
     fn rejects_unsafe_entry_paths() {
         assert_eq!(member_parts("./a//b/").unwrap(), ["a", "b"]);
-        for name in ["../x", "a/../../x", "/etc/passwd", "a\\b", "", "./", "a\0b"] {
+        // The archive root entry of `tar -C dir .` is skipped, not refused.
+        assert!(member_parts("./").unwrap().is_empty());
+        for name in ["../x", "a/../../x", "/etc/passwd", "a\\b", "a\0b"] {
             assert!(member_parts(name).is_err(), "{name:?}");
         }
     }

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 import zipfile
 from pathlib import Path
 
@@ -48,7 +49,10 @@ def tar_gz(path, members):
     with tarfile.open(path, 'w:gz') as archive:
         for name, kind, value in members:
             entry = tarfile.TarInfo(name)
-            if kind == 'file':
+            if kind == 'dir':
+                entry.type = tarfile.DIRTYPE
+                archive.addfile(entry)
+            elif kind == 'file':
                 entry.size = len(value)
                 archive.addfile(entry, io.BytesIO(value))
             else:
@@ -92,6 +96,9 @@ def main():
         accepted = {
             'multi.tar.gz': [('one.txt', 'file', b'1'), ('two.txt', 'file', b'2')],
             'linked.tar.gz': [('pkg/bin/tool', 'file', b'#'), ('pkg/latest', 'link', 'bin/tool')],
+            # `tar -C dir .` starts with a './' entry for the archive root.
+            'dotted.tar.gz': [('./', 'dir', None), ('./dotted-a.txt', 'file', b'a'),
+                              ('./dotted-b.txt', 'file', b'b')],
         }
         refused = {
             'dotdot.tar.gz': ([('../evil', 'file', b'x')], 'Unsafe archive entry'),
@@ -100,6 +107,14 @@ def main():
             'link-parent.tar.gz': ([('l', 'link', '.'), ('l/x', 'file', b'x')], 'used as a folder'),
             'hard-link.tar.gz': ([('a', 'file', b'x'), ('b', 'hard', 'a')], 'hard link'),
             'duplicate.tar.gz': ([('a', 'file', b'x'), ('./a', 'file', b'y')], 'appears twice'),
+            # Each link looks inside on its own; following l2 leads out.
+            'link-chain.tar.gz': ([('a/b/l2', 'link', '../..'), ('l1', 'link', 'a/b/l2/../../etc'),
+                                   ('x', 'file', b'x')], 'points outside'),
+            # A single top folder is published as itself; a link may not leave it.
+            'top-escape.tar.gz': ([('proj/readme', 'file', b'x'), ('proj/secret', 'link', '../.ssh')],
+                                  'points outside'),
+            'link-loop.tar.gz': ([('l1', 'link', 'l2/x'), ('l2', 'link', 'l1/x'), ('f', 'file', b'')],
+                                 'loop'),
         }
         for name, members in accepted.items():
             tar_gz(cases / name, members)
@@ -116,10 +131,59 @@ def main():
             archive.writestr('../../x', 'x')
         code, error = call(root, {'kind': 'extract', 'destination': str(cases)}, [target(slip)])
         expect(code != 0 and 'Unsafe archive entry' in error, f'zip slip was not refused: {error}')
+        # Permission bits without a file type are a regular file.
+        typeless = cases / 'typeless.zip'
+        with zipfile.ZipFile(typeless, 'w') as archive:
+            entry = zipfile.ZipInfo('typeless.txt')
+            entry.external_attr = 0o644 << 16
+            archive.writestr(entry, 'ok')
+        code, error = call(root, {'kind': 'extract', 'destination': str(cases)}, [target(typeless)])
+        expect(code == 0, f'typeless ZIP entry: {error}')
+        # An unsupported compression method is a readable error, not a traceback.
+        method = cases / 'method.zip'
+        with zipfile.ZipFile(method, 'w') as archive:
+            archive.writestr('m.txt', 'data')
+        data = bytearray(method.read_bytes())
+        for signature, offset in ((b'PK\x03\x04', 8), (b'PK\x01\x02', 10)):
+            at = data.find(signature)
+            data[at + offset:at + offset + 2] = (9).to_bytes(2, 'little')  # Deflate64
+        method.write_bytes(bytes(data))
+        code, error = call(root, {'kind': 'extract', 'destination': str(cases)}, [target(method)])
+        expect(code != 0 and 'damaged or unsupported' in error and 'Traceback' not in error,
+               f'unsupported method: {error}')
         extracted = sorted(n for n in os.listdir(cases) if not n.endswith(('.tar.gz', '.zip')))
-        expect(extracted == ['multi', 'pkg'], f'unexpected entries: {extracted}')
+        expect(extracted == ['dotted', 'multi', 'pkg', 'typeless.txt'], f'unexpected entries: {extracted}')
+        expect(sorted(os.listdir(cases / 'dotted')) == ['dotted-a.txt', 'dotted-b.txt'], 'dotted')
         expect(not (root / 'evil').exists() and not (root.parent / 'x').exists(), 'escaped write')
+        check_publish_without_renameat2(root)
     print('archive helper checks passed')
+
+
+def check_publish_without_renameat2(root):
+    """Folders publish under free names when libc has no no-replace rename."""
+    import ctypes
+    helper = {'__name__': 'arcnix_helper'}
+    exec(compile(HELPER.read_text(encoding='utf-8'), str(HELPER), 'exec'), helper)
+    dest = root / 'publish'
+    dest.mkdir()
+    (dest / 'proj').mkdir()
+    original = ctypes.CDLL
+    ctypes.CDLL = lambda *args, **kwargs: types.SimpleNamespace()
+    try:
+        for expected in ('proj (1)', 'proj (2)'):
+            work = root / 'work'
+            (work / 'candidate').mkdir(parents=True)
+            (work / 'candidate' / 'file').write_text(expected)
+            work_fd, dest_fd = os.open(work, os.O_RDONLY), os.open(dest, os.O_RDONLY)
+            try:
+                helper['publish'](work_fd, dest_fd, 'proj', '', '')
+            finally:
+                os.close(work_fd)
+                os.close(dest_fd)
+            expect((dest / expected / 'file').read_text() == expected, f'publish {expected}')
+            work.rmdir()
+    finally:
+        ctypes.CDLL = original
 
 
 if __name__ == '__main__':

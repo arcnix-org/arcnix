@@ -61,15 +61,24 @@ impl std::fmt::Display for SudoPasswordRequired {
 }
 impl std::error::Error for SudoPasswordRequired {}
 
-/// The server has no Python 3, so the file helper cannot run there.
+/// The file helper could not start on the server: no Python 3, an old Python,
+/// no command execution (SFTP-only accounts) or an incompatible login shell.
 #[derive(Debug)]
-pub struct PythonUnavailable;
-impl std::fmt::Display for PythonUnavailable {
+pub struct HelperUnavailable(String);
+impl std::fmt::Display for HelperUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("This operation requires Python 3 on the server")
+        f.write_str("This operation requires Python 3 on the server")?;
+        if !self.0.is_empty() {
+            write!(f, " ({})", self.0)?;
+        }
+        Ok(())
     }
 }
-impl std::error::Error for PythonUnavailable {}
+impl std::error::Error for HelperUnavailable {}
+
+/// Written by the helper to stderr in user mode when it starts and while it
+/// runs; see `check_client` in `remote_file_admin.py`.
+const HEARTBEAT: char = '\u{6}';
 
 #[derive(Clone)]
 pub struct ManagedFileRetry {
@@ -328,8 +337,9 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
 
     /// Runs an archive action through the file helper as the SSH user, without
     /// sudo. A permission error is reported like an SFTP denial, so the caller
-    /// can offer the administrator retry; a server without Python 3 returns
-    /// `PythonUnavailable`.
+    /// can offer the administrator retry. When the helper cannot start at all
+    /// the error is `HelperUnavailable`, so ZIPs can fall back to SFTP. The
+    /// helper's heartbeat lets `check` stop a long operation.
     pub(super) fn run_file_helper_as_user(
         &self,
         action: &FileAction,
@@ -354,18 +364,32 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
                 shell_path(&stage),
                 shell_path(&digest)
             );
-            let output = self.exec_stream_checked(
+            let output = match self.exec_stream_checked(
                 &command,
                 None,
                 Duration::from_secs(3600),
                 None,
                 false,
                 |_, _| check(),
-            )?;
-            let message = output.stderr.trim();
+            ) {
+                Ok(output) => output,
+                // The account may not allow commands at all (SFTP only).
+                Err(error)
+                    if check().is_ok() && !crate::transport_error::is_connection_error(&error) =>
+                {
+                    return Err(HelperUnavailable(format!("{error:#}")).into());
+                }
+                Err(error) => return Err(error),
+            };
+            let started = output.stderr.contains(HEARTBEAT);
+            let message = output.stderr.replace(HEARTBEAT, "");
+            let message = message.trim();
             match output.exit_code {
                 0 => Ok(()),
-                82 => Err(PythonUnavailable.into()),
+                82 => Err(HelperUnavailable(String::new()).into()),
+                // Failing before its first heartbeat: an old Python or a shell
+                // that cannot run the command, not a failed file operation.
+                _ if !started => Err(HelperUnavailable(message.to_owned()).into()),
                 13 => Err(anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied))
                     .context(message.to_owned())),
                 _ => bail!("{}", if message.is_empty() { "File operation failed" } else { message }),
@@ -404,6 +428,18 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         } else {
             65536
         };
+        // Archive work scales with the data; other requests are small.
+        let timeout = if matches!(
+            request,
+            Request::Manage {
+                archive: Some(_),
+                ..
+            }
+        ) {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(90)
+        };
         let request = Zeroizing::new(serde_json::to_vec(&request)?);
         ensure!(
             request.len() <= 8 * 1024 * 1024,
@@ -423,7 +459,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
             let output = self.exec_stream_checked(
                 &command,
                 (!password.is_empty()).then_some(input.as_bytes()),
-                Duration::from_secs(90),
+                timeout,
                 Some(cancel),
                 false,
                 |stream, bytes| {

@@ -7,6 +7,7 @@ import os
 import select
 import stat
 import sys
+import time
 import uuid
 
 
@@ -17,6 +18,10 @@ ARCHIVE_ENTRY_LIMIT = 200000
 ARCHIVE_KINDS = ('compress', 'compress_tar_gz', 'extract')
 # True when the SSH user runs archive operations on its own files (no sudo).
 USER_MODE = False
+# In user mode a byte on stderr tells Arcnix the helper started and is alive,
+# so it can check for cancellation while a long archive operation runs.
+HEARTBEAT = b'\x06'
+last_beat = [0.0]
 UMASK = os.umask(0o022)
 os.umask(UMASK)
 DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
@@ -32,6 +37,9 @@ def require(condition, message):
 
 def check_client():
     require(not client.poll(0), 'Administrator file operation canceled')
+    if USER_MODE and time.monotonic() - last_beat[0] >= 1:
+        last_beat[0] = time.monotonic()
+        os.write(2, HEARTBEAT)
 
 
 def path_parts(path):
@@ -351,8 +359,15 @@ def publish(work, dest, stem, suffix, ext):
         name = os.fsencode(stem + marker + ext)
         check_client()
         if rename is None:
-            require(not stat.S_ISDIR(metadata(work, 'candidate').st_mode),
-                    'This server cannot publish a directory without overwriting')
+            if stat.S_ISDIR(metadata(work, 'candidate').st_mode):
+                # Without renameat2 (glibc < 2.28): reserve the name with an
+                # empty folder, which rename() may replace but nothing else.
+                try:
+                    os.mkdir(name, 0o700, dir_fd=dest)
+                except FileExistsError:
+                    continue
+                os.rename('candidate', name, src_dir_fd=work, dst_dir_fd=dest)
+                return
             try:
                 os.link('candidate', name, src_dir_fd=work, dst_dir_fd=dest, follow_symlinks=False)
                 return
@@ -479,6 +494,7 @@ def run_user(path, digest):
     """Archive operations on the SSH user's own files, without sudo."""
     global USER_MODE
     USER_MODE = True
+    check_client()  # first heartbeat: the helper runs
     with parent_directory(path_parts(path)) as (fd, name):
         with os.fdopen(os.open(name, READ_FILE, dir_fd=fd), 'rb') as source:
             info = os.fstat(source.fileno())
