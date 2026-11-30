@@ -514,7 +514,7 @@ fn job_name(s: &State, job: &TransferJob) -> String {
             relay.path.rsplit('/').next().unwrap_or(&relay.path),
             server_name(s, &relay.server_id),
             server_name(s, &job.server_id),
-            if s.direct_copies.contains_key(&job.id) {
+            if s.direct_copies.contains_key(&job.id) && !s.direct_relayed.contains(&job.id) {
                 " (rsync)"
             } else {
                 ""
@@ -588,6 +588,8 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                 .retain(|id| s.jobs.iter().any(|job| &job.id == id));
                             s.direct_copies
                                 .retain(|id, _| s.jobs.iter().any(|job| &job.id == id));
+                            s.direct_relayed
+                                .retain(|id| s.jobs.iter().any(|job| &job.id == id));
                             s.transfer_meters
                                 .retain(|id, _| s.jobs.iter().any(|j| &j.id == id));
                             s.transfer_details

@@ -78,21 +78,30 @@ impl Address {
 const SOURCE_FOLDER: &str = "/tmp/arcnix-direct-source.";
 const KEY_FOLDER: &str = "/tmp/arcnix-direct-key.";
 
-/// A private folder made by a prepare step: `<prefix><10 chars>`.
-fn private_folder(output: &str, prefix: &str) -> Result<String> {
-    let folder = output.trim();
-    let suffix = folder
-        .strip_prefix(prefix)
-        .context("Unexpected temporary folder")?;
-    ensure!(
-        suffix.len() == 10 && suffix.chars().all(|c| c.is_ascii_alphanumeric()),
-        "Unexpected temporary folder"
+/// A new private folder name, `<prefix><10 hex digits>`. Arcnix chooses it,
+/// so cleanup can remove the folder even when a prepare step fails part-way;
+/// the prepare step creates it with `mkdir`, which fails if the name exists.
+fn private_folder(prefix: &str) -> String {
+    let seed = format!(
+        "{}:{:?}",
+        new_id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
     );
-    Ok(folder.to_owned())
+    let digest = Sha256::digest(seed.as_bytes());
+    let suffix = digest[..5]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("{prefix}{suffix}")
 }
 
-/// An `ssh-ed25519 <base64>` public key line, without its comment.
-fn public_key(line: &str) -> Result<String> {
+/// The `ssh-ed25519 <base64>` public key in a prepare step's output, without
+/// its comment. Other lines, such as a login banner, are ignored.
+fn public_key(output: &str) -> Result<String> {
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("ssh-ed25519 "))
+        .context("Unexpected temporary public key")?;
     let mut parts = line.split_whitespace();
     let (Some("ssh-ed25519"), Some(key)) = (parts.next(), parts.next()) else {
         bail!("Unexpected temporary public key");
@@ -126,14 +135,44 @@ fn probed_address(output: &str) -> Result<String> {
 }
 
 /// The byte count and percentage of the last complete `--info=progress2` line
-/// in `text`, such as `  1,234,567  45%  10.00MB/s  0:00:01 (xfr#1, …)`.
+/// in `text`, such as `  1,234,567  45%  10.00MB/s  0:00:01 (xfr#1, …)`. The
+/// copy runs rsync with `LC_ALL=C`; other digit grouping is accepted too.
 fn parse_progress(text: &str) -> Option<(u64, u64)> {
     text.split(['\r', '\n']).rev().find_map(|line| {
         let mut fields = line.split_whitespace();
-        let bytes = fields.next()?.replace(',', "").parse().ok()?;
+        let bytes = fields.next()?;
+        if !bytes.starts_with(|c: char| c.is_ascii_digit())
+            || !bytes
+                .chars()
+                .all(|c| c.is_ascii_digit() || ",.'".contains(c))
+        {
+            return None;
+        }
+        let bytes = bytes
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .ok()?;
         let percent = fields.next()?.strip_suffix('%')?.parse().ok()?;
         Some((bytes, percent))
     })
+}
+
+/// Waits for and holds `~/.ssh/.arcnix-keys.lock` while `body` edits
+/// authorized_keys, so concurrent copies from one account never lose each
+/// other's changes. A lock older than a minute is from an interrupted run.
+fn with_keys_lock(body: &str) -> String {
+    format!(
+        "lock=\"$HOME/.ssh/.arcnix-keys.lock\"\ntries=0\n\
+         until mkdir \"$lock\" 2>/dev/null; do\n\
+           tries=$((tries + 1))\n\
+           if [ \"$tries\" -eq 10 ]; then find \"$HOME/.ssh/\" -maxdepth 1 -name .arcnix-keys.lock -type d -mmin +1 -exec rmdir {{}} + 2>/dev/null || true; fi\n\
+           [ \"$tries\" -lt 30 ] || {{ echo 'authorized_keys is busy' >&2; exit 84; }}\n\
+           sleep 1\n\
+         done\n\
+         trap 'rmdir \"$lock\" 2>/dev/null' EXIT\n{body}"
+    )
 }
 
 /// The SSH options both the probe and rsync use to reach the source: only
@@ -175,27 +214,30 @@ fn reason(output: &CommandOutput, fallback: &str) -> String {
     }
 }
 
-/// Checks the destination's tools and folder, removes folders of interrupted
-/// runs, and makes a private folder with a new key pair and the source's
-/// verified host key. Prints the folder and the public key.
-fn destination_prepare(folder: &str, known_host: &str) -> String {
+/// Checks the destination's tools and folder, removes key folders of
+/// interrupted runs, and creates `key_folder` with a new key pair and the
+/// source's verified host key. Prints the public key.
+fn destination_prepare(folder: &str, known_host: &str, key_folder: &str) -> String {
     format!(
-        "# arcnix:direct:destination-prepare\nset -eu\numask 077\n\
+        "# arcnix:direct:destination-prepare\nset -eu\numask 077\nexport LC_ALL=C\n\
          for tool in rsync ssh ssh-keygen; do command -v \"$tool\" >/dev/null 2>&1 || {{ echo \"$tool is not installed on the destination server\" >&2; exit 81; }}; done\n\
          [ -d {folder} ] || {{ echo 'The destination folder does not exist' >&2; exit 82; }}\n\
          find /tmp/ -maxdepth 1 -name 'arcnix-direct-key.*' -type d -user \"$(id -u)\" -mmin +1440 -exec rm -rf {{}} + 2>/dev/null || true\n\
-         dir=$(mktemp -d /tmp/arcnix-direct-key.XXXXXXXXXX)\n\
+         dir={key_folder}\nmkdir -m 700 \"$dir\"\n\
          ssh-keygen -q -t ed25519 -N '' -C arcnix-direct -f \"$dir/key\" >/dev/null\n\
          printf '%s\\n' {known} > \"$dir/known_hosts\"\n\
-         printf '%s\\n' \"$dir\"\ncat \"$dir/key.pub\"",
+         cat \"$dir/key.pub\"",
         folder = shell_path(folder),
         known = shell_path(known_host),
+        key_folder = shell_path(key_folder),
     )
 }
 
 /// Runs rsync on the destination, pulling `name` from the source into
 /// `folder`. A heartbeat on stderr stops rsync once the channel is closed, and
-/// the private key folder is removed when the copy ends.
+/// the private key folder is removed when the copy ends. Without `replace`,
+/// existing files, and the permissions and times of existing folders, are
+/// kept.
 fn destination_copy(
     key_folder: &str,
     ssh: &str,
@@ -206,8 +248,8 @@ fn destination_copy(
     let destination = format!("{}/", folder.trim_end_matches('/'));
     format!(
         "# arcnix:direct:copy\nd={key}\ntrap 'rm -rf \"$d\"' EXIT\ntrap '' PIPE\n\
-         unset RSYNC_PROTECT_ARGS RSYNC_OLD_ARGS RSYNC_RSH\n\
-         rsync -rlpt --no-inc-recursive --info=progress2{keep} -e {ssh} {source} {destination} </dev/null &\n\
+         export LC_ALL=C\nunset RSYNC_PROTECT_ARGS RSYNC_OLD_ARGS RSYNC_RSH\n\
+         rsync {options} --no-inc-recursive --info=progress2 -e {ssh} {source} {destination} </dev/null &\n\
          pid=$!\n\
          while kill -0 \"$pid\" 2>/dev/null; do\n\
            printf '\\006' >&2 || {{ kill \"$pid\" 2>/dev/null; wait \"$pid\"; exit 130; }}\n\
@@ -215,7 +257,13 @@ fn destination_copy(
          done\n\
          wait \"$pid\"",
         key = shell_path(key_folder),
-        keep = if replace { "" } else { " --ignore-existing" },
+        // Keeping existing items also keeps the permissions and times of
+        // existing folders that the copy merges into.
+        options = if replace {
+            "-rlpt"
+        } else {
+            "-rlt --omit-dir-times --ignore-existing"
+        },
         ssh = shell_path(ssh),
         source = shell_path(&format!("{ALIAS}:{name}")),
         destination = shell_path(&destination),
@@ -233,9 +281,9 @@ fn rewrite_keys(arguments: &str) -> String {
 }
 
 /// Installs the temporary key on the source, unbound to an address, after
-/// removing expired keys and folders of interrupted runs. Prints the private
-/// folder holding the forced command.
-fn source_prepare(parent: &str, name: &str, key: &str, marker: &str) -> String {
+/// removing expired keys and folders of interrupted runs. `folder` holds the
+/// forced command.
+fn source_prepare(parent: &str, name: &str, key: &str, marker: &str, folder: &str) -> String {
     let serve = SERVE
         .replace("@PARENT@", &shell_path(parent))
         .replace("@NAME@", &shell_path(name));
@@ -245,30 +293,33 @@ fn source_prepare(parent: &str, name: &str, key: &str, marker: &str) -> String {
             "{ n = split($NF, p, \":\"); if (n == 3 && p[1] == \"arcnix-direct\" && p[3] ~ /^[0-9]+$/ && p[3] + 0 < now) next; print }"
         )
     ));
+    let edit = with_keys_lock(&format!(
+        "[ -e \"$keys\" ] || {{ : > \"$keys\"; chmod 600 \"$keys\"; }}\n\
+         [ -f \"$keys\" ] && [ ! -L \"$keys\" ] || {{ echo 'authorized_keys is not a regular file' >&2; exit 82; }}\n\
+         {sweep}\n\
+         if [ -s \"$keys\" ] && [ -n \"$(tail -c 1 \"$keys\")\" ]; then printf '\\n' >> \"$keys\"; fi\n\
+         printf '%s\\n' \"no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding,command=\\\"/bin/sh $dir/serve\\\" \"{key}\" {marker}$expires\" >> \"$keys\"",
+        key = shell_path(key),
+    ));
     format!(
-        "# arcnix:direct:source-prepare\nset -eu\numask 077\n\
+        "# arcnix:direct:source-prepare\nset -eu\numask 077\nexport LC_ALL=C\n\
          command -v rsync >/dev/null 2>&1 || {{ echo 'rsync is not installed on the source server' >&2; exit 81; }}\n\
          [ -e {source} ] || {{ echo 'The source no longer exists' >&2; exit 82; }}\n\
          now=$(date +%s)\nkeys=\"$HOME/.ssh/authorized_keys\"\n\
          [ -d \"$HOME/.ssh\" ] || mkdir -m 700 \"$HOME/.ssh\"\n\
-         [ -e \"$keys\" ] || {{ : > \"$keys\"; chmod 600 \"$keys\"; }}\n\
-         [ -f \"$keys\" ] && [ ! -L \"$keys\" ] || {{ echo 'authorized_keys is not a regular file' >&2; exit 82; }}\n\
-         {sweep}\n\
          find /tmp/ -maxdepth 1 -name 'arcnix-direct-source.*' -type d -user \"$(id -u)\" | while read -r old; do\n\
            expires=$(cat \"$old/expires\" 2>/dev/null) || expires=0\n\
            case $expires in ''|*[!0-9]*) expires=0;; esac\n\
            if [ \"$expires\" -lt \"$now\" ]; then rm -rf \"$old\"; fi\n\
          done\n\
-         dir=$(mktemp -d /tmp/arcnix-direct-source.XXXXXXXXXX)\n\
+         dir={folder}\nmkdir -m 700 \"$dir\"\n\
          expires=$((now + {KEY_WINDOW}))\n\
          printf '%s\\n' \"$expires\" > \"$dir/expires\"\n\
          printf '%s' {serve} > \"$dir/serve\"\n\
-         if [ -s \"$keys\" ] && [ -n \"$(tail -c 1 \"$keys\")\" ]; then printf '\\n' >> \"$keys\"; fi\n\
-         printf '%s\\n' \"no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding,command=\\\"/bin/sh $dir/serve\\\" \"{key}\" {marker}$expires\" >> \"$keys\"\n\
-         printf '%s\\n' \"$dir\"",
+         {edit}",
         source = shell_path(&format!("{}/{name}", parent.trim_end_matches('/'))),
         serve = shell_path(&serve),
-        key = shell_path(key),
+        folder = shell_path(folder),
     )
 }
 
@@ -278,8 +329,8 @@ fn source_bind(marker: &str, address: &str, folder: &str) -> String {
         "{{ if (index($NF, \"{marker}\") == 1) print \"from=\\\"{address}\\\",\" $0; else print }}"
     ));
     format!(
-        "# arcnix:direct:source-bind\nset -eu\numask 077\nkeys=\"$HOME/.ssh/authorized_keys\"\n{}\n: > {}/ready",
-        rewrite_keys(&bind),
+        "# arcnix:direct:source-bind\nset -eu\numask 077\nexport LC_ALL=C\nkeys=\"$HOME/.ssh/authorized_keys\"\n{}\n: > {}/ready",
+        with_keys_lock(&rewrite_keys(&bind)),
         shell_path(folder)
     )
 }
@@ -288,13 +339,26 @@ fn source_bind(marker: &str, address: &str, folder: &str) -> String {
 fn source_cleanup(marker: &str, folder: &str) -> String {
     let remove = rewrite_keys(&shell_path(&format!("index($NF, \"{marker}\") != 1")));
     format!(
-        "# arcnix:direct:source-cleanup\numask 077\nkeys=\"$HOME/.ssh/authorized_keys\"\n\
-         if [ -f \"$keys\" ] && [ ! -L \"$keys\" ]; then\n{remove}\nfi\nrm -rf {}",
-        shell_path(folder)
+        "# arcnix:direct:source-cleanup\numask 077\nexport LC_ALL=C\nrm -rf {}\nkeys=\"$HOME/.ssh/authorized_keys\"\n\
+         if [ -f \"$keys\" ] && [ ! -L \"$keys\" ]; then\n{}\nfi",
+        shell_path(folder),
+        with_keys_lock(&remove),
     )
 }
 
 impl RemoteSession {
+    /// Runs a script that edits authorized_keys; it may wait for the lock.
+    fn exec_keys(&self, script: &str) -> Result<CommandOutput> {
+        self.exec_stream_checked(
+            script,
+            None,
+            Duration::from_secs(90),
+            None,
+            false,
+            |_, _| Ok(()),
+        )
+    }
+
     /// The host key this session verified, as `(HostKeyAlgorithms, known_hosts
     /// key)`, for another server to trust exactly this key.
     fn verified_host_key(&self) -> Result<(String, String)> {
@@ -331,7 +395,8 @@ impl RemoteSession {
     /// rsync running here, as described in the module documentation. This
     /// server reaches the source at `from_profile`'s address. With `replace`,
     /// files that differ from the source are replaced; otherwise existing
-    /// files are kept.
+    /// files are kept. `progress` receives the bytes copied and the estimated
+    /// total, 0 while unknown.
     #[allow(clippy::too_many_arguments)]
     pub fn direct_copy(
         &self,
@@ -372,36 +437,36 @@ impl RemoteSession {
             Ok(checked) => checked,
             Err(error) => return unavailable(error),
         };
-        let prepared = self
-            .exec(&destination_prepare(folder, &known_host))
-            .and_then(|output| {
-                ensure!(
-                    output.exit_code == 0,
-                    "{}",
-                    reason(&output, "The destination server cannot run a direct copy")
-                );
-                let mut lines = output.stdout.lines();
-                Ok((
-                    private_folder(lines.next().unwrap_or_default(), KEY_FOLDER)?,
-                    public_key(lines.next().unwrap_or_default())?,
-                ))
-            });
-        let (key_folder, key) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => return unavailable(error),
-        };
-        let ssh = ssh_command(&key_folder, &address, &algorithms);
-        let result = self.direct_from_source(
-            from,
-            &ssh,
-            &key_folder,
-            &key,
-            (&parent, &name),
-            folder,
-            replace,
-            cancel,
-            progress,
-        );
+        let key_folder = private_folder(KEY_FOLDER);
+        let result = (|| {
+            let prepared = self
+                .exec(&destination_prepare(folder, &known_host, &key_folder))
+                .and_then(|output| {
+                    ensure!(
+                        output.exit_code == 0,
+                        "{}",
+                        reason(&output, "The destination server cannot run a direct copy")
+                    );
+                    public_key(&output.stdout)
+                });
+            let key = match prepared {
+                Ok(key) => key,
+                Err(error) => return unavailable(error),
+            };
+            let ssh = ssh_command(&key_folder, &address, &algorithms);
+            self.direct_from_source(
+                from,
+                &ssh,
+                &key_folder,
+                &key,
+                (&parent, &name),
+                folder,
+                replace,
+                cancel,
+                progress,
+            )
+        })();
+        // Also after a prepare step that failed part-way.
         let _ = self.exec(&format!(
             "# arcnix:direct:destination-cleanup\nrm -rf {}",
             shell_path(&key_folder)
@@ -423,33 +488,36 @@ impl RemoteSession {
         mut progress: impl FnMut(u64, u64),
     ) -> Result<DirectCopy> {
         let marker = format!("arcnix-direct:{}:", new_id());
-        let prepared = from
-            .exec(&source_prepare(parent, name, key, &marker))
-            .and_then(|output| {
-                ensure!(
-                    output.exit_code == 0,
-                    "{}",
-                    reason(&output, "The source server cannot serve a direct copy")
-                );
-                private_folder(&output.stdout, SOURCE_FOLDER)
-            });
-        let source_folder = match prepared {
-            Ok(folder) => folder,
-            Err(error) => return unavailable(error),
-        };
-        let result = self.direct_copy_bound(
-            from,
-            ssh,
-            key_folder,
-            &source_folder,
-            &marker,
-            name,
-            folder,
-            replace,
-            cancel,
-            &mut progress,
-        );
-        let _ = from.exec(&source_cleanup(&marker, &source_folder));
+        let source_folder = private_folder(SOURCE_FOLDER);
+        let result = (|| {
+            let prepared = from
+                .exec_keys(&source_prepare(parent, name, key, &marker, &source_folder))
+                .and_then(|output| {
+                    ensure!(
+                        output.exit_code == 0,
+                        "{}",
+                        reason(&output, "The source server cannot serve a direct copy")
+                    );
+                    Ok(())
+                });
+            if let Err(error) = prepared {
+                return unavailable(error);
+            }
+            self.direct_copy_bound(
+                from,
+                ssh,
+                key_folder,
+                &source_folder,
+                &marker,
+                name,
+                folder,
+                replace,
+                cancel,
+                &mut progress,
+            )
+        })();
+        // Also after a prepare step that failed part-way.
+        let _ = from.exec_keys(&source_cleanup(&marker, &source_folder));
         result
     }
 
@@ -494,7 +562,7 @@ impl RemoteSession {
             Err(error) => return unavailable(error),
         };
         let bound = from
-            .exec(&source_bind(marker, &address, source_folder))
+            .exec_keys(&source_bind(marker, &address, source_folder))
             .and_then(|output| {
                 ensure!(
                     output.exit_code == 0,
@@ -515,12 +583,13 @@ impl RemoteSession {
                 if let Some(end) = pending.rfind(['\r', '\n']) {
                     if let Some((done, percent)) = parse_progress(&pending[..end]) {
                         started = true;
+                        // Unknown (0) until rsync reports a percentage.
                         let total = if percent > 0 {
-                            done.saturating_mul(100) / percent
+                            (done.saturating_mul(100) / percent).max(done)
                         } else {
                             0
                         };
-                        progress(done, total.max(done));
+                        progress(done, total);
                     }
                     pending.drain(..=end);
                 }
@@ -553,22 +622,23 @@ mod tests {
         let text = "          0   0%    0.00kB/s    0:00:00 (xfr#0, to-chk=0/2)\r\
                     \x20 1,048,576  50%    1.00MB/s    0:00:01 (xfr#1, to-chk=1/2)\r";
         assert_eq!(parse_progress(text), Some((1_048_576, 50)));
+        assert_eq!(
+            parse_progress("  1.048.576  50%  1,00MB/s\r"),
+            Some((1_048_576, 50))
+        );
         assert_eq!(parse_progress("sending incremental file list\n"), None);
+        assert_eq!(parse_progress("file.txt\n"), None);
     }
 
     #[test]
     fn only_expected_helper_output_is_accepted() {
-        assert!(private_folder("/tmp/arcnix-direct-key.AbC123xyz0\n", KEY_FOLDER).is_ok());
-        for folder in [
-            "/tmp/arcnix-direct-source.AbC123xyz0",
-            "/tmp/arcnix-direct-key.short",
-            "/tmp/arcnix-direct-key.AbC123xy;0",
-            "/home/x",
-        ] {
-            assert!(private_folder(folder, KEY_FOLDER).is_err(), "{folder}");
-        }
+        let folder = private_folder(KEY_FOLDER);
+        let suffix = folder.strip_prefix(KEY_FOLDER).unwrap();
+        assert!(suffix.len() == 10 && suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(folder, private_folder(KEY_FOLDER));
+        // A login banner before the key is ignored.
         assert_eq!(
-            public_key("ssh-ed25519 AAAAC3Nza+/= arcnix-direct").unwrap(),
+            public_key("Welcome\nssh-ed25519 AAAAC3Nza+/= arcnix-direct\n").unwrap(),
             "ssh-ed25519 AAAAC3Nza+/="
         );
         assert!(public_key("ssh-rsa AAAA").is_err());
@@ -665,17 +735,20 @@ mod tests {
         // client's path is ignored.
         let (code, stdout, _) = serve(Some(rsync), true, 60);
         assert_eq!(code, 0);
-        assert_eq!(stdout, "<parent>|--server|--sender|-lrtpe.LsfxCIvu|.|it's|");
+        assert_eq!(
+            stdout,
+            "<parent>|--server|--sender|-lrtpe.LsfxCIvu|.|./it's|"
+        );
         let (code, stdout, _) = serve(Some("rsync --server --sender -lr . x"), true, 60);
         assert_eq!(
             (code, stdout.as_str()),
-            (0, "<parent>|--server|--sender|-lr|.|it's|")
+            (0, "<parent>|--server|--sender|-lr|.|./it's|")
         );
         // Anything after the path is never run.
         let (code, stdout, _) = serve(Some("rsync --server --sender -lr . x; id"), true, 60);
         assert_eq!(
             (code, stdout.as_str()),
-            (0, "<parent>|--server|--sender|-lr|.|it's|")
+            (0, "<parent>|--server|--sender|-lr|.|./it's|")
         );
 
         for refused in [
@@ -750,13 +823,13 @@ mod tests {
         .unwrap();
         let marker = "arcnix-direct:me:";
         let parent = source.to_str().unwrap();
+        let folder = private_folder(SOURCE_FOLDER);
 
-        let (code, stdout, stderr) = run_source(
-            &source_prepare(parent, "file x", "ssh-ed25519 AAAAkey3", marker),
+        let (code, _, stderr) = run_source(
+            &source_prepare(parent, "file x", "ssh-ed25519 AAAAkey3", marker, &folder),
             &home,
         );
         assert_eq!(code, 0, "{stderr}");
-        let folder = private_folder(&stdout, SOURCE_FOLDER).unwrap();
         let text = fs::read_to_string(&keys).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines[..2], [mine, other.as_str()]);
@@ -773,7 +846,8 @@ mod tests {
         assert!(text.ends_with('\n'));
         let serve = fs::read_to_string(format!("{folder}/serve")).unwrap();
         assert!(serve.contains(&format!("cd {}", shell_path(parent))));
-        assert!(serve.contains("exec rsync --server --sender \"-$flags\" . 'file x'"));
+        assert!(serve.contains("exec rsync --server --sender \"-$flags\" . ./'file x'"));
+        assert!(!home.join(".ssh/.arcnix-keys.lock").exists());
         assert_eq!(
             fs::metadata(&keys).unwrap().permissions().mode() & 0o777,
             0o600
@@ -796,11 +870,53 @@ mod tests {
         assert!(!Path::new(&folder).exists());
 
         // A missing source is refused before anything is written.
+        let missing = private_folder(SOURCE_FOLDER);
         let (code, _, stderr) = run_source(
-            &source_prepare(parent, "missing", "ssh-ed25519 AAAAkey3", marker),
+            &source_prepare(parent, "missing", "ssh-ed25519 AAAAkey3", marker, &missing),
             &home,
         );
         assert_eq!(code, 82, "{stderr}");
+        assert_eq!(
+            fs::read_to_string(&keys).unwrap(),
+            format!("{mine}\n{other}\n")
+        );
+        assert!(!Path::new(&missing).exists());
+
+        // Copies running at once from one account keep each other's keys.
+        let markers = (0..4)
+            .map(|index| {
+                (
+                    format!("arcnix-direct:run{index}:"),
+                    private_folder(SOURCE_FOLDER),
+                )
+            })
+            .collect::<Vec<_>>();
+        let scripts = markers
+            .iter()
+            .map(|(marker, folder)| {
+                source_prepare(parent, "file x", "ssh-ed25519 AAAAkey3", marker, folder)
+            })
+            .collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            for script in &scripts {
+                let home = &home;
+                scope.spawn(move || assert_eq!(run_source(script, home).0, 0));
+            }
+        });
+        let text = fs::read_to_string(&keys).unwrap();
+        for (marker, _) in &markers {
+            assert_eq!(text.matches(marker.as_str()).count(), 1, "{marker}");
+        }
+        let scripts = markers
+            .iter()
+            .map(|(marker, folder)| source_cleanup(marker, folder))
+            .collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            for script in &scripts {
+                let home = &home;
+                scope.spawn(move || assert_eq!(run_source(script, home).0, 0));
+            }
+        });
         assert_eq!(
             fs::read_to_string(&keys).unwrap(),
             format!("{mine}\n{other}\n")
@@ -816,12 +932,13 @@ mod tests {
         let target = home.join("target dir");
         fs::create_dir_all(&target).unwrap();
         let known = "arcnix-source ssh-ed25519 AAAAkey4";
-        let (code, stdout, stderr) =
-            run_source(&destination_prepare(target.to_str().unwrap(), known), &home);
+        let folder = private_folder(KEY_FOLDER);
+        let (code, stdout, stderr) = run_source(
+            &destination_prepare(target.to_str().unwrap(), known, &folder),
+            &home,
+        );
         assert_eq!(code, 0, "{stderr}");
-        let mut lines = stdout.lines();
-        let folder = private_folder(lines.next().unwrap(), KEY_FOLDER).unwrap();
-        assert!(public_key(lines.next().unwrap()).is_ok());
+        assert!(public_key(&stdout).is_ok());
         assert_eq!(
             fs::read_to_string(format!("{folder}/known_hosts")).unwrap(),
             format!("{known}\n")
@@ -848,6 +965,9 @@ mod tests {
         .unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
         let script = destination_copy(&folder, "ssh -T", "it's", target.to_str().unwrap(), false);
+        let replacing = destination_copy(&folder, "ssh -T", "it's", "/x", true);
+        assert!(replacing.contains("rsync -rlpt --no-inc-recursive"));
+        assert!(!replacing.contains("--ignore-existing"));
         let output = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(&script)
@@ -866,8 +986,8 @@ mod tests {
         assert_eq!(
             stderr,
             format!(
-                "-rlpt|--no-inc-recursive|--info=progress2|--ignore-existing|-e|ssh -T|\
-                 arcnix-source:it's|{}/|",
+                "-rlt|--omit-dir-times|--ignore-existing|--no-inc-recursive|--info=progress2|\
+                 -e|ssh -T|arcnix-source:it's|{}/|",
                 target.display()
             )
         );

@@ -2630,7 +2630,8 @@ impl RemoteSession {
             true,
             false,
             Some(cancel),
-            true,
+            // Callers read progress from the callback; keep no stdout tail.
+            false,
             on_output,
         )
     }

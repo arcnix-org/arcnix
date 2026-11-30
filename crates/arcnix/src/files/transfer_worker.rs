@@ -644,7 +644,16 @@ impl Pool {
                         }
                         Task::Direct(run, reply) => {
                             let result = direct_copy(&run, &sessions);
-                            if result.is_err() {
+                            // A check that failed on a lost connection comes back as
+                            // unavailable; the relay that follows reconnects. An rsync
+                            // error leaves both sessions usable.
+                            if match &result {
+                                Ok(DirectCopy::Copied) => false,
+                                Ok(DirectCopy::Unavailable(_)) => true,
+                                Err(error) => {
+                                    arcnix_core::transport_error::is_connection_error(error)
+                                }
+                            } {
                                 sessions.lost();
                             }
                             let _ = reply.send(match result {
@@ -932,7 +941,8 @@ fn direct_copy(run: &Run, sessions: &Sessions) -> Result<DirectCopy> {
     }
     let folder = if folder.is_empty() { "/" } else { folder };
     let mut emitted: Option<Instant> = None;
-    sessions.destination().direct_copy(
+    let mut copied = 0;
+    let result = sessions.destination().direct_copy(
         source,
         &access.profile,
         relay,
@@ -940,12 +950,18 @@ fn direct_copy(run: &Run, sessions: &Sessions) -> Result<DirectCopy> {
         replace,
         &run.stop,
         |done, total| {
+            copied = done;
             if emitted.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
                 emitted = Some(Instant::now());
                 run.send(Update::Progress(run.job.id.clone(), done, total, done));
             }
         },
-    )
+    );
+    // The last progress line may have been throttled away.
+    if matches!(result, Ok(DirectCopy::Copied)) {
+        run.send(Update::Progress(run.job.id.clone(), copied, copied, copied));
+    }
+    result
 }
 
 /// Runs a direct copy when the job asks for one. Returns whether it copied
