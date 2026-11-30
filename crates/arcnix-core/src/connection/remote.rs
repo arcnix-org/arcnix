@@ -28,6 +28,8 @@ mod file_admin;
 mod file_pager;
 #[path = "remote_recycle.rs"]
 mod recycle;
+#[path = "remote_relay.rs"]
+mod relay;
 #[path = "remote_resume.rs"]
 mod resume;
 pub use file_actions::{DesktopDrop, FileAction, is_archive_name};
@@ -207,6 +209,12 @@ struct TreeEntry {
     directory: bool,
     size: u64,
     modified: Option<u64>,
+}
+
+/// A scanned remote transfer source.
+enum RemoteSource {
+    File { size: u64, modified: Option<u64> },
+    Folder(TreePlan),
 }
 
 #[derive(Default)]
@@ -1040,6 +1048,7 @@ impl RemoteSession {
                     remote_path: remote.to_owned(),
                     size: metadata.len(),
                     source_modified: local_modified(&metadata),
+                    relay: None,
                 }],
                 total_bytes: metadata.len(),
                 is_directory: false,
@@ -1073,6 +1082,7 @@ impl RemoteSession {
                     remote_path: destination,
                     size: item.size,
                     source_modified: local_modified(&metadata),
+                    relay: None,
                 });
             }
         }
@@ -1090,6 +1100,47 @@ impl RemoteSession {
         })
     }
 
+    /// Inspects a remote transfer source: a regular file, or a folder whose
+    /// tree is scanned with names validated for the destination (local for a
+    /// download) and whose subfolders are rechecked after the scan.
+    fn scan_remote_source(
+        &self,
+        root: &str,
+        for_download: bool,
+        cancel: &AtomicBool,
+    ) -> Result<RemoteSource> {
+        check_cancel(cancel)?;
+        validate_path(root)?;
+        let metadata = self
+            .sftp()?
+            .lstat(Path::new(root))
+            .context("Cannot inspect transfer source")?;
+        ensure!(!metadata.file_type().is_symlink(), "不传输符号链接");
+        ensure!(
+            metadata.is_dir() || metadata.is_file(),
+            "Transfer source must be a regular file or directory"
+        );
+        if metadata.is_file() {
+            return Ok(RemoteSource::File {
+                size: metadata.size.context("Remote file size unavailable")?,
+                modified: metadata.mtime,
+            });
+        }
+        let mut scanned = TreePlan::default();
+        self.scan_remote_tree(root, "", 0, cancel, &mut scanned, for_download)?;
+        for item in scanned.entries.iter().filter(|item| item.directory) {
+            check_cancel(cancel)?;
+            let metadata = self
+                .sftp()?
+                .lstat(Path::new(&tree_remote(root, &item.relative)))?;
+            ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "Source directory changed during transfer"
+            );
+        }
+        Ok(RemoteSource::Folder(scanned))
+    }
+
     /// Prevalidates download names and types, then prepares all destination
     /// directories, including empty ones, before returning the file manifest.
     pub fn prepare_download(
@@ -1098,34 +1149,24 @@ impl RemoteSession {
         local: &Path,
         cancel: &AtomicBool,
     ) -> Result<TransferPlan> {
-        check_cancel(cancel)?;
-        validate_path(remote)?;
-        let metadata = self
-            .sftp()?
-            .lstat(Path::new(remote))
-            .context("Cannot inspect download source")?;
-        ensure!(!metadata.file_type().is_symlink(), "不传输符号链接");
-        ensure!(
-            metadata.is_dir() || metadata.is_file(),
-            "Download source must be a regular file or directory"
-        );
-        if metadata.is_file() {
-            let size = metadata.size.context("Remote file size unavailable")?;
-            return Ok(TransferPlan {
-                files: vec![PlannedFile {
-                    relative_path: remote.rsplit('/').next().unwrap_or(remote).to_owned(),
-                    local_path: local.to_owned(),
-                    remote_path: remote.to_owned(),
-                    size,
-                    source_modified: metadata.mtime,
-                }],
-                total_bytes: size,
-                is_directory: false,
-                merged_directory: false,
-            });
-        }
-        let mut scanned = TreePlan::default();
-        self.scan_remote(remote, "", 0, cancel, &mut scanned)?;
+        let scanned = match self.scan_remote_source(remote, true, cancel)? {
+            RemoteSource::File { size, modified } => {
+                return Ok(TransferPlan {
+                    files: vec![PlannedFile {
+                        relative_path: remote.rsplit('/').next().unwrap_or(remote).to_owned(),
+                        local_path: local.to_owned(),
+                        remote_path: remote.to_owned(),
+                        size,
+                        source_modified: modified,
+                        relay: None,
+                    }],
+                    total_bytes: size,
+                    is_directory: false,
+                    merged_directory: false,
+                });
+            }
+            RemoteSource::Folder(scanned) => scanned,
+        };
         let mut files = Vec::new();
         let mut directories = Vec::new();
         for item in &scanned.entries {
@@ -1133,11 +1174,6 @@ impl RemoteSession {
             let source = tree_remote(remote, &item.relative);
             let destination = tree_local(local, &item.relative);
             if item.directory {
-                let metadata = self.sftp()?.lstat(Path::new(&source))?;
-                ensure!(
-                    metadata.is_dir() && !metadata.file_type().is_symlink(),
-                    "Source directory changed during transfer"
-                );
                 directories.push(destination);
             } else {
                 files.push(PlannedFile {
@@ -1146,6 +1182,7 @@ impl RemoteSession {
                     remote_path: source,
                     size: item.size,
                     source_modified: item.modified,
+                    relay: None,
                 });
             }
         }
@@ -1177,9 +1214,13 @@ impl RemoteSession {
     ) -> Result<TransferSummary> {
         check_cancel(cancel)?;
         validate_path(&file.remote_path)?;
+        ensure!(
+            file.relay.is_none(),
+            "A relayed file must be copied with relay_planned_file"
+        );
         let result = match direction {
             TransferDirection::Upload => self.upload_file(
-                &file.local_path,
+                relay::UploadSource::Local(&file.local_path),
                 &file.remote_path,
                 cancel,
                 progress,
@@ -2173,14 +2214,23 @@ impl RemoteSession {
         progress: impl FnMut(u64, u64, u64),
         on_conflict: impl FnMut(&TransferConflict) -> Result<ConflictAction>,
     ) -> Result<TransferSummary> {
-        self.upload_file(local, remote, cancel, progress, on_conflict, None)
+        self.upload_file(
+            relay::UploadSource::Local(local),
+            remote,
+            cancel,
+            progress,
+            on_conflict,
+            None,
+        )
     }
 
     /// A planned copy keeps a large file's partial after a connection loss and continues
     /// it on the next attempt; see `remote_resume.rs`.
+    /// Copies `source` (a local file, or a file on another server for a
+    /// relay) into `remote` on this server.
     fn upload_file(
         &self,
-        local: &Path,
+        source: relay::UploadSource<'_>,
         remote: &str,
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64, u64, u64),
@@ -2189,40 +2239,33 @@ impl RemoteSession {
     ) -> Result<TransferSummary> {
         validate_path(remote)?;
         check_cancel(cancel)?;
-        let metadata = fs::symlink_metadata(local).context("Cannot inspect upload source")?;
-        ensure!(
-            metadata.is_file() && !metadata.is_symlink(),
-            "Upload source must be a regular file, not a directory or symlink"
-        );
+        let (size, modified) = source.inspect()?;
         if let Some(file) = planned {
             ensure!(
-                metadata.len() == file.size && local_modified(&metadata) == file.source_modified,
+                size == file.size && modified == file.source_modified,
                 "Source file changed after directory scan"
             );
         }
+        let conflict = |target: (u64, Option<u64>)| TransferConflict {
+            direction: TransferDirection::Upload,
+            source_path: source.display(),
+            destination_path: remote.into(),
+            source_size: size,
+            destination_size: target.0,
+            source_modified: modified,
+            destination_modified: target.1,
+        };
         let mut approved = self.remote_target(remote)?;
         if let Some(target) = approved
-            && resolve_conflict(
-                &mut on_conflict,
-                TransferConflict {
-                    direction: TransferDirection::Upload,
-                    source_path: local.to_string_lossy().into_owned(),
-                    destination_path: remote.into(),
-                    source_size: metadata.len(),
-                    destination_size: target.0,
-                    source_modified: local_modified(&metadata),
-                    destination_modified: target.1,
-                },
-                cancel,
-            )?
+            && resolve_conflict(&mut on_conflict, conflict(target), cancel)?
         {
-            progress(metadata.len(), metadata.len(), 0);
+            progress(size, size, 0);
             return Ok(TransferSummary {
                 transferred_files: 0,
                 skipped_files: 1,
             });
         }
-        let mut input = fs::File::open(local).context("Cannot open upload source")?;
+        let mut input = source.open()?;
         let identity = planned.and_then(|file| {
             resume::Identity::planned(&self.resume_scope, TransferDirection::Upload, file)
         });
@@ -2249,7 +2292,7 @@ impl RemoteSession {
                     inner: &mut output,
                     session: &self.session,
                 },
-                metadata.len() - offset,
+                size - offset,
                 cancel,
                 &mut |done, total| progress(offset + done, offset + total, done),
             )?;
@@ -2260,19 +2303,7 @@ impl RemoteSession {
             if let Some(target) = current
                 && current != approved
             {
-                if resolve_conflict(
-                    &mut on_conflict,
-                    TransferConflict {
-                        direction: TransferDirection::Upload,
-                        source_path: local.to_string_lossy().into_owned(),
-                        destination_path: remote.into(),
-                        source_size: metadata.len(),
-                        destination_size: target.0,
-                        source_modified: local_modified(&metadata),
-                        destination_modified: target.1,
-                    },
-                    cancel,
-                )? {
+                if resolve_conflict(&mut on_conflict, conflict(target), cancel)? {
                     return Ok(TransferSummary {
                         transferred_files: 0,
                         skipped_files: 1,
@@ -2282,11 +2313,8 @@ impl RemoteSession {
             }
             check_cancel(cancel)?;
             if let Some(file) = planned {
-                let current = fs::symlink_metadata(local)?;
                 ensure!(
-                    current.is_file()
-                        && current.len() == file.size
-                        && local_modified(&current) == file.source_modified,
+                    source.inspect()? == (file.size, file.source_modified),
                     "Source file changed during transfer"
                 );
             }

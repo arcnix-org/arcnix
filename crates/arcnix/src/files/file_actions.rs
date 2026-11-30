@@ -27,13 +27,61 @@ pub(crate) fn has_selection(s: &State) -> bool {
     s.local_desktop.is_none() && !selected(s).is_empty()
 }
 
+/// Items copied in Files and the server they are on. Pasting them on another
+/// connected server relays them there through Arcnix.
+#[derive(Clone)]
+pub(crate) struct Clipboard {
+    pub server_id: String,
+    pub paths: Vec<String>,
+}
+
 pub(crate) fn copy(ui: &Ui) {
     ui.state.revise(|s| {
         let paths = selected(s);
-        if s.workspace_page.is_files() && !paths.is_empty() {
-            s.workbench.files.clipboard = paths;
+        if s.workspace_page.is_files()
+            && !paths.is_empty()
+            && let Some(server_id) = s.selected.clone()
+        {
+            s.file_clipboard = Some(Clipboard { server_id, paths });
         }
     });
+}
+
+/// Whether a background session can take part in a relay: a connected
+/// server with SFTP.
+fn relay_ready(session: &ServerSession) -> bool {
+    session.connected && session.sftp_available && session.local_desktop.is_none()
+}
+
+/// Whether `id` is another connected server a relay can read from or write to.
+pub(crate) fn relay_server(s: &State, id: &str) -> bool {
+    s.selected.as_deref() != Some(id)
+        && s.parked.get(&Some(id.to_owned())).is_some_and(relay_ready)
+        && s.config.servers.iter().any(|p| p.id == id)
+}
+
+/// Other connected servers with SFTP and their names, sorted by name.
+pub(crate) fn relay_servers(s: &State) -> Vec<(String, String)> {
+    let mut servers = s
+        .parked
+        .iter()
+        .filter_map(|(id, session)| {
+            let id = id.as_ref()?;
+            if !relay_ready(session) || s.selected.as_ref() == Some(id) {
+                return None;
+            }
+            let name = s.config.servers.iter().find(|p| &p.id == id)?.name.clone();
+            Some((id.clone(), name))
+        })
+        .collect::<Vec<_>>();
+    servers.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    servers
+}
+
+fn clipboard_ready(s: &State) -> bool {
+    s.file_clipboard.as_ref().is_some_and(|clipboard| {
+        Some(&clipboard.server_id) == s.selected.as_ref() || relay_server(s, &clipboard.server_id)
+    })
 }
 
 fn current_folder(s: &State) -> Option<&str> {
@@ -41,20 +89,61 @@ fn current_folder(s: &State) -> Option<&str> {
 }
 
 pub(crate) fn can_paste(s: &State) -> bool {
-    available(s) && current_folder(s).is_some() && !s.workbench.files.clipboard.is_empty()
+    available(s) && current_folder(s).is_some() && clipboard_ready(s)
 }
 
+/// Copies the clipboard into the current folder: on the server itself, or
+/// relayed from the server the items were copied on.
 pub(crate) fn paste(ui: &Ui) {
     let request = ui.state.with(|s| {
         can_paste(s).then(|| {
-            (
-                current_folder(s).unwrap().to_owned(),
-                s.workbench.files.clipboard.clone(),
-            )
+            let clipboard = s.file_clipboard.clone().unwrap();
+            let local = Some(&clipboard.server_id) == s.selected.as_ref();
+            (current_folder(s).unwrap().to_owned(), clipboard, local)
         })
     });
-    if let Some((directory, paths)) = request {
-        start(ui, FileAction::Copy(Some(directory)), paths);
+    match request {
+        Some((directory, clipboard, true)) => {
+            start(ui, FileAction::Copy(Some(directory)), clipboard.paths)
+        }
+        Some((directory, clipboard, false)) => {
+            let target = ui.state.with(|s| s.selected.clone().unwrap_or_default());
+            files_transfer::relay(
+                ui,
+                &clipboard.server_id,
+                &clipboard.paths,
+                &target,
+                &directory,
+            );
+        }
+        None => {}
+    }
+}
+
+pub(crate) fn can_send_to_server(s: &State) -> bool {
+    has_selection(s)
+        && s.selected.is_some()
+        && s.parked
+            .iter()
+            .any(|(id, session)| id.is_some() && *id != s.selected && relay_ready(session))
+}
+
+/// Opens "Send to server…" for the selection.
+pub(crate) fn send_to_server(ui: &Ui) {
+    let dialog = ui.state.with(|s| {
+        let source = s.selected.clone()?;
+        let paths = selected(s);
+        let target = relay_servers(s).into_iter().next()?.0;
+        let destination = files_transfer::relay_folder(s, &target);
+        (can_send_to_server(s)).then_some(Dialog::SendToServer {
+            source,
+            paths,
+            target,
+            destination,
+        })
+    });
+    if let Some(dialog) = dialog {
+        ui.open_dialog(dialog);
     }
 }
 

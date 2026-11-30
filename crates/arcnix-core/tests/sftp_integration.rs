@@ -1907,3 +1907,131 @@ fn permissions_change_recursively_on_the_server() -> Result<()> {
     }
     Ok(())
 }
+
+/// Connects to the fixture as another saved server, standing in for a second
+/// machine: resume partials are scoped to the saved server.
+fn connect_as(id: &str) -> Result<RemoteSession> {
+    let mut profile = profile()?;
+    profile.id = id.into();
+    let pending = PendingConnection::open(&profile)?;
+    let fingerprint = pending.fingerprint().to_owned();
+    pending.authenticate("arcnix-test", &fingerprint)
+}
+
+/// Relays one planned file from `source` to `destination`.
+fn relay_attempt(
+    destination: &RemoteSession,
+    source: &RemoteSession,
+    file: &arcnix_core::transfer::PlannedFile,
+) -> Attempt {
+    let mut first_done = None;
+    let mut sent = 0;
+    let result = destination.relay_planned_file(
+        source,
+        file,
+        &AtomicBool::new(false),
+        |done, total, actual| {
+            assert!(done <= total);
+            first_done.get_or_insert(done);
+            sent = actual;
+        },
+        |_| Ok(arcnix_core::transfer::ConflictAction::Overwrite),
+    );
+    Attempt {
+        result,
+        first_done,
+        sent,
+    }
+}
+
+#[test]
+#[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
+fn relays_copy_folders_between_servers_and_resume_after_a_drop() -> Result<()> {
+    use arcnix_core::transfer::RelaySource;
+    const SIZE: usize = 12 * 1024 * 1024;
+    let root = fixture_root()?;
+    let source = connect()?;
+    let destination = connect_as("relay-destination")?;
+    let id = new_id();
+    // Reads below this folder drop the source connection once (see the marker).
+    let from = format!("/relay-fixture-drop-once-{id}");
+    let source_folder = root.join(from.trim_start_matches('/'));
+    fs::create_dir_all(source_folder.join("nested/empty"))?;
+    fs::write(source_folder.join("small.txt"), b"hello")?;
+    let content = pattern(SIZE, 7);
+    fs::write(source_folder.join("nested/disk.img"), &content)?;
+    let parent = format!("/relay-target-{id}");
+    destination.mkdir(&parent)?;
+    let target = format!("{parent}/copy");
+    let target_folder = root.join(target.trim_start_matches('/'));
+    let relay = RelaySource {
+        server_id: "loopback-fixture".into(),
+        path: from.clone(),
+    };
+
+    // Planning scans the source and creates every folder on the destination.
+    let plan = destination.plan_relay(&source, &relay, &target, &AtomicBool::new(false))?;
+    assert!(plan.is_directory && !plan.merged_directory);
+    assert_eq!(plan.total_bytes, SIZE as u64 + 5);
+    assert!(target_folder.join("nested/empty").is_dir());
+    let file = |name: &str| plan.files.iter().find(|f| f.relative_path == name).unwrap();
+    let (small, large) = (file("small.txt"), file("nested/disk.img"));
+    assert_eq!(large.remote_path, format!("{target}/nested/disk.img"));
+    assert_eq!(
+        large.relay.as_ref().map(|relay| relay.path.as_str()),
+        Some(format!("{from}/nested/disk.img").as_str())
+    );
+    assert!(large.local_path.as_os_str().is_empty());
+    // A relayed file is never read from the local disk.
+    assert!(
+        destination
+            .copy_planned_file(
+                arcnix_core::TransferDirection::Upload,
+                small,
+                &AtomicBool::new(false),
+                &mut |_, _, _| {},
+                &mut |_| Ok(arcnix_core::transfer::ConflictAction::Overwrite),
+            )
+            .is_err()
+    );
+
+    relay_attempt(&destination, &source, small).result?;
+    assert_eq!(fs::read(target_folder.join("small.txt"))?, b"hello");
+
+    // A connection drops part-way through the large file; the destination
+    // keeps its partial.
+    let marker = root
+        .parent()
+        .context("fixture root has no parent")?
+        .join("drop-transfer-after");
+    fs::write(&marker, (4 * 1024 * 1024).to_string())?;
+    let dropped = relay_attempt(&destination, &source, large);
+    let error = dropped.result.unwrap_err();
+    assert!(
+        arcnix_core::transport_error::is_connection_error(&error),
+        "{error:#}"
+    );
+    assert!(!marker.exists());
+    let partials = resume_partials(&target_folder.join("nested"))?;
+    assert_eq!(partials.len(), 1);
+    let kept = fs::metadata(&partials[0])?.len();
+    assert!(kept > DISCARD && kept < SIZE as u64, "kept {kept} bytes");
+
+    // New sessions on both servers continue the partial.
+    let resumed = relay_attempt(&connect_as("relay-destination")?, &connect()?, large);
+    resumed.result?;
+    assert_eq!(resumed.first_done, Some(kept - DISCARD));
+    assert_eq!(resumed.sent, SIZE as u64 - (kept - DISCARD));
+    assert_eq!(fs::read(target_folder.join("nested/disk.img"))?, content);
+    assert!(resume_partials(&target_folder.join("nested"))?.is_empty());
+
+    // A source changed after planning is refused without touching the copy.
+    fs::write(source_folder.join("small.txt"), b"changed")?;
+    let changed = relay_attempt(&connect_as("relay-destination")?, &connect()?, small);
+    assert!(
+        format!("{:#}", changed.result.unwrap_err()).contains("changed"),
+        "a changed source must be refused"
+    );
+    assert_eq!(fs::read(target_folder.join("small.txt"))?, b"hello");
+    Ok(())
+}

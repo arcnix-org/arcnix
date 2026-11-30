@@ -1,5 +1,5 @@
 //! A bounded pool of independent SSH sessions, shared by uploads and downloads.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -8,13 +8,16 @@ use anyhow::Result;
 use arcnix_core::file_capabilities::FileTransfers;
 use arcnix_core::remote::{PendingConnection, RemoteSession, TransferCancelled};
 use arcnix_core::transfer::{
-    ConflictAction, FileProgress, FileStatus, TransferPlan, TransferSummary,
+    ConflictAction, FileProgress, FileStatus, RelaySource, TransferPlan, TransferSummary,
 };
 use arcnix_core::{ServerProfile, TransferDirection, TransferJob};
 use zeroize::Zeroizing;
 
 use crate::worker::{ConflictScope, Response, Update};
 
+/// Whether two jobs touch overlapping paths: the same local path, or the
+/// same path on one server. A relay touches its source server too, and no
+/// local path.
 pub(crate) fn overlap(left: &TransferJob, right: &TransferJob) -> bool {
     fn remote_overlap(left: &str, right: &str) -> bool {
         let left = left.trim_end_matches('/');
@@ -46,9 +49,18 @@ pub(crate) fn overlap(left: &TransferJob, right: &TransferJob) -> bool {
     #[cfg(not(windows))]
     let local_overlap = left.local_path.starts_with(&right.local_path)
         || right.local_path.starts_with(&left.local_path);
-    local_overlap
-        || (left.server_id == right.server_id
-            && remote_overlap(&left.remote_path, &right.remote_path))
+    fn remote_paths(job: &TransferJob) -> impl Iterator<Item = (&str, &str)> {
+        std::iter::once((job.server_id.as_str(), job.remote_path.as_str())).chain(
+            job.relay
+                .iter()
+                .map(|relay| (relay.server_id.as_str(), relay.path.as_str())),
+        )
+    }
+    (left.relay.is_none() && right.relay.is_none() && local_overlap)
+        || remote_paths(left).any(|(server, path)| {
+            remote_paths(right)
+                .any(|(other, other_path)| server == other && remote_overlap(path, other_path))
+        })
 }
 
 const WORKERS: usize = 16;
@@ -69,12 +81,26 @@ struct ConnectFailure {
     retry: bool,
 }
 
-fn connect(run: &Run) -> std::result::Result<RemoteSession, ConnectFailure> {
+/// Opens a session with `access`: the run's server, or a relay's source.
+fn connect(run: &Run, access: &Credentials) -> std::result::Result<RemoteSession, ConnectFailure> {
+    let remote = open_session(access, || run.check())?;
+    run.check().map_err(|error| ConnectFailure {
+        error,
+        retry: false,
+    })?;
+    Ok(remote)
+}
+
+/// Opens an SFTP session with `access`, calling `check` between the
+/// handshake and authentication.
+fn open_session(
+    access: &Credentials,
+    check: impl FnOnce() -> Result<()>,
+) -> std::result::Result<RemoteSession, ConnectFailure> {
     let permanent = |error| ConnectFailure {
         error,
         retry: false,
     };
-    let access = &run.access;
     // Network failures (refused, unreachable, DNS, handshake) are I/O or
     // transport errors; a host key mismatch is neither.
     let pending = PendingConnection::open_for_known_host(&access.profile, &access.fingerprint)
@@ -83,7 +109,7 @@ fn connect(run: &Run) -> std::result::Result<RemoteSession, ConnectFailure> {
                 || arcnix_core::transport_error::is_connection_error(&error),
             error,
         })?;
-    run.check().map_err(permanent)?;
+    check().map_err(permanent)?;
     let remote = pending
         .authenticate(&access.secret, &access.fingerprint)
         .map_err(|error| ConnectFailure {
@@ -95,24 +121,89 @@ fn connect(run: &Run) -> std::result::Result<RemoteSession, ConnectFailure> {
             "SFTP is unavailable for this connection"
         )));
     }
-    run.check().map_err(permanent)?;
     Ok(remote)
 }
 struct Credentials {
     epoch: u64,
+    /// The owning pool's generation: the credentials are stale once it moves
+    /// past `epoch`.
+    generation: Arc<AtomicU64>,
     profile: ServerProfile,
     fingerprint: String,
     secret: Zeroizing<String>,
     revoked: AtomicBool,
+}
+impl Credentials {
+    /// Whether the server's session that attached these is still current.
+    fn current(&self) -> bool {
+        self.epoch == self.generation.load(Ordering::Acquire)
+            && !self.revoked.load(Ordering::Acquire)
+    }
+}
+/// The sessions one pool thread holds: the run's server, and a relay's source.
+#[derive(Default)]
+struct Sessions {
+    destination: Option<(Weak<Credentials>, RemoteSession)>,
+    source: Option<(Weak<Credentials>, RemoteSession)>,
+}
+impl Sessions {
+    fn held(slot: &Option<(Weak<Credentials>, RemoteSession)>, access: &Arc<Credentials>) -> bool {
+        slot.as_ref()
+            .is_some_and(|(held, _)| held.ptr_eq(&Arc::downgrade(access)))
+    }
+    /// Drops sessions whose server was disconnected or switched.
+    fn drop_stale(&mut self) {
+        for slot in [&mut self.destination, &mut self.source] {
+            if slot
+                .as_ref()
+                .is_some_and(|(access, _)| access.upgrade().is_none_or(|access| !access.current()))
+            {
+                *slot = None;
+            }
+        }
+    }
+    /// Opens the sessions `run` needs that this thread does not hold yet.
+    fn open(&mut self, run: &Run) -> std::result::Result<(), ConnectFailure> {
+        if !Self::held(&self.destination, &run.access) {
+            self.destination = None;
+            self.destination = Some((Arc::downgrade(&run.access), connect(run, &run.access)?));
+        }
+        if let Some(source) = &run.source
+            && !Self::held(&self.source, source)
+        {
+            self.source = None;
+            self.source = Some((Arc::downgrade(source), connect(run, source)?));
+        }
+        Ok(())
+    }
+    /// Forgets the sessions after a lost connection; it is unknown which of a
+    /// relay's two servers dropped.
+    fn lost(&mut self) {
+        self.destination = None;
+        self.source = None;
+    }
+    fn destination(&self) -> &RemoteSession {
+        &self.destination.as_ref().unwrap().1
+    }
+    /// The relay source's session, when `run` is a relay.
+    fn source(&self, run: &Run) -> Option<&RemoteSession> {
+        run.source
+            .as_ref()
+            .map(|_| &self.source.as_ref().unwrap().1)
+    }
 }
 struct Capacity {
     active: usize,
     limit: usize,
     destinations: HashSet<String>,
 }
+/// Shared by every server's pool: bounds concurrent files across servers and
+/// lets a relay borrow its source server's credentials.
 pub(crate) struct Limiter {
     state: Mutex<Capacity>,
     changed: Condvar,
+    /// The credentials each connected server's pool holds, by profile id.
+    servers: Mutex<HashMap<String, Weak<Credentials>>>,
 }
 impl Default for Limiter {
     fn default() -> Self {
@@ -123,6 +214,7 @@ impl Default for Limiter {
                 destinations: HashSet::new(),
             }),
             changed: Condvar::new(),
+            servers: Mutex::default(),
         }
     }
 }
@@ -141,6 +233,30 @@ impl Drop for Permit<'_> {
     }
 }
 impl Limiter {
+    fn register(&self, access: &Arc<Credentials>) {
+        self.servers
+            .lock()
+            .unwrap()
+            .insert(access.profile.id.clone(), Arc::downgrade(access));
+    }
+    fn unregister(&self, access: &Arc<Credentials>) {
+        let mut servers = self.servers.lock().unwrap();
+        if servers
+            .get(&access.profile.id)
+            .is_some_and(|held| held.ptr_eq(&Arc::downgrade(access)))
+        {
+            servers.remove(&access.profile.id);
+        }
+    }
+    /// The current credentials of a connected server, for a relay's source.
+    fn server(&self, id: &str) -> Option<Arc<Credentials>> {
+        self.servers
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(Weak::upgrade)
+            .filter(|access| access.current())
+    }
     pub(crate) fn set_limit(&self, limit: u8) {
         self.state.lock().unwrap().limit = usize::from(limit.clamp(1, WORKERS as u8));
         self.changed.notify_all();
@@ -192,6 +308,8 @@ pub(crate) struct Options {
 struct Run {
     desktop_upload: bool,
     access: Arc<Credentials>,
+    /// A relay's source server.
+    source: Option<Arc<Credentials>>,
     serial: u64,
     job: TransferJob,
     cancel: Arc<AtomicBool>,
@@ -200,7 +318,6 @@ struct Run {
     discard: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     stop: AtomicBool,
-    generation: Arc<AtomicU64>,
     events: async_channel::Sender<Response>,
     policy: Mutex<Option<ConflictAction>>,
     plan: OnceLock<TransferPlan>,
@@ -223,9 +340,10 @@ impl Run {
         self.cancel.load(Ordering::Acquire) && self.discard.load(Ordering::Relaxed)
     }
     fn check(&self) -> Result<()> {
+        // Disconnecting either server of a relay stops it.
         if self.cancel.load(Ordering::Acquire)
-            || self.access.epoch != self.generation.load(Ordering::Acquire)
-            || self.access.revoked.load(Ordering::Acquire)
+            || !self.access.current()
+            || self.source.as_ref().is_some_and(|source| !source.current())
         {
             self.stop.store(true, Ordering::Relaxed);
         }
@@ -300,10 +418,10 @@ impl Run {
     fn done(&self, index: usize) -> u64 {
         self.progress.lock().unwrap().files[index].done
     }
-    /// Waits out the reconnect delay (and any pause), then opens a new
-    /// session. Failed connection attempts count toward `attempt`; a failure
-    /// another attempt cannot fix ends the wait at once.
-    fn reconnect(&self, index: usize, attempt: &mut u32) -> Result<RemoteSession> {
+    /// Waits out the reconnect delay (and any pause), then opens the
+    /// sessions the file needs. Failed connection attempts count toward
+    /// `attempt`; a failure another attempt cannot fix ends the wait at once.
+    fn reconnect(&self, index: usize, attempt: &mut u32, sessions: &mut Sessions) -> Result<()> {
         loop {
             *attempt += 1;
             self.state(index, FileStatus::Reconnecting(*attempt));
@@ -313,8 +431,8 @@ impl Run {
                 std::thread::sleep(Duration::from_millis(50));
             }
             self.wait_if_paused()?;
-            match connect(self) {
-                Ok(remote) => return Ok(remote),
+            match sessions.open(self) {
+                Ok(()) => return Ok(()),
                 Err(failure) if !failure.retry || *attempt >= RECONNECT_ATTEMPTS => {
                     return Err(failure.error);
                 }
@@ -413,22 +531,19 @@ impl Pool {
         let (tx, rx) = mpsc::sync_channel::<Task>(WORKERS * 2);
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..WORKERS {
-            let (rx, limiter, generation) =
-                (rx.clone(), self.limiter.clone(), self.generation.clone());
+            let (rx, limiter) = (rx.clone(), self.limiter.clone());
             std::thread::spawn(move || {
-                let mut connection: Option<(Weak<Credentials>, RemoteSession)> = None;
+                let mut sessions = Sessions::default();
                 loop {
-                    if connection.as_ref().is_some_and(|(access, _)| {
-                        access.upgrade().is_none_or(|access| {
-                            access.epoch != generation.load(Ordering::Acquire)
-                                || access.revoked.load(Ordering::Acquire)
-                        })
-                    }) {
-                        connection = None;
-                    }
+                    sessions.drop_stale();
                     let task = match rx.lock().unwrap().recv_timeout(Duration::from_millis(50)) {
                         Ok(task) => task,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        // An idle thread closes its relay source session, so
+                        // pools do not hold idle connections to other servers.
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            sessions.source = None;
+                            continue;
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     let run = task.run();
@@ -452,23 +567,15 @@ impl Pool {
                         };
                         run.wait_if_paused()?;
                         let permit = limiter.acquire(run, destination)?;
-                        if connection
-                            .as_ref()
-                            .is_none_or(|(access, _)| !access.ptr_eq(&Arc::downgrade(&run.access)))
-                        {
-                            connection = None;
-                            let remote = match connect(run) {
-                                Ok(remote) => remote,
-                                // A file waits out an outage like a copy that lost
-                                // its connection, instead of failing the whole job.
-                                Err(failure) => match &task {
-                                    Task::File(_, index, _) if failure.retry => {
-                                        run.reconnect(*index, &mut attempt)?
-                                    }
-                                    _ => return Err(failure.error),
-                                },
-                            };
-                            connection = Some((Arc::downgrade(&run.access), remote));
+                        if let Err(failure) = sessions.open(run) {
+                            // A file waits out an outage like a copy that lost
+                            // its connection, instead of failing the whole job.
+                            match &task {
+                                Task::File(_, index, _) if failure.retry => {
+                                    run.reconnect(*index, &mut attempt, &mut sessions)?
+                                }
+                                _ => return Err(failure.error),
+                            }
                         }
                         Ok(permit)
                     })();
@@ -493,62 +600,82 @@ impl Pool {
                             continue;
                         }
                     };
-                    let remote = &connection.as_ref().unwrap().1;
                     match task {
                         Task::Plan(run, reply) => {
-                            let result = (|| {
-                                if run.desktop_upload {
-                                    remote.ensure_desktop_upload_parent(&run.job.remote_path)?;
-                                }
-                                remote.plan_transfer(
-                                    run.job.direction,
-                                    &run.job.local_path,
+                            let remote = sessions.destination();
+                            let result = (|| match (&run.job.relay, sessions.source(&run)) {
+                                (Some(relay), Some(source)) => remote.plan_relay(
+                                    source,
+                                    relay,
                                     &run.job.remote_path,
                                     &run.stop,
-                                )
+                                ),
+                                _ => {
+                                    if run.desktop_upload {
+                                        remote
+                                            .ensure_desktop_upload_parent(&run.job.remote_path)?;
+                                    }
+                                    remote.plan_transfer(
+                                        run.job.direction,
+                                        &run.job.local_path,
+                                        &run.job.remote_path,
+                                        &run.stop,
+                                    )
+                                }
                             })();
                             if result.is_err() {
-                                connection = None;
+                                sessions.lost();
                             }
                             let _ = reply.send(result.map_err(|error| format!("{error:#}")));
                         }
                         Task::File(run, index, reply) => {
                             run.state(index, FileStatus::Running);
                             let file = &run.plan.get().unwrap().files[index];
-                            let mut remote = remote;
                             let mut furthest_loss = 0;
                             // A conflict decision from an interrupted attempt answers
                             // the same question when the retry asks it again.
                             let mut decided = None;
                             let result = loop {
                                 let base = run.actual(index);
-                                let result = remote.copy_planned_file(
-                                    run.job.direction,
-                                    file,
-                                    &run.stop,
-                                    &mut |done, _, actual| {
-                                        run.file_progress(
-                                            index,
-                                            done,
-                                            base + actual,
-                                            FileStatus::Running,
-                                            false,
-                                        );
-                                        // The copy checks the stop flag before writing the next
-                                        // block.
-                                        let _ = run.wait_if_paused();
-                                    },
-                                    &mut |conflict| {
-                                        if let Some((previous, action)) = &decided
-                                            && previous == conflict
-                                        {
-                                            return Ok(*action);
-                                        }
-                                        let action = run.resolve(index, conflict)?;
-                                        decided = Some((conflict.clone(), action));
-                                        Ok(action)
-                                    },
-                                );
+                                let mut progress = |done, _, actual| {
+                                    run.file_progress(
+                                        index,
+                                        done,
+                                        base + actual,
+                                        FileStatus::Running,
+                                        false,
+                                    );
+                                    // The copy checks the stop flag before writing the next
+                                    // block.
+                                    let _ = run.wait_if_paused();
+                                };
+                                let mut on_conflict = |conflict: &_| {
+                                    if let Some((previous, action)) = &decided
+                                        && previous == conflict
+                                    {
+                                        return Ok(*action);
+                                    }
+                                    let action = run.resolve(index, conflict)?;
+                                    decided = Some((conflict.clone(), action));
+                                    Ok(action)
+                                };
+                                let remote = sessions.destination();
+                                let result = match sessions.source(&run) {
+                                    Some(source) => remote.relay_planned_file(
+                                        source,
+                                        file,
+                                        &run.stop,
+                                        &mut progress,
+                                        &mut on_conflict,
+                                    ),
+                                    None => remote.copy_planned_file(
+                                        run.job.direction,
+                                        file,
+                                        &run.stop,
+                                        &mut progress,
+                                        &mut on_conflict,
+                                    ),
+                                };
                                 let Err(error) = &result else { break result };
                                 if run.stop.load(Ordering::Relaxed)
                                     || !arcnix_core::transport_error::is_connection_error(error)
@@ -566,13 +693,9 @@ impl Pool {
                                 if attempt >= RECONNECT_ATTEMPTS {
                                     break result;
                                 }
-                                connection = None;
-                                match run.reconnect(index, &mut attempt) {
-                                    Ok(session) => {
-                                        connection = Some((Arc::downgrade(&run.access), session));
-                                        remote = &connection.as_ref().unwrap().1;
-                                        run.state(index, FileStatus::Running);
-                                    }
+                                sessions.lost();
+                                match run.reconnect(index, &mut attempt, &mut sessions) {
+                                    Ok(()) => run.state(index, FileStatus::Running),
                                     Err(error) => break Err(error),
                                 }
                             };
@@ -598,12 +721,23 @@ impl Pool {
                                         FileStatus::Failed(format!("{error:#}"))
                                     };
                                     // A partial survives a cancel for the next attempt
-                                    // unless the user asked to discard it.
+                                    // unless the user asked to discard it. Partials of
+                                    // uploads and relays live on the destination, which
+                                    // may still be reachable after a relay lost only
+                                    // its source.
                                     if run.discarding() {
-                                        if let Some((_, remote)) = &connection {
+                                        if let Some((_, remote)) = &sessions.destination {
                                             let _ = remote
                                                 .discard_planned_partial(run.job.direction, file);
-                                        } else if run.job.direction == TransferDirection::Download {
+                                        } else if run.job.direction == TransferDirection::Upload {
+                                            if let Ok(remote) = open_session(&run.access, || Ok(()))
+                                            {
+                                                let _ = remote.discard_planned_partial(
+                                                    run.job.direction,
+                                                    file,
+                                                );
+                                            }
+                                        } else {
                                             let _ = RemoteSession::discard_disconnected_download(
                                                 &run.access.profile,
                                                 &run.access.fingerprint,
@@ -613,7 +747,7 @@ impl Pool {
                                     }
                                     run.state(index, status);
                                     run.failed(error);
-                                    connection = None;
+                                    sessions.lost();
                                 }
                             }
                             let _ = reply.send(result.map_err(|error| format!("{error:#}")));
@@ -633,22 +767,29 @@ impl Pool {
         secret: Zeroizing<String>,
     ) {
         self.reset();
-        self.access = Some(Arc::new(Credentials {
+        let access = Arc::new(Credentials {
             epoch,
+            generation: self.generation.clone(),
             profile,
             fingerprint,
             secret,
             revoked: AtomicBool::new(false),
-        }));
+        });
+        self.limiter.register(&access);
+        self.access = Some(access);
     }
     /// Drops the pool's credentials without stopping running transfers: they
     /// keep their own sessions and reconnect after an outage, and the secret is
-    /// zeroized when the last of them ends. New transfers are refused.
+    /// zeroized when the last of them ends. New transfers, and new relays from
+    /// this server, are refused.
     pub fn release(&mut self) {
-        self.access = None;
+        if let Some(access) = self.access.take() {
+            self.limiter.unregister(&access);
+        }
     }
     pub fn reset(&mut self) {
         if let Some(access) = self.access.take() {
+            self.limiter.unregister(&access);
             access.revoked.store(true, Ordering::Release);
         }
     }
@@ -672,6 +813,13 @@ impl Pool {
                 && access.profile.id == job.server_id
                 && epoch == self.generation.load(Ordering::Acquire)
         });
+        let refuse = |job: TransferJob, message: &str| {
+            let _ = self.events.send_blocking(Response {
+                epoch,
+                serial,
+                update: Update::Finished(job.id, Err(message.into())),
+            });
+        };
         let Some(access) = access.cloned() else {
             let message = if self
                 .access
@@ -682,22 +830,27 @@ impl Pool {
             } else {
                 "连接已断开，请重新连接后重试"
             };
-            let _ = self.events.send_blocking(Response {
-                epoch,
-                serial,
-                update: Update::Finished(job.id, Err(message.into())),
-            });
-            return;
+            return refuse(job, message);
+        };
+        let source = match &job.relay {
+            None => None,
+            Some(RelaySource { server_id, .. }) if *server_id == job.server_id => {
+                return refuse(job, "源服务器和目标服务器相同，请使用复制");
+            }
+            Some(RelaySource { server_id, .. }) => match self.limiter.server(server_id) {
+                Some(source) => Some(source),
+                None => return refuse(job, "源服务器未连接，请连接后重试"),
+            },
         };
         let run = Arc::new(Run {
             access,
+            source,
             serial,
             job,
             cancel,
             discard,
             paused,
             stop: AtomicBool::new(false),
-            generation: self.generation.clone(),
             events: self.events.clone(),
             desktop_upload: options.desktop_upload,
             policy: Mutex::new(options.policy),
@@ -796,4 +949,53 @@ fn run_job(tx: &mpsc::SyncSender<Task>, run: &Arc<Run>) -> Result<()> {
     run.check()?;
     run.send(Update::TransferReport(run.job.id.clone(), summary));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(server: &str, local: &str, remote: &str, relay: Option<(&str, &str)>) -> TransferJob {
+        TransferJob {
+            id: arcnix_core::new_id(),
+            server_id: server.into(),
+            direction: TransferDirection::Upload,
+            local_path: local.into(),
+            remote_path: remote.into(),
+            total_bytes: 0,
+            transferred_bytes: 0,
+            status: arcnix_core::TransferStatus::Queued,
+            relay: relay.map(|(server_id, path)| RelaySource {
+                server_id: server_id.into(),
+                path: path.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn relays_overlap_on_both_servers_but_never_on_a_local_path() {
+        let relay = job("b", "", "/backup/site", Some(("a", "/srv/site")));
+        // Writing into the relay's source, or reading its destination.
+        assert!(overlap(
+            &relay,
+            &job("a", "/tmp/x", "/srv/site/index.html", None)
+        ));
+        assert!(overlap(&relay, &job("b", "/tmp/x", "/backup", None)));
+        assert!(overlap(
+            &relay,
+            &job("c", "", "/srv/site", Some(("b", "/backup/site/a")))
+        ));
+        // The empty local path of a relay matches no local path.
+        assert!(!overlap(&relay, &job("c", "/tmp/x", "/srv/site", None)));
+        assert!(!overlap(
+            &relay,
+            &job("c", "", "/elsewhere", Some(("d", "/srv/site")))
+        ));
+        assert!(!overlap(&relay, &job("a", "/tmp/x", "/srv/sites", None)));
+        // Ordinary transfers still overlap on local paths.
+        assert!(overlap(
+            &job("a", "/tmp/x", "/one", None),
+            &job("b", "/tmp/x/y", "/two", None)
+        ));
+    }
 }

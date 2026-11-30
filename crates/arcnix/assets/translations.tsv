@@ -3744,3 +3744,19 @@ Redis 未配置明文端口或 Unix 套接字	Redis has no configured plaintext 
 Windows 安装程序将请求管理员授权，随后会重新打开 Arcnix。	Windows Setup will ask for administrator approval. Arcnix will reopen afterwards.
 本次发布不包含 Windows 安装程序	This release does not include the Windows installer
 安装目录权限已更改。请重新检查更新以下载 Windows 安装程序。	Installation permissions changed. Check for updates again to download Windows Setup.
+源服务器和目标服务器相同，请使用复制	The source and destination are the same server. Use Copy instead.
+源服务器未连接，请连接后重试	The source server is not connected. Connect to it and try again.
+无法复制到其他服务器：{error}	Could not copy to the other server: {error}
+发送到服务器…	Send to server…
+发送到服务器	Send to server
+目标服务器	Destination server
+目标文件夹	Destination folder
+复制到服务器	Copy to server
+该项目将经由 Arcnix 复制。完成前两台服务器都必须保持连接。	The item is copied through Arcnix. Both servers must stay connected until it finishes.
+这些项目将经由 Arcnix 复制。完成前两台服务器都必须保持连接。	The items are copied through Arcnix. Both servers must stay connected until they finish.
+两台服务器都必须保持连接，请重新选择项目。	Both servers must stay connected. Select the items again.
+请选择另一台服务器	Choose a different server
+请输入目标服务器上的绝对文件夹路径	Enter an absolute folder path on the destination server
+未选择任何项目	Nothing is selected
+不能复制服务器的根目录	Cannot copy a server's root folder
+重复的项目：{name}	Duplicate item: {name}

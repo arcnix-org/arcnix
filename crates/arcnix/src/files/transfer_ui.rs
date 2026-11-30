@@ -236,11 +236,20 @@ fn file_details(ui: &Ui, source: bool) -> impl Widget + use<> {
                         } else {
                             &c.info.destination_path
                         };
-                        let local = source == (c.info.direction == TransferDirection::Upload);
-                        if local {
-                            local_display(Path::new(path))
-                        } else {
-                            path.clone()
+                        let relay = s
+                            .jobs
+                            .iter()
+                            .find(|job| job.id == c.job_id)
+                            .and_then(|job| job.relay.as_ref());
+                        match relay {
+                            // A relay reads from another server, not the local disk.
+                            Some(relay) if source => {
+                                format!("{}: {path}", workspace::server_name(s, &relay.server_id))
+                            }
+                            _ if source == (c.info.direction == TransferDirection::Upload) => {
+                                local_display(Path::new(path))
+                            }
+                            _ => path.clone(),
                         }
                     })
                     .unwrap_or_default()

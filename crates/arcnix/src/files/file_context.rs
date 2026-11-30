@@ -597,6 +597,18 @@ fn edit_actions(ui: Ui, remote: bool) -> impl Widget {
             let ui = ui.clone();
             move || paste_action(ui.clone())
         }),
+        when(state.map(move |s| remote && s.workspace_page.is_files()), {
+            let ui = ui.clone();
+            move || {
+                let send = ui.clone();
+                menu_button(state, "Send to server…", None)
+                    .enabled(state.map(file_actions::can_send_to_server))
+                    .on_press(move || {
+                        close(&send);
+                        file_actions::send_to_server(&send);
+                    })
+            }
+        }),
         action(
             &ui,
             remote,

@@ -342,11 +342,15 @@ pub struct TransferJob {
     pub id: String,
     pub server_id: String,
     pub direction: TransferDirection,
+    /// Empty for a relay, which reads from `relay` instead.
     pub local_path: PathBuf,
     pub remote_path: String,
     pub total_bytes: u64,
     pub transferred_bytes: u64,
     pub status: TransferStatus,
+    /// Set for a server-to-server copy: an upload to `server_id` that reads
+    /// from another connected server instead of the local disk.
+    pub relay: Option<crate::transfer::RelaySource>,
 }
 
 #[derive(Debug, Clone, Default)]

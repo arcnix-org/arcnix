@@ -177,6 +177,7 @@ fn enqueue(s: &mut State, target: Destination, paths: Vec<PathBuf>) -> Result<()
             total_bytes: 0,
             transferred_bytes: 0,
             status: TransferStatus::Queued,
+            relay: None,
         });
     }
     if target.desktop {
@@ -285,5 +286,252 @@ pub(crate) fn webkit_drop(
         let _ = drops.try_send(Err(anyhow::anyhow!(
             "Cannot locate the upload destination: {error}"
         )));
+    }
+}
+
+/// The folder a relay to `server` starts in: that server's current folder.
+pub(crate) fn relay_folder(s: &State, server: &str) -> String {
+    s.parked
+        .get(&Some(server.to_owned()))
+        .map(|session| session.remote_path.clone())
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or_default()
+}
+
+/// Queues relays of `paths` on server `source` into `directory` on server
+/// `target`. Each item keeps its name; folders merge like uploads.
+fn queue_relay(
+    s: &mut State,
+    source: &str,
+    paths: &[String],
+    target: &str,
+    directory: &str,
+) -> Result<()> {
+    ensure!(source != target, "Choose a different server");
+    ensure!(
+        directory.starts_with('/') && !directory.contains(['\0', '\\']),
+        "Enter an absolute folder path on the destination server"
+    );
+    ensure!(!paths.is_empty(), "Nothing is selected");
+    let mut names = HashSet::new();
+    let mut jobs = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+            .context("Cannot copy a server's root folder")?;
+        ensure!(names.insert(name), "Duplicate item: {name}");
+        jobs.push(TransferJob {
+            id: new_id(),
+            server_id: target.to_owned(),
+            direction: TransferDirection::Upload,
+            local_path: PathBuf::new(),
+            remote_path: remote_join(directory, name),
+            total_bytes: 0,
+            transferred_bytes: 0,
+            status: TransferStatus::Queued,
+            relay: Some(arcnix_core::transfer::RelaySource {
+                server_id: source.to_owned(),
+                path: path.clone(),
+            }),
+        });
+    }
+    enqueue_transfers(s, jobs);
+    Ok(())
+}
+
+/// Copies `paths` from server `source` to `directory` on server `target`,
+/// streaming through Arcnix. Both servers must stay connected.
+pub(crate) fn relay(ui: &Ui, source: &str, paths: &[String], target: &str, directory: &str) {
+    match ui
+        .state
+        .revise(|s| queue_relay(s, source, paths, target, directory))
+    {
+        Ok(()) => ui.schedule(),
+        Err(error) => ui.error(format!("无法复制到其他服务器：{error:#}")),
+    }
+}
+
+fn finish_send(ui: &Ui) {
+    let Some((source, paths, target, destination)) = ui.state.with(|s| match &s.dialog {
+        Some(Dialog::SendToServer {
+            source,
+            paths,
+            target,
+            destination,
+        }) => Some((
+            source.clone(),
+            paths.clone(),
+            target.clone(),
+            destination.trim().to_owned(),
+        )),
+        _ => None,
+    }) else {
+        return;
+    };
+    let ready = ui
+        .state
+        .with(|s| s.selected.as_ref() == Some(&source) && file_actions::relay_server(s, &target));
+    if !ready {
+        ui.state.revise(|s| {
+            s.dialog_error = "Both servers must stay connected. Select the items again.".into()
+        });
+        return;
+    }
+    let queued = ui
+        .state
+        .revise(|s| queue_relay(s, &source, &paths, &target, &destination));
+    match queued {
+        // The relay runs in the destination's session, where its queue row and
+        // any conflict prompt appear, so show that server.
+        Ok(()) => {
+            ui.close_dialog();
+            ui.activate_server(target);
+            ui.schedule();
+        }
+        Err(error) => ui.state.revise(|s| s.dialog_error = format!("{error:#}")),
+    }
+}
+
+pub(crate) fn send_dialog(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    when(
+        state.map(|s| matches!(s.dialog, Some(Dialog::SendToServer { .. }))),
+        move || {
+            let submit = ui.clone();
+            let enter = ui.clone();
+            let cancel = ui.clone();
+            let destination = state.map(|s| match &s.dialog {
+                Some(Dialog::SendToServer { destination, .. }) => destination.clone(),
+                _ => String::new(),
+            });
+            modal(
+                ui.clone(),
+                "Send to server",
+                col().class("form-stack").fill((
+                    text().class("dialog-description").content(i18n::bind(state.map(|s| {
+                        match &s.dialog {
+                            Some(Dialog::SendToServer { paths, .. }) if paths.len() == 1 => {
+                                "The item is copied through Arcnix. Both servers must stay connected until it finishes."
+                            }
+                            _ => "The items are copied through Arcnix. Both servers must stay connected until they finish.",
+                        }
+                        .to_owned()
+                    }))),
+                    text().class("file-properties").selectable(true).content(state.map(|s| {
+                        match &s.dialog {
+                            Some(Dialog::SendToServer { paths, .. }) => paths.join("\n"),
+                            _ => String::new(),
+                        }
+                    })),
+                    col().class("field").fill((
+                        text().class("field-label").content(i18n::bind("Destination server")),
+                        row().class("choice-list").fill(
+                            each(state.map(file_actions::relay_servers))
+                                .key(|(id, _)| id.clone())
+                                .children(move |item| {
+                                    let (id, name) = item.value.get();
+                                    let chosen = id.clone();
+                                    sapid::button()
+                                        .class(state.map(move |s| {
+                                            match &s.dialog {
+                                                Some(Dialog::SendToServer { target, .. })
+                                                    if *target == id =>
+                                                {
+                                                    "choice active"
+                                                }
+                                                _ => "choice",
+                                            }
+                                            .to_owned()
+                                        }))
+                                        .label(name)
+                                        .on_press(move || {
+                                            state.revise(|s| {
+                                                let folder = relay_folder(s, &chosen);
+                                                if let Some(Dialog::SendToServer {
+                                                    target,
+                                                    destination,
+                                                    ..
+                                                }) = &mut s.dialog
+                                                {
+                                                    *target = chosen.clone();
+                                                    *destination = folder;
+                                                    s.dialog_error.clear();
+                                                }
+                                            })
+                                        })
+                                }),
+                        ),
+                    )),
+                    col().class("field").fill((
+                        text().class("field-label").content(i18n::bind("Destination folder")),
+                        input()
+                            .name(i18n::bind("Destination folder"))
+                            .value(destination)
+                            .on(value_changed, move |event| {
+                                if let Event::ValueChanged { value, .. } = event {
+                                    state.revise(|s| {
+                                        if let Some(Dialog::SendToServer { destination, .. }) =
+                                            &mut s.dialog
+                                        {
+                                            *destination = value;
+                                            s.dialog_error.clear();
+                                        }
+                                    });
+                                }
+                            })
+                            .on(commit, move |_| finish_send(&enter)),
+                    )),
+                )),
+                (
+                    btn("取消", move || cancel.close_dialog()),
+                    sapid::button()
+                        .class("button primary")
+                        .label(i18n::bind("Copy to server"))
+                        .on_press(move || finish_send(&submit)),
+                ),
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[test]
+    fn relays_queue_uploads_that_read_from_the_source_server() {
+        let mut s = State::new(AppConfig::default(), String::new(), String::new());
+        let paths = vec!["/srv/site".to_owned(), "/srv/notes.txt".to_owned()];
+        queue_relay(&mut s, "a", &paths, "b", "/backup/").unwrap();
+        assert_eq!(s.jobs.len(), 2);
+        let job = &s.jobs[0];
+        assert_eq!(job.server_id, "b");
+        assert_eq!(job.direction, TransferDirection::Upload);
+        assert_eq!(job.remote_path, "/backup/site");
+        assert!(job.local_path.as_os_str().is_empty());
+        assert_eq!(
+            job.relay,
+            Some(arcnix_core::transfer::RelaySource {
+                server_id: "a".into(),
+                path: "/srv/site".into(),
+            })
+        );
+        // One batch, so a conflict rule for "this transfer" covers both.
+        assert_eq!(s.batch_ids[&s.jobs[0].id], s.batch_ids[&s.jobs[1].id]);
+
+        for (source, paths, target, directory) in [
+            ("a", vec!["/srv/site"], "a", "/backup"),
+            ("a", vec!["/srv/site"], "b", "backup"),
+            ("a", vec!["/srv/site"], "b", "/back\\up"),
+            ("a", vec!["/"], "b", "/backup"),
+            ("a", vec!["/one/site", "/two/site"], "b", "/backup"),
+            ("a", vec![], "b", "/backup"),
+        ] {
+            let paths = paths.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(queue_relay(&mut s, source, &paths, target, directory).is_err());
+        }
+        assert_eq!(s.jobs.len(), 2);
     }
 }

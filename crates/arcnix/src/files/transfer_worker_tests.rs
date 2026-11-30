@@ -61,6 +61,7 @@ fn job(profile: &ServerProfile, local: &Path, remote: &str) -> TransferJob {
         total_bytes: 0,
         transferred_bytes: 0,
         status: TransferStatus::Queued,
+        relay: None,
     }
 }
 
@@ -650,5 +651,159 @@ fn user_cancel_discards_resume_partials_and_other_cancels_keep_them() -> Result<
         partials()? == 0,
         "the user's cancel left the partial behind"
     );
+    Ok(())
+}
+
+/// A relay job on `destination` that copies `path` from `source`.
+fn relay_job(
+    destination: &ServerProfile,
+    source: &ServerProfile,
+    path: &str,
+    target: &str,
+) -> TransferJob {
+    TransferJob {
+        id: new_id(),
+        server_id: destination.id.clone(),
+        direction: TransferDirection::Upload,
+        local_path: PathBuf::new(),
+        remote_path: target.to_owned(),
+        total_bytes: 0,
+        transferred_bytes: 0,
+        status: TransferStatus::Queued,
+        relay: Some(arcnix_core::transfer::RelaySource {
+            server_id: source.id.clone(),
+            path: path.to_owned(),
+        }),
+    }
+}
+
+#[test]
+#[ignore = "requires tools/sftp_fixture.py, ARCNIX_TEST_SSH_ADDR and ARCNIX_TEST_FIXTURE"]
+fn relays_borrow_the_source_server_and_resume_after_a_drop() -> Result<()> {
+    const SIZE: usize = 12 * 1024 * 1024;
+    let address: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;
+    ensure!(address.ip().is_loopback(), "fixture must be loopback");
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&fs::read(std::env::var("ARCNIX_TEST_FIXTURE")?)?)?;
+    let server_root = fs::canonicalize(fixture["root"].as_str().context("Missing fixture root")?)?;
+    let marker = server_root
+        .parent()
+        .context("fixture root has no parent")?
+        .join("drop-transfer-after");
+    // Two saved servers on one fixture stand in for two machines.
+    let profile = || ServerProfile {
+        id: new_id(),
+        host: address.ip().to_string(),
+        port: address.port(),
+        username: "arcnix".into(),
+        ..Default::default()
+    };
+    let (source, destination) = (profile(), profile());
+    let fingerprint = PendingConnection::open(&source)?.fingerprint().to_owned();
+    let limiter = Arc::new(crate::transfer_worker::Limiter::default());
+    let (source_send, _source_events) = async_channel::bounded(256);
+    let mut source_pool =
+        Pool::with_limiter(source_send, Arc::new(AtomicU64::new(93)), limiter.clone());
+    source_pool.attach(
+        93,
+        source.clone(),
+        fingerprint.clone(),
+        Zeroizing::new("arcnix-test".into()),
+    );
+    let (send, events) = async_channel::bounded(256);
+    let mut pool = Pool::with_limiter(send, Arc::new(AtomicU64::new(94)), limiter);
+    pool.attach(
+        94,
+        destination.clone(),
+        fingerprint,
+        Zeroizing::new("arcnix-test".into()),
+    );
+    let folder = format!("/relay-fixture-drop-once-{}", new_id());
+    let source_folder = server_root.join(folder.trim_start_matches('/'));
+    fs::create_dir_all(source_folder.join("empty"))?;
+    let content: Vec<u8> = (0..SIZE).map(|i| (i % 241) as u8).collect();
+    fs::write(source_folder.join("large.img"), &content)?;
+    let target = format!("/relay-copy-{}", new_id());
+    let target_folder = server_root.join(target.trim_start_matches('/'));
+
+    // A connection drops once 4 MiB have streamed; the file resumes.
+    fs::write(&marker, (4 * 1024 * 1024).to_string())?;
+    let transfer = relay_job(&destination, &source, &folder, &target);
+    let id = transfer.id.clone();
+    pool.submit(
+        94,
+        50,
+        transfer,
+        Arc::new(AtomicBool::new(false)),
+        Arc::default(),
+        Arc::default(),
+        Default::default(),
+    );
+    let mut reconnects = Vec::new();
+    let mut sent = 0;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let event = receive_until(&events, deadline)?.context("relay test timed out")?;
+        ensure!(event.epoch == 94, "relay events belong to the destination");
+        match event.update {
+            Update::TransferFile(actual, progress) => {
+                ensure!(actual == id, "wrong transfer");
+                if let FileStatus::Reconnecting(attempt) = progress.status {
+                    reconnects.push(attempt);
+                }
+            }
+            Update::Progress(actual, _, _, bytes) => {
+                ensure!(actual == id, "wrong transfer progress");
+                sent = bytes;
+            }
+            Update::Finished(actual, result) => {
+                ensure!(actual == id, "wrong transfer finished");
+                result.map_err(anyhow::Error::msg)?;
+                break;
+            }
+            Update::TransferPlan(..) | Update::TransferReport(..) => {}
+            _ => bail!("unexpected relay event"),
+        }
+    }
+    ensure!(!marker.exists(), "the fixture never dropped the connection");
+    ensure!(
+        reconnects == [1],
+        "expected one reconnect, saw {reconnects:?}"
+    );
+    ensure!(
+        (SIZE as u64..SIZE as u64 + 2 * 1024 * 1024).contains(&sent),
+        "expected the relay to resume, but {sent} bytes were sent"
+    );
+    ensure!(
+        fs::read(target_folder.join("large.img"))? == content,
+        "relayed file differs from the source"
+    );
+    ensure!(target_folder.join("empty").is_dir(), "empty folder missing");
+
+    // Relays from a server that is no longer connected, or to the server
+    // itself, are refused before they start.
+    for (from, message) in [
+        (&destination, "源服务器和目标服务器相同"),
+        (&source, "源服务器未连接"),
+    ] {
+        if from.id == source.id {
+            source_pool.reset();
+        }
+        let transfer = relay_job(&destination, from, &folder, &format!("{target}-again"));
+        let id = transfer.id.clone();
+        pool.submit(
+            94,
+            51,
+            transfer,
+            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
+            Arc::default(),
+            Default::default(),
+        );
+        match receive(&events)?.update {
+            Update::Finished(actual, Err(error)) if actual == id && error.contains(message) => {}
+            _ => bail!("expected the relay to be refused with {message}"),
+        }
+    }
     Ok(())
 }

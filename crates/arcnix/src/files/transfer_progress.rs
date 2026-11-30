@@ -171,6 +171,7 @@ mod tests {
             total_bytes: 0,
             transferred_bytes: 0,
             status: TransferStatus::Running,
+            relay: None,
         };
         assert_eq!(percent(&job), 0.);
         job.status = TransferStatus::Completed;
