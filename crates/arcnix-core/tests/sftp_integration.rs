@@ -24,6 +24,7 @@ fn profile() -> Result<ServerProfile> {
         "Integration fixture must use a loopback address"
     );
     Ok(ServerProfile {
+        id: "loopback-fixture".into(),
         host: addr.ip().to_string(),
         port: addr.port(),
         username: "arcnix".into(),
@@ -1478,7 +1479,8 @@ fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
             .is_err()
     );
     let old = resume_partials(&server_folder)?.remove(0);
-    let changed = pattern(SIZE + 1, 2);
+    // The old large partial also needs sweeping when the new source is small.
+    let changed = pattern(1024, 2);
     fs::write(&source, &changed)?;
     let plan = session.plan_transfer(Upload, &source, &target, &cancel)?;
     let fresh = attempt(&session, Upload, &plan.files[0], None);
@@ -1516,6 +1518,7 @@ fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
     assert!(resume_partials(&server_folder)?.is_empty());
 
     // An explicit discard removes a partial a cancel kept.
+    fs::write(&source, pattern(SIZE, 2))?;
     let target = format!("{folder}/discarded.img");
     let plan = session.plan_transfer(Upload, &source, &target, &cancel)?;
     assert!(
@@ -1578,6 +1581,26 @@ fn large_planned_downloads_resume_after_a_dropped_connection() -> Result<()> {
     let kept = fs::metadata(&partials[0])?.len();
     assert!(kept > DISCARD && kept < SIZE as u64);
 
+    // A different saved server must not reuse the partial even if paths,
+    // size and mtime match. Cancelling its download must leave ours intact.
+    let mut other = profile()?;
+    other.id = "other-fixture".into();
+    let pending = PendingConnection::open(&other)?;
+    let key = pending.fingerprint().to_owned();
+    let other_session = pending.authenticate("arcnix-test", &key)?;
+    let other_plan =
+        other_session.plan_transfer(Download, &local, &remote, &AtomicBool::new(false))?;
+    let separate = attempt(
+        &other_session,
+        Download,
+        &other_plan.files[0],
+        Some(DISCARD),
+    );
+    assert!(separate.result.unwrap_err().is::<TransferCancelled>());
+    assert_eq!(separate.first_done, Some(0));
+    RemoteSession::discard_disconnected_download(&other, &key, &other_plan.files[0])?;
+    assert_eq!(resume_partials(&temp.0)?, partials);
+
     // A new session continues the same partial.
     let resumed = attempt(&connect()?, Download, &plan.files[0], None);
     resumed.result?;
@@ -1585,5 +1608,12 @@ fn large_planned_downloads_resume_after_a_dropped_connection() -> Result<()> {
     assert_eq!(resumed.sent, SIZE as u64 - (kept - DISCARD));
     assert_eq!(fs::read(&local)?, content);
     assert!(resume_partials(&temp.0)?.is_empty());
+    // A crash after no-overwrite publication can leave the partial linked
+    // to the destination. A later interrupted overwrite must preserve it.
+    fs::hard_link(&local, &partials[0])?;
+    let interrupted = attempt(&connect()?, Download, &plan.files[0], Some(DISCARD));
+    assert!(interrupted.result.unwrap_err().is::<TransferCancelled>());
+    assert_eq!(interrupted.first_done, Some(0));
+    assert_eq!(fs::read(&local)?, content);
     Ok(())
 }

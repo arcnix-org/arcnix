@@ -465,6 +465,9 @@ fn dropped_connection_reconnects_and_resumes_the_file() -> Result<()> {
     let content: Vec<u8> = (0..SIZE).map(|i| (i % 253) as u8).collect();
     fs::write(&source, &content)?;
     let remote = format!("/pool-reconnect-{}.img", new_id());
+    let destination = server_root.join(remote.trim_start_matches('/'));
+    fs::write(&destination, b"old")?;
+    let mut conflicts = Vec::new();
     // The server drops the upload's connection once 4 MiB have been written.
     fs::write(&marker, (4 * 1024 * 1024).to_string())?;
     let transfer = job(&profile, &source, &remote);
@@ -489,7 +492,17 @@ fn dropped_connection_reconnects_and_resumes_the_file() -> Result<()> {
                 ensure!(actual == id, "wrong transfer");
                 if let FileStatus::Reconnecting(attempt) = progress.status {
                     reconnects.push(attempt);
+                    pool.release();
+                    fs::write(&destination, b"edited during outage")?;
                 }
+            }
+            Update::TransferConflict(actual, conflict, reply) => {
+                ensure!(actual == id, "wrong conflict");
+                conflicts.push(conflict.destination_size);
+                reply.send(ConflictDecision {
+                    action: ConflictAction::Overwrite,
+                    scope: ConflictScope::ThisFile,
+                })?;
             }
             Update::TransferReport(actual, report) => {
                 ensure!(actual == id, "wrong transfer report");
@@ -508,6 +521,7 @@ fn dropped_connection_reconnects_and_resumes_the_file() -> Result<()> {
             _ => bail!("unexpected reconnect event"),
         }
     }
+    assert_eq!(conflicts, [3, 20]);
     ensure!(!marker.exists(), "the fixture never dropped the connection");
     ensure!(
         reconnects == [1],

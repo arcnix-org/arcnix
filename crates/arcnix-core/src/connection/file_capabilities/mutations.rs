@@ -186,7 +186,7 @@ impl FileTransfers for RemoteSession {
             TransferDirection::Download => self.prepare_download(remote, local, cancel),
         }?;
         // Once per transfer, before any worker opens a partial.
-        self.sweep_stale_partials(direction, &plan);
+        self.sweep_stale_partials(direction, &plan, cancel);
         Ok(plan)
     }
 

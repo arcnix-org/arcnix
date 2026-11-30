@@ -1,7 +1,7 @@
 //! A bounded pool of independent SSH sessions, shared by uploads and downloads.
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -409,11 +409,13 @@ impl Pool {
             let (rx, limiter, generation) =
                 (rx.clone(), self.limiter.clone(), self.generation.clone());
             std::thread::spawn(move || {
-                let mut connection: Option<(Arc<Credentials>, RemoteSession)> = None;
+                let mut connection: Option<(Weak<Credentials>, RemoteSession)> = None;
                 loop {
                     if connection.as_ref().is_some_and(|(access, _)| {
-                        access.epoch != generation.load(Ordering::Acquire)
-                            || access.revoked.load(Ordering::Acquire)
+                        access.upgrade().is_none_or(|access| {
+                            access.epoch != generation.load(Ordering::Acquire)
+                                || access.revoked.load(Ordering::Acquire)
+                        })
                     }) {
                         connection = None;
                     }
@@ -445,7 +447,7 @@ impl Pool {
                         let permit = limiter.acquire(run, destination)?;
                         if connection
                             .as_ref()
-                            .is_none_or(|(access, _)| !Arc::ptr_eq(access, &run.access))
+                            .is_none_or(|(access, _)| !access.ptr_eq(&Arc::downgrade(&run.access)))
                         {
                             connection = None;
                             let remote = match connect(run) {
@@ -459,7 +461,7 @@ impl Pool {
                                     _ => return Err(failure.error),
                                 },
                             };
-                            connection = Some((run.access.clone(), remote));
+                            connection = Some((Arc::downgrade(&run.access), remote));
                         }
                         Ok(permit)
                     })();
@@ -508,8 +510,6 @@ impl Pool {
                             let mut decided = None;
                             let result = loop {
                                 let base = run.actual(index);
-                                let carried = std::cell::Cell::new(decided);
-                                let mut latest = None;
                                 let result = remote.copy_planned_file(
                                     run.job.direction,
                                     file,
@@ -527,15 +527,16 @@ impl Pool {
                                         let _ = run.wait_if_paused();
                                     },
                                     &mut |conflict| {
-                                        if let Some(action) = carried.take() {
-                                            return Ok(action);
+                                        if let Some((previous, action)) = &decided
+                                            && previous == conflict
+                                        {
+                                            return Ok(*action);
                                         }
                                         let action = run.resolve(index, conflict)?;
-                                        latest = Some(action);
+                                        decided = Some((conflict.clone(), action));
                                         Ok(action)
                                     },
                                 );
-                                decided = latest.or(decided);
                                 let Err(error) = &result else { break result };
                                 if run.stop.load(Ordering::Relaxed)
                                     || !arcnix_core::transport_error::is_connection_error(error)
@@ -556,7 +557,7 @@ impl Pool {
                                 connection = None;
                                 match run.reconnect(index, &mut attempt) {
                                     Ok(session) => {
-                                        connection = Some((run.access.clone(), session));
+                                        connection = Some((Arc::downgrade(&run.access), session));
                                         remote = &connection.as_ref().unwrap().1;
                                         run.state(index, FileStatus::Running);
                                     }
@@ -586,11 +587,17 @@ impl Pool {
                                     };
                                     // A partial survives a cancel for the next attempt
                                     // unless the user asked to discard it.
-                                    if run.discarding()
-                                        && let Some((_, remote)) = &connection
-                                    {
-                                        let _ =
-                                            remote.discard_planned_partial(run.job.direction, file);
+                                    if run.discarding() {
+                                        if let Some((_, remote)) = &connection {
+                                            let _ = remote
+                                                .discard_planned_partial(run.job.direction, file);
+                                        } else if run.job.direction == TransferDirection::Download {
+                                            let _ = RemoteSession::discard_disconnected_download(
+                                                &run.access.profile,
+                                                &run.access.fingerprint,
+                                                file,
+                                            );
+                                        }
                                     }
                                     run.state(index, status);
                                     run.failed(error);

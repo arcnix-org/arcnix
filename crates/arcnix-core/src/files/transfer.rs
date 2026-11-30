@@ -48,7 +48,7 @@ pub enum ConflictAction {
     Skip,
     Cancel,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferConflict {
     pub direction: TransferDirection,
     pub source_path: String,

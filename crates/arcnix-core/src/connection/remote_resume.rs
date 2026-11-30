@@ -28,6 +28,7 @@ const PREFIX_LEN: usize = ".arcnix-".len() + 17;
 
 /// The frozen source a partial was written from.
 pub(crate) struct Identity {
+    scope: String,
     destination: String,
     source: String,
     size: u64,
@@ -35,35 +36,37 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
-    /// Returns None when the file is too small to be worth resuming.
-    pub(crate) fn new(
-        destination: &str,
-        source: &str,
-        size: u64,
-        modified: Option<u64>,
-    ) -> Option<Self> {
-        (size >= RESUME_MIN_BYTES).then(|| Self {
+    fn for_file(scope: &str, direction: TransferDirection, file: &PlannedFile) -> Self {
+        let local = file.local_path.as_os_str().as_encoded_bytes();
+        let local = digest(&[local]);
+        let (destination, source) = match direction {
+            TransferDirection::Upload => (file.remote_path.as_str(), local.as_str()),
+            TransferDirection::Download => (local.as_str(), file.remote_path.as_str()),
+        };
+        Self {
+            scope: scope.to_owned(),
             destination: destination.to_owned(),
             source: source.to_owned(),
-            size,
-            modified,
-        })
+            size: file.size,
+            modified: file.source_modified,
+        }
     }
 
-    /// The identity of a planned file, if it is large enough to resume. It
-    /// equals the one the copy derives, since the copy rechecks the plan.
-    pub(crate) fn planned(direction: TransferDirection, file: &PlannedFile) -> Option<Self> {
-        let local = file.local_path.to_string_lossy();
-        let (destination, source) = match direction {
-            TransferDirection::Upload => (file.remote_path.as_str(), local.as_ref()),
-            TransferDirection::Download => (local.as_ref(), file.remote_path.as_str()),
-        };
-        Self::new(destination, source, file.size, file.source_modified)
+    pub(super) fn planned(
+        scope: &str,
+        direction: TransferDirection,
+        file: &PlannedFile,
+    ) -> Option<Self> {
+        (file.size >= RESUME_MIN_BYTES && file.source_modified.is_some())
+            .then(|| Self::for_file(scope, direction, file))
     }
 
     /// `.arcnix-<destination>-` names every partial for this destination.
     fn prefix(&self) -> String {
-        format!(".arcnix-{}-", digest(&["destination", &self.destination]))
+        format!(
+            ".arcnix-{}-",
+            digest(&["destination", &self.scope, &self.destination])
+        )
     }
 
     pub(crate) fn name(&self) -> String {
@@ -102,10 +105,20 @@ fn resume_partial(name: &str) -> bool {
         .is_some_and(|(destination, source)| hex(destination) && hex(source))
 }
 
-fn digest(parts: &[&str]) -> String {
+pub(super) fn endpoint_scope(profile: &ServerProfile, fingerprint: &str) -> String {
+    digest(&[
+        &profile.id,
+        &profile.host,
+        &profile.port.to_string(),
+        &profile.username,
+        fingerprint,
+    ])
+}
+
+fn digest(parts: &[impl AsRef<[u8]>]) -> String {
     let mut hash = Sha256::new();
     for part in parts {
-        hash.update(part.as_bytes());
+        hash.update(part.as_ref());
         hash.update([0]);
     }
     hash.finalize()[..8]
@@ -216,6 +229,30 @@ pub(crate) fn create_local_partial(path: &Path) -> Result<fs::File> {
         .context("Cannot create local partial file")
 }
 
+// No-overwrite publication may leave two names for the completed file if
+// the process exits before cleanup. Never truncate through that second name.
+fn private_local_file(file: &fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink() == 1)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle and output buffer are valid throughout the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.nNumberOfLinks == 1 && info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    }
+}
+
 impl RemoteSession {
     /// Opens the remote partial for an upload: continues a matching partial
     /// or starts a new one. `input` is positioned at the returned offset.
@@ -313,17 +350,26 @@ impl RemoteSession {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    options.custom_flags(libc::O_NOFOLLOW);
+                    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+
+                    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
                 }
                 let mut file = options
                     .open(&partial)
                     .context("Cannot open local partial file")?;
+                let opened = file.metadata()?;
                 ensure!(
-                    file.metadata()?.len() == length,
+                    opened.is_file() && opened.len() == length,
                     "Local partial file changed while opening it"
                 );
                 let resume_at = length.saturating_sub(DISCARD_BYTES);
                 if resume_at > 0
+                    && private_local_file(&file)?
                     && tails_match(
                         &mut SessionIo {
                             inner: &mut *input,
@@ -362,11 +408,22 @@ impl RemoteSession {
     /// Removes partials older source versions left for the plan's
     /// destinations, listing each destination folder once. Best effort: a
     /// failure only leaves a hidden file behind.
-    pub fn sweep_stale_partials(&self, direction: TransferDirection, plan: &TransferPlan) {
+    pub(crate) fn sweep_stale_partials(
+        &self,
+        direction: TransferDirection,
+        plan: &TransferPlan,
+        cancel: &AtomicBool,
+    ) {
         let identities = plan
             .files
             .iter()
-            .filter_map(|file| Some((file, Identity::planned(direction, file)?)));
+            .take_while(|_| !cancel.load(Ordering::Relaxed))
+            .map(|file| {
+                (
+                    file,
+                    Identity::for_file(&self.resume_scope, direction, file),
+                )
+            });
         match direction {
             TransferDirection::Upload => {
                 let mut folders: HashMap<&str, Planned> = HashMap::new();
@@ -379,7 +436,10 @@ impl RemoteSession {
                     }
                 }
                 for (folder, planned) in folders {
-                    self.sweep_remote_folder(folder, &planned);
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    self.sweep_remote_folder(folder, &planned, cancel);
                 }
             }
             TransferDirection::Download => {
@@ -391,19 +451,25 @@ impl RemoteSession {
                         .insert(identity.prefix(), identity.name());
                 }
                 for (folder, planned) in folders {
-                    sweep_local_folder(folder, &planned);
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    sweep_local_folder(folder, &planned, cancel);
                 }
             }
         }
     }
 
-    fn sweep_remote_folder(&self, folder: &str, planned: &Planned) {
+    fn sweep_remote_folder(&self, folder: &str, planned: &Planned, cancel: &AtomicBool) {
         let Ok(sftp) = self.sftp() else { return };
         let Ok(mut directory) = sftp.opendir(Path::new(folder)) else {
             return;
         };
         let mut found = Vec::new();
         for _ in 0..SWEEP_LIMIT {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let Ok((name, stat)) = directory.readdir_bytes() else {
                 break;
             };
@@ -417,14 +483,33 @@ impl RemoteSession {
         }
         drop(directory);
         for name in found {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = sftp.unlink(Path::new(&remote_child(folder, &name)));
         }
+    }
+
+    /// Discards an interrupted download even while its SSH session is offline.
+    pub fn discard_disconnected_download(
+        profile: &ServerProfile,
+        fingerprint: &str,
+        file: &PlannedFile,
+    ) -> Result<()> {
+        if let Some(identity) = Identity::planned(
+            &endpoint_scope(profile, fingerprint),
+            TransferDirection::Download,
+            file,
+        ) {
+            remove_local_partial(file, &identity)?;
+        }
+        Ok(())
     }
 
     /// Deletes the partial a planned file would resume from, after the user
     /// explicitly cancelled it. A missing partial is not an error.
     pub fn discard_partial(&self, direction: TransferDirection, file: &PlannedFile) -> Result<()> {
-        let Some(identity) = Identity::planned(direction, file) else {
+        let Some(identity) = Identity::planned(&self.resume_scope, direction, file) else {
             return Ok(());
         };
         match direction {
@@ -437,23 +522,28 @@ impl RemoteSession {
                     _ => Ok(()),
                 }
             }
-            TransferDirection::Download => {
-                match fs::remove_file(local_parent(&file.local_path).join(identity.name())) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                        Err(error).context("Cannot remove local partial file")
-                    }
-                    _ => Ok(()),
-                }
-            }
+            TransferDirection::Download => remove_local_partial(file, &identity),
         }
     }
 }
 
-fn sweep_local_folder(folder: &Path, planned: &Planned) {
+fn remove_local_partial(file: &PlannedFile, identity: &Identity) -> Result<()> {
+    match fs::remove_file(local_parent(&file.local_path).join(identity.name())) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).context("Cannot remove local partial file")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn sweep_local_folder(folder: &Path, planned: &Planned, cancel: &AtomicBool) {
     let Ok(entries) = fs::read_dir(folder) else {
         return;
     };
     for entry in entries.take(SWEEP_LIMIT).flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(name) = entry.file_name().to_str()
             && stale(name, planned)
             && entry.file_type().is_ok_and(|kind| kind.is_file())
@@ -470,13 +560,13 @@ mod tests {
     use super::*;
 
     fn identity(source: &str, size: u64, modified: Option<u64>) -> Identity {
-        Identity::new("/srv/data/disk.img", source, size, modified).unwrap()
-    }
-
-    #[test]
-    fn small_files_are_not_resumable() {
-        assert!(Identity::new("/a", "/b", RESUME_MIN_BYTES - 1, Some(1)).is_none());
-        assert!(Identity::new("/a", "/b", RESUME_MIN_BYTES, Some(1)).is_some());
+        Identity {
+            scope: "endpoint".into(),
+            destination: "/srv/data/disk.img".into(),
+            source: source.into(),
+            size,
+            modified,
+        }
     }
 
     #[test]
@@ -500,13 +590,10 @@ mod tests {
             // Same destination: an old version's partial is swept.
             assert!(stale(&other, &planned));
         }
-        let elsewhere = Identity::new(
-            "/srv/data/other.img",
-            "/home/me/disk.img",
-            RESUME_MIN_BYTES,
-            Some(10),
-        )
-        .unwrap()
+        let elsewhere = Identity {
+            destination: "/srv/data/other.img".into(),
+            ..base
+        }
         .name();
         // Another destination's partial, possibly in use by another transfer,
         // and the planned partial itself are kept.
@@ -526,23 +613,26 @@ mod tests {
             size: RESUME_MIN_BYTES,
             source_modified: Some(10),
         };
-        let upload = Identity::planned(TransferDirection::Upload, &file).unwrap();
+        let upload = Identity::planned("endpoint", TransferDirection::Upload, &file).unwrap();
         assert_eq!(
             upload.name(),
             identity(
-                &file.local_path.to_string_lossy(),
+                &digest(&[file.local_path.as_os_str().as_encoded_bytes()]),
                 RESUME_MIN_BYTES,
                 Some(10)
             )
             .name()
         );
-        let download = Identity::planned(TransferDirection::Download, &file).unwrap();
+        let download = Identity::planned("endpoint", TransferDirection::Download, &file).unwrap();
         assert_ne!(upload.name(), download.name());
+        let other =
+            Identity::planned("other endpoint", TransferDirection::Download, &file).unwrap();
+        assert_ne!(other.name(), download.name());
         let small = PlannedFile {
             size: RESUME_MIN_BYTES - 1,
             ..file
         };
-        assert!(Identity::planned(TransferDirection::Upload, &small).is_none());
+        assert!(Identity::planned("endpoint", TransferDirection::Upload, &small).is_none());
     }
 
     #[test]

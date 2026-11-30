@@ -258,6 +258,7 @@ pub struct FileLocation {
 }
 
 pub struct RemoteSession {
+    resume_scope: String,
     session: Session,
     sftp: Option<Sftp>,
     pub(super) host_os: std::sync::OnceLock<crate::host::HostOs>,
@@ -456,6 +457,7 @@ impl PendingConnection {
         &self.fingerprint
     }
     pub fn authenticate(self, secret: &str, expected_fingerprint: &str) -> Result<RemoteSession> {
+        let resume_scope = resume::endpoint_scope(&self.profile, expected_fingerprint);
         let session = self.authenticate_transport(secret, expected_fingerprint)?;
         let sftp = match session.sftp() {
             Ok(sftp) => Some(sftp),
@@ -468,6 +470,7 @@ impl PendingConnection {
             }
         };
         Ok(RemoteSession {
+            resume_scope,
             session,
             sftp,
             host_os: Default::default(),
@@ -1169,44 +1172,29 @@ impl RemoteSession {
     ) -> Result<TransferSummary> {
         check_cancel(cancel)?;
         validate_path(&file.remote_path)?;
-        match direction {
-            TransferDirection::Upload => {
-                let metadata = fs::symlink_metadata(&file.local_path)?;
-                ensure!(
-                    metadata.is_file()
-                        && !metadata.is_symlink()
-                        && metadata.len() == file.size
-                        && local_modified(&metadata) == file.source_modified,
-                    "Source file changed after directory scan"
-                );
-                self.upload_file(
-                    &file.local_path,
-                    &file.remote_path,
-                    cancel,
-                    progress,
-                    on_conflict,
-                    true,
-                )
-            }
-            TransferDirection::Download => {
-                let metadata = self.sftp()?.lstat(Path::new(&file.remote_path))?;
-                ensure!(
-                    metadata.is_file()
-                        && !metadata.file_type().is_symlink()
-                        && metadata.size == Some(file.size)
-                        && metadata.mtime == file.source_modified,
-                    "Source file changed after directory scan"
-                );
-                self.download_file(
-                    &file.remote_path,
-                    &file.local_path,
-                    cancel,
-                    progress,
-                    on_conflict,
-                    true,
-                )
-            }
+        let result = match direction {
+            TransferDirection::Upload => self.upload_file(
+                &file.local_path,
+                &file.remote_path,
+                cancel,
+                progress,
+                on_conflict,
+                Some(file),
+            ),
+            TransferDirection::Download => self.download_file(
+                &file.remote_path,
+                &file.local_path,
+                cancel,
+                progress,
+                on_conflict,
+                Some(file),
+            ),
+        };
+        // Validation and conflict resolution can fail before the staging file opens.
+        if result.is_err() && !resume::keep_partial(&result) {
+            let _ = self.discard_partial(direction, file);
         }
+        result
     }
 
     /// Transfers a regular file or an entire directory into an absent destination.
@@ -2180,10 +2168,10 @@ impl RemoteSession {
         progress: impl FnMut(u64, u64, u64),
         on_conflict: impl FnMut(&TransferConflict) -> Result<ConflictAction>,
     ) -> Result<TransferSummary> {
-        self.upload_file(local, remote, cancel, progress, on_conflict, false)
+        self.upload_file(local, remote, cancel, progress, on_conflict, None)
     }
 
-    /// `resumable` keeps a large file's partial after a failure and continues
+    /// A planned copy keeps a large file's partial after a connection loss and continues
     /// it on the next attempt; see `remote_resume.rs`.
     fn upload_file(
         &self,
@@ -2192,7 +2180,7 @@ impl RemoteSession {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64, u64, u64),
         mut on_conflict: impl FnMut(&TransferConflict) -> Result<ConflictAction>,
-        resumable: bool,
+        planned: Option<&PlannedFile>,
     ) -> Result<TransferSummary> {
         validate_path(remote)?;
         check_cancel(cancel)?;
@@ -2201,6 +2189,12 @@ impl RemoteSession {
             metadata.is_file() && !metadata.is_symlink(),
             "Upload source must be a regular file, not a directory or symlink"
         );
+        if let Some(file) = planned {
+            ensure!(
+                metadata.len() == file.size && local_modified(&metadata) == file.source_modified,
+                "Source file changed after directory scan"
+            );
+        }
         let mut approved = self.remote_target(remote)?;
         if let Some(target) = approved
             && resolve_conflict(
@@ -2224,16 +2218,9 @@ impl RemoteSession {
             });
         }
         let mut input = fs::File::open(local).context("Cannot open upload source")?;
-        let identity = resumable
-            .then(|| {
-                resume::Identity::new(
-                    remote,
-                    &local.to_string_lossy(),
-                    metadata.len(),
-                    local_modified(&metadata),
-                )
-            })
-            .flatten();
+        let identity = planned.and_then(|file| {
+            resume::Identity::planned(&self.resume_scope, TransferDirection::Upload, file)
+        });
         let (partial, offset, mut output) = match &identity {
             Some(identity) => self.open_upload_partial(remote, identity, &mut input)?,
             None => {
@@ -2289,6 +2276,15 @@ impl RemoteSession {
                 approved = current;
             }
             check_cancel(cancel)?;
+            if let Some(file) = planned {
+                let current = fs::symlink_metadata(local)?;
+                ensure!(
+                    current.is_file()
+                        && current.len() == file.size
+                        && local_modified(&current) == file.source_modified,
+                    "Source file changed during transfer"
+                );
+            }
             if approved.is_some() {
                 self.replace_remote(&partial, remote)?;
             } else {
@@ -2331,10 +2327,10 @@ impl RemoteSession {
         progress: impl FnMut(u64, u64, u64),
         on_conflict: impl FnMut(&TransferConflict) -> Result<ConflictAction>,
     ) -> Result<TransferSummary> {
-        self.download_file(remote, local, cancel, progress, on_conflict, false)
+        self.download_file(remote, local, cancel, progress, on_conflict, None)
     }
 
-    /// `resumable` keeps a large file's partial after a failure and continues
+    /// A planned copy keeps a large file's partial after a connection loss and continues
     /// it on the next attempt; see `remote_resume.rs`.
     fn download_file(
         &self,
@@ -2343,7 +2339,7 @@ impl RemoteSession {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64, u64, u64),
         mut on_conflict: impl FnMut(&TransferConflict) -> Result<ConflictAction>,
-        resumable: bool,
+        planned: Option<&PlannedFile>,
     ) -> Result<TransferSummary> {
         validate_path(remote)?;
         check_cancel(cancel)?;
@@ -2355,6 +2351,12 @@ impl RemoteSession {
             metadata.is_file() && !metadata.file_type().is_symlink(),
             "Download source must be a regular file, not a directory or symlink"
         );
+        if let Some(file) = planned {
+            ensure!(
+                metadata.size == Some(file.size) && metadata.mtime == file.source_modified,
+                "Source file changed after directory scan"
+            );
+        }
         let mut approved = local_target(local)?;
         if let Some(target) = approved
             && resolve_conflict(
@@ -2382,9 +2384,9 @@ impl RemoteSession {
             .open(Path::new(remote))
             .context("Cannot open remote file")?;
         let size = metadata.size.unwrap_or(0);
-        let identity = resumable
-            .then(|| resume::Identity::new(&local.to_string_lossy(), remote, size, metadata.mtime))
-            .flatten();
+        let identity = planned.and_then(|file| {
+            resume::Identity::planned(&self.resume_scope, TransferDirection::Download, file)
+        });
         let (partial, offset, mut output) = match &identity {
             Some(identity) => self.open_download_partial(local, identity, &mut input)?,
             None => {
@@ -2433,6 +2435,15 @@ impl RemoteSession {
                 approved = current;
             }
             check_cancel(cancel)?;
+            if let Some(file) = planned {
+                let current = self.sftp()?.lstat(Path::new(remote))?;
+                ensure!(
+                    current.is_file()
+                        && current.size == Some(file.size)
+                        && current.mtime == file.source_modified,
+                    "Source file changed during transfer"
+                );
+            }
             if approved.is_some() {
                 replace_local(&partial, local)?;
             } else {
