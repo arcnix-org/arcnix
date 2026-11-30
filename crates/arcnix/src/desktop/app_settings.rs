@@ -37,31 +37,85 @@ fn font_sizes() -> Vec<(u8, String)> {
         .to_vec()
 }
 
-fn toggle() -> Vec<(bool, &'static str)> {
+fn on_off() -> Vec<(bool, &'static str)> {
     vec![(true, "On"), (false, "Off")]
 }
 
-pub(crate) fn terminal_drawer(ui: &Ui, window: u32) -> impl Widget + use<> {
-    let close = ui.clone();
-    col()
-        .class(ui.state.map(move |s| {
-            if s.terminal.settings_drawers.contains(&window) {
-                "terminal-settings-drawer settings-surface open"
-            } else {
-                "terminal-settings-drawer settings-surface"
+pub(crate) fn toggle(ui: &Ui, page: WorkspacePage) {
+    let focus = ui.state.revise(|s| {
+        let closed = !s.workbench.settings_drawers.insert(page);
+        if closed {
+            s.workbench.settings_drawers.remove(&page);
+        }
+        if page.base() == WorkspacePage::Terminal {
+            s.terminal.menu = None;
+            if closed {
+                return s
+                    .terminal
+                    .groups
+                    .selected(page.tab_window().unwrap_or_default());
             }
-            .to_owned()
-        }))
-        .fill((
-            row().class("terminal-settings-heading").fill((
-                text()
-                    .class("section-title")
-                    .content(i18n::desktop::bind("Terminal settings")),
-                i18n::desktop::close_action("Close terminal settings")
-                    .class("icon-button terminal-settings-dismiss")
-                    .on_press(move || close.terminal_toggle_settings(window)),
+        }
+        None
+    });
+    if let Some(id) = focus {
+        ui.terminal_ui_command(id, "focus");
+    }
+}
+
+pub(crate) fn drawer(ui: &Ui, page: WorkspacePage) -> impl Widget + use<> {
+    let (title, dismiss, rows) = match page.base() {
+        WorkspacePage::Files(_) => (
+            "Files settings",
+            "Close Files settings",
+            fragment(settings::files_rows(ui)),
+        ),
+        WorkspacePage::Editor => (
+            "Text Editor settings",
+            "Close Text Editor settings",
+            fragment((
+                choice(
+                    ui,
+                    "Font size",
+                    font_sizes(),
+                    |p| p.editor.font_size,
+                    |p, v| p.editor.font_size = v,
+                ),
+                choice(
+                    ui,
+                    "Line numbers",
+                    on_off(),
+                    |p| p.editor.line_numbers,
+                    |p, v| p.editor.line_numbers = v,
+                ),
             )),
-            col().class("terminal-settings-rows").fill((
+        ),
+        WorkspacePage::Player => (
+            "Player settings",
+            "Close Player settings",
+            fragment((
+                choice(
+                    ui,
+                    "Default volume",
+                    (0..=10).map(|n| (n * 10, format!("{}%", n * 10))).collect(),
+                    |p| p.player.volume,
+                    |p, v| p.player.volume = v,
+                ),
+                choice(
+                    ui,
+                    "Playback speed",
+                    DesktopAppSettings::SPEEDS
+                        .map(|n| (n, format!("{}×", n as f32 / 100.0)))
+                        .to_vec(),
+                    |p| p.player.speed,
+                    |p, v| p.player.speed = v,
+                ),
+            )),
+        ),
+        WorkspacePage::Terminal => (
+            "Terminal settings",
+            "Close terminal settings",
+            fragment((
                 choice(
                     ui,
                     "Color scheme",
@@ -116,7 +170,7 @@ pub(crate) fn terminal_drawer(ui: &Ui, window: u32) -> impl Widget + use<> {
                 choice(
                     ui,
                     "Blink cursor",
-                    toggle(),
+                    on_off(),
                     |p| p.terminal.cursor_blink,
                     |p, v| p.terminal.cursor_blink = v,
                 ),
@@ -131,52 +185,36 @@ pub(crate) fn terminal_drawer(ui: &Ui, window: u32) -> impl Widget + use<> {
                     |p, v| p.terminal.new_tab_position = v,
                 ),
             )),
-        ))
-}
-
-pub(crate) fn dialog(ui: Ui) -> impl Widget {
-    when(
-        ui.state
-            .map(|s| matches!(s.dialog, Some(Dialog::AppSettings(_)))),
-        move || {
-            let body = match ui.state.with(|s| s.dialog.clone()) {
-                Some(Dialog::AppSettings(WorkspacePage::Editor)) => fragment((
-                    choice(
-                        &ui,
-                        "Font size",
-                        font_sizes(),
-                        |p| p.editor.font_size,
-                        |p, v| p.editor.font_size = v,
-                    ),
-                    choice(
-                        &ui,
-                        "Line numbers",
-                        toggle(),
-                        |p| p.editor.line_numbers,
-                        |p, v| p.editor.line_numbers = v,
-                    ),
+        ),
+        _ => return fragment(()),
+    };
+    let close = ui.clone();
+    let restore = ui.clone();
+    fragment(
+        col()
+            .role(Role::Group)
+            .name(i18n::desktop::bind(title))
+            .class(ui.state.map(move |s| {
+                if s.workbench.settings_drawers.contains(&page) {
+                    "app-settings-drawer settings-surface open"
+                } else {
+                    "app-settings-drawer settings-surface"
+                }
+                .to_owned()
+            }))
+            .fill((
+                row().class("app-settings-heading").fill((
+                    text()
+                        .class("section-title")
+                        .content(i18n::desktop::bind(title)),
+                    when(page.is_files(), move || {
+                        settings::restore_files_defaults(&restore)
+                    }),
+                    i18n::desktop::close_action(dismiss)
+                        .class("icon-button app-settings-dismiss")
+                        .on_press(move || toggle(&close, page)),
                 )),
-                Some(Dialog::AppSettings(WorkspacePage::Player)) => fragment((
-                    choice(
-                        &ui,
-                        "Default volume",
-                        (0..=10).map(|n| (n * 10, format!("{}%", n * 10))).collect(),
-                        |p| p.player.volume,
-                        |p, v| p.player.volume = v,
-                    ),
-                    choice(
-                        &ui,
-                        "Playback speed",
-                        DesktopAppSettings::SPEEDS
-                            .map(|n| (n, format!("{}×", n as f32 / 100.0)))
-                            .to_vec(),
-                        |p| p.player.speed,
-                        |p, v| p.player.speed = v,
-                    ),
-                )),
-                _ => fragment(()),
-            };
-            modal(ui.clone(), "Settings", body, ())
-        },
+                col().class("app-settings-rows").fill(rows),
+            )),
     )
 }

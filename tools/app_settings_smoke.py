@@ -28,21 +28,30 @@ def main():
         with Desktop(out / 'app', peer.config([peer.profile('App settings')], out)) as app:
             app.connect()
             page = app.page
-            dialog = page.get_by_role('dialog', name='Settings', exact=True)
+            dialog = None
 
             def settings(app_class):
                 nonlocal dialog
-                page.locator(f'.desktop-window.active.app-{app_class} .desktop-window-actions').get_by_role(
-                    'button', name='Settings', exact=True).click()
-                dialog = (page.locator('.app-terminal.active .terminal-settings-drawer') if app_class == 'terminal'
-                          else page.get_by_role('dialog', name='Settings', exact=True))
+                window = page.locator(f'.desktop-window.active.app-{app_class}')
+                surface_selector = {'editor': 'textarea.remote-editor-content', 'player': '.remote-player-screen'}.get(app_class)
+                surface = window.locator(surface_selector) if surface_selector else None
+                layout = 'el => [el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight]'
+                before = surface.evaluate(layout) if surface else None
+                window.locator('.desktop-window-actions').get_by_role('button', name='Settings', exact=True).click()
+                dialog = window.locator('.app-settings-drawer')
                 expect(dialog).to_be_visible()
+                expect(page.get_by_role('dialog')).to_have_count(0)
+                def fits():
+                    return dialog.evaluate("""el => {
+                        const r = el.getBoundingClientRect();
+                        return Math.abs(r.right - el.parentElement.getBoundingClientRect().right) < 1;
+                    }""")
+                eventually(fits)
+                if surface:
+                    assert surface.evaluate(layout) == before, f'{app_class} layout changed when settings opened'
 
             def close_settings():
-                if page.locator('.app-terminal.active .terminal-settings-drawer').is_visible():
-                    page.locator('.app-terminal.active').get_by_role('button', name='Close terminal settings', exact=True).click()
-                else:
-                    dialog.get_by_role('button', name='Close dialog', exact=True).click()
+                dialog.locator('.app-settings-dismiss').click()
                 expect(dialog).not_to_be_visible()
 
             def choose(label, value):
@@ -130,8 +139,8 @@ def main():
             second = page.locator('.tab-window-app-terminal-1')
             expect(second.locator('.terminal-tab')).to_have_count(1)
             settings('terminal')
-            expect(first.locator('.terminal-settings-drawer')).to_be_hidden()
-            second.locator('.terminal-settings-dismiss').press('Escape')
+            expect(first.locator('.app-settings-drawer')).to_be_hidden()
+            second.locator('.app-settings-dismiss').press('Escape')
             expect(dialog).to_be_hidden()
             expect(second.locator('.xterm-helper-textarea')).to_be_focused()
             expect(second.locator('.xterm-accessibility-tree')).to_contain_text('/Projects')
@@ -190,7 +199,7 @@ def main():
             app.launch()
             app.connect()
             page = app.page
-            dialog = page.get_by_role('dialog', name='Settings', exact=True)
+            dialog = None
             # Keep both Color scheme controls mounted when opening Terminal settings.
             app.application('Settings')
             appearance = page.locator('.desktop-window.app-settings.active')
@@ -228,7 +237,7 @@ def main():
             expect(page.locator('.desktop-window.app-terminal:visible')).to_have_count(0)
             app.application('Terminal')
             expect(window.locator('.xterm-helper-textarea')).to_be_visible()
-            expect(window.locator('.terminal-settings-drawer')).to_be_hidden()
+            expect(window.locator('.app-settings-drawer')).to_be_hidden()
             print('Verified terminal settings drawer, live terminal preview, folder routing and persistence after relaunch.')
 
 

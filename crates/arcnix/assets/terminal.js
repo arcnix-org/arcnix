@@ -293,13 +293,7 @@
             handledKeys.add(event);event.preventDefault();event.stopImmediatePropagation();return true;
         }
         if(event.target.closest('[role=dialog]'))return false;
-        const drawer = event.target.closest('.terminal-settings-drawer.open');
-        if (drawer && event.key === 'Escape' && !event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey
-            && !drawer.querySelector('[aria-expanded=true]')) {
-            drawer.querySelector('.terminal-settings-dismiss').click();
-            handledKeys.add(event); event.preventDefault(); event.stopImmediatePropagation(); return true;
-        }
-        if (drawer) return shortcutKey(event, tabCommands);
+        if (event.target.closest('.app-terminal .app-settings-drawer.open')) return shortcutKey(event, tabCommands);
         const menu=event.target.closest('.terminal-context-menu');
         if(!menu && !terminalModule(event.target))return false;
         const copyKey = arcnixKeys.matches(event, 'terminal_copy', 'Ctrl+Shift+C');
@@ -403,10 +397,6 @@
     }
     function scan() {
         scheduled=false;
-        const trigger = document.activeElement;
-        if (trigger?.matches('.app-terminal.active .app-settings-button[aria-pressed=true]')) {
-            trigger.closest('.app-terminal').querySelector('.terminal-settings-drawer.open .terminal-settings-dismiss')?.focus({preventScroll: true});
-        }
         const source=document.querySelector(".terminal-state"),surface=document.querySelector(".terminal-surface");
         const epochs=JSON.parse(document.querySelector(".terminal-workspace-epochs")?.textContent || "[]");
         for(const current of engines.values())if(!epochs.includes(current.epoch))dispose(current);

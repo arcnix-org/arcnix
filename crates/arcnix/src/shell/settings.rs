@@ -274,46 +274,26 @@ fn hidden_files_switch(ui: &Ui, desktop: bool) -> sapid::Switch {
         )
         .on_checked_change(move |show| ui.change_hidden_files(show))
 }
-pub(crate) fn files_dialog(ui: Ui) -> impl Widget {
-    when(
-        ui.state.map(|s| s.dialog == Some(Dialog::FilesSettings)),
-        move || {
-            let close = ui.clone();
-            let desktop = ui.state.with(server_desktop::owns_dialog);
-            modal_with_header(
-                ui.clone(),
-                "Settings",
-                restore_local_defaults(
-                    &ui,
-                    desktop,
-                    "Restore file view defaults",
-                    |s, defaults| {
-                        s.show_hidden_files = defaults.show_hidden_files;
-                        s.folder_defaults = defaults.folder_defaults;
-                    },
-                ),
-                (
-                    files_view::defaults(&ui, desktop),
-                    row()
-                        .class("choice-list settings-choices")
-                        .fill(hidden_files_switch(&ui, desktop)),
-                    when(ui.state.map(|s| !s.settings.error.is_empty()), {
-                        let state = ui.state;
-                        move || {
-                            text().class("dialog-error").content(i18n::bind_in(
-                                desktop,
-                                state.map(|s| s.settings.error.clone()),
-                            ))
-                        }
-                    }),
-                ),
-                sapid::button()
-                    .class("button primary")
-                    .label(i18n::bind_in(desktop, "完成"))
-                    .on_press(move || close.close_dialog()),
-            )
-        },
-    )
+pub(crate) fn restore_files_defaults(ui: &Ui) -> sapid::Button {
+    restore_local_defaults(ui, true, "Restore file view defaults", |s, defaults| {
+        s.show_hidden_files = defaults.show_hidden_files;
+        s.folder_defaults = defaults.folder_defaults;
+    })
+}
+
+pub(crate) fn files_rows(ui: &Ui) -> impl Widget + use<> {
+    let state = ui.state;
+    fragment((
+        files_view::defaults(ui, true),
+        row()
+            .class("settings-choices")
+            .fill(hidden_files_switch(ui, true)),
+        when(state.map(|s| !s.settings.error.is_empty()), move || {
+            text()
+                .class("dialog-error")
+                .content(i18n::desktop::bind(state.map(|s| s.settings.error.clone())))
+        }),
+    ))
 }
 
 fn section(

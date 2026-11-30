@@ -511,7 +511,7 @@
         value.className = 'icon-size-value';
         host.append(slider, value);
 
-        const control = {host, target, bridge, slider, value};
+        const control = {target, bridge, slider, value, preview};
         slider.addEventListener('input', () => {
             target.style.setProperty(preview, `${slider.value}px`);
             if (target.matches('.desktop-dock')) updateClock();
@@ -534,24 +534,25 @@
         return control;
     }
 
-    function updateSizeControl(settings, selector, targetSelector, preview) {
-        const host = settings?.querySelector(selector);
+    function updateSizeControl(host, targetSelector, preview, seen) {
+        if (!host) return;
+        seen.add(host);
         const target = host?.closest(targetSelector) || canvasFor(host)?.querySelector(targetSelector);
         const bridge = host?.querySelector('.icon-size-bridge');
         const state = host?.querySelector('.icon-size-state');
-        let control = sizeControls.get(selector);
-        if (control && (control.host !== host || control.target !== target || control.bridge !== bridge)) {
+        let control = sizeControls.get(host);
+        if (control && (control.target !== target || control.bridge !== bridge)) {
             control.target.style.removeProperty(preview);
             control.slider.remove();
             control.value.remove();
-            sizeControls.delete(selector);
+            sizeControls.delete(host);
             control = undefined;
         }
         if (!target || !bridge || !state) return;
         const [min, max, size] = state.textContent.split(',').map(Number);
         if (!control) {
             control = mountSizeControl(host, target, preview, bridge, min, max);
-            sizeControls.set(selector, control);
+            sizeControls.set(host, control);
         }
         const {slider} = control;
         const label = bridge.getAttribute('aria-label') || '';
@@ -598,18 +599,28 @@
     function update() {
         updateTheme();
         updateTimeZonePicker();
-        updateSizeControl(document, '.default-file-size', '.folder-defaults', '--files-icon-preview');
+        const seen = new Set();
+        for (const host of document.querySelectorAll('.default-file-size')) {
+            updateSizeControl(host, '.folder-defaults', '--files-icon-preview', seen);
+        }
         const settings = document.querySelector('.desktop-window.app-settings.active');
-        updateSizeControl(settings, '.dock-size-control', '.desktop-dock', '--dock-preview');
+        updateSizeControl(settings?.querySelector('.dock-size-control'), '.desktop-dock', '--dock-preview', seen);
         updateClock();
-        updateSizeControl(settings, '.desktop-size-control', '.desktop-shortcuts', '--desktop-icon-preview');
+        updateSizeControl(settings?.querySelector('.desktop-size-control'), '.desktop-shortcuts', '--desktop-icon-preview', seen);
         for (const pixels of document.querySelectorAll('.server-desktop:not(.hidden) .files-icon-pixels')) {
             const pane = pixels.closest('.files-pane,.files-inactive-preview');
             const size = pixels.textContent + 'px';
             if (pane && pane.style.getPropertyValue('--saved-file-size') !== size) pane.style.setProperty('--saved-file-size', size);
         }
         const viewMenu = document.querySelector('.server-desktop:not(.hidden) .files-pane .file-actions-menu');
-        updateSizeControl(viewMenu, '.files-size-control', '.files-pane', '--files-icon-preview');
+        updateSizeControl(viewMenu?.querySelector('.files-size-control'), '.files-pane', '--files-icon-preview', seen);
+        for (const [host, control] of sizeControls) {
+            if (seen.has(host)) continue;
+            control.target.style.removeProperty(control.preview);
+            control.slider.remove();
+            control.value.remove();
+            sizeControls.delete(host);
+        }
         for (const slot of document.querySelectorAll('.desktop-icon-slot:not([draggable])')) slot.draggable = true;
         const menu = document.querySelector('.desktop-context-menu');
         const canvas = menu && canvasFor(menu);

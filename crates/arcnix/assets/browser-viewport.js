@@ -54,7 +54,9 @@ function observeNativeSurface(app) {
         const overlays = canvas.querySelectorAll(
             '.file-context-menu,.file-actions-menu,.terminal-context-menu[data-positioned],.desktop-context-menu,.desktop-icon-menu,.sapid-tooltip,.desktop-clock-tooltip,.window-tabs-menu:popover-open,.editor-menu-popup:popover-open'
         );
-        const clip = area ? [document.querySelector('.window-tab-preview'), menubar, dock, ...blockers, ...overlays].map(rect).filter(box => box
+        const drawer = app === 'player' && browser.querySelector('.app-settings-drawer');
+        const visibleDrawer = drawer && getComputedStyle(drawer).visibility === 'visible' ? drawer : null;
+        const clip = area ? [visibleDrawer, document.querySelector('.window-tab-preview'), menubar, dock, ...blockers, ...overlays].map(rect).filter(box => box
             && box.right > area.left && box.left < area.right && box.bottom > top && box.top < area.bottom
         ).slice(0, 32) : [];
         const epoch = Number(browser.querySelector('.browser-epoch').textContent);
@@ -66,7 +68,7 @@ function observeNativeSurface(app) {
             bridge.value = serialized;
             bridge.dispatchEvent(new Event('input', {bubbles: true}));
         }
-        if (area && [menubar, ...windows].some(element => element?.getAnimations().some(animation => animation.playState === 'running'))) schedule();
+        if (area && [visibleDrawer, menubar, ...windows].some(element => element?.getAnimations().some(animation => animation.playState === 'running'))) schedule();
     }
 
     function schedule() {
