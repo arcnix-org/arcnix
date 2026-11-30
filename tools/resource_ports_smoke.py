@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import time
 
-from desktop_fixture import Desktop, Peer, ROOT, eventually, expect
+from desktop_fixture import select_app_language, Desktop, Peer, ROOT, eventually, expect
 
 
 def main():
@@ -237,7 +237,7 @@ def main():
             passed('Dark 1000px layouts keep port rows and the confirmation actions inside the viewport')
 
             app.settings('General')
-            page.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            select_app_language(page, '简体中文')
             app.servers()
             monitor = page.locator('.desktop-dock').get_by_role('button', name='监控', exact=True)
             if monitor.get_attribute('aria-pressed') != 'true':
@@ -257,7 +257,7 @@ def main():
             app.screenshot('ports-chinese-dark-1000.png')
             dialog.get_by_role('button', name='取消', exact=True).click()
             app.settings('常规')
-            page.locator('.setting-language:visible').get_by_role('radio', name='English', exact=True).check()
+            select_app_language(page, 'English')
             app.servers()
             ports()
             passed('Chinese port labels and the destructive-action warning remain translated in the narrow layout')

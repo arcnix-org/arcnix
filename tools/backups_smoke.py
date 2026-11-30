@@ -1,6 +1,6 @@
 """Verify global backup policy, snapshot browsing, restore gates and job integration."""
 import json,time
-from desktop_fixture import Peer,Desktop,expect,ROOT
+from desktop_fixture import select_app_language, Peer,Desktop,expect,ROOT
 out=ROOT/'artifacts/backups-ui'
 with Peer(out/'peer-a') as a,Peer(out/'peer-b') as b:
     config=a.config([a.profile('Alpha'),b.profile('Beta')],out)
@@ -76,7 +76,7 @@ with Peer(out/'peer-a') as a,Peer(out/'peer-b') as b:
         expect(p.locator('.backup-policy')).to_contain_text('Updated website policy')
         p.set_viewport_size(dict(width=900,height=700));assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
         app.screenshot('backups-narrow.png')
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        app.settings('General');select_app_language(p, '简体中文')
         expect(p.locator('.page-header-title')).to_have_text('常规')
         p.locator('.rail-backups').click();expect(p.locator('.page-header-title')).to_have_text('备份与恢复')
         app.screenshot('backups-chinese.png')

@@ -297,6 +297,8 @@ fn change(ui: &Ui, apply: impl FnOnce(&mut Profile, Preset) -> anyhow::Result<()
     }
 }
 
+const FILE_DRAG_HELP: &str = "Drag from Files to the desktop to move items. Hold Ctrl to copy, Shift to move, or Alt or Ctrl+Shift to create a shortcut.";
+
 fn matching_shortcut(s: &State, query: &str, group: &str, label: &str, action: Shortcut) -> bool {
     if query.is_empty() {
         return true;
@@ -391,9 +393,8 @@ fn shortcut_controls(ui: Ui, terms: Bond<String>, search: impl Widget) -> impl W
             search,
         )),
         col().class("desktop-settings-card desktop-shortcut-scheme").fill((
-            row().class("desktop-setting-row").fill((
-                text().class("section-title").content(i18n::bind("Shortcut scheme")),
-                row().class("desktop-setting-controls").fill(settings::select(&ui, true, "Shortcut scheme",
+            desktop_customization_ui::settings_row("Shortcut scheme",
+                settings::select(&ui, true, "Shortcut scheme",
                     [(Scheme::Auto, "Auto"), (Scheme::Windows, "Windows"), (Scheme::MacOs, "macOS")],
                     |s| s.config.settings.shortcut_scheme, |_| true, |ui, scheme| {
                         ui.state.revise(|s| {
@@ -402,8 +403,8 @@ fn shortcut_controls(ui: Ui, terms: Bond<String>, search: impl Widget) -> impl W
                             s.server_apps.shortcut_error.clear();
                         });
                         ui.save();
-                    })),
-            )),
+                    }),
+            ),
             when(state.map(|s| s.config.settings.shortcut_scheme == Scheme::Auto), move || {
                 text().class("subtle").content(i18n::bind(match Scheme::Auto.preset() {
                     Preset::Windows => "Active preset: Windows",
@@ -436,13 +437,26 @@ fn shortcut_controls(ui: Ui, terms: Bond<String>, search: impl Widget) -> impl W
                 ShortcutScope::Code => (server_desktop::app_label(WorkspacePage::Code), "Restore default shortcuts for Code Editor"),
             };
             let restore = ui.clone();
-            col().class("desktop-settings-card desktop-shortcut-group").fill((
-                settings::section_heading(title, true, settings::restore_button(true, restore_label, move || {
+            col().class("desktop-settings-group desktop-shortcut-group").fill(settings::section_heading(title, true, settings::restore_button(true, restore_label, move || {
                     change(&restore, |keys, _| {
                         keys.reset_scope(scope);
                         Ok(())
                     });
-                }).enabled(state.map(move |s| editing(s) && definitions.iter().any(|definition| keys(s).modified(definition.action))))),
+                }).enabled(state.map(move |s| editing(s) && definitions.iter().any(|definition| keys(s).modified(definition.action))))))
+            .fill(settings::card((
+                when(scope == ShortcutScope::Files, move || {
+                    text().class(state.map(move |s| {
+                        let matches = terms.with(|query| {
+                            query.is_empty() || {
+                                let language = desktop_system_settings::language(s);
+                                let translated = crate::i18n::translate_for(FILE_DRAG_HELP, language);
+                                let text = format!("{FILE_DRAG_HELP} {translated}").to_lowercase();
+                                query.split_whitespace().all(|word| text.contains(word))
+                            }
+                        });
+                        if matches { "desktop-key-binding subtle" } else { "desktop-key-binding hidden" }.to_owned()
+                    })).content(i18n::bind(FILE_DRAG_HELP))
+                }),
                 fragment(definitions.iter().map(|definition| {
                     let action = definition.action;
                     let label = definition.label;
@@ -526,7 +540,7 @@ fn shortcut_controls(ui: Ui, terms: Bond<String>, search: impl Widget) -> impl W
                         )),
                     ))
                 }).collect::<Vec<_>>()),
-            ))
+            )))
         }).collect::<Vec<_>>()),
     ))
 }

@@ -1,7 +1,7 @@
 """Exercise global scripts, bounded multi-host preflight, and server-owned recovery."""
 from pathlib import Path
 import json, time
-from desktop_fixture import Peer, Desktop, expect, ROOT
+from desktop_fixture import select_app_language, Peer, Desktop, expect, ROOT
 out = ROOT/'artifacts/scripts-ui'
 out.mkdir(parents=True, exist_ok=True)
 with Peer(out/'peer-a') as a, Peer(out/'peer-b') as b:
@@ -75,7 +75,7 @@ with Peer(out/'peer-a') as a, Peer(out/'peer-b') as b:
         assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
         app.screenshot('scripts-narrow.png')
         app.settings('General')
-        p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        select_app_language(p, '简体中文')
         expect(p.locator('.page-header-title')).to_have_text('常规')
         p.locator('.rail-scripts').click()
         expect(p.locator('.page-header-title')).to_have_text('运维脚本')

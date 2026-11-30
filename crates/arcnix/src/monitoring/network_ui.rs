@@ -96,106 +96,120 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
     let state = ui.state;
     let read = ui.clone();
     col().class("desktop-settings-pane network-settings").fill((
-        col().class("desktop-settings-card").fill((
-            text()
-                .class("section-title")
-                .content(i18n::bind("Network interfaces")),
-            row().class("choice-list").fill((
-                text_action("Refresh", Icon::Refresh)
-                    .class("button with-icon")
-                    .enabled(state.map(ready))
-                    .on_press(move || refresh(&read)),
-                btn("Configure in Terminal…", move || {
-                    if ui.state.with(can_configure) {
-                        ui.open_dialog(Dialog::ConfigureNetwork);
-                    }
-                })
-                .class("button")
-                .enabled(state.map(can_configure)),
-            )),
-            when(
-                state.map(|s| s.server_apps.network.pending.is_some()),
-                || text().class("subtle").content(i18n::bind("Loading…")),
-            ),
-            text().class("error").content(i18n::bind(
-                state.map(|s| s.server_apps.network.error.clone()),
-            )),
-            when(state.map(|s| snapshot(s).is_some()), move || {
-                col().class("network-settings-list").fill(
-                    each(
-                        state.map(|s| snapshot(s).map_or_else(Vec::new, |s| s.interfaces.clone())),
+        col()
+            .class("desktop-settings-group")
+            .fill(
+                text()
+                    .class("section-title")
+                    .content(i18n::bind("Network interfaces")),
+            )
+            .fill(settings::card((
+                row().class("choice-list").fill((
+                    text_action("Refresh", Icon::Refresh)
+                        .class("button with-icon")
+                        .enabled(state.map(ready))
+                        .on_press(move || refresh(&read)),
+                    btn("Configure in Terminal…", move || {
+                        if ui.state.with(can_configure) {
+                            ui.open_dialog(Dialog::ConfigureNetwork);
+                        }
+                    })
+                    .class("button")
+                    .enabled(state.map(can_configure)),
+                )),
+                when(
+                    state.map(|s| s.server_apps.network.pending.is_some()),
+                    || text().class("subtle").content(i18n::bind("Loading…")),
+                ),
+                text().class("error").content(i18n::bind(
+                    state.map(|s| s.server_apps.network.error.clone()),
+                )),
+                when(state.map(|s| snapshot(s).is_some()), move || {
+                    col().class("network-settings-list").fill(
+                        each(
+                            state.map(|s| {
+                                snapshot(s).map_or_else(Vec::new, |s| s.interfaces.clone())
+                            }),
+                        )
+                        .key(|interface| interface.ifindex)
+                        .children(|item| {
+                            let interface = item.value;
+                            row().class("network-interface").fill((
+                                col().fill((
+                                    text()
+                                        .class("network-interface-name")
+                                        .content(interface.map(|i| i.name.clone())),
+                                    text()
+                                        .class("subtle")
+                                        .content(interface.map(|i| i.state.clone())),
+                                )),
+                                text().class("network-settings-values").content(i18n::bind(
+                                    interface.map(|i| {
+                                        if i.addresses.is_empty() {
+                                            return "No IP addresses".to_owned();
+                                        }
+                                        i.addresses
+                                            .iter()
+                                            .map(|a| format!("{}/{}", a.ip, a.prefix))
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    }),
+                                )),
+                            ))
+                        }),
                     )
-                    .key(|interface| interface.ifindex)
-                    .children(|item| {
-                        let interface = item.value;
-                        row().class("network-interface").fill((
-                            col().fill((
-                                text()
-                                    .class("network-interface-name")
-                                    .content(interface.map(|i| i.name.clone())),
-                                text()
-                                    .class("subtle")
-                                    .content(interface.map(|i| i.state.clone())),
-                            )),
-                            text().class("network-settings-values").content(i18n::bind(
-                                interface.map(|i| {
-                                    if i.addresses.is_empty() {
-                                        return "No IP addresses".to_owned();
-                                    }
-                                    i.addresses
-                                        .iter()
-                                        .map(|a| format!("{}/{}", a.ip, a.prefix))
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                }),
-                            )),
-                        ))
-                    }),
-                )
-            }),
-        )),
+                }),
+            ))),
         when(state.map(|s| snapshot(s).is_some()), move || {
             fragment((
-                col().class("desktop-settings-card").fill((
-                    text()
-                        .class("section-title")
-                        .content(i18n::bind("Default routes")),
-                    row().class("network-interface").fill((
-                        text().content("IPv4"),
+                col()
+                    .class("desktop-settings-group")
+                    .fill(
+                        text()
+                            .class("section-title")
+                            .content(i18n::bind("Default routes")),
+                    )
+                    .fill(settings::card((
+                        row().class("network-interface").fill((
+                            text().content("IPv4"),
+                            text()
+                                .class("network-settings-values")
+                                .content(i18n::bind(state.map(|s| {
+                                    snapshot(s).map_or_else(String::new, |s| {
+                                        values(&s.ipv4_routes, "No default route")
+                                    })
+                                }))),
+                        )),
+                        row().class("network-interface").fill((
+                            text().content("IPv6"),
+                            text()
+                                .class("network-settings-values")
+                                .content(i18n::bind(state.map(|s| {
+                                    snapshot(s).map_or_else(String::new, |s| {
+                                        values(&s.ipv6_routes, "No default route")
+                                    })
+                                }))),
+                        )),
+                    ))),
+                col()
+                    .class("desktop-settings-group")
+                    .fill(
+                        text()
+                            .class("section-title")
+                            .content(i18n::bind("DNS servers (/etc/resolv.conf)")),
+                    )
+                    .fill(settings::card(
                         text()
                             .class("network-settings-values")
                             .content(i18n::bind(state.map(|s| {
-                                snapshot(s).map_or_else(String::new, |s| {
-                                    values(&s.ipv4_routes, "No default route")
-                                })
+                                snapshot(s)
+                                    .and_then(|s| s.dns_servers.as_ref())
+                                    .map_or_else(
+                                        || "Resolver configuration unavailable".to_owned(),
+                                        |servers| values(servers, "No DNS servers listed"),
+                                    )
                             }))),
                     )),
-                    row().class("network-interface").fill((
-                        text().content("IPv6"),
-                        text()
-                            .class("network-settings-values")
-                            .content(i18n::bind(state.map(|s| {
-                                snapshot(s).map_or_else(String::new, |s| {
-                                    values(&s.ipv6_routes, "No default route")
-                                })
-                            }))),
-                    )),
-                )),
-                col().class("desktop-settings-card").fill((
-                    text()
-                        .class("section-title")
-                        .content(i18n::bind("DNS servers (/etc/resolv.conf)")),
-                    text()
-                        .class("network-settings-values")
-                        .content(i18n::bind(state.map(|s| {
-                            snapshot(s)
-                                .and_then(|s| s.dns_servers.as_ref())
-                                .map_or_else(
-                                    || "Resolver configuration unavailable".to_owned(),
-                                    |servers| values(servers, "No DNS servers listed"),
-                                )
-                        }))),
-                )),
             ))
         }),
     ))

@@ -3,7 +3,7 @@ import json
 import time
 from pathlib import Path
 
-from desktop_fixture import Peer, Desktop, expect, eventually, ROOT
+from desktop_fixture import select_app_language, Peer, Desktop, expect, eventually, ROOT
 
 out = ROOT / 'artifacts/script-favorites-ui' / str(time.time_ns())
 out.mkdir(parents=True)
@@ -147,7 +147,7 @@ with Peer(out/'alpha') as a, Peer(out/'beta') as b:
 
         app.settings('General')
         p.locator('.setting-theme:visible').get_by_role('radio', name='Dark', exact=True).check()
-        p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        select_app_language(p, '简体中文')
         p.set_viewport_size(dict(width=900, height=700))
         p = library(app, '收藏')
         expect(p.get_by_text('安装 Nginx', exact=True)).to_be_visible()
@@ -173,7 +173,7 @@ with Peer(out/'alpha') as a, Peer(out/'beta') as b:
         passed('Chinese dark narrow layout keeps distinct source names, usable SVG stars, keyboard toggles and hover/click help without tiny text or overflow')
 
         app.settings('常规')
-        p.locator('.setting-language:visible').get_by_role('radio', name='English', exact=True).check()
+        select_app_language(p, 'English')
         p = library(app)
         row(p, 'Personal probe').get_by_role('button', name='Delete', exact=True).click()
         d = p.get_by_role('dialog', name='Delete command', exact=True)

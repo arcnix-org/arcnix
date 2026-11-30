@@ -56,6 +56,11 @@ def expect_radio_options(radios, labels):
         expect(radios.nth(index)).to_have_accessible_name(label)
 
 
+def select_app_language(page, language):
+    page.locator('.setting-language:visible').click()
+    page.get_by_role('option', name=language, exact=True).click()
+
+
 def set_desktop_mode(panel, mode):
     panel.get_by_role('button', name='Appearance', exact=True).click()
     scheme = panel.get_by_role('radiogroup', name='Color scheme', exact=True)

@@ -63,6 +63,18 @@ def check_appearance_choices(panel):
     def button(name):
         return panel.get_by_role('button', name=name, exact=True)
 
+    colors = panel.locator('.appearance-color-settings')
+    heading = colors.locator('.settings-card-heading')
+    card = colors.locator('.desktop-settings-card')
+    assert heading.bounding_box()['y'] + heading.bounding_box()['height'] <= card.bounding_box()['y'] + 1
+    expect(card.locator('.section-title')).to_have_count(0)
+    restore = heading.get_by_role('button', name='Restore theme colors')
+    assert restore.evaluate("""el => {
+        const card = el.closest('.desktop-settings-group').querySelector('.desktop-settings-card');
+        return Math.abs(el.getBoundingClientRect().right - card.getBoundingClientRect().right) < 1;
+    }""")
+    expect(restore).to_have_css('border-top-style', 'none')
+    expect(restore).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
     scheme = panel.get_by_role('radiogroup', name='Color scheme')
     icons = panel.get_by_role('radiogroup', name='Icon family')
     indicator = scheme.locator('.sapid-segment-indicator.is-positioned')
@@ -234,10 +246,15 @@ def main():
             def check_interval_style(theme):
                 button('General').click()
                 control = panel.get_by_role('combobox', name='Resource refresh interval')
-                expect(control.locator('option:checked')).to_have_text('Follow application')
-                expect(control.locator('option:not([hidden])')).to_have_text(['Follow application', 'Every 3 s', 'Every 5 s', 'Every 10 s', 'Every 30 s'])
+                expect(control).to_have_text('Follow application')
+                control.click()
+                options = page.get_by_role('option')
+                expect(options).to_have_count(5)
+                for index, label in enumerate(['Follow application', 'Every 3 s', 'Every 5 s', 'Every 10 s', 'Every 30 s']):
+                    expect(options.nth(index)).to_have_accessible_name(label)
+                page.keyboard.press('Escape')
                 expect(control).to_have_css('color', desktop.evaluate('el => getComputedStyle(el).color'))
-                expect(control).to_have_css('border-top-width', '0px')
+                expect(control).to_have_css('border-top-style', 'solid')
                 expect(control).to_have_css('text-overflow', 'ellipsis')
                 assert control.evaluate("""el => el.getBoundingClientRect().right <=
                     el.closest('.settings-select-field').getBoundingClientRect().right + 1""")
@@ -248,10 +265,10 @@ def main():
             expect(links).to_have_css('column-gap', '8px')
 
             button('Desktop').click()
-            headings_locator = panel.locator('.desktop-settings-card .section-title')
+            headings_locator = panel.locator('.desktop-settings-group .section-title')
             expect(headings_locator.first).to_have_text('Desktop layout')
             headings = headings_locator.all_text_contents()
-            assert headings[:2] == ['Desktop layout', 'Desktop icons'], headings
+            assert headings[:2] == ['Desktop layout', 'Desktop icons & info'], headings
             expect(panel.get_by_role('slider', name='Dock icon size', exact=True)).to_have_count(0)
             check_shortcut_gutter()
             button('Dock').click()
@@ -365,11 +382,11 @@ def main():
             check_interval_style('seaside')
             button('Region & language').click()
             region = panel.locator('.desktop-region')
-            expect(region.locator('.setting-desktop-language:visible').get_by_role('radio', checked=True)).to_have_accessible_name('English')
+            expect(region.locator('.setting-display-language:visible')).to_have_text('Auto')
             assert region.evaluate('''region => {
                 const desktop = region.closest('.server-desktop');
                 const color = el => getComputedStyle(el).color;
-                return [...region.querySelectorAll('.section-title, .field-label, select')]
+                return [...region.querySelectorAll('.section-title, .field-label, [role=combobox]')]
                     .every(el => color(el) === color(desktop));
             }''')
             region.screenshot(path=str(out / 'seaside-region.png'))
@@ -378,7 +395,7 @@ def main():
             expect(desktop).to_have_attribute('data-desktop-icon-style', 'outline')
             aurora = panel.locator('.theme-preset-grid').get_by_role('button', name='Aurora', exact=True).locator('..')
             expect(aurora.locator('.theme-wallpaper-swatch')).to_have_count(2)
-            expect(aurora.locator('.theme-wallpaper-swatch').first).to_have_class(
+            expect(aurora.locator('.theme-wallpaper-swatch').first).to_contain_class(
                 'theme-wallpaper-swatch wallpaper-aurora-light',
             )
             themes = panel.get_by_role('group', name='Themes', exact=True)

@@ -1,6 +1,6 @@
 """Owned WebView/SSH checks for metadata browsing and selected-path restores."""
 import json,re,time
-from desktop_fixture import Peer,Desktop,expect,ROOT,eventually
+from desktop_fixture import select_app_language, Peer,Desktop,expect,ROOT,eventually
 
 out=ROOT/'artifacts/snapshot-files-ui'
 def load(app,server='Alpha'):
@@ -74,7 +74,7 @@ with Peer(out/'peer-a') as a,Peer(out/'peer-b') as b:
         d.get_by_role('button',name='Forget backup access',exact=True).click();expect(d.locator('.snapshot-file-row')).to_have_count(0);expect(d.get_by_role('button',name='Open snapshot directory',exact=True)).to_be_disabled();d.get_by_role('button',name='Close',exact=True).click()
         d=load(app);(a.root/'snapshot-files-delay').touch();d.get_by_role('button',name='Open snapshot directory',exact=True).click();expect(d.locator('.snapshot-files-state')).to_have_text('Reading snapshot files…');d.get_by_role('button',name='Close',exact=True).click();time.sleep(1.5);(a.root/'snapshot-files-delay').unlink();expect(p.locator('.snapshot-file-row')).to_have_count(0)
         d=load(app);p.set_viewport_size(dict(width=900,height=700));assert p.evaluate('document.documentElement.scrollWidth <= innerWidth');app.screenshot('snapshot-files-narrow.png');d.get_by_role('button',name='Close',exact=True).click()
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check();expect(p.locator('.page-header-title')).to_have_text('常规');p.locator('.rail-backups').click();p.get_by_role('button',name='浏览快照…',exact=True).click();d=p.get_by_role('dialog',name='备份快照',exact=True)
+        app.settings('General');select_app_language(p, '简体中文');expect(p.locator('.page-header-title')).to_have_text('常规');p.locator('.rail-backups').click();p.get_by_role('button',name='浏览快照…',exact=True).click();d=p.get_by_role('dialog',name='备份快照',exact=True)
         d.get_by_role('textbox',name='SSH 密码或私钥口令',exact=True).fill('arcnix-test');d.get_by_role('textbox',name='管理员密码（可选）',exact=True).fill('fixture-admin-secret');d.get_by_role('button',name='加载快照',exact=True).click();expect(d.locator('.backup-snapshot')).to_have_count(1);d.get_by_role('button',name='浏览文件…',exact=True).click();d=p.get_by_role('dialog',name='快照文件',exact=True);expect(d.locator('.snapshot-files-state')).to_have_text('快照文件查询完成',timeout=30000);app.screenshot('snapshot-files-chinese.png');assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
         raw=app.config.read_text()+app.config.with_suffix('.tasks.json').read_text();assert 'fixture-admin-secret' not in raw and 'arcnix-test' not in raw and '/srv/site/many/entry-001' not in raw
 

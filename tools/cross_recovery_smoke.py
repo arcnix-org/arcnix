@@ -1,6 +1,6 @@
 """Recover an unavailable origin through independent trusted SSH executors."""
 import json,re,time
-from desktop_fixture import Peer,Desktop,expect,ROOT
+from desktop_fixture import select_app_language, Peer,Desktop,expect,ROOT
 
 out=ROOT/'artifacts/cross-recovery-ui';checks=[]
 def passed(name):checks.append(name)
@@ -147,7 +147,7 @@ with Peer(out/'peer-b') as b,Peer(out/'peer-c') as c:
         d=browse(app);expect(d.locator('.backup-snapshot')).to_have_count(0)
         expect(d.locator('.snapshot-access-summary')).to_contain_text('Choose a repository access server')
         d.get_by_role('button',name='Close',exact=True).click();passed('closed access sessions ignore late results and start without saved credentials')
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        app.settings('General');select_app_language(p, '简体中文')
         expect(p.locator('.page-header-title')).to_have_text('常规');p.set_viewport_size(dict(width=900,height=700))
         p.locator('.rail-backups').click();card(p).get_by_role('button',name='异机恢复…',exact=True).click()
         d=p.get_by_role('dialog',name='备份快照',exact=True);expect(d).to_contain_text('不会连接来源服务器')

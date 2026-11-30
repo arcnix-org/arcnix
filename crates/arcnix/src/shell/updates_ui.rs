@@ -463,6 +463,7 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
         &ui,
         navigation::SettingsSection::Updates,
         "Updates",
+        None,
         settings::restore_local_defaults(&ui, false, "Restore update defaults", |s, defaults| {
             let last_check = s.updates.last_check;
             s.updates = defaults.updates.clone();
@@ -480,40 +481,44 @@ fn automatic_preferences(ui: Ui) -> impl Widget {
     let install = ui.clone();
     col().class("preferences-stack").fill((
         sapid::checkbox()
-            .class("preference-check")
+            .class("preference-check preference-item")
             .label(i18n::bind("Check for updates automatically"))
             .checked(state.map(|s| s.config.settings.updates.automatic_checks))
             .on_checked_change(move |v| {
                 automatic.update_preferences(|s| s.updates.automatic_checks = v)
             }),
-        preferences_ui::preference_select(
-            &ui,
+        preferences_ui::setting_field(
             false,
             "Update check interval",
-            [
-                (3, "Every 3 hours"),
-                (6, "Every 6 hours"),
-                (12, "Every 12 hours"),
-                (24, "Daily"),
-                (168, "Weekly"),
-                (720, "Monthly"),
-            ],
-            |s| s.updates.interval_hours,
-            |s, hours| s.updates.interval_hours = hours,
+            preferences_ui::preference_select(
+                &ui,
+                false,
+                "Update check interval",
+                [
+                    (3, "Every 3 hours"),
+                    (6, "Every 6 hours"),
+                    (12, "Every 12 hours"),
+                    (24, "Daily"),
+                    (168, "Weekly"),
+                    (720, "Monthly"),
+                ],
+                |s| s.updates.interval_hours,
+                |s, hours| s.updates.interval_hours = hours,
+            ),
         ),
         when(supported(), move || {
             let fetch = fetch.clone();
             let install = install.clone();
-            col().fill((
+            fragment((
                 sapid::checkbox()
-                    .class("preference-check")
+                    .class("preference-check preference-item")
                     .label(i18n::bind("Download verified updates automatically"))
                     .checked(state.map(|s| s.config.settings.updates.automatic_download))
                     .on_checked_change(move |v| {
                         fetch.update_preferences(|s| s.updates.automatic_download = v)
                     }),
                 sapid::checkbox()
-                    .class("preference-check")
+                    .class("preference-check preference-item")
                     .label(i18n::bind("Restart and install automatically when idle"))
                     .checked(state.map(|s| s.config.settings.updates.install_when_idle))
                     .on_checked_change(move |v| {

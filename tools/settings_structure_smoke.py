@@ -1,6 +1,6 @@
 """Validate settings ownership, empty feedback, real I/O errors and saved choices."""
 import json, time, re
-from desktop_fixture import ROOT, Desktop, Peer, expect, expect_radio_options, eventually
+from desktop_fixture import select_app_language, ROOT, Desktop, Peer, expect, expect_radio_options, eventually
 
 
 def check_file_checkbox(app, theme):
@@ -9,7 +9,7 @@ def check_file_checkbox(app, theme):
     expect(checkbox).to_be_enabled()
     appearance = checkbox.evaluate("""input => {
         const label = getComputedStyle(input.closest('label'));
-        const panel = getComputedStyle(input.closest('.settings-section'));
+        const panel = getComputedStyle(input.closest('.settings-card'));
         return [getComputedStyle(input).colorScheme, input.getBoundingClientRect().width,
                 label.color, panel.backgroundColor];
     }""")
@@ -56,9 +56,9 @@ def main():
             check_file_checkbox(app, 'light')
             checks.append('Unknown file handlers are repaired, and the configuration diagnostic follows the Debug mode switch')
             expected={
-                'General':['Language','Theme','Diagnostics','Configuration backup'],
+                'General':['Language & Theme','Diagnostics','Configuration backup'],
                 'Connection':['Timeout and keepalive'],
-                'Files':['Hidden files','File sizes','Dates and times','Default apps'],
+                'Files':['Hidden files','File sizes','Dates and times'],
                 'Transfers':['Concurrent transfers','Existing files'], 'Monitoring':['Resource refresh interval'],
                 'Logging':['Session activity','Local log'], 'Updates':['Updates'], 'About':['Application'],
             }
@@ -67,6 +67,18 @@ def main():
                 expect(page.locator('.page-header-title')).to_have_text(category)
                 expect(page.locator('.header-product')).to_have_count(0)
                 expect(page.locator('.settings-section:visible .settings-section-title')).to_have_text(titles)
+                for section in page.locator('.settings-section:visible').all():
+                    heading = section.locator(':scope > .settings-card-heading').bounding_box()
+                    card = section.locator(':scope > .settings-card').bounding_box()
+                    assert heading['y'] + heading['height'] <= card['y']
+                    assert abs(heading['x'] - card['x']) < 1
+                    assert abs(heading['width'] - card['width']) < 1
+                if category == 'Files':
+                    for title, borders in [('File sizes', ['none', 'solid', 'solid']), ('Dates and times', ['none', 'solid'])]:
+                        section = page.locator('.settings-section:visible').filter(has=page.get_by_text(title, exact=True))
+                        assert section.locator('.preference-item').evaluate_all(
+                            'items => items.map(item => getComputedStyle(item).borderBlockStartStyle)'
+                        ) == borders
                 expect(page.locator('.settings-page .software-error:visible')).to_have_count(0)
                 if category!='Updates': expect(page.locator('.update-panel')).not_to_be_visible()
             expect(page.locator('.context-links').get_by_role('button',name='Appearance',exact=True)).to_have_count(0)
@@ -157,7 +169,7 @@ def main():
             app.settings('Logging'); app.screenshot('logging-dark.png')
             page.set_viewport_size(dict(width=850,height=780)); app.screenshot('logging-narrow.png')
             assert page.locator('.settings-page').evaluate('(el)=>el.scrollWidth<=el.clientWidth')
-            app.settings('General'); page.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+            app.settings('General'); select_app_language(page, '简体中文')
             page.locator('.context-links').get_by_role('button',name='关于',exact=True).click()
             expect(page.locator('.page-header-title')).to_have_text('关于')
             expect(page.locator('.about-identity .subtle')).to_have_text(re.compile(r'版本 \d+\.\d+\.\d+'))

@@ -1,6 +1,6 @@
 """Session-only resource history and actual SVG interactions in the owned desktop."""
 import json,time
-from desktop_fixture import Peer,Desktop,expect,eventually,ROOT
+from desktop_fixture import select_app_language, Peer,Desktop,expect,eventually,ROOT
 
 out=ROOT/'artifacts/resource-trends-ui'/str(time.time_ns());checks=[]
 def passed(value):checks.append(value);print(value,flush=True)
@@ -145,7 +145,7 @@ with Peer(out/'peer') as peer:
         app.settings('General');p.locator('.setting-theme:visible').get_by_role('radio', name='Dark', exact=True).check();app.servers();resources(app)
         app.screenshot('resources-dark.png')
         dock=p.locator('.desktop-dock')
-        app.settings('General');p.locator('.setting-theme:visible').get_by_role('radio', name='Light', exact=True).check();p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check();app.servers()
+        app.settings('General');p.locator('.setting-theme:visible').get_by_role('radio', name='Light', exact=True).check();select_app_language(p, '简体中文');app.servers()
         monitor=dock.get_by_role('button',name='监控',exact=True)
         if monitor.get_attribute('aria-pressed') != 'true':
             monitor.click()
@@ -159,7 +159,7 @@ with Peer(out/'peer') as peer:
         expect(p.locator('.resource-trend-chart svg')).to_have_count(3)
         passed('Chinese labels, both themes, 900px layouts and remounting preserve readable charts without duplicated renderers')
 
-        p.set_viewport_size(dict(width=1440,height=980));p.locator('.settings-link').click();p.locator('.context-links').get_by_role('button',name='常规',exact=True).click();p.locator('.setting-language:visible').get_by_role('radio', name='English', exact=True).check();app.servers();app.connect(1);resources(app)
+        p.set_viewport_size(dict(width=1440,height=980));p.locator('.settings-link').click();p.locator('.context-links').get_by_role('button',name='常规',exact=True).click();select_app_language(p, 'English');app.servers();app.connect(1);resources(app)
         eventually(lambda:len(data(p)['points'])==1)
         assert data(p)['points'][0]['cpu'] is None and len(data(p)['points'])==1
         saved=json.loads(app.config.read_text(encoding='utf-8'));assert 'points' not in app.config.read_text(encoding='utf-8') and not app.config.with_suffix('.tasks.json').exists()

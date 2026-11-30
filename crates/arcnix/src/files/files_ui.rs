@@ -214,9 +214,9 @@ pub(crate) fn cleanup_completed(
 
 pub(crate) fn cleanup_settings(ui: Ui) -> impl Widget {
     let state = ui.state;
-    col().class("desktop-settings-card").fill((
-        text().class("section-title").content(i18n::bind("Files metadata")),
-        text().class("subtle").content(i18n::bind("Remove favorites, color tags and custom icons for missing paths. Items in Trash are kept for restoration.")),
+    col().class("desktop-settings-group").fill(text().class("section-title").content(i18n::bind("Files metadata")))
+    .fill(text().class("subtle").content(i18n::bind("Remove favorites, color tags and custom icons for missing paths. Items in Trash are kept for restoration.")))
+    .fill(settings::card((
         row().class("choice-list").fill(
             btn("Clean up missing entries", move || check_missing_paths(&ui, None)).class("button")
                 .enabled(state.map(|s| editable(s) && !s.server_apps.files_cleanup.checking_manually())),
@@ -231,7 +231,7 @@ pub(crate) fn cleanup_settings(ui: Ui) -> impl Widget {
                 }
             }))
         }),
-    ))
+    )))
 }
 
 pub(crate) fn check_permanently_deleted(ui: &Ui, targets: &[arcnix_core::deletion::Target]) {

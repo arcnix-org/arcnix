@@ -18,6 +18,38 @@ where
     R: Fn(&State) -> T + 'static,
     W: Fn(&Ui, T) + 'static,
 {
+    select_control(
+        ui,
+        desktop,
+        (title, ControlStyle::Automatic),
+        options,
+        read,
+        enabled,
+        write,
+    )
+}
+
+pub(crate) enum ControlStyle {
+    Automatic,
+    Dropdown,
+}
+
+pub(crate) fn select_control<T, L, O, R, W>(
+    ui: &Ui,
+    desktop: bool,
+    (title, style): (&'static str, ControlStyle),
+    options: O,
+    read: R,
+    enabled: fn(&State) -> bool,
+    write: W,
+) -> impl Widget + use<T, L, O, R, W>
+where
+    T: Clone + PartialEq + 'static,
+    L: Into<String>,
+    O: IntoIterator<Item = (T, L)>,
+    R: Fn(&State) -> T + 'static,
+    W: Fn(&Ui, T) + 'static,
+{
     let ui = ui.clone();
     let state = ui.state;
     let options = Rc::new(
@@ -46,7 +78,7 @@ where
         }
     };
 
-    if (1..=3).contains(&options.len()) {
+    if matches!(style, ControlStyle::Automatic) && (1..=3).contains(&options.len()) {
         let label = i18n::bind_in(desktop, title);
         let selected = state
             .map(move |s| {
@@ -123,10 +155,14 @@ pub(crate) fn restore_button(
     restore: impl FnMut() + 'static,
 ) -> sapid::Button {
     sapid::button()
-        .class("button icon-button settings-restore")
+        .class("icon-button settings-restore")
         .name(i18n::bind_in(desktop, label))
         .fill(icons::glyph(Icon::RestoreDefaults))
         .on_press(restore)
+}
+
+pub(crate) fn card(body: impl IntoChildren) -> impl Widget {
+    col().class("desktop-settings-card").fill(body)
 }
 
 pub(crate) fn section_heading(
@@ -304,32 +340,21 @@ fn section(
     restore: sapid::Button,
     controls: impl IntoChildren + 'static,
 ) -> impl Widget {
-    col()
-        .class(ui.state.map(move |s| {
-            if s.settings_section == category {
-                "settings-section"
-            } else {
-                "settings-section hidden"
-            }
-            .to_owned()
-        }))
-        .fill((
-            section_heading(
-                title,
-                false,
-                (crate::help_ui::tip(title, description), restore),
-            ),
-            col()
-                .class("settings-field")
-                .fill(row().class("choice-list settings-choices").fill(controls)),
-        ))
+    panel_with_action(
+        ui,
+        category,
+        title,
+        None,
+        (crate::help_ui::tip(title, description), restore),
+        row().class("choice-list settings-choices").fill(controls),
+    )
 }
 
-pub(crate) fn language_choices(ui: &Ui) -> impl Widget + use<> {
-    select(
+fn language_and_theme(ui: &Ui) -> impl Widget + use<> {
+    let language = select_control(
         ui,
         false,
-        "Language",
+        ("Language", ControlStyle::Dropdown),
         [
             (Language::English, "English"),
             (Language::SimplifiedChinese, "简体中文"),
@@ -337,6 +362,42 @@ pub(crate) fn language_choices(ui: &Ui) -> impl Widget + use<> {
         |s| s.config.settings.language,
         |_| true,
         Ui::change_language,
+    );
+    let theme = select(
+        ui,
+        false,
+        "Theme",
+        [
+            (Theme::System, "Follow system"),
+            (Theme::Dark, "Dark"),
+            (Theme::Light, "Light"),
+        ],
+        |s| s.config.settings.theme,
+        |_| true,
+        Ui::change_theme,
+    );
+    fn setting(title: &'static str, help: &'static str, control: impl Widget + 'static) -> impl Widget {
+        row().class("preference-select-row preference-item").fill((
+            row().class("preference-label-help").fill((
+                text().content(i18n::bind(title)),
+                crate::help_ui::tip(title, help),
+            )),
+            control,
+        ))
+    }
+    panel_with_action(
+        ui,
+        navigation::SettingsSection::General,
+        "Language & Theme",
+        None,
+        restore_local_defaults(ui, false, "Restore default language and theme", |s, defaults| {
+            s.language = defaults.language;
+            s.theme = defaults.theme;
+        }),
+        col().class("preferences-stack").fill((
+            setting("Language", "Choose the language used throughout the application.", language),
+            setting("Theme", "Choose a color theme.", theme),
+        )),
     )
 }
 
@@ -352,34 +413,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
             "software-error settings-error",
         ),
         col().class("settings-sections").fill((
-            section(
-                &ui,
-                navigation::SettingsSection::General,
-                "Language",
-                "Choose the language used throughout the application.",
-                restore_local_defaults(&ui, false, "Restore default language", |s, defaults| s.language = defaults.language),
-                language_choices(&ui),
-            ),
-            section(
-                &ui,
-                navigation::SettingsSection::General,
-                "Theme",
-                "Choose a color theme.",
-                restore_local_defaults(&ui, false, "Restore default theme", |s, defaults| s.theme = defaults.theme),
-                select(
-                    &ui,
-                    false,
-                    "Theme",
-                    [
-                        (Theme::System, "Follow system"),
-                        (Theme::Dark, "Dark"),
-                        (Theme::Light, "Light"),
-                    ],
-                    |s| s.config.settings.theme,
-                    |_| true,
-                    Ui::change_theme,
-                ),
-            ),
+            language_and_theme(&ui),
             section(
                 &ui,
                 navigation::SettingsSection::General,
@@ -406,14 +440,6 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
                 hidden_files_switch(&ui, false),
             ),
             preferences_ui::display(ui.clone()),
-            section(
-                &ui,
-                navigation::SettingsSection::Files,
-                "Default apps",
-                "Manage default and alternative apps for remote file extensions.",
-                file_open::restore_file_associations(&ui, false),
-                file_open::settings(ui.clone(), false),
-            ),
             preferences_ui::transfers(ui.clone()),
             section(
                 &ui,
@@ -444,8 +470,8 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
             crate::configuration_backup_ui::panel(ui.clone()),
         )),
         when(
-            state.map(|s| {
-                !matches!(
+            state.map(move |s| {
+                !writable.get() && !matches!(
                     s.settings_section,
                     navigation::SettingsSection::About | navigation::SettingsSection::Updates
                 )
@@ -453,11 +479,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
             move || {
                 text()
                     .class("subtle settings-footer")
-                    .content(i18n::bind(writable.map(|can_save| if *can_save {
-                        "Changes are saved automatically.".to_owned()
-                    } else {
-                        "Settings are read-only. Restore a configuration backup to save changes.".to_owned()
-                    })))
+                    .content(i18n::bind("Settings are read-only. Restore a configuration backup to save changes."))
             },
         ),
     ))
@@ -518,13 +540,14 @@ pub(crate) fn panel<B: Widget + 'static>(
     title: &'static str,
     body: B,
 ) -> impl Widget + use<B> {
-    panel_with_action(ui, category, title, (), body)
+    panel_with_action(ui, category, title, None, (), body)
 }
 
 pub(crate) fn panel_with_action<B: Widget + 'static, R: IntoChildren>(
     ui: &Ui,
     category: navigation::SettingsSection,
     title: &'static str,
+    description: Option<&'static str>,
     action: R,
     body: B,
 ) -> impl Widget + use<B, R> {
@@ -537,5 +560,9 @@ pub(crate) fn panel_with_action<B: Widget + 'static, R: IntoChildren>(
             }
             .to_owned()
         }))
-        .fill((section_heading(title, false, action), body))
+        .fill((
+            section_heading(title, false, action),
+            description.map(|copy| text().class("subtle").content(i18n::bind(copy))),
+            col().class("settings-card").fill(body),
+        ))
 }

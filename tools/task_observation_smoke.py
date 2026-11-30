@@ -1,6 +1,6 @@
 """Task result evidence in live monitoring, reconnects and server record views."""
 import json,time
-from desktop_fixture import Peer,Desktop,expect,eventually,ROOT
+from desktop_fixture import select_app_language, Peer,Desktop,expect,eventually,ROOT
 
 out=ROOT/'artifacts/task-observation-ui'/str(time.time_ns())
 checks=[]
@@ -103,7 +103,7 @@ with Peer(out/'peer-a') as a,Peer(out/'peer-b') as b:
         state(a,before='deactivating',saved=0,output='stopping again snapshot\n');groups.first.get_by_role('button',name='Refresh records',exact=True).click();expect(groups.first.locator('.record-status')).to_have_text('Stopping')
         passed('Independent record rows and saved logs apply the same legacy receipt rule without rewriting local task history')
 
-        app.settings('General');p.locator('.setting-language:visible').get_by_role('radio', name='简体中文', exact=True).check()
+        app.settings('General');select_app_language(p, '简体中文')
         expect(p.locator('.page-header-title')).to_have_text('常规')
         p.locator('.rail-tasks').click()
         p.get_by_role('button',name='最近批次',exact=True).click()

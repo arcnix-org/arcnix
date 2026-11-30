@@ -668,16 +668,16 @@ pub(crate) fn settings(ui: Ui) -> impl Widget {
                     SettingsPage::Network => fragment(network_ui::page(ui.clone())),
                     SettingsPage::DefaultApps => fragment(
                         col().class("desktop-settings-pane").fill(
-                            col().class("desktop-settings-card").fill((
-                                settings::section_heading("Default apps", true, file_open::restore_file_associations(&ui, true)),
-                                text().class("subtle").content(i18n::bind(
-                                    "Manage default and alternative apps for remote file extensions.",
-                                )),
+                            col().class("desktop-settings-group").fill(settings::section_heading("Default apps", true, file_open::restore_file_associations(&ui, true)))
+                            .fill(text().class("subtle").content(i18n::bind(
+                                "Manage default and alternative apps for remote file extensions.",
+                            )))
+                            .fill(settings::card((
                                 file_open::settings(ui.clone(), true),
                                 text()
                                     .class("error")
                                     .content(state.map(|s| s.settings.error.clone())),
-                            )),
+                            ))),
                         ),
                     ),
                     SettingsPage::Desktop => fragment(desktop_settings(ui.clone())),
@@ -705,11 +705,11 @@ pub(crate) fn settings(ui: Ui) -> impl Widget {
                                     let local = keep_local.clone();
                                     let remote = keep_remote.clone();
                                     col()
-                                        .class("desktop-settings-pane desktop-settings-card")
-                                        .fill((
-                                            text()
+                                        .class("desktop-settings-pane desktop-settings-group")
+                                        .fill(text()
                                                 .class("section-title")
-                                                .content(i18n::bind("Desktop sync conflict")),
+                                                .content(i18n::bind("Desktop sync conflict")))
+                                        .fill(settings::card((
                                             text().class("subtle settings-copyable").content(state.map(|s| {
                                                 s.server_apps
                                                     .conflict
@@ -731,7 +731,7 @@ pub(crate) fn settings(ui: Ui) -> impl Widget {
                                                         remote.resolve_desktop_sync(false)
                                                     }),
                                             )),
-                                        ))
+                                        )))
                                 }),
                                 text()
                                     .class("subtle desktop-settings-status")
@@ -766,22 +766,20 @@ fn general_settings(ui: Ui) -> impl Widget {
     let reload = ui.clone();
     let detect = ui.clone();
     col().class("desktop-settings-pane").fill((
-      col().class("desktop-settings-card").fill((
-        settings::section_heading("Resource refresh interval", true, (
+      col().class("desktop-settings-group").fill(settings::section_heading("Resource refresh interval", true, (
             help_ui::tip("Resource refresh interval", "This server uses the application default until you select an interval here. Sampling runs while the resource views in Monitor are open."),
             settings::restore_desktop_defaults(&ui, "Use application refresh interval", |prefs| prefs.resource_interval_seconds = None),
-        )),
-        settings::select(&ui, true, "Resource refresh interval",
+        )))
+      .fill(settings::card(settings::select(&ui, true, "Resource refresh interval",
             std::iter::once((None, "Follow application".to_string())).chain(
                 AppSettings::RESOURCE_INTERVALS.into_iter().map(|n| (Some(n), format!("Every {n} s")))),
             |s| current(s).resource_interval_seconds, preferences_ready,
-            |ui, seconds| ui.save_desktop_interval(seconds)),
-      )),
-      col().class("desktop-settings-card").fill((
-        row().class("section-heading").fill((
+            |ui, seconds| ui.save_desktop_interval(seconds)))),
+      col().class("desktop-settings-group").fill(row().class("section-heading").fill((
             text().class("section-title").content(i18n::bind("Server desktop")),
             help_ui::tip("Server desktop settings", "Saved under ~/.arcnix/desktop/ for this SSH user. The Auto color scheme follows the client app. Other servers and users keep their own settings."),
-        )),
+        )))
+      .fill(settings::card((
         row().class("choice-list").fill((
             text_action("Reload settings", Icon::Refresh)
                 .enabled(state.map(|s| s.connected && s.server_apps.preferences_pending.is_none() && s.server_apps.save_pending.is_none()))
@@ -796,7 +794,7 @@ fn general_settings(ui: Ui) -> impl Widget {
         text().class("error").content(i18n::bind(state.map(|s| s.server_apps.discover_error.clone()))),
         #[cfg(windows)]
         text().class("error").content(i18n::bind(state.map(|s| s.server_apps.cookies.error.clone()))),
-      )),
+      ))),
     ))
 }
 
