@@ -19,6 +19,8 @@ pub struct TransferPlan {
     pub files: Vec<PlannedFile>,
     pub total_bytes: u64,
     pub is_directory: bool,
+    /// The destination already contained a directory at the root of this transfer.
+    pub merged_directory: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

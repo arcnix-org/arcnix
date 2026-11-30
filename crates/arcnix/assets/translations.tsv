@@ -1874,7 +1874,14 @@ TCP 监听	TCP listeners
 采样于 {}	Sampled {}
 限制：{}	Limits: {}
 时间上限	Time limit
-松开以上传到当前远程目录	Release to upload to the current remote folder
+松开以上传到当前远程目录。同名文件夹将合并，同名文件按冲突设置处理。	Drop to upload to the current remote folder. Existing folders will be merged. File conflicts follow your transfer settings.
+松开以上传到服务器桌面。同名文件夹将合并，同名文件按冲突设置处理。	Drop to upload to the server desktop. Existing folders will be merged. File conflicts follow your transfer settings.
+已合并到同名文件夹，仅在目标中存在的项目将保留。	Merged into the existing folder. Items unique to the destination are kept.
+目标不是普通目录，不能合并：{path}	Cannot merge into this destination because it is not a regular folder: {path}
+目标不是普通文件，不能覆盖：{path}	Cannot overwrite this destination because it is not a regular file: {path}
+无法读取拖入的项目	Cannot read a dropped item
+无效的拖入路径	Invalid dropped path
+无法上传拖入的文件：{error}	Could not upload the dropped items: {error}
 松开以下载到当前本地目录	Release to download to the current local folder
 并发传输	Concurrent transfers
 最大同时传输文件数	Maximum simultaneous files

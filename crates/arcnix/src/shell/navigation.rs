@@ -649,6 +649,7 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                         },
                     ),
                     fragment((
+                        files_transfer::bridge(ui.clone()),
                         when(
                             state.map(|s| {
                                 s.navigation == Page::Servers

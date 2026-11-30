@@ -123,6 +123,9 @@ def main():
                     return empty
                 return pane.locator('.file-list-container')
 
+            upload_hint = ('Drop to upload to the current remote folder. Existing folders will be merged. '
+                           'File conflicts follow your transfer settings.')
+
             def drag(source, target, hint=None, screenshot=None, source_selected=None):
                 box = target.bounding_box()
                 assert box and box['width'] > 0 and box['height'] > 0
@@ -192,7 +195,7 @@ def main():
                 file(left, 'nested-中文.txt').click(modifiers=['Control'])
                 file(left, 'multi.txt').click(modifiers=['Control'])
                 expect(left.locator('.row-selected')).to_have_count(3)
-                drag(file(left, 'upload-folder'), blank(right), 'Release to upload to the current remote folder', 'upload-drop-highlight.png')
+                drag(file(left, 'upload-folder'), blank(right), upload_hint, 'upload-drop-highlight.png')
                 complete(2)
                 expect(file(right, 'upload-folder')).to_be_visible()
                 assert tree(remote / 'upload-folder') == original_tree
@@ -215,7 +218,7 @@ def main():
                 file(left, 'upload-folder').click()
                 file(left, 'multi.txt').click(modifiers=['Control'])
                 expect(left.locator('.row-selected')).to_have_count(2)
-                drag(file(left, 'unselected.txt'), blank(right), 'Release to upload to the current remote folder', 'unselected-drop-highlight.png', source_selected=1)
+                drag(file(left, 'unselected.txt'), blank(right), upload_hint, 'unselected-drop-highlight.png', source_selected=1)
                 complete(3)
                 expect(file(right, 'unselected.txt')).to_be_visible()
                 assert (remote / 'unselected.txt').read_bytes() == (local / 'unselected.txt').read_bytes()

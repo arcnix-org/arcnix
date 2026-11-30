@@ -290,7 +290,7 @@ define_state! {
         terminal: terminal::TerminalState = Default::default(),
         name: String = String::new(),
         cancels: HashMap<String, Arc<AtomicBool>> = HashMap::new(),
-        files_uploads: files_transfer::Uploads = Default::default(),
+        desktop_uploads: HashSet<String> = Default::default(),
         workspace_page: WorkspacePage = WorkspacePage::Desktop,
         workbench: server_desktop::Workbench = Default::default(),
         #[cfg(any(windows, target_os = "linux"))]
@@ -1083,7 +1083,7 @@ impl Ui {
                 });
                 events.player.close(events);
                 #[cfg(any(windows, target_os = "linux"))]
-                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();s.files_uploads.abort();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
+                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
             Update::TransferConflict(id,info,reply)=>transfer_ui::show(events,id,info,reply),
             Update::TransferPlan(id,plan)=>state.revise(|s|transfer_details::plan(s,&id,&plan)),
             Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
@@ -1092,6 +1092,7 @@ impl Ui {
                 if let Some(job)=s.jobs.iter_mut().find(|j|j.id==id){job.transferred_bytes=done;job.total_bytes=total;}}),
             Update::Finished(id,result)=>{
                 transfer_ui::finished(events,&id);
+                let desktop_drop = state.with(|s| s.desktop_uploads.contains(&id));
                 if let Err(error)=&result{events.log(format!("传输未完成：{error}"));}
                 state.revise(|s|{
                     s.transfer_now=std::time::Instant::now();
@@ -1099,8 +1100,9 @@ impl Ui {
                     s.transfer_pauses.remove(&id);
                     s.transfer_discards.remove(&id);
                     let cancelled=s.cancels.remove(&id).is_some_and(|c|c.load(Ordering::Relaxed));
-                    if let Some(job)=s.jobs.iter_mut().find(|j|j.id==id){job.status=finished_status(result,cancelled);let status=job.status.clone();s.files_uploads.finish(&id,&status);transfer_details::finish(s,&id,&status);}
+                    if let Some(job)=s.jobs.iter_mut().find(|j|j.id==id){job.status=finished_status(result,cancelled);let status=job.status.clone();if status == TransferStatus::Completed { s.desktop_uploads.remove(&id); }transfer_details::finish(s,&id,&status);}
                 });
+                if desktop_drop { events.refresh_desktop_items(true); }
                 if state.with(|s|s.cancels.is_empty()) {events.refresh(false);if state.with(|s|s.connected){events.refresh(true);}}
             }
             Update::Created{remote,name,directory}=>{
@@ -1175,7 +1177,9 @@ impl Ui {
                 if let Some(batch) = s.batch_ids.remove(&old) {
                     s.batch_ids.insert(new.clone(), batch);
                 }
-                s.files_uploads.retry(&old, new);
+                if s.desktop_uploads.remove(&old) {
+                    s.desktop_uploads.insert(new);
+                }
             }
             s.transfer_meters
                 .retain(|id, _| s.jobs.iter().any(|j| &j.id == id));
@@ -1383,7 +1387,6 @@ impl Ui {
         self.state.revise(|s| {
             s.transfer_now = std::time::Instant::now();
 
-            s.files_uploads.abort();
             for (id, cancel) in &s.cancels {
                 if discard && let Some(flag) = s.transfer_discards.get(id) {
                     flag.store(true, Ordering::Relaxed);
@@ -1669,15 +1672,16 @@ impl Ui {
             next
         });
         for (job, cancel, discard, paused) in next {
-            let policy = self
-                .state
-                .with(|s| transfer_ui::policy(s, &job.id, job.direction));
+            let options = self.state.with(|s| transfer_worker::Options {
+                policy: transfer_ui::policy(s, &job.id, job.direction),
+                desktop_upload: s.desktop_uploads.contains(&job.id),
+            });
             self.send(Action::TransferInteractive {
                 job,
                 cancel,
                 discard,
                 paused,
-                policy,
+                options,
             });
         }
     }
@@ -2569,11 +2573,16 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // Tao creates its NSApplication subclass when it constructs the event loop.
     #[cfg(target_os = "macos")]
     macos_menu::install();
+    let dropped = files_transfer::listen(&ui)?;
     shell.run(
         window,
         Config {
             #[cfg(windows)]
             webview_data_directory: Some(ui.webview_data_root.join("shell")),
+            #[cfg(windows)]
+            webview_created: Some(Box::new(move |view| files_transfer::windows_drop(view, dropped))),
+            #[cfg(not(windows))]
+            file_drop: Some(Box::new(move |view, paths, point| files_transfer::webkit_drop(view, paths, point, &dropped))),
             native: Some(Box::new(app_icon::DesktopWindow::new(ui.clone()))),
             assets: arcnix_core::desktop_theme::BUNDLED_WALLPAPERS.iter()
             .map(|(name, bytes)| {
