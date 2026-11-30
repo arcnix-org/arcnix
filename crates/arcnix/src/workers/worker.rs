@@ -136,6 +136,7 @@ pub enum Action {
     ForgetCredentials(Vec<crate::ssh_credentials::Key>, bool),
     Disconnect,
     Local(PathBuf),
+    RestoreLocal(Vec<PathBuf>),
     Remote(String),
     Children {
         remote: bool,
@@ -537,6 +538,7 @@ pub(crate) fn start_with_limiter(
                     });
                 }
                 Action::Local(_)
+                | Action::RestoreLocal(_)
                 | Action::Children { remote: false, .. }
                 | Action::CreateEntry { remote: false, .. }
                 | Action::LocalRename(..)
@@ -573,10 +575,16 @@ pub(crate) fn start_with_limiter(
             action,
         } in local_rx
         {
-            let browsing = matches!(action, Action::Local(_));
+            let browsing = matches!(action, Action::Local(_) | Action::RestoreLocal(_));
             let result = match action {
                 Action::Local(path) => {
                     local::list_dir(&path).map(|(path, entries)| Update::Local(path, entries))
+                }
+                Action::RestoreLocal(mut paths) => {
+                    paths.extend(std::env::home_dir());
+                    paths.extend(std::env::current_dir().ok());
+                    local::list_first_available_dir(paths.iter().map(PathBuf::as_path))
+                        .map(|(path, entries)| Update::Local(path, entries))
                 }
                 Action::Children {
                     remote: false,
