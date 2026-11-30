@@ -1617,3 +1617,214 @@ fn large_planned_downloads_resume_after_a_dropped_connection() -> Result<()> {
     assert_eq!(fs::read(&local)?, content);
     Ok(())
 }
+
+/// Removes a fixture marker (`no-python3`, `old-python3`) even when an
+/// assertion fails.
+struct NoPython(PathBuf);
+impl NoPython {
+    fn new(root: &Path) -> Result<Self> {
+        Self::marker(root, "no-python3")
+    }
+    fn marker(root: &Path, name: &str) -> Result<Self> {
+        let marker = root
+            .parent()
+            .context("fixture root has no parent")?
+            .join(name);
+        fs::write(&marker, b"")?;
+        Ok(Self(marker))
+    }
+}
+impl Drop for NoPython {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn names(folder: &Path) -> Result<Vec<String>> {
+    let mut names: Vec<_> = fs::read_dir(folder)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_>>()?;
+    names.sort();
+    Ok(names)
+}
+
+#[test]
+#[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
+fn archives_are_created_and_extracted_on_the_server() -> Result<()> {
+    let session = connect()?;
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&fs::read(std::env::var("ARCNIX_TEST_FIXTURE")?)?)?;
+    let root = fs::canonicalize(fixture["root"].as_str().context("Missing fixture root")?)?;
+    let check = || Ok(());
+    let folder = format!("/archives-{}", new_id());
+    session.mkdir(&folder)?;
+    let local = root.join(folder.trim_start_matches('/'));
+    fs::create_dir_all(local.join("site/assets"))?;
+    fs::write(local.join("site/index.html"), b"<h1>fixture</h1>\n")?;
+    fs::write(local.join("site/assets/app.js"), b"console.log(1)\n")?;
+    let site = format!("{folder}/site");
+
+    session.apply_file_action(
+        FileAction::Compress(folder.clone()),
+        std::slice::from_ref(&site),
+        &check,
+    )?;
+    session.apply_file_action(
+        FileAction::CompressTarGz(folder.clone()),
+        std::slice::from_ref(&site),
+        &check,
+    )?;
+    assert_eq!(names(&local)?, ["site", "site.tar.gz", "site.zip"]);
+
+    // Each archive extracts to its single top-level folder, then to a free name.
+    for archive in ["site.zip", "site.tar.gz"] {
+        let out = format!("{folder}/out-{archive}");
+        session.mkdir(&out)?;
+        for _ in 0..2 {
+            session.apply_file_action(
+                FileAction::Extract(out.clone()),
+                &[format!("{folder}/{archive}")],
+                &check,
+            )?;
+        }
+        let out = local.join(format!("out-{archive}"));
+        assert_eq!(names(&out)?, ["site", "site (1)"]);
+        assert_eq!(
+            fs::read(out.join("site/assets/app.js"))?,
+            b"console.log(1)\n"
+        );
+    }
+
+    // An entry escaping the folder is refused and nothing is left behind.
+    let unsafe_zip = local.join("unsafe.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&unsafe_zip)?);
+    writer.start_file("../escape.txt", zip::write::SimpleFileOptions::default())?;
+    std::io::Write::write_all(&mut writer, b"x")?;
+    writer.finish()?;
+    let refused = format!("{folder}/refused");
+    session.mkdir(&refused)?;
+    let error = session
+        .apply_file_action(
+            FileAction::Extract(refused.clone()),
+            &[format!("{folder}/unsafe.zip")],
+            &check,
+        )
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("Unsafe archive entry"),
+        "{error:#}"
+    );
+    assert!(names(&local.join("refused"))?.is_empty());
+    assert!(!local.join("escape.txt").exists());
+
+    // A permission error is reported so the administrator retry is offered.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = local.join("locked");
+        fs::create_dir(&locked)?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555))?;
+        let result = session.apply_file_action(
+            FileAction::Extract(format!("{folder}/locked")),
+            &[format!("{folder}/site.zip")],
+            &check,
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+        let error = result.unwrap_err();
+        assert!(
+            arcnix_core::remote::file_permission_denied(&error),
+            "{error:#}"
+        );
+        // Reported by the helper itself, not through the SFTP fallback.
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Operation stopped") && !message.contains("Python 3"),
+            "{message}"
+        );
+    }
+
+    // Without Python 3: ZIPs fall back to Arcnix, tar.gz explains why it cannot.
+    let fallback = format!("{folder}/fallback");
+    session.mkdir(&fallback)?;
+    {
+        let _marker = NoPython::new(&root)?;
+        let mut private = zip::ZipWriter::new(fs::File::create(local.join("private.zip"))?);
+        let options = zip::write::SimpleFileOptions::default();
+        private.start_file("private/notes.txt", options.unix_permissions(0o600))?;
+        std::io::Write::write_all(&mut private, b"notes")?;
+        private.add_directory("private/", options.unix_permissions(0o700))?;
+        private.finish()?;
+        session.apply_file_action(
+            FileAction::Extract(fallback.clone()),
+            &[format!("{folder}/private.zip")],
+            &check,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let extracted = local.join("fallback/private");
+            assert_eq!(
+                fs::metadata(&extracted)?.permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(extracted.join("notes.txt"))?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        session.apply_file_action(
+            FileAction::Compress(fallback.clone()),
+            std::slice::from_ref(&site),
+            &check,
+        )?;
+        session.apply_file_action(
+            FileAction::Extract(fallback.clone()),
+            &[format!("{fallback}/site.zip")],
+            &check,
+        )?;
+        let error = session
+            .apply_file_action(
+                FileAction::CompressTarGz(fallback.clone()),
+                std::slice::from_ref(&site),
+                &check,
+            )
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Python 3"), "{error:#}");
+    }
+    let fallback = local.join("fallback");
+    assert_eq!(names(&fallback)?, ["private", "site", "site.zip"]);
+    assert_eq!(
+        fs::read(fallback.join("site/index.html"))?,
+        b"<h1>fixture</h1>\n"
+    );
+
+    // A helper that fails before its first heartbeat (an old Python, a shell
+    // that cannot run the command) also falls back for ZIPs.
+    let old = format!("{folder}/old-python");
+    session.mkdir(&old)?;
+    {
+        let _marker = NoPython::marker(&root, "old-python3")?;
+        session.apply_file_action(
+            FileAction::Compress(old.clone()),
+            std::slice::from_ref(&site),
+            &check,
+        )?;
+        let error = session
+            .apply_file_action(
+                FileAction::CompressTarGz(old.clone()),
+                std::slice::from_ref(&site),
+                &check,
+            )
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("Python 3") && message.contains("Unknown option"),
+            "{message}"
+        );
+    }
+    assert_eq!(names(&local.join("old-python"))?, ["site.zip"]);
+    Ok(())
+}

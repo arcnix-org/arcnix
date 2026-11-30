@@ -31,6 +31,62 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
+ARCHIVE_PREFIX = ('export LC_ALL=C; command -v python3 >/dev/null 2>&1 || exit 82; '
+                  'exec python3 -I -c ')
+
+
+def archive_reply(server, channel, text):
+    """Archive actions: run the repository's own file helper, never the
+    command text, on the request with its server paths mapped into the
+    fixture root. A `no-python3` marker beside the root simulates a server
+    without Python 3, and `old-python3` one whose Python cannot run it."""
+    import subprocess
+    import tempfile
+    def finish(code, out=b'', err=b''):
+        if out:
+            channel.sendall(out)
+        if err:
+            channel.sendall_stderr(err)
+        channel.send_exit_status(code)
+        channel.close()
+    root = Path(server.fixture_root).resolve()
+    helper = Path(__file__).resolve().parents[1] / 'crates/arcnix-core/src/connection/remote_file_admin.py'
+    try:
+        body = text.split('\n', 1)[1]
+        assert body.startswith(ARCHIVE_PREFIX)
+        program, flag, stage, digest = shlex.split(body[len(ARCHIVE_PREFIX):])
+        assert flag == '--user' and program == helper.read_text(encoding='utf-8')
+    except (AssertionError, ValueError, IndexError):
+        return finish(2, err=b'unexpected archive command')
+    if (root.parent / 'no-python3').exists():
+        return finish(82)
+    if (root.parent / 'old-python3').exists():
+        # Fails before the helper's first heartbeat, like Python < 3.4 rejecting -I.
+        return finish(2, err=b'Unknown option: -I\n')
+    data = (root / stage.lstrip('/')).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        return finish(1, err=b'File request changed or is unavailable')
+    request = json.loads(data)
+    if (request.get('operation') != 'manage'
+            or request.get('action', {}).get('kind') not in ('compress', 'compress_tar_gz', 'extract')
+            or request.get('archive') != helper.with_name('remote_archive.py').read_text(encoding='utf-8')):
+        return finish(1, err=b'Unexpected fixture archive request')
+    mapped = lambda path: str(root) + path.rstrip('/') if path != '/' else str(root)
+    for target in request['targets']:
+        target['path'] = mapped(target['path'])
+    if request['action'].get('destination') is not None:
+        request['action']['destination'] = mapped(request['action']['destination'])
+    payload = json.dumps(request).encode()
+    with tempfile.TemporaryDirectory() as folder:
+        staged = Path(folder).resolve() / 'request'
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as output:
+            output.write(payload)
+        result = subprocess.run([sys.executable, '-I', str(helper), '--user', str(staged),
+                                 hashlib.sha256(payload).hexdigest()], capture_output=True, timeout=120)
+    finish(result.returncode, result.stdout, result.stderr)
+
+
 class Authentication(paramiko.ServerInterface):
     tmux_sessions = {}
     nginx_installed = False
@@ -725,6 +781,8 @@ class Authentication(paramiko.ServerInterface):
         def reply():
             # Deliberately does not execute arbitrary commands on the developer's machine.
             text = command.decode()
+            if text.startswith('# arcnix:files:archive\n'):
+                return archive_reply(self, channel, text)
             if self.username == "arcnix-windows":
                 from server_apps_fixture import windows_inventory_reply
                 windows_inventory_reply(self, channel, text)

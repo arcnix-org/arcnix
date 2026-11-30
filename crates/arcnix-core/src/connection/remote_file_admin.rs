@@ -37,6 +37,10 @@ enum Request<'a> {
     Manage {
         action: &'a FileAction,
         targets: &'a [crate::deletion::Target],
+        /// Archive support for the helper, kept out of the command so it stays
+        /// within the SSH request size limit; covered by the request digest.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        archive: Option<&'static str>,
     },
     Delete {
         targets: &'a [crate::deletion::Target],
@@ -57,6 +61,25 @@ impl std::fmt::Display for SudoPasswordRequired {
 }
 impl std::error::Error for SudoPasswordRequired {}
 
+/// The file helper could not start on the server: no Python 3, an old Python,
+/// no command execution (SFTP-only accounts) or an incompatible login shell.
+#[derive(Debug)]
+pub struct HelperUnavailable(String);
+impl std::fmt::Display for HelperUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This operation requires Python 3 on the server")?;
+        if !self.0.is_empty() {
+            write!(f, " ({})", self.0)?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for HelperUnavailable {}
+
+/// Written by the helper to stderr in user mode when it starts and while it
+/// runs; see `check_client` in `remote_file_admin.py`.
+const HEARTBEAT: char = '\u{6}';
+
 #[derive(Clone)]
 pub struct ManagedFileRetry {
     pub action: FileAction,
@@ -70,6 +93,14 @@ pub struct AdminTextRetry {
     pub path: String,
     stage: String,
     pub needs_password: bool,
+}
+
+fn archive_source(action: &FileAction) -> Option<&'static str> {
+    matches!(
+        action,
+        FileAction::Compress(_) | FileAction::CompressTarGz(_) | FileAction::Extract(_)
+    )
+    .then_some(include_str!("remote_archive.py"))
 }
 
 fn admin_command(stage: &str, digest: &str) -> String {
@@ -126,6 +157,7 @@ impl RemoteSession {
             Request::Manage {
                 action: &action,
                 targets: &targets,
+                archive: archive_source(&action),
             },
         )?;
         Ok(ManagedFileRetry {
@@ -234,6 +266,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
             Request::Manage {
                 action: &retry.action,
                 targets: &retry.targets,
+                archive: archive_source(&retry.action),
             },
             &retry.stage,
             password,
@@ -282,6 +315,95 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         })
     }
 
+    fn stage_request(
+        &self,
+        stage: &str,
+        request: &[u8],
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let mut file = self.sftp()?.open_mode(
+            Path::new(stage),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
+            0o600,
+            OpenType::File,
+        )?;
+        for chunk in request.chunks(32768) {
+            check()?;
+            file.write_all(chunk)?;
+        }
+        file.close()?;
+        check()
+    }
+
+    /// Runs an archive action through the file helper as the SSH user, without
+    /// sudo. A permission error is reported like an SFTP denial, so the caller
+    /// can offer the administrator retry. When the helper cannot start at all
+    /// the error is `HelperUnavailable`, so ZIPs can fall back to SFTP. The
+    /// helper's heartbeat lets `check` stop a long operation.
+    pub(super) fn run_file_helper_as_user(
+        &self,
+        action: &FileAction,
+        targets: &[crate::deletion::Target],
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let request = serde_json::to_vec(&Request::Manage {
+            action,
+            targets,
+            archive: archive_source(action),
+        })?;
+        ensure!(
+            request.len() <= 8 * 1024 * 1024,
+            "File selection is too large"
+        );
+        let stage = self.admin_stage()?;
+        let result = self.stage_request(&stage, &request, check).and_then(|()| {
+            let program = shell_path(include_str!("remote_file_admin.py"));
+            let digest = format!("{:x}", Sha256::digest(&request));
+            let command = format!(
+                "# arcnix:files:archive\nexport LC_ALL=C; command -v python3 >/dev/null 2>&1 || exit 82; exec python3 -I -c {program} --user {} {}",
+                shell_path(&stage),
+                shell_path(&digest)
+            );
+            let mut started = false;
+            let output = match self.exec_stream_checked(
+                &command,
+                None,
+                Duration::from_secs(3600),
+                None,
+                false,
+                |stream, bytes| {
+                    if matches!(stream, CommandStream::Stderr) && bytes.contains(&(HEARTBEAT as u8)) {
+                        started = true;
+                    }
+                    check()
+                },
+            ) {
+                Ok(output) => output,
+                // The account may not allow commands at all (SFTP only).
+                Err(error)
+                    if !started && check().is_ok() && !crate::transport_error::is_connection_error(&error) =>
+                {
+                    return Err(HelperUnavailable(format!("{error:#}")).into());
+                }
+                Err(error) => return Err(error),
+            };
+            let message = output.stderr.replace(HEARTBEAT, "");
+            let message = message.trim();
+            match output.exit_code {
+                0 => Ok(()),
+                82 => Err(HelperUnavailable(String::new()).into()),
+                // Failing before its first heartbeat: an old Python or a shell
+                // that cannot run the command, not a failed file operation.
+                _ if !started => Err(HelperUnavailable(message.to_owned()).into()),
+                13 => Err(anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied))
+                    .context(message.to_owned())),
+                _ => bail!("{}", if message.is_empty() { "File operation failed" } else { message }),
+            }
+        });
+        let _ = self.sftp()?.unlink(Path::new(&stage));
+        result
+    }
+
     fn run_file_admin<T: DeserializeOwned>(
         &self,
         request: Request<'_>,
@@ -311,6 +433,18 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         } else {
             65536
         };
+        // Archive work scales with the data; other requests are small.
+        let timeout = if matches!(
+            request,
+            Request::Manage {
+                archive: Some(_),
+                ..
+            }
+        ) {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(90)
+        };
         let request = Zeroizing::new(serde_json::to_vec(&request)?);
         ensure!(
             request.len() <= 8 * 1024 * 1024,
@@ -320,21 +454,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         // Sudo stdin carries only the password. A private SFTP file carries the request.
         // Its digest binds the SSH shell to the same file namespace and request bytes.
         let sftp = self.sftp()?;
-        let mut file = sftp.open_mode(
-            Path::new(&stage),
-            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
-            0o600,
-            OpenType::File,
-        )?;
-        let staged = (|| {
-            for chunk in request.chunks(32768) {
-                check()?;
-                file.write_all(chunk)?;
-            }
-            file.close()?;
-            check()
-        })();
-        drop(file);
+        let staged = self.stage_request(stage, &request, check);
         let result = staged.and_then(|()| {
             let helper = admin_command(stage, &format!("{:x}", Sha256::digest(&request)));
             let sudo_mode = if password.is_empty() { "-n" } else { "-S -p ''" };
@@ -344,7 +464,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
             let output = self.exec_stream_checked(
                 &command,
                 (!password.is_empty()).then_some(input.as_bytes()),
-                Duration::from_secs(90),
+                timeout,
                 Some(cancel),
                 false,
                 |stream, bytes| {
@@ -372,5 +492,20 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         // Preserve the operation result even if SFTP becomes unavailable during cleanup.
         let _ = sftp.unlink(Path::new(&stage));
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_command_fits_the_ssh_request_limit() {
+        // Some SSH servers refuse exec requests over 32 KiB. Archive support is
+        // sent in the request file instead of growing the command.
+        let command = admin_command("/home/user/.arcnix-0-0-0.part", &"0".repeat(64));
+        assert!(command.len() < 30 * 1024, "{} bytes", command.len());
+        assert!(archive_source(&FileAction::Extract("/srv".into())).is_some());
+        assert!(archive_source(&FileAction::Copy(None)).is_none());
     }
 }

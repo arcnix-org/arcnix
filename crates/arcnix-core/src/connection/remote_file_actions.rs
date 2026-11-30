@@ -2,6 +2,14 @@
 //! their destination, then published by a no-overwrite rename.
 use super::*;
 
+#[path = "remote_archive.rs"]
+mod archive;
+
+/// Whether `name` is a ZIP, tar or tar.gz archive that Extract accepts.
+pub fn is_archive_name(name: &str) -> bool {
+    archive::format(name).is_ok()
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(tag = "kind", content = "destination", rename_all = "snake_case")]
 pub enum FileAction {
@@ -10,7 +18,12 @@ pub enum FileAction {
     Alias,
     Desktop(DesktopDrop),
     AliasIn(String),
+    /// Create a ZIP archive of the sources in this folder.
     Compress(String),
+    /// Create a tar.gz archive of the sources in this folder.
+    CompressTarGz(String),
+    /// Extract the single source archive (ZIP, tar or tar.gz) into this folder.
+    Extract(String),
 }
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
@@ -91,7 +104,12 @@ impl FileAction {
     ) -> Option<&'a [String]> {
         if !matches!(
             self,
-            Self::Copy(_) | Self::Alias | Self::AliasIn(_) | Self::Compress(_)
+            Self::Copy(_)
+                | Self::Alias
+                | Self::AliasIn(_)
+                | Self::Compress(_)
+                | Self::CompressTarGz(_)
+                | Self::Extract(_)
         ) || !super::file_permission_denied(error)
         {
             return None;
@@ -198,7 +216,9 @@ impl RemoteSession {
             FileAction::Copy(Some(path))
             | FileAction::Move(path)
             | FileAction::AliasIn(path)
-            | FileAction::Compress(path) => Some(canonical_dir(path)?),
+            | FileAction::Compress(path)
+            | FileAction::CompressTarGz(path)
+            | FileAction::Extract(path) => Some(canonical_dir(path)?),
             _ => None,
         };
         let mut roots = Vec::new();
@@ -217,7 +237,7 @@ impl RemoteSession {
                 "File operation requires a regular file or folder"
             );
             if let Some(dir) = &destination
-                && !matches!(operation, FileAction::AliasIn(_))
+                && !matches!(operation, FileAction::AliasIn(_) | FileAction::Extract(_))
             {
                 ensure!(
                     !stat.is_dir() || !beneath(dir, source),
@@ -226,9 +246,12 @@ impl RemoteSession {
             }
             roots.push((source.as_str(), parent, name, stat));
         }
-        if let FileAction::Compress(_) = operation {
+        if matches!(
+            operation,
+            FileAction::Compress(_) | FileAction::CompressTarGz(_) | FileAction::Extract(_)
+        ) {
             let dir = destination.as_deref().expect("archive directory");
-            return self.archive_files(dir, &roots, &check);
+            return self.archive_on_server(&operation, dir, &roots, &check);
         }
         if let FileAction::Move(_) = operation {
             let dir = destination.as_deref().expect("move directory");
@@ -270,7 +293,10 @@ impl RemoteSession {
                         sftp.symlink(Path::new(source), Path::new(&to))
                             .context("Cannot create remote symbolic link")
                     }
-                    FileAction::Desktop(_) | FileAction::Compress(_) => unreachable!(),
+                    FileAction::Desktop(_)
+                    | FileAction::Compress(_)
+                    | FileAction::CompressTarGz(_)
+                    | FileAction::Extract(_) => unreachable!(),
                 }
             })();
             result.with_context(|| StoppedAt {
@@ -372,6 +398,44 @@ impl RemoteSession {
             }
         }
         result
+    }
+
+    /// Archive actions run on the server, as the SSH user, through the file
+    /// helper (Python 3). Without Python 3, ZIPs fall back to Arcnix.
+    fn archive_on_server(
+        &self,
+        operation: &FileAction,
+        dir: &str,
+        roots: &[(&str, &str, &str, ssh2::FileStat)],
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if let FileAction::Extract(_) = operation {
+            ensure!(
+                roots.len() == 1 && roots[0].3.is_file(),
+                "Select one archive file to extract"
+            );
+            archive::format(roots[0].2)?;
+        }
+        let targets: Vec<_> = roots
+            .iter()
+            .map(|(path, _, _, stat)| crate::deletion::Target {
+                path: (*path).to_owned(),
+                directory: stat.is_dir(),
+                symlink: false,
+                size: stat.size.unwrap_or_default(),
+                modified: stat.mtime,
+            })
+            .collect();
+        match self.run_file_helper_as_user(operation, &targets, check) {
+            Err(error) if error.is::<super::file_admin::HelperUnavailable>() => match operation {
+                FileAction::Compress(_) => self.archive_files(dir, roots, check),
+                FileAction::Extract(_) if archive::format(roots[0].2)?.0 == archive::Kind::Zip => {
+                    self.extract_zip(dir, roots[0].0, &roots[0].3, check)
+                }
+                _ => Err(error),
+            },
+            result => result,
+        }
     }
 
     fn archive_files(

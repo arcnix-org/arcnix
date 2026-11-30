@@ -2304,6 +2304,9 @@ Podman 无需后台守护进程即可运行 OCI 容器，也可以以普通用�
 创建替身	Make alias
 打开替身	Open alias
 压缩	Compress
+压缩为 ZIP	Compress as ZIP
+压缩为 tar.gz	Compress as tar.gz
+解压	Extract
 文件操作已完成	File operation completed
 自定义文件夹…	Customize folder…
 自定义文件夹	Customize folder
@@ -2790,6 +2793,8 @@ Linux 目录	Linux directory
 以管理员身份复制以下项目。	Copy the following items as administrator.
 以管理员身份为以下项目制作副本。	Duplicate the following items as administrator.
 以管理员身份压缩以下项目。	Compress the following items as administrator.
+以管理员身份将以下项目压缩为 tar.gz。	Create a tar.gz archive of the following items as administrator.
+以管理员身份解压此压缩包。	Extract this archive as administrator.
 以管理员身份创建符号链接。	Create symbolic links as administrator.
 服务器要求进行 sudo 认证。密码不会保存。	The server requires sudo authentication. The password is not saved.
 此操作需要管理员权限。请关闭对话框后重试剩余项目。	Administrator permission required. Close the dialog and retry the remaining items.

@@ -7,12 +7,23 @@ import os
 import select
 import stat
 import sys
+import time
 import uuid
 
 
 TEXT_LIMIT = 1024 * 1024
 REQUEST_LIMIT = 8 * 1024 * 1024
 TREE_LIMIT = 100000
+ARCHIVE_ENTRY_LIMIT = 200000
+ARCHIVE_KINDS = ('compress', 'compress_tar_gz', 'extract')
+# True when the SSH user runs archive operations on its own files (no sudo).
+USER_MODE = False
+# In user mode a byte on stderr tells Arcnix the helper started and is alive,
+# so it can check for cancellation while a long archive operation runs.
+HEARTBEAT = b'\x06'
+last_beat = [float('-inf')]  # the first check always beats
+UMASK = os.umask(0o022)
+os.umask(UMASK)
 DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
 READ_FILE = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 client = select.poll()
@@ -26,6 +37,9 @@ def require(condition, message):
 
 def check_client():
     require(not client.poll(0), 'Administrator file operation canceled')
+    if USER_MODE and time.monotonic() - last_beat[0] >= 1:
+        last_beat[0] = time.monotonic()
+        os.write(2, HEARTBEAT)
 
 
 def path_parts(path):
@@ -243,7 +257,7 @@ def visit_source(fd, name, info, relative, copy_to, archive, depth, device, coun
                     dest = os.open(leaf, DIRECTORY, dir_fd=parent)
                     stack.callback(os.close, dest)
                 else:
-                    archive.writestr(relative + '/', b'')
+                    archive.directory(relative, info)
                 with os.scandir(source) as entries:
                     for entry in entries:
                         require(chr(92) not in entry.name, 'Invalid child name')
@@ -254,21 +268,22 @@ def visit_source(fd, name, info, relative, copy_to, archive, depth, device, coun
                 if dest is not None:
                     set_copy_owner(dest, info)
         else:
-            with contextlib.ExitStack() as stack:
-                if copy_to is None:
-                    output = stack.enter_context(archive.open(relative, 'w', force_zip64=True))
-                else:
-                    parent, leaf = copy_to
-                    out = os.open(leaf, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600, dir_fd=parent)
-                    output = stack.enter_context(os.fdopen(out, 'wb'))
+            def blocks():
                 remaining = info.st_size
                 while remaining:
                     check_client()
                     block = os.read(source, min(remaining, 256 * 1024))
                     require(block, f'Source truncated: {relative!r}')
-                    output.write(block)
                     remaining -= len(block)
-                if copy_to is not None:
+                    yield block
+            if copy_to is None:
+                archive.file(relative, info, blocks())
+            else:
+                parent, leaf = copy_to
+                out = os.open(leaf, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600, dir_fd=parent)
+                with os.fdopen(out, 'wb') as output:
+                    for block in blocks():
+                        output.write(block)
                     set_copy_owner(output.fileno(), info)
         require(stamp(os.fstat(source)) == stamp(info), f'Source changed: {relative!r}')
     finally:
@@ -276,6 +291,11 @@ def visit_source(fd, name, info, relative, copy_to, archive, depth, device, coun
 
 
 def set_copy_owner(fd, info=None):
+    if USER_MODE:
+        # The SSH user's own new file: ordinary permissions under its umask.
+        executable = info and (stat.S_ISDIR(info.st_mode) or info.st_mode & 0o100)
+        os.fchmod(fd, (0o777 if executable else 0o666) & ~UMASK)
+        return
     # New private copies belong to the SSH user. Do not propagate special bits,
     # capabilities or permissions granting other users access to protected data.
     os.fchown(fd, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
@@ -311,8 +331,8 @@ def staging_directory(parent):
     owned = False
     try:
         info = os.fstat(fd)
-        require(info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700 and not os.listdir(fd),
-                'Staging directory changed')
+        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700
+                and not os.listdir(fd), 'Staging directory changed')
         owned = True
         yield fd
     finally:
@@ -339,8 +359,15 @@ def publish(work, dest, stem, suffix, ext):
         name = os.fsencode(stem + marker + ext)
         check_client()
         if rename is None:
-            require(not stat.S_ISDIR(metadata(work, 'candidate').st_mode),
-                    'This server cannot publish a directory without overwriting')
+            if stat.S_ISDIR(metadata(work, 'candidate').st_mode):
+                # Without renameat2 (glibc < 2.28): reserve the name with an
+                # empty folder, which rename() may replace but nothing else.
+                try:
+                    os.mkdir(name, 0o700, dir_fd=dest)
+                except FileExistsError:
+                    continue
+                os.rename('candidate', name, src_dir_fd=work, dst_dir_fd=dest)
+                return
             try:
                 os.link('candidate', name, src_dir_fd=work, dst_dir_fd=dest, follow_symlinks=False)
                 return
@@ -354,14 +381,22 @@ def publish(work, dest, stem, suffix, ext):
     raise ValueError('No unused destination name is available')
 
 
+def load_archive(request):
+    """Archive code travels in the digest-checked private request, which keeps
+    this program within the SSH request size limit."""
+    require(request['action']['kind'] in ARCHIVE_KINDS and isinstance(request.get('archive'), str),
+            'Missing archive support')
+    exec(compile(request['archive'], '<arcnix-archive>', 'exec'), globals())
+
+
 def manage(action, targets):
-    import zipfile
     paths = [target['path'] for target in targets]
     kind = action['kind']
-    require(kind in ('copy', 'alias', 'alias_in', 'compress'), 'Unsupported administrator file action')
+    require(kind in ('copy', 'alias', 'alias_in') + ARCHIVE_KINDS, 'Unsupported administrator file action')
+    require(not USER_MODE or kind in ARCHIVE_KINDS, 'Unsupported file action')
     require(1 <= len(paths) <= 1000 and len(set(paths)) == len(paths), 'Invalid file selection')
     destination = action.get('destination')
-    require(kind not in ('alias_in', 'compress') or destination is not None, 'Missing destination')
+    require(kind not in ('alias_in',) + ARCHIVE_KINDS or destination is not None, 'Missing destination')
     entries = [path_parts(path) for path in paths]
     dest_parts = [] if destination == '/' else path_parts(destination) if destination is not None else None
     count = [0]
@@ -374,13 +409,16 @@ def manage(action, targets):
                     and (target['modified'] is None or mtime(info) == target['modified']),
                     f'Source changed; refresh and select again: {name!r}')
             snapshots[tuple(parts)] = stamp(info)
-    if kind == 'compress':
+    compress = kind in ('compress', 'compress_tar_gz')
+    if compress:
         names = [entry[-1] for entry in entries]
         require(len(set(names)) == len(names), 'Multiple archive sources have the same name')
+    if kind == 'extract':
+        require(len(targets) == 1 and not targets[0]['directory'], 'Select one archive file')
     for parts in entries:
-        if dest_parts is not None and kind in ('copy', 'compress'):
+        if dest_parts is not None and (kind == 'copy' or compress):
             require(dest_parts[:len(parts)] != parts, 'A folder cannot be placed inside itself')
-    groups = [entries] if kind == 'compress' else ([parts] for parts in entries)
+    groups = [entries] if compress else ([parts] for parts in entries)
     completed = 0
     try:
         for group in groups:
@@ -389,17 +427,24 @@ def manage(action, targets):
             with parent_directory(folder + ['.']) as (dest, _), staging_directory(dest) as work:
                 name = parts[-1]
                 stem, suffix, ext = name, ' copy', ''
-                if kind == 'compress':
+                if compress:
                     with os.fdopen(os.open('candidate', os.O_EXCL | os.O_CREAT | os.O_RDWR,
                                            0o600, dir_fd=work), 'w+b') as output:
-                        with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
-                            for source in group:
-                                with parent_directory(source) as (fd, leaf):
-                                    info = metadata(fd, leaf)
-                                    require(stamp(info) == snapshots[tuple(source)], 'Archive source changed')
-                                    visit_source(fd, leaf, info, leaf, None, archive, 0, info.st_dev, count)
+                        archive = (ZipSink if kind == 'compress' else TarSink)(output)
+                        for source in group:
+                            with parent_directory(source) as (fd, leaf):
+                                info = metadata(fd, leaf)
+                                require(stamp(info) == snapshots[tuple(source)], 'Archive source changed')
+                                visit_source(fd, leaf, info, leaf, None, archive, 0, info.st_dev, count)
+                        archive.close()
                         set_copy_owner(output.fileno())
-                    stem, suffix, ext = name if len(group) == 1 else 'Archive', '', '.zip'
+                    stem, suffix = name if len(group) == 1 else 'Archive', ''
+                    ext = '.zip' if kind == 'compress' else '.tar.gz'
+                elif kind == 'extract':
+                    with parent_directory(parts) as (fd, leaf):
+                        info = metadata(fd, leaf)
+                        require(stamp(info) == snapshots[tuple(parts)], 'Archive changed')
+                        (stem, ext), suffix = extract((fd, leaf), info, work, dest), ''
                 else:
                     with parent_directory(parts) as (fd, leaf):
                         info = metadata(fd, leaf)
@@ -417,7 +462,8 @@ def manage(action, targets):
                 publish(work, dest, stem, suffix, ext)
                 completed += len(group)
     except (OSError, ValueError) as error:
-        raise ValueError(f'Administrator operation stopped after {completed} items: {error}') from error
+        label = 'Operation' if USER_MODE else 'Administrator operation'
+        raise ValueError(f'{label} stopped after {completed} items: {error}') from error
 
 
 def run(path, digest):
@@ -432,6 +478,8 @@ def run(path, digest):
     require(len(data) <= REQUEST_LIMIT and hashlib.sha256(data).hexdigest() == digest,
             'File request changed or is unavailable to the SSH shell')
     request = json.loads(data)
+    if request['operation'] == 'manage' and request['action']['kind'] in ARCHIVE_KINDS:
+        load_archive(request)
     if request['operation'] == 'read':
         return read_text(request['path'])
     if request['operation'] == 'manage':
@@ -440,6 +488,34 @@ def run(path, digest):
         return delete(request['targets'])
     require(request['operation'] == 'save', 'Unknown administrator file operation')
     return save(request['path'], request['version'], base64.b64decode(request['data'], validate=True))
+
+
+def run_user(path, digest):
+    """Archive operations on the SSH user's own files, without sudo."""
+    global USER_MODE
+    USER_MODE = True
+    check_client()  # first heartbeat: the helper runs
+    with parent_directory(path_parts(path)) as (fd, name):
+        with os.fdopen(os.open(name, READ_FILE, dir_fd=fd), 'rb') as source:
+            info = os.fstat(source.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                    and info.st_mode & 0o077 == 0 and info.st_size <= REQUEST_LIMIT,
+                    'Invalid private file request')
+            data = source.read(REQUEST_LIMIT + 1)
+    require(len(data) <= REQUEST_LIMIT and hashlib.sha256(data).hexdigest() == digest,
+            'File request changed or is unavailable')
+    request = json.loads(data)
+    require(request['operation'] == 'manage', 'Unknown file operation')
+    load_archive(request)
+    return manage(request['action'], request['targets'])
+
+
+def permission_denied(error):
+    while error is not None:
+        if isinstance(error, OSError) and error.errno in (errno.EACCES, errno.EPERM):
+            return True
+        error = error.__cause__
+    return False
 
 
 def page_reader(path):
@@ -477,7 +553,13 @@ if __name__ == '__main__':
     try:
         if sys.argv[1] == '--page':
             page_reader(sys.argv[2])
+        elif sys.argv[1] == '--user':
+            print(json.dumps(run_user(*sys.argv[2:])), flush=True)
         else:
             print(json.dumps(run(*sys.argv[1:])), flush=True)
     except (OSError, ValueError, KeyError) as error:
+        # Exit 13 tells Arcnix to offer an administrator retry.
+        if USER_MODE and permission_denied(error):
+            print(error, file=sys.stderr)
+            sys.exit(13)
         sys.exit(str(error))

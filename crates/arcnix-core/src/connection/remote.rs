@@ -30,7 +30,7 @@ mod file_pager;
 mod recycle;
 #[path = "remote_resume.rs"]
 mod resume;
-pub use file_actions::{DesktopDrop, FileAction};
+pub use file_actions::{DesktopDrop, FileAction, is_archive_name};
 pub use file_admin::{
     AdminTextRetry, ManagedFileRetry, SudoPasswordRequired, file_permission_denied,
 };
