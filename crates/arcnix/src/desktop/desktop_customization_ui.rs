@@ -15,6 +15,7 @@ use crate::*;
 pub(crate) struct Runtime {
     items: Option<DesktopItems>,
     items_pending: Option<u64>,
+    refresh_after_pending: bool,
     menu: Option<Menu>,
     settings_page: SettingsPage,
     settings_search: Option<String>,
@@ -66,11 +67,13 @@ pub(crate) fn update(ui: &Ui, change: impl FnOnce(&mut Appearance)) {
 
 impl Ui {
     pub(crate) fn refresh_desktop_items(&self, force: bool) {
-        if !self.state.with(|s| {
-            s.connected
-                && s.sftp_available
-                && runtime(s).items_pending.is_none()
-                && (force || runtime(s).items.is_none())
+        if !self.state.revise(|s| {
+            let desktop = &mut s.server_apps.customization;
+            if desktop.items_pending.is_some() {
+                desktop.refresh_after_pending |= force;
+                return false;
+            }
+            s.connected && s.sftp_available && (force || desktop.items.is_none())
         }) {
             return;
         }
@@ -104,7 +107,7 @@ pub(crate) fn pending(ui: &Ui, serial: u64) -> bool {
 }
 
 pub(crate) fn event(ui: &Ui, result: std::result::Result<Reply, String>) {
-    ui.state.revise(|s| {
+    let refresh = ui.state.revise(|s| {
         let desktop = &mut s.server_apps.customization;
         desktop.items_pending = None;
         if let Ok(Reply::DesktopItems(items)) = result {
@@ -112,7 +115,26 @@ pub(crate) fn event(ui: &Ui, result: std::result::Result<Reply, String>) {
         } else if desktop.items.is_none() {
             desktop.items = Some(DesktopItems::default());
         }
+        std::mem::take(&mut desktop.refresh_after_pending)
     });
+    if refresh {
+        ui.refresh_desktop_items(true);
+    }
+}
+
+pub(crate) fn upload_home(s: &State) -> Option<&str> {
+    if s.local_desktop.is_some()
+        || !server_desktop::visible(s)
+        || !s.sftp_available
+        || s.dialog.is_some()
+    {
+        return None;
+    }
+    runtime(s)
+        .items
+        .as_ref()
+        .map(|items| items.home.as_str())
+        .filter(|home| home.starts_with('/'))
 }
 
 fn find_file<'a>(s: &'a State, name: &str) -> Option<&'a FileEntry> {

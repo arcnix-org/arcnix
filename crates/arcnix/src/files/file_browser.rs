@@ -775,6 +775,11 @@ pub(crate) fn navigate(ui: &Ui, remote: bool, target: String) {
     ui.refresh(remote);
 }
 
+/// A refresh of the same listing keeps its verified upload destination.
+pub(crate) fn current_remote_folder_listed(s: &State) -> bool {
+    s.remote_ready || s.file_browser.remote_history.current() == Some(s.remote_path.as_str())
+}
+
 pub(crate) fn remote_listed(s: &mut State, path: &str) {
     if s.file_browser.remote_history.record(path) {
         s.server_apps.files_search = Default::default();

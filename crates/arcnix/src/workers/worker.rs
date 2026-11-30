@@ -178,7 +178,7 @@ pub enum Action {
         job: TransferJob,
         cancel: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
-        policy: Option<arcnix_core::transfer::ConflictAction>,
+        options: crate::transfer_worker::Options,
     },
     #[cfg(any(windows, target_os = "linux"))]
     StartBrowserProxy(Arc<BrowserProxyControl>),
@@ -224,7 +224,7 @@ impl Action {
             job,
             cancel,
             paused: Arc::default(),
-            policy: None,
+            options: Default::default(),
         }
     }
 }
@@ -1440,10 +1440,10 @@ pub(crate) fn start_with_limiter(
                 job,
                 cancel,
                 paused,
-                policy,
+                options,
             } = action
             {
-                transfers.submit(epoch, serial, job, cancel, paused, policy);
+                transfers.submit(epoch, serial, job, cancel, paused, options);
                 continue;
             }
             let browsing = matches!(action, Action::Remote(_));

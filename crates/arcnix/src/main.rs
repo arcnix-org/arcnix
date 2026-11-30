@@ -637,6 +637,7 @@ impl Ui {
             s.file_context = None;
             s.file_menu = None;
             s.file_browser.cancel_drag();
+            s.files_uploads.abort();
             if let Some(prompt) = &mut s.file_elevation {
                 prompt.clear_password();
             }
@@ -1090,6 +1091,7 @@ impl Ui {
                 if let Some(job)=s.jobs.iter_mut().find(|j|j.id==id){job.transferred_bytes=done;job.total_bytes=total;}}),
             Update::Finished(id,result)=>{
                 transfer_ui::finished(events,&id);
+                let desktop_drop = state.with(|s| s.files_uploads.is_desktop_drop(&id));
                 if let Err(error)=&result{events.log(format!("传输未完成：{error}"));}
                 state.revise(|s|{
                     s.transfer_now=std::time::Instant::now();
@@ -1098,6 +1100,7 @@ impl Ui {
                     let cancelled=s.cancels.remove(&id).is_some_and(|c|c.load(Ordering::Relaxed));
                     if let Some(job)=s.jobs.iter_mut().find(|j|j.id==id){job.status=finished_status(result,cancelled);let status=job.status.clone();s.files_uploads.finish(&id,&status);transfer_details::finish(s,&id,&status);}
                 });
+                if desktop_drop { events.refresh_desktop_items(true); }
                 if state.with(|s|s.cancels.is_empty()) {events.refresh(false);if state.with(|s|s.connected){events.refresh(true);}}
             }
             Update::Created{remote,name,directory}=>{
@@ -1658,14 +1661,15 @@ impl Ui {
             next
         });
         for (job, cancel, paused) in next {
-            let policy = self
-                .state
-                .with(|s| transfer_ui::policy(s, &job.id, job.direction));
+            let options = self.state.with(|s| transfer_worker::Options {
+                policy: transfer_ui::policy(s, &job.id, job.direction),
+                desktop_upload: s.files_uploads.is_desktop_drop(&job.id),
+            });
             self.send(Action::TransferInteractive {
                 job,
                 cancel,
                 paused,
-                policy,
+                options,
             });
         }
     }

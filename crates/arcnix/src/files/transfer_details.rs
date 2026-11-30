@@ -7,6 +7,7 @@ use crate::*;
 pub(crate) struct Details {
     pub expanded: bool,
     pub is_directory: bool,
+    pub merged_directory: bool,
     planned: bool,
     files: Vec<DetailFile>,
 }
@@ -29,6 +30,7 @@ fn terminal(status: &FileStatus) -> bool {
 pub(crate) fn plan(s: &mut State, id: &str, plan: &TransferPlan) {
     let details = s.transfer_details.entry(id.to_owned()).or_default();
     details.is_directory = plan.is_directory;
+    details.merged_directory = plan.merged_directory;
     details.planned = true;
     details.files = plan
         .files
