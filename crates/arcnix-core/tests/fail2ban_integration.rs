@@ -19,6 +19,16 @@ fn run(change: Option<&Change>) -> Result<fail2ban::Server> {
     fail2ban::parse(&String::from_utf8(output.stdout)?)
 }
 
+fn jail_entry(server: &fail2ban::Server, address: std::net::IpAddr) -> Result<String> {
+    server
+        .jails
+        .iter()
+        .find(|j| j.name == "arcnix-ci")
+        .and_then(|j| j.ban_entry(address))
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("{address} not banned"))
+}
+
 #[test]
 #[ignore = "requires a running Fail2ban with the arcnix-ci jail and passwordless sudo"]
 fn reads_bans_and_unbans_on_a_real_fail2ban() -> Result<()> {
@@ -52,20 +62,22 @@ fn reads_bans_and_unbans_on_a_real_fail2ban() -> Result<()> {
             jail: "arcnix-ci".into(),
             address: target,
         }))?;
+        ensure!(server.failures.is_empty(), "{:?}", server.failures);
         let jail = server.jails.iter().find(|j| j.name == "arcnix-ci").unwrap();
         ensure!(jail.bans(target), "ban missing: {jail:?}");
     }
+    let entry = jail_entry(&run(None)?, address)?;
     let server = run(Some(&Change::Unban {
-        jails: vec!["arcnix-ci".into()],
-        address,
+        bans: vec![("arcnix-ci".into(), entry)],
     }))?;
+    ensure!(server.failures.is_empty(), "{:?}", server.failures);
     let jail = server.jails.iter().find(|j| j.name == "arcnix-ci").unwrap();
     ensure!(!jail.bans(address) && jail.bans(other), "{jail:?}");
     ensure!(jail.currently_banned == 1, "{jail:?}");
 
+    let entry = jail_entry(&run(None)?, other)?;
     run(Some(&Change::Unban {
-        jails: vec!["arcnix-ci".into()],
-        address: other,
+        bans: vec![("arcnix-ci".into(), entry)],
     }))?;
     Ok(())
 }

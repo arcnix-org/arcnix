@@ -3813,3 +3813,4 @@ Fail2ban 请求已取消	Fail2ban request cancelled
 Fail2ban 响应不完整	Incomplete Fail2ban response
 Fail2ban 报告的 jail 过多	Fail2ban reported too many jails
 无法检查服务器账户：{}	Cannot inspect the server account: {}
+部分更改未生效：	Some of the change didn't take effect:

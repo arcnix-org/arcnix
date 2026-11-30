@@ -19,7 +19,8 @@ use crate::remote_tasks::quote;
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const JAIL_LIMIT: usize = 256;
-const NAME_LIMIT: usize = 64;
+const NAME_LIMIT: usize = 128;
+const BAN_LIMIT: usize = 256;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 const PROBE: &str = "# arcnix:fail2ban:probe\nexport LC_ALL=C\nprintf 'ARCNIX_UID\\t%s\\n' \"$(id -u)\"\nprintf 'ARCNIX_CLIENT\\t%s\\n' \"${SSH_CLIENT%% *}\"\nif command -v sudo >/dev/null 2>&1; then printf 'ARCNIX_SUDO\\t1\\n'; else printf 'ARCNIX_SUDO\\t0\\n'; fi\nif command -v systemctl >/dev/null 2>&1; then LC_ALL=C SYSTEMD_COLORS=0 systemctl --no-pager --no-ask-password show --property=LoadState,ActiveState,SubState,UnitFileState -- fail2ban.service </dev/null 2>/dev/null; fi\nexit 0";
@@ -77,10 +78,20 @@ pub struct Jail {
 }
 
 impl Jail {
-    pub fn bans(&self, address: IpAddr) -> bool {
+    /// The entry banning `address`, spelled as Fail2ban lists it, which is
+    /// the form `unbanip` needs (`::ffff:192.0.2.1` and `192.0.2.1` differ).
+    pub fn ban_entry(&self, address: IpAddr) -> Option<&str> {
         self.banned
             .iter()
-            .any(|entry| entry.parse::<IpAddr>().is_ok_and(|a| same(a, address)))
+            .find(|entry| entry.parse::<IpAddr>().is_ok_and(|a| same(a, address)))
+            .map(String::as_str)
+    }
+    pub fn bans(&self, address: IpAddr) -> bool {
+        self.ban_entry(address).is_some()
+    }
+    /// Arcnix only sends commands for jail names it can pass safely.
+    pub fn manageable(&self) -> bool {
+        validate_jail(&self.name).is_ok()
     }
 }
 
@@ -103,6 +114,8 @@ pub struct Server {
     pub message: String,
     pub jails: Vec<Jail>,
     pub published: Vec<Published>,
+    /// Parts of the requested change that didn't take effect.
+    pub failures: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -116,14 +129,13 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// Jails that ban the client's own address.
-    pub fn client_banned_in(&self) -> Vec<String> {
+    /// Bans of the client's own address, as (jail, entry) pairs.
+    pub fn client_bans(&self) -> Vec<(String, String)> {
         match (self.client, &self.server) {
             (Some(client), Some(server)) => server
                 .jails
                 .iter()
-                .filter(|jail| jail.bans(client))
-                .map(|jail| jail.name.clone())
+                .filter_map(|jail| Some((jail.name.clone(), jail.ban_entry(client)?.to_owned())))
                 .collect(),
             _ => Vec::new(),
         }
@@ -132,10 +144,10 @@ impl Reading {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    /// Lift the ban on `address` in each of `jails`.
+    /// Lift each ban, given as a jail and the address exactly as that jail
+    /// lists it.
     Unban {
-        jails: Vec<String>,
-        address: IpAddr,
+        bans: Vec<(String, String)>,
     },
     Ban {
         jail: String,
@@ -146,35 +158,83 @@ pub enum Change {
 impl Change {
     fn validate(&self) -> Result<()> {
         match self {
-            Self::Unban { jails, .. } => {
+            Self::Unban { bans } => {
                 ensure!(
-                    !jails.is_empty() && jails.len() <= JAIL_LIMIT,
+                    !bans.is_empty() && bans.len() <= BAN_LIMIT,
                     "Choose at least one jail"
                 );
-                jails.iter().try_for_each(|jail| validate_jail(jail))
+                bans.iter().try_for_each(|(jail, entry)| {
+                    validate_jail(jail)?;
+                    ensure!(
+                        entry.parse::<IpAddr>().is_ok(),
+                        "Enter an IPv4 or IPv6 address"
+                    );
+                    Ok(())
+                })
             }
             Self::Ban { jail, .. } => validate_jail(jail),
         }
     }
 
+    /// Every step runs even when an earlier one fails; failures are printed
+    /// after the header so the reading still arrives.
     fn script(&self) -> String {
-        match self {
-            Self::Unban { jails, address } => jails
+        let step = |jail: &str, verb: &str, address: &str| {
+            format!(
+                "if ! out=$(f2b set {jail} {verb} {address} 2>&1); then failed=\"$failed$(printf 'ARCNIX_FAILED\\t%s\\t%s' {jail} \"$(printf '%s\\n' \"$out\" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c 1-300)\")\n\"; fi\n",
+                jail = quote(jail),
+                address = quote(address),
+            )
+        };
+        let steps: String = match self {
+            Self::Unban { bans } => bans
                 .iter()
-                .map(|jail| {
-                    format!(
-                        "f2b set {} unbanip {} >/dev/null || exit $?\n",
-                        quote(jail),
-                        quote(&address.to_string())
-                    )
-                })
+                .map(|(jail, entry)| step(jail, "unbanip", entry))
                 .collect(),
-            Self::Ban { jail, address } => format!(
-                "f2b set {} banip {} >/dev/null || exit $?\n",
-                quote(jail),
-                quote(&address.to_string())
-            ),
+            Self::Ban { jail, address } => step(jail, "banip", &address.to_string()),
+        };
+        format!("failed=\n{steps}")
+    }
+
+    /// Checks the reading taken after the change and reports what didn't
+    /// take effect, which also catches Fail2ban versions that accept an
+    /// unban of an address they don't hold.
+    fn verify(&self, server: &mut Server) {
+        let jail = |name: &str| server.jails.iter().find(|jail| jail.name == name);
+        let mut failures = Vec::new();
+        match self {
+            Self::Unban { bans } => {
+                for (name, entry) in bans {
+                    let still = entry
+                        .parse::<IpAddr>()
+                        .ok()
+                        .and_then(|address| jail(name).map(|jail| jail.bans(address)))
+                        .unwrap_or(false);
+                    if still
+                        && !server
+                            .failures
+                            .iter()
+                            .any(|f| f.starts_with(&format!("{name}:")))
+                    {
+                        failures.push(format!("{name}: {entry} is still banned"));
+                    }
+                }
+            }
+            Self::Ban {
+                jail: name,
+                address,
+            } => {
+                if jail(name).is_some_and(|jail| !jail.bans(*address))
+                    && !server
+                        .failures
+                        .iter()
+                        .any(|f| f.starts_with(&format!("{name}:")))
+                {
+                    failures.push(format!("{name}: {address} is not listed as banned"));
+                }
+            }
         }
+        server.failures.extend(failures);
     }
 }
 
@@ -185,7 +245,7 @@ pub fn validate_jail(name: &str) -> Result<()> {
             && !name.starts_with('-')
             && name
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-@+".contains(&c)),
+                .all(|c| c.is_ascii_alphanumeric() || b"._-@+:".contains(&c)),
         "Invalid jail name"
     );
     Ok(())
@@ -226,7 +286,7 @@ pub fn script(change: Option<&Change>) -> Result<String> {
 cd /
 export LC_ALL=C
 set -f
-PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin:$PATH"
 if ! command -v fail2ban-client >/dev/null 2>&1; then
   printf '%s\n' 'Fail2ban is not installed on this server.' >&2
   exit 127
@@ -237,6 +297,7 @@ else
   f2b() {{ fail2ban-client "$@"; }}
 fi
 {change}printf 'ARCNIX_FAIL2BAN_V1\n'
+printf '%s' "${{failed:-}}"
 version=$(f2b --version 2>/dev/null) || version=
 printf 'ARCNIX_VERSION\t%s\n' "$(printf '%s\n' "$version" | head -n 1)"
 if ! status=$(f2b status 2>&1); then
@@ -406,6 +467,9 @@ pub fn parse(output: &str) -> Result<Server> {
             docker = true;
         } else if let Some(value) = line.strip_prefix("ARCNIX_VERSION\t") {
             server.version = parse_version(value);
+        } else if let Some(rest) = line.strip_prefix("ARCNIX_FAILED\t") {
+            let (jail, message) = rest.split_once('\t').unwrap_or((rest, ""));
+            server.failures.push(format!("{jail}: {}", message.trim()));
         } else if let Some(message) = line.strip_prefix("ARCNIX_DOWN\t") {
             server.running = false;
             server.message = message.trim().to_owned();
@@ -414,7 +478,11 @@ pub fn parse(output: &str) -> Result<Server> {
                 server.jails.len() < JAIL_LIMIT,
                 "Fail2ban reported too many jails"
             );
-            validate_jail(name.trim())?;
+            // A name Arcnix won't pass to a command is still shown, read-only.
+            ensure!(
+                !name.trim().is_empty() && name.len() <= 1024,
+                "Invalid Fail2ban response"
+            );
             server.jails.push(Jail {
                 name: name.trim().to_owned(),
                 ..Default::default()
@@ -435,7 +503,8 @@ pub fn parse(output: &str) -> Result<Server> {
     Ok(server)
 }
 
-fn password_valid(password: &str) -> bool {
+/// Whether a typed sudo password can be sent on one line of standard input.
+pub fn password_valid(password: &str) -> bool {
     password.len() <= 1024 && !password.contains(['\0', '\r', '\n'])
 }
 
@@ -453,6 +522,12 @@ pub fn read(
         probe.stderr.trim()
     );
     let probe = parse_probe(&probe.stdout)?;
+    if let (Some(Change::Ban { address, .. }), Some(client)) = (change, probe.client) {
+        ensure!(
+            !same(*address, client),
+            "That is the address this connection comes from. Banning it would cut off Arcnix."
+        );
+    }
     let mut reading = Reading {
         client: probe.client,
         service: probe.service,
@@ -478,11 +553,17 @@ pub fn read(
         },
         password.is_some(),
     )?;
+    // sudo prints its refusals in the session's language; read them in English.
+    let command = execution
+        .command
+        .strip_prefix("# arcnix:operations:execute\n")
+        .map(|rest| format!("# arcnix:operations:execute\nexport LC_ALL=C\n{rest}"))
+        .ok_or_else(|| anyhow::anyhow!("Invalid administrator command"))?;
     let secret = Zeroizing::new(format!("{}\n", password.unwrap_or_default()));
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let output = session.exec_stream_checked(
-        &execution.command,
+        &command,
         execution.use_stdin_password.then_some(secret.as_bytes()),
         TIMEOUT,
         Some(cancel),
@@ -492,15 +573,18 @@ pub fn read(
                 !cancel.load(Ordering::Acquire),
                 "Fail2ban request cancelled"
             );
-            let (buffer, limit) = match stream {
-                CommandStream::Stdout => (&mut stdout, RESPONSE_LIMIT),
-                _ => (&mut stderr, 16 * 1024),
-            };
-            ensure!(
-                buffer.len() + bytes.len() <= limit,
-                "Fail2ban response exceeded its limit"
-            );
-            buffer.extend_from_slice(bytes);
+            if matches!(stream, CommandStream::Stdout) {
+                ensure!(
+                    stdout.len() + bytes.len() <= RESPONSE_LIMIT,
+                    "Fail2ban response exceeded its limit"
+                );
+                stdout.extend_from_slice(bytes);
+            } else {
+                // Keep the tail; a long traceback must not hide the error.
+                stderr.extend_from_slice(bytes);
+                let excess = stderr.len().saturating_sub(16 * 1024);
+                stderr.drain(..excess);
+            }
             Ok(())
         },
     );
@@ -517,7 +601,11 @@ pub fn read(
             last_lines(&errors)
         );
     }
-    reading.server = Some(parse(&String::from_utf8(stdout)?)?);
+    let mut server = parse(&String::from_utf8(stdout)?)?;
+    if let Some(change) = change {
+        change.verify(&mut server);
+    }
+    reading.server = Some(server);
     Ok(reading)
 }
 
@@ -676,24 +764,102 @@ ARCNIX_END
         assert!(parse("").is_err());
         assert!(parse("ARCNIX_FAIL2BAN_V1\nARCNIX_JAIL\tsshd\n").is_err());
         assert!(
-            parse("ARCNIX_FAIL2BAN_V1\nARCNIX_JAIL\t-rf\nARCNIX_DOCKER\nARCNIX_END\n").is_err()
+            !parse("ARCNIX_FAIL2BAN_V1\nARCNIX_JAIL\t-rf\nARCNIX_DOCKER\nARCNIX_END\n")
+                .unwrap()
+                .jails[0]
+                .manageable()
         );
         assert!(parse("ARCNIX_FAIL2BAN_V1\nARCNIX_END\nextra\n").is_err());
     }
 
+    /// Writes a change script for a manual shell check: `ARCNIX_DUMP_FAIL2BAN=dir`.
     #[test]
-    fn finds_the_clients_own_bans() -> Result<()> {
+    fn dump_scripts_for_shell_check() -> Result<()> {
+        let Ok(dir) = std::env::var("ARCNIX_DUMP_FAIL2BAN") else {
+            return Ok(());
+        };
+        let change = Change::Unban {
+            bans: vec![
+                ("sshd".into(), "203.0.113.7".into()),
+                ("recidive".into(), "203.0.113.7".into()),
+            ],
+        };
+        std::fs::write(format!("{dir}/change.sh"), script(Some(&change))?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn finds_the_clients_own_bans_as_listed() -> Result<()> {
+        let mut server = parse(READING)?;
+        server.jails[0].banned.push("::ffff:192.0.2.44".into());
         let mut reading = Reading {
             client: Some("::ffff:203.0.113.7".parse()?),
-            server: Some(parse(READING)?),
+            server: Some(server),
             ..Default::default()
         };
-        // The probe canonicalizes; jails compare canonically too.
-        assert_eq!(reading.client_banned_in(), ["sshd"]);
+        assert_eq!(
+            reading.client_bans(),
+            [("sshd".to_owned(), "203.0.113.7".to_owned())]
+        );
         reading.client = Some("2001:db8:0:0::5".parse()?);
-        assert_eq!(reading.client_banned_in(), ["sshd"]);
+        assert_eq!(
+            reading.client_bans(),
+            [("sshd".to_owned(), "2001:db8::5".to_owned())]
+        );
+        // The unban must name the entry Fail2ban holds, not the probe's form.
+        reading.client = Some("192.0.2.44".parse()?);
+        assert_eq!(
+            reading.client_bans(),
+            [("sshd".to_owned(), "::ffff:192.0.2.44".to_owned())]
+        );
         reading.client = Some("192.0.2.1".parse()?);
-        assert!(reading.client_banned_in().is_empty());
+        assert!(reading.client_bans().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_unusual_jail_names_read_only() -> Result<()> {
+        let server = parse(
+            "ARCNIX_FAIL2BAN_V1\nARCNIX_JAIL\tweb;prod\nARCNIX_JAIL\tsshd:ddos\nARCNIX_DOCKER\nARCNIX_END\n",
+        )?;
+        assert!(!server.jails[0].manageable());
+        assert!(server.jails[1].manageable());
+        Ok(())
+    }
+
+    #[test]
+    fn reports_failed_and_ineffective_changes() -> Result<()> {
+        let mut server = parse(&READING.replace(
+            "ARCNIX_VERSION",
+            "ARCNIX_FAILED\trecidive\tERROR  NOK: ('recidive',)\nARCNIX_VERSION",
+        ))?;
+        assert_eq!(server.failures, ["recidive: ERROR  NOK: ('recidive',)"]);
+        Change::Unban {
+            bans: vec![
+                ("sshd".into(), "203.0.113.7".into()),
+                ("recidive".into(), "203.0.113.7".into()),
+                ("nginx-http-auth".into(), "203.0.113.7".into()),
+            ],
+        }
+        .verify(&mut server);
+        // sshd still lists it; recidive already failed; nginx-http-auth is clear.
+        assert_eq!(
+            server.failures,
+            [
+                "recidive: ERROR  NOK: ('recidive',)",
+                "sshd: 203.0.113.7 is still banned"
+            ]
+        );
+        let mut server = parse(READING)?;
+        Change::Ban {
+            jail: "nginx-http-auth".into(),
+            address: parse_address("192.0.2.9")?,
+        }
+        .verify(&mut server);
+        assert_eq!(
+            server.failures,
+            ["nginx-http-auth: 192.0.2.9 is not listed as banned"]
+        );
         Ok(())
     }
 
@@ -726,45 +892,60 @@ ARCNIX_END
         assert!(parse_address("203.0.113.0/24").is_err());
         assert!(parse_address("example.com").is_err());
         assert!(parse_address("1.2.3.4; reboot").is_err());
-        for name in ["sshd", "nginx-http-auth", "postfix.sasl", "a@b+c"] {
+        for name in [
+            "sshd",
+            "nginx-http-auth",
+            "postfix.sasl",
+            "a@b+c",
+            "sshd:ddos",
+        ] {
             assert!(validate_jail(name).is_ok(), "{name}");
         }
-        for name in ["", "-x", "a b", "a;b", "a'b", "$(x)", &"j".repeat(65)] {
+        for name in ["", "-x", "a b", "a;b", "a'b", "$(x)", &"j".repeat(129)] {
             assert!(validate_jail(name).is_err(), "{name}");
         }
     }
 
     #[test]
     fn builds_change_scripts_with_quoted_arguments() -> Result<()> {
-        let address = parse_address("203.0.113.7")?;
         let unban = Change::Unban {
-            jails: vec!["sshd".into(), "recidive".into()],
-            address,
+            bans: vec![
+                ("sshd".into(), "::ffff:203.0.113.7".into()),
+                ("recidive".into(), "203.0.113.7".into()),
+            ],
         };
         let text = script(Some(&unban))?;
         assert!(text.starts_with("# arcnix:fail2ban:change\n"));
-        assert!(text.contains("f2b set 'sshd' unbanip '203.0.113.7' >/dev/null || exit $?\nf2b set 'recidive' unbanip '203.0.113.7'"));
-        // The change comes before the reading so the reading shows its result.
-        assert!(text.find("unbanip").unwrap() < text.find("ARCNIX_FAIL2BAN_V1").unwrap());
+        assert!(
+            text.contains("if ! out=$(f2b set 'sshd' unbanip '::ffff:203.0.113.7' 2>&1); then")
+        );
+        assert!(text.contains("if ! out=$(f2b set 'recidive' unbanip '203.0.113.7' 2>&1); then"));
+        // The change comes before the reading, and its failures after the header.
+        let header = text.find("printf 'ARCNIX_FAIL2BAN_V1").unwrap();
+        assert!(text.find("unbanip").unwrap() < header);
+        assert!(
+            text[header..]
+                .starts_with("printf 'ARCNIX_FAIL2BAN_V1\\n'\nprintf '%s' \"${failed:-}\"")
+        );
         let ban = Change::Ban {
             jail: "sshd".into(),
-            address,
+            address: parse_address("203.0.113.7")?,
         };
-        assert!(script(Some(&ban))?.contains("f2b set 'sshd' banip '203.0.113.7'"));
+        assert!(script(Some(&ban))?.contains("f2b set 'sshd' banip '203.0.113.7' 2>&1"));
         assert!(script(None)?.starts_with("# arcnix:fail2ban:read\n"));
         assert!(script(None)?.contains("docker ps --format '{{.Names}}\t{{.Ports}}'"));
-        let bad = Change::Ban {
-            jail: "x;y".into(),
-            address,
-        };
-        assert!(script(Some(&bad)).is_err());
-        assert!(
-            script(Some(&Change::Unban {
-                jails: Vec::new(),
-                address
-            }))
-            .is_err()
-        );
+        for bad in [
+            Change::Ban {
+                jail: "x;y".into(),
+                address: parse_address("203.0.113.7")?,
+            },
+            Change::Unban { bans: Vec::new() },
+            Change::Unban {
+                bans: vec![("sshd".into(), "1.2.3.4; reboot".into())],
+            },
+        ] {
+            assert!(script(Some(&bad)).is_err(), "{bad:?}");
+        }
         Ok(())
     }
 

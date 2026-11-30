@@ -563,7 +563,7 @@ PostgreSQL 快照可选择恢复到新的数据库：重新核对快照标签和
 
 服务器有 `fail2ban-client` 时显示 Fail2ban 应用。Fail2ban 的套接字属于 root，因此只有一个简短探测以 SSH 账户运行（账户 ID、`SSH_CLIENT` 中的客户端地址、是否有 sudo、`fail2ban.service` 状态），其余均以管理员身份运行：root 直接运行，否则先用 `sudo -n`，需要时再使用用户输入的密码。密码仅通过标准输入用于当次请求，发送后立即从窗口清除，并从错误文本中移除。sudo 自身的拒绝（需要密码、密码错误、不允许执行）显示为授权提示而不是错误。
 
-一个管理员脚本读取 `fail2ban-client --version`、`status`，并对每个 jail 读取 `status <jail>` 和 `get <jail> bantime|findtime|maxretry`，再用 `docker ps` 列出容器发布的端口。封禁或解封（`set <jail> banip|unbanip <address>`）在同一脚本开头执行，窗口无需再次输入密码即可显示结果。jail 名称限于字母、数字和 `._-@+`，地址必须能解析为 IPv4 或 IPv6，两者都经过引用。
+一个管理员脚本读取 `fail2ban-client --version`、`status`，并对每个 jail 读取 `status <jail>` 和 `get <jail> bantime|findtime|maxretry`，再用 `docker ps` 列出容器发布的端口。封禁或解封（`set <jail> banip|unbanip <address>`）在同一脚本开头执行，窗口无需再次输入密码即可显示结果。即使前面的步骤失败，后续步骤仍会执行；失败信息在读取结果的标头之后输出，并在之后核对读取结果，因此 Fail2ban 接受但实际未解除的解封也会被报告。解封使用 jail 中列出的原始地址写法（对 Fail2ban 来说 `::ffff:192.0.2.1` 与 `192.0.2.1` 是不同条目）。仅对由字母、数字和 `._-@+:` 组成的 jail 名称发送命令（其他 jail 只读显示），地址必须能解析为 IPv4 或 IPv6，两者都经过引用。sudo 以 `LC_ALL=C` 运行，以便在任何语言的服务器上识别其拒绝信息；核心代码拒绝封禁当前连接自身的地址。
 
 当某个 jail 封禁了客户端自己的地址时，窗口会标出并提供在所有相关 jail 中解封；拒绝封禁该地址。Docker 在非回环地址发布端口时，窗口说明这些端口的流量经过 Docker 自己的链，Fail2ban 的默认动作不覆盖它们。每个 jail 最多列出 200 个被封禁的地址，更长的列表需用筛选缩小。不提供配置编辑。Linux CI 任务会安装 Fail2ban 并配置一个 polling jail，对其运行 `fail2ban_integration`。
 
