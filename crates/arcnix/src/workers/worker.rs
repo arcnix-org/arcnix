@@ -189,7 +189,7 @@ pub enum Action {
         /// Set before `cancel` when the user cancels: discard resume partials.
         discard: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
-        policy: Option<arcnix_core::transfer::ConflictAction>,
+        options: crate::transfer_worker::Options,
     },
     #[cfg(any(windows, target_os = "linux"))]
     StartBrowserProxy(Arc<BrowserProxyControl>),
@@ -236,7 +236,7 @@ impl Action {
             cancel,
             discard: Arc::default(),
             paused: Arc::default(),
-            policy: None,
+            options: Default::default(),
         }
     }
 }
@@ -1456,10 +1456,10 @@ pub(crate) fn start_with_limiter(
                 cancel,
                 discard,
                 paused,
-                policy,
+                options,
             } = action
             {
-                transfers.submit(epoch, serial, job, cancel, discard, paused, policy);
+                transfers.submit(epoch, serial, job, cancel, discard, paused, options);
                 continue;
             }
             let browsing = matches!(action, Action::Remote(_));

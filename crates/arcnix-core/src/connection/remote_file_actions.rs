@@ -146,6 +146,43 @@ impl RemoteSession {
         Ok((path, stat.is_dir()))
     }
 
+    /// Create the login user's Desktop on first use. Concurrent top-level drops can
+    /// race to create it, so verify the final object with lstat.
+    fn ensure_desktop_directory(&self, expected: Option<&str>) -> Result<String> {
+        let home = self.login_home()?;
+        let destination = tree_remote(home.trim_end_matches('/'), "Desktop");
+        ensure!(
+            expected.is_none_or(|parent| parent == destination),
+            "Desktop folder changed"
+        );
+        let sftp = self.sftp()?;
+        match sftp.lstat(Path::new(&destination)) {
+            Ok(stat) => ensure!(
+                stat.is_dir(),
+                "Desktop is not a regular folder: {destination}"
+            ),
+            Err(error) if error.code() == ErrorCode::SFTP(2) => {
+                if let Err(error) = sftp.mkdir(Path::new(&destination), 0o755) {
+                    ensure!(
+                        sftp.lstat(Path::new(&destination))
+                            .is_ok_and(|stat| stat.is_dir()),
+                        error
+                    );
+                }
+            }
+            Err(error) => return Err(error).context("Cannot inspect Desktop"),
+        }
+        Ok(destination)
+    }
+
+    pub fn ensure_desktop_upload_parent(&self, path: &str) -> Result<()> {
+        let (parent, _) = path
+            .rsplit_once('/')
+            .context("Missing desktop upload parent")?;
+        self.ensure_desktop_directory(Some(parent))?;
+        Ok(())
+    }
+
     pub fn manage_files(
         &self,
         operation: FileAction,
@@ -159,21 +196,7 @@ impl RemoteSession {
         let sftp = self.sftp()?;
         let operation = if let FileAction::Desktop(action) = operation {
             check()?;
-            let home = self.login_home()?;
-            let destination = tree_remote(home.trim_end_matches('/'), "Desktop");
-            match sftp.lstat(Path::new(&destination)) {
-                Ok(stat) => ensure!(stat.is_dir(), "Desktop is not a regular folder"),
-                Err(error) if error.code() == ErrorCode::SFTP(2) => {
-                    if let Err(error) = sftp.mkdir(Path::new(&destination), 0o755) {
-                        ensure!(
-                            sftp.lstat(Path::new(&destination))
-                                .is_ok_and(|stat| stat.is_dir()),
-                            error
-                        );
-                    }
-                }
-                Err(error) => return Err(error).context("Cannot inspect Desktop"),
-            }
+            let destination = self.ensure_desktop_directory(None)?;
             match action {
                 DesktopDrop::Move => FileAction::Move(destination),
                 DesktopDrop::Copy => FileAction::Copy(Some(destination)),

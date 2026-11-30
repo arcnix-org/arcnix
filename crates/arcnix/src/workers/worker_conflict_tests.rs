@@ -118,7 +118,7 @@ impl Bridge {
             cancel,
             discard: Arc::default(),
             paused: Arc::default(),
-            policy: None,
+            options: Default::default(),
         })?;
         Ok(id)
     }

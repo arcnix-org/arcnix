@@ -1043,6 +1043,7 @@ impl RemoteSession {
                 }],
                 total_bytes: metadata.len(),
                 is_directory: false,
+                merged_directory: false,
             });
         }
         let mut scanned = TreePlan::default();
@@ -1076,7 +1077,7 @@ impl RemoteSession {
             }
         }
         check_cancel(cancel)?;
-        self.ensure_remote_directory(remote)?;
+        let merged_directory = self.ensure_remote_directory(remote)?;
         for directory in directories {
             check_cancel(cancel)?;
             self.ensure_remote_directory(&directory)?;
@@ -1085,6 +1086,7 @@ impl RemoteSession {
             files,
             total_bytes: scanned.total,
             is_directory: true,
+            merged_directory,
         })
     }
 
@@ -1119,6 +1121,7 @@ impl RemoteSession {
                 }],
                 total_bytes: size,
                 is_directory: false,
+                merged_directory: false,
             });
         }
         let mut scanned = TreePlan::default();
@@ -1147,7 +1150,7 @@ impl RemoteSession {
             }
         }
         check_cancel(cancel)?;
-        ensure_local_directory(local)?;
+        let merged_directory = ensure_local_directory(local)?;
         for directory in directories {
             check_cancel(cancel)?;
             ensure_local_directory(&directory)?;
@@ -1156,6 +1159,7 @@ impl RemoteSession {
             files,
             total_bytes: scanned.total,
             is_directory: true,
+            merged_directory,
         })
     }
 
@@ -2131,16 +2135,16 @@ impl RemoteSession {
             Err(error) => Err(error).context("无法读取目标文件信息"),
         }
     }
-    fn ensure_remote_directory(&self, path: &str) -> Result<()> {
+    fn ensure_remote_directory(&self, path: &str) -> Result<bool> {
         match self.sftp()?.lstat(Path::new(path)) {
             Ok(stat) => {
                 ensure!(
                     stat.is_dir() && !stat.file_type().is_symlink(),
                     "目标不是普通目录，不能合并：{path}"
                 );
-                Ok(())
+                Ok(true)
             }
-            Err(error) if error.code() == ErrorCode::SFTP(2) => self.mkdir(path),
+            Err(error) if error.code() == ErrorCode::SFTP(2) => self.mkdir(path).map(|()| false),
             Err(error) => Err(error).context("无法读取目标目录信息"),
         }
     }
@@ -2951,7 +2955,7 @@ fn local_target(path: &Path) -> Result<Option<(u64, Option<u64>)>> {
         Err(error) => Err(error).context("无法读取目标文件信息"),
     }
 }
-fn ensure_local_directory(path: &Path) -> Result<()> {
+fn ensure_local_directory(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(stat) => {
             ensure!(
@@ -2959,11 +2963,11 @@ fn ensure_local_directory(path: &Path) -> Result<()> {
                 "目标不是普通目录，不能合并：{}",
                 path.display()
             );
-            Ok(())
+            Ok(true)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(path).context("无法创建目标目录")
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(path)
+            .context("无法创建目标目录")
+            .map(|()| false),
         Err(error) => Err(error).context("无法读取目标目录信息"),
     }
 }

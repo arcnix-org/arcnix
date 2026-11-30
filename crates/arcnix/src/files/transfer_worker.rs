@@ -183,7 +183,14 @@ struct Aggregate {
     actual: u64,
     emitted: Instant,
 }
+#[derive(Default)]
+pub(crate) struct Options {
+    pub policy: Option<ConflictAction>,
+    pub desktop_upload: bool,
+}
+
 struct Run {
+    desktop_upload: bool,
     access: Arc<Credentials>,
     serial: u64,
     job: TransferJob,
@@ -489,12 +496,17 @@ impl Pool {
                     let remote = &connection.as_ref().unwrap().1;
                     match task {
                         Task::Plan(run, reply) => {
-                            let result = remote.plan_transfer(
-                                run.job.direction,
-                                &run.job.local_path,
-                                &run.job.remote_path,
-                                &run.stop,
-                            );
+                            let result = (|| {
+                                if run.desktop_upload {
+                                    remote.ensure_desktop_upload_parent(&run.job.remote_path)?;
+                                }
+                                remote.plan_transfer(
+                                    run.job.direction,
+                                    &run.job.local_path,
+                                    &run.job.remote_path,
+                                    &run.stop,
+                                )
+                            })();
                             if result.is_err() {
                                 connection = None;
                             }
@@ -653,7 +665,7 @@ impl Pool {
         cancel: Arc<AtomicBool>,
         discard: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
-        policy: Option<ConflictAction>,
+        options: Options,
     ) {
         let access = self.access.as_ref().filter(|access| {
             access.epoch == epoch
@@ -687,7 +699,8 @@ impl Pool {
             stop: AtomicBool::new(false),
             generation: self.generation.clone(),
             events: self.events.clone(),
-            policy: Mutex::new(policy),
+            desktop_upload: options.desktop_upload,
+            policy: Mutex::new(options.policy),
             plan: OnceLock::new(),
             progress: Mutex::new(Aggregate {
                 files: Vec::new(),

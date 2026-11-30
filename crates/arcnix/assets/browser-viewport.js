@@ -52,7 +52,7 @@ function observeNativeSurface(app) {
         const rank = Number(getComputedStyle(browser).zIndex) || 0;
         const blockers = windows.filter(other => other !== browser && (Number(getComputedStyle(other).zIndex) || 0) > rank);
         const overlays = canvas.querySelectorAll(
-            '.file-context-menu,.file-actions-menu,.terminal-context-menu,.desktop-context-menu,.desktop-icon-menu,.sapid-tooltip,.desktop-clock-tooltip,.window-tabs-menu:popover-open,.editor-menu-popup:popover-open'
+            '.file-context-menu,.file-actions-menu,.terminal-context-menu[data-positioned],.desktop-context-menu,.desktop-icon-menu,.sapid-tooltip,.desktop-clock-tooltip,.window-tabs-menu:popover-open,.editor-menu-popup:popover-open'
         );
         const clip = area ? [document.querySelector('.window-tab-preview'), menubar, dock, ...blockers, ...overlays].map(rect).filter(box => box
             && box.right > area.left && box.left < area.right && box.bottom > top && box.top < area.bottom

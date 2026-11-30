@@ -1748,6 +1748,33 @@ fn archives_are_created_and_extracted_on_the_server() -> Result<()> {
     session.mkdir(&fallback)?;
     {
         let _marker = NoPython::new(&root)?;
+        let mut private = zip::ZipWriter::new(fs::File::create(local.join("private.zip"))?);
+        let options = zip::write::SimpleFileOptions::default();
+        private.start_file("private/notes.txt", options.unix_permissions(0o600))?;
+        std::io::Write::write_all(&mut private, b"notes")?;
+        private.add_directory("private/", options.unix_permissions(0o700))?;
+        private.finish()?;
+        session.apply_file_action(
+            FileAction::Extract(fallback.clone()),
+            &[format!("{folder}/private.zip")],
+            &check,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let extracted = local.join("fallback/private");
+            assert_eq!(
+                fs::metadata(&extracted)?.permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(extracted.join("notes.txt"))?
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         session.apply_file_action(
             FileAction::Compress(fallback.clone()),
             std::slice::from_ref(&site),
@@ -1768,7 +1795,7 @@ fn archives_are_created_and_extracted_on_the_server() -> Result<()> {
         assert!(format!("{error:#}").contains("Python 3"), "{error:#}");
     }
     let fallback = local.join("fallback");
-    assert_eq!(names(&fallback)?, ["site", "site.zip"]);
+    assert_eq!(names(&fallback)?, ["private", "site", "site.zip"]);
     assert_eq!(
         fs::read(fallback.join("site/index.html"))?,
         b"<h1>fixture</h1>\n"

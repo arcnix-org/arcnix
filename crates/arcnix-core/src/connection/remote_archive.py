@@ -8,7 +8,8 @@ import time
 
 
 def zip_time(info):
-    return max(time.localtime(info.st_mtime)[:6], (1980, 1, 1, 0, 0, 0))
+    return min(max(time.localtime(info.st_mtime)[:6], (1980, 1, 1, 0, 0, 0)),
+               (2107, 12, 31, 23, 59, 58))
 
 
 class ZipSink:
@@ -90,6 +91,7 @@ def member_parts(name):
     require('\0' not in name and chr(92) not in name and not name.startswith('/'),
             f'Unsafe archive entry: {name!r}')
     parts = [part for part in name.split('/') if part not in ('', '.')]
+    require(len(parts) <= 128, 'Archive paths are too deep')
     require('..' not in parts, f'Unsafe archive entry: {name!r}')
     return parts
 
@@ -134,9 +136,11 @@ class Member:
 
 def zip_members(archive):
     members = []
+    require(len(archive.infolist()) <= ARCHIVE_ENTRY_LIMIT, 'Archive has too many entries')
     for entry in archive.infolist():
+        check_client()
         require(not entry.flag_bits & 1, 'Encrypted ZIP entries are not supported')
-        parts = member_parts(entry.filename)
+        parts = member_parts(entry.orig_filename)
         mode = entry.external_attr >> 16
         if not parts:
             require(entry.is_dir(), f'Unsafe archive entry: {entry.filename!r}')
@@ -152,7 +156,7 @@ def zip_members(archive):
             # Some tools store permission bits without a file type.
             require(stat.S_IFMT(mode) in (0, stat.S_IFREG),
                     f'Unsupported archive entry: {entry.filename!r}')
-            members.append(Member(parts, 'file', entry.file_size, stat.S_IMODE(mode) or 0o644,
+            members.append(Member(parts, 'file', entry.file_size, stat.S_IMODE(mode) if mode else 0o644,
                                   mtime, source=entry))
     return members
 
@@ -250,16 +254,25 @@ def write_member(root, member, read):
 
 
 def finish_folders(root, members):
-    """Apply folder modes deepest first, after their contents are written."""
-    for member in sorted((m for m in members if m.kind == 'dir'), key=lambda m: -len(m.parts)):
-        parent = open_parent(root, member.parts)
+    """Finalize implicit parents too, so sudo extraction leaves them usable by the SSH user."""
+    folders = {}
+    for member in members:
+        for end in range(1, len(member.parts)):
+            folders.setdefault(tuple(member.parts[:end]), None)
+        if member.kind == 'dir':
+            folders[tuple(member.parts)] = member
+    for parts, member in sorted(folders.items(), key=lambda item: -len(item[0])):
+        check_client()
+        parent = open_parent(root, parts)
         try:
-            fd = os.open(member.parts[-1], DIRECTORY, dir_fd=parent)
+            fd = os.open(parts[-1], DIRECTORY, dir_fd=parent)
             try:
-                if not USER_MODE:
-                    os.fchown(fd, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
-                # The owner keeps access so the folder can be renamed and removed.
-                os.fchmod(fd, entry_mode(member) | 0o700)
+                if member is None:
+                    set_folder_mode(fd)
+                else:
+                    if not USER_MODE:
+                        os.fchown(fd, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
+                    os.fchmod(fd, entry_mode(member) | 0o700)
             finally:
                 os.close(fd)
         finally:
@@ -330,12 +343,6 @@ def extract(source, info, work, dest):
     except Exception as error:  # zipfile, tarfile, zlib, lzma and struct report damage variously
         raise ValueError(f'The archive is damaged or unsupported: {error!r}') from error
     finish_folders(work, members)
-    if top_kind != 'file' and not any(m.parts == ['candidate'] for m in members):
-        folder = os.open('candidate', DIRECTORY, dir_fd=work)
-        try:
-            set_folder_mode(folder)
-        finally:
-            os.close(folder)
     if top_kind == 'file' and top.rfind('.') > 0:
         base, extension = top.rsplit('.', 1)
         return base, '.' + extension

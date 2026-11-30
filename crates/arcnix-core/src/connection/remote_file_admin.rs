@@ -468,24 +468,29 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
                 shell_path(&stage),
                 shell_path(&digest)
             );
+            let mut started = false;
             let output = match self.exec_stream_checked(
                 &command,
                 None,
                 Duration::from_secs(3600),
                 None,
                 true,
-                |_, _| check(),
+                |stream, bytes| {
+                    if matches!(stream, CommandStream::Stderr) && bytes.contains(&(HEARTBEAT as u8)) {
+                        started = true;
+                    }
+                    check()
+                },
             ) {
                 Ok(output) => output,
                 // The account may not allow commands at all (SFTP only).
                 Err(error)
-                    if check().is_ok() && !crate::transport_error::is_connection_error(&error) =>
+                    if !started && check().is_ok() && !crate::transport_error::is_connection_error(&error) =>
                 {
                     return Err(HelperUnavailable(format!("{error:#}")).into());
                 }
                 Err(error) => return Err(error),
             };
-            let started = output.stderr.contains(HEARTBEAT);
             let message = output.stderr.replace(HEARTBEAT, "");
             let message = message.trim();
             match output.exit_code {

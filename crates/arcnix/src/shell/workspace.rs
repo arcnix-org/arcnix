@@ -21,7 +21,6 @@ pub(crate) fn files(ui: Ui, window: u32) -> impl Widget {
                 fragment((
                     file_context::desktop_menu_dismiss(ui.clone()),
                     files_ui::drag_bridge(ui.clone()),
-                    files_transfer::bridge(ui.clone()),
                     file_context::task_status(ui.clone()),
                 ))
             }
@@ -253,9 +252,9 @@ fn pane(ui: Ui, remote: bool, compact: bool) -> impl Widget {
         let mut class = if file_browser::icons(s, remote) { "file-pane icons-view" } else { "file-pane details-view" }.to_owned();
         if compact {
             class.push_str(" files-pane");
-            if files_transfer::upload_ready(s) {
-                class.push_str(" files-upload-ready");
-            }
+        }
+        if remote && files_transfer::upload_ready(s) {
+            class.push_str(" files-upload-ready");
         }
         if file_browser::transfer_ready(s) {
             class.push_str(" file-transfer-ready");
@@ -263,7 +262,7 @@ fn pane(ui: Ui, remote: bool, compact: bool) -> impl Widget {
         class
     })).fill((
         text().class("file-drop-hint").content(i18n::bind_in(compact, if remote {
-            "松开以上传到当前远程目录"
+            "松开以上传到当前远程目录。同名文件夹将合并，同名文件按冲突设置处理。"
         } else {
             "松开以下载到当前本地目录"
         })),
@@ -548,7 +547,8 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                             s.jobs.retain(|j| {
                                 matches!(j.status, TransferStatus::Running | TransferStatus::Queued)
                             });
-                            s.files_uploads.retain(&s.jobs);
+                            s.desktop_uploads
+                                .retain(|id| s.jobs.iter().any(|job| &job.id == id));
                             s.transfer_meters
                                 .retain(|id, _| s.jobs.iter().any(|j| &j.id == id));
                             s.transfer_details
@@ -743,6 +743,18 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                 }))
                                 .on_press(move || retry.retry(Some(job.get().id))),
                         )),
+                        when(
+                            state.map(move |s| {
+                                s.transfer_details
+                                    .get(&job.get().id)
+                                    .is_some_and(|d| d.merged_directory)
+                            }),
+                            move || {
+                                text().class("subtle").content(i18n::bind(
+                                    "已合并到同名文件夹，仅在目标中存在的项目将保留。",
+                                ))
+                            },
+                        ),
                         transfer_details::listing(ui.clone(), job),
                     ))
                 }

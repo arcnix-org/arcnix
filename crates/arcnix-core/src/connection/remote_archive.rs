@@ -42,6 +42,7 @@ fn member_parts(name: &str) -> Result<Vec<String>> {
         .filter(|part| !matches!(*part, "" | "."))
         .map(str::to_owned)
         .collect();
+    ensure!(parts.len() <= 128, "Archive paths are too deep");
     ensure!(
         !parts.iter().any(|part| part == ".."),
         "Unsafe archive entry: {name:?}"
@@ -124,13 +125,16 @@ impl RemoteSession {
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
         let (_, stem) = format(source.rsplit('/').next().unwrap_or(source))?;
-        let (reader, size) = self.open_media(source)?;
+        let sftp = self.sftp()?;
+        let mut reader = sftp.open(Path::new(source))?;
+        let opened = reader.stat()?;
         ensure!(
-            Some(size) == stat.size,
+            opened.is_file() && opened.size == stat.size && opened.mtime == stat.mtime,
             "Archive changed; refresh and try again"
         );
         let mut zip =
             zip::ZipArchive::new(reader).context("The archive is damaged or unsupported")?;
+        ensure!(zip.len() <= ENTRY_LIMIT, "Archive has too many entries");
         let mut listed = Vec::new();
         let mut entries = Vec::new();
         for index in 0..zip.len() {
@@ -142,7 +146,9 @@ impl RemoteSession {
                 ensure!(file.is_dir(), "Unsafe archive entry: {:?}", file.name());
                 continue;
             }
-            let mode = file.unix_mode().unwrap_or(0);
+            let mode = file
+                .unix_mode()
+                .unwrap_or(if file.is_dir() { 0o755 } else { 0o644 });
             ensure!(
                 mode & 0o170000 != 0o120000,
                 "This archive contains symbolic links; extracting it requires Python 3 on the server"
@@ -168,7 +174,25 @@ impl RemoteSession {
         }
         check_entries(&listed)?;
         let layout = layout(&listed);
-        let sftp = self.sftp()?;
+        let size = entries.iter().try_fold(0u64, |total, entry| {
+            total
+                .checked_add(entry.size)
+                .context("Archive is too large")
+        })?;
+        if let Ok(space) = sftp
+            .opendir(Path::new(dir))
+            .and_then(|mut handle| handle.statvfs())
+        {
+            ensure!(
+                size <= space.f_bavail.saturating_mul(space.f_frsize),
+                "Not enough free space to extract the archive"
+            );
+        }
+        let directory_modes: HashMap<_, _> = entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Folder)
+            .map(|entry| (entry.parts.as_slice(), entry.mode | 0o700))
+            .collect();
         let stage = tree_remote(dir, &format!(".arcnix-{}", new_id()));
         sftp.mkdir(Path::new(&stage), 0o700)
             .context("Cannot create staging folder")?;
@@ -177,7 +201,15 @@ impl RemoteSession {
         let candidate = tree_remote(&stage, "candidate");
         let result = (|| {
             if !matches!(layout, Layout::Single { file: true, .. }) {
-                sftp.mkdir(Path::new(&candidate), 0o755)?;
+                let mode = if matches!(layout, Layout::Single { .. }) {
+                    directory_modes
+                        .get(&entries[0].parts[..1])
+                        .copied()
+                        .unwrap_or(0o755)
+                } else {
+                    0o755
+                };
+                sftp.mkdir(Path::new(&candidate), mode as i32)?;
                 created.push((candidate.clone(), true));
             }
             for entry in &entries {
@@ -196,7 +228,12 @@ impl RemoteSession {
                         break;
                     }
                     if folders.insert(path.clone()) {
-                        sftp.mkdir(Path::new(&path), 0o755)?;
+                        let end = entry.parts.len() - relative.len() + depth + 1;
+                        let mode = directory_modes
+                            .get(&entry.parts[..end])
+                            .copied()
+                            .unwrap_or(0o755);
+                        sftp.mkdir(Path::new(&path), mode as i32)?;
                         created.push((path.clone(), true));
                     }
                 }
@@ -205,17 +242,29 @@ impl RemoteSession {
                         .open_mode(
                             Path::new(&path),
                             OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE,
-                            if entry.mode & 0o111 != 0 {
-                                0o755
-                            } else {
-                                0o644
-                            },
+                            entry.mode as i32,
                             OpenType::File,
                         )
                         .context("Cannot create extracted file")?;
                     created.push((path.clone(), false));
                     let mut input = zip.by_index(entry.index)?;
-                    let copied = io::copy(&mut (&mut input).take(entry.size + 1), &mut output)?;
+                    let mut copied = 0u64;
+                    let mut block = [0u8; 32768];
+                    loop {
+                        check()?;
+                        let n = input.read(&mut block)?;
+                        if n == 0 {
+                            break;
+                        }
+                        copied = copied
+                            .checked_add(n as u64)
+                            .context("Archive is too large")?;
+                        ensure!(
+                            copied <= entry.size,
+                            "Archive entry exceeds its declared size"
+                        );
+                        output.write_all(&block[..n])?;
+                    }
                     ensure!(
                         copied == entry.size,
                         "Archive entry size does not match: {:?}",
