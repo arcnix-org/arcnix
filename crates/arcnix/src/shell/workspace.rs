@@ -607,6 +607,14 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                                 {
                                                     "等待文件冲突处理".into()
                                                 }
+                                                TransferStatus::Running
+                                                    if let Some(attempt) =
+                                                        transfer_details::reconnecting(
+                                                            s, &j.id,
+                                                        ) =>
+                                                {
+                                                    transfer_details::reconnecting_label(attempt)
+                                                }
                                                 TransferStatus::Running if j.total_bytes == 0 => {
                                                     "正在准备传输…".into()
                                                 }
@@ -704,8 +712,13 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                 .on_press(move || {
                                     cancel.state.revise(|s| {
                                         let id = job.get().id;
+                                        // The user's cancel discards resume partials;
+                                        // Release makes `discard` visible with `cancel`.
+                                        if let Some(discard) = s.transfer_discards.get(&id) {
+                                            discard.store(true, Ordering::Relaxed);
+                                        }
                                         if let Some(token) = s.transfer_cancel(&id) {
-                                            token.store(true, Ordering::Relaxed);
+                                            token.store(true, Ordering::Release);
                                         }
                                         if let Some(j) = s.jobs.iter_mut().find(|j| j.id == id)
                                             && j.status == TransferStatus::Queued

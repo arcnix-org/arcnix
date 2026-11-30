@@ -36,6 +36,18 @@ pub(crate) fn stream_error(session: &ssh2::Session, error: std::io::Error) -> an
     recover_stream_error(error, last_error)
 }
 
+/// Like `stream_error`, but keeps the `std::io::Error` type for stream adapters.
+/// A recovered transport code is carried inside so `is_connection_error` finds it.
+pub(crate) fn stream_io_error(session: &ssh2::Session, error: std::io::Error) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::Other
+        && let Some(last_error) = ssh2::Error::last_session_error(session)
+        && ssh_connection_error(&last_error)
+    {
+        return std::io::Error::other(last_error);
+    }
+    error
+}
+
 fn recover_stream_error(error: std::io::Error, last_error: Option<ssh2::Error>) -> anyhow::Error {
     if error.kind() == std::io::ErrorKind::Other
         && let Some(last_error) = last_error

@@ -75,6 +75,13 @@ pub trait FileTransfers {
         progress: &mut dyn FnMut(u64, u64, u64),
         on_conflict: &mut dyn FnMut(&TransferConflict) -> Result<ConflictAction>,
     ) -> Result<TransferSummary>;
+
+    /// Removes the partial a cancelled `copy_planned_file` kept for resuming.
+    fn discard_planned_partial(
+        &self,
+        direction: TransferDirection,
+        file: &PlannedFile,
+    ) -> Result<()>;
 }
 
 impl FileRenamer for ClientFiles {
@@ -174,10 +181,13 @@ impl FileTransfers for RemoteSession {
         remote: &str,
         cancel: &AtomicBool,
     ) -> Result<TransferPlan> {
-        match direction {
+        let plan = match direction {
             TransferDirection::Upload => self.prepare_upload(local, remote, cancel),
             TransferDirection::Download => self.prepare_download(remote, local, cancel),
-        }
+        }?;
+        // Once per transfer, before any worker opens a partial.
+        self.sweep_stale_partials(direction, &plan, cancel);
+        Ok(plan)
     }
 
     fn copy_planned_file(
@@ -189,6 +199,14 @@ impl FileTransfers for RemoteSession {
         on_conflict: &mut dyn FnMut(&TransferConflict) -> Result<ConflictAction>,
     ) -> Result<TransferSummary> {
         self.transfer_planned_file(direction, file, cancel, progress, on_conflict)
+    }
+
+    fn discard_planned_partial(
+        &self,
+        direction: TransferDirection,
+        file: &PlannedFile,
+    ) -> Result<()> {
+        self.discard_partial(direction, file)
     }
 }
 
