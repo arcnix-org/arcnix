@@ -2,9 +2,9 @@
 //!
 //! WKWebView on macOS 13 stays on WebKit 16 even when a newer Safari is
 //! installed. That WebKit has no `@scope` (it arrived with Safari 17.4) and
-//! drops such blocks entirely. Prefixing every selector with a
-//! zero-specificity `:where(root)` ancestor gives the same result as
-//! `@scope (root)` for selectors that don't name the root itself.
+//! drops such blocks entirely. Sapid's structural selectors target descendants
+//! of the settings field. A `:where(root)` ancestor confines those selectors
+//! without increasing their specificity.
 
 /// At-rules whose blocks hold style rules. Others, such as `@keyframes` or
 /// `@font-face`, are copied unchanged.
@@ -54,14 +54,9 @@ fn rules(mut css: &str, root: &str, out: &mut String) {
                 if index > 0 {
                     out.push(',');
                 }
-                let selector = selector.trim();
-                if selector.contains(":scope") {
-                    out.push_str(&selector.replace(":scope", root));
-                } else {
-                    out.push_str(root);
-                    out.push(' ');
-                    out.push_str(selector);
-                }
+                out.push_str(root);
+                out.push(' ');
+                out.push_str(selector.trim());
             }
             out.push('{');
             out.push_str(body);
@@ -89,6 +84,7 @@ fn find_top(css: &str, stop: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
+            b'\\' => i += 1,
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 i = css[i + 2..]
                     .find("*/")
@@ -176,10 +172,10 @@ mod tests {
     }
 
     #[test]
-    fn replaces_explicit_scope_references() {
+    fn preserves_scope_text_in_attributes_and_escaped_delimiters() {
         assert_eq!(
-            scope(":scope > .x{top:0}", ROOT),
-            ":where(.a, .b) > .x{top:0}"
+            scope(r#"[title=":scope"], .x\,y, .z\{w{top:0}"#, ROOT),
+            r#":where(.a, .b) [title=":scope"],:where(.a, .b) .x\,y,:where(.a, .b) .z\{w{top:0}"#
         );
     }
 
