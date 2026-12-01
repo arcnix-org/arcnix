@@ -36,23 +36,23 @@ fn sudo_sh(script: &str) -> Result<Report> {
     firewall::parse(&String::from_utf8(output.stdout)?)
 }
 
+/// Puts UFW back to its installed state, off. `ufw reset` names its backups
+/// to the second and refuses to overwrite one, so earlier backups go first.
 fn reset() -> Result<()> {
-    // `ufw reset` names its backups to the second and refuses to overwrite
-    // one, so a second reset in the same second waits and tries again.
-    for attempt in 0..3 {
-        let output = Command::new("sudo")
-            .args(["-n", "ufw", "--force", "reset"])
-            .output()?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let error = String::from_utf8_lossy(&output.stderr).into_owned();
-        ensure!(
-            attempt < 2 && error.contains("already exists"),
-            "ufw reset failed: {error}"
-        );
-        std::thread::sleep(Duration::from_millis(1100));
-    }
+    let output = Command::new("sudo")
+        .args([
+            "-n",
+            "sh",
+            "-c",
+            "set -e\nufw --force disable >/dev/null\nrm -f /etc/ufw/*.rules.20* /etc/ufw/*.conf.20* /etc/default/ufw.20*\nufw --force reset >/dev/null\nufw --force disable >/dev/null\nufw status | head -n 1",
+        ])
+        .output()?;
+    let status = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success() && status.trim() == "Status: inactive",
+        "ufw reset failed: {status} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }
 
