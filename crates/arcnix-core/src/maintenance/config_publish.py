@@ -113,9 +113,9 @@ def copy_metadata(source, destination):
         os.setxattr(destination,name,value,follow_symlinks=False)
     require(stat.S_IMODE(destination.stat().st_mode) == stat.S_IMODE(before.st_mode), 'Cannot preserve file permissions')
 
-def run_tool(argv, logfile, timeout=30):
+def run_tool(argv, logfile, timeout=30, pass_fds=()):
     # Drain all output, but retain only a bounded private diagnostic log.
-    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=pass_fds)
     deadline = time.monotonic() + timeout
     retained = 0
     selector = selectors.DefaultSelector(); selector.register(process.stdout, selectors.EVENT_READ)
@@ -182,9 +182,9 @@ def check_included(tool, path, candidate, record):
         validation_tool(argv, record)
     finally: shutil.rmtree(work, ignore_errors=True)
 
-def validation_tool(argv, record):
+def validation_tool(argv, record, pass_fds=()):
     global FAILED_LOG
-    if not run_tool(argv, record / 'validation.log'):
+    if not run_tool(argv, record / 'validation.log', pass_fds=pass_fds):
         FAILED_LOG = record / 'validation.log'
         raise RuntimeError('Candidate validation failed; inspect the private server validation log')
 
@@ -330,12 +330,18 @@ def check_container(spec, candidate, record):
         validation_tool(argv, record)
     finally: shutil.rmtree(work, ignore_errors=True)
 
-def validate(spec, candidate, record):
+def validate_candidate(spec, path, data, record):
+    with tempfile.NamedTemporaryFile(prefix='.arcnix-config-', dir=path.parent) as stream:
+        stream.write(data)
+        stream.flush()
+        validate(spec, pathlib.Path(stream.name), record, stream.fileno())
+
+def validate(spec, candidate, record, candidate_fd):
     if spec['kind'] in ('Nginx', 'Caddy') and spec.get('container'):
         check_container(spec, candidate, record)
         return
     if spec['kind'] == 'Caddy':
-        validation_tool([sys.executable, '-I', '-c', CADDY_VALIDATOR, spec['service'], str(candidate), 'candidate'], record)
+        validation_tool([sys.executable, '-I', '-c', CADDY_VALIDATOR, spec['service'], str(candidate), str(candidate_fd)], record, pass_fds=(candidate_fd,))
         return
     if spec['kind'] == 'Nginx':
         tool = shutil.which('nginx') or '/usr/sbin/nginx'
@@ -514,7 +520,7 @@ def preview(identifier, staging, request_sha):
     registry=registry_lock()
     try: fd=lock(path)
     except BaseException: os.close(registry); raise
-    record = ROOT / identifier; candidate = None
+    record = ROOT / identifier
     create = request.get('create') is True
     try:
         require(not (create and request['restore_from']), 'Invalid configuration settings')
@@ -562,8 +568,7 @@ def preview(identifier, staging, request_sha):
             os.chown(record/'candidate',folder.st_uid,folder.st_gid); os.chmod(record/'candidate',0o644)
         else: copy_metadata(metadata_source,record/'candidate')
         with (record/'candidate').open('rb') as stream: os.fsync(stream.fileno())
-        candidate = candidate_file(path,desired)
-        validate(spec,candidate,record)
+        validate_candidate(spec, path, desired, record)
         check_before(path,before)
         manifest = {'version':1,'request':request,'request_sha256':request_sha,'before':before,'candidate_sha256':digest(desired),'phase':'prepared','events':[]}
         # This is the only response containing configuration text. The client
@@ -579,7 +584,6 @@ def preview(identifier, staging, request_sha):
         try: upload.rmdir()
         except OSError: pass
     finally:
-        if candidate is not None: candidate.unlink(missing_ok=True)
         os.close(fd)
         os.close(registry)
 
@@ -632,9 +636,7 @@ def execute(identifier, request_sha):
         desired = (record / 'candidate').read_bytes()
         require(digest(desired) == manifest['candidate_sha256'], 'Frozen candidate hash mismatch')
         if not manifest['before'].get('missing'): require(digest((record / 'original').read_bytes()) == manifest['before']['sha256'], 'Original backup hash mismatch')
-        candidate = candidate_file(path,desired)
-        try: validate(spec,candidate,record)
-        finally: candidate.unlink(missing_ok=True)
+        validate_candidate(spec, path, desired, record)
         save(record,manifest,'validated')
         check_before(path,manifest['before'])
         save(record,manifest,'publishing')

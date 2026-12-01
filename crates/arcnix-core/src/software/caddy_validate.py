@@ -67,7 +67,7 @@ def unit_environment(unit):
     groups.update(group_id(group) for group in props.get('SupplementaryGroups', '').split())
     return found, account.pw_uid, gid, sorted(groups)
 
-def validate(unit, config, candidate):
+def validate(unit, config, candidate_fd):
     # Validate as a Caddyfile next to the live file, so relative imports
     # resolve as they do for it, with the service's environment. A throwaway
     # home keeps root's validation from creating storage that the caddy user
@@ -77,9 +77,9 @@ def validate(unit, config, candidate):
         variables, uid, gid, groups = unit_environment(unit)
         os.chown(home, uid, gid)
         # Both paths are disposable. Only the Caddy account needs to read the candidate.
-        if candidate:
-            os.chown(config, uid, gid, follow_symlinks=False)
-            os.chmod(config, 0o400)
+        if candidate_fd is not None:
+            os.fchmod(candidate_fd, 0o400)
+            os.fchown(candidate_fd, uid, gid)
         variables.update({'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin',
                           'HOME': home, 'XDG_DATA_HOME': home, 'XDG_CONFIG_HOME': home})
         argv = [caddy_tool(), 'validate', '--adapter', 'caddyfile', '--config', config]
@@ -92,4 +92,4 @@ def validate(unit, config, candidate):
 
 
 if __name__ == '__main__':
-    validate(sys.argv[1], sys.argv[2], sys.argv[3:] == ['candidate'])
+    validate(sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else None)
