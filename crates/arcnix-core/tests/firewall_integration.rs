@@ -37,14 +37,22 @@ fn sudo_sh(script: &str) -> Result<Report> {
 }
 
 fn reset() -> Result<()> {
-    let output = Command::new("sudo")
-        .args(["-n", "ufw", "--force", "reset"])
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "ufw reset failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // `ufw reset` names its backups to the second and refuses to overwrite
+    // one, so a second reset in the same second waits and tries again.
+    for attempt in 0..3 {
+        let output = Command::new("sudo")
+            .args(["-n", "ufw", "--force", "reset"])
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        ensure!(
+            attempt < 2 && error.contains("already exists"),
+            "ufw reset failed: {error}"
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+    }
     Ok(())
 }
 
