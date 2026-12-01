@@ -98,9 +98,14 @@ jobs:
           sudo mkdir -p /run/sshd
           sudo /usr/sbin/sshd -f /dev/null -p 22222 -o ListenAddress=10.203.0.1 \
             -o AllowUsers=arcnix-fw -o PasswordAuthentication=yes -o PidFile=/run/arcnix-fw-sshd.pid
-          sudo ip netns exec arcnixfw sudo -n -u "$USER" \
-            --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST \
-            "$binary" --ignored --test-threads=1 --nocapture
+          # Both sudos reset the environment unless told to keep these.
+          sudo --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST ip netns exec arcnixfw \
+            sudo -n -u "$USER" --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST \
+            "$binary" --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/firewall.log"
+          if grep -q 'not set' "$RUNNER_TEMP/firewall.log"; then
+            echo "The firewall SSH checks were skipped" >&2
+            exit 1
+          fi
       - run: cargo doc -p arcnix-core --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings

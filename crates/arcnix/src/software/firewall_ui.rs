@@ -155,6 +155,15 @@ fn connection(s: &State) -> String {
         .unwrap_or_default()
 }
 
+/// "5 min" or "3 h", for the rollback notice.
+fn elapsed(seconds: u64) -> String {
+    if seconds < 3600 {
+        format!("{} min", (seconds / 60).max(1))
+    } else {
+        format!("{} h", seconds / 3600)
+    }
+}
+
 fn policy_name(policy: Option<Policy>) -> String {
     i18n::translate(match policy {
         Some(Policy::Allow) => "allow",
@@ -584,11 +593,12 @@ fn notices(ui: Ui) -> impl Widget {
         }),
         notice(state, "nginx-info", |s| {
             current(s)
-                .filter(|f| f.rolled_back.is_some())
-                .map(|_| {
-                    i18n::translate(
-                        "An earlier change was never confirmed by a new SSH connection, so its timer put the previous rules back.",
-                    )
+                .and_then(|f| f.rolled_back)
+                .map(|ago| {
+                    i18n::translate(&format!(
+                        "{} ago, a change was never confirmed by a new SSH connection, so its timer put the previous rules back.",
+                        elapsed(ago)
+                    ))
                 })
                 .unwrap_or_default()
         }),

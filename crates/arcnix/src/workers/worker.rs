@@ -1248,17 +1248,49 @@ pub(crate) fn start_with_limiter(
                 action => action,
             };
             if let Action::ServerApps(action) = action {
-                let fresh = if action.needs_fresh() {
-                    connection().map(|(profile, (fingerprint, secret))| {
-                        crate::server_apps_worker::Fresh {
-                            profile: profile.clone(),
-                            fingerprint: fingerprint.clone(),
-                            secret: secret.clone(),
+                use crate::server_apps_worker::Action as AppAction;
+                let action = match action {
+                    AppAction::Firewall {
+                        change: Some(change),
+                        sudo,
+                        cancel,
+                    } => {
+                        match connection() {
+                            Some((profile, (fingerprint, secret))) => {
+                                let profile = profile.clone();
+                                let fingerprint = fingerprint.clone();
+                                let secret = secret.clone();
+                                let events = events.clone();
+                                thread::spawn(move || {
+                                    let result = crate::server_apps_worker::firewall_change(
+                                        &profile,
+                                        &fingerprint,
+                                        &secret,
+                                        &change,
+                                        &sudo,
+                                        &cancel,
+                                    );
+                                    let _ = events.send_blocking(Response {
+                                        epoch,
+                                        serial,
+                                        update: Update::ServerApps(Box::new(
+                                            result.map_err(|e| format!("{e:#}")),
+                                        )),
+                                    });
+                                });
+                            }
+                            None => send(Update::ServerApps(Box::new(Err(
+                                "Connect a server first".into(),
+                            )))),
                         }
-                    })
-                } else {
-                    None
+                        continue;
+                    }
+                    action => action,
                 };
+                let timeout_seconds = active_profile
+                    .as_ref()
+                    .map(|profile| profile.connection.unwrap_or_default().timeout_seconds)
+                    .unwrap_or_default();
                 let outcome = (|| {
                     anyhow::ensure!(
                         epoch == generation.load(Ordering::Acquire) && epoch == active_epoch,
@@ -1267,7 +1299,17 @@ pub(crate) fn start_with_limiter(
                     let remote = session
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
-                    crate::server_apps_worker::handle(remote, action, fresh.as_ref())
+                    match action {
+                        AppAction::Firewall { sudo, cancel, .. } => {
+                            crate::server_apps_worker::firewall_read(
+                                remote,
+                                &sudo,
+                                timeout_seconds,
+                                &cancel,
+                            )
+                        }
+                        action => crate::server_apps_worker::handle(remote, action),
+                    }
                 })();
                 if let Err(error) = &outcome
                     && arcnix_core::transport_error::is_connection_error(error)

@@ -2408,8 +2408,8 @@ mod tests {
         let pump = || -> anyhow::Result<()> {
             while let Ok(req) = rx.try_recv() {
                 if let Action::ServerApps(action) = req.action {
-                    let res = server_apps_worker::handle(&session, action, None)
-                        .map_err(|e| format!("{e:#}"));
+                    let res =
+                        server_apps_worker::handle(&session, action).map_err(|e| format!("{e:#}"));
                     let unhandled = event(&ui, req.serial, res);
                     assert!(unhandled.is_none(), "Redis UI must handle its own replies");
                     renderer

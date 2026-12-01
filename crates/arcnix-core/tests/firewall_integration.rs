@@ -156,6 +156,10 @@ fn changes_ufw_behind_a_restore_timer() -> Result<()> {
         "{rules:?}"
     );
     confirm("00000000000000a1")?;
+    // A rollback after a confirmation whose answer was lost keeps the change.
+    let late = sudo_sh(&firewall::rollback_script("00000000000000a1")?)?;
+    ensure!(late.confirmed == Some(true), "{late:?}");
+    ensure!(late.firewall.rules.len() == 2, "{late:?}");
 
     let report = apply(&Change::Enable, "00000000000000a2")?;
     ensure!(report.firewall.active, "{report:?}");
@@ -345,7 +349,7 @@ fn changes_over_ssh_and_rolls_back_a_lockout() -> Result<()> {
         reading.access == Access::Granted && reading.systemd,
         "{reading:?}"
     );
-    ensure!(reading.window == 60, "{reading:?}");
+    ensure!(reading.window == 120, "{reading:?}");
     let endpoint = reading
         .endpoint
         .ok_or_else(|| anyhow::anyhow!("no SSH endpoint"))?;

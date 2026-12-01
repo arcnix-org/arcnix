@@ -3821,7 +3821,7 @@ UFW 需要 root。此账户不是 root，服务器上也没有 sudo。	UFW needs
 UFW 无响应：{}	UFW isn't answering: {}
 更改需要服务器上的 systemd 来运行撤销定时器，以便撤销 Arcnix 无法确认的更改。规则以只读方式显示。	Changes need systemd on the server, which runs the timer that undoes a change Arcnix can't confirm. The rules are shown read-only.
 之前的一项更改仍在等待确认，定时器到期时将被撤销。请稍后刷新。	An earlier change is still waiting for its confirmation and will be undone when its timer runs. Refresh in a minute.
-之前的一项更改未被新的 SSH 连接确认，定时器已恢复之前的规则。	An earlier change was never confirmed by a new SSH connection, so its timer put the previous rules back.
+{} 前，一项更改未被新的 SSH 连接确认，定时器已恢复之前的规则。	{} ago, a change was never confirmed by a new SSH connection, so its timer put the previous rules back.
 Docker 发布了 {}。Docker 自己的规则会在 UFW 之前放行这些端口的流量，因此 UFW 不会过滤它们。	Docker publishes {}. Docker's own rules let traffic to these ports through before UFW sees it, so UFW doesn't filter them.
 UFW 已停用。这些规则会在启用后生效。	UFW is off. These rules apply once it is turned on.
 正在应用更改，然后通过新的 SSH 连接确认…	Applying the change, then confirming it through a new SSH connection…
@@ -3860,3 +3860,6 @@ UFW 未列出新规则	UFW didn't list the new rule
 UFW 保留了该规则：{}	UFW kept the rule: {}
 防火墙响应无效	Invalid firewall response
 防火墙响应不完整	Incomplete firewall response
+{error}。服务器的定时器会在 {} 秒内恢复之前的规则。	{error}. The server's timer restores the previous rules within {} seconds.
+更改后 Arcnix 无法打开新的 SSH 连接（{}）。服务器的定时器会在 {} 秒内恢复之前的规则。	Arcnix couldn't open a new SSH connection after the change ({}). The server's timer restores the previous rules within {} seconds.
+新的 SSH 连接无法确认更改（{}）。服务器的定时器会在 {} 秒内恢复之前的规则。	The new SSH connection couldn't confirm the change ({}). The server's timer restores the previous rules within {} seconds.

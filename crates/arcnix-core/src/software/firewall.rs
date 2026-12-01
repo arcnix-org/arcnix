@@ -51,10 +51,15 @@ const FILES: [(&str, &str); 8] = [
 
 const PROBE: &str = "# arcnix:firewall:probe\nexport LC_ALL=C\nprintf 'ARCNIX_UID\\t%s\\n' \"$(id -u)\"\nprintf 'ARCNIX_SSH\\t%s\\n' \"${SSH_CONNECTION:-}\"\nif command -v sudo >/dev/null 2>&1; then printf 'ARCNIX_SUDO\\t1\\n'; else printf 'ARCNIX_SUDO\\t0\\n'; fi\nif command -v systemd-run >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && test -d /run/systemd/system; then printf 'ARCNIX_SYSTEMD\\t1\\n'; else printf 'ARCNIX_SYSTEMD\\t0\\n'; fi\nexit 0";
 
-/// How long the restore timer waits for the new connection: long enough for
-/// a full connection attempt with the server's timeout, at least a minute.
+/// How long the restore timer waits: the timer starts before the change is
+/// applied, so this covers applying it (a few seconds, `ufw` may take up to
+/// 60), the reading after it, and a full connection attempt with the
+/// server's timeout. At least two minutes.
 pub fn window(timeout_seconds: u32) -> u32 {
-    timeout_seconds.saturating_mul(2).saturating_add(30).max(60)
+    timeout_seconds
+        .saturating_mul(2)
+        .saturating_add(90)
+        .max(120)
 }
 
 /// The SSH connection Arcnix uses, from `SSH_CONNECTION`.
@@ -82,7 +87,7 @@ impl Policy {
     }
     /// The values UFW writes to `/etc/default/ufw`.
     fn from_setting(value: &str) -> Option<Self> {
-        match value {
+        match value.to_ascii_uppercase().as_str() {
             "ACCEPT" => Some(Self::Allow),
             "DROP" => Some(Self::Deny),
             "REJECT" => Some(Self::Reject),
@@ -203,8 +208,9 @@ pub struct Firewall {
     pub rules: Vec<Rule>,
     /// An earlier change is still waiting for its confirmation.
     pub waiting: bool,
-    /// When an unconfirmed change was last undone by its timer (Unix seconds).
-    pub rolled_back: Option<i64>,
+    /// Seconds since a change nobody confirmed was undone by its timer, when
+    /// that was within the last day.
+    pub rolled_back: Option<u64>,
     pub published: Vec<Published>,
 }
 
@@ -736,16 +742,24 @@ fn base_line() -> String {
 }
 
 /// The rule lines in the order `ufw delete NUMBER` counts them.
-const RULES_FUNCTION: &str = "rules() {\n  grep '^### tuple ### ' /etc/ufw/user.rules 2>/dev/null\n  if grep -Eq '^IPV6=\"?yes\"?$' /etc/default/ufw 2>/dev/null; then grep '^### tuple ### ' /etc/ufw/user6.rules 2>/dev/null; fi\n  true\n}\n";
+const RULES_FUNCTION: &str = "rules() {\n  grep '^### tuple ### ' /etc/ufw/user.rules 2>/dev/null\n  if grep -Eiq '^IPV6=\"?yes\"?[[:space:]]*$' /etc/default/ufw 2>/dev/null; then grep '^### tuple ### ' /etc/ufw/user6.rules 2>/dev/null; fi\n  true\n}\n";
 
 /// Refuses a change while another one is waiting, and removes saved files
 /// whose timer is gone (after a reboot). A folder younger than ten minutes
 /// without a timer may belong to a change that is still starting its timer.
-const PENDING_CHECK: &str = "for d in $(find \"$base\" -mindepth 1 -maxdepth 1 -type d -name '????????????????' 2>/dev/null); do\n  n=${d##*/}\n  if ! systemctl is-active --quiet \"$prefix$n.timer\" && [ -n \"$(find \"$d\" -maxdepth 0 -mmin +10 2>/dev/null)\" ]; then\n    rm -rf \"$d\" \"$base/$n.restore\"\n  else\n    failed='Another firewall change is still waiting for its confirmation. Try again in a minute.'\n  fi\ndone\n";
+const PENDING_CHECK: &str = "find \"$base\" -mindepth 1 -maxdepth 1 -type f -name '*.done' -mmin +60 -exec rm -f {} + 2>/dev/null\nfor d in $(find \"$base\" -mindepth 1 -maxdepth 1 -type d -name '????????????????' 2>/dev/null); do\n  n=${d##*/}\n  if ! systemctl is-active --quiet \"$prefix$n.timer\" && [ -n \"$(find \"$d\" -maxdepth 0 -mmin +10 2>/dev/null)\" ]; then\n    rm -rf \"$d\" \"$base/$n.restore\"\n  else\n    failed='Another firewall change is still waiting for its confirmation. Try again in a minute.'\n  fi\ndone\n";
 
-/// Prints the reading after the change result lines.
-fn report() -> String {
-    "printf 'ARCNIX_FIREWALL_V1\\n'\nif [ -n \"$failed\" ]; then printf 'ARCNIX_FAILED\\t%s\\n' \"$(printf '%s' \"$failed\" | tr '\\t\\r\\n' '   ' | head -c 2000)\"; fi\nif [ -n \"$restored\" ]; then printf 'ARCNIX_RESTORED\\n'; fi\nif [ -n \"$pending\" ]; then printf 'ARCNIX_PENDING\\t%s\\n' \"$pending\"; fi\nif [ -n \"$outcome\" ]; then printf '%s\\n' \"$outcome\"; fi\nif command -v ufw >/dev/null 2>&1; then\n  printf 'ARCNIX_VERSION\\t%s\\n' \"$(ufw version 2>/dev/null | head -n 1 | tr '\\t' ' ')\"\n  printf 'ARCNIX_STATUS\\t%s\\n' \"$(timeout -k 2 30 ufw status 2>&1 </dev/null | head -n 1 | tr '\\t' ' ')\"\n  for f in /etc/default/ufw /etc/ufw/ufw.conf; do\n    grep -E '^(IPV6|DEFAULT_INPUT_POLICY|DEFAULT_OUTPUT_POLICY|DEFAULT_FORWARD_POLICY|LOGLEVEL)=' \"$f\" 2>/dev/null | while IFS= read -r line; do printf 'ARCNIX_SETTING\\t%s\\n' \"$line\"; done\n  done\n  printf 'ARCNIX_RULES\\t4\\n'\n  grep '^### tuple ### ' /etc/ufw/user.rules 2>/dev/null\n  printf 'ARCNIX_RULES\\t6\\n'\n  grep '^### tuple ### ' /etc/ufw/user6.rules 2>/dev/null\nelse\n  printf 'ARCNIX_MISSING\\n'\nfi\nfor d in $(find \"$base\" -mindepth 1 -maxdepth 1 -type d -name '????????????????' 2>/dev/null); do\n  if systemctl is-active --quiet \"$prefix${d##*/}.timer\" 2>/dev/null; then printf 'ARCNIX_WAITING\\n'; break; fi\ndone\nif [ -f \"$base/rolled-back\" ]; then printf 'ARCNIX_ROLLED_BACK\\t%s\\n' \"$(head -c 32 \"$base/rolled-back\" | tr -cd 0-9)\"; fi\nprintf 'ARCNIX_DOCKER\\n'\nif command -v docker >/dev/null 2>&1; then timeout -k 2 15 docker ps --format '{{.Names}}\\t{{.Ports}}' 2>/dev/null </dev/null; fi\nprintf 'ARCNIX_END\\n'\n".into()
+/// Prints the reading after the change result lines. Docker's published
+/// ports are left out of changes, whose time counts against the restore window.
+fn report(docker: bool) -> String {
+    let mut report = String::from(
+        "printf 'ARCNIX_FIREWALL_V1\\n'\nif [ -n \"$failed\" ]; then printf 'ARCNIX_FAILED\\t%s\\n' \"$(printf '%s' \"$failed\" | tr '\\t\\r\\n' '   ' | head -c 2000)\"; fi\nif [ -n \"$restored\" ]; then printf 'ARCNIX_RESTORED\\n'; fi\nif [ -n \"$pending\" ]; then printf 'ARCNIX_PENDING\\t%s\\n' \"$pending\"; fi\nif [ -n \"$outcome\" ]; then printf '%s\\n' \"$outcome\"; fi\nif command -v ufw >/dev/null 2>&1; then\n  printf 'ARCNIX_VERSION\\t%s\\n' \"$(ufw version 2>/dev/null | head -n 1 | tr '\\t' ' ')\"\n  printf 'ARCNIX_STATUS\\t%s\\n' \"$(timeout -k 2 30 ufw status 2>&1 </dev/null | head -n 1 | tr '\\t' ' ')\"\n  for f in /etc/default/ufw /etc/ufw/ufw.conf; do\n    grep -E '^(IPV6|DEFAULT_INPUT_POLICY|DEFAULT_OUTPUT_POLICY|DEFAULT_FORWARD_POLICY|LOGLEVEL)=' \"$f\" 2>/dev/null | while IFS= read -r line; do printf 'ARCNIX_SETTING\\t%s\\n' \"$line\"; done\n  done\n  printf 'ARCNIX_RULES\\t4\\n'\n  grep '^### tuple ### ' /etc/ufw/user.rules 2>/dev/null\n  printf 'ARCNIX_RULES\\t6\\n'\n  grep '^### tuple ### ' /etc/ufw/user6.rules 2>/dev/null\nelse\n  printf 'ARCNIX_MISSING\\n'\nfi\nfor d in $(find \"$base\" -mindepth 1 -maxdepth 1 -type d -name '????????????????' 2>/dev/null); do\n  if systemctl is-active --quiet \"$prefix${d##*/}.timer\" 2>/dev/null; then printf 'ARCNIX_WAITING\\n'; break; fi\ndone\nif [ -f \"$base/rolled-back\" ]; then\n  t=$(head -c 32 \"$base/rolled-back\" | tr -cd 0-9)\n  if [ -n \"$t\" ]; then printf 'ARCNIX_ROLLED_BACK\\t%s\\n' \"$(( $(date +%s) - t ))\"; fi\nfi\nprintf 'ARCNIX_DOCKER\\n'\n",
+    );
+    if docker {
+        report.push_str("if command -v docker >/dev/null 2>&1; then timeout -k 2 15 docker ps --format '{{.Names}}\\t{{.Ports}}' 2>/dev/null </dev/null; fi\n");
+    }
+    report.push_str("printf 'ARCNIX_END\\n'\n");
+    report
 }
 
 /// The administrator script: an optional change under a restore timer of
@@ -769,7 +783,7 @@ pub fn script(change: Option<&Change>, window: u32, id: &str) -> Result<String> 
             apply = change.apply(),
         ));
     }
-    script.push_str(&report());
+    script.push_str(&report(change.is_none()));
     Ok(script)
 }
 
@@ -778,19 +792,20 @@ pub fn script(change: Option<&Change>, window: u32, id: &str) -> Result<String> 
 pub fn confirm_script(id: &str) -> Result<String> {
     validate_id(id)?;
     Ok(format!(
-        "{PRELUDE}{}{RULES_FUNCTION}id={id}\nunit=\"$prefix$id\"\nsystemctl stop \"$unit.timer\" >/dev/null 2>&1\nif mv \"$base/$id\" \"$base/$id.confirmed\" 2>/dev/null; then\n  rm -rf \"$base/$id.confirmed\" \"$base/$id.restore\" \"$base/rolled-back\"\n  outcome=ARCNIX_CONFIRMED\nelse\n  i=0\n  while [ -e \"$base/$id.restoring\" ] && [ \"$i\" -lt 60 ]; do sleep 1; i=$((i + 1)); done\n  outcome=ARCNIX_UNDONE\nfi\n{}",
+        "{PRELUDE}{}{RULES_FUNCTION}id={id}\nunit=\"$prefix$id\"\nsystemctl stop \"$unit.timer\" >/dev/null 2>&1\nif mv \"$base/$id\" \"$base/$id.confirmed\" 2>/dev/null; then\n  rm -rf \"$base/$id.confirmed\" \"$base/$id.restore\" \"$base/rolled-back\"\n  : > \"$base/$id.done\"\n  outcome=ARCNIX_CONFIRMED\nelif [ -e \"$base/$id.done\" ]; then\n  outcome=ARCNIX_CONFIRMED\nelse\n  i=0\n  while [ -e \"$base/$id.restoring\" ] && [ \"$i\" -lt 60 ]; do sleep 1; i=$((i + 1)); done\n  outcome=ARCNIX_UNDONE\nfi\n{}",
         base_line(),
-        report()
+        report(false)
     ))
 }
 
-/// Restores change `id` now, then reads.
+/// Restores change `id` now, then reads. A change whose confirmation already
+/// went through (its answer may have been lost) is reported as confirmed.
 pub fn rollback_script(id: &str) -> Result<String> {
     validate_id(id)?;
     Ok(format!(
-        "{PRELUDE}{}{RULES_FUNCTION}id={id}\nunit=\"$prefix$id\"\nsystemctl stop \"$unit.timer\" >/dev/null 2>&1\nif [ -f \"$base/$id.restore\" ]; then /bin/sh \"$base/$id.restore\" quiet >/dev/null 2>&1; fi\ni=0\nwhile [ -e \"$base/$id.restoring\" ] && [ \"$i\" -lt 60 ]; do sleep 1; i=$((i + 1)); done\noutcome=ARCNIX_UNDONE\n{}",
+        "{PRELUDE}{}{RULES_FUNCTION}id={id}\nunit=\"$prefix$id\"\nif [ -e \"$base/$id.done\" ]; then\n  outcome=ARCNIX_CONFIRMED\nelse\n  systemctl stop \"$unit.timer\" >/dev/null 2>&1\n  if [ -f \"$base/$id.restore\" ]; then /bin/sh \"$base/$id.restore\" quiet >/dev/null 2>&1; fi\n  i=0\n  while [ -e \"$base/$id.restoring\" ] && [ \"$i\" -lt 60 ]; do sleep 1; i=$((i + 1)); done\n  if [ -e \"$base/$id.done\" ]; then outcome=ARCNIX_CONFIRMED; else outcome=ARCNIX_UNDONE; fi\nfi\n{}",
         base_line(),
-        report()
+        report(false)
     ))
 }
 
@@ -966,7 +981,7 @@ pub fn parse(output: &str) -> Result<Report> {
         } else if line == "ARCNIX_WAITING" {
             firewall.waiting = true;
         } else if let Some(time) = line.strip_prefix("ARCNIX_ROLLED_BACK\t") {
-            firewall.rolled_back = time.parse().ok();
+            firewall.rolled_back = time.parse::<u64>().ok().filter(|ago| *ago < 86_400);
         } else if let Some(version) = line.strip_prefix("ARCNIX_VERSION\t") {
             firewall.version = version
                 .trim()
@@ -983,9 +998,9 @@ pub fn parse(output: &str) -> Result<Report> {
             let Some((key, value)) = setting.split_once('=') else {
                 continue;
             };
-            let value = value.trim().trim_matches('"');
+            let value = value.trim().trim_matches(['"', '\'']).trim();
             match key {
-                "IPV6" => firewall.ipv6 = value == "yes",
+                "IPV6" => firewall.ipv6 = value.eq_ignore_ascii_case("yes"),
                 "DEFAULT_INPUT_POLICY" => firewall.incoming = Policy::from_setting(value),
                 "DEFAULT_OUTPUT_POLICY" => firewall.outgoing = Policy::from_setting(value),
                 "DEFAULT_FORWARD_POLICY" => firewall.routed = Policy::from_setting(value),
@@ -1185,12 +1200,20 @@ pub fn change(
         cancel,
     )?
     .map_err(|access| anyhow::anyhow!(refusal(access)))?;
+    // From here on the change is live on the server: cancelling would only
+    // leave it to the timer, so the remaining steps always run.
+    let settled = AtomicBool::new(false);
+    let window = current.window;
     let finish = |report: Option<Report>, outcome: Outcome| {
         let mut result = current.clone();
         match report {
             Some(report) => fill(&mut result, report),
             // Unknown until the next reading.
             None => result.firewall = None,
+        }
+        // Changes don't read Docker; keep what the reading before found.
+        if let (Some(after), Some(before)) = (result.firewall.as_mut(), current.firewall.as_ref()) {
+            after.published = before.published.clone();
         }
         result.outcome = Some(outcome);
         result
@@ -1207,28 +1230,45 @@ pub fn change(
         applied.pending.as_deref() == Some(id.as_str()),
         "The firewall change didn't report its restore timer"
     );
-    // Undo now through the existing session; if that fails too, the timer
-    // still restores the rules.
-    let undo = |reason: String| -> Result<Reading> {
-        let report = execute(session, &probe, rollback_script(&id)?, sudo, cancel)
-            .ok()
-            .and_then(std::result::Result::ok);
-        Ok(finish(report, Outcome::RolledBack(reason)))
+    // Undo now through the existing session. `restored` says why and that
+    // the rules are back; `waiting` is for when that fails too and the timer
+    // is left to restore them.
+    let undo = |restored: String, waiting: String| -> Result<Reading> {
+        Ok(
+            match execute(session, &probe, rollback_script(&id)?, sudo, &settled) {
+                // The confirmation went through; only its answer was lost.
+                Ok(Ok(report)) if report.confirmed == Some(true) => {
+                    finish(Some(report), Outcome::Confirmed)
+                }
+                Ok(Ok(report)) => finish(Some(report), Outcome::RolledBack(restored)),
+                Ok(Err(_)) | Err(_) => finish(None, Outcome::RolledBack(waiting)),
+            },
+        )
     };
     let error_text = |error: anyhow::Error| administrator::redact_text(&format!("{error:#}"), sudo);
     if let Err(error) = change.verify(&applied.firewall) {
-        return undo(format!("{error}. The previous rules were restored."));
+        return undo(
+            format!("{error}. The previous rules were restored."),
+            format!(
+                "{error}. The server's timer restores the previous rules within {window} seconds."
+            ),
+        );
     }
     let fresh = match reconnect() {
         Ok(fresh) => fresh,
         Err(error) => {
-            return undo(format!(
-                "Arcnix couldn't open a new SSH connection after the change ({}), so the previous rules were restored.",
-                error_text(error)
-            ));
+            let error = error_text(error);
+            return undo(
+                format!(
+                    "Arcnix couldn't open a new SSH connection after the change ({error}), so the previous rules were restored."
+                ),
+                format!(
+                    "Arcnix couldn't open a new SSH connection after the change ({error}). The server's timer restores the previous rules within {window} seconds."
+                ),
+            );
         }
     };
-    let confirmed = execute(&fresh, &probe, confirm_script(&id)?, sudo, cancel);
+    let confirmed = execute(&fresh, &probe, confirm_script(&id)?, sudo, &settled);
     drop(fresh);
     let reason = match confirmed {
         Ok(Ok(report)) if report.confirmed == Some(true) => {
@@ -1245,9 +1285,14 @@ pub fn change(
         Ok(Err(access)) => refusal(access),
         Err(error) => error_text(error),
     };
-    undo(format!(
-        "The new SSH connection couldn't confirm the change ({reason}), so the previous rules were restored."
-    ))
+    undo(
+        format!(
+            "The new SSH connection couldn't confirm the change ({reason}), so the previous rules were restored."
+        ),
+        format!(
+            "The new SSH connection couldn't confirm the change ({reason}). The server's timer restores the previous rules within {window} seconds."
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1271,7 +1316,7 @@ ARCNIX_RULES\t4
 ### tuple ### something new
 ARCNIX_RULES\t6
 ### tuple ### allow tcp 22 ::/0 any ::/0 in
-ARCNIX_ROLLED_BACK\t1764500000
+ARCNIX_ROLLED_BACK\t3600
 ARCNIX_DOCKER
 web\t0.0.0.0:8080->80/tcp, [::]:8080->80/tcp
 db\t127.0.0.1:5432->5432/tcp
@@ -1311,7 +1356,7 @@ ARCNIX_END
         assert_eq!(f.outgoing, Some(Policy::Allow));
         assert_eq!(f.routed, Some(Policy::Deny));
         assert_eq!(f.logging, "low");
-        assert_eq!(f.rolled_back, Some(1_764_500_000));
+        assert_eq!(f.rolled_back, Some(3600));
         assert_eq!(f.rules.len(), 7);
         assert_eq!(
             f.rules.iter().map(|r| r.number).collect::<Vec<_>>(),
@@ -1603,8 +1648,41 @@ ARCNIX_END
                 .contains("mv \"$base/$id\" \"$base/$id.confirmed\"")
         );
         assert!(rollback_script("nope").is_err());
-        assert_eq!(window(15), 60);
-        assert_eq!(window(60), 150);
+        assert_eq!(window(15), 120);
+        assert_eq!(window(60), 210);
+    }
+
+    #[test]
+    fn reads_settings_the_way_ufw_does() {
+        let output = OUTPUT
+            .replace("IPV6=yes", "IPV6=\"YES\" ")
+            .replace("DEFAULT_INPUT_POLICY=\"DROP\"", "DEFAULT_INPUT_POLICY=drop")
+            .replace("ROLLED_BACK\t3600", "ROLLED_BACK\t90000");
+        let f = parse(&output).unwrap().firewall;
+        assert!(f.ipv6 && f.rules.iter().any(|r| r.v6));
+        assert_eq!(f.incoming, Some(Policy::Deny));
+        // A rollback more than a day ago is no longer news.
+        assert_eq!(f.rolled_back, None);
+        let f = parse(&OUTPUT.replace("ROLLED_BACK\t3600", "ROLLED_BACK\t-5"))
+            .unwrap()
+            .firewall;
+        assert_eq!(f.rolled_back, None);
+    }
+
+    #[test]
+    fn changes_skip_docker_and_remember_confirmations() {
+        let id = "0123456789abcdef";
+        assert!(script(None, 60, "").unwrap().contains("docker ps"));
+        let change = script(Some(&Change::Enable), 120, id).unwrap();
+        assert!(!change.contains("docker ps") && change.contains("ARCNIX_DOCKER"));
+        let confirm = confirm_script(id).unwrap();
+        assert!(!confirm.contains("docker ps"));
+        assert!(confirm.contains(": > \"$base/$id.done\""));
+        // A rollback after a lost confirmation answer reports the confirmation.
+        let rollback = rollback_script(id).unwrap();
+        let done = rollback.find("if [ -e \"$base/$id.done\" ]").unwrap();
+        assert!(done < rollback.find("systemctl stop").unwrap());
+        assert!(change.contains("-name '*.done' -mmin +60"));
     }
 
     #[test]

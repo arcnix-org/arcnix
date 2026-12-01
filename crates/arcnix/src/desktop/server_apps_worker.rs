@@ -158,61 +158,52 @@ pub enum Reply {
     RedisWritten,
     Firewall(arcnix_core::firewall::Reading),
 }
-/// What a new SSH connection to the same server needs, for changes confirmed
-/// through a fresh handshake.
-pub struct Fresh {
-    pub profile: arcnix_core::ServerProfile,
-    pub fingerprint: String,
-    pub secret: zeroize::Zeroizing<String>,
-}
-
-impl Fresh {
-    fn open(&self) -> anyhow::Result<RemoteSession> {
-        arcnix_core::remote::PendingConnection::open_for_known_host(
-            &self.profile,
-            &self.fingerprint,
-        )?
-        .authenticate(&self.secret, &self.fingerprint)
-    }
-
-    fn timeout_seconds(&self) -> u32 {
-        self.profile.connection.unwrap_or_default().timeout_seconds
-    }
-}
-
-impl Action {
-    /// Whether [`handle`] needs a [`Fresh`] for this action.
-    pub fn needs_fresh(&self) -> bool {
-        matches!(self, Self::Firewall { .. })
-    }
-}
-
-pub fn handle(
-    session: &RemoteSession,
-    action: Action,
-    fresh: Option<&Fresh>,
+/// Applies a firewall change on a thread of its own. It opens its own SSH
+/// connection to read and apply, and opens another one, a fresh handshake,
+/// to confirm, so the worker's session is never held for the minutes a slow
+/// confirmation or rollback can take.
+pub fn firewall_change(
+    profile: &arcnix_core::ServerProfile,
+    fingerprint: &str,
+    secret: &str,
+    change: &arcnix_core::firewall::Change,
+    sudo: &str,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<Reply> {
+    let open = || {
+        arcnix_core::remote::PendingConnection::open_for_known_host(profile, fingerprint)?
+            .authenticate(secret, fingerprint)
+    };
+    let session = open()?;
+    Ok(Reply::Firewall(arcnix_core::firewall::change(
+        &session,
+        change,
+        Some(sudo).filter(|password| !password.is_empty()),
+        profile.connection.unwrap_or_default().timeout_seconds,
+        cancel,
+        &open,
+    )?))
+}
+
+/// Reads UFW; the server's connection timeout sets the restore window shown.
+pub fn firewall_read(
+    session: &RemoteSession,
+    sudo: &str,
+    timeout_seconds: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<Reply> {
+    Ok(Reply::Firewall(arcnix_core::firewall::read(
+        session,
+        Some(sudo).filter(|password| !password.is_empty()),
+        timeout_seconds,
+        cancel,
+    )?))
+}
+
+pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> {
     Ok(match action {
-        Action::Firewall {
-            change,
-            sudo,
-            cancel,
-        } => {
-            let fresh = fresh.ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
-            let sudo = Some(sudo.as_str()).filter(|password| !password.is_empty());
-            let timeout = fresh.timeout_seconds();
-            Reply::Firewall(match change {
-                None => arcnix_core::firewall::read(session, sudo, timeout, &cancel)?,
-                Some(change) => arcnix_core::firewall::change(
-                    session,
-                    &change,
-                    sudo,
-                    timeout,
-                    &cancel,
-                    &|| fresh.open(),
-                )?,
-            })
-        }
+        // The worker runs these itself: they need the connection details.
+        Action::Firewall { .. } => anyhow::bail!("Connect a server first"),
         Action::SystemPower(action) => {
             session.system_power(action)?;
             Reply::Operated
