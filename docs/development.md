@@ -586,6 +586,24 @@ One administrator script reads `fail2ban-client --version`, `status`, and for ea
 
 The window marks the client's own address when a jail bans it and offers to unban it in every such jail; banning that address is refused. When Docker publishes ports on non-loopback addresses, the window explains that traffic to them passes Docker's own chains, which Fail2ban's default actions don't cover. Up to 200 banned addresses per jail are listed; the filter narrows longer lists. Configuration editing is out of scope. The Linux CI job installs Fail2ban with a polling jail and runs `fail2ban_integration` against it.
 
+## Scheduled jobs
+
+The Scheduled jobs app shows what the server itself schedules; Arcnix has no scheduler of its own, and the app writes nothing. App detection adds `schedule` when the server has `crontab` or `systemctl`. As with Nginx, it is not placed on the desktop by default.
+
+Reading (`scheduled_jobs.rs`) runs one shell script as the SSH account:
+- The server's clock: Unix time, its wall clock, the UTC offset, and the zone name (`timedatectl`, `/etc/localtime` or `/etc/timezone`).
+- The cron implementation: systemd-cron (its crontab generator), cronie (`crond`) or Debian cron (`cron`), the state of `cron.service`/`crond.service`, and whether anacron is installed.
+- The account's crontab (`crontab -l`), `/etc/crontab`, every file in `/etc/cron.d`, `/etc/anacrontab`, and the scripts in `/etc/cron.{hourly,daily,weekly,monthly}` with whether run-parts would run them (executable, and a name Debian's run-parts accepts: letters, digits, `_` and `-`; cronie's skips only backup and package leftovers such as `~` and `.rpmsave`).
+- systemd timers, system-wide and the account's user timers: `systemctl show` gives each timer's `OnCalendar=` or monotonic triggers, next and last trigger and the unit it starts, and for that unit the result and exit status of its last run. Timestamps are turned into Unix time with `date -d`. System timers link to the unit's journal in the Monitor app's log viewer.
+
+Other users' crontabs (`/var/spool/cron/crontabs` or `/var/spool/cron`) are readable only by root, so they are read only when asked for, through sudo (`administrator.rs`), with the password on standard input for that request only; the read also reports the current time in their `CRON_TZ` zones.
+
+The cron parser reads ranges, steps (`*/15`, `1-30/2`, `5/10`), lists, month and weekday names, `7` for Sunday, the `@reboot`, `@yearly`/`@annually`, `@monthly`, `@weekly`, `@daily`/`@midnight` and `@hourly` macros, variable lines, comments, and the user field of system crontabs. A line it can't read is listed as written, with the reason. `CRON_TZ` applies to the following jobs on cronie and systemd-cron; Debian cron doesn't support it, so there the server's zone is used.
+
+Each job is described in plain words with its next three runs, computed on the wall clock of the server's zone (or the job's `CRON_TZ`, whose current time the read also reports) and shown with the zone's name. As in Vixie cron and cronie, when the day-of-month or weekday field starts with `*` (even with a step, such as `*/2`), a day must match both fields; only when neither does is a day matching either one enough. Debian cron skips `/etc/cron.d` files whose names have other characters, and the app marks them. The skipped or repeated hour at a daylight saving change is not modelled.
+
+Linux CI installs cron, gives the runner account a crontab and `nobody` one through sudo, and runs `scheduled_jobs_integration`: it reads the runner's timers, `/etc/crontab`, the periodic folders and the account's crontab with its next runs, reads `nobody`'s crontab through sudo, and reads a RHEL-family layout (cronie, `/etc/cron.d/0hourly`, anacron) in a Rocky Linux 9 container.
+
 ## Cross-server configuration release and restore (historical design, desktop page removed)
 
 Configurations is a global entry point and supports full Nginx configuration and custom application configuration. The release target is an existing regular file at a real absolute path with no symbolic links and only one hard link; the candidate is UTF-8 text of at most 128 KiB, with CRLF normalized to LF. Custom validation receives the private candidate file as `$1`, and reload and health checks receive the effective path as `$1`; these commands run as root and must be able to complete independently on the server. Nginx uses `-t -c` for validation, `systemctl reload` for reload, and an HTTP 2xx / optional contained-text check, and does not automatically start or restart the service.
