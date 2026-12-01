@@ -140,6 +140,9 @@ jobs:
             ip -br addr || true
             sudo ip netns exec arcnixfw ip -br addr || true
             systemctl list-timers --all 'arcnix-firewall-restore-*' --no-pager || true
+            sudo ufw allow 40000/tcp || true
+            sudo iptables -S ufw-user-input || true
+            sudo ufw --dry-run insert 1 deny in on arcnixnone from 10.203.0.2 to any port 22222 proto tcp || true
             echo "::endgroup::"
             exit 1
           fi

@@ -66,6 +66,7 @@ fn timer_active(id: &str) -> bool {
 fn apply(change: &Change, id: &str) -> Result<Report> {
     eprintln!("apply {id}: {change:?}");
     let report = sudo_sh(&firewall::script(Some(change), 60, id)?)?;
+    eprintln!("  ufw: {}", report.output);
     ensure!(report.failed.is_none(), "{change:?}: {:?}", report.failed);
     ensure!(report.pending.as_deref() == Some(id), "{report:?}");
     ensure!(timer_active(id), "no restore timer for {change:?}");
@@ -376,33 +377,42 @@ fn changes_over_ssh_and_rolls_back_a_lockout() -> Result<()> {
     // A rule Arcnix can't judge (it names an interface) makes the check stand
     // aside; the deletion then really blocks SSH, the new connection fails,
     // and the change is undone through the session that stayed open.
+    // Written while UFW is off, so only the files change, then loaded by
+    // turning UFW back on.
     eprintln!("insert an interface rule the lockout check can't judge");
-    let output = Command::new("sudo")
-        .args([
-            "-n",
-            "ufw",
-            "insert",
-            "1",
-            "deny",
-            "in",
-            "on",
-            "arcnixnone",
-            "from",
-            &endpoint.client.to_string(),
-            "to",
-            "any",
-            "port",
-            &port,
-            "proto",
-            "tcp",
-        ])
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "ufw insert failed: {:?} {:?}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let sudo_ufw = |args: &[&str]| -> Result<()> {
+        let output = Command::new("sudo")
+            .arg("-n")
+            .arg("ufw")
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "ufw {args:?} failed: {:?} {:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    let client = endpoint.client.to_string();
+    sudo_ufw(&["--force", "disable"])?;
+    sudo_ufw(&[
+        "insert",
+        "1",
+        "deny",
+        "in",
+        "on",
+        "arcnixnone",
+        "from",
+        &client,
+        "to",
+        "any",
+        "port",
+        &port,
+        "proto",
+        "tcp",
+    ])?;
+    sudo_ufw(&["--force", "enable"])?;
     let firewall = firewall::read(&session, Some(&password), TIMEOUT, &cancel)?
         .firewall
         .unwrap();

@@ -534,6 +534,12 @@ fn same_network(a: &str, b: &str) -> bool {
     }
 }
 
+/// UFW writes a rule to its files and then edits the running firewall in
+/// place; where that edit fails (seen with iptables-nft) it can still exit 0,
+/// leaving the files and the firewall apart. Reloading an active UFW rebuilds
+/// the firewall from the files, so what is listed is what filters.
+const RELOAD: &str = "if [ -z \"$failed\" ] && timeout -k 2 30 ufw status 2>/dev/null </dev/null | head -n 1 | grep -qx 'Status: active'; then\n  if ! out=$(timeout -k 2 60 ufw reload 2>&1 </dev/null); then failed=\"UFW did not reload: $out\"; fi\n  output=\"$output$out\n\"\nfi\n";
+
 impl Change {
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -554,7 +560,7 @@ impl Change {
         let run = |arguments: &[String]| {
             let quoted: Vec<String> = arguments.iter().map(|a| quote(a)).collect();
             format!(
-                "if ! out=$(timeout -k 2 60 ufw {} 2>&1 </dev/null); then failed=${{out:-ufw failed}}; fi\n",
+                "if ! out=$(timeout -k 2 60 ufw {} 2>&1 </dev/null); then failed=${{out:-ufw failed}}; fi\noutput=\"$output$out\n\"\n",
                 quoted.join(" ")
             )
         };
@@ -566,9 +572,9 @@ impl Change {
                 policy.word().into(),
                 direction.word().into(),
             ]),
-            Self::Add(rule) => run(&rule.arguments()),
+            Self::Add(rule) => format!("{}{RELOAD}", run(&rule.arguments())),
             Self::Delete { number, .. } => format!(
-                "before=$(rules | wc -l)\n{}if [ -z \"$failed\" ] && [ \"$(rules | wc -l)\" -ge \"$before\" ]; then failed=\"UFW kept the rule: $out\"; fi\n",
+                "before=$(rules | wc -l)\n{}if [ -z \"$failed\" ] && [ \"$(rules | wc -l)\" -ge \"$before\" ]; then failed=\"UFW kept the rule: $out\"; fi\n{RELOAD}",
                 run(&["--force".into(), "delete".into(), number.to_string()])
             ),
         }
@@ -729,7 +735,7 @@ fn restore_script() -> String {
     )
 }
 
-const PRELUDE: &str = "cd /\nexport LC_ALL=C\nset -f\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\numask 077\nfailed=\noutcome=\npending=\nrestored=\n";
+const PRELUDE: &str = "cd /\nexport LC_ALL=C\nset -f\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\numask 077\nfailed=\noutcome=\npending=\nrestored=\noutput=\n";
 
 fn base_line() -> String {
     format!("base={STATE_DIRECTORY}\nprefix={UNIT_PREFIX}\n")
@@ -747,7 +753,7 @@ const PENDING_CHECK: &str = "find \"$base\" -mindepth 1 -maxdepth 1 -type f -nam
 /// ports are left out of changes, whose time counts against the restore window.
 fn report(docker: bool) -> String {
     let mut report = String::from(
-        "printf 'ARCNIX_FIREWALL_V1\\n'\nif [ -n \"$failed\" ]; then printf 'ARCNIX_FAILED\\t%s\\n' \"$(printf '%s' \"$failed\" | tr '\\t\\r\\n' '   ' | head -c 2000)\"; fi\nif [ -n \"$restored\" ]; then printf 'ARCNIX_RESTORED\\n'; fi\nif [ -n \"$pending\" ]; then printf 'ARCNIX_PENDING\\t%s\\n' \"$pending\"; fi\nif [ -n \"$outcome\" ]; then printf '%s\\n' \"$outcome\"; fi\nif command -v ufw >/dev/null 2>&1; then\n  printf 'ARCNIX_VERSION\\t%s\\n' \"$(ufw version 2>/dev/null | head -n 1 | tr '\\t' ' ')\"\n  printf 'ARCNIX_STATUS\\t%s\\n' \"$(timeout -k 2 30 ufw status 2>&1 </dev/null | head -n 1 | tr '\\t' ' ')\"\n  for f in /etc/default/ufw /etc/ufw/ufw.conf; do\n    grep -E '^(IPV6|DEFAULT_INPUT_POLICY|DEFAULT_OUTPUT_POLICY|DEFAULT_FORWARD_POLICY|LOGLEVEL)=' \"$f\" 2>/dev/null | while IFS= read -r line; do printf 'ARCNIX_SETTING\\t%s\\n' \"$line\"; done\n  done\n  printf 'ARCNIX_RULES\\t4\\n'\n  grep '^### tuple ### ' /etc/ufw/user.rules 2>/dev/null\n  printf 'ARCNIX_RULES\\t6\\n'\n  grep '^### tuple ### ' /etc/ufw/user6.rules 2>/dev/null\nelse\n  printf 'ARCNIX_MISSING\\n'\nfi\nfor d in $(find \"$base\" -mindepth 1 -maxdepth 1 -type d -name '????????????????' 2>/dev/null); do\n  if systemctl is-active --quiet \"$prefix${d##*/}.timer\" 2>/dev/null; then printf 'ARCNIX_WAITING\\n'; break; fi\ndone\nif [ -f \"$base/rolled-back\" ]; then\n  t=$(head -c 32 \"$base/rolled-back\" | tr -cd 0-9)\n  if [ -n \"$t\" ]; then printf 'ARCNIX_ROLLED_BACK\\t%s\\n' \"$(( $(date +%s) - t ))\"; fi\nfi\nprintf 'ARCNIX_DOCKER\\n'\n",
+        "printf 'ARCNIX_FIREWALL_V1\\n'\nif [ -n \"$failed\" ]; then printf 'ARCNIX_FAILED\\t%s\\n' \"$(printf '%s' \"$failed\" | tr '\\t\\r\\n' '   ' | head -c 2000)\"; fi\nif [ -n \"$restored\" ]; then printf 'ARCNIX_RESTORED\\n'; fi\nif [ -n \"$output\" ]; then printf 'ARCNIX_UFW\\t%s\\n' \"$(printf '%s' \"$output\" | tr '\\t\\r\\n' '  |' | head -c 2000)\"; fi\nif [ -n \"$pending\" ]; then printf 'ARCNIX_PENDING\\t%s\\n' \"$pending\"; fi\nif [ -n \"$outcome\" ]; then printf '%s\\n' \"$outcome\"; fi\nif command -v ufw >/dev/null 2>&1; then\n  printf 'ARCNIX_VERSION\\t%s\\n' \"$(ufw version 2>/dev/null | head -n 1 | tr '\\t' ' ')\"\n  printf 'ARCNIX_STATUS\\t%s\\n' \"$(timeout -k 2 30 ufw status 2>&1 </dev/null | head -n 1 | tr '\\t' ' ')\"\n  for f in /etc/default/ufw /etc/ufw/ufw.conf; do\n    grep -E '^(IPV6|DEFAULT_INPUT_POLICY|DEFAULT_OUTPUT_POLICY|DEFAULT_FORWARD_POLICY|LOGLEVEL)=' \"$f\" 2>/dev/null | while IFS= read -r line; do printf 'ARCNIX_SETTING\\t%s\\n' \"$line\"; done\n  done\n  printf 'ARCNIX_RULES\\t4\\n'\n  grep '^### tuple ### ' /etc/ufw/user.rules 2>/dev/null\n  printf 'ARCNIX_RULES\\t6\\n'\n  grep '^### tuple ### ' /etc/ufw/user6.rules 2>/dev/null\nelse\n  printf 'ARCNIX_MISSING\\n'\nfi\nfor d in $(find \"$base\" -mindepth 1 -maxdepth 1 -type d -name '????????????????' 2>/dev/null); do\n  if systemctl is-active --quiet \"$prefix${d##*/}.timer\" 2>/dev/null; then printf 'ARCNIX_WAITING\\n'; break; fi\ndone\nif [ -f \"$base/rolled-back\" ]; then\n  t=$(head -c 32 \"$base/rolled-back\" | tr -cd 0-9)\n  if [ -n \"$t\" ]; then printf 'ARCNIX_ROLLED_BACK\\t%s\\n' \"$(( $(date +%s) - t ))\"; fi\nfi\nprintf 'ARCNIX_DOCKER\\n'\n",
     );
     if docker {
         report.push_str("if command -v docker >/dev/null 2>&1; then timeout -k 2 15 docker ps --format '{{.Names}}\\t{{.Ports}}' 2>/dev/null </dev/null; fi\n");
@@ -898,6 +904,8 @@ pub struct Report {
     pub failed: Option<String>,
     /// A failed change was undone at once.
     pub restored: bool,
+    /// What UFW printed while applying the change, lines joined by `|`.
+    pub output: String,
     /// The change was applied and its restore timer is waiting.
     pub pending: Option<String>,
     /// From a confirmation: whether it stopped the timer in time.
@@ -935,6 +943,8 @@ pub fn parse(output: &str) -> Result<Report> {
             report.failed = Some(message.trim().to_owned());
         } else if line == "ARCNIX_RESTORED" {
             report.restored = true;
+        } else if let Some(output) = line.strip_prefix("ARCNIX_UFW\t") {
+            report.output = output.trim_end_matches('|').trim().to_owned();
         } else if let Some(id) = line.strip_prefix("ARCNIX_PENDING\t") {
             validate_id(id)?;
             report.pending = Some(id.to_owned());
@@ -1604,6 +1614,14 @@ ARCNIX_END
         let guard = script.find("sed -n '3p'").unwrap();
         assert!(guard < script.find("systemd-run --quiet").unwrap());
         assert!(script.contains("ufw '--force' 'delete' '3'"));
+        // A rule change reloads an active UFW, so the firewall matches the files.
+        let reload = script.find("timeout -k 2 60 ufw reload").unwrap();
+        assert!(reload > script.find("ufw '--force' 'delete' '3'").unwrap());
+        assert!(
+            !super::script(Some(&Change::Enable), 60, id)
+                .unwrap()
+                .contains("timeout -k 2 60 ufw reload")
+        );
 
         assert!(super::script(Some(&Change::Enable), 30, id).is_err());
         assert!(super::script(Some(&Change::Enable), 60, "../x").is_err());
