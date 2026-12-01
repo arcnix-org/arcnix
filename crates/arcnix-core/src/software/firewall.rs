@@ -587,6 +587,11 @@ impl Change {
 
     /// Whether the change shows in the reading taken right after it.
     fn verify(&self, firewall: &Firewall) -> Result<()> {
+        ensure!(
+            firewall.problem.is_empty(),
+            "Cannot verify UFW state: {}",
+            firewall.problem
+        );
         match self {
             Self::Enable => ensure!(firewall.active, "UFW didn't become active"),
             Self::Disable => ensure!(!firewall.active, "UFW is still active"),
@@ -714,6 +719,9 @@ pub fn check_lockout(
     Ok(())
 }
 
+// Lock the stable state directory across SSH sessions and timer services.
+const LOCK: &str = "exec 9<\"$base\" || exit 1\nflock -x 9 || exit 1";
+
 /// The script the timer runs. It takes its change ID from its own name,
 /// claims the saved files by renaming them so a confirmation can't race it,
 /// and with the argument `quiet` leaves no notice for the window.
@@ -725,7 +733,32 @@ fn restore_script() -> String {
         ));
     }
     format!(
-        "#!/bin/sh\n# Arcnix: puts back the UFW files saved before an unconfirmed firewall change.\nexport LC_ALL=C\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\nexport PATH\nbase={STATE_DIRECTORY}\nid=$(basename \"$0\" .restore)\ncase $id in ''|*[!0-9a-f]*) exit 1;; esac\nmv \"$base/$id\" \"$base/$id.restoring\" 2>/dev/null || exit 0\nd=$base/$id.restoring\n{copies}if [ \"$(cat \"$d/state\" 2>/dev/null)\" = active ]; then\n  ufw --force enable >/dev/null 2>&1\n  ufw reload >/dev/null 2>&1\nelse\n  ufw --force disable >/dev/null 2>&1\nfi\nif [ \"${{1:-}}\" != quiet ]; then date +%s > \"$base/rolled-back\"; fi\nrm -rf \"$d\" \"$base/$id.restore\"\n"
+        r#"#!/bin/sh
+set -eu
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+base={STATE_DIRECTORY}
+id=$(basename "$0" .restore)
+case $id in ''|*[!0-9a-f]*) exit 1;; esac
+if [ "${{2:-}}" != locked ]; then
+  {LOCK}
+fi
+[ ! -e "$base/$id.done" ] && [ ! -e "$base/$id.undone" ] || exit 0
+d=$base/$id.restoring
+if [ ! -d "$d" ]; then mv "$base/$id" "$base/$id.restoring"; fi
+state=$(cat "$d/state")
+case $state in active|inactive) ;; *) exit 1;; esac
+{copies}if [ "$state" = active ]; then
+  ufw --force enable
+  ufw reload
+else
+  ufw --force disable
+fi
+if [ "${{1:-}}" != quiet ]; then date +%s > "$base/rolled-back"; fi
+: > "$base/$id.undone"
+rm -rf "$d" "$base/$id.restore"
+"#
     )
 }
 
@@ -738,10 +771,18 @@ fn base_line() -> String {
 /// The rule lines in the order `ufw delete NUMBER` counts them.
 const RULES_FUNCTION: &str = "rules() {\n  grep '^### tuple ### ' /etc/ufw/user.rules 2>/dev/null\n  if grep -Eiq '^IPV6=\"?yes\"?[[:space:]]*$' /etc/default/ufw 2>/dev/null; then grep '^### tuple ### ' /etc/ufw/user6.rules 2>/dev/null; fi\n  true\n}\n";
 
-/// Refuses a change while another one is waiting, and removes saved files
-/// whose timer is gone (after a reboot). A folder younger than ten minutes
-/// without a timer may belong to a change that is still starting its timer.
-const PENDING_CHECK: &str = "find \"$base\" -mindepth 1 -maxdepth 1 -type f -name '*.done' -mmin +60 -exec rm -f {} + 2>/dev/null\nfor d in $(find \"$base\" -mindepth 1 -maxdepth 1 -type d -name '????????????????' 2>/dev/null); do\n  n=${d##*/}\n  if ! systemctl is-active --quiet \"$prefix$n.timer\" && [ -n \"$(find \"$d\" -maxdepth 0 -mmin +10 2>/dev/null)\" ]; then\n    rm -rf \"$d\" \"$base/$n.restore\"\n  else\n    failed='Another firewall change is still waiting for its confirmation. Try again in a minute.'\n  fi\ndone\n";
+// A failed restore retains its snapshot for retry or manual recovery.
+const PENDING_CHECK: &str = r#"find "$base" -maxdepth 1 -type f \( -name '*.done' -o -name '*.undone' \) -mmin +60 -delete
+for d in $(find "$base" -mindepth 1 -maxdepth 1 -type d); do
+  n=${d##*/}
+  if systemctl is-active --quiet "$prefix$n.timer"; then
+    failed='Another firewall change is still waiting for its confirmation. Try again in a minute.'
+  else
+    failed="Review the saved firewall files before changing UFW: $d"
+  fi
+  break
+done
+"#;
 
 /// Prints the reading after the change result lines. Docker's published
 /// ports are left out of changes, whose time counts against the restore window.
@@ -771,7 +812,52 @@ pub fn script(change: Option<&Change>, window: u32, id: &str) -> Result<String> 
             ));
         }
         script.push_str(&format!(
-            "if ! command -v ufw >/dev/null 2>&1; then\n  failed='UFW is not installed'\nelif ! command -v systemd-run >/dev/null 2>&1 || ! test -d /run/systemd/system; then\n  failed='Firewall changes need systemd on the server for the restore timer'\nelse\n  mkdir -p \"$base\" && chmod 700 \"$base\" || failed='Cannot create the folder for saved firewall files'\nfi\nif [ -z \"$failed\" ]; then\n{PENDING_CHECK}fi\nif [ -z \"$failed\" ]; then\n{guard}fi\nid={id}\nunit=\"$prefix$id\"\nif [ -z \"$failed\" ]; then\n  mkdir \"$base/$id\" || failed='Cannot save the UFW files'\nfi\nif [ -z \"$failed\" ]; then\n{saves}  if timeout -k 2 30 ufw status 2>/dev/null </dev/null | head -n 1 | grep -qx 'Status: active'; then echo active; else echo inactive; fi > \"$base/$id/state\" || failed='Cannot save the UFW files'\nfi\nif [ -z \"$failed\" ]; then\n  cat > \"$base/$id.restore\" <<'ARCNIX_RESTORE_SCRIPT' || failed='Cannot write the restore script'\n{restore}ARCNIX_RESTORE_SCRIPT\nfi\nif [ -z \"$failed\" ]; then\n  if ! out=$(systemd-run --quiet --unit=\"$unit\" --on-active={window}s --timer-property=AccuracySec=1s /bin/sh \"$base/$id.restore\" 2>&1 </dev/null); then\n    failed=\"Cannot start the restore timer: $out\"\n  fi\n  if [ -n \"$failed\" ]; then rm -rf \"$base/$id\" \"$base/$id.restore\"; fi\nfi\nif [ -z \"$failed\" ]; then\n{apply}  if [ -n \"$failed\" ]; then\n    systemctl stop \"$unit.timer\" >/dev/null 2>&1\n    /bin/sh \"$base/$id.restore\" quiet >/dev/null 2>&1\n    restored=1\n  else\n    pending=$id\n  fi\nfi\n",
+            r#"if ! command -v ufw >/dev/null 2>&1; then
+  failed='UFW is not installed'
+elif ! command -v systemd-run >/dev/null 2>&1 || ! test -d /run/systemd/system; then
+  failed='Firewall changes need systemd on the server for the restore timer'
+else
+  mkdir -p "$base" && chmod 700 "$base" || failed='Cannot create the folder for saved firewall files'
+fi
+if [ -z "$failed" ]; then
+  {LOCK}
+{PENDING_CHECK}fi
+if [ -z "$failed" ]; then
+{guard}fi
+id={id}
+unit="$prefix$id"
+if [ -z "$failed" ]; then
+  mkdir "$base/$id" || failed='Cannot save the UFW files'
+  if [ -z "$failed" ]; then
+{saves}    status=$(timeout -k 2 30 ufw status </dev/null) || failed='Cannot read the current UFW state'
+    case "$(printf '%s\n' "$status" | head -n 1)" in
+      'Status: active') state=active;;
+      'Status: inactive') state=inactive;;
+      *) failed='Cannot read the current UFW state';;
+    esac
+    printf '%s\n' "$state" > "$base/$id/state" || failed='Cannot save the UFW files'
+    cat > "$base/$id.restore" <<'ARCNIX_RESTORE_SCRIPT' || failed='Cannot write the restore script'
+{restore}ARCNIX_RESTORE_SCRIPT
+    if [ -z "$failed" ] && ! out=$(systemd-run --quiet --unit="$unit" --on-active={window}s --timer-property=AccuracySec=1s /bin/sh "$base/$id.restore" 2>&1 </dev/null); then
+      failed="Cannot start the restore timer: $out"
+    fi
+    if [ -n "$failed" ]; then rm -rf "$base/$id" "$base/$id.restore"; fi
+  fi
+fi
+if [ -z "$failed" ]; then
+{apply}  if [ -n "$failed" ]; then
+    if /bin/sh "$base/$id.restore" quiet locked >/dev/null 2>&1; then
+      systemctl stop "$unit.timer" >/dev/null 2>&1
+      restored=1
+    else
+      failed="$failed. Could not restore UFW. Saved files: $base/$id.restoring"
+    fi
+  else
+    pending=$id
+  fi
+fi
+exec 9<&-
+"#,
             guard = change.guard(),
             restore = restore_script(),
             apply = change.apply(),
@@ -786,7 +872,23 @@ pub fn script(change: Option<&Change>, window: u32, id: &str) -> Result<String> 
 pub fn confirm_script(id: &str) -> Result<String> {
     validate_id(id)?;
     Ok(format!(
-        "{PRELUDE}{}{RULES_FUNCTION}id={id}\nunit=\"$prefix$id\"\nsystemctl stop \"$unit.timer\" >/dev/null 2>&1\nif mv \"$base/$id\" \"$base/$id.confirmed\" 2>/dev/null; then\n  rm -rf \"$base/$id.confirmed\" \"$base/$id.restore\" \"$base/rolled-back\"\n  : > \"$base/$id.done\"\n  outcome=ARCNIX_CONFIRMED\nelif [ -e \"$base/$id.done\" ]; then\n  outcome=ARCNIX_CONFIRMED\nelse\n  i=0\n  while [ -e \"$base/$id.restoring\" ] && [ \"$i\" -lt 60 ]; do sleep 1; i=$((i + 1)); done\n  outcome=ARCNIX_UNDONE\nfi\n{}",
+        r#"{PRELUDE}{}{RULES_FUNCTION}id={id}
+unit="$prefix$id"
+{LOCK}
+if [ -e "$base/$id.done" ]; then
+  outcome=ARCNIX_CONFIRMED
+elif [ -d "$base/$id" ]; then
+  : > "$base/$id.done" || exit 1
+  systemctl stop "$unit.timer" >/dev/null 2>&1
+  rm -rf "$base/$id" "$base/$id.restore" "$base/rolled-back"
+  outcome=ARCNIX_CONFIRMED
+elif [ -e "$base/$id.undone" ]; then
+  outcome=ARCNIX_UNDONE
+else
+  failed="Could not confirm the firewall change. Check the saved files in $base"
+fi
+exec 9<&-
+{}"#,
         base_line(),
         report(false)
     ))
@@ -797,7 +899,21 @@ pub fn confirm_script(id: &str) -> Result<String> {
 pub fn rollback_script(id: &str) -> Result<String> {
     validate_id(id)?;
     Ok(format!(
-        "{PRELUDE}{}{RULES_FUNCTION}id={id}\nunit=\"$prefix$id\"\nif [ -e \"$base/$id.done\" ]; then\n  outcome=ARCNIX_CONFIRMED\nelse\n  systemctl stop \"$unit.timer\" >/dev/null 2>&1\n  if [ -f \"$base/$id.restore\" ]; then /bin/sh \"$base/$id.restore\" quiet >/dev/null 2>&1; fi\n  i=0\n  while [ -e \"$base/$id.restoring\" ] && [ \"$i\" -lt 60 ]; do sleep 1; i=$((i + 1)); done\n  if [ -e \"$base/$id.done\" ]; then outcome=ARCNIX_CONFIRMED; else outcome=ARCNIX_UNDONE; fi\nfi\n{}",
+        r#"{PRELUDE}{}{RULES_FUNCTION}id={id}
+unit="$prefix$id"
+{LOCK}
+if [ -e "$base/$id.done" ]; then
+  outcome=ARCNIX_CONFIRMED
+elif [ -e "$base/$id.undone" ]; then
+  outcome=ARCNIX_UNDONE
+elif /bin/sh "$base/$id.restore" quiet locked >/dev/null 2>&1; then
+  systemctl stop "$unit.timer" >/dev/null 2>&1
+  outcome=ARCNIX_UNDONE
+else
+  failed="Could not restore UFW. Check the saved files in $base"
+fi
+exec 9<&-
+{}"#,
         base_line(),
         report(false)
     ))
@@ -962,6 +1078,7 @@ pub fn parse(output: &str) -> Result<Report> {
             match status.trim() {
                 "Status: active" => firewall.active = true,
                 "Status: inactive" => {}
+                "" => firewall.problem = "UFW did not report its state".into(),
                 other => firewall.problem = other.to_owned(),
             }
         } else if let Some(setting) = line.strip_prefix("ARCNIX_SETTING\t") {
@@ -1210,7 +1327,16 @@ pub fn change(
                 Ok(Ok(report)) if report.confirmed == Some(true) => {
                     finish(Some(report), Outcome::Confirmed)
                 }
-                Ok(Ok(report)) => finish(Some(report), Outcome::RolledBack(restored)),
+                Ok(Ok(report)) if report.confirmed == Some(false) => {
+                    finish(Some(report), Outcome::RolledBack(restored))
+                }
+                Ok(Ok(mut report)) => {
+                    let reason = report
+                        .failed
+                        .take()
+                        .unwrap_or_else(|| "Unknown firewall state".into());
+                    finish(Some(report), Outcome::Failed(reason))
+                }
                 Ok(Err(_)) | Err(_) => finish(None, Outcome::RolledBack(waiting)),
             },
         )
@@ -1244,7 +1370,7 @@ pub fn change(
         Ok(Ok(report)) if report.confirmed == Some(true) => {
             return Ok(finish(Some(report), Outcome::Confirmed));
         }
-        Ok(Ok(report)) => {
+        Ok(Ok(report)) if report.confirmed == Some(false) => {
             return Ok(finish(
                 Some(report),
                 Outcome::RolledBack(
@@ -1252,6 +1378,9 @@ pub fn change(
                 ),
             ));
         }
+        Ok(Ok(report)) => report
+            .failed
+            .unwrap_or_else(|| "Unknown firewall state".into()),
         Ok(Err(access)) => refusal(access),
         Err(error) => error_text(error),
     };
@@ -1615,7 +1744,7 @@ ARCNIX_END
         assert!(
             confirm_script(id)
                 .unwrap()
-                .contains("mv \"$base/$id\" \"$base/$id.confirmed\"")
+                .contains(": > \"$base/$id.done\" || exit 1")
         );
         assert!(rollback_script("nope").is_err());
         assert_eq!(window(15), 120);
@@ -1652,7 +1781,7 @@ ARCNIX_END
         let rollback = rollback_script(id).unwrap();
         let done = rollback.find("if [ -e \"$base/$id.done\" ]").unwrap();
         assert!(done < rollback.find("systemctl stop").unwrap());
-        assert!(change.contains("-name '*.done' -mmin +60"));
+        assert!(change.contains("-name '*.done'") && change.contains("-mmin +60"));
     }
 
     #[test]
