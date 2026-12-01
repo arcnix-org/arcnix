@@ -152,9 +152,11 @@ jobs:
           set -o pipefail
           sudo apt-get install --yes --no-install-recommends cron
           sudo systemctl start cron
+          sudo systemd-run --unit=arcnix-schedule-ci --on-active=2h /usr/bin/true
           printf '*/7 * * * * /bin/true arcnix-ci\n' | crontab -
           printf '%s\n' 'CRON_TZ=Etc/UTC' '0 4 * * * /bin/true arcnix-nobody' | sudo crontab -u nobody -
           cleanup() {
+            sudo systemctl stop arcnix-schedule-ci.timer || true
             crontab -r || true
             sudo crontab -u nobody -r || true
           }
