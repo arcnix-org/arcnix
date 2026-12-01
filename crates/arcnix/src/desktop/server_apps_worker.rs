@@ -105,6 +105,13 @@ pub enum Action {
         sudo: zeroize::Zeroizing<String>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
+    ScheduleRead,
+    /// Other users' crontabs, through sudo.
+    ScheduleSpool {
+        sudo: zeroize::Zeroizing<String>,
+        implementation: arcnix_core::scheduled_jobs::Implementation,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 pub enum Reply {
     Applications(server_apps::Applications),
@@ -158,6 +165,8 @@ pub enum Reply {
     RedisDiagnostics(arcnix_core::redis::Diagnostics),
     RedisWritten,
     Fail2ban(arcnix_core::fail2ban::Reading),
+    Schedule(arcnix_core::scheduled_jobs::Reading),
+    ScheduleSpool(arcnix_core::scheduled_jobs::Spool),
 }
 pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> {
     Ok(match action {
@@ -253,6 +262,17 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
         Action::DockerLogout(registry) => Reply::LoggedIn(docker::logout(session, &registry)?),
         Action::DockerNetworks => Reply::Networks(docker::networks(session)?),
         Action::NginxRead => Reply::Nginx(arcnix_core::nginx::read(session)?),
+        Action::ScheduleRead => Reply::Schedule(arcnix_core::scheduled_jobs::read(session)?),
+        Action::ScheduleSpool {
+            sudo,
+            implementation,
+            cancel,
+        } => Reply::ScheduleSpool(arcnix_core::scheduled_jobs::read_spool(
+            session,
+            Some(sudo.as_str()).filter(|p| !p.is_empty()),
+            implementation,
+            &cancel,
+        )?),
         Action::NginxLogs(command) => {
             Reply::NginxLogs(arcnix_core::nginx::read_logs(session, &command)?)
         }

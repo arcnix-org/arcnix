@@ -3816,3 +3816,76 @@ Fail2ban 响应不完整	Incomplete Fail2ban response
 Fail2ban 报告的 jail 过多	Fail2ban reported too many jails
 无法检查服务器账户：{}	Cannot inspect the server account: {}
 部分更改未生效：	Some of the change didn't take effect:
+计划任务	Scheduled jobs
+刷新计划任务	Refresh scheduled jobs
+定时器	Timers
+Cron	Cron
+Arcnix 只读取服务器上的计划；任务仍由服务器自己运行。	Arcnix only reads what the server schedules; the server keeps running it.
+服务器时间 {} {}	Server time {} {}
+没有 cron 守护进程	no cron daemon
+anacron 运行 {}	anacron runs {}
+运行中	active
+未运行	inactive
+失败	failed
+用户	user
+成功	succeeded
+{} 小时	{} h
+{} 分钟	{} min
+不到一分钟	less than a minute
+{}后	in {}
+{}前	{} ago
+没有计划	no schedule
+未运行	not running
+未安排	not scheduled
+从未运行	never ran
+{} · 运行中	{} · running
+失败（{}）	failed ({})
+失败（{}，退出码 {}）	failed ({}, exit {})
+下次：{}	Next: {}
+上次：{}	Last: {}
+下次：{}（{}）	Next: {} ({})
+没有定时器。	No timers.
+没有任务。	No jobs.
+此账户的 systemd 用户管理器没有响应，因此只列出系统定时器。	This account's systemd user manager didn't answer, so only system timers are listed.
+你的 crontab（{}）	Your crontab ({})
+{} 的 crontab	{}'s crontab
+你没有 crontab。	You have no crontab.
+此文件不存在。	This file does not exist.
+此账户无法读取此文件。	This account can't read this file.
+此文件大于 64 KiB。	This file is larger than 64 KiB.
+crontab -l 没有响应。	crontab -l didn't answer.
+Debian cron 会跳过此文件：文件名包含字母、数字、_ 和 - 以外的字符。	Debian cron skips this file: its name has characters other than letters, digits, _ and -.
+服务器启动时运行	Runs when the server starts
+服务器在 {} 时区的时间未知	The server's clock in {} is unknown
+永远不会运行：没有这样的日期	Never runs: no such date comes
+第 {} 行：未能读取	Line {}: not read
+周期文件夹	Periodic folders
+/etc/cron.hourly、daily、weekly 和 monthly 中的脚本按名称顺序运行，由 /etc/crontab 调用。	/etc/cron.hourly, daily, weekly and monthly run their scripts in name order, from /etc/crontab.
+/etc/cron.hourly、daily、weekly 和 monthly 中的脚本按名称顺序运行。anacron 负责 {}，所以即使服务器在常规时间关机，这些任务之后仍会运行。	/etc/cron.hourly, daily, weekly and monthly run their scripts in name order. anacron runs {}, so those still run after the server was off at the usual time.
+不会运行：没有可执行权限	not run: not executable
+不会运行：run-parts 会跳过包含字母、数字、_ 和 - 以外字符的文件名	not run: run-parts skips names with other characters than letters, digits, _ and -
+其他用户的 crontab	Other users' crontabs
+其他用户的 crontab 只有 root 能读取。Arcnix 会在你请求时用 sudo 读取；密码仅在本次请求中通过标准输入发送，不会保存。	Other users' crontabs are readable only by root. Arcnix reads them with sudo when you ask; the password is sent on standard input for this request only and never saved.
+读取其他用户的 crontab…	Read other users' crontabs…
+重新读取	Read again
+正在读取…	Reading…
+没有其他用户设置 crontab。	No other user has a crontab.
+其他用户的 crontab 需要 root。此账户不是 root，服务器上也没有 sudo。	Other users' crontabs need root. This account isn't root and the server has no sudo.
+此账户不允许通过 sudo 运行 {} 命令。	This account isn't allowed to run {} commands with sudo.
+读取计划失败（退出码 {}）：{}	Could not read the schedule (exit {}): {}
+周一	Mon
+周二	Tue
+周三	Wed
+周四	Thu
+周五	Fri
+周六	Sat
+周日	Sun
+每次开机时	At every boot
+每天每分钟	Every minute every day
+每天每 {} 分钟	Every {} minutes every day
+每天每小时的第 {} 分钟	Every hour at minute {} every day
+每天 {}	At {} every day
+每月 {1} 日 {0}	At {} on day {} of the month
+每月 {1} 日以及每个 {2} 的 {0}	At {} on day {} of the month, and on {}
+每个 {1} 的 {0}	At {} on {}
+{1} 的 {0}	At {} in {}
