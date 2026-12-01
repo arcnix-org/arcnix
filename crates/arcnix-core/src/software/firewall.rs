@@ -729,7 +729,7 @@ fn restore_script() -> String {
     let mut copies = String::new();
     for (path, name) in FILES {
         copies.push_str(&format!(
-            "if [ -f \"$d/{name}\" ]; then cp -p \"$d/{name}\" {path}; fi\n"
+            "if [ -f \"$d/{name}\" ]; then cp -p \"$d/{name}\" {path}; else rm -f {path}; fi\n"
         ));
     }
     format!(
@@ -1797,6 +1797,46 @@ ARCNIX_END
         assert!(restore.contains("ufw --force enable"));
         assert!(restore.contains("ufw --force disable"));
         assert!(!restore.contains("ARCNIX_RESTORE_SCRIPT"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keeps_the_snapshot_when_reload_fails_and_retries_the_restore() -> Result<()> {
+        use std::fs;
+        use std::process::Command;
+
+        let root = tempfile::tempdir()?;
+        let base = root.path();
+        let id = "0123456789abcdef";
+        let saved = base.join(id);
+        fs::create_dir(&saved)?;
+        fs::write(saved.join("state"), "active\n")?;
+        fs::write(saved.join("user.rules"), "original rules")?;
+        fs::write(base.join("user6.rules"), "created by change")?;
+        let runner = base.join(format!("{id}.restore"));
+        let mut script = restore_script()
+            .replace(STATE_DIRECTORY, &quote(&base.to_string_lossy()))
+            .replace("ufw --force enable", "true")
+            .replace("ufw --force disable", "false")
+            .replace("ufw reload", "test -f \"$base/reload-ok\"");
+        for (path, name) in FILES {
+            script = script.replace(path, &quote(&base.join(name).to_string_lossy()));
+        }
+        fs::write(&runner, script)?;
+        let run = || Command::new("sh").arg(&runner).arg("quiet").status();
+        assert!(!run()?.success());
+        assert!(base.join(format!("{id}.restoring/user.rules")).is_file());
+        assert!(!base.join(format!("{id}.undone")).exists());
+        fs::write(base.join("reload-ok"), "")?;
+        assert!(run()?.success());
+        assert_eq!(
+            fs::read_to_string(base.join("user.rules"))?,
+            "original rules"
+        );
+        assert!(base.join(format!("{id}.undone")).is_file());
+        assert!(!base.join("user6.rules").exists());
+        assert!(!runner.exists());
+        Ok(())
     }
 
     /// Writes the generated scripts for a shell check:

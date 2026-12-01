@@ -75,7 +75,18 @@ fn reads_timers_and_crontabs_on_ubuntu() -> Result<()> {
         reading.periodic
     );
 
-    ensure!(!reading.timers.is_empty(), "no timers");
+    ensure!(
+        reading
+            .timers
+            .iter()
+            .any(|t| t.id == "arcnix-schedule-ci.timer"
+                && !t.monotonic.is_empty()
+                && t.next
+                    .as_ref()
+                    .and_then(|s| s.epoch)
+                    .is_some_and(|e| e > reading.clock.epoch)),
+        "missing next run of the monotonic CI timer"
+    );
     let timer = reading
         .timers
         .iter()
