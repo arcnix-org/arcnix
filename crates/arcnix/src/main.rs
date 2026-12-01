@@ -802,6 +802,7 @@ impl Ui {
             if s.dialog == Some(Dialog::DockerLogins) {
                 s.docker.login.clear_password();
             }
+            fail2ban_ui::dismiss(s);
             if s.background {
                 s.dialog = None;
                 s.dialog_error.clear();
@@ -1830,6 +1831,9 @@ fn dismiss_menus(s: &mut State) {
 }
 /// Shows `dialog` in place of any open menu. Callers check [`file_task_busy`].
 fn show_dialog(s: &mut State, dialog: Dialog) {
+    if dialog != Dialog::Fail2banChange {
+        fail2ban_ui::dismiss(s);
+    }
     if s.dialog == Some(Dialog::DockerLogins) && dialog != Dialog::DockerLogins {
         s.docker.login.clear_password();
     }

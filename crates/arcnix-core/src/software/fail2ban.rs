@@ -118,6 +118,16 @@ pub struct Server {
     pub failures: Vec<String>,
 }
 
+impl Server {
+    /// Each jail's spelling of an address, for a confirmed multi-jail unban.
+    pub fn bans_for(&self, address: IpAddr) -> Vec<(String, String)> {
+        self.jails
+            .iter()
+            .filter_map(|jail| Some((jail.name.clone(), jail.ban_entry(address)?.to_owned())))
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reading {
     /// The address this SSH connection comes from, as the server sees it.
@@ -132,11 +142,7 @@ impl Reading {
     /// Bans of the client's own address, as (jail, entry) pairs.
     pub fn client_bans(&self) -> Vec<(String, String)> {
         match (self.client, &self.server) {
-            (Some(client), Some(server)) => server
-                .jails
-                .iter()
-                .filter_map(|jail| Some((jail.name.clone(), jail.ban_entry(client)?.to_owned())))
-                .collect(),
+            (Some(client), Some(server)) => server.bans_for(client),
             _ => Vec::new(),
         }
     }
@@ -200,41 +206,40 @@ impl Change {
     /// take effect, which also catches Fail2ban versions that accept an
     /// unban of an address they don't hold.
     fn verify(&self, server: &mut Server) {
-        let jail = |name: &str| server.jails.iter().find(|jail| jail.name == name);
-        let mut failures = Vec::new();
+        let mut check = |name: &str, address: IpAddr, banned: bool| {
+            if server
+                .failures
+                .iter()
+                .any(|f| f.starts_with(&format!("{name}: ")))
+            {
+                return;
+            }
+            let jail = server.jails.iter().find(|jail| jail.name == name);
+            let message = match jail {
+                Some(jail) if server.running && !jail.error => {
+                    if jail.bans(address) == banned {
+                        return;
+                    }
+                    if banned {
+                        format!("{address} is not listed as banned")
+                    } else {
+                        format!("{address} is still banned")
+                    }
+                }
+                _ => format!("could not verify the ban status of {address}"),
+            };
+            server.failures.push(format!("{name}: {message}"));
+        };
         match self {
             Self::Unban { bans } => {
                 for (name, entry) in bans {
-                    let still = entry
-                        .parse::<IpAddr>()
-                        .ok()
-                        .and_then(|address| jail(name).map(|jail| jail.bans(address)))
-                        .unwrap_or(false);
-                    if still
-                        && !server
-                            .failures
-                            .iter()
-                            .any(|f| f.starts_with(&format!("{name}:")))
-                    {
-                        failures.push(format!("{name}: {entry} is still banned"));
+                    if let Ok(address) = entry.parse() {
+                        check(name, address, false);
                     }
                 }
             }
-            Self::Ban {
-                jail: name,
-                address,
-            } => {
-                if jail(name).is_some_and(|jail| !jail.bans(*address))
-                    && !server
-                        .failures
-                        .iter()
-                        .any(|f| f.starts_with(&format!("{name}:")))
-                {
-                    failures.push(format!("{name}: {address} is not listed as banned"));
-                }
-            }
+            Self::Ban { jail, address } => check(jail, *address, true),
         }
-        server.failures.extend(failures);
     }
 }
 
@@ -589,8 +594,8 @@ pub fn read(
         },
     );
     let output = redact(output, password)?;
-    let errors = redact_text(&String::from_utf8_lossy(&stderr), password);
     if output.exit_code != 0 {
+        let errors = String::from_utf8_lossy(&stderr);
         if let Some(access) = sudo_refusal(&errors, password.is_some()) {
             reading.access = access;
             return Ok(reading);
@@ -598,7 +603,7 @@ pub fn read(
         bail!(
             "Fail2ban command failed (exit {}): {}",
             output.exit_code,
-            last_lines(&errors)
+            last_lines(&redact_text(&errors, password))
         );
     }
     let mut server = parse(&String::from_utf8(stdout)?)?;
@@ -860,6 +865,34 @@ ARCNIX_END
             server.failures,
             ["nginx-http-auth: 192.0.2.9 is not listed as banned"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_confirm_changes_without_a_jail_reading() -> Result<()> {
+        let address = parse_address("192.0.2.7")?;
+        for status in [
+            "ARCNIX_DOWN\toffline",
+            "ARCNIX_JAIL\tsshd\nARCNIX_JAIL_ERROR",
+            "",
+        ] {
+            for change in [
+                Change::Ban {
+                    jail: "sshd".into(),
+                    address,
+                },
+                Change::Unban {
+                    bans: vec![("sshd".into(), address.to_string())],
+                },
+            ] {
+                let mut server = parse(&format!("ARCNIX_FAIL2BAN_V1\n{status}\nARCNIX_END\n"))?;
+                change.verify(&mut server);
+                assert_eq!(
+                    server.failures,
+                    ["sshd: could not verify the ban status of 192.0.2.7"]
+                );
+            }
+        }
         Ok(())
     }
 

@@ -867,6 +867,9 @@ impl Ui {
         if page == WorkspacePage::PgAdmin {
             self.state.revise(pgadmin_ui::reset);
         }
+        if page == WorkspacePage::Fail2ban {
+            self.state.revise(fail2ban_ui::reset);
+        }
         if page == WorkspacePage::ImageViewer {
             self.state.revise(|s| s.images = Default::default());
         }

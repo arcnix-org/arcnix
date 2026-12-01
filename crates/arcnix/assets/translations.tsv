@@ -3783,7 +3783,8 @@ Fail2ban 只响应 root。Arcnix 通过 sudo 运行其命令；密码仅通过�
 你的地址 {address} 已在 {} 中被封禁。解封后，来自该网络的新连接才能正常建立。	Your address {address} is banned in {}. Unban it to keep new connections from this network working.
 解封我的地址…	Unban my address…
 你的地址 {address} 未被任何 jail 封禁。	Your address {address} is not banned in any jail.
-Fail2ban 服务未响应，目前不会封禁任何地址。{message}	The Fail2ban server isn't answering, so nothing is being banned. {message}
+无法确认你的地址 {address} 是否被封禁。	Could not verify the ban status of your address {address}.
+Fail2ban 服务未响应。{message}	The Fail2ban server isn't answering. {message}
 Docker 发布了 {ports}。这些端口的流量经过 Docker 自己的防火墙规则，Fail2ban 的默认动作不覆盖它们；除非 jail 使用 DOCKER-USER 链，否则封禁不会阻止这些流量。	Docker publishes {ports}. Traffic to these ports passes Docker's own firewall rules, which Fail2ban's default actions don't cover; a ban doesn't block it unless the jail uses the DOCKER-USER chain.
 已封禁 {}	{} banned
 封禁地址…	Ban address…
@@ -3794,7 +3795,8 @@ Docker 发布了 {ports}。这些端口的流量经过 Docker 自己的防火墙
 Fail2ban 正在运行，但没有任何 jail。	Fail2ban is running without any jails.
 解封地址	Unban address
 封禁地址	Ban address
-解除 {address} 在 {} 中的封禁？在再次多次失败之前，来自它的新连接将重新被接受。	Lift the ban on {address} in {}? New connections from it are accepted again until it fails too often.
+解除 {address} 在 {} 中的封禁？	Lift the ban on {address} in {}?
+同时解封其他列出该地址的 jail	Include other jails that list this address
 在 {} 中封禁一个地址，时长为该 jail 的封禁时间。	Block an address in {} for the jail's ban time.
 IPv4 或 IPv6 地址	IPv4 or IPv6 address
 解封	Unban

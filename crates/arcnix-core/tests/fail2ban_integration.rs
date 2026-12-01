@@ -1,10 +1,12 @@
-//! Runs the Fail2ban administrator scripts against a real Fail2ban through
-//! passwordless sudo, as on the Linux CI runner, which installs Fail2ban with a
-//! polling jail named `arcnix-ci` before running this test.
+//! Linux CI installs a real Fail2ban with an `arcnix-ci` polling jail. It
+//! exercises passwordless sudo directly and password-protected sudo over SSH.
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, ensure};
-use arcnix_core::fail2ban::{self, Change};
+use arcnix_core::ServerProfile;
+use arcnix_core::fail2ban::{self, Access, Change};
+use arcnix_core::remote::PendingConnection;
 
 fn run(change: Option<&Change>) -> Result<fail2ban::Server> {
     let script = fail2ban::script(change)?;
@@ -76,8 +78,54 @@ fn reads_bans_and_unbans_on_a_real_fail2ban() -> Result<()> {
     ensure!(jail.currently_banned == 1, "{jail:?}");
 
     let entry = jail_entry(&run(None)?, other)?;
-    run(Some(&Change::Unban {
+    let server = run(Some(&Change::Unban {
         bans: vec![("arcnix-ci".into(), entry)],
     }))?;
+    ensure!(server.failures.is_empty(), "{:?}", server.failures);
+    ensure!(jail_entry(&server, other).is_err(), "IPv6 ban remained");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the loopback SSH and password-protected sudo account from Linux CI"]
+fn reads_and_changes_over_ssh_with_a_sudo_password() -> Result<()> {
+    let password = std::env::var("ARCNIX_TEST_F2B_PASSWORD")?;
+    let profile = ServerProfile {
+        host: "127.0.0.1".into(),
+        port: 22222,
+        username: "arcnix-f2b".into(),
+        ..Default::default()
+    };
+    let pending = PendingConnection::open(&profile)?;
+    let fingerprint = pending.fingerprint().to_owned();
+    let session = pending.authenticate(&password, &fingerprint)?;
+    let cancel = AtomicBool::new(false);
+    let read = |change: Option<&Change>, sudo: Option<&str>| {
+        fail2ban::read(&session, change, sudo, &cancel)
+    };
+    let locked = read(None, None)?;
+    ensure!(matches!(locked.access, Access::PasswordRequired { error } if error.is_empty()));
+    let rejected = read(None, Some("incorrect"))?;
+    ensure!(matches!(rejected.access, Access::PasswordRequired { error } if !error.is_empty()));
+    let address = "192.0.2.77".parse()?;
+    let ban = Change::Ban {
+        jail: "arcnix-ci".into(),
+        address,
+    };
+    let reading = read(Some(&ban), Some(&password))?;
+    ensure!(reading.client == Some("127.0.0.1".parse()?));
+    let server = reading
+        .server
+        .ok_or_else(|| anyhow::anyhow!("sudo did not unlock Fail2ban"))?;
+    ensure!(server.failures.is_empty(), "{:?}", server.failures);
+    let entry = jail_entry(&server, address)?;
+    let unban = Change::Unban {
+        bans: vec![("arcnix-ci".into(), entry)],
+    };
+    let server = read(Some(&unban), Some(&password))?
+        .server
+        .ok_or_else(|| anyhow::anyhow!("sudo did not unlock Fail2ban"))?;
+    ensure!(server.running && server.failures.is_empty(), "{server:?}");
+    ensure!(jail_entry(&server, address).is_err(), "ban remained");
     Ok(())
 }

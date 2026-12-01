@@ -26,9 +26,20 @@ struct Confirmation {
     /// Unban: the address to show, and each (jail, entry as listed) to lift.
     /// Ban: one jail, address typed.
     unban: Option<(String, Vec<(String, String)>)>,
+    other_jails: Vec<(String, String)>,
+    include_other_jails: bool,
     ban_jail: String,
     address: String,
     password: Zeroizing<String>,
+}
+
+impl Confirmation {
+    fn bans(&self) -> impl Iterator<Item = &(String, String)> {
+        self.unban
+            .iter()
+            .flat_map(|(_, bans)| bans)
+            .chain(self.other_jails.iter().filter(|_| self.include_other_jails))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -51,6 +62,12 @@ pub(crate) fn reset(s: &mut State) {
     if s.dialog == Some(Dialog::Fail2banChange) {
         s.dialog = None;
         s.dialog_error.clear();
+    }
+}
+
+pub(crate) fn dismiss(s: &mut State) {
+    if s.dialog == Some(Dialog::Fail2banChange) {
+        s.fail2ban.confirmation = None;
     }
 }
 
@@ -232,8 +249,17 @@ impl Ui {
             if !ready(s) || s.dialog.is_some() || bans.is_empty() {
                 return false;
             }
+            let other_jails = address
+                .parse()
+                .ok()
+                .and_then(|address| server(s).map(|server| server.bans_for(address)))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|ban| !bans.contains(ban) && fail2ban::validate_jail(&ban.0).is_ok())
+                .collect();
             s.fail2ban.confirmation = Some(Confirmation {
                 unban: Some((address, bans)),
+                other_jails,
                 ..Default::default()
             });
             s.dialog_error.clear();
@@ -268,7 +294,7 @@ impl Ui {
             }
             let confirmation = s.fail2ban.confirmation.as_ref()?;
             let change = match &confirmation.unban {
-                Some((_, bans)) => Change::Unban { bans: bans.clone() },
+                Some(_) => Change::Unban { bans: confirmation.bans().cloned().collect() },
                 None => match fail2ban::parse_address(&confirmation.address) {
                     Ok(address) => Change::Ban {
                         jail: confirmation.ban_jail.clone(),
@@ -376,7 +402,11 @@ pub(crate) fn event(
                             };
                         }
                     }
-                    (Pending::Read, _) => {}
+                    (Pending::Read, _) => {
+                        if let Access::PasswordRequired { error } = &reading.access {
+                            s.fail2ban.error = i18n::translate(error);
+                        }
+                    }
                 }
                 s.fail2ban.reading = Some(Rc::new(reading));
             }
@@ -507,9 +537,17 @@ fn client_card(ui: Ui) -> impl Widget {
                     .content(state.map(move |s| {
                         client(s)
                             .map(|(address, _)| {
-                                i18n::translate(&format!(
-                                    "Your address {address} is not banned in any jail."
-                                ))
+                                if server(s).is_some_and(|server| {
+                                    server.running && server.jails.iter().all(|jail| !jail.error)
+                                }) {
+                                    i18n::translate(&format!(
+                                        "Your address {address} is not banned in any jail."
+                                    ))
+                                } else {
+                                    i18n::translate(&format!(
+                                        "Could not verify the ban status of your address {address}."
+                                    ))
+                                }
                             })
                             .unwrap_or_default()
                     }))
@@ -527,10 +565,10 @@ fn server_notices(ui: Ui) -> impl Widget {
                 let manage = ui.clone();
                 row().class("fail2ban-client banned").fill((
                     text().class("fail2ban-client-text").content(state.map(|s| {
-                        let message = server(s).map(|server| server.message.clone()).unwrap_or_default();
-                        i18n::translate(&format!(
-                            "The Fail2ban server isn't answering, so nothing is being banned. {message}"
-                        ))
+                        let message = server(s)
+                            .map(|server| server.message.clone())
+                            .unwrap_or_default();
+                        i18n::translate(&format!("The Fail2ban server isn't answering. {message}"))
                     })),
                     btn("Manage service", move || {
                         manage.open_system_service("fail2ban.service")
@@ -774,27 +812,58 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
             };
             modal(
                 ui.clone(),
-                state.with(|s| if unban(s) { "Unban address" } else { "Ban address" }),
+                state.with(|s| {
+                    if unban(s) {
+                        "Unban address"
+                    } else {
+                        "Ban address"
+                    }
+                }),
                 col().class("nginx-new-site").fill((
-                    text().content(state.map(move |s| {
-                        match s.fail2ban.confirmation.as_ref() {
-                            Some(Confirmation {
-                                unban: Some((address, bans)),
+                    text().content(state.map(move |s| match s.fail2ban.confirmation.as_ref() {
+                        Some(
+                            c @ Confirmation {
+                                unban: Some((address, _)),
                                 ..
-                            }) => i18n::translate(&format!(
-                                "Lift the ban on {address} in {}? New connections from it are accepted again until it fails too often.",
-                                bans.iter()
+                            },
+                        ) => i18n::translate(&format!(
+                                "Lift the ban on {address} in {}?",
+                                c.bans()
                                     .map(|(jail, _)| jail.as_str())
                                     .collect::<Vec<_>>()
                                     .join(", ")
                             )),
-                            Some(c) => i18n::translate(&format!(
-                                "Block an address in {} for the jail's ban time.",
-                                c.ban_jail
-                            )),
-                            None => String::new(),
-                        }
+                        Some(c) => i18n::translate(&format!(
+                            "Block an address in {} for the jail's ban time.",
+                            c.ban_jail
+                        )),
+                        None => String::new(),
                     })),
+                    when(
+                        state.map(|s| {
+                            s.fail2ban
+                                .confirmation
+                                .as_ref()
+                                .is_some_and(|c| !c.other_jails.is_empty())
+                        }),
+                        move || {
+                            sapid::checkbox()
+                                .label(i18n::bind("Include other jails that list this address"))
+                                .checked(state.map(|s| {
+                                    s.fail2ban
+                                        .confirmation
+                                        .as_ref()
+                                        .is_some_and(|c| c.include_other_jails)
+                                }))
+                                .on_checked_change(move |checked| {
+                                    state.revise(|s| {
+                                        if let Some(c) = &mut s.fail2ban.confirmation {
+                                            c.include_other_jails = checked;
+                                        }
+                                    })
+                                })
+                        },
+                    ),
                     when(state.map(move |s| !unban(s)), move || {
                         col().class("field").fill((
                             text()
@@ -862,7 +931,12 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
                 )),
                 sapid::button()
                     .class(state.map(move |s| {
-                        if unban(s) { "button primary" } else { "button danger" }.to_owned()
+                        if unban(s) {
+                            "button primary"
+                        } else {
+                            "button danger"
+                        }
+                        .to_owned()
                     }))
                     .label(i18n::bind(state.map(move |s| {
                         if unban(s) { "Unban" } else { "Ban" }.to_owned()
@@ -883,6 +957,20 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn includes_other_jails_only_when_selected() {
+        let entry = ("sshd".into(), "192.0.2.7".into());
+        let other = ("recidive".into(), "::ffff:192.0.2.7".into());
+        let mut confirmation = Confirmation {
+            unban: Some(("192.0.2.7".into(), vec![entry.clone()])),
+            other_jails: vec![other.clone()],
+            ..Default::default()
+        };
+        assert_eq!(confirmation.bans().collect::<Vec<_>>(), [&entry]);
+        confirmation.include_other_jails = true;
+        assert_eq!(confirmation.bans().collect::<Vec<_>>(), [&entry, &other]);
+    }
 
     #[test]
     fn formats_durations_and_jail_details() {
