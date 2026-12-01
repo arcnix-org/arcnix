@@ -472,6 +472,7 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
             && let Some(result) = processes_ui::event(ui, serial, result)
             && let Some(result) = nginx_ui::event(ui, serial, result)
             && let Some(result) = redis_ui::event(ui, serial, result)
+            && let Some(result) = fail2ban_ui::event(ui, serial, result)
         {
             docker_ui::event(ui, serial, result);
         }
@@ -500,6 +501,10 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
                     if !s.server_apps.applications.redis {
                         server_desktop::remove_window(s, WorkspacePage::Redis);
                         s.redis = Default::default();
+                    }
+                    if !s.server_apps.applications.fail2ban {
+                        server_desktop::remove_window(s, WorkspacePage::Fail2ban);
+                        fail2ban_ui::reset(s);
                     }
                 }
                 Err(error) => s.server_apps.discover_error = error,
@@ -581,6 +586,7 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         ui.docker_enter();
         ui.nginx_enter();
         ui.redis_enter();
+        ui.fail2ban_enter();
     }
     if kind <= 1 {
         ui.terminal_enter();

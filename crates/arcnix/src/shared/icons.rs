@@ -92,6 +92,7 @@ icons! {
     Database => "database", "pgadmin";
     WebServer => "web-server", "nginx";
     Redis => "redis", "redis";
+    Shield => "shield", "fail2ban";
     Disks => "disks", "disks";
     Monitor => "monitor", "monitor";
     AppCenter => "app-center", "center";

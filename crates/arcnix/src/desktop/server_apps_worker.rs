@@ -98,6 +98,13 @@ pub enum Action {
         db: u8,
         op: arcnix_core::redis::WriteOp,
     },
+    /// Reads Fail2ban, applying `change` first when given. The sudo password
+    /// goes on standard input; this enum is never printed.
+    Fail2ban {
+        change: Option<arcnix_core::fail2ban::Change>,
+        sudo: zeroize::Zeroizing<String>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 pub enum Reply {
     Applications(server_apps::Applications),
@@ -150,6 +157,7 @@ pub enum Reply {
     RedisKeyValue(arcnix_core::redis::KeyValue),
     RedisDiagnostics(arcnix_core::redis::Diagnostics),
     RedisWritten,
+    Fail2ban(arcnix_core::fail2ban::Reading),
 }
 pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> {
     Ok(match action {
@@ -291,6 +299,16 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
             arcnix_core::redis::write_key(session, &endpoint, auth.as_ref(), db, mode, &op)?;
             Reply::RedisWritten
         }
+        Action::Fail2ban {
+            change,
+            sudo,
+            cancel,
+        } => Reply::Fail2ban(arcnix_core::fail2ban::read(
+            session,
+            change.as_ref(),
+            (!sudo.is_empty()).then_some(sudo.as_str()),
+            &cancel,
+        )?),
         Action::DockerOperate(id, operation) => {
             session.apply_container_operation(&id, &operation)?;
             Reply::Operated
