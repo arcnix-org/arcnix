@@ -103,6 +103,7 @@ fn reads_timers_and_crontabs_on_ubuntu() -> Result<()> {
         &user,
     )?;
     let nobody = spool
+        .crontabs
         .iter()
         .find(|c| c.owner == "nobody")
         .ok_or_else(|| anyhow::anyhow!("nobody's crontab missing: {spool:?}"))?;
@@ -114,7 +115,7 @@ fn reads_timers_and_crontabs_on_ubuntu() -> Result<()> {
         "{nobody:?}"
     );
     ensure!(
-        spool.iter().all(|c| c.owner != user),
+        spool.crontabs.iter().all(|c| c.owner != user),
         "own crontab listed twice"
     );
     Ok(())

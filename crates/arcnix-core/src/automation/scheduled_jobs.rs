@@ -82,7 +82,7 @@ for period in hourly daily weekly monthly; do
   done
 done
 # Now in each CRON_TZ zone, for jobs that set one.
-cat /etc/crontab /etc/cron.d/* 2>/dev/null | { printf '%s\n' "$own"; cat; } | sed -n 's/^[[:space:]]*CRON_TZ[[:space:]]*=[[:space:]]*\([A-Za-z0-9_+/-]*\).*/\1/p' | sort -u | head -n 20 | while IFS= read -r z; do
+cat /etc/crontab /etc/cron.d/* 2>/dev/null | { printf '%s\n' "$own"; cat; } | sed -n 's/^[[:space:]]*CRON_TZ[[:space:]]*=[[:space:]]*[^A-Za-z0-9_+/-]*\([A-Za-z0-9_+/-]*\).*/\1/p' | sort -u | head -n 20 | while IFS= read -r z; do
   [ -n "$z" ] && printf 'ARCNIX_TZNOW\t%s\t%s\n' "$z" "$(TZ=$z date '+%Y-%m-%d %H:%M:%S')"
 done
 timers() {
@@ -121,8 +121,15 @@ for d in /var/spool/cron/crontabs /var/spool/cron; do
     [ -f "$f" ] || continue
     printf 'ARCNIX_FILE\tspool\t%s\tok\n' "$f"
     head -c 65537 -- "$f" | base64 | tr -d '\n'; printf '\n'
+    cat -- "$f" >> "${zones:=$(mktemp)}"
   done
 done
+if [ -n "${zones:-}" ]; then
+  sed -n 's/^[[:space:]]*CRON_TZ[[:space:]]*=[[:space:]]*[^A-Za-z0-9_+/-]*\([A-Za-z0-9_+/-]*\).*/\1/p' "$zones" | sort -u | head -n 20 | while IFS= read -r z; do
+    [ -n "$z" ] && printf 'ARCNIX_TZNOW\t%s\t%s\n' "$z" "$(TZ=$z date '+%Y-%m-%d %H:%M:%S')"
+  done
+  rm -f -- "$zones"
+fi
 printf 'ARCNIX_END\n'
 "#;
 
@@ -558,12 +565,12 @@ fn matches_day(fields: &Fields, date: Date) -> bool {
     let weekday = fields
         .weekday
         .contains(u32::from(date.weekday().number_days_from_sunday()));
-    // Vixie cron: when both are restricted, either one matching is enough.
-    match (fields.day_any, fields.weekday_any) {
-        (false, false) => day || weekday,
-        (true, false) => weekday,
-        (false, true) => day,
-        (true, true) => true,
+    // Vixie cron and cronie: when either field starts with `*`, both must
+    // match; only when neither does is either one enough.
+    if fields.day_any || fields.weekday_any {
+        day && weekday
+    } else {
+        day || weekday
     }
 }
 
@@ -705,10 +712,7 @@ pub fn describe(schedule: &Schedule) -> String {
     let day_text = list(&days, |d| d.to_string());
     let weekday_text = list(&weekdays, |d| WEEKDAY_NAMES[d as usize].to_owned());
     let mut out = time;
-    match (
-        fields.day_any || days.len() == 31,
-        fields.weekday_any || weekdays.len() == 7,
-    ) {
+    match (days.len() == 31, weekdays.len() == 7) {
         (true, true) => {
             if months.len() == 12 {
                 out.push_str(" every day");
@@ -716,6 +720,10 @@ pub fn describe(schedule: &Schedule) -> String {
         }
         (true, false) => out.push_str(&format!(" on {weekday_text}")),
         (false, true) => out.push_str(&format!(" on day {day_text} of the month")),
+        // A field starting with `*` makes cron require both.
+        (false, false) if fields.day_any || fields.weekday_any => out.push_str(&format!(
+            " on day {day_text} of the month when it is a {weekday_text}"
+        )),
         (false, false) => out.push_str(&format!(
             " on day {day_text} of the month, and on {weekday_text}"
         )),
@@ -760,6 +768,23 @@ fn run_parts_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Whether run-parts runs a periodic script with this name: Debian's
+/// run-parts runs only letters, digits, `_` and `-`; cronie's skips backup
+/// and package leftovers.
+fn runs_periodic(implementation: Implementation, name: &str) -> bool {
+    match implementation {
+        Implementation::Cronie => {
+            !name.starts_with('.')
+                && ![
+                    "~", ",", ",v", ".rpmsave", ".rpmorig", ".rpmnew", ".swp", ".cfsaved",
+                ]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+        }
+        _ => run_parts_name(name),
+    }
+}
+
 /// `{ OnCalendar=*-*-* 06:00:00 ; next_elapse=... }` → `*-*-* 06:00:00`.
 fn timer_specs(value: &str) -> Vec<String> {
     value
@@ -783,10 +808,18 @@ fn units(block: &str) -> Vec<BTreeMap<String, String>> {
     block
         .split("\n\n")
         .map(|unit| {
-            unit.lines()
-                .filter_map(|l| l.split_once('='))
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect::<BTreeMap<_, _>>()
+            // systemctl prints each entry of a list property on its own line.
+            let mut fields: BTreeMap<String, String> = BTreeMap::new();
+            for (key, value) in unit.lines().filter_map(|l| l.split_once('=')) {
+                fields
+                    .entry(key.to_owned())
+                    .and_modify(|v| {
+                        v.push(' ');
+                        v.push_str(value);
+                    })
+                    .or_insert_with(|| value.to_owned());
+            }
+            fields
         })
         .filter(|u| !u.is_empty())
         .collect()
@@ -888,7 +921,7 @@ pub fn parse(output: &str) -> Result<Reading> {
                     period: (*period).to_owned(),
                     name: (*name).to_owned(),
                     executable: *executable == "1",
-                    runs: *executable == "1" && run_parts_name(name),
+                    runs: *executable == "1" && runs_periodic(reading.implementation, name),
                 });
             }
             ["ARCNIX_TZNOW", zone, local] => {
@@ -1015,6 +1048,8 @@ pub fn read(session: &RemoteSession) -> Result<Reading> {
 pub struct Spool {
     pub access: Access,
     pub crontabs: Vec<Crontab>,
+    /// Now in each `CRON_TZ` zone these crontabs use.
+    pub zones: BTreeMap<String, PrimitiveDateTime>,
 }
 
 /// The administrator script that prints other users' crontabs.
@@ -1022,12 +1057,9 @@ pub fn spool_command() -> &'static str {
     SPOOL
 }
 
-pub fn parse_spool(
-    output: &str,
-    implementation: Implementation,
-    own: &str,
-) -> Result<Vec<Crontab>> {
+pub fn parse_spool(output: &str, implementation: Implementation, own: &str) -> Result<Spool> {
     let mut lines = output.lines();
+    let mut zones = BTreeMap::new();
     ensure!(
         lines.next() == Some("ARCNIX_SPOOL_V1"),
         "Invalid crontab response"
@@ -1041,6 +1073,12 @@ pub fn parse_spool(
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
+        if let ["ARCNIX_TZNOW", zone, local] = fields.as_slice() {
+            if let Some(now) = parse_local(local) {
+                zones.insert((*zone).to_owned(), now);
+            }
+            continue;
+        }
         if let ["ARCNIX_FILE", "spool", path, "ok"] = fields.as_slice() {
             let text = decode(lines.next())?.unwrap_or_default();
             let owner = path.rsplit('/').next().unwrap_or_default().to_owned();
@@ -1065,7 +1103,11 @@ pub fn parse_spool(
     }
     ensure!(ended, "Incomplete crontab response");
     out.sort_by(|a, b| a.owner.cmp(&b.owner));
-    Ok(out)
+    Ok(Spool {
+        access: Access::Granted,
+        crontabs: out,
+        zones,
+    })
 }
 
 /// Reads other users' crontabs through sudo (or as root).
@@ -1090,6 +1132,7 @@ pub fn read_spool(
                 "Other users' crontabs need root. This account isn't root and the server has no sudo.".into(),
             ),
             crontabs: vec![],
+            zones: BTreeMap::new(),
         });
     }
     let ran = administrator::run(
@@ -1106,13 +1149,11 @@ pub fn read_spool(
         cancel,
     )?;
     Ok(match ran {
-        Ran::Output(output) => Spool {
-            access: Access::Granted,
-            crontabs: parse_spool(&output, implementation, own)?,
-        },
+        Ran::Output(output) => parse_spool(&output, implementation, own)?,
         Ran::Refused(access) => Spool {
             access,
             crontabs: vec![],
+            zones: BTreeMap::new(),
         },
     })
 }
@@ -1263,7 +1304,7 @@ mod tests {
                 "2026-12-18 00:00"
             ]
         );
-        // A star (even with a step) in one field leaves only the other.
+        // A field starting with `*` (even with a step) makes both required.
         assert_eq!(
             runs("0 0 */1 * 5", "2026-12-01 00:00:00", 2),
             ["2026-12-04 00:00", "2026-12-11 00:00"]
@@ -1272,6 +1313,43 @@ mod tests {
             runs("0 0 13 * *", "2026-12-01 00:00:00", 1),
             ["2026-12-13 00:00"]
         );
+    }
+
+    #[test]
+    fn a_starred_field_makes_both_day_fields_required() {
+        assert_eq!(
+            runs("0 0 */2 * *", "2026-11-30 12:00:00", 3),
+            ["2026-12-01 00:00", "2026-12-03 00:00", "2026-12-05 00:00"]
+        );
+        // Odd days that are Mondays: 2026-12-07 is the first, then 2026-12-21.
+        assert_eq!(
+            runs("0 0 */2 * 1", "2026-12-01 00:00:00", 2),
+            ["2026-12-07 00:00", "2026-12-21 00:00"]
+        );
+        assert_eq!(
+            runs("0 0 * * */2", "2026-11-30 12:00:00", 2),
+            ["2026-12-01 00:00", "2026-12-03 00:00"]
+        );
+        let say = |text: &str| describe(&job(&format!("{text} true"), Source::Own).schedule);
+        assert!(
+            say("0 3 */2 * *").starts_with("At 03:00 on day 1, 3, 5"),
+            "{}",
+            say("0 3 */2 * *")
+        );
+        assert_eq!(
+            say("0 3 * * */2"),
+            "At 03:00 on Sunday, Tuesday, Thursday, Saturday"
+        );
+        assert!(say("0 0 */2 * 1").ends_with("of the month when it is a Monday"));
+    }
+
+    #[test]
+    fn periodic_rules_follow_the_implementation() {
+        assert!(runs_periodic(Implementation::Cronie, "backup.sh"));
+        assert!(!runs_periodic(Implementation::Cronie, "backup.sh.rpmsave"));
+        assert!(!runs_periodic(Implementation::Cronie, "notes~"));
+        assert!(!runs_periodic(Implementation::Debian, "backup.sh"));
+        assert!(runs_periodic(Implementation::Debian, "logrotate"));
     }
 
     #[test]
@@ -1340,7 +1418,8 @@ Unit=fstrim.service
 NextElapseUSecRealtime=
 LastTriggerUSec=n/a
 TimersCalendar=
-TimersMonotonic={{ OnBootSec=15min ; next_elapse=0 }} {{ OnUnitActiveSec=1w ; next_elapse=0 }}
+TimersMonotonic={{ OnBootUSec=15min ; next_elapse=0 }}
+TimersMonotonic={{ OnUnitActiveUSec=1w ; next_elapse=0 }}
 ActiveState=inactive
 UnitFileState=disabled
 Persistent=no
@@ -1396,7 +1475,10 @@ ARCNIX_END
         let run = logrotate.run.as_ref().unwrap();
         assert_eq!((run.result.as_str(), run.status), ("exit-code", Some(1)));
         let fstrim = &reading.timers[1];
-        assert_eq!(fstrim.monotonic, ["OnBootSec=15min", "OnUnitActiveSec=1w"]);
+        assert_eq!(
+            fstrim.monotonic,
+            ["OnBootUSec=15min", "OnUnitActiveUSec=1w"]
+        );
         assert!(fstrim.next.is_none() && fstrim.last.is_none() && fstrim.run.is_none());
         assert!(parse("ARCNIX_SCHEDULE_V1\nARCNIX_NOW\t1\t2\t3\n").is_err());
     }
@@ -1408,10 +1490,21 @@ ARCNIX_END
             STANDARD.encode("*/10 * * * * php /var/www/artisan schedule:run\n"),
             STANDARD.encode("0 1 * * * x\n")
         );
-        let spool = parse_spool(&output, Implementation::Debian, "deploy").unwrap();
-        assert_eq!(spool.len(), 1);
-        assert_eq!(spool[0].owner, "www-data");
-        assert!(matches!(&spool[0].lines[0], Line::Job(j) if j.command.starts_with("php")));
+        let spool = parse_spool(
+            &output.replace(
+                "ARCNIX_END\n",
+                "ARCNIX_TZNOW\tAsia/Tokyo\t2026-12-01 17:00:00\nARCNIX_END\n",
+            ),
+            Implementation::Debian,
+            "deploy",
+        )
+        .unwrap();
+        assert_eq!(spool.crontabs.len(), 1);
+        assert_eq!(spool.crontabs[0].owner, "www-data");
+        assert!(
+            matches!(&spool.crontabs[0].lines[0], Line::Job(j) if j.command.starts_with("php"))
+        );
+        assert_eq!(spool.zones["Asia/Tokyo"], at("2026-12-01 17:00:00"));
     }
 
     #[test]

@@ -3889,3 +3889,4 @@ Debian cron 会跳过此文件：文件名包含字母、数字、_ 和 - 以外
 每月 {1} 日以及每个 {2} 的 {0}	At {} on day {} of the month, and on {}
 每个 {1} 的 {0}	At {} on {}
 {1} 的 {0}	At {} in {}
+每月 {1} 日中恰逢 {2} 的日子 {0}	At {} on day {} of the month when it is a {}

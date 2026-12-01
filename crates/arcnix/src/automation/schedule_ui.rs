@@ -324,9 +324,9 @@ pub(crate) fn event(
                             s.schedule.spool_error = i18n::translate(message)
                         }
                     }
-                    if spool.access == Access::Granted || s.schedule.spool.is_none() {
-                        s.schedule.spool = Some(Rc::new(spool));
-                    }
+                    // A refusal replaces an earlier reading, so the password
+                    // field shows again.
+                    s.schedule.spool = Some(Rc::new(spool));
                 }
                 Err(error) => s.schedule.spool_error = i18n::translate(&error),
                 Ok(_) => s.schedule.spool_error = "Invalid crontab response".into(),
@@ -351,13 +351,15 @@ fn notice(state: Cage<State>, class: &'static str, message: fn(&State) -> String
         .content(state.map(message))
 }
 
-fn timers(s: &State) -> Vec<Timer> {
+/// The timers shown, with the server's "now" of the reading, which their
+/// relative times depend on.
+fn timers(s: &State) -> Vec<(Timer, i64)> {
     reading(s)
         .map(|r| {
             r.timers
                 .iter()
                 .filter(|t| matches(s, &[&t.id, &t.description, &t.unit]))
-                .cloned()
+                .map(|t| (t.clone(), r.clock.epoch))
                 .collect()
         })
         .unwrap_or_default()
@@ -381,10 +383,11 @@ fn timer_list(ui: Ui) -> impl Widget {
         ),
         col().class("nginx-sites").fill(
             each(state.map(timers))
-                .key(|t| format!("{}:{}:{:?}", t.user, t.id, t.next))
+                // Every field shown is in the key, so a new reading rebuilds
+                // the row instead of leaving old times and results.
+                .key(|(t, now)| format!("{now}:{t:?}"))
                 .children(move |item| {
-                    let timer = item.value.get();
-                    let now = ui.state.with(|s| reading(s).map_or(0, |r| r.clock.epoch));
+                    let (timer, now) = item.value.get();
                     let (last, failed) = timer_last(&timer, now);
                     let logs = ui.clone();
                     let unit = timer.unit.clone();
@@ -437,20 +440,35 @@ fn timer_list(ui: Ui) -> impl Widget {
     ))
 }
 
-fn crontabs(s: &State) -> Vec<Crontab> {
+/// The crontabs shown, with the filter and the reading's "now", which the
+/// cards depend on.
+fn crontabs(s: &State) -> Vec<(Crontab, String, i64)> {
     let mut out: Vec<Crontab> = reading(s).map(|r| r.crontabs.clone()).unwrap_or_default();
     if let Some(spool) = &s.schedule.spool {
         out.extend(spool.crontabs.iter().cloned());
     }
-    out
+    let epoch = reading(s).map_or(0, |r| r.clock.epoch);
+    out.into_iter()
+        .map(|c| (c, s.schedule.filter.clone(), epoch))
+        .collect()
 }
 
 fn crontab_card(ui: Ui, crontab: Crontab) -> impl Widget {
     let state = ui.state;
     let (user, now_reading) = state.with(|s| {
+        // Other users' crontabs bring the zones of their own CRON_TZ lines.
+        let reading = reading(s).map(|r| {
+            let mut merged = r.as_ref().clone();
+            if crontab.source == Source::Spool
+                && let Some(spool) = &s.schedule.spool
+            {
+                merged.zones.extend(spool.zones.clone());
+            }
+            Rc::new(merged)
+        });
         (
-            reading(s).map(|r| r.user.clone()).unwrap_or_default(),
-            reading(s).cloned(),
+            reading.as_ref().map(|r| r.user.clone()).unwrap_or_default(),
+            reading,
         )
     });
     let filtered: Vec<Line> = crontab
@@ -692,8 +710,8 @@ fn cron_view(ui: Ui) -> impl Widget {
     col().class("schedule-cron").fill((
         col().class("schedule-cards").fill(
             each(state.map(crontabs))
-                .key(|c| format!("{:?}:{}:{}:{:?}", c.source, c.path, c.owner, c.lines))
-                .children(move |item| crontab_card(cards.clone(), item.value.get())),
+                .key(|(c, filter, now)| format!("{now}:{filter}:{c:?}"))
+                .children(move |item| crontab_card(cards.clone(), item.value.get().0)),
         ),
         periodic_list(ui.clone()),
         spool_card(ui),

@@ -574,14 +574,14 @@ PostgreSQL 快照可选择恢复到新的数据库：重新核对快照标签和
 读取（`scheduled_jobs.rs`）以 SSH 账户运行一个 shell 脚本：
 - 服务器时钟：Unix 时间、本地时间、UTC 偏移和时区名称（来自 `timedatectl`、`/etc/localtime` 或 `/etc/timezone`）。
 - cron 实现：systemd-cron（其 crontab 生成器）、cronie（`crond`）或 Debian cron（`cron`），`cron.service`/`crond.service` 的状态，以及是否安装了 anacron。
-- 账户的 crontab（`crontab -l`）、`/etc/crontab`、`/etc/cron.d` 中的每个文件、`/etc/anacrontab`，以及 `/etc/cron.{hourly,daily,weekly,monthly}` 中的脚本和 run-parts 是否会运行它们（可执行，且文件名只含字母、数字、`_` 和 `-`）。
+- 账户的 crontab（`crontab -l`）、`/etc/crontab`、`/etc/cron.d` 中的每个文件、`/etc/anacrontab`，以及 `/etc/cron.{hourly,daily,weekly,monthly}` 中的脚本和 run-parts 是否会运行它们（可执行，且文件名被 run-parts 接受：Debian 的 run-parts 只接受字母、数字、`_` 和 `-`；cronie 的只跳过 `~`、`.rpmsave` 等备份和软件包残留文件）。
 - systemd 定时器（系统级和账户的用户定时器）：`systemctl show` 给出每个定时器的 `OnCalendar=` 或单调触发条件、下次和上次触发时间以及它启动的单元，并给出该单元上次运行的结果和退出码。时间戳用 `date -d` 转为 Unix 时间。系统定时器可链接到监控应用日志查看器中该单元的 journal。
 
-其他用户的 crontab（`/var/spool/cron/crontabs` 或 `/var/spool/cron`）只有 root 能读取，因此只在请求时通过 sudo（`administrator.rs`）读取，密码仅在本次请求中通过标准输入发送。
+其他用户的 crontab（`/var/spool/cron/crontabs` 或 `/var/spool/cron`）只有 root 能读取，因此只在请求时通过 sudo（`administrator.rs`）读取，密码仅在本次请求中通过标准输入发送；读取时也会报告它们的 `CRON_TZ` 时区的当前时间。
 
 cron 解析器支持范围、步长（`*/15`、`1-30/2`、`5/10`）、列表、月份和星期名称、表示星期日的 `7`，`@reboot`、`@yearly`/`@annually`、`@monthly`、`@weekly`、`@daily`/`@midnight` 和 `@hourly` 宏，变量行、注释，以及系统 crontab 的用户字段。无法读取的行按原文列出并说明原因。`CRON_TZ` 在 cronie 和 systemd-cron 上作用于之后的任务；Debian cron 不支持它，因此使用服务器时区。
 
-每个任务都以通俗文字说明，并给出接下来三次运行时间，按服务器时区（或任务的 `CRON_TZ`，读取时也会报告该时区的当前时间）的本地时间计算，并显示时区名称。日期和星期都有限制时，按 Vixie cron 的规则，任一匹配即可；以 `*` 开头的字段在此规则中视为不限制。Debian cron 会跳过文件名含其他字符的 `/etc/cron.d` 文件，应用会标出它们。夏令时切换时跳过或重复的那一小时不做模拟。
+每个任务都以通俗文字说明，并给出接下来三次运行时间，按服务器时区（或任务的 `CRON_TZ`，读取时也会报告该时区的当前时间）的本地时间计算，并显示时区名称。与 Vixie cron 和 cronie 一致：日期或星期字段以 `*` 开头时（即使带步长，如 `*/2`），某天必须同时满足两个字段；只有两个字段都不以 `*` 开头时，满足任一即可。Debian cron 会跳过文件名含其他字符的 `/etc/cron.d` 文件，应用会标出它们。夏令时切换时跳过或重复的那一小时不做模拟。
 
 Linux CI 安装 cron，为 runner 账户和（通过 sudo）`nobody` 各设置一个 crontab，然后运行 `scheduled_jobs_integration`：读取 runner 的定时器、`/etc/crontab`、周期文件夹以及账户的 crontab 和下次运行时间，通过 sudo 读取 `nobody` 的 crontab，并在 Rocky Linux 9 容器中读取 RHEL 系布局（cronie、`/etc/cron.d/0hourly`、anacron）。
 
