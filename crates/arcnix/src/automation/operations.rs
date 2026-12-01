@@ -132,6 +132,16 @@ impl Ui {
             self.op_send(OpAction::Apply(plan));
         }
     }
+    /// Opens the journal of `unit` in the Monitor app's log viewer.
+    pub(crate) fn open_unit_logs(&self, unit: &str) {
+        let unit = unit.to_owned();
+        self.state.revise(|s| {
+            monitor_ui::set_section(s, monitor_ui::Section::Logs);
+            s.system_logs.select_service(unit);
+        });
+        self.open_desktop_app(WorkspacePage::Monitor);
+        self.observability_enter();
+    }
     fn service_logs(&self) {
         let unit = self.state.with(|s| s.operations.selected.clone());
         if unit.is_empty() || !self.state.with(ready) {

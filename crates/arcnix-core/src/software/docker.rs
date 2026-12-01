@@ -1230,6 +1230,44 @@ pub fn operate(session: &RemoteSession, id: &str, operation: &Operation) -> Resu
     Ok(())
 }
 
+/// A container port Docker publishes on an address other than loopback.
+/// Docker's own chains let traffic to it through ahead of UFW's rules and of
+/// Fail2ban's default actions.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Published {
+    pub container: String,
+    /// `port/protocol` on the server.
+    pub port: String,
+}
+
+/// Collects the published ports from one line of
+/// `docker ps --format '{{.Names}}\t{{.Ports}}'`.
+pub fn parse_published(line: &str, published: &mut std::collections::BTreeSet<Published>) {
+    let Some((container, ports)) = line.split_once('\t') else {
+        return;
+    };
+    for entry in ports.split(", ") {
+        let Some((host, target)) = entry.trim().split_once("->") else {
+            continue;
+        };
+        let Some((address, port)) = host.rsplit_once(':') else {
+            continue;
+        };
+        let address = address.trim_start_matches('[').trim_end_matches(']');
+        if address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+        {
+            continue;
+        }
+        let protocol = target.rsplit_once('/').map_or("tcp", |(_, p)| p);
+        published.insert(Published {
+            container: container.trim().to_owned(),
+            port: format!("{port}/{protocol}"),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

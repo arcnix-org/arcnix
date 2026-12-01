@@ -7,6 +7,7 @@ pub mod docker_daemon;
 pub mod docker_pull;
 pub mod docker_registry;
 pub mod fail2ban;
+pub mod firewall;
 pub mod installation_plan;
 pub mod installers;
 mod native_packages;

@@ -502,6 +502,26 @@ PostgreSQL 快照可选择恢复到新的数据库：重新核对快照标签和
 
 `backup_evidence` 与最近 10 个任务列表分开保存：最多保留 512 组策略／服务器／操作记录，每组区分最后尝试与最后成功。记录包含策略版本、原服务器地址／指纹、任务开始及确认时间、退出码、仓库、快照或恢复目标。新失败及旧任务的晚到查询不会抹除较新成功记录；策略或服务器身份变化会标明旧配置。客户端尚未查询到服务器结果时，不生成成功确认。时间展示以成功任务开始时间为准，避免把晚到查询当作刚完成的备份。
 
+## 防火墙（UFW）
+
+服务器有 `ufw`（在 PATH 中、`/usr/sbin/ufw` 或 `/sbin/ufw`）时，应用检测会加入 `ufw`，应用中显示“防火墙”窗口。与 Nginx 一样，默认不放到桌面上。
+
+读取和修改都以 root 运行：直接运行，或通过 sudo，先用 `sudo -n`，再用用户输入的密码，密码只通过标准输入传递（`administrator.rs`）。窗口显示 UFW 是否启用、入站／出站／路由转发的默认策略、日志级别、IPv6 以及规则。规则来自 `/etc/ufw/user.rules` 和 `user6.rules` 中的 `### tuple ###` 行，因此 UFW 停用时也会列出，编号与 `ufw delete 编号` 的计数一致：先 IPv4 规则，IPv6 开启时再接 IPv6 规则。Arcnix 无法识别的行按原文列出，仍可删除。Docker 发布的容器端口会单独列出，并提示 UFW 不会过滤它们。
+
+可以进行的更改：启用或停用 UFW，设置入站或出站默认策略，添加规则（允许、限速、丢弃或拒绝；TCP、UDP 或两者；单个端口、范围或列表；可选的来源地址或网段以及注释），或按编号删除规则。删除时会带上该规则的 tuple 行，若该编号已不是这条规则则拒绝执行。
+
+每项更改都在服务器端恢复定时器的保护下进行（`firewall.rs`）。防火墙会继续放行已建立的连接，所以添加了阻止 SSH 的规则后，Arcnix 正在使用的会话通常仍然存活，断开检测和在该会话上执行命令都无法发现被锁在外面。
+1. 管理员脚本把 `/etc/ufw/*.rules`、`ufw.conf`、`/etc/default/ufw` 以及 UFW 是否启用保存到 `/var/lib/arcnix/firewall/<id>/`（仅 root 可访问），并写入 `<id>.restore`。
+2. 在应用任何更改之前，先启动 `systemd-run --on-active=<N>s --unit=arcnix-firewall-restore-<id>`，到期运行恢复脚本：放回这些文件并运行 `ufw --force enable` 和 `ufw reload`，原来停用时则运行 `ufw --force disable`。定时器无法启动时不做任何更改；更改本身失败时立即恢复文件。
+3. 客户端确认读取结果中已出现该更改，然后打开一个新的 SSH 连接（使用已信任的主机密钥和已保存凭据完成完整握手），并通过这个新连接执行确认。确认会停止定时器，并通过重命名文件夹认领保存的文件；恢复脚本也以同样方式认领，两者只有一个能成功。
+4. 新连接或确认失败时，客户端立即通过现有会话恢复；若 Arcnix 已关闭或这一步也失败，定时器会自行恢复。由定时器执行的回滚会留下提示，窗口在下次读取时显示。
+
+N 为服务器连接超时的两倍加 90 秒，至少 120 秒，因为应用更改的过程也在定时器计时之内；确认对话框中会说明。更改在单独的线程中通过自己的 SSH 连接运行，等待期间不占用工作线程的会话；更改应用后，关闭窗口不再取消确认或回滚。回滚时若发现确认其实已经完成（只是回复丢失），会报告更改已确认。服务器没有 systemd（`systemd-run` 和 `/run/systemd/system`）时，或另一项更改仍在等待确认时，拒绝更改。
+
+发送更改前，窗口和 `firewall::change` 会根据 `SSH_CONNECTION` 检查与当前连接相同的新 SSH 连接（客户端地址到 SSH 端口）是否仍会被放行：先看第一条匹配的规则，再看入站默认策略。启用 UFW、把入站策略设为丢弃或拒绝、删除规则、添加丢弃或拒绝规则，若会阻止这些连接则被拒绝。检查无法判断的规则（指定网卡或来源端口的规则）不算作放行；当前规则看起来已经会阻止该连接时，检查不作判断，由定时器兜底。
+
+Linux CI 安装 UFW 和 OpenSSH，创建一个通过 veth 对连接的网络命名空间（访问本机地址会走回环网卡，而 UFW 总是放行回环），并在其中运行 `firewall_integration`。脚本在真实的 UFW 和 systemd 上运行；阻止 SSH 的删除在无人确认时由定时器撤销，并用新的 SSH 握手验证；`firewall::change` 通过带 sudo 密码的 SSH 端到端运行，包括一次由新连接发现的真实锁死。
+
 ## Nginx
 
 服务器上有 `nginx` 可执行文件（PATH 中或 `/usr/sbin/nginx`），或 `docker ps -a` 列出的容器镜像或命令含 `nginx` 时，应用检测加入 `nginx`，Apps 显示 Nginx 窗口，App Center 的 Nginx 页按钮变为「打开」。与 pgAdmin 相同，Nginx 不默认放上桌面或写入窗口位置，避免较早版本读取桌面设置时遇到不认识的应用。
@@ -591,6 +611,24 @@ Linux CI 安装 `caddy` 软件包并启动一个挂载 Caddyfile 的 `caddy:2-al
 一个管理员脚本读取 `fail2ban-client --version`、`status`，并对每个 jail 读取 `status <jail>` 和 `get <jail> bantime|findtime|maxretry`，再用 `docker ps` 列出容器发布的端口。封禁或解封（`set <jail> banip|unbanip <address>`）在同一脚本开头执行，窗口无需再次输入密码即可显示结果。即使前面的步骤失败，后续步骤仍会执行；失败信息在读取结果的标头之后输出，并在之后核对读取结果，因此 Fail2ban 接受但实际未解除的解封也会被报告。解封使用 jail 中列出的原始地址写法（对 Fail2ban 来说 `::ffff:192.0.2.1` 与 `192.0.2.1` 是不同条目）。仅对由字母、数字和 `._-@+:` 组成的 jail 名称发送命令（其他 jail 只读显示），地址必须能解析为 IPv4 或 IPv6，两者都经过引用。sudo 以 `LC_ALL=C` 运行，以便在任何语言的服务器上识别其拒绝信息；核心代码拒绝封禁当前连接自身的地址。
 
 当某个 jail 封禁了客户端自己的地址时，窗口会标出并提供在所有相关 jail 中解封；拒绝封禁该地址。Docker 在非回环地址发布端口时，窗口说明这些端口的流量经过 Docker 自己的链，Fail2ban 的默认动作不覆盖它们。每个 jail 最多列出 200 个被封禁的地址，更长的列表需用筛选缩小。不提供配置编辑。Linux CI 任务会安装 Fail2ban 并配置一个 polling jail，对其运行 `fail2ban_integration`。
+
+## 计划任务
+
+“计划任务”应用显示服务器自己安排的任务；Arcnix 没有自己的调度器，此应用也不写入任何内容。服务器有 `crontab` 或 `systemctl` 时，应用检测会加入 `schedule`。与 Nginx 一样，默认不放到桌面上。
+
+读取（`scheduled_jobs.rs`）以 SSH 账户运行一个 shell 脚本：
+- 服务器时钟：Unix 时间、本地时间、UTC 偏移和时区名称（来自 `timedatectl`、`/etc/localtime` 或 `/etc/timezone`）。
+- cron 实现：systemd-cron（其 crontab 生成器）、cronie（`crond`）或 Debian cron（`cron`），`cron.service`/`crond.service` 的状态，以及是否安装了 anacron。
+- 账户的 crontab（`crontab -l`）、`/etc/crontab`、`/etc/cron.d` 中的每个文件、`/etc/anacrontab`，以及 `/etc/cron.{hourly,daily,weekly,monthly}` 中的脚本和 run-parts 是否会运行它们（可执行，且文件名被 run-parts 接受：Debian 的 run-parts 只接受字母、数字、`_` 和 `-`；cronie 的只跳过 `~`、`.rpmsave` 等备份和软件包残留文件）。
+- systemd 定时器（系统级和账户的用户定时器）：`systemctl show` 给出每个定时器的 `OnCalendar=` 或单调触发条件、下次和上次触发时间以及它启动的单元，并给出该单元上次运行的结果和退出码。时间戳用 `date -d` 转为 Unix 时间。系统定时器可链接到监控应用日志查看器中该单元的 journal。
+
+其他用户的 crontab（`/var/spool/cron/crontabs` 或 `/var/spool/cron`）只有 root 能读取，因此只在请求时通过 sudo（`administrator.rs`）读取，密码仅在本次请求中通过标准输入发送；读取时也会报告它们的 `CRON_TZ` 时区的当前时间。
+
+cron 解析器支持范围、步长（`*/15`、`1-30/2`、`5/10`）、列表、月份和星期名称、表示星期日的 `7`，`@reboot`、`@yearly`/`@annually`、`@monthly`、`@weekly`、`@daily`/`@midnight` 和 `@hourly` 宏，变量行、注释，以及系统 crontab 的用户字段。无法读取的行按原文列出并说明原因。`CRON_TZ` 在 cronie 和 systemd-cron 上作用于之后的任务；Debian cron 不支持它，因此使用服务器时区。
+
+每个任务都以通俗文字说明，并给出接下来三次运行时间，按服务器时区（或任务的 `CRON_TZ`，读取时也会报告该时区的当前时间）的本地时间计算，并显示时区名称。与 Vixie cron 和 cronie 一致：日期或星期字段以 `*` 开头时（即使带步长，如 `*/2`），某天必须同时满足两个字段；只有两个字段都不以 `*` 开头时，满足任一即可。Debian cron 会跳过文件名含其他字符的 `/etc/cron.d` 文件，应用会标出它们。夏令时切换时跳过或重复的那一小时不做模拟。
+
+Linux CI 安装 cron，为 runner 账户和（通过 sudo）`nobody` 各设置一个 crontab，然后运行 `scheduled_jobs_integration`：读取 runner 的定时器、`/etc/crontab`、周期文件夹以及账户的 crontab 和下次运行时间，通过 sudo 读取 `nobody` 的 crontab，并在 Rocky Linux 9 容器中读取 RHEL 系布局（cronie、`/etc/cron.d/0hourly`、anacron）。
 
 ## 跨服务器配置发布与恢复（历史设计，桌面页面已移除）
 

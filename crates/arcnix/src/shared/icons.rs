@@ -94,6 +94,8 @@ icons! {
     Redis => "redis", "redis";
     Shield => "shield", "fail2ban";
     Caddy => "caddy", "caddy";
+    Firewall => "firewall", "firewall";
+    Schedule => "schedule", "schedule";
     Disks => "disks", "disks";
     Monitor => "monitor", "monitor";
     AppCenter => "app-center", "center";

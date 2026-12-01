@@ -3,6 +3,7 @@ pub(crate) mod caddy_ui;
 pub(crate) mod compose_ui;
 pub(crate) mod docker_ui;
 pub(crate) mod fail2ban_ui;
+pub(crate) mod firewall_ui;
 pub(crate) mod installation_ui;
 pub(crate) mod nginx_ui;
 mod package_browser;

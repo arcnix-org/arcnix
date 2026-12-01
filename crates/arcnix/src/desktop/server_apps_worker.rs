@@ -112,6 +112,19 @@ pub enum Action {
         text: String,
     },
     CaddyCertificates(String),
+    /// Reads UFW, or applies a change behind its restore timer.
+    Firewall {
+        change: Option<arcnix_core::firewall::Change>,
+        sudo: zeroize::Zeroizing<String>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+    ScheduleRead,
+    /// Other users' crontabs, through sudo.
+    ScheduleSpool {
+        sudo: zeroize::Zeroizing<String>,
+        implementation: arcnix_core::scheduled_jobs::Implementation,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 pub enum Reply {
     Applications(server_apps::Applications),
@@ -168,9 +181,56 @@ pub enum Reply {
     Caddy(arcnix_core::caddy::Reading),
     CaddyFormatted(String),
     CaddyCertificates(arcnix_core::nginx::Certificates),
+    Firewall(arcnix_core::firewall::Reading),
+    Schedule(arcnix_core::scheduled_jobs::Reading),
+    ScheduleSpool(arcnix_core::scheduled_jobs::Spool),
 }
+/// Applies a firewall change on a thread of its own. It opens its own SSH
+/// connection to read and apply, and opens another one, a fresh handshake,
+/// to confirm, so the worker's session is never held for the minutes a slow
+/// confirmation or rollback can take.
+pub fn firewall_change(
+    profile: &arcnix_core::ServerProfile,
+    fingerprint: &str,
+    secret: &str,
+    change: &arcnix_core::firewall::Change,
+    sudo: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<Reply> {
+    let open = || {
+        arcnix_core::remote::PendingConnection::open_for_known_host(profile, fingerprint)?
+            .authenticate(secret, fingerprint)
+    };
+    let session = open()?;
+    Ok(Reply::Firewall(arcnix_core::firewall::change(
+        &session,
+        change,
+        Some(sudo).filter(|password| !password.is_empty()),
+        profile.connection.unwrap_or_default().timeout_seconds,
+        cancel,
+        &open,
+    )?))
+}
+
+/// Reads UFW; the server's connection timeout sets the restore window shown.
+pub fn firewall_read(
+    session: &RemoteSession,
+    sudo: &str,
+    timeout_seconds: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<Reply> {
+    Ok(Reply::Firewall(arcnix_core::firewall::read(
+        session,
+        Some(sudo).filter(|password| !password.is_empty()),
+        timeout_seconds,
+        cancel,
+    )?))
+}
+
 pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> {
     Ok(match action {
+        // The worker runs these itself: they need the connection details.
+        Action::Firewall { .. } => anyhow::bail!("Connect a server first"),
         Action::SystemPower(action) => {
             session.system_power(action)?;
             Reply::Operated
@@ -270,6 +330,17 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
         Action::CaddyCertificates(command) => {
             Reply::CaddyCertificates(arcnix_core::nginx::read_certificates(session, &command)?)
         }
+        Action::ScheduleRead => Reply::Schedule(arcnix_core::scheduled_jobs::read(session)?),
+        Action::ScheduleSpool {
+            sudo,
+            implementation,
+            cancel,
+        } => Reply::ScheduleSpool(arcnix_core::scheduled_jobs::read_spool(
+            session,
+            Some(sudo.as_str()).filter(|p| !p.is_empty()),
+            implementation,
+            &cancel,
+        )?),
         Action::NginxLogs(command) => {
             Reply::NginxLogs(arcnix_core::nginx::read_logs(session, &command)?)
         }
