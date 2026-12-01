@@ -60,6 +60,12 @@ impl Default for Definition {
         }
     }
 }
+/// The Caddyfile a new Caddy project starts with: the image's own default
+/// page, which the Caddy app's form can edit.
+pub const STARTER_CADDYFILE: &str = "# Caddy reads this file from the Compose project folder.\n# Edit it in the Caddy app, which checks it before reloading Caddy.\n:80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n";
+
+const CADDYFILE_MOUNT: &str = "      - type: bind\n        source: ./Caddyfile\n        target: /etc/caddy/Caddyfile\n        read_only: true\n";
+
 pub const SHELL: &str = r#"set -eu
 if ! command -v docker >/dev/null 2>&1 && test -x /snap/bin/docker; then export PATH="$PATH:/snap/bin"; fi
 command -v docker >/dev/null
@@ -95,6 +101,14 @@ impl Definition {
         Ok(())
     }
     pub fn yaml(&self) -> Result<String> {
+        self.yaml_with(true)
+    }
+    /// The Compose file as Arcnix wrote it before Caddy projects mounted
+    /// their Caddyfile; such a project can be moved to the mount.
+    pub fn yaml_without_caddyfile(&self) -> Result<String> {
+        self.yaml_with(false)
+    }
+    fn yaml_with(&self, caddyfile: bool) -> Result<String> {
         self.validate()?;
         let host = if self.address.contains(':') {
             format!("[{}]", self.address)
@@ -106,6 +120,7 @@ impl Definition {
         let extra=match self.kind {
             Kind::Nginx=>"    volumes:\n      - type: bind\n        source: ./html\n        target: /usr/share/nginx/html\n        read_only: true\n".to_owned(),
             Kind::Redis=>"    command: [\"redis-server\", \"--appendonly\", \"yes\"]\n    volumes:\n      - app-data:/data\n".into(),
+            Kind::Caddy if caddyfile=>format!("    volumes:\n{CADDYFILE_MOUNT}      - app-data:/data\n      - app-config:/config\n"),
             Kind::Caddy=>"    volumes:\n      - app-data:/data\n      - app-config:/config\n".into(),
         };
         let volumes = match self.kind {
@@ -120,10 +135,19 @@ impl Definition {
     pub fn install(&self) -> Result<Template> {
         let yaml = self.yaml()?;
         let manifest = serde_json::to_string(self)?;
-        let html = if self.kind == Kind::Nginx {
-            "mkdir -m 755 \"$arcnix_dir/html\"\nprintf '<!doctype html><title>Arcnix</title><h1>Nginx is ready</h1>\\n' > \"$arcnix_dir/html/index.html\"\nchmod 644 \"$arcnix_dir/html/index.html\""
-        } else {
-            ""
+        let caddyfile;
+        let html = match self.kind {
+            Kind::Nginx => {
+                "mkdir -m 755 \"$arcnix_dir/html\"\nprintf '<!doctype html><title>Arcnix</title><h1>Nginx is ready</h1>\\n' > \"$arcnix_dir/html/index.html\"\nchmod 644 \"$arcnix_dir/html/index.html\""
+            }
+            Kind::Caddy => {
+                caddyfile = format!(
+                    "printf '%s' {} | base64 -d > \"$arcnix_dir/Caddyfile\"\nchmod 644 \"$arcnix_dir/Caddyfile\"",
+                    q(&STANDARD.encode(STARTER_CADDYFILE))
+                );
+                &caddyfile
+            }
+            Kind::Redis => "",
         };
         install_task(
             &self.name,
@@ -439,9 +463,112 @@ cd "$arcnix_dir"
         script,
     )
 }
+impl Definition {
+    /// Moves a Caddy project made before the Caddyfile mount onto it: copies
+    /// the Caddyfile the container reads into the project folder (or writes
+    /// the starter file if it can't), writes the new Compose file and
+    /// recreates the container. Refused if the Compose file is no longer the
+    /// one Arcnix wrote, which `digest` (its SHA-256) pins.
+    pub fn mount_caddyfile(&self, digest: &str) -> Result<Template> {
+        ensure!(
+            self.kind == Kind::Caddy,
+            "Only Caddy projects mount a Caddyfile"
+        );
+        ensure!(
+            digest == crate::configurations::hash(self.yaml_without_caddyfile()?.as_bytes()),
+            "The Compose file was changed by hand; add the Caddyfile mount to it yourself"
+        );
+        let name = &self.name;
+        let script = format!(
+            r#"# arcnix:compose:caddyfile
+{SHELL}
+umask 022
+arcnix_dir="$arcnix_base/{name}"
+test -d "$arcnix_dir" && test ! -L "$arcnix_dir"
+test -f "$arcnix_dir/compose.yaml" && test ! -L "$arcnix_dir/compose.yaml"
+arcnix_digest=$(sha256sum "$arcnix_dir/compose.yaml" | cut -d' ' -f1)
+test "$arcnix_digest" = '{digest}' || {{ printf 'Compose file changed; refresh and review again
+' >&2; exit 1; }}
+cd "$arcnix_dir"
+if [ ! -e Caddyfile ]; then
+  if ! timeout -k 5s 60s docker --host "$arcnix_socket" compose --project-name 'arcnix-{name}' --file compose.yaml cp application:/etc/caddy/Caddyfile ./Caddyfile; then
+    rm -f Caddyfile
+    printf '%s' {starter} | base64 -d > Caddyfile
+    printf 'The container had no Caddyfile to copy; wrote the starter file
+'
+  fi
+  chmod 644 Caddyfile
+fi
+test -f Caddyfile && test ! -L Caddyfile
+cp -p compose.yaml .compose.yaml.before
+printf '%s' {yaml} | base64 -d > .compose.yaml.tmp
+mv -fT .compose.yaml.tmp compose.yaml
+if ! timeout -k 5s 900s docker --host "$arcnix_socket" compose --project-name 'arcnix-{name}' --file compose.yaml config --quiet; then
+  mv -fT .compose.yaml.before compose.yaml
+  printf 'Compose refused the new file; the old one was put back
+' >&2
+  exit 1
+fi
+rm -f .compose.yaml.before
+timeout -k 5s 900s docker --host "$arcnix_socket" compose --project-name 'arcnix-{name}' --file compose.yaml up --detach --no-build --wait --wait-timeout 120
+printf 'Caddy now reads %s
+' "$arcnix_dir/Caddyfile"
+"#,
+            starter = q(&STANDARD.encode(STARTER_CADDYFILE)),
+            yaml = q(&STANDARD.encode(self.yaml()?)),
+        );
+        template(
+            format!("Compose {name}: mount the Caddyfile from the project folder"),
+            script,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caddy_projects_mount_their_caddyfile() {
+        let caddy = Definition {
+            name: "web".into(),
+            kind: Kind::Caddy,
+            image: Kind::Caddy.image().into(),
+            ..Default::default()
+        };
+        let yaml = caddy.yaml().unwrap();
+        assert!(yaml.contains("        source: ./Caddyfile\n        target: /etc/caddy/Caddyfile\n        read_only: true\n"));
+        assert!(yaml.contains("app-data:/data") && yaml.contains("app-config:/config"));
+        let legacy = caddy.yaml_without_caddyfile().unwrap();
+        assert!(!legacy.contains("Caddyfile"));
+        let install = caddy.install().unwrap().snippet.command;
+        assert!(install.contains(&STANDARD.encode(STARTER_CADDYFILE)));
+        assert!(install.contains("chmod 644 \"$arcnix_dir/Caddyfile\""));
+        // The starter file is a simple site the Caddy app's form can edit.
+        let starter = crate::caddy_config::structure(STARTER_CADDYFILE).unwrap();
+        assert!(starter.sites().next().unwrap().simple.is_some());
+
+        let moved = caddy
+            .mount_caddyfile(&crate::configurations::hash(legacy.as_bytes()))
+            .unwrap()
+            .snippet
+            .command;
+        assert!(moved.contains(&crate::configurations::hash(legacy.as_bytes())));
+        assert!(moved.contains("cp application:/etc/caddy/Caddyfile ./Caddyfile"));
+        assert!(moved.find("config --quiet").unwrap() < moved.find("up --detach").unwrap());
+        assert!(
+            caddy
+                .mount_caddyfile(&crate::configurations::hash(yaml.as_bytes()))
+                .is_err()
+        );
+        let nginx = Definition::default();
+        assert!(
+            nginx
+                .mount_caddyfile(&crate::configurations::hash(
+                    nginx.yaml().unwrap().as_bytes()
+                ))
+                .is_err()
+        );
+    }
     #[test]
     fn compose_definitions_are_closed_and_deployments_are_server_owned() {
         let d = Definition::default();

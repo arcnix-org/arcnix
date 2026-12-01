@@ -513,7 +513,7 @@ PostgreSQL 快照可选择恢复到新的数据库：重新核对快照标签和
 每项更改都在服务器端恢复定时器的保护下进行（`firewall.rs`）。防火墙会继续放行已建立的连接，所以添加了阻止 SSH 的规则后，Arcnix 正在使用的会话通常仍然存活，断开检测和在该会话上执行命令都无法发现被锁在外面。
 1. 管理员脚本把 `/etc/ufw/*.rules`、`ufw.conf`、`/etc/default/ufw` 以及 UFW 是否启用保存到 `/var/lib/arcnix/firewall/<id>/`（仅 root 可访问），并写入 `<id>.restore`。
 2. 在应用任何更改之前，先启动 `systemd-run --on-active=<N>s --unit=arcnix-firewall-restore-<id>`，到期运行恢复脚本：放回这些文件并运行 `ufw --force enable` 和 `ufw reload`，原来停用时则运行 `ufw --force disable`。定时器无法启动时不做任何更改；更改本身失败时立即恢复文件。
-3. 客户端确认读取结果中已出现该更改，然后打开一个新的 SSH 连接（使用已信任的主机密钥和已保存凭据完成完整握手），并通过这个新连接执行确认。确认会停止定时器，并通过重命名文件夹认领保存的文件；恢复脚本也以同样方式认领，两者只有一个能成功。
+3. 客户端确认读取结果中已出现该更改，然后打开一个新的 SSH 连接（使用已信任的主机密钥和已保存凭据完成完整握手），并通过这个新连接执行确认。确认脚本和恢复脚本共用一把目录锁。确认脚本先写入确认标记，再停止定时器。如果恢复失败，服务器会保留快照，以便重试。
 4. 新连接或确认失败时，客户端立即通过现有会话恢复；若 Arcnix 已关闭或这一步也失败，定时器会自行恢复。由定时器执行的回滚会留下提示，窗口在下次读取时显示。
 
 N 为服务器连接超时的两倍加 90 秒，至少 120 秒，因为应用更改的过程也在定时器计时之内；确认对话框中会说明。更改在单独的线程中通过自己的 SSH 连接运行，等待期间不占用工作线程的会话；更改应用后，关闭窗口不再取消确认或回滚。回滚时若发现确认其实已经完成（只是回复丢失），会报告更改已确认。服务器没有 systemd（`systemd-run` 和 `/run/systemd/system`）时，或另一项更改仍在等待确认时，拒绝更改。
@@ -578,6 +578,31 @@ Linux CI 安装 UFW 和 OpenSSH，创建一个通过 veth 对连接的网络命�
 - 单独挂载进容器的文件（如 `./nginx.conf:/etc/nginx/nginx.conf`）就地写入并保持 inode，替换会让容器继续读取旧文件；位于挂载文件夹中的文件仍原子替换。就地写入从清空文件起即视为已改动，中途失败时按同一 inode 写回原文件。
 - 重新加载使用 `docker exec <id> nginx -s reload`，同样等待容器中的 Nginx 主进程（与容器 PID 命名空间相同、进程标题为 `nginx: master` 的进程）启动新的子进程。健康检查地址为空时检查容器仍在运行且 Nginx 主进程存在（重新加载前在运行的容器随后停止视为失败）；站点域名通常不能从服务器直接访问，因此容器实例默认不填地址。容器未运行时只写入文件，不重新加载，Nginx 在容器启动时读取。
 - 新文件属主与所在文件夹相同（`/etc/nginx` 中为 root，Compose 项目文件夹中为项目所有者），权限 644。
+
+## Caddy
+
+服务器有 `caddy`（在 PATH 中、`/usr/bin/caddy` 或 `/snap/bin/caddy`），或 `docker ps -a` 列出的容器的镜像或命令包含 `caddy` 时，应用检测会加入 `caddy`，应用中显示 Caddy 窗口，App Center 页面按钮变为“打开”。与 Nginx 一样，默认不放到桌面上。
+
+读取以 SSH 账户运行 `crates/arcnix-core/src/software/caddy_read.py`（Python 3，60 秒时限），返回服务器上的 Caddy（`caddy.service` 或 `snap.caddy*` 单元）以及最多 20 个 Caddy 容器。每个实例会报告 Caddy 读取的 Caddyfile：`caddy run` 的 `--config`（来自单元的 `ExecStart` 或容器的命令），否则为 `/etc/caddy/Caddyfile`。容器的 Caddyfile 若由挂载带入，则在服务器上读取，否则通过 `docker exec cat` 只读读取。不是 Caddyfile 的配置（`--adapter` 不是 `caddyfile`，例如 JSON）显示为不可编辑。
+
+`caddy_config.rs` 读取 Caddyfile 的顶层块：全局选项块、片段 `(name) { }`、命名路由 `&(name) { }` 和站点块，以及它们的地址和行号；支持引号、注释、heredoc 和以 `\` 续行。Caddy 的适配器只把 Caddyfile 转为 JSON，所以 Arcnix 从不重建 Caddyfile。只有站点块不含注释（重写会丢掉注释）且内容恰好是以下两种形式之一时，才会以表单打开：
+- `reverse_proxy <上游>...`，上游为普通地址（没有匹配器、占位符或子块）；
+- `root * <文件夹>` 和 `file_server`，顺序不限。
+
+表单（地址，以及上游或文件夹）只替换正在编辑的文本中该块的行，并保留其缩进；添加站点会在末尾追加一个块，删除站点会删去其行。其他块按行号列出并以文本编辑。含有未用大括号书写的站点的文件只能以文本编辑。
+
+Caddyfile 通过配置发布器以 `Caddy` 类型发布：
+- 在服务器上，候选文件写在线上文件旁边，使相对 `import` 的解析与线上文件一致，并以服务账户身份，使用单元的 `Environment=` 和 `EnvironmentFile=` 变量（使 `{$VAR}` 占位符与服务看到的一致）以及临时 `HOME` 运行 `caddy validate --adapter caddyfile` 检查，避免检查时创建 caddy 用户之后无法写入的存储。重新加载为 `systemctl reload <单元>`，其中的 `caddy reload` 在新配置无法加载时失败并保留正在运行的配置。
+- 在容器中，候选文件在使用相同镜像、环境变量和挂载（全部只读）的临时容器中检查，并替换其中挂载的文件；Caddy 自己的存储写到其中的 tmpfs。重新加载为 `docker exec <容器> caddy reload --adapter caddyfile --config <容器内路径>`。单独挂载的 Caddyfile 会保留其 inode。
+- 健康检查地址在服务器上跟随正在编辑的文本中第一个站点，直到操作者自己填写（`https://名称/`；80 端口以及 443 以外的 `:端口` 用 `http://`），向本服务器的 Caddy 请求，除 5xx 以外的任何响应都算通过；容器默认留空，即检查容器是否仍在运行。重新加载或健康检查失败时，放回之前的文件并重新加载 Caddy。
+
+“用 caddy fmt 格式化”通过 SFTP 把正在编辑的文本上传到私有临时文件夹，以 SSH 账户运行实例自己的 `caddy fmt`（在容器中为 `docker exec -i … caddy fmt -`）。结果以“使用格式化结果”提供，不经确认不会替换文本。
+
+服务控制都是需要审阅的管理员任务：验证、重新加载（先验证）、重启（先验证）、启动和停止，通过 systemd 或 Docker 完成。“证书”部分列出站点提供的证书：对 Caddy 管理证书的站点名称，从服务器通过 HTTPS（443 端口，或容器发布的 443）读取，显示签发者和剩余天数；Caddy 会自行续期。
+
+App Center 的 Caddy Compose 模板会挂载 `./Caddyfile:/etc/caddy/Caddyfile`（只读），并写入一个提供镜像默认页面的入门 Caddyfile，它是一个简单站点。对于旧 App Center 项目中的 Caddy 容器，若其 `compose.yaml` 仍与 Arcnix 写入的文件完全一致（以 SHA-256 核对），窗口会提供“挂载 Caddyfile…”：一个需要审阅的任务，把容器中的 Caddyfile 复制出来（或写入入门文件），写入新的 `compose.yaml`，用 `docker compose config` 检查后重新创建容器。
+
+Linux CI 安装 `caddy` 软件包并启动一个挂载 Caddyfile 的 `caddy:2-alpine` 容器，然后运行 `caddy_integration`：读取两个实例；在服务器和容器中带健康检查发布（并保留挂载文件的 inode）；在线上文件改变之前拒绝无效的 Caddyfile；回滚一个能通过验证、但因端口被占用而在重新加载时失败的 Caddyfile；在两处运行 `caddy fmt`。
 
 ## Fail2ban
 

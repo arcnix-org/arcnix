@@ -3816,6 +3816,86 @@ Fail2ban 响应不完整	Incomplete Fail2ban response
 Fail2ban 报告的 jail 过多	Fail2ban reported too many jails
 无法检查服务器账户：{}	Cannot inspect the server account: {}
 部分更改未生效：	Some of the change didn't take effect:
+添加站点	Add site
+添加站点…	Add site…
+编辑站点	Edit site
+编辑…	Edit…
+验证…	Validate…
+刷新 Caddy	Refresh Caddy
+用 caddy fmt 格式化	Format with caddy fmt
+正在格式化…	Formatting…
+使用格式化结果	Use formatted
+忽略	Dismiss
+挂载 Caddyfile…	Mount the Caddyfile…
+未找到	Not found
+此服务器上未找到 Caddy。	No Caddy was found on this server.
+还没有站点。	No sites yet.
+站点地址	Site addresses
+请求转发到	Send requests to
+从此文件夹提供文件	Serve files from folder
+反向代理	Reverse proxy
+文件	Files
+没有 systemd 服务	no systemd service
+已过期	expired
+剩余 {} 天	{} days left
+Compose 项目 {}	Compose project {}
+反向代理到 {}	Reverse proxy to {}
+从 {} 提供文件	Files from {}
+第 {} 行 · 以文本编辑	Line {} · edited as text
+不是有效的 Caddyfile：{}	Not a valid Caddyfile: {}
+无法读取：{}	Not readable: {}
+Caddy 的 Caddyfile 尚不存在。	Caddy's Caddyfile does not exist yet.
+此账户无法读取 Caddyfile。	This account can't read the Caddyfile.
+Caddyfile 大于 128 KiB。	The Caddyfile is larger than 128 KiB.
+Caddyfile 不是 UTF-8 文本。	The Caddyfile isn't UTF-8 text.
+Caddy 读取的配置不是 Caddyfile（例如 JSON），因此 Arcnix 以只读方式显示。	Caddy reads a configuration that isn't a Caddyfile, such as JSON, so Arcnix shows it read-only.
+启动容器后才能读取其 Caddyfile。	Start the container to read its Caddyfile.
+此 Caddyfile 位于容器镜像内，只能读取。从服务器挂载后才能编辑。	This Caddyfile is inside the container image, so it can only be read. Mount it from the server to edit it.
+此服务器上的 Caddy 没有以 systemd 服务运行，因此 Arcnix 无法重新加载它。	Caddy runs without a systemd service on this server, so Arcnix can't reload it.
+无法读取 Caddyfile。	The Caddyfile could not be read.
+此账户无法使用 Docker，因此不会列出 Caddy 容器。将其加入 docker 组即可看到。	This account can't use Docker, so Caddy containers aren't listed. Add it to the docker group to see them.
+Docker 没有响应，因此不会列出 Caddy 容器。	Docker didn't answer, so Caddy containers aren't listed.
+此 Caddyfile 中有未用大括号书写的站点，因此其站点只能以文本编辑。	This Caddyfile has a site written without braces, so its sites can only be edited as text.
+此 App Center 项目创建于 Caddy 项目挂载 Caddyfile 之前。Arcnix 可以把容器中的 Caddyfile 复制到项目文件夹，并从那里挂载，以便在此编辑。	This App Center project was made before Caddy projects mounted their Caddyfile. Arcnix can copy the Caddyfile out of the container into the project folder and mount it from there, so it can be edited here.
+caddy fmt 给出了格式化后的 Caddyfile。要用它替换下方的文本吗？	caddy fmt suggests a formatted Caddyfile. Use it in place of the text below?
+caddy fmt 认为无需更改。	caddy fmt suggests no changes.
+Arcnix 会在替换文件前对新的 Caddyfile 运行 caddy validate，然后重新加载 Caddy。重新加载后会向本服务器请求该地址；若 30 秒内没有响应或只有服务器错误（5xx），就放回之前的文件。留空则只检查 Caddy 是否仍在运行。	Arcnix runs caddy validate on the new Caddyfile before replacing the file, then reloads Caddy. After the reload it asks this server for the address; if there is no answer, or only server errors (5xx), for 30 seconds, the previous file is put back. Leave it empty to check only that Caddy keeps running.
+例如 example.com、www.example.com 或 :8080。Caddy 会自行为域名获取 HTTPS 证书。	Such as example.com, www.example.com or :8080. Caddy gets HTTPS certificates for names on its own.
+这只会更改编辑器中的文本。发布之前服务器上不会有任何变化。	This changes only the text in the editor. Nothing on the server changes until you publish.
+Caddy 为其站点提供的证书，从服务器通过 HTTPS 读取。Caddy 会自行获取和续期。	The certificates Caddy serves for its sites, read from the server over HTTPS. Caddy obtains and renews them itself.
+验证 Caddyfile	Validate the Caddyfile
+检查 Caddy 读取的 Caddyfile，不做任何更改。	Checks the Caddyfile Caddy reads without changing anything.
+重新加载 Caddy	Reload Caddy
+检查 Caddyfile，然后在不中断连接的情况下加载它。新配置失败时 Caddy 会保留旧配置。	Checks the Caddyfile, then loads it without dropping connections. Caddy keeps the old configuration if the new one fails.
+重启 Caddy	Restart Caddy
+检查 Caddyfile，然后重启 Caddy。已打开的连接会断开。	Checks the Caddyfile, then restarts Caddy. Open connections are dropped.
+启动 Caddy	Start Caddy
+启动 Caddy 服务。	Starts the Caddy service.
+停止 Caddy	Stop Caddy
+停止 Caddy 服务。在重新启动之前，所有站点都不会响应。	Stops the Caddy service. Every site stops answering until it is started again.
+重启 Caddy 容器	Restart Caddy container
+检查 Caddyfile，然后重启容器。已打开的连接会断开。	Checks the Caddyfile, then restarts the container. Open connections are dropped.
+启动 Caddy 容器	Start Caddy container
+停止 Caddy 容器	Stop Caddy container
+停止容器。在重新启动之前，它提供的所有站点都不会响应。	Stops the container. Every site it serves stops answering until it is started again.
+Caddy 在此服务器上没有以 systemd 服务运行	Caddy runs without a systemd service on this server
+此 Caddyfile 位于容器镜像内；从服务器挂载后才能更改	This Caddyfile is inside the container image; mount it from the server to change it
+无法将文本读取为 Caddyfile：{error}	The text cannot be read as a Caddyfile: {error}
+读取 Caddy 需要服务器上安装 Python 3	Reading Caddy needs Python 3 on the server
+启动容器后才能格式化其 Caddyfile	Start the container to format its Caddyfile
+caddy fmt 失败：{}	caddy fmt failed: {}
+请输入站点地址，例如 example.com、:8080 或 http://example.com	Enter a site address such as example.com, :8080 or http://example.com
+请输入上游地址，例如 localhost:8080、app:3000 或 http://10.0.0.5:8080	Enter an upstream such as localhost:8080, app:3000 or http://10.0.0.5:8080
+请输入不含空格、引号或大括号的绝对文件夹路径	Enter an absolute folder path without spaces, quotes or braces
+请至少输入一个站点地址	Enter at least one site address
+请至少输入一个上游地址	Enter at least one upstream
+此站点只能以文本编辑	This site can only be edited as text
+此 Caddyfile 只能以文本编辑	This Caddyfile can only be edited as text
+该站点已不在 Caddyfile 中	The site is no longer in the Caddyfile
+此 Caddyfile 中有未用大括号书写的站点；请以文本方式添加站点	This Caddyfile has a site without braces; add the site as text
+此更改会影响其他块	The change would alter other blocks
+Compose {}：从项目文件夹挂载 Caddyfile	Compose {}: mount the Caddyfile from the project folder
+Compose 文件已被手动修改；请自行添加 Caddyfile 挂载	The Compose file was changed by hand; add the Caddyfile mount to it yourself
 防火墙	Firewall
 刷新防火墙	Refresh the firewall
 未启用	Inactive

@@ -808,6 +808,7 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 .app-nginx { --tile-tint: #2b9a5a; --tile-shade: #1d6b3f; }
 .app-redis { --tile-tint: #d93829; --tile-shade: #9e2118; }
 .app-fail2ban { --tile-tint: #c2410c; --tile-shade: #9a3412; }
+.app-caddy { --tile-tint: #0d9488; --tile-shade: #0f766e; }
 .app-firewall { --tile-tint: #2563eb; --tile-shade: #1e40af; }
 .app-schedule { --tile-tint: #7c3aed; --tile-shade: #5b21b6; }
 .desktop-app-label { font-size: 13px; line-height: 1.35; font-weight: 500; white-space: normal; text-align: center; }
@@ -3498,6 +3499,9 @@ button,
 
 /* Redis app. */
 .redis-overview-body, .redis-keys-view, .redis-diag-view, .redis-diag-sections { display: flex !important; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; flex: 1; }
+.caddy-body { display: flex !important; flex-direction: column; gap: 16px; }
+.caddy-instances { align-self: flex-start; flex-wrap: wrap; }
+.caddy-editor .nginx-file { min-height: 280px; }
 .firewall-body { display: flex !important; flex-direction: column; gap: 16px; }
 .firewall-policy { display: flex !important; align-items: center; gap: 12px; flex-wrap: wrap; }
 .firewall-policy-label { min-width: 88px; color: var(--muted); }
