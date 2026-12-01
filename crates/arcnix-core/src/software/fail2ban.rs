@@ -620,13 +620,18 @@ fn sudo_refusal(errors: &str, password: bool) -> Option<Access> {
     let errors = errors.trim();
     if errors.contains("is not in the sudoers file")
         || errors.contains("is not allowed to execute")
+        || errors.contains("is not allowed to authenticate as")
+        || errors.contains("I'm afraid I can't do that")
         || errors.contains("may not run sudo")
     {
         return Some(Access::Unavailable(
             "This account isn't allowed to run Fail2ban commands with sudo.".into(),
         ));
     }
-    if !password && errors.contains("a password is required") {
+    if !password
+        && (errors.contains("a password is required")
+            || errors.contains("interactive authentication is required"))
+    {
         return Some(Access::PasswordRequired {
             error: String::new(),
         });
@@ -634,6 +639,10 @@ fn sudo_refusal(errors: &str, password: bool) -> Option<Access> {
     if password
         && (errors.contains("incorrect password")
             || errors.contains("Sorry, try again")
+            || errors.contains("Incorrect authentication attempt")
+            || errors.contains("incorrect authentication attempts")
+            || errors.contains("Authentication failed, try again")
+            || errors.contains("Authentication required but not attempted")
             || errors.contains("no password was provided"))
     {
         return Some(Access::PasswordRequired {
@@ -984,6 +993,16 @@ ARCNIX_END
 
     #[test]
     fn maps_sudo_refusals() {
+        assert_eq!(
+            sudo_refusal("sudo: interactive authentication is required", false),
+            Some(Access::PasswordRequired {
+                error: String::new()
+            })
+        );
+        assert!(matches!(
+            sudo_refusal("sudo: Authentication failed, try again.\nsudo: Incorrect authentication attempt", true),
+            Some(Access::PasswordRequired { error }) if !error.is_empty()
+        ));
         assert_eq!(
             sudo_refusal("sudo: a password is required\n", false),
             Some(Access::PasswordRequired {
