@@ -1,5 +1,6 @@
 pub(crate) mod operations;
 pub(crate) mod operations_worker;
+pub(crate) mod schedule_ui;
 pub(crate) mod script_exchange_ui;
 pub(crate) mod script_parameters_ui;
 pub(crate) mod scripts_ui;

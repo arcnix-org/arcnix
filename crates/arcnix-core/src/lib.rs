@@ -11,9 +11,9 @@ mod software;
 
 // Keep existing module paths available to the client and external callers.
 pub use automation::{
-    native_tasks, operations, remote_tasks, script_bundles, script_favorites, script_parameters,
-    scripts, startup_services, target_selection, task_capabilities, task_records, task_result,
-    task_stops, tasks,
+    administrator, native_tasks, operations, remote_tasks, scheduled_jobs, script_bundles,
+    script_favorites, script_parameters, scripts, startup_services, target_selection,
+    task_capabilities, task_records, task_result, task_stops, tasks,
 };
 pub use config::{model, paths, preferences, server_labels, store};
 use connection::private_program;

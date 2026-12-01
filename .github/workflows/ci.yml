@@ -90,6 +90,22 @@ jobs:
             -o AllowUsers=arcnix-f2b -o PasswordAuthentication=yes -o PidFile=/run/arcnix-f2b-sshd.pid \
             -o 'Subsystem sftp internal-sftp'
           cargo test --locked -p arcnix-core --test fail2ban_integration -- --ignored --test-threads=1
+      - name: Test the scheduled jobs reader against real cron and timers
+        run: |
+          set -o pipefail
+          sudo apt-get install --yes --no-install-recommends cron
+          sudo systemctl start cron
+          sudo systemd-run --unit=arcnix-schedule-ci --on-active=2h /usr/bin/true
+          printf '*/7 * * * * /bin/true arcnix-ci\n' | crontab -
+          printf '%s\n' 'CRON_TZ=Etc/UTC' '0 4 * * * /bin/true arcnix-nobody' | sudo crontab -u nobody -
+          cleanup() {
+            sudo systemctl stop arcnix-schedule-ci.timer || true
+            crontab -r || true
+            sudo crontab -u nobody -r || true
+          }
+          trap cleanup EXIT
+          ARCNIX_TEST_RHEL_IMAGE=rockylinux:9 cargo test --locked -p arcnix-core --test scheduled_jobs_integration -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/schedule.log"
+          grep -q 'test result: ok. 2 passed' "$RUNNER_TEMP/schedule.log"
       - run: cargo doc -p arcnix-core --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
