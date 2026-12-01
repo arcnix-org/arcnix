@@ -188,6 +188,9 @@ fn reads_validates_publishes_and_rolls_back_caddy() -> Result<()> {
         "{log}"
     );
     wait_for(8093, "from the environment")?;
+    let validate = caddy::control(&host, caddy::Control::Validate)?;
+    let checked = sudo(&validate.snippet.command)?;
+    ensure!(checked.status.success(), "{}", text(&checked.stderr));
     let (ok, _, log) = publish(&job(&host, after, "http://127.0.0.1:8091/", "after")?)?;
     ensure!(ok, "{log}");
 

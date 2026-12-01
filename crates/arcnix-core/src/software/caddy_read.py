@@ -101,7 +101,7 @@ def service():
     if listed is not None and listed.returncode == 0:
         units += [line.split()[0] for line in listed.stdout.decode('utf-8', 'replace').splitlines() if line.split()]
     for unit in units:
-        shown = run(['systemctl', 'show', '--no-pager', '--property=LoadState,ActiveState,SubState,UnitFileState,ExecStart', '--', unit])
+        shown = run(['systemctl', 'show', '--no-pager', '--property=LoadState,ActiveState,SubState,UnitFileState,WorkingDirectory,ExecStart', '--', unit])
         if shown is None or shown.returncode != 0:
             continue
         values = {}
@@ -114,6 +114,11 @@ def service():
         match = re.search(r'argv\[\]=([^;]*)', values.get('ExecStart', ''))
         if match:
             argv = match.group(1).split()
+        path, _ = config_option(argv)
+        if path and not os.path.isabs(path) and path != '-':
+            base = values.get('WorkingDirectory') or '/'
+            if os.path.isabs(base):
+                argv += ['--config', os.path.normpath(os.path.join(base, path))]
         return {
             'unit': unit,
             'active': values.get('ActiveState', ''),
@@ -188,8 +193,7 @@ def container(docker, details):
     identifier = details.get('Id', '')
     argv = command_of(details)
     path, adapter = config_option(argv)
-    if not path:
-        path = os.path.join(config.get('WorkingDir') or '/', 'Caddyfile')
+    path = os.path.normpath(os.path.join(config.get('WorkingDir') or '/', path or 'Caddyfile'))
     mounts = [{'src': m.get('Source', ''), 'dst': m.get('Destination', ''), 'type': m.get('Type', '')}
               for m in details.get('Mounts') or []
               if m.get('Type') in ('bind', 'volume') and m.get('Source') and m.get('Destination', '').startswith('/')]

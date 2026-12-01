@@ -187,7 +187,14 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 pub fn runner() -> String {
-    include_str!("config_publish.py").replace("\r\n", "\n")
+    let validator =
+        serde_json::to_string(&crate::caddy::host_validator()).expect("serialize validator source");
+    include_str!("config_publish.py")
+        .replace("\r\n", "\n")
+        .replace(
+            "CADDY_VALIDATOR = None",
+            &format!("CADDY_VALIDATOR = {validator}"),
+        )
 }
 impl Job {
     pub fn publish(mut spec: Spec, content: &str) -> Result<Self> {

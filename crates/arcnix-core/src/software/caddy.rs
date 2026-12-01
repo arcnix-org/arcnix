@@ -265,6 +265,10 @@ struct Commands {
     reload: String,
 }
 
+pub(crate) fn host_validator() -> String {
+    include_str!("caddy_validate.py").replace("\r\n", "\n")
+}
+
 fn commands(instance: &Instance) -> Result<Commands> {
     checked(instance)?;
     let path = quote(&instance.config.path);
@@ -287,10 +291,10 @@ fn commands(instance: &Instance) -> Result<Commands> {
                 );
             };
             Commands {
-                // A throwaway home keeps root's check from creating storage
-                // that the caddy user can't write.
                 validate: format!(
-                    "arcnix_home=$(mktemp -d)\nif ! HOME=\"$arcnix_home\" XDG_DATA_HOME=\"$arcnix_home\" XDG_CONFIG_HOME=\"$arcnix_home\" caddy validate --adapter caddyfile --config {path}; then rm -rf \"$arcnix_home\"; exit 1; fi\nrm -rf \"$arcnix_home\""
+                    "python3 -I -c {} {} {path}",
+                    quote(&host_validator()),
+                    quote(&service.unit)
                 ),
                 reload: format!("systemctl reload {}", quote(&service.unit)),
             }
@@ -693,14 +697,11 @@ mod tests {
         let host = &reading.instances[0];
         let reload = control(host, Control::Reload).unwrap();
         let command = &reload.snippet.command;
+        assert!(command.contains("'caddy.service' '/etc/caddy/Caddyfile'"));
         assert!(
-            command.contains("caddy validate --adapter caddyfile --config '/etc/caddy/Caddyfile'")
-        );
-        assert!(
-            command.find("caddy validate").unwrap()
+            command.find("python3 -I -c").unwrap()
                 < command.find("systemctl reload 'caddy.service'").unwrap()
         );
-        assert!(command.contains("HOME=\"$arcnix_home\""));
         let web = &reading.instances[2];
         let restart = control(web, Control::Restart).unwrap();
         assert!(
