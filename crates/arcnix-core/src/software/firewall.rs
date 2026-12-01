@@ -534,12 +534,6 @@ fn same_network(a: &str, b: &str) -> bool {
     }
 }
 
-/// UFW writes a rule to its files and then edits the running firewall in
-/// place; where that edit fails (seen with iptables-nft) it can still exit 0,
-/// leaving the files and the firewall apart. Reloading an active UFW rebuilds
-/// the firewall from the files, so what is listed is what filters.
-const RELOAD: &str = "if [ -z \"$failed\" ] && timeout -k 2 30 ufw status 2>/dev/null </dev/null | head -n 1 | grep -qx 'Status: active'; then\n  if ! out=$(timeout -k 2 60 ufw reload 2>&1 </dev/null); then failed=\"UFW did not reload: $out\"; fi\n  output=\"$output$out\n\"\nfi\n";
-
 impl Change {
     pub fn validate(&self) -> Result<()> {
         match self {
@@ -572,9 +566,9 @@ impl Change {
                 policy.word().into(),
                 direction.word().into(),
             ]),
-            Self::Add(rule) => format!("{}{RELOAD}", run(&rule.arguments())),
+            Self::Add(rule) => run(&rule.arguments()),
             Self::Delete { number, .. } => format!(
-                "before=$(rules | wc -l)\n{}if [ -z \"$failed\" ] && [ \"$(rules | wc -l)\" -ge \"$before\" ]; then failed=\"UFW kept the rule: $out\"; fi\n{RELOAD}",
+                "before=$(rules | wc -l)\n{}if [ -z \"$failed\" ] && [ \"$(rules | wc -l)\" -ge \"$before\" ]; then failed=\"UFW kept the rule: $out\"; fi\n",
                 run(&["--force".into(), "delete".into(), number.to_string()])
             ),
         }
@@ -1614,14 +1608,6 @@ ARCNIX_END
         let guard = script.find("sed -n '3p'").unwrap();
         assert!(guard < script.find("systemd-run --quiet").unwrap());
         assert!(script.contains("ufw '--force' 'delete' '3'"));
-        // A rule change reloads an active UFW, so the firewall matches the files.
-        let reload = script.find("timeout -k 2 60 ufw reload").unwrap();
-        assert!(reload > script.find("ufw '--force' 'delete' '3'").unwrap());
-        assert!(
-            !super::script(Some(&Change::Enable), 60, id)
-                .unwrap()
-                .contains("timeout -k 2 60 ufw reload")
-        );
 
         assert!(super::script(Some(&Change::Enable), 30, id).is_err());
         assert!(super::script(Some(&Change::Enable), 60, "../x").is_err());

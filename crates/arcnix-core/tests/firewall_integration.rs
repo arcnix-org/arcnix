@@ -3,7 +3,9 @@
 //! its SSH connections to the host pass through UFW (traffic to a local
 //! address would use the loopback interface, which UFW always allows).
 //!
-//! The scripts run through passwordless sudo directly. With
+//! The scripts run through passwordless sudo directly, in the host's network
+//! namespace: inside the test's namespace, UFW would configure that
+//! namespace's own netfilter tables and filter nothing on the host. With
 //! `ARCNIX_TEST_FW_HOST` and `ARCNIX_TEST_FW_PASSWORD` set, SSH connections
 //! go to `arcnix-fw@HOST:22222`, an account whose sudo needs that password:
 //! one test checks that the restore timer undoes a change nobody confirms,
@@ -24,10 +26,15 @@ use arcnix_core::remote::{PendingConnection, RemoteSession};
 const PORT: u16 = 22222;
 const TIMEOUT: u32 = 5;
 
+/// `sudo` running `program` in the host's network namespace.
+fn host(program: &str) -> Command {
+    let mut command = Command::new("sudo");
+    command.args(["-n", "nsenter", "--net=/proc/1/ns/net", "--", program]);
+    command
+}
+
 fn sudo_sh(script: &str) -> Result<Report> {
-    let output = Command::new("sudo")
-        .args(["-n", "sh", "-c", script])
-        .output()?;
+    let output = host("sh").args(["-c", script]).output()?;
     ensure!(
         output.status.success(),
         "script failed: {}",
@@ -39,10 +46,8 @@ fn sudo_sh(script: &str) -> Result<Report> {
 /// Puts UFW back to its installed state, off. `ufw reset` names its backups
 /// to the second and refuses to overwrite one, so earlier backups go first.
 fn reset() -> Result<()> {
-    let output = Command::new("sudo")
+    let output = host("sh")
         .args([
-            "-n",
-            "sh",
             "-c",
             "set -e\nufw --force disable >/dev/null\nrm -f /etc/ufw/*.rules.20* /etc/ufw/*.conf.20* /etc/default/ufw.20*\nufw --force reset >/dev/null\nufw --force disable >/dev/null\nufw status | head -n 1",
         ])
@@ -385,42 +390,32 @@ fn changes_over_ssh_and_rolls_back_a_lockout() -> Result<()> {
     // A rule Arcnix can't judge (it names an interface) makes the check stand
     // aside; the deletion then really blocks SSH, the new connection fails,
     // and the change is undone through the session that stayed open.
-    // Written while UFW is off, so only the files change, then loaded by
-    // turning UFW back on.
     eprintln!("insert an interface rule the lockout check can't judge");
-    let sudo_ufw = |args: &[&str]| -> Result<()> {
-        let output = Command::new("sudo")
-            .arg("-n")
-            .arg("ufw")
-            .args(args)
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "ufw {args:?} failed: {:?} {:?}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    };
     let client = endpoint.client.to_string();
-    sudo_ufw(&["--force", "disable"])?;
-    sudo_ufw(&[
-        "insert",
-        "1",
-        "deny",
-        "in",
-        "on",
-        "arcnixnone",
-        "from",
-        &client,
-        "to",
-        "any",
-        "port",
-        &port,
-        "proto",
-        "tcp",
-    ])?;
-    sudo_ufw(&["--force", "enable"])?;
+    let output = host("ufw")
+        .args([
+            "insert",
+            "1",
+            "deny",
+            "in",
+            "on",
+            "arcnixnone",
+            "from",
+            &client,
+            "to",
+            "any",
+            "port",
+            &port,
+            "proto",
+            "tcp",
+        ])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "ufw insert failed: {:?} {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let firewall = firewall::read(&session, Some(&password), TIMEOUT, &cancel)?
         .firewall
         .unwrap();
