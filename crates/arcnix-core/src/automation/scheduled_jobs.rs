@@ -91,6 +91,14 @@ timers() {
   list=$(systemctl "$@" list-units --all --type=timer --plain --no-legend --no-pager 2>/dev/null) || { printf 'ARCNIX_TIMERS_ERROR\t%s\n' "$scope"; return; }
   ids=$(printf '%s\n' "$list" | awk '$1 ~ /\.timer$/ { print $1 }' | head -n 200)
   [ -n "$ids" ] || return
+  # list-timers converts monotonic deadlines to wall-clock time and selects
+  # the earliest deadline for timers with both kinds of trigger.
+  TZ=UTC SYSTEMD_COLORS=0 systemctl "$@" list-timers --all --full --no-legend --no-pager 2>/dev/null |
+    awk 'NF >= 6 && $(NF-1) ~ /\.timer$/ && $2 ~ /^[0-9]+-[0-9]+-[0-9]+$/ && $4 == "UTC" {print $(NF-1), $2, $3}' |
+    head -n 200 | while read -r timer day clock; do
+      v="$day $clock UTC"
+      e=$(date -d "$v" +%s 2>/dev/null) && printf 'ARCNIX_NEXT\t%s\t%s\t%s\t%s\n' "$scope" "$timer" "$v" "$e"
+    done
   printf 'ARCNIX_TIMERS\t%s\n' "$scope"
   # shellcheck disable=SC2086
   shown=$(systemctl "$@" show --no-pager --property=__TIMERS__ -- $ids 2>/dev/null)
@@ -857,6 +865,7 @@ pub fn parse(output: &str) -> Result<Reading> {
     let mut reading = Reading::default();
     let mut files: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut stamps = BTreeMap::new();
+    let mut deadlines = BTreeMap::new();
     // (user scope, timers block, services block)
     let mut blocks: Vec<(bool, String, String)> = Vec::new();
     let mut collecting: Option<(bool, bool)> = None;
@@ -882,6 +891,17 @@ pub fn parse(output: &str) -> Result<Reading> {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.as_slice() {
             ["ARCNIX_END"] => ended = true,
+            ["ARCNIX_NEXT", scope @ ("system" | "user"), id, text, epoch] => {
+                if let Ok(epoch) = epoch.parse() {
+                    deadlines.insert(
+                        (*scope == "user", (*id).to_owned()),
+                        Stamp {
+                            text: (*text).to_owned(),
+                            epoch: Some(epoch),
+                        },
+                    );
+                }
+            }
             ["ARCNIX_NOW", epoch, local, offset] => {
                 reading.clock.epoch = epoch.parse().unwrap_or_default();
                 reading.clock.local = parse_local(local);
@@ -1015,7 +1035,9 @@ pub fn parse(output: &str) -> Result<Reading> {
                     .get("TimersMonotonic")
                     .map(|v| timer_specs(v))
                     .unwrap_or_default(),
-                next: stamp(u.get("NextElapseUSecRealtime"), &stamps),
+                next: deadlines
+                    .remove(&(user, id.clone()))
+                    .or_else(|| stamp(u.get("NextElapseUSecRealtime"), &stamps)),
                 last: stamp(u.get("LastTriggerUSec"), &stamps),
                 active: u.get("ActiveState").cloned().unwrap_or_default(),
                 enabled: u.get("UnitFileState").cloned().unwrap_or_default(),
@@ -1435,6 +1457,7 @@ SubState=failed
 ARCNIX_END_UNITS
 ARCNIX_STAMP\tWed 2026-12-02 00:00:00 CET\t1764630000
 ARCNIX_STAMP\tTue 2026-12-01 00:00:03 CET\t1764543603
+ARCNIX_NEXT\tsystem\tfstrim.timer\t2026-12-03 00:00:00 UTC\t1796256000
 ARCNIX_TIMERS_ERROR\tuser
 ARCNIX_END
 ",
@@ -1481,7 +1504,8 @@ ARCNIX_END
             fstrim.monotonic,
             ["OnBootUSec=15min", "OnUnitActiveUSec=1w"]
         );
-        assert!(fstrim.next.is_none() && fstrim.last.is_none() && fstrim.run.is_none());
+        assert_eq!(fstrim.next.as_ref().unwrap().epoch, Some(1_796_256_000));
+        assert!(fstrim.last.is_none() && fstrim.run.is_none());
         assert!(parse("ARCNIX_SCHEDULE_V1\nARCNIX_NOW\t1\t2\t3\n").is_err());
     }
 
