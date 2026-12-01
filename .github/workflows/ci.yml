@@ -95,6 +95,11 @@ jobs:
           set -o pipefail
           sudo apt-get install --yes --no-install-recommends caddy curl
           printf ':8091 {\n\trespond "before"\n}\n' | sudo tee /etc/caddy/Caddyfile >/dev/null
+          # A drop-in environment file, which validation must see for {$VAR}.
+          printf 'ARCNIX_CI_PORT=8093\n' | sudo tee /etc/caddy/arcnix-ci.env >/dev/null
+          sudo mkdir -p /etc/systemd/system/caddy.service.d
+          printf '[Service]\nEnvironmentFile=/etc/caddy/arcnix-ci.env\n' | sudo tee /etc/systemd/system/caddy.service.d/arcnix-ci.conf >/dev/null
+          sudo systemctl daemon-reload
           sudo systemctl restart caddy
           ARCNIX_TEST_CADDY_DIR=$(mktemp -d)
           export ARCNIX_TEST_CADDY_DIR
@@ -106,7 +111,7 @@ jobs:
             sudo systemctl stop caddy || true
           }
           trap cleanup EXIT
-          docker run --detach --name arcnix-caddy-ci --publish 127.0.0.1:8092:80 \
+          docker run --detach --name arcnix-caddy-ci --publish 127.0.0.1:8092:80 --env ARCNIX_CI_PORT=80 \
             --mount "type=bind,src=$ARCNIX_TEST_CADDY_DIR/Caddyfile,dst=/etc/caddy/Caddyfile" caddy:2-alpine
           cargo test --locked -p arcnix-core --test caddy_integration -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/caddy.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/caddy.log"

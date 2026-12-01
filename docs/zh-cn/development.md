@@ -565,16 +565,16 @@ PostgreSQL 快照可选择恢复到新的数据库：重新核对快照标签和
 
 读取以 SSH 账户运行 `crates/arcnix-core/src/software/caddy_read.py`（Python 3，60 秒时限），返回服务器上的 Caddy（`caddy.service` 或 `snap.caddy*` 单元）以及最多 20 个 Caddy 容器。每个实例会报告 Caddy 读取的 Caddyfile：`caddy run` 的 `--config`（来自单元的 `ExecStart` 或容器的命令），否则为 `/etc/caddy/Caddyfile`。容器的 Caddyfile 若由挂载带入，则在服务器上读取，否则通过 `docker exec cat` 只读读取。不是 Caddyfile 的配置（`--adapter` 不是 `caddyfile`，例如 JSON）显示为不可编辑。
 
-`caddy_config.rs` 读取 Caddyfile 的顶层块：全局选项块、片段 `(name) { }` 和站点块，以及它们的地址和行号；支持引号、注释、heredoc 和以 `\` 续行。Caddy 的适配器只把 Caddyfile 转为 JSON，所以 Arcnix 从不重建 Caddyfile。只有站点块的内容恰好是以下两种形式之一时，才会以表单打开：
+`caddy_config.rs` 读取 Caddyfile 的顶层块：全局选项块、片段 `(name) { }`、命名路由 `&(name) { }` 和站点块，以及它们的地址和行号；支持引号、注释、heredoc 和以 `\` 续行。Caddy 的适配器只把 Caddyfile 转为 JSON，所以 Arcnix 从不重建 Caddyfile。只有站点块不含注释（重写会丢掉注释）且内容恰好是以下两种形式之一时，才会以表单打开：
 - `reverse_proxy <上游>...`，上游为普通地址（没有匹配器、占位符或子块）；
 - `root * <文件夹>` 和 `file_server`，顺序不限。
 
 表单（地址，以及上游或文件夹）只替换正在编辑的文本中该块的行，并保留其缩进；添加站点会在末尾追加一个块，删除站点会删去其行。其他块按行号列出并以文本编辑。含有未用大括号书写的站点的文件只能以文本编辑。
 
 Caddyfile 通过配置发布器以 `Caddy` 类型发布：
-- 在服务器上，候选文件写在线上文件旁边，使相对 `import` 的解析与线上文件一致，并以 root 和临时 `HOME` 运行 `caddy validate --adapter caddyfile` 检查，避免检查时创建 caddy 用户之后无法写入的存储。重新加载为 `systemctl reload <单元>`，其中的 `caddy reload` 在新配置无法加载时失败并保留正在运行的配置。
-- 在容器中，候选文件在使用相同镜像和相同挂载（不含 Caddy 的 `/data` 和 `/config`）的临时容器中检查，并替换其中挂载的文件。重新加载为 `docker exec <容器> caddy reload --adapter caddyfile --config <容器内路径>`。单独挂载的 Caddyfile 会保留其 inode。
-- 健康检查地址在服务器上默认为第一个站点的地址（`https://名称/`，或 `:端口` 对应的 `http://127.0.0.1:端口/`），向本服务器的 Caddy 请求，除 5xx 以外的任何响应都算通过；容器默认留空，即检查容器是否仍在运行。重新加载或健康检查失败时，放回之前的文件并重新加载 Caddy。
+- 在服务器上，候选文件写在线上文件旁边，使相对 `import` 的解析与线上文件一致，并以 root、单元的 `Environment=` 和 `EnvironmentFile=` 变量（使 `{$VAR}` 占位符与服务看到的一致）以及临时 `HOME` 运行 `caddy validate --adapter caddyfile` 检查，避免检查时创建 caddy 用户之后无法写入的存储。重新加载为 `systemctl reload <单元>`，其中的 `caddy reload` 在新配置无法加载时失败并保留正在运行的配置。
+- 在容器中，候选文件在使用相同镜像、环境变量和挂载（全部只读）的临时容器中检查，并替换其中挂载的文件；Caddy 自己的存储写到其中的 tmpfs。重新加载为 `docker exec <容器> caddy reload --adapter caddyfile --config <容器内路径>`。单独挂载的 Caddyfile 会保留其 inode。
+- 健康检查地址在服务器上跟随正在编辑的文本中第一个站点，直到操作者自己填写（`https://名称/`；80 端口以及 443 以外的 `:端口` 用 `http://`），向本服务器的 Caddy 请求，除 5xx 以外的任何响应都算通过；容器默认留空，即检查容器是否仍在运行。重新加载或健康检查失败时，放回之前的文件并重新加载 Caddy。
 
 “用 caddy fmt 格式化”通过 SFTP 把正在编辑的文本上传到私有临时文件夹，以 SSH 账户运行实例自己的 `caddy fmt`（在容器中为 `docker exec -i … caddy fmt -`）。结果以“使用格式化结果”提供，不经确认不会替换文本。
 

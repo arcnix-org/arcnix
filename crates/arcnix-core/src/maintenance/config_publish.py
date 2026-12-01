@@ -1,5 +1,5 @@
 """One-shot Linux configuration publisher. Invoked by an authenticated operator."""
-import difflib, fcntl, hashlib, json, os, pathlib, re, selectors, shutil
+import difflib, fcntl, hashlib, json, os, pathlib, re, selectors, shlex, shutil
 import signal, stat, subprocess, sys, tempfile, time, traceback
 
 ROOT = pathlib.Path('/var/lib/arcnix/configurations')
@@ -242,14 +242,56 @@ def caddy_tool():
         if tool and os.access(tool, os.X_OK): return tool
     raise RuntimeError('Caddy is not installed')
 
-def caddy_check_host(candidate, record):
+ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+
+def env_file(path):
+    # KEY=VALUE lines as systemd reads them, with optional quotes.
+    found = {}
+    try:
+        with open(path, 'rb') as stream: data = stream.read(65536)
+    except OSError: return found
+    for line in data.decode('utf-8', 'replace').splitlines():
+        line = line.strip()
+        if not line or line[0] in '#;': continue
+        name, sep, value = line.partition('=')
+        name, value = name.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'': value = value[1:-1]
+        if sep and ENV_NAME.fullmatch(name): found[name] = value
+    return found
+
+def unit_environment(unit):
+    # The variables systemd gives the service, from Environment= and its
+    # EnvironmentFiles=, so {$VAR} placeholders validate as the service sees
+    # them.
+    found = {}
+    try:
+        shown = subprocess.run(['systemctl', 'show', '--no-pager', '--property=Environment,EnvironmentFiles', '--', unit],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError): return found
+    for line in shown.stdout.decode('utf-8', 'replace').splitlines():
+        key, _, value = line.partition('=')
+        if key == 'EnvironmentFiles' and value:
+            found.update(env_file(value.rsplit(' (ignore_errors=', 1)[0]))
+        elif key == 'Environment':
+            try: items = shlex.split(value)
+            except ValueError: items = []
+            for item in items:
+                name, sep, setting = item.partition('=')
+                if sep and ENV_NAME.fullmatch(name): found[name] = setting
+    return found
+
+def caddy_check_host(spec, candidate, record):
     # Validate as a Caddyfile next to the live file, so relative imports
-    # resolve as they do for it. A throwaway home keeps root's validation
-    # from creating storage that the caddy user then cannot write.
+    # resolve as they do for it, with the service's environment. A throwaway
+    # home keeps root's validation from creating storage that the caddy user
+    # then cannot write.
     home = tempfile.mkdtemp(prefix='arcnix-caddy-check-')
     try:
-        argv = ['env', '-i', 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin', 'HOME=' + home,
-                'XDG_DATA_HOME=' + home, 'XDG_CONFIG_HOME=' + home, caddy_tool(), 'validate', '--adapter', 'caddyfile', '--config', str(candidate)]
+        variables = unit_environment(spec['service'])
+        variables.update({'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin',
+                          'HOME': home, 'XDG_DATA_HOME': home, 'XDG_CONFIG_HOME': home})
+        argv = ['env', '-i'] + [name + '=' + value for name, value in sorted(variables.items())]
+        argv += [caddy_tool(), 'validate', '--adapter', 'caddyfile', '--config', str(candidate)]
         validation_tool(argv, record)
     finally: shutil.rmtree(home, ignore_errors=True)
 
@@ -286,9 +328,6 @@ def check_container(spec, candidate, record):
         for mount in details.get('Mounts') or []:
             kind, destination = mount.get('Type'), mount.get('Destination', '')
             if kind not in ('bind', 'volume') or not destination.startswith('/'): continue
-            # Caddy's certificates and autosaved state stay out of the check,
-            # which can then write its own in the throwaway container.
-            if caddy and mount is not changed and destination.rstrip('/') in ('/data', '/config'): continue
             if mount is changed:
                 if whole:
                     copy = work / 'file'
@@ -322,10 +361,19 @@ def check_container(spec, candidate, record):
             networks = list(((details.get('NetworkSettings') or {}).get('Networks') or {}).keys())
             network = mode if mode in ('host', 'none') else (networks[0] if networks else 'none')
         user = (details.get('Config') or {}).get('User') or ''
-        if caddy: entry, check = 'caddy', ['validate', '--adapter', 'caddyfile', '--config', inside_path]
+        extra = []
+        if caddy:
+            entry, check = 'caddy', ['validate', '--adapter', 'caddyfile', '--config', inside_path]
+            # The container's own environment, for {$VAR} placeholders. Its
+            # volumes are mounted read-only, so the storage Caddy writes while
+            # validating goes to a throwaway place instead.
+            for item in (details.get('Config') or {}).get('Env') or []:
+                name = item.partition('=')[0]
+                if ENV_NAME.fullmatch(name) and name not in ('XDG_DATA_HOME', 'XDG_CONFIG_HOME'): extra += ['--env', item]
+            extra += ['--tmpfs', '/arcnix-check', '--env', 'XDG_DATA_HOME=/arcnix-check/data', '--env', 'XDG_CONFIG_HOME=/arcnix-check/config']
         else: entry, check = 'nginx', nginx_options(details) + ['-t']
         argv = [docker_tool(), 'run', '--rm', '--pull', 'never', '--log-driver', 'none', '--network', network,
-                '--label', 'arcnix.check=' + entry, '--entrypoint', entry] + (['--user', user] if user else []) + mounts + [details['Image']] + check
+                '--label', 'arcnix.check=' + entry, '--entrypoint', entry] + (['--user', user] if user else []) + extra + mounts + [details['Image']] + check
         validation_tool(argv, record)
     finally: shutil.rmtree(work, ignore_errors=True)
 
@@ -334,7 +382,7 @@ def validate(spec, candidate, record):
         check_container(spec, candidate, record)
         return
     if spec['kind'] == 'Caddy':
-        caddy_check_host(candidate, record)
+        caddy_check_host(spec, candidate, record)
         return
     if spec['kind'] == 'Nginx':
         tool = shutil.which('nginx') or '/usr/sbin/nginx'

@@ -475,7 +475,7 @@ impl Definition {
             "Only Caddy projects mount a Caddyfile"
         );
         ensure!(
-            digest == sha256_hex(&self.yaml_without_caddyfile()?),
+            digest == crate::configurations::hash(self.yaml_without_caddyfile()?.as_bytes()),
             "The Compose file was changed by hand; add the Caddyfile mount to it yourself"
         );
         let name = &self.name;
@@ -524,10 +524,6 @@ printf 'Caddy now reads %s
     }
 }
 
-fn sha256_hex(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,18 +548,24 @@ mod tests {
         assert!(starter.sites().next().unwrap().simple.is_some());
 
         let moved = caddy
-            .mount_caddyfile(&sha256_hex(&legacy))
+            .mount_caddyfile(&crate::configurations::hash(legacy.as_bytes()))
             .unwrap()
             .snippet
             .command;
-        assert!(moved.contains(&sha256_hex(&legacy)));
+        assert!(moved.contains(&crate::configurations::hash(legacy.as_bytes())));
         assert!(moved.contains("cp application:/etc/caddy/Caddyfile ./Caddyfile"));
         assert!(moved.find("config --quiet").unwrap() < moved.find("up --detach").unwrap());
-        assert!(caddy.mount_caddyfile(&sha256_hex(&yaml)).is_err());
+        assert!(
+            caddy
+                .mount_caddyfile(&crate::configurations::hash(yaml.as_bytes()))
+                .is_err()
+        );
         let nginx = Definition::default();
         assert!(
             nginx
-                .mount_caddyfile(&sha256_hex(&nginx.yaml().unwrap()))
+                .mount_caddyfile(&crate::configurations::hash(
+                    nginx.yaml().unwrap().as_bytes()
+                ))
                 .is_err()
         );
     }

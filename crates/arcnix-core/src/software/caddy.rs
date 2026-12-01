@@ -445,20 +445,21 @@ pub fn caddyfile_mount(instance: &Instance) -> Option<Result<Template>> {
     task.is_ok().then_some(task)
 }
 
-/// The address the first site most likely answers on, for the health check.
-/// Empty for a container, whose sites usually can't be reached by name from
-/// the server; the check is then that the container keeps running.
-pub fn health_address(instance: &Instance) -> String {
+/// The address the first site of `text` most likely answers on, for the
+/// health check. Empty for a container, whose sites usually can't be reached
+/// by name from the server; the check is then that the container keeps
+/// running.
+pub fn health_address(instance: &Instance, text: &str) -> String {
     if instance.docker.is_some() {
         return String::new();
     }
-    match instance.structure() {
-        Some(Ok(structure)) => structure
+    match caddy_config::structure(text) {
+        Ok(structure) => structure
             .sites()
             .map(caddy_config::health_address)
             .find(|a| !a.is_empty())
             .unwrap_or_default(),
-        _ => String::new(),
+        Err(_) => String::new(),
     }
 }
 
@@ -610,12 +611,15 @@ mod tests {
         assert_eq!(keys, ["server", "docker:baked", "docker:web-caddy-1"]);
         let host = &reading.instances[0];
         assert!(host.running() && host.editable());
-        assert_eq!(health_address(host), "https://shop.example.com/");
+        assert_eq!(
+            health_address(host, host.config.text.as_deref().unwrap()),
+            "https://shop.example.com/"
+        );
         let baked = &reading.instances[1];
         assert!(!baked.running() && !baked.editable());
         let web = &reading.instances[2];
         assert!(web.running() && web.editable());
-        assert_eq!(health_address(web), "");
+        assert_eq!(health_address(web, ":80 {\n}\n"), "");
         assert_eq!(
             certificate_probes(web),
             [crate::nginx::Probe {

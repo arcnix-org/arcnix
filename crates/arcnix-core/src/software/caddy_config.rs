@@ -23,6 +23,8 @@ pub enum Kind {
     Global,
     /// `(name) { ... }`, imported elsewhere.
     Snippet(String),
+    /// `&(name) { ... }`, a named route (Caddy 2.7) invoked elsewhere.
+    Route(String),
     Site,
 }
 
@@ -69,6 +71,8 @@ impl Structure {
 /// One line split into tokens, with its byte range.
 struct Line {
     tokens: Vec<String>,
+    /// The line has a comment, which rewriting its block would drop.
+    comment: bool,
     start: usize,
     end: usize,
     number: usize,
@@ -76,7 +80,7 @@ struct Line {
 
 /// Splits a line into Caddyfile tokens: quoted strings keep their spaces,
 /// and `#` at the start of a token begins a comment.
-fn tokens(line: &str) -> Result<Vec<String>> {
+fn tokens(line: &str) -> Result<(Vec<String>, bool)> {
     let mut out = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(&c) = chars.peek() {
@@ -85,7 +89,7 @@ fn tokens(line: &str) -> Result<Vec<String>> {
             continue;
         }
         if c == '#' {
-            break;
+            return Ok((out, true));
         }
         let mut token = String::new();
         if c == '"' || c == '`' {
@@ -115,7 +119,7 @@ fn tokens(line: &str) -> Result<Vec<String>> {
         }
         out.push(token);
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 /// The lines of a file as tokens, skipping heredoc bodies and joining lines
@@ -143,7 +147,7 @@ fn lines(text: &str) -> Result<Vec<Line>> {
             Some(rest) if !rest.trim_start().starts_with('#') => (rest, true),
             _ => (content, false),
         };
-        let mut found = tokens(content)?;
+        let (mut found, comment) = tokens(content)?;
         if let Some(last) = found.last()
             && let Some(marker) = last.strip_prefix("<<")
             && !marker.is_empty()
@@ -156,11 +160,13 @@ fn lines(text: &str) -> Result<Vec<Line>> {
         let line = match continued.take() {
             Some(mut line) => {
                 line.tokens.append(&mut found);
+                line.comment |= comment;
                 line.end = offset;
                 line
             }
             None => Line {
                 tokens: found,
+                comment,
                 start,
                 end: offset,
                 number: index + 1,
@@ -191,7 +197,12 @@ pub fn structure(text: &str) -> Result<Structure> {
     let mut header: Vec<String> = Vec::new();
     let mut header_start: Option<(usize, usize)> = None;
     let mut first = true;
+    // A comment in the block being read, or in the header being gathered.
+    let mut commented = false;
     for line in &lines {
+        if depth > 0 || !header.is_empty() {
+            commented |= line.comment;
+        }
         if line.tokens.is_empty() {
             continue;
         }
@@ -200,6 +211,10 @@ pub fn structure(text: &str) -> Result<Structure> {
             let mut tokens = line.tokens.clone();
             if tokens.last().map(String::as_str) == Some("{") {
                 tokens.pop();
+                if header.is_empty() {
+                    commented = false;
+                }
+                commented |= line.comment;
                 header.extend(tokens);
                 let kind = if header.is_empty() {
                     ensure!(
@@ -213,6 +228,12 @@ pub fn structure(text: &str) -> Result<Structure> {
                     && header[0].ends_with(')')
                 {
                     Kind::Snippet(header[0][1..header[0].len() - 1].to_owned())
+                } else if header.len() == 1
+                    && header[0].len() > 3
+                    && header[0].starts_with("&(")
+                    && header[0].ends_with(')')
+                {
+                    Kind::Route(header[0][2..header[0].len() - 1].to_owned())
                 } else {
                     Kind::Site
                 };
@@ -231,6 +252,9 @@ pub fn structure(text: &str) -> Result<Structure> {
                 depth = 1;
                 body.clear();
             } else if tokens.last().is_some_and(|t| t.ends_with(',')) {
+                if header.is_empty() {
+                    commented = line.comment;
+                }
                 header.extend(tokens);
                 header_start.get_or_insert((line.start, line.number));
             } else {
@@ -257,7 +281,11 @@ pub fn structure(text: &str) -> Result<Structure> {
                 let (kind, addresses, start, number) =
                     open.take()
                         .unwrap_or((Kind::Site, Vec::new(), line.start, line.number));
-                let simple = (kind == Kind::Site).then(|| simple(&body)).flatten();
+                // Rewriting a block drops its comments, so a block with one
+                // stays text-only.
+                let simple = (kind == Kind::Site && !commented)
+                    .then(|| simple(&body))
+                    .flatten();
                 let indent = body
                     .first()
                     .map(|l| {
@@ -497,19 +525,39 @@ pub fn health_address(site: &Block) -> String {
     if address.contains(['*', '{', '}']) {
         return String::new();
     }
-    if address.starts_with("http://") || address.starts_with("https://") {
-        let path = if address.matches('/').count() > 2 {
-            ""
-        } else {
-            "/"
-        };
-        return format!("{address}{path}");
+    let (scheme, rest) = match address.split_once("://") {
+        Some((scheme @ ("http" | "https"), rest)) => (Some(scheme), rest),
+        Some(_) => return String::new(),
+        None => (None, address.as_str()),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], &rest[at..]),
+        None => (rest, "/"),
+    };
+    // `[::1]:8080`, `example.com:8443`, `:8080`, `example.com`.
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && (!host.contains(':') || host.ends_with(']')) =>
+        {
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    };
+    // Without a scheme Caddy serves HTTPS, except on port 80 and for bare
+    // ports, which it serves as HTTP unless the port is 443.
+    let scheme = scheme.unwrap_or(match port {
+        Some("443") => "https",
+        Some(_) if host.is_empty() => "http",
+        Some("80") => "http",
+        _ => "https",
+    });
+    let host = if host.is_empty() { "127.0.0.1" } else { host };
+    match port {
+        Some(port) => format!("{scheme}://{host}:{port}{path}"),
+        None => format!("{scheme}://{host}{path}"),
     }
-    if let Some(port) = address.strip_prefix(':') {
-        return format!("http://127.0.0.1:{port}/");
-    }
-    // A name or address without a scheme gets HTTPS from Caddy.
-    format!("https://{address}/")
 }
 
 #[cfg(test)]
@@ -594,6 +642,19 @@ mod tests {
             sites[1].simple,
             Some(Simple::Proxy(vec!["localhost:1".into()]))
         );
+    }
+
+    #[test]
+    fn keeps_commented_blocks_and_named_routes_out_of_forms() {
+        let text = "&(app) {\n\treverse_proxy :3000\n}\na.example.com {\n\t# keep port 8080\n\treverse_proxy :8080\n}\nb.example.com { # note\n\treverse_proxy :8081\n}\nc.example.com,\n  d.example.com { # note\n\treverse_proxy :8082\n}\ne.example.com {\n\treverse_proxy :8083 # inline\n}\nf.example.com {\n\treverse_proxy :8084\n}\n";
+        let structure = structure(text).unwrap();
+        assert_eq!(structure.blocks[0].kind, Kind::Route("app".into()));
+        let sites: Vec<&Block> = structure.sites().collect();
+        assert_eq!(sites.len(), 5);
+        for site in &sites[..4] {
+            assert_eq!(site.simple, None, "{:?}", site.addresses);
+        }
+        assert!(sites[4].simple.is_some());
     }
 
     #[test]
@@ -720,5 +781,21 @@ mod tests {
             "https://a.example.com/x"
         );
         assert_eq!(health_address(&block("*.example.com")), "");
+        assert_eq!(
+            health_address(&block("example.com:80")),
+            "http://example.com:80/"
+        );
+        assert_eq!(
+            health_address(&block("example.com:8443")),
+            "https://example.com:8443/"
+        );
+        assert_eq!(health_address(&block(":443")), "https://127.0.0.1:443/");
+        assert_eq!(health_address(&block("http://")), "http://127.0.0.1/");
+        assert_eq!(
+            health_address(&block("http://:8080")),
+            "http://127.0.0.1:8080/"
+        );
+        assert_eq!(health_address(&block("[::1]:8080")), "https://[::1]:8080/");
+        assert_eq!(health_address(&block("localhost")), "https://localhost/");
     }
 }

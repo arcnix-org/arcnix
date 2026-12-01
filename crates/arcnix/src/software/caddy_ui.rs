@@ -11,7 +11,7 @@
 use std::rc::Rc;
 
 use arcnix_core::caddy::{self, Control, Instance};
-use arcnix_core::caddy_config::{self, Block, Simple, Site};
+use arcnix_core::caddy_config::{self, Block, Simple, Site, Structure};
 use arcnix_core::nginx::Certificates;
 
 use crate::i18n::desktop as i18n;
@@ -27,11 +27,44 @@ pub(crate) struct Editor {
     original: String,
     text: String,
     health: String,
+    /// The health address was typed by the operator, so changes to the text
+    /// no longer pick it.
+    health_typed: bool,
+    /// The text read as a Caddyfile, kept with the text it came from.
+    parsed: Option<std::result::Result<Structure, String>>,
     error: String,
     /// Why the last publication failed, from the server.
     failure: String,
     /// What `caddy fmt` suggests, until it is used or dismissed.
     formatted: Option<String>,
+    /// Whether this instance runs in a container, for the health address.
+    container: bool,
+}
+
+impl Editor {
+    /// Replaces the text, reading it again and following it with the health
+    /// address unless the operator typed one.
+    fn set_text(&mut self, text: String) {
+        self.parsed = Some(caddy_config::structure(&text).map_err(|e| format!("{e:#}")));
+        if !self.health_typed {
+            self.health = if self.container {
+                String::new()
+            } else {
+                self.structure()
+                    .and_then(|s| {
+                        s.sites()
+                            .map(caddy_config::health_address)
+                            .find(|a| !a.is_empty())
+                    })
+                    .unwrap_or_default()
+            };
+        }
+        self.text = text;
+    }
+
+    fn structure(&self) -> Option<&Structure> {
+        self.parsed.as_ref().and_then(|p| p.as_ref().ok())
+    }
 }
 
 /// The form for one simple site.
@@ -78,7 +111,11 @@ pub(crate) struct CaddyState {
     notice: String,
     editor: Option<Editor>,
     form: Option<SiteForm>,
-    formatting: Option<u64>,
+    /// The `caddy fmt` request: its serial, and the instance and text sent,
+    /// so a late answer can't land on other text.
+    formatting: Option<(u64, String, String)>,
+    /// Instances that can move onto a mounted Caddyfile.
+    mountable: std::collections::HashSet<String>,
     certificates: Option<Certificates>,
     certificates_pending: Option<u64>,
     certificates_error: String,
@@ -232,13 +269,10 @@ fn docker_problem(s: &State) -> String {
     })
 }
 
-/// The sites of the text being edited, or of the live file.
+/// The sites of the text being edited, read once per change of the text.
 fn sites(s: &State) -> Vec<Block> {
-    let text = match editing(s) {
-        Some(editor) => Some(editor.text.as_str()),
-        None => current(s).and_then(|i| i.config.text.as_deref()),
-    };
-    text.and_then(|t| caddy_config::structure(t).ok())
+    editing(s)
+        .and_then(Editor::structure)
         .map(|structure| structure.sites().cloned().collect())
         .unwrap_or_default()
 }
@@ -248,12 +282,13 @@ fn structure_problem(s: &State) -> String {
     let Some(editor) = editing(s) else {
         return String::new();
     };
-    match caddy_config::structure(&editor.text) {
-        Err(error) => i18n::translate(&format!("Not a valid Caddyfile: {error:#}")),
-        Ok(structure) if structure.loose => i18n::translate(
+    match &editor.parsed {
+        None => String::new(),
+        Some(Err(error)) => i18n::translate(&format!("Not a valid Caddyfile: {error}")),
+        Some(Ok(structure)) if structure.loose => i18n::translate(
             "This Caddyfile has a site written without braces, so its sites can only be edited as text.",
         ),
-        Ok(_) => String::new(),
+        Some(Ok(_)) => String::new(),
     }
 }
 
@@ -452,12 +487,14 @@ impl Ui {
         let Some((instance, text)) = request else {
             return;
         };
+        let key = instance.key();
+        let sent = text.clone();
         let serial = self.send(Action::ServerApps(AppAction::CaddyFormat {
             instance: Box::new(instance),
             text,
         }));
         self.state.revise(|s| {
-            s.caddy.formatting = Some(serial);
+            s.caddy.formatting = Some((serial, key, sent));
             if let Some(editor) = &mut s.caddy.editor {
                 editor.formatted = None;
                 editor.error.clear();
@@ -534,7 +571,7 @@ impl Ui {
             });
             match result {
                 Ok(text) => {
-                    editor.text = text;
+                    editor.set_text(text);
                     editor.error.clear();
                     s.caddy.form = None;
                     true
@@ -558,7 +595,7 @@ impl Ui {
             if let Some(editor) = s.caddy.editor.as_mut() {
                 match caddy_config::remove_site(&editor.text, index) {
                     Ok(text) => {
-                        editor.text = text;
+                        editor.set_text(text);
                         editor.error.clear();
                     }
                     Err(error) => editor.error = i18n::translate(&format!("{error:#}")),
@@ -583,20 +620,21 @@ fn sync_editor(s: &mut State) {
         Some(editor) if editor.instance == instance.key() => {
             let lines = |t: &str| t.replace("\r\n", "\n");
             if !changed(editor) || lines(&editor.text) == lines(&live) {
-                editor.text = live.clone();
+                editor.set_text(live.clone());
                 editor.original = live;
             } else {
                 editor.original = live;
             }
         }
         _ => {
-            s.caddy.editor = Some(Editor {
+            let mut editor = Editor {
                 instance: instance.key(),
                 original: live.clone(),
-                text: live,
-                health: caddy::health_address(&instance),
+                container: instance.docker.is_some(),
                 ..Default::default()
-            });
+            };
+            editor.set_text(live);
+            s.caddy.editor = Some(editor);
         }
     }
 }
@@ -609,14 +647,26 @@ pub(crate) fn event(
     let (read, formatting, certificates) = ui.state.with(|s| {
         (
             s.caddy.pending == Some(serial),
-            s.caddy.formatting == Some(serial),
+            s.caddy
+                .formatting
+                .as_ref()
+                .is_some_and(|(f, ..)| *f == serial),
             s.caddy.certificates_pending == Some(serial),
         )
     });
     if formatting {
         ui.state.revise(|s| {
-            s.caddy.formatting = None;
-            if let Some(editor) = &mut s.caddy.editor {
+            let Some((_, key, sent)) = s.caddy.formatting.take() else {
+                return;
+            };
+            // The answer belongs to the text that was sent; if the editor
+            // moved on, it is dropped.
+            if let Some(editor) = s
+                .caddy
+                .editor
+                .as_mut()
+                .filter(|e| e.instance == key && e.text == sent)
+            {
                 match result {
                     Ok(Reply::CaddyFormatted(text)) if text == editor.text => {
                         editor.error = i18n::translate("caddy fmt suggests no changes.");
@@ -648,6 +698,12 @@ pub(crate) fn event(
         s.caddy.pending = None;
         match result {
             Ok(Reply::Caddy(reading)) => {
+                s.caddy.mountable = reading
+                    .instances
+                    .iter()
+                    .filter(|i| caddy::caddyfile_mount(i).is_some())
+                    .map(Instance::key)
+                    .collect();
                 s.caddy.instances = reading.instances.into_iter().map(Rc::new).collect();
                 s.caddy.docker_error = reading.docker_error;
                 if current(s).is_none() {
@@ -776,7 +832,7 @@ fn header(ui: Ui) -> impl Widget {
 
 fn mount_offer(ui: Ui) -> impl Widget {
     let state = ui.state;
-    let offered = |s: &State| current(s).and_then(|i| caddy::caddyfile_mount(i)).is_some();
+    let offered = |s: &State| s.caddy.mountable.contains(&s.caddy.instance);
     when(state.map(offered), move || {
         let mount = ui.clone();
         row().class("fail2ban-client").fill((
@@ -892,7 +948,7 @@ fn editor(ui: Ui) -> impl Widget {
                                     if let Some(editor) = &mut s.caddy.editor
                                         && let Some(text) = editor.formatted.take()
                                     {
-                                        editor.text = text;
+                                        editor.set_text(text);
                                     }
                                 })
                             }),
@@ -919,7 +975,7 @@ fn editor(ui: Ui) -> impl Widget {
                     if let Event::ValueChanged { value, .. } = event {
                         state.revise(|s| {
                             if let Some(editor) = &mut s.caddy.editor {
-                                editor.text = value;
+                                editor.set_text(value);
                                 editor.error.clear();
                             }
                         });
@@ -941,6 +997,7 @@ fn editor(ui: Ui) -> impl Widget {
                                     state.revise(|s| {
                                         if let Some(editor) = &mut s.caddy.editor {
                                             editor.health = value;
+                                            editor.health_typed = true;
                                         }
                                     });
                                 }
@@ -966,7 +1023,7 @@ fn editor(ui: Ui) -> impl Widget {
                             .on_press(move || {
                                 discard.state.revise(|s| {
                                     if let Some(editor) = &mut s.caddy.editor {
-                                        editor.text = editor.original.clone();
+                                        editor.set_text(editor.original.clone());
                                         editor.error.clear();
                                         editor.failure.clear();
                                         editor.formatted = None;
@@ -1197,6 +1254,28 @@ mod tests {
             ..Default::default()
         };
         assert!(bad.site().is_err());
+    }
+
+    #[test]
+    fn health_address_follows_the_text_until_typed() {
+        let mut editor = Editor::default();
+        editor.set_text("old.example.com {\n\treverse_proxy :8080\n}\n".into());
+        assert_eq!(editor.health, "https://old.example.com/");
+        editor.set_text(":8080 {\n\trespond hi\n}\n".into());
+        assert_eq!(editor.health, "http://127.0.0.1:8080/");
+        assert!(editor.structure().is_some());
+        editor.set_text("broken {\n".into());
+        assert!(editor.structure().is_none() && editor.health.is_empty());
+        editor.health = "https://typed.example.com/".into();
+        editor.health_typed = true;
+        editor.set_text("new.example.com {\n\treverse_proxy :1\n}\n".into());
+        assert_eq!(editor.health, "https://typed.example.com/");
+        let mut container = Editor {
+            container: true,
+            ..Default::default()
+        };
+        container.set_text("a.example.com {\n\treverse_proxy :1\n}\n".into());
+        assert!(container.health.is_empty());
     }
 
     #[test]
