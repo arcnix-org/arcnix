@@ -186,13 +186,7 @@ pub struct Rule {
     pub comment: String,
 }
 
-/// A container port Docker publishes, which UFW doesn't filter.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Published {
-    pub container: String,
-    /// Such as "8080/tcp".
-    pub port: String,
-}
+pub use crate::docker::Published;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Firewall {
@@ -897,34 +891,6 @@ fn decode_hex(text: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// `docker ps --format '{{.Names}}\t{{.Ports}}'`, keeping ports published on
-/// addresses other than loopback.
-fn parse_published(line: &str, published: &mut std::collections::BTreeSet<Published>) {
-    let Some((container, ports)) = line.split_once('\t') else {
-        return;
-    };
-    for entry in ports.split(", ") {
-        let Some((host, target)) = entry.trim().split_once("->") else {
-            continue;
-        };
-        let Some((address, port)) = host.rsplit_once(':') else {
-            continue;
-        };
-        let address = address.trim_start_matches('[').trim_end_matches(']');
-        if address
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
-        {
-            continue;
-        }
-        let protocol = target.rsplit_once('/').map_or("tcp", |(_, p)| p);
-        published.insert(Published {
-            container: container.trim().to_owned(),
-            port: format!("{port}/{protocol}"),
-        });
-    }
-}
-
 /// What a script printed: the result of a change, then the firewall.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -962,7 +928,7 @@ pub fn parse(output: &str) -> Result<Report> {
         if line == "ARCNIX_END" {
             ended = true;
         } else if docker {
-            parse_published(line, &mut published);
+            crate::docker::parse_published(line, &mut published);
         } else if line == "ARCNIX_DOCKER" {
             docker = true;
         } else if let Some(message) = line.strip_prefix("ARCNIX_FAILED\t") {

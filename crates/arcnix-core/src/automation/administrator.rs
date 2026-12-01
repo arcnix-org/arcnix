@@ -209,6 +209,18 @@ mod tests {
             sudo_refusal("Firewall", "alice is not in the sudoers file.", false),
             Some(Access::Unavailable(message)) if message.contains("Firewall")
         ));
+        assert!(matches!(
+            sudo_refusal(
+                "Fail2ban",
+                "Sorry, try again.\nsudo: 1 incorrect password attempt\n",
+                true
+            ),
+            Some(Access::PasswordRequired { error }) if !error.is_empty()
+        ));
+        assert_eq!(
+            sudo_refusal("Fail2ban", "ERROR  NOK: ('sshd',)", true),
+            None
+        );
         assert_eq!(
             sudo_refusal("Firewall", "ERROR: problem running", false),
             None
