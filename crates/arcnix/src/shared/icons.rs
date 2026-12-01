@@ -93,6 +93,7 @@ icons! {
     WebServer => "web-server", "nginx";
     Redis => "redis", "redis";
     Shield => "shield", "fail2ban";
+    Caddy => "caddy", "caddy";
     Disks => "disks", "disks";
     Monitor => "monitor", "monitor";
     AppCenter => "app-center", "center";

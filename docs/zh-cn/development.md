@@ -559,6 +559,31 @@ PostgreSQL 快照可选择恢复到新的数据库：重新核对快照标签和
 - 重新加载使用 `docker exec <id> nginx -s reload`，同样等待容器中的 Nginx 主进程（与容器 PID 命名空间相同、进程标题为 `nginx: master` 的进程）启动新的子进程。健康检查地址为空时检查容器仍在运行且 Nginx 主进程存在（重新加载前在运行的容器随后停止视为失败）；站点域名通常不能从服务器直接访问，因此容器实例默认不填地址。容器未运行时只写入文件，不重新加载，Nginx 在容器启动时读取。
 - 新文件属主与所在文件夹相同（`/etc/nginx` 中为 root，Compose 项目文件夹中为项目所有者），权限 644。
 
+## Caddy
+
+服务器有 `caddy`（在 PATH 中、`/usr/bin/caddy` 或 `/snap/bin/caddy`），或 `docker ps -a` 列出的容器的镜像或命令包含 `caddy` 时，应用检测会加入 `caddy`，应用中显示 Caddy 窗口，App Center 页面按钮变为“打开”。与 Nginx 一样，默认不放到桌面上。
+
+读取以 SSH 账户运行 `crates/arcnix-core/src/software/caddy_read.py`（Python 3，60 秒时限），返回服务器上的 Caddy（`caddy.service` 或 `snap.caddy*` 单元）以及最多 20 个 Caddy 容器。每个实例会报告 Caddy 读取的 Caddyfile：`caddy run` 的 `--config`（来自单元的 `ExecStart` 或容器的命令），否则为 `/etc/caddy/Caddyfile`。容器的 Caddyfile 若由挂载带入，则在服务器上读取，否则通过 `docker exec cat` 只读读取。不是 Caddyfile 的配置（`--adapter` 不是 `caddyfile`，例如 JSON）显示为不可编辑。
+
+`caddy_config.rs` 读取 Caddyfile 的顶层块：全局选项块、片段 `(name) { }` 和站点块，以及它们的地址和行号；支持引号、注释、heredoc 和以 `\` 续行。Caddy 的适配器只把 Caddyfile 转为 JSON，所以 Arcnix 从不重建 Caddyfile。只有站点块的内容恰好是以下两种形式之一时，才会以表单打开：
+- `reverse_proxy <上游>...`，上游为普通地址（没有匹配器、占位符或子块）；
+- `root * <文件夹>` 和 `file_server`，顺序不限。
+
+表单（地址，以及上游或文件夹）只替换正在编辑的文本中该块的行，并保留其缩进；添加站点会在末尾追加一个块，删除站点会删去其行。其他块按行号列出并以文本编辑。含有未用大括号书写的站点的文件只能以文本编辑。
+
+Caddyfile 通过配置发布器以 `Caddy` 类型发布：
+- 在服务器上，候选文件写在线上文件旁边，使相对 `import` 的解析与线上文件一致，并以 root 和临时 `HOME` 运行 `caddy validate --adapter caddyfile` 检查，避免检查时创建 caddy 用户之后无法写入的存储。重新加载为 `systemctl reload <单元>`，其中的 `caddy reload` 在新配置无法加载时失败并保留正在运行的配置。
+- 在容器中，候选文件在使用相同镜像和相同挂载（不含 Caddy 的 `/data` 和 `/config`）的临时容器中检查，并替换其中挂载的文件。重新加载为 `docker exec <容器> caddy reload --adapter caddyfile --config <容器内路径>`。单独挂载的 Caddyfile 会保留其 inode。
+- 健康检查地址在服务器上默认为第一个站点的地址（`https://名称/`，或 `:端口` 对应的 `http://127.0.0.1:端口/`），向本服务器的 Caddy 请求，除 5xx 以外的任何响应都算通过；容器默认留空，即检查容器是否仍在运行。重新加载或健康检查失败时，放回之前的文件并重新加载 Caddy。
+
+“用 caddy fmt 格式化”通过 SFTP 把正在编辑的文本上传到私有临时文件夹，以 SSH 账户运行实例自己的 `caddy fmt`（在容器中为 `docker exec -i … caddy fmt -`）。结果以“使用格式化结果”提供，不经确认不会替换文本。
+
+服务控制都是需要审阅的管理员任务：验证、重新加载（先验证）、重启（先验证）、启动和停止，通过 systemd 或 Docker 完成。“证书”部分列出站点提供的证书：对 Caddy 管理证书的站点名称，从服务器通过 HTTPS（443 端口，或容器发布的 443）读取，显示签发者和剩余天数；Caddy 会自行续期。
+
+App Center 的 Caddy Compose 模板会挂载 `./Caddyfile:/etc/caddy/Caddyfile`（只读），并写入一个提供镜像默认页面的入门 Caddyfile，它是一个简单站点。对于旧 App Center 项目中的 Caddy 容器，若其 `compose.yaml` 仍与 Arcnix 写入的文件完全一致（以 SHA-256 核对），窗口会提供“挂载 Caddyfile…”：一个需要审阅的任务，把容器中的 Caddyfile 复制出来（或写入入门文件），写入新的 `compose.yaml`，用 `docker compose config` 检查后重新创建容器。
+
+Linux CI 安装 `caddy` 软件包并启动一个挂载 Caddyfile 的 `caddy:2-alpine` 容器，然后运行 `caddy_integration`：读取两个实例；在服务器和容器中带健康检查发布（并保留挂载文件的 inode）；在线上文件改变之前拒绝无效的 Caddyfile；回滚一个能通过验证、但因端口被占用而在重新加载时失败的 Caddyfile；在两处运行 `caddy fmt`。
+
 ## Fail2ban
 
 服务器有 `fail2ban-client` 时显示 Fail2ban 应用。Fail2ban 的套接字属于 root，因此只有一个简短探测以 SSH 账户运行（账户 ID、`SSH_CLIENT` 中的客户端地址、是否有 sudo、`fail2ban.service` 状态），其余均以管理员身份运行：root 直接运行，否则先用 `sudo -n`，需要时再使用用户输入的密码。密码仅通过标准输入用于当次请求，发送后立即从窗口清除，并从错误文本中移除。sudo 自身的拒绝（需要密码、密码错误、不允许执行）显示为授权提示而不是错误。

@@ -87,6 +87,7 @@ pub(crate) fn app_id(page: WorkspacePage) -> Option<DesktopApp> {
         WorkspacePage::Nginx => DesktopApp::Nginx,
         WorkspacePage::Redis => DesktopApp::Redis,
         WorkspacePage::Fail2ban => DesktopApp::Fail2ban,
+        WorkspacePage::Caddy => DesktopApp::Caddy,
         _ => return None,
     })
 }
@@ -112,6 +113,7 @@ pub(crate) fn app_page(app: DesktopApp) -> WorkspacePage {
         DesktopApp::Nginx => WorkspacePage::Nginx,
         DesktopApp::Redis => WorkspacePage::Redis,
         DesktopApp::Fail2ban => WorkspacePage::Fail2ban,
+        DesktopApp::Caddy => WorkspacePage::Caddy,
     }
 }
 
@@ -228,7 +230,7 @@ fn focus_window(ui: &Ui, input: &str) {
     }
 }
 
-pub(crate) const APP_LAUNCHERS: [WorkspacePage; 17] = [
+pub(crate) const APP_LAUNCHERS: [WorkspacePage; 18] = [
     WorkspacePage::Files(0),
     WorkspacePage::Terminal,
     WorkspacePage::Editor,
@@ -242,6 +244,7 @@ pub(crate) const APP_LAUNCHERS: [WorkspacePage; 17] = [
     WorkspacePage::Nginx,
     WorkspacePage::Redis,
     WorkspacePage::Fail2ban,
+    WorkspacePage::Caddy,
     WorkspacePage::AppCenter,
     WorkspacePage::Monitor,
     WorkspacePage::Settings,
@@ -283,6 +286,7 @@ pub(crate) fn available_apps(s: &State) -> Vec<WorkspacePage> {
             WorkspacePage::Nginx => s.server_apps.applications.nginx,
             WorkspacePage::Redis => s.server_apps.applications.redis,
             WorkspacePage::Fail2ban => s.server_apps.applications.fail2ban,
+            WorkspacePage::Caddy => s.server_apps.applications.caddy,
             _ => true,
         })
         .collect()
@@ -293,6 +297,7 @@ pub(crate) fn app_label(page: WorkspacePage) -> &'static str {
         WorkspacePage::Nginx => "Nginx",
         WorkspacePage::Redis => "Redis",
         WorkspacePage::Fail2ban => "Fail2ban",
+        WorkspacePage::Caddy => "Caddy",
         WorkspacePage::PgAdmin => "pgAdmin",
         WorkspacePage::Files(_) => "文件管理",
         WorkspacePage::Code => "Code Editor",
@@ -361,6 +366,7 @@ pub(crate) fn app_class(page: WorkspacePage) -> &'static str {
         WorkspacePage::Nginx => "app-nginx",
         WorkspacePage::Redis => "app-redis",
         WorkspacePage::Fail2ban => "app-fail2ban",
+        WorkspacePage::Caddy => "app-caddy",
         WorkspacePage::PgAdmin => "app-pgadmin",
         WorkspacePage::Files(_) => "app-files",
         WorkspacePage::Code => "app-code",
@@ -409,6 +415,7 @@ pub(crate) fn app_icon(page: WorkspacePage) -> Icon {
         WorkspacePage::Nginx => Icon::WebServer,
         WorkspacePage::Redis => Icon::Redis,
         WorkspacePage::Fail2ban => Icon::Shield,
+        WorkspacePage::Caddy => Icon::Caddy,
         _ => Icon::Grid,
     }
 }
@@ -486,6 +493,7 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
                     | Dialog::RedisNewKey
                     | Dialog::RedisDeleteKey
                     | Dialog::Fail2banChange
+                    | Dialog::CaddySite
                     | Dialog::TerminalRename { .. }
                     | Dialog::TerminatePortProcess
                     | Dialog::CustomizeFolder { .. }
@@ -648,6 +656,7 @@ impl Ui {
         self.nginx_enter();
         self.redis_enter();
         self.fail2ban_enter();
+        self.caddy_enter();
         self.pgadmin_enter();
         self.terminal_enter();
         self.observability_enter();
@@ -869,6 +878,9 @@ impl Ui {
         }
         if page == WorkspacePage::Fail2ban {
             self.state.revise(fail2ban_ui::reset);
+        }
+        if page == WorkspacePage::Caddy {
+            self.state.revise(caddy_ui::reset);
         }
         if page == WorkspacePage::ImageViewer {
             self.state.revise(|s| s.images = Default::default());
@@ -1200,6 +1212,7 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
         WorkspacePage::Nginx => fragment(nginx_ui::page(ui)),
         WorkspacePage::Redis => fragment(redis_ui::page(ui)),
         WorkspacePage::Fail2ban => fragment(fail2ban_ui::page(ui)),
+        WorkspacePage::Caddy => fragment(caddy_ui::page(ui)),
         WorkspacePage::Code => fragment(code_workbench::page(ui)),
         WorkspacePage::Editor => fragment(text_editor::page(ui, id)),
         WorkspacePage::Player => fragment(video_player::panel(ui)),

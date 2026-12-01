@@ -217,6 +217,7 @@ fn window(s: &State, app: App) -> Option<WorkspacePage> {
         "nginx" => WorkspacePage::Nginx,
         "redis" => WorkspacePage::Redis,
         "fail2ban" => WorkspacePage::Fail2ban,
+        "caddy" => WorkspacePage::Caddy,
         _ => return None,
     };
     (s.connected && server_desktop::available_apps(s).contains(&page)).then_some(page)

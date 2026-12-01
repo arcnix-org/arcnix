@@ -105,6 +105,13 @@ pub enum Action {
         sudo: zeroize::Zeroizing<String>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
+    CaddyRead,
+    /// Formats a Caddyfile with the instance's `caddy fmt`.
+    CaddyFormat {
+        instance: Box<arcnix_core::caddy::Instance>,
+        text: String,
+    },
+    CaddyCertificates(String),
 }
 pub enum Reply {
     Applications(server_apps::Applications),
@@ -158,6 +165,9 @@ pub enum Reply {
     RedisDiagnostics(arcnix_core::redis::Diagnostics),
     RedisWritten,
     Fail2ban(arcnix_core::fail2ban::Reading),
+    Caddy(arcnix_core::caddy::Reading),
+    CaddyFormatted(String),
+    CaddyCertificates(arcnix_core::nginx::Certificates),
 }
 pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> {
     Ok(match action {
@@ -253,6 +263,13 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
         Action::DockerLogout(registry) => Reply::LoggedIn(docker::logout(session, &registry)?),
         Action::DockerNetworks => Reply::Networks(docker::networks(session)?),
         Action::NginxRead => Reply::Nginx(arcnix_core::nginx::read(session)?),
+        Action::CaddyRead => Reply::Caddy(arcnix_core::caddy::read(session)?),
+        Action::CaddyFormat { instance, text } => {
+            Reply::CaddyFormatted(arcnix_core::caddy::format(session, &instance, &text)?)
+        }
+        Action::CaddyCertificates(command) => {
+            Reply::CaddyCertificates(arcnix_core::nginx::read_certificates(session, &command)?)
+        }
         Action::NginxLogs(command) => {
             Reply::NginxLogs(arcnix_core::nginx::read_logs(session, &command)?)
         }

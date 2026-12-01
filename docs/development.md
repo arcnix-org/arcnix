@@ -558,6 +558,31 @@ Server tasks for container instances:
 - Reload uses `docker exec <id> nginx -s reload`, and likewise waits for the Nginx master process in the container (the process in the same PID namespace as the container with the process title `nginx: master`) to start new child processes. When the health check address is empty, it checks that the container is still running and the Nginx master process exists (a container that was running before reload and then stops counts as a failure); site domains are usually not directly reachable from the server, so container instances leave the address empty by default. When the container is not running, the file is only written and no reload is done; Nginx reads it when the container starts.
 - New files have the same owner as the containing folder (root in `/etc/nginx`, the project owner in a Compose project folder), with permission 644.
 
+## Caddy
+
+When the server has `caddy` (in PATH, `/usr/bin/caddy` or `/snap/bin/caddy`), or a container listed by `docker ps -a` has an image or command containing `caddy`, app detection adds `caddy` and Apps shows a Caddy window; the App Center page button changes to "Open". As with Nginx, it is not placed on the desktop by default.
+
+Reading runs `crates/arcnix-core/src/software/caddy_read.py` (Python 3, 60-second limit) as the SSH account. It returns Caddy on the server (`caddy.service`, or a `snap.caddy*` unit) and up to 20 Caddy containers. For each it reports the Caddyfile Caddy reads: the `--config` of `caddy run` (from the unit's `ExecStart`, or the container's command), otherwise `/etc/caddy/Caddyfile`. A container's Caddyfile is read on the server when a mount brings it in, and through `docker exec cat` (read-only) otherwise. A configuration that isn't a Caddyfile (`--adapter` other than `caddyfile`, such as JSON) is shown as not editable.
+
+`caddy_config.rs` reads the top-level blocks of the Caddyfile: the global options block, snippets `(name) { }` and site blocks, with their addresses and lines. It understands quoted values, comments, heredocs and lines continued with `\`. Caddy's adapter only turns a Caddyfile into JSON, so Arcnix never rebuilds a Caddyfile. A site block opens in a form only when its body is exactly one of two shapes:
+- `reverse_proxy <upstream>...` with plain upstreams (no matcher, placeholder or sub-block);
+- `root * <folder>` and `file_server`, in either order.
+
+The form (addresses, then either upstreams or a folder) replaces only that block's lines in the text being edited, keeping its indentation; adding a site appends a block, and removing one deletes its lines. Every other block is listed by line and edited as text. A file with a site written without braces is edited only as text.
+
+The Caddyfile is published through the configuration publisher with the kind `Caddy`:
+- On the server, the candidate is written next to the live file, so relative `import`s resolve as they do for it, and checked with `caddy validate --adapter caddyfile` as root with a throwaway `HOME`, so the check can't create storage that the caddy user then can't write. The reload is `systemctl reload <unit>`, whose `caddy reload` fails, keeping the running configuration, when the new one can't be loaded.
+- In a container, the candidate is checked in a throwaway container from the same image with the same mounts (Caddy's `/data` and `/config` left out), where it replaces the mounted file. The reload is `docker exec <container> caddy reload --adapter caddyfile --config <path in the container>`. A Caddyfile mounted on its own keeps its inode.
+- The health address defaults to the first site's address on the server (`https://name/`, or `http://127.0.0.1:port/` for `:port`), asked of this server's Caddy; any answer but a 5xx passes. For a container it defaults to empty, which checks that the container is still running. If the reload or the health check fails, the previous file is put back and Caddy reloaded.
+
+"Format with caddy fmt" uploads the text being edited to a private temporary folder over SFTP and runs the instance's own `caddy fmt` (in a container, `docker exec -i … caddy fmt -`), as the SSH account. The result is offered with "Use formatted" and never replaces the text without that.
+
+Service controls are reviewed administrator tasks: validate, reload (validate first), restart (validate first), start and stop, through systemd or Docker. The "Certificates" section lists the certificates the sites serve, read over HTTPS from the server for site names Caddy manages (port 443, or a container's published 443), with the issuer and days left; Caddy renews them itself.
+
+The App Center Compose template for Caddy mounts `./Caddyfile:/etc/caddy/Caddyfile` (read-only) and writes a starter Caddyfile that serves the image's default page as a simple site. For a Caddy container from an older App Center project, whose `compose.yaml` is still exactly the file Arcnix wrote (checked by SHA-256), the window offers "Mount the Caddyfile…": a reviewed task that copies the Caddyfile out of the container (or writes the starter file), writes the new `compose.yaml`, checks it with `docker compose config`, and recreates the container.
+
+Linux CI installs the `caddy` package and starts a `caddy:2-alpine` container that mounts a Caddyfile, then runs `caddy_integration`. It covers reading both instances, publishing with a health check on the server and in the container (keeping the mounted file's inode), refusing an invalid Caddyfile before the live file changes, rolling back a Caddyfile that validates but fails at reload because its port is taken, and `caddy fmt` in both places.
+
 ## Fail2ban
 
 The Fail2ban app appears when the server has `fail2ban-client`. The Fail2ban socket belongs to root, so a short probe runs as the SSH account (account ID, the client address from `SSH_CLIENT`, whether sudo exists, and the `fail2ban.service` state) and everything else runs as administrator: directly for root, otherwise through `sudo -n` first, then with a password the user types. The password goes on standard input for that one request, is cleared from the window as soon as it is sent, and is removed from any error text. sudo's own refusals (password required, wrong password, not allowed) are shown as an access prompt instead of an error.
