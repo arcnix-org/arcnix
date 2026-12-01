@@ -125,10 +125,24 @@ jobs:
           sudo mkdir -p /run/sshd
           sudo /usr/sbin/sshd -f /dev/null -p 22222 -o ListenAddress=10.203.0.1 \
             -o AllowUsers=arcnix-fw -o PasswordAuthentication=yes -o PidFile=/run/arcnix-fw-sshd.pid
+          # The default shell has no pipefail; without it tee hides a failure.
+          set -o pipefail
           # Both sudos reset the environment unless told to keep these.
-          sudo --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST ip netns exec arcnixfw \
+          if ! sudo --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST ip netns exec arcnixfw \
             sudo -n -u "$USER" --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST \
-            "$binary" --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/firewall.log"
+            "$binary" --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/firewall.log"; then
+            echo "::group::Firewall state after the failure"
+            sudo ufw status verbose || true
+            readlink -f "$(command -v iptables)" || true
+            sudo iptables -S || true
+            sudo iptables-legacy -S 2>/dev/null | head -n 60 || true
+            sudo nft list ruleset 2>/dev/null | head -n 200 || true
+            ip -br addr || true
+            sudo ip netns exec arcnixfw ip -br addr || true
+            systemctl list-timers --all 'arcnix-firewall-restore-*' --no-pager || true
+            echo "::endgroup::"
+            exit 1
+          fi
           if grep -q 'not set' "$RUNNER_TEMP/firewall.log"; then
             echo "The firewall SSH checks were skipped" >&2
             exit 1

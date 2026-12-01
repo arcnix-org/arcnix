@@ -64,6 +64,7 @@ fn timer_active(id: &str) -> bool {
 }
 
 fn apply(change: &Change, id: &str) -> Result<Report> {
+    eprintln!("apply {id}: {change:?}");
     let report = sudo_sh(&firewall::script(Some(change), 60, id)?)?;
     ensure!(report.failed.is_none(), "{change:?}: {:?}", report.failed);
     ensure!(report.pending.as_deref() == Some(id), "{report:?}");
@@ -375,6 +376,7 @@ fn changes_over_ssh_and_rolls_back_a_lockout() -> Result<()> {
     // A rule Arcnix can't judge (it names an interface) makes the check stand
     // aside; the deletion then really blocks SSH, the new connection fails,
     // and the change is undone through the session that stayed open.
+    eprintln!("insert an interface rule the lockout check can't judge");
     let output = Command::new("sudo")
         .args([
             "-n",
@@ -397,7 +399,8 @@ fn changes_over_ssh_and_rolls_back_a_lockout() -> Result<()> {
         .output()?;
     ensure!(
         output.status.success(),
-        "{}",
+        "ufw insert failed: {:?} {:?}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let firewall = firewall::read(&session, Some(&password), TIMEOUT, &cancel)?
