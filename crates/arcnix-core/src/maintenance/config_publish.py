@@ -8,7 +8,7 @@ LOG_LIMIT = 256 * 1024
 class ServerInterrupted(BaseException): pass
 # The log of a failed check, which a preview reports to the operator.
 FAILED_LOG = None
-# Whether the last reload of a container signalled a running Nginx; a stopped
+# Whether the last reload of a container reached a running server; a stopped
 # container is not reloaded and reads the file when it starts.
 CONTAINER_RELOADED = None
 
@@ -199,9 +199,9 @@ def docker_run(argv, timeout=15):
 
 def docker_inspect(container):
     shown = docker_run(['inspect', '--type', 'container', '--', container])
-    require(shown.returncode == 0, 'The Nginx container no longer exists')
+    require(shown.returncode == 0, 'The container no longer exists')
     details = json.loads(shown.stdout)[0]
-    require(details.get('Id') == container, 'The Nginx container changed')
+    require(details.get('Id') == container, 'The container changed')
     return details
 
 def docker_mount(details, path):
@@ -214,7 +214,7 @@ def docker_mount(details, path):
         if str(path) == source: return mount['Destination'], mount, True
         if str(path).startswith(source + '/') and (best is None or len(source) > len(best[1]['Source'].rstrip('/'))):
             best = (mount['Destination'].rstrip('/') + str(path)[len(source):], mount, False)
-    require(best is not None, 'The file is not mounted into the Nginx container')
+    require(best is not None, 'The file is not mounted into the container')
     return best
 
 def docker_running(details):
@@ -237,6 +237,22 @@ def nginx_options(details):
         else: index += 1
     return out
 
+def caddy_tool():
+    for tool in (shutil.which('caddy'), '/usr/bin/caddy', '/usr/local/bin/caddy', '/snap/bin/caddy'):
+        if tool and os.access(tool, os.X_OK): return tool
+    raise RuntimeError('Caddy is not installed')
+
+def caddy_check_host(candidate, record):
+    # Validate as a Caddyfile next to the live file, so relative imports
+    # resolve as they do for it. A throwaway home keeps root's validation
+    # from creating storage that the caddy user then cannot write.
+    home = tempfile.mkdtemp(prefix='arcnix-caddy-check-')
+    try:
+        argv = ['env', '-i', 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin', 'HOME=' + home,
+                'XDG_DATA_HOME=' + home, 'XDG_CONFIG_HOME=' + home, caddy_tool(), 'validate', '--adapter', 'caddyfile', '--config', str(candidate)]
+        validation_tool(argv, record)
+    finally: shutil.rmtree(home, ignore_errors=True)
+
 def same_owner(source, destination, folder=None):
     # Give a copy the owner and mode of what it stands for, so a container that
     # runs Nginx as another user reads it as it reads the live file. A new file
@@ -257,18 +273,22 @@ def check_container(spec, candidate, record):
     # same mounts, where the candidate replaces the file. The live container
     # and the live folder are never touched.
     details = docker_inspect(spec['container'])
+    caddy = spec['kind'] == 'Caddy'
     path = check_place(spec)
-    try: _, changed, whole = docker_mount(details, path)
+    try: inside_path, changed, whole = docker_mount(details, path)
     except RuntimeError:
         # The place a site takes when turned on is not mounted; check it where it is.
-        path = pathlib.Path(spec['path']); _, changed, whole = docker_mount(details, path)
-    work = pathlib.Path(tempfile.mkdtemp(prefix='arcnix-nginx-check-'))
+        path = pathlib.Path(spec['path']); inside_path, changed, whole = docker_mount(details, path)
+    work = pathlib.Path(tempfile.mkdtemp(prefix='arcnix-config-check-'))
     try:
         os.chmod(work, 0o755)
         mounts = []
         for mount in details.get('Mounts') or []:
             kind, destination = mount.get('Type'), mount.get('Destination', '')
             if kind not in ('bind', 'volume') or not destination.startswith('/'): continue
+            # Caddy's certificates and autosaved state stay out of the check,
+            # which can then write its own in the throwaway container.
+            if caddy and mount is not changed and destination.rstrip('/') in ('/data', '/config'): continue
             if mount is changed:
                 if whole:
                     copy = work / 'file'
@@ -302,14 +322,19 @@ def check_container(spec, candidate, record):
             networks = list(((details.get('NetworkSettings') or {}).get('Networks') or {}).keys())
             network = mode if mode in ('host', 'none') else (networks[0] if networks else 'none')
         user = (details.get('Config') or {}).get('User') or ''
+        if caddy: entry, check = 'caddy', ['validate', '--adapter', 'caddyfile', '--config', inside_path]
+        else: entry, check = 'nginx', nginx_options(details) + ['-t']
         argv = [docker_tool(), 'run', '--rm', '--pull', 'never', '--log-driver', 'none', '--network', network,
-                '--label', 'arcnix.check=nginx', '--entrypoint', 'nginx'] + (['--user', user] if user else []) + mounts + [details['Image']] + nginx_options(details) + ['-t']
+                '--label', 'arcnix.check=' + entry, '--entrypoint', entry] + (['--user', user] if user else []) + mounts + [details['Image']] + check
         validation_tool(argv, record)
     finally: shutil.rmtree(work, ignore_errors=True)
 
 def validate(spec, candidate, record):
-    if spec['kind'] == 'Nginx' and spec.get('container'):
+    if spec['kind'] in ('Nginx', 'Caddy') and spec.get('container'):
         check_container(spec, candidate, record)
+        return
+    if spec['kind'] == 'Caddy':
+        caddy_check_host(candidate, record)
         return
     if spec['kind'] == 'Nginx':
         tool = shutil.which('nginx') or '/usr/sbin/nginx'
@@ -359,6 +384,19 @@ def nginx_processes(spec, namespace=None):
 
 def reload_service(spec, record):
     global CONTAINER_RELOADED
+    if spec['kind'] == 'Caddy':
+        if not spec.get('container'):
+            # The unit's reload runs `caddy reload`, which fails if Caddy
+            # rejects the new configuration and keeps the old one running.
+            return run_tool(['systemctl', '--no-ask-password', 'reload', '--', spec['service']], record / 'reload.log', 60)
+        details = docker_inspect(spec['container'])
+        CONTAINER_RELOADED = docker_running(details)
+        if not CONTAINER_RELOADED:
+            with (record / 'reload.log').open('ab') as log:
+                log.write(b'The container is not running; Caddy reads the file when it starts\n')
+            return True
+        inside, _, _ = docker_mount(details, pathlib.Path(spec['path']))
+        return run_tool([docker_tool(), 'exec', spec['container'], 'caddy', 'reload', '--adapter', 'caddyfile', '--config', inside], record / 'reload.log', 60)
     if spec['kind'] != 'Nginx':
         return run_tool(['/bin/sh', '-c', spec['reload'], 'arcnix', spec['path']], record / 'reload.log')
     namespace = None
@@ -402,7 +440,9 @@ def health(spec, record, previous=False):
                 # not reloaded, so there is nothing to check yet.
                 if CONTAINER_RELOADED is False: return True
                 details = docker_inspect(spec['container'])
-                if docker_running(details) and namespace_master(container_namespace(details)): return True
+                if spec['kind'] == 'Caddy':
+                    if docker_running(details): return True
+                elif docker_running(details) and namespace_master(container_namespace(details)): return True
             elif not spec['health_url']:
                 # Without an address, the service still running is the check.
                 if run_tool(['systemctl','--no-ask-password','is-active','--quiet','--',spec['service']],record/'health.log',min(5,max(.01,deadline-time.monotonic()))): return True
@@ -469,7 +509,7 @@ def preview(identifier, staging, request_sha):
     request_data = (upload / 'request.json').read_bytes()
     require(len(request_data) <= 32768 and digest(request_data) == request_sha, 'Uploaded request does not match the reviewed settings')
     request = json.loads(request_data); spec = request['spec']; path = pathlib.Path(spec['path'])
-    require(spec['kind'] in ['Nginx','Custom'] and 3 <= spec['health_seconds'] <= 300, 'Invalid configuration settings')
+    require(spec['kind'] in ['Nginx','Custom','Caddy'] and 3 <= spec['health_seconds'] <= 300, 'Invalid configuration settings')
     registry=registry_lock()
     try: fd=lock(path)
     except BaseException: os.close(registry); raise

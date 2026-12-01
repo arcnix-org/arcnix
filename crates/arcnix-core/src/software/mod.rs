@@ -1,3 +1,5 @@
+pub mod caddy;
+pub mod caddy_config;
 pub mod compose_apps;
 pub mod container_app;
 pub mod docker;

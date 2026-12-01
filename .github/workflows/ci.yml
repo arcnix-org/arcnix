@@ -90,6 +90,26 @@ jobs:
             -o AllowUsers=arcnix-f2b -o PasswordAuthentication=yes -o PidFile=/run/arcnix-f2b-sshd.pid \
             -o 'Subsystem sftp internal-sftp'
           cargo test --locked -p arcnix-core --test fail2ban_integration -- --ignored --test-threads=1
+      - name: Test the Caddy reader and publisher against a real Caddy
+        run: |
+          set -o pipefail
+          sudo apt-get install --yes --no-install-recommends caddy curl
+          printf ':8091 {\n\trespond "before"\n}\n' | sudo tee /etc/caddy/Caddyfile >/dev/null
+          sudo systemctl restart caddy
+          ARCNIX_TEST_CADDY_DIR=$(mktemp -d)
+          export ARCNIX_TEST_CADDY_DIR
+          chmod 755 "$ARCNIX_TEST_CADDY_DIR"
+          printf ':80 {\n\trespond "container before"\n}\n' > "$ARCNIX_TEST_CADDY_DIR/Caddyfile"
+          chmod 644 "$ARCNIX_TEST_CADDY_DIR/Caddyfile"
+          cleanup() {
+            docker rm -f arcnix-caddy-ci >/dev/null 2>&1 || true
+            sudo systemctl stop caddy || true
+          }
+          trap cleanup EXIT
+          docker run --detach --name arcnix-caddy-ci --publish 127.0.0.1:8092:80 \
+            --mount "type=bind,src=$ARCNIX_TEST_CADDY_DIR/Caddyfile,dst=/etc/caddy/Caddyfile" caddy:2-alpine
+          cargo test --locked -p arcnix-core --test caddy_integration -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/caddy.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/caddy.log"
       - run: cargo doc -p arcnix-core --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings

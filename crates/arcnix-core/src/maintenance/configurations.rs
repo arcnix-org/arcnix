@@ -14,6 +14,9 @@ pub enum Kind {
     #[default]
     Nginx,
     Custom,
+    /// A Caddyfile, validated with `caddy validate` and applied with a
+    /// reload, on the server or in the container `container`.
+    Caddy,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Spec {
@@ -95,7 +98,7 @@ impl Spec {
         );
         ensure!(
             self.container.is_empty()
-                || self.kind == Kind::Nginx
+                || matches!(self.kind, Kind::Nginx | Kind::Caddy)
                     && self.container.len() == 64
                     && self
                         .container
@@ -116,11 +119,11 @@ impl Spec {
             "Invalid configuration check path"
         );
         ensure!(
-            (!self.local_probe && !self.crlf) || self.kind == Kind::Nginx,
+            (!self.local_probe && !self.crlf) || matches!(self.kind, Kind::Nginx | Kind::Caddy),
             "Invalid health check settings"
         );
         match self.kind {
-            Kind::Nginx => {
+            Kind::Nginx | Kind::Caddy => {
                 crate::operations::validate_unit(&self.service)?;
                 // Without an address, the health check is that the service
                 // is still running after the reload.
@@ -206,7 +209,7 @@ impl Job {
         );
         spec.sha256 = hash(content.as_bytes());
         match spec.kind {
-            Kind::Nginx => {
+            Kind::Nginx | Kind::Caddy => {
                 spec.validation.clear();
                 spec.reload.clear();
                 spec.health.clear();
@@ -285,8 +288,13 @@ impl Job {
         };
         let address = if s.local_probe && !s.health_url.is_empty() {
             format!(
-                "{} [asked of this server's Nginx; any answer but a 5xx error passes]",
-                s.health_url
+                "{} [asked of this server's {}; any answer but a 5xx error passes]",
+                s.health_url,
+                if s.kind == Kind::Caddy {
+                    "Caddy"
+                } else {
+                    "Nginx"
+                }
             )
         } else {
             s.health_url.clone()
@@ -308,6 +316,34 @@ impl Job {
             ),
             Kind::Nginx => format!(
                 "Validate: Nginx complete configuration{place}\nReload: {}\nHTTP health: {}\nExpected response text: {}",
+                s.service,
+                if s.health_url.is_empty() {
+                    "[service still running after reload]"
+                } else {
+                    &address
+                },
+                if self.record.restore_from.is_some() {
+                    "[previous-version health; no new-response expectation]"
+                } else {
+                    &s.expected_body
+                }
+            ),
+            Kind::Caddy if !s.container.is_empty() => format!(
+                "Validate: caddy validate in a temporary container with the same image and mounts\nReload: caddy reload in container {}\nHTTP health: {}\nExpected response text: {}",
+                &s.container[..12],
+                if s.health_url.is_empty() {
+                    "[container still running after reload]"
+                } else {
+                    &address
+                },
+                if self.record.restore_from.is_some() {
+                    "[previous-version health; no new-response expectation]"
+                } else {
+                    &s.expected_body
+                }
+            ),
+            Kind::Caddy => format!(
+                "Validate: caddy validate\nReload: {}\nHTTP health: {}\nExpected response text: {}",
                 s.service,
                 if s.health_url.is_empty() {
                     "[service still running after reload]"
