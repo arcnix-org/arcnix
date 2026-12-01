@@ -102,6 +102,10 @@ fn reads_timers_and_crontabs_on_ubuntu() -> Result<()> {
         reading.implementation,
         &user,
     )?;
+    ensure!(
+        spool.zones.contains_key("Etc/UTC"),
+        "missing spool time zone"
+    );
     let nobody = spool
         .crontabs
         .iter()

@@ -96,7 +96,7 @@ jobs:
           sudo apt-get install --yes --no-install-recommends cron
           sudo systemctl start cron
           printf '*/7 * * * * /bin/true arcnix-ci\n' | crontab -
-          printf '0 4 * * * /bin/true arcnix-nobody\n' | sudo crontab -u nobody -
+          printf '%s\n' 'CRON_TZ=Etc/UTC' '0 4 * * * /bin/true arcnix-nobody' | sudo crontab -u nobody -
           cleanup() {
             crontab -r || true
             sudo crontab -u nobody -r || true

@@ -82,7 +82,7 @@ for period in hourly daily weekly monthly; do
   done
 done
 # Now in each CRON_TZ zone, for jobs that set one.
-cat /etc/crontab /etc/cron.d/* 2>/dev/null | { printf '%s\n' "$own"; cat; } | sed -n 's/^[[:space:]]*CRON_TZ[[:space:]]*=[[:space:]]*[^A-Za-z0-9_+/-]*\([A-Za-z0-9_+/-]*\).*/\1/p' | sort -u | head -n 20 | while IFS= read -r z; do
+{ printf '%s\n' "$own"; for f in /etc/crontab /etc/cron.d/*; do [ -f "$f" ] && [ -r "$f" ] && head -c 65537 -- "$f"; printf '\n'; done; } | sed -n 's/^[[:space:]]*CRON_TZ[[:space:]]*=[[:space:]]*[^A-Za-z0-9_+/-]*\([A-Za-z0-9_+/-]*\).*/\1/p' | sort -u | head -n 20 | while IFS= read -r z; do
   [ -n "$z" ] && printf 'ARCNIX_TZNOW\t%s\t%s\n' "$z" "$(TZ=$z date '+%Y-%m-%d %H:%M:%S')"
 done
 timers() {
@@ -115,21 +115,19 @@ printf 'ARCNIX_END\n'
 const SPOOL: &str = r#"export LC_ALL=C
 cd /
 printf 'ARCNIX_SPOOL_V1\n'
+# Keep crontab records on the response stream and send only zone names to sort.
+exec 3>&1
 for d in /var/spool/cron/crontabs /var/spool/cron; do
   [ -d "$d" ] || continue
   for f in "$d"/*; do
-    [ -f "$f" ] || continue
-    printf 'ARCNIX_FILE\tspool\t%s\tok\n' "$f"
-    head -c 65537 -- "$f" | base64 | tr -d '\n'; printf '\n'
-    cat -- "$f" >> "${zones:=$(mktemp)}"
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    printf 'ARCNIX_FILE\tspool\t%s\tok\n' "$f" >&3
+    head -c 65537 -- "$f" | base64 | tr -d '\n' >&3; printf '\n' >&3
+    head -c 65537 -- "$f" | sed -n 's/^[[:space:]]*CRON_TZ[[:space:]]*=[[:space:]]*[^A-Za-z0-9_+/-]*\([A-Za-z0-9_+/-]*\).*/\1/p'
   done
+done | sort -u | head -n 20 | while IFS= read -r z; do
+  [ -n "$z" ] && printf 'ARCNIX_TZNOW\t%s\t%s\n' "$z" "$(TZ=$z date '+%Y-%m-%d %H:%M:%S')"
 done
-if [ -n "${zones:-}" ]; then
-  sed -n 's/^[[:space:]]*CRON_TZ[[:space:]]*=[[:space:]]*[^A-Za-z0-9_+/-]*\([A-Za-z0-9_+/-]*\).*/\1/p' "$zones" | sort -u | head -n 20 | while IFS= read -r z; do
-    [ -n "$z" ] && printf 'ARCNIX_TZNOW\t%s\t%s\n' "$z" "$(TZ=$z date '+%Y-%m-%d %H:%M:%S')"
-  done
-  rm -f -- "$zones"
-fi
 printf 'ARCNIX_END\n'
 "#;
 
@@ -582,6 +580,9 @@ pub fn next_runs(
     count: usize,
 ) -> Vec<PrimitiveDateTime> {
     let mut out = Vec::new();
+    if count == 0 {
+        return out;
+    }
     let minutes = fields.minute.values(0, 59);
     let hours = fields.hour.values(0, 23);
     let mut date = after.date();
@@ -1265,6 +1266,7 @@ mod tests {
 
     #[test]
     fn computes_next_runs() {
+        assert!(runs("* * * * *", "2026-12-01 09:50:30", 0).is_empty());
         assert_eq!(
             runs("*/15 9-10 * * *", "2026-12-01 09:50:30", 3),
             ["2026-12-01 10:00", "2026-12-01 10:15", "2026-12-01 10:30"]
