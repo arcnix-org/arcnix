@@ -90,6 +90,63 @@ jobs:
             -o AllowUsers=arcnix-f2b -o PasswordAuthentication=yes -o PidFile=/run/arcnix-f2b-sshd.pid \
             -o 'Subsystem sftp internal-sftp'
           cargo test --locked -p arcnix-core --test fail2ban_integration -- --ignored --test-threads=1
+      - name: Test the firewall against a real UFW from a network namespace
+        run: |
+          sudo apt-get install --yes --no-install-recommends ufw openssh-server
+          binary=$(cargo test --locked -p arcnix-core --test firewall_integration --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "firewall_integration") | .executable')
+          test -x "$binary"
+          sudo useradd --create-home --shell /bin/sh arcnix-fw
+          cleanup() {
+            if test -f /run/arcnix-fw-sshd.pid; then sudo kill "$(cat /run/arcnix-fw-sshd.pid)"; fi
+            sudo ufw --force reset >/dev/null || true
+            sudo ip netns delete arcnixfw || true
+            sudo ip link delete arcnixfw0 || true
+            sudo rm -f /etc/sudoers.d/arcnix-fw
+            sudo userdel --remove arcnix-fw
+          }
+          trap cleanup EXIT
+          printf '%s\n' 'Defaults:arcnix-fw timestamp_timeout=0' 'arcnix-fw ALL=(root) PASSWD: /usr/bin/sh' \
+            | sudo tee /etc/sudoers.d/arcnix-fw >/dev/null
+          sudo chmod 0440 /etc/sudoers.d/arcnix-fw
+          ARCNIX_TEST_FW_PASSWORD=$(openssl rand -hex 32)
+          export ARCNIX_TEST_FW_PASSWORD ARCNIX_TEST_FW_HOST=10.203.0.1
+          printf 'arcnix-fw:%s\n' "$ARCNIX_TEST_FW_PASSWORD" | sudo chpasswd
+          # Traffic to a local address uses the loopback interface, which UFW
+          # always allows; a namespace behind a veth pair goes through UFW.
+          sudo ip netns add arcnixfw
+          sudo ip link add arcnixfw0 type veth peer name arcnixfw1
+          sudo ip link set arcnixfw1 netns arcnixfw
+          sudo ip addr add 10.203.0.1/24 dev arcnixfw0
+          sudo ip link set arcnixfw0 up
+          sudo ip netns exec arcnixfw ip addr add 10.203.0.2/24 dev arcnixfw1
+          sudo ip netns exec arcnixfw ip link set arcnixfw1 up
+          sudo ip netns exec arcnixfw ip link set lo up
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd -f /dev/null -p 22222 -o ListenAddress=10.203.0.1 \
+            -o AllowUsers=arcnix-fw -o PasswordAuthentication=yes -o PidFile=/run/arcnix-fw-sshd.pid
+          # The default shell has no pipefail; without it tee hides a failure.
+          set -o pipefail
+          # Both sudos reset the environment unless told to keep these.
+          if ! sudo --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST ip netns exec arcnixfw \
+            sudo -n -u "$USER" --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST \
+            "$binary" --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/firewall.log"; then
+            echo "::group::Firewall state after the failure"
+            sudo ufw status verbose || true
+            readlink -f "$(command -v iptables)" || true
+            sudo iptables -S || true
+            sudo iptables-legacy -S 2>/dev/null | head -n 60 || true
+            sudo nft list ruleset 2>/dev/null | head -n 200 || true
+            ip -br addr || true
+            sudo ip netns exec arcnixfw ip -br addr || true
+            systemctl list-timers --all 'arcnix-firewall-restore-*' --no-pager || true
+            echo "::endgroup::"
+            exit 1
+          fi
+          if grep -q 'not set' "$RUNNER_TEMP/firewall.log"; then
+            echo "The firewall SSH checks were skipped" >&2
+            exit 1
+          fi
       - name: Test the scheduled jobs reader against real cron and timers
         run: |
           set -o pipefail

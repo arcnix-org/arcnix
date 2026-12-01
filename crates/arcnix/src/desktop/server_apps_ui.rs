@@ -473,6 +473,7 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
             && let Some(result) = nginx_ui::event(ui, serial, result)
             && let Some(result) = redis_ui::event(ui, serial, result)
             && let Some(result) = fail2ban_ui::event(ui, serial, result)
+            && let Some(result) = firewall_ui::event(ui, serial, result)
             && let Some(result) = schedule_ui::event(ui, serial, result)
         {
             docker_ui::event(ui, serial, result);
@@ -506,6 +507,10 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
                     if !s.server_apps.applications.fail2ban {
                         server_desktop::remove_window(s, WorkspacePage::Fail2ban);
                         fail2ban_ui::reset(s);
+                    }
+                    if !s.server_apps.applications.ufw {
+                        server_desktop::remove_window(s, WorkspacePage::Firewall);
+                        firewall_ui::reset(s);
                     }
                     if !s.server_apps.applications.schedule {
                         server_desktop::remove_window(s, WorkspacePage::Schedule);
@@ -592,6 +597,7 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         ui.nginx_enter();
         ui.redis_enter();
         ui.fail2ban_enter();
+        ui.firewall_enter();
         ui.schedule_enter();
     }
     if kind <= 1 {

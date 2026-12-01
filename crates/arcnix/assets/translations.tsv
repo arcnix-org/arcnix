@@ -3816,6 +3816,105 @@ Fail2ban 响应不完整	Incomplete Fail2ban response
 Fail2ban 报告的 jail 过多	Fail2ban reported too many jails
 无法检查服务器账户：{}	Cannot inspect the server account: {}
 部分更改未生效：	Some of the change didn't take effect:
+防火墙	Firewall
+刷新防火墙	Refresh the firewall
+未启用	Inactive
+已锁定	Locked
+无响应	Not answering
+拒绝并回复	Reject
+限速	Limit
+入站	Incoming
+出站	Outgoing
+规则	Rules
+管理员密码	Administrator password
+TCP	TCP
+UDP	UDP
+TCP 和 UDP	TCP and UDP
+添加规则	Add rule
+添加规则…	Add rule…
+删除规则	Delete rule
+默认策略	Default policy
+默认策略	Default policies
+启用 UFW	Turn on UFW
+停用 UFW	Turn off UFW
+启用…	Turn on…
+停用…	Turn off…
+任意位置	Anywhere
+任意位置	anywhere
+所有端口	all ports
+允许	allow
+丢弃	deny
+拒绝	reject
+限速	limit
+入站	incoming
+出站	outgoing
+未知	unknown
+注释（可选）	Comment (optional)
+还没有规则。	No rules yet.
+管理员密码无效	Invalid administrator password
+请输入管理员密码以继续。	Enter the administrator password to continue.
+管理员密码未被接受。	The administrator password was not accepted.
+此账户不允许通过 sudo 运行 {} 命令。	This account isn't allowed to run {} commands with sudo.
+IPv6 已开启	IPv6 on
+IPv6 已关闭	IPv6 off
+日志 {}	logging {}
+{} 条规则	{} rules
+当前连接来自 {}，连接到 SSH 端口 {}。	This connection comes from {} to SSH port {}.
+添加规则：{}入站 {}，来源 {}。	Add a rule: {} incoming {} from {}.
+启用 UFW？未被规则允许的入站连接将被拒绝。	Turn on UFW? Incoming connections not allowed by a rule will be refused.
+停用 UFW？服务器将不再过滤连接。	Turn off UFW? The server will stop filtering connections.
+将默认{}策略设为{}？	Set the default {} policy to {}?
+删除规则 {}？	Delete rule {}?
+路由转发：{}	Routed: {}
+刷新以查看当前的规则。	Refresh to see the rules as they are now.
+已应用，并已通过新的 SSH 连接确认。	Applied, and confirmed through a new SSH connection.
+UFW 只响应 root。Arcnix 通过 sudo 运行命令；密码仅在本次请求中通过标准输入发送，不会保存。	UFW answers only root. Arcnix runs its commands with sudo; the password is sent on standard input for this request only and never saved.
+UFW 需要 root。此账户不是 root，服务器上也没有 sudo。	UFW needs root. This account isn't root and the server has no sudo.
+UFW 无响应：{}	UFW isn't answering: {}
+更改需要服务器上的 systemd 来运行撤销定时器，以便撤销 Arcnix 无法确认的更改。规则以只读方式显示。	Changes need systemd on the server, which runs the timer that undoes a change Arcnix can't confirm. The rules are shown read-only.
+之前的一项更改仍在等待确认，定时器到期时将被撤销。请稍后刷新。	An earlier change is still waiting for its confirmation and will be undone when its timer runs. Refresh in a minute.
+{} 前，一项更改未被新的 SSH 连接确认，定时器已恢复之前的规则。	{} ago, a change was never confirmed by a new SSH connection, so its timer put the previous rules back.
+Docker 发布了 {}。Docker 自己的规则会在 UFW 之前放行这些端口的流量，因此 UFW 不会过滤它们。	Docker publishes {}. Docker's own rules let traffic to these ports through before UFW sees it, so UFW doesn't filter them.
+UFW 已停用。这些规则会在启用后生效。	UFW is off. These rules apply once it is turned on.
+正在应用更改，然后通过新的 SSH 连接确认…	Applying the change, then confirming it through a new SSH connection…
+此服务器未安装 UFW。	UFW is not installed on this server.
+端口、范围或列表（留空表示所有端口）	Port, range or list (empty for all ports)
+来源地址或网段（留空表示任意位置）	From address or network (empty for anywhere)
+限速会允许该端口，但会拒绝 30 秒内发起 6 次及以上连接的地址。	Limit allows the port but refuses an address that opens six or more connections within 30 seconds.
+在更改任何内容之前，Arcnix 会先在服务器上启动一个 {} 秒的定时器，用于恢复当前规则。然后它会打开一个新的 SSH 连接，只有连接成功才会停止定时器。因此，即使 Arcnix 已关闭，锁死 SSH 的更改也会自动撤销。	Before changing anything, Arcnix starts a {}-second timer on the server that puts the current rules back. It then opens a new SSH connection and stops the timer only if that works, so a change that locks out SSH undoes itself, even if Arcnix is closed.
+防火墙更改需要服务器上的 systemd 来运行定时器，以便撤销 Arcnix 无法确认的更改。	Firewall changes need systemd on the server, which runs the timer that undoes a change Arcnix can't confirm.
+防火墙更改需要服务器上的 systemd 来运行恢复定时器	Firewall changes need systemd on the server for the restore timer
+UFW 未安装	UFW is not installed
+另一项防火墙更改仍在等待确认。请一分钟后再试。	Another firewall change is still waiting for its confirmation. Try again in a minute.
+此更改会阻止从 {1} 到端口 {0} 的新 SSH 连接，而 Arcnix 需要它们。请先添加允许这些连接的规则。	This change would block new SSH connections to port {} from {}, which Arcnix needs. Add a rule that allows them first.
+服务器未提供此连接使用的 SSH 端口，因此 Arcnix 无法确认更改后该端口仍然开放。	The server didn't say which SSH port this connection uses, so Arcnix can't check that the change keeps it open.
+请输入 1 到 65535 之间的端口、8000:8100 这样的范围，或 80,443 这样的列表	Enter a port from 1 to 65535, a range such as 8000:8100, or a list such as 80,443
+端口范围必须从小到大	A port range must go from low to high
+端口范围或列表需要选择 TCP 或 UDP	Choose TCP or UDP for a port range or list
+UFW 每条规则最多接受 15 个端口	UFW accepts at most 15 ports in one rule
+请输入 IP 地址或 203.0.113.0/24 这样的网段	Enter an IP address or a network such as 203.0.113.0/24
+注释最多 {} 字节	A comment can be at most {} bytes
+注释只能包含字母、数字、空格和 . _ - : / @ + ( ) # ,	A comment can only use letters, digits, spaces and . _ - : / @ + ( ) # ,
+{message}已恢复之前的规则。	{message} The previous rules were restored.
+{error}。已恢复之前的规则。	{error}. The previous rules were restored.
+UFW 没有变为启用状态	UFW didn't become active
+UFW 仍处于启用状态	UFW is still active
+默认{}策略没有改变	The default {} policy didn't change
+UFW 未列出新规则	UFW didn't list the new rule
+更改后 Arcnix 无法打开新的 SSH 连接（{}），因此已恢复之前的规则。	Arcnix couldn't open a new SSH connection after the change ({}), so the previous rules were restored.
+新连接确认更改之前恢复定时器已经运行，之前的规则已恢复。	The restore timer ran before the new connection could confirm the change, so the previous rules are back.
+新的 SSH 连接无法确认更改（{}），因此已恢复之前的规则。	The new SSH connection couldn't confirm the change ({}), so the previous rules were restored.
+无法保存 UFW 文件	Cannot save the UFW files
+无法写入恢复脚本	Cannot write the restore script
+无法创建保存防火墙文件的文件夹	Cannot create the folder for saved firewall files
+规则在读取后已发生变化。请刷新后重试。	The rules changed since they were read. Refresh and try again.
+无法启动恢复定时器：{}	Cannot start the restore timer: {}
+UFW 保留了该规则：{}	UFW kept the rule: {}
+防火墙响应无效	Invalid firewall response
+防火墙响应不完整	Incomplete firewall response
+{error}。服务器的定时器会在 {} 秒内恢复之前的规则。	{error}. The server's timer restores the previous rules within {} seconds.
+更改后 Arcnix 无法打开新的 SSH 连接（{}）。服务器的定时器会在 {} 秒内恢复之前的规则。	Arcnix couldn't open a new SSH connection after the change ({}). The server's timer restores the previous rules within {} seconds.
+新的 SSH 连接无法确认更改（{}）。服务器的定时器会在 {} 秒内恢复之前的规则。	The new SSH connection couldn't confirm the change ({}). The server's timer restores the previous rules within {} seconds.
 计划任务	Scheduled jobs
 刷新计划任务	Refresh scheduled jobs
 定时器	Timers

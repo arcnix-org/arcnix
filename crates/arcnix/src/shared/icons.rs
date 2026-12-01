@@ -93,6 +93,7 @@ icons! {
     WebServer => "web-server", "nginx";
     Redis => "redis", "redis";
     Shield => "shield", "fail2ban";
+    Firewall => "firewall", "firewall";
     Schedule => "schedule", "schedule";
     Disks => "disks", "disks";
     Monitor => "monitor", "monitor";

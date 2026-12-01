@@ -8,13 +8,12 @@
 //! password is asked for at most once per action.
 use std::collections::BTreeSet;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use zeroize::Zeroizing;
 
-use crate::remote::{CommandStream, RemoteSession};
+use crate::remote::RemoteSession;
 use crate::remote_tasks::quote;
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
@@ -26,16 +25,9 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const PROBE: &str = "# arcnix:fail2ban:probe\nexport LC_ALL=C\nprintf 'ARCNIX_UID\\t%s\\n' \"$(id -u)\"\nprintf 'ARCNIX_CLIENT\\t%s\\n' \"${SSH_CLIENT%% *}\"\nif command -v sudo >/dev/null 2>&1; then printf 'ARCNIX_SUDO\\t1\\n'; else printf 'ARCNIX_SUDO\\t0\\n'; fi\nif command -v systemctl >/dev/null 2>&1; then LC_ALL=C SYSTEMD_COLORS=0 systemctl --no-pager --no-ask-password show --property=LoadState,ActiveState,SubState,UnitFileState -- fail2ban.service </dev/null 2>/dev/null; fi\nexit 0";
 
 /// How the account reaches the Fail2ban socket.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Access {
-    /// The jails were read.
-    #[default]
-    Granted,
-    /// sudo wants a password; `error` explains a rejected one.
-    PasswordRequired { error: String },
-    /// The account can't become root.
-    Unavailable(String),
-}
+pub use crate::administrator::Access;
+/// Whether a typed sudo password can be sent on one line of standard input.
+pub use crate::administrator::password_valid;
 
 /// The systemd unit `fail2ban.service`, when systemd knows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -95,15 +87,7 @@ impl Jail {
     }
 }
 
-/// A container port Docker publishes on a non-loopback address. Traffic to it
-/// goes through Docker's own chains, which Fail2ban's default actions don't
-/// cover.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Published {
-    pub container: String,
-    /// `port/protocol` on the server.
-    pub port: String,
-}
+pub use crate::docker::Published;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Server {
@@ -421,34 +405,6 @@ fn parse_version(line: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `docker ps --format '{{.Names}}\t{{.Ports}}'`, keeping ports published on
-/// addresses other than loopback.
-fn parse_published(line: &str, published: &mut BTreeSet<Published>) {
-    let Some((container, ports)) = line.split_once('\t') else {
-        return;
-    };
-    for entry in ports.split(", ") {
-        let Some((host, target)) = entry.trim().split_once("->") else {
-            continue;
-        };
-        let Some((address, port)) = host.rsplit_once(':') else {
-            continue;
-        };
-        let address = address.trim_start_matches('[').trim_end_matches(']');
-        if address
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
-        {
-            continue;
-        }
-        let protocol = target.rsplit_once('/').map_or("tcp", |(_, p)| p);
-        published.insert(Published {
-            container: container.trim().to_owned(),
-            port: format!("{port}/{protocol}"),
-        });
-    }
-}
-
 pub fn parse(output: &str) -> Result<Server> {
     let mut lines = output.lines();
     ensure!(
@@ -467,7 +423,7 @@ pub fn parse(output: &str) -> Result<Server> {
         if line == "ARCNIX_END" {
             ended = true;
         } else if docker {
-            parse_published(line, &mut published);
+            crate::docker::parse_published(line, &mut published);
         } else if line == "ARCNIX_DOCKER" {
             docker = true;
         } else if let Some(value) = line.strip_prefix("ARCNIX_VERSION\t") {
@@ -508,11 +464,6 @@ pub fn parse(output: &str) -> Result<Server> {
     Ok(server)
 }
 
-/// Whether a typed sudo password can be sent on one line of standard input.
-pub fn password_valid(password: &str) -> bool {
-    password.len() <= 1024 && !password.contains(['\0', '\r', '\n'])
-}
-
 /// Reads the jails, after applying `change` when given.
 pub fn read(
     session: &RemoteSession,
@@ -544,136 +495,32 @@ pub fn read(
         );
         return Ok(reading);
     }
-    let password = sudo.filter(|p| !p.is_empty());
-    if let Some(password) = password {
-        ensure!(password_valid(password), "Invalid administrator password");
-    }
-    let execution = crate::operations::shell_execution(
-        &crate::operations::Plan {
-            label: "Fail2ban".into(),
+    let ran = crate::administrator::run(
+        session,
+        crate::administrator::Request {
+            label: "Fail2ban",
             script: script(change)?,
-            administrator: true,
-            is_root: probe.root,
-            sudo_available: probe.sudo,
+            root: probe.root,
+            sudo: probe.sudo,
+            password: sudo,
+            limit: RESPONSE_LIMIT,
+            timeout: TIMEOUT,
         },
-        password.is_some(),
+        cancel,
     )?;
-    // sudo prints its refusals in the session's language; read them in English.
-    let command = execution
-        .command
-        .strip_prefix("# arcnix:operations:execute\n")
-        .map(|rest| format!("# arcnix:operations:execute\nexport LC_ALL=C\n{rest}"))
-        .ok_or_else(|| anyhow::anyhow!("Invalid administrator command"))?;
-    let secret = Zeroizing::new(format!("{}\n", password.unwrap_or_default()));
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let output = session.exec_stream_checked(
-        &command,
-        execution.use_stdin_password.then_some(secret.as_bytes()),
-        TIMEOUT,
-        Some(cancel),
-        false,
-        |stream, bytes| {
-            ensure!(
-                !cancel.load(Ordering::Acquire),
-                "Fail2ban request cancelled"
-            );
-            if matches!(stream, CommandStream::Stdout) {
-                ensure!(
-                    stdout.len() + bytes.len() <= RESPONSE_LIMIT,
-                    "Fail2ban response exceeded its limit"
-                );
-                stdout.extend_from_slice(bytes);
-            } else {
-                // Keep the tail; a long traceback must not hide the error.
-                stderr.extend_from_slice(bytes);
-                let excess = stderr.len().saturating_sub(16 * 1024);
-                stderr.drain(..excess);
-            }
-            Ok(())
-        },
-    );
-    let output = redact(output, password)?;
-    if output.exit_code != 0 {
-        let errors = String::from_utf8_lossy(&stderr);
-        if let Some(access) = sudo_refusal(&errors, password.is_some()) {
+    let stdout = match ran {
+        crate::administrator::Ran::Output(stdout) => stdout,
+        crate::administrator::Ran::Refused(access) => {
             reading.access = access;
             return Ok(reading);
         }
-        bail!(
-            "Fail2ban command failed (exit {}): {}",
-            output.exit_code,
-            last_lines(&redact_text(&errors, password))
-        );
-    }
-    let mut server = parse(&String::from_utf8(stdout)?)?;
+    };
+    let mut server = parse(&stdout)?;
     if let Some(change) = change {
         change.verify(&mut server);
     }
     reading.server = Some(server);
     Ok(reading)
-}
-
-/// Recognizes sudo's own refusals so the window can ask for a password
-/// instead of showing an error.
-fn sudo_refusal(errors: &str, password: bool) -> Option<Access> {
-    let errors = errors.trim();
-    if errors.contains("is not in the sudoers file")
-        || errors.contains("is not allowed to execute")
-        || errors.contains("is not allowed to authenticate as")
-        || errors.contains("I'm afraid I can't do that")
-        || errors.contains("may not run sudo")
-    {
-        return Some(Access::Unavailable(
-            "This account isn't allowed to run Fail2ban commands with sudo.".into(),
-        ));
-    }
-    if !password
-        && (errors.contains("a password is required")
-            || errors.contains("interactive authentication is required"))
-    {
-        return Some(Access::PasswordRequired {
-            error: String::new(),
-        });
-    }
-    if password
-        && (errors.contains("incorrect password")
-            || errors.contains("Sorry, try again")
-            || errors.contains("Incorrect authentication attempt")
-            || errors.contains("incorrect authentication attempts")
-            || errors.contains("Authentication failed, try again")
-            || errors.contains("Authentication required but not attempted")
-            || errors.contains("no password was provided"))
-    {
-        return Some(Access::PasswordRequired {
-            error: "The administrator password was not accepted.".into(),
-        });
-    }
-    None
-}
-
-fn last_lines(text: &str) -> String {
-    let lines: Vec<&str> = text.trim().lines().collect();
-    lines[lines.len().saturating_sub(4)..].join("\n")
-}
-
-fn redact_text(text: &str, password: Option<&str>) -> String {
-    crate::configuration_compare::redact_text(text, &[password.unwrap_or_default()], 4096).0
-}
-
-fn redact<T>(result: Result<T>, password: Option<&str>) -> Result<T> {
-    result.map_err(|error| {
-        let connection_lost = crate::transport_error::is_connection_error(&error);
-        let message = redact_text(&format!("{error:#}"), password);
-        if connection_lost {
-            anyhow::Error::new(std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                message,
-            ))
-        } else {
-            anyhow::anyhow!(message)
-        }
-    })
 }
 
 #[cfg(test)]
@@ -989,37 +836,5 @@ ARCNIX_END
             assert!(script(Some(&bad)).is_err(), "{bad:?}");
         }
         Ok(())
-    }
-
-    #[test]
-    fn maps_sudo_refusals() {
-        assert_eq!(
-            sudo_refusal("sudo: interactive authentication is required", false),
-            Some(Access::PasswordRequired {
-                error: String::new()
-            })
-        );
-        assert!(matches!(
-            sudo_refusal("sudo: Authentication failed, try again.\nsudo: Incorrect authentication attempt", true),
-            Some(Access::PasswordRequired { error }) if !error.is_empty()
-        ));
-        assert_eq!(
-            sudo_refusal("sudo: a password is required\n", false),
-            Some(Access::PasswordRequired {
-                error: String::new()
-            })
-        );
-        assert!(matches!(
-            sudo_refusal("Sorry, try again.\nsudo: 1 incorrect password attempt\n", true),
-            Some(Access::PasswordRequired { error }) if !error.is_empty()
-        ));
-        assert!(matches!(
-            sudo_refusal(
-                "alice is not in the sudoers file.  This incident will be reported.",
-                false
-            ),
-            Some(Access::Unavailable(_))
-        ));
-        assert_eq!(sudo_refusal("ERROR  NOK: ('sshd',)", true), None);
     }
 }
