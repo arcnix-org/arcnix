@@ -41,7 +41,7 @@ pub use observability::{
     system_logs,
 };
 pub use software::{
-    compose_apps, container_app, docker, docker_daemon, docker_pull, docker_registry, firewall,
-    installation_plan, installers, nginx, nginx_config, nginx_site, packages, pgadmin, redis,
-    server_inventory, software_capabilities, software_catalog, software_install, updates,
+    compose_apps, container_app, docker, docker_daemon, docker_pull, docker_registry, fail2ban,
+    firewall, installation_plan, installers, nginx, nginx_config, nginx_site, packages, pgadmin,
+    redis, server_inventory, software_capabilities, software_catalog, software_install, updates,
 };

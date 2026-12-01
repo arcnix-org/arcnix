@@ -190,11 +190,13 @@ fn default_app_shortcut(s: &State, app: DesktopApp) -> bool {
             s.local_desktop.is_some()
         }
         // Older Arcnix versions reject desktop settings that name Nginx,
-        // Redis or the firewall, so they are saved only when someone pins them.
+        // Redis, Fail2ban or the firewall, so they are saved only when
+        // someone pins them.
         DesktopApp::Editor
         | DesktopApp::PgAdmin
         | DesktopApp::Nginx
         | DesktopApp::Redis
+        | DesktopApp::Fail2ban
         | DesktopApp::Firewall => false,
         _ => true,
     }

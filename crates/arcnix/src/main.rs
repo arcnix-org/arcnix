@@ -36,8 +36,8 @@ use monitoring::*;
 use shared::*;
 use shell::*;
 use software::{
-    app_center_ui, compose_ui, docker_ui, firewall_ui, installation_ui, nginx_ui, pgadmin_native,
-    pgadmin_ui, redis_ui, software_install_ui,
+    app_center_ui, compose_ui, docker_ui, fail2ban_ui, firewall_ui, installation_ui, nginx_ui,
+    pgadmin_native, pgadmin_ui, redis_ui, software_install_ui,
 };
 use terminals::{terminal, *};
 use worker::{Action, Request, Update};
@@ -89,6 +89,7 @@ enum Dialog {
     NginxNewSite,
     RedisNewKey,
     RedisDeleteKey,
+    Fail2banChange,
     FirewallChange,
     TerminalRename {
         id: u64,
@@ -181,6 +182,7 @@ enum WorkspacePage {
     PgAdmin,
     Nginx,
     Redis,
+    Fail2ban,
     Firewall,
 }
 
@@ -310,6 +312,7 @@ define_state! {
         docker: docker_ui::DockerState = Default::default(),
         nginx: nginx_ui::NginxState = Default::default(),
         redis: redis_ui::RedisState = Default::default(),
+        fail2ban: fail2ban_ui::Fail2banState = Default::default(),
         firewall: firewall_ui::FirewallState = Default::default(),
         disks: disks_ui::DiskState = Default::default(),
         compose: compose_ui::ComposeState = Default::default(),
@@ -802,6 +805,7 @@ impl Ui {
             if s.dialog == Some(Dialog::DockerLogins) {
                 s.docker.login.clear_password();
             }
+            fail2ban_ui::dismiss(s);
             firewall_ui::dismiss(s);
             if s.background {
                 s.dialog = None;
@@ -1096,13 +1100,13 @@ impl Ui {
                     s.office_viewports.clear();
                     desktop_file_picker::dismiss(s);
                     file_elevation::reset(s);
-                    if matches!(s.dialog, Some(Dialog::DesktopTimeZone | Dialog::DesktopIcons | Dialog::DockShortcuts | Dialog::Launcher | Dialog::SystemPower(..) | Dialog::ConfirmOfficeSave(_) | Dialog::RedisNewKey | Dialog::RedisDeleteKey | Dialog::FirewallChange)) {
+                    if matches!(s.dialog, Some(Dialog::DesktopTimeZone | Dialog::DesktopIcons | Dialog::DockShortcuts | Dialog::Launcher | Dialog::SystemPower(..) | Dialog::ConfirmOfficeSave(_) | Dialog::RedisNewKey | Dialog::RedisDeleteKey | Dialog::Fail2banChange | Dialog::FirewallChange)) {
                         s.dialog = None;
                     }
                 });
                 events.player.close(events);
                 #[cfg(any(windows, target_os = "linux"))]
-                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();firewall_ui::reset(s);pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
+                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();fail2ban_ui::reset(s);firewall_ui::reset(s);pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
             Update::TransferConflict(id,info,reply)=>transfer_ui::show(events,id,info,reply),
             Update::TransferPlan(id,plan)=>state.revise(|s|transfer_details::plan(s,&id,&plan)),
             Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
@@ -1303,6 +1307,7 @@ impl Ui {
                 s.server_apps = Default::default();
                 s.docker = Default::default();
                 s.redis = Default::default();
+                fail2ban_ui::reset(s);
                 firewall_ui::reset(s);
                 pgadmin_ui::reset(s);
                 s.disks = Default::default();
@@ -1349,6 +1354,7 @@ impl Ui {
                         | Dialog::DockShortcuts
                         | Dialog::RedisNewKey
                         | Dialog::RedisDeleteKey
+                        | Dialog::Fail2banChange
                         | Dialog::FirewallChange
                 )
             )
@@ -1384,6 +1390,7 @@ impl Ui {
             s.server_apps = Default::default();
             s.docker = Default::default();
             s.redis = Default::default();
+            fail2ban_ui::reset(s);
             firewall_ui::reset(s);
             pgadmin_ui::reset(s);
             s.disks = Default::default();
@@ -1831,6 +1838,9 @@ fn dismiss_menus(s: &mut State) {
 }
 /// Shows `dialog` in place of any open menu. Callers check [`file_task_busy`].
 fn show_dialog(s: &mut State, dialog: Dialog) {
+    if dialog != Dialog::Fail2banChange {
+        fail2ban_ui::dismiss(s);
+    }
     if dialog != Dialog::FirewallChange {
         firewall_ui::dismiss(s);
     }
@@ -2017,6 +2027,7 @@ fn modal_with_header(
                             | Dialog::DockShortcuts
                             | Dialog::RedisNewKey
                             | Dialog::RedisDeleteKey
+                            | Dialog::Fail2banChange
                             | Dialog::FirewallChange
                     )
                 )
@@ -2346,6 +2357,7 @@ fn app(ui: Ui) -> impl Widget {
                     fragment(docker_ui::dialogs(ui.clone())),
                     fragment(nginx_ui::dialogs(ui.clone())),
                     fragment(redis_ui::dialogs(ui.clone())),
+                    fragment(fail2ban_ui::dialogs(ui.clone())),
                     fragment(firewall_ui::dialogs(ui.clone())),
                     terminal_menu::dialogs(ui.clone()),
                     resource_ports_ui::dialog(ui.clone()),
