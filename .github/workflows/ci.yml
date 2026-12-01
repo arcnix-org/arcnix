@@ -63,6 +63,44 @@ jobs:
         run: cargo test --locked -p arcnix-core --test server_apps_integration -- --ignored
         env:
           ARCNIX_TEST_DESKTOP_LOGIN_SHELL: /usr/bin/zsh
+      - name: Test the firewall against a real UFW from a network namespace
+        run: |
+          sudo apt-get install --yes --no-install-recommends ufw openssh-server
+          binary=$(cargo test --locked -p arcnix-core --test firewall_integration --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "firewall_integration") | .executable')
+          test -x "$binary"
+          sudo useradd --create-home --shell /bin/sh arcnix-fw
+          cleanup() {
+            if test -f /run/arcnix-fw-sshd.pid; then sudo kill "$(cat /run/arcnix-fw-sshd.pid)"; fi
+            sudo ufw --force reset >/dev/null || true
+            sudo ip netns delete arcnixfw || true
+            sudo ip link delete arcnixfw0 || true
+            sudo rm -f /etc/sudoers.d/arcnix-fw
+            sudo userdel --remove arcnix-fw
+          }
+          trap cleanup EXIT
+          printf '%s\n' 'Defaults:arcnix-fw timestamp_timeout=0' 'arcnix-fw ALL=(root) PASSWD: /usr/bin/sh' \
+            | sudo tee /etc/sudoers.d/arcnix-fw >/dev/null
+          sudo chmod 0440 /etc/sudoers.d/arcnix-fw
+          ARCNIX_TEST_FW_PASSWORD=$(openssl rand -hex 32)
+          export ARCNIX_TEST_FW_PASSWORD ARCNIX_TEST_FW_HOST=10.203.0.1
+          printf 'arcnix-fw:%s\n' "$ARCNIX_TEST_FW_PASSWORD" | sudo chpasswd
+          # Traffic to a local address uses the loopback interface, which UFW
+          # always allows; a namespace behind a veth pair goes through UFW.
+          sudo ip netns add arcnixfw
+          sudo ip link add arcnixfw0 type veth peer name arcnixfw1
+          sudo ip link set arcnixfw1 netns arcnixfw
+          sudo ip addr add 10.203.0.1/24 dev arcnixfw0
+          sudo ip link set arcnixfw0 up
+          sudo ip netns exec arcnixfw ip addr add 10.203.0.2/24 dev arcnixfw1
+          sudo ip netns exec arcnixfw ip link set arcnixfw1 up
+          sudo ip netns exec arcnixfw ip link set lo up
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd -f /dev/null -p 22222 -o ListenAddress=10.203.0.1 \
+            -o AllowUsers=arcnix-fw -o PasswordAuthentication=yes -o PidFile=/run/arcnix-fw-sshd.pid
+          sudo ip netns exec arcnixfw sudo -n -u "$USER" \
+            --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST \
+            "$binary" --ignored --test-threads=1 --nocapture
       - run: cargo doc -p arcnix-core --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings

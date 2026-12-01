@@ -1248,6 +1248,17 @@ pub(crate) fn start_with_limiter(
                 action => action,
             };
             if let Action::ServerApps(action) = action {
+                let fresh = if action.needs_fresh() {
+                    connection().map(|(profile, (fingerprint, secret))| {
+                        crate::server_apps_worker::Fresh {
+                            profile: profile.clone(),
+                            fingerprint: fingerprint.clone(),
+                            secret: secret.clone(),
+                        }
+                    })
+                } else {
+                    None
+                };
                 let outcome = (|| {
                     anyhow::ensure!(
                         epoch == generation.load(Ordering::Acquire) && epoch == active_epoch,
@@ -1256,7 +1267,7 @@ pub(crate) fn start_with_limiter(
                     let remote = session
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
-                    crate::server_apps_worker::handle(remote, action)
+                    crate::server_apps_worker::handle(remote, action, fresh.as_ref())
                 })();
                 if let Err(error) = &outcome
                     && arcnix_core::transport_error::is_connection_error(error)

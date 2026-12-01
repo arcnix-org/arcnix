@@ -140,7 +140,7 @@
 | 数据误删或错误发布 | 选择快照／版本，预览恢复内容，默认恢复到新目录或新库 | 保留当前数据和恢复依据；校验恢复内容，明确应用接管是后续步骤。配置恢复可复用现有发布流程 |
 | TLS 证书将到期 | 已可检查本地 PEM 及对外实际直接 TLS；后续按需调用已有 ACME 工具并核验续期 | 当前从所选服务器核对链、域名／IP、有效期及到期阈值；实际网络、时钟及 CA 库属于该服务器视角。证书密钥和续期状态留在服务器，不增加后台续期调度 |
 | 系统补丁与维护 | 展示包更新计划、服务影响和是否需要重启，按目标生成维护记录 | 长安装由服务器执行；重启另行确认，重连后核验结果。跨服务器分阶段维护需要服务器端编排后再做 |
-| SSH／防火墙变更 | 未来提供专用预检查、备份及服务器端限时恢复方案 | 当前不提供通用一键修改；必须能在客户端断开后自行恢复，并验证新的连接入口，不能只依赖原 SSH 会话仍存活 |
+| SSH／防火墙变更 | UFW：防火墙应用先做锁死检查、保存 UFW 文件，再在服务器端恢复定时器保护下修改，只有新的 SSH 连接才能停止定时器。SSH 配置和 firewalld 仍是未来工作 | 客户端断开后可自行恢复，并通过新的 SSH 握手确认，不只依赖原 SSH 会话仍存活；没有 systemd 时拒绝更改 |
 
 服务器独立执行可基于现成的 [systemd transient service](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)；快照文件浏览可基于 [restic ls](https://restic.readthedocs.io/en/stable/045_working_with_repos.html#listing-files-in-a-snapshot)。应用发布需采用各应用自己的校验与生效机制，例如 [Nginx 配置重载](https://nginx.org/en/docs/control.html#reconfiguration)，再增加独立的应用健康检查。
 

@@ -807,6 +807,7 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 .app-pgadmin { --tile-tint: #4580b4; --tile-shade: #274f78; }
 .app-nginx { --tile-tint: #2b9a5a; --tile-shade: #1d6b3f; }
 .app-redis { --tile-tint: #d93829; --tile-shade: #9e2118; }
+.app-firewall { --tile-tint: #2563eb; --tile-shade: #1e40af; }
 .desktop-app-label { font-size: 13px; line-height: 1.35; font-weight: 500; white-space: normal; text-align: center; }
 .desktop-dock-zone {
   --dock-edge-gap: 4px;
@@ -3495,6 +3496,14 @@ button,
 
 /* Redis app. */
 .redis-overview-body, .redis-keys-view, .redis-diag-view, .redis-diag-sections { display: flex !important; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; flex: 1; }
+.firewall-body { display: flex !important; flex-direction: column; gap: 16px; }
+.firewall-policy { display: flex !important; align-items: center; gap: 12px; flex-wrap: wrap; }
+.firewall-policy-label { min-width: 88px; color: var(--muted); }
+.firewall-rule { align-items: center; }
+.firewall-rule-number { flex: none; min-width: 40px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.firewall-rule-text { flex: 1; min-width: 0; font-family: var(--code-font, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
+.firewall-form { display: flex !important; flex-direction: column; gap: 10px; }
+.firewall-form .nginx-segments { align-self: flex-start; flex-wrap: wrap; }
 .redis-auth-card { display: flex !important; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
 .redis-auth-fields { display: flex !important; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
 .redis-auth-fields > .field { flex: 1 1 180px; min-width: 0; }

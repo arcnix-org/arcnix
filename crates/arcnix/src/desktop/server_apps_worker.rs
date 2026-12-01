@@ -98,6 +98,12 @@ pub enum Action {
         db: u8,
         op: arcnix_core::redis::WriteOp,
     },
+    /// Reads UFW, or applies a change behind its restore timer.
+    Firewall {
+        change: Option<arcnix_core::firewall::Change>,
+        sudo: zeroize::Zeroizing<String>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
 }
 pub enum Reply {
     Applications(server_apps::Applications),
@@ -150,9 +156,63 @@ pub enum Reply {
     RedisKeyValue(arcnix_core::redis::KeyValue),
     RedisDiagnostics(arcnix_core::redis::Diagnostics),
     RedisWritten,
+    Firewall(arcnix_core::firewall::Reading),
 }
-pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> {
+/// What a new SSH connection to the same server needs, for changes confirmed
+/// through a fresh handshake.
+pub struct Fresh {
+    pub profile: arcnix_core::ServerProfile,
+    pub fingerprint: String,
+    pub secret: zeroize::Zeroizing<String>,
+}
+
+impl Fresh {
+    fn open(&self) -> anyhow::Result<RemoteSession> {
+        arcnix_core::remote::PendingConnection::open_for_known_host(
+            &self.profile,
+            &self.fingerprint,
+        )?
+        .authenticate(&self.secret, &self.fingerprint)
+    }
+
+    fn timeout_seconds(&self) -> u32 {
+        self.profile.connection.unwrap_or_default().timeout_seconds
+    }
+}
+
+impl Action {
+    /// Whether [`handle`] needs a [`Fresh`] for this action.
+    pub fn needs_fresh(&self) -> bool {
+        matches!(self, Self::Firewall { .. })
+    }
+}
+
+pub fn handle(
+    session: &RemoteSession,
+    action: Action,
+    fresh: Option<&Fresh>,
+) -> anyhow::Result<Reply> {
     Ok(match action {
+        Action::Firewall {
+            change,
+            sudo,
+            cancel,
+        } => {
+            let fresh = fresh.ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
+            let sudo = Some(sudo.as_str()).filter(|password| !password.is_empty());
+            let timeout = fresh.timeout_seconds();
+            Reply::Firewall(match change {
+                None => arcnix_core::firewall::read(session, sudo, timeout, &cancel)?,
+                Some(change) => arcnix_core::firewall::change(
+                    session,
+                    &change,
+                    sudo,
+                    timeout,
+                    &cancel,
+                    &|| fresh.open(),
+                )?,
+            })
+        }
         Action::SystemPower(action) => {
             session.system_power(action)?;
             Reply::Operated
