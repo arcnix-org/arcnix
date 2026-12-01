@@ -283,7 +283,7 @@ pub enum DesktopApp {
 }
 
 impl DesktopApp {
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = 23;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
