@@ -3520,6 +3520,14 @@ button,
 .schedule-failed { color: var(--danger, #dc2626) !important; }
 .schedule-variable { padding: 2px 12px; }
 .schedule-filter { max-width: 260px; }
+.schedule-toolbar { display: flex !important; align-items: center; justify-content: space-between; gap: 12px; }
+.schedule-toolbar > .hint { flex: 1; min-width: 0; }
+.schedule-actions { display: flex !important; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.schedule-paused .schedule-title, .schedule-paused .schedule-command { opacity: 0.65; }
+.schedule-form .command-input { font-family: var(--code-font, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); }
+.schedule-form textarea.command-input { min-height: 120px; }
+.schedule-preview, .schedule-confirm { white-space: pre-wrap; overflow-wrap: anywhere; }
+.schedule-check { align-self: flex-end; }
 .redis-auth-card { display: flex !important; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
 .redis-auth-fields { display: flex !important; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
 .redis-auth-fields > .field { flex: 1 1 180px; min-width: 0; }

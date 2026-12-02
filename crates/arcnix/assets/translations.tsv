@@ -3999,7 +3999,7 @@ UFW 保留了该规则：{}	UFW kept the rule: {}
 刷新计划任务	Refresh scheduled jobs
 定时器	Timers
 Cron	Cron
-Arcnix 只读取服务器上的计划；任务仍由服务器自己运行。	Arcnix only reads what the server schedules; the server keeps running it.
+服务器自己运行它的计划。Arcnix 只编辑你的 crontab 和它创建的定时器，其余内容均为只读。	The server runs its own schedule. Arcnix edits only your crontab and the timers it created; everything else is read-only.
 服务器时间 {} {}	Server time {} {}
 没有 cron 守护进程	no cron daemon
 anacron 运行 {}	anacron runs {}
@@ -4069,3 +4069,88 @@ Debian cron 会跳过此文件：文件名包含字母、数字、_ 和 - 以外
 每个 {1} 的 {0}	At {} on {}
 {1} 的 {0}	At {} in {}
 每月 {1} 日中恰逢 {2} 的日子 {0}	At {} on day {} of the month when it is a {}
+以 {} 身份	as {}
+停用	Disable
+启用	Enable
+创建	Create
+命令	Command
+检查	Check
+立即运行	Run now
+运行身份	Run as
+每小时	Hourly
+新建定时器	New timer
+新建定时器…	New timer…
+添加任务…	Add job…
+添加 cron 任务	Add a cron job
+编辑 cron 任务	Edit cron job
+未知的计划 {}	Unknown schedule {}
+计划响应无效	Invalid schedule response
+crontab 响应无效	Invalid crontab response
+已暂停 {}	Paused {}
+已恢复 {}	Resumed {}
+已删除 {}	Deleted {}
+已启动 {}	Started {}
+已启用 {}	Enabled {}
+已停用 {}	Disabled {}
+已创建 {}	Created {}
+已保存任务	Saved the job
+已添加任务	Added the job
+要从你的 crontab 中删除此任务吗？	Delete this job from your crontab?
+删除 {}？Arcnix 会停止它，并删除定时器、对应的服务及其脚本。	Delete {}? Arcnix stops it and removes the timer, its service and its script.
+Arcnix 无法编辑此 crontab	Arcnix can't edit this crontab
+Arcnix 无法编辑此 crontab：它不是纯 UTF-8 文本，或者服务器上没有可在保存前校验它的 sha256sum。	Arcnix can't edit this crontab: it isn't plain UTF-8 text, or the server has no sha256sum to check it before saving.
+请以秒为单位输入随机延迟	Enter the random delay in seconds
+此更改需要管理员权限。	This change needs administrator rights.
+Arcnix 可以创建自己的定时器（arcnix-schedule-*），并立即运行、停用或删除它们。其他定时器保持只读。	Arcnix can create timers of its own (arcnix-schedule-*) and run, disable or delete them. Other timers stay read-only.
+已暂停：恢复前 cron 会跳过此行	Paused: cron skips this line until you resume it
+已暂停 · {}	Paused · {}
+每 15 分钟	Every 15 minutes
+每小时一次	Every hour
+每天 03:00	Every day at 03:00
+每周一 03:00	Mondays at 03:00
+每月 1 日	1st of the month
+开机时	At boot
+工作日 03:00	Weekdays at 03:00
+Arcnix 只修改 crontab 中的这一行，其余各行保持原样。只有在 Arcnix 读取之后没有其他人修改过 crontab 时才会保存。	Arcnix changes only this line of your crontab; every other line stays exactly as it is. The crontab is saved only if nobody changed it since Arcnix read it.
+计划（分 时 日 月 星期，或 @daily）	Schedule (minute hour day month weekday, or @daily)
+cron 会在 % 处截断命令，并把其后的内容作为命令的输入。如需字面 %，请写成 \%。	cron ends the command at a % sign and sends the rest to its input. Write \% for a literal %.
+将创建 arcnix-schedule-<名称>.timer 和 .service。脚本保存在运行用户的 ~/.arcnix/schedules 中，仅该用户可读，输出写入 journal。	Creates arcnix-schedule-<name>.timer and .service. The script is saved in the run-as user's ~/.arcnix/schedules, readable only by that user, and its output goes to the journal.
+系统定时器（sudo）	System timer (sudo)
+{} 的用户定时器	{}'s user timer
+除非开启 lingering（loginctl enable-linger），用户定时器只在此账户登录期间运行。	User timers run only while this account is logged in, unless lingering is on (loginctl enable-linger).
+运行时间（OnCalendar）	When (OnCalendar)
+systemd 将其解读为 {}	systemd reads it as {}
+服务器重新启动后补跑错过的那次（Persistent=）	Run a missed time when the server starts again (Persistent=)
+随机延迟秒数（RandomizedDelaySec=）	Random delay in seconds (RandomizedDelaySec=)
+命令或脚本	Command or script
+按计划运行…	Run on a schedule…
+名称只能使用小写字母、数字和连字符（最多 40 个）	Use a name of lowercase letters, digits and hyphens (40 at most)
+请输入服务器上的用户名	Enter the name of a user on the server
+请输入命令	Enter a command
+请在一行内输入命令，最多 {} 字节	Enter the command on one line, {} bytes at most
+cron 不会把这一行读作任务	cron would not read this as a job
+第 {} 行不在 crontab 中	Line {} is not in the crontab
+第 {} 行不是任务	Line {} is not a job
+第 {} 行已经暂停	Line {} is already paused
+第 {} 行没有暂停	Line {} is not paused
+crontab 将超过 64 KiB	The crontab would be larger than 64 KiB
+crontab 已安装，但 crontab -l 显示的内容与预期不同。请先检查后再编辑。	The crontab was installed, but crontab -l now shows different text. Check it before editing again.
+Arcnix 读取之后服务器上的 crontab 已被修改，因此没有保存任何内容。Arcnix 已重新读取，请再操作一次。	The crontab changed on the server after Arcnix read it, so nothing was saved. Arcnix read it again; make the change once more.
+crontab 拒绝了这次更改：{}	crontab refused the change: {}
+crontab -l 失败：{}	crontab -l failed: {}
+服务器上没有 sha256sum，Arcnix 无法在保存前校验 crontab。	The server has no sha256sum, so Arcnix can't check the crontab before saving.
+请输入 OnCalendar 表达式，例如 daily 或 Mon..Fri 03:00	Enter an OnCalendar expression such as daily or Mon..Fri 03:00
+systemd 无法解读此 OnCalendar 表达式	systemd did not read this OnCalendar expression
+说明请保持在一行、120 字节以内	Keep the description to one line of 120 bytes
+随机延迟最多一天	Keep the random delay to a day at most
+请输入不超过 32 KiB 的命令或脚本	Enter a command or script of up to 32 KiB
+已存在同名定时器，请换一个名称。	A timer with this name already exists. Choose another name.
+服务器上没有这个用户。	There is no user of that name on the server.
+systemd 不接受此计划：{}	systemd did not accept the schedule: {}
+systemd 发现定时器有问题：{}	systemd found a problem in the timer: {}
+systemd 无法启动定时器，因此没有保留任何内容：{}	systemd could not start the timer, so nothing was kept: {}
+此定时器不是 Arcnix 创建的，或者其文件已被修改，因此 Arcnix 不会改动它。	This timer was not created by Arcnix, or its files changed, so Arcnix leaves it alone.
+系统定时器需要 root。此账户不是 root，服务器上也没有 sudo。	System timers need root. This account isn't root and the server has no sudo.
+定时器命令失败（退出码 {}）：{}	The timer command failed (exit {}): {}
+保存 crontab 失败（退出码 {}）：{}	Could not save the crontab (exit {}): {}
+宏计划只能是一个词	A macro schedule is one word

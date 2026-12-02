@@ -507,6 +507,7 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
                     | Dialog::RedisNewKey
                     | Dialog::RedisDeleteKey
                     | Dialog::Fail2banChange
+                    | Dialog::ScheduleChange
                     | Dialog::CaddySite
                     | Dialog::FirewallChange
                     | Dialog::TerminalRename { .. }

@@ -125,6 +125,16 @@ pub enum Action {
         implementation: arcnix_core::scheduled_jobs::Implementation,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
+    /// Edits the account's crontab or an Arcnix timer, then reads the
+    /// schedule again. The sudo password goes on standard input; this enum
+    /// is never printed.
+    ScheduleChange {
+        change: arcnix_core::schedule_changes::Change,
+        sudo: zeroize::Zeroizing<String>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
+    /// Checks an `OnCalendar=` expression with the server's systemd.
+    ScheduleCalendar(String),
 }
 pub enum Reply {
     Applications(server_apps::Applications),
@@ -184,6 +194,13 @@ pub enum Reply {
     Firewall(arcnix_core::firewall::Reading),
     Schedule(arcnix_core::scheduled_jobs::Reading),
     ScheduleSpool(arcnix_core::scheduled_jobs::Spool),
+    /// sudo's answer to the change (it ran only when granted), and the
+    /// schedule read afterwards.
+    ScheduleChanged(
+        arcnix_core::administrator::Access,
+        arcnix_core::scheduled_jobs::Reading,
+    ),
+    ScheduleCalendar(arcnix_core::schedule_changes::Calendar),
 }
 /// Applies a firewall change on a thread of its own. It opens its own SSH
 /// connection to read and apply, and opens another one, a fresh handshake,
@@ -341,6 +358,22 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
             implementation,
             &cancel,
         )?),
+        Action::ScheduleChange {
+            change,
+            sudo,
+            cancel,
+        } => {
+            let access = arcnix_core::schedule_changes::change(
+                session,
+                &change,
+                Some(sudo.as_str()).filter(|p| !p.is_empty()),
+                &cancel,
+            )?;
+            Reply::ScheduleChanged(access, arcnix_core::scheduled_jobs::read(session)?)
+        }
+        Action::ScheduleCalendar(calendar) => Reply::ScheduleCalendar(
+            arcnix_core::schedule_changes::check_calendar(session, &calendar)?,
+        ),
         Action::NginxLogs(command) => {
             Reply::NginxLogs(arcnix_core::nginx::read_logs(session, &command)?)
         }

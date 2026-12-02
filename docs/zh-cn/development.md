@@ -614,7 +614,7 @@ Linux CI 安装 `caddy` 软件包并启动一个挂载 Caddyfile 的 `caddy:2-al
 
 ## 计划任务
 
-“计划任务”应用显示服务器自己安排的任务；Arcnix 没有自己的调度器，此应用也不写入任何内容。服务器有 `crontab` 或 `systemctl` 时，应用检测会加入 `schedule`。与 Nginx 一样，默认不放到桌面上。
+“计划任务”应用显示服务器自己安排的任务；Arcnix 没有自己的调度器。它只修改两处，见下文“编辑”：SSH 账户自己的 crontab 中的任务，以及 Arcnix 创建的定时器。服务器有 `crontab` 或 `systemctl` 时，应用检测会加入 `schedule`。与 Nginx 一样，默认不放到桌面上。
 
 读取（`scheduled_jobs.rs`）以 SSH 账户运行一个 shell 脚本：
 - 服务器时钟：Unix 时间、本地时间、UTC 偏移和时区名称（来自 `timedatectl`、`/etc/localtime` 或 `/etc/timezone`）。
@@ -629,6 +629,16 @@ cron 解析器支持范围、步长（`*/15`、`1-30/2`、`5/10`）、列表、�
 每个任务都以通俗文字说明，并给出接下来三次运行时间，按服务器时区（或任务的 `CRON_TZ`，读取时也会报告该时区的当前时间）的本地时间计算，并显示时区名称。与 Vixie cron 和 cronie 一致：日期或星期字段以 `*` 开头时（即使带步长，如 `*/2`），某天必须同时满足两个字段；只有两个字段都不以 `*` 开头时，满足任一即可。Debian cron 会跳过文件名含其他字符的 `/etc/cron.d` 文件，应用会标出它们。夏令时切换时跳过或重复的那一小时不做模拟。
 
 Linux CI 安装 cron，为 runner 账户和（通过 sudo）`nobody` 各设置一个 crontab，然后运行 `scheduled_jobs_integration`：读取 runner 的定时器、`/etc/crontab`、周期文件夹以及账户的 crontab 和下次运行时间，通过 sudo 读取 `nobody` 的 crontab，并在 Rocky Linux 9 容器中读取 RHEL 系布局（cronie、`/etc/cron.d/0hourly`、anacron）。
+
+### 编辑
+
+修改（`schedule_changes.rs`）只涉及两处，其余内容均为只读。
+
+- 账户自己的 crontab。读取时还会返回 `crontab -l` 的原始字节（末尾加一个 `x`，使命令替换保留结尾换行）和 `crontab -l | sha256sum`；只有文本完整、是有效 UTF-8 且摘要一致时才允许编辑，因此 shell 无法原样保存的 crontab（例如含 NUL 字节）保持只读。一次编辑可以添加任务，或替换、暂停、恢复、删除某一行上的任务，其他各行逐字节保持不变，包括换行符；缺少结尾换行时会补上，因为 crontab 拒绝没有结尾换行的文件。暂停是在行首加上 `# arcnix-disabled: `，恢复则只去掉这一前缀；读取时这样的行显示为已暂停的任务，其他注释仍是注释。保存脚本只有在 `crontab -l` 的摘要仍与编辑所基于的文本一致时才用 `crontab -` 安装新文本，然后报告 `crontab -l` 输出的摘要供客户端确认；否则不写入任何内容，窗口会重新读取 crontab。表单用同一解析器检查计划，并提示 cron 会在未转义的 `%` 处截断命令。
+- Arcnix 创建的定时器：`arcnix-schedule-<名称>.timer` 和 `.service`，可以通过 sudo 放在 `/etc/systemd/system`（以指定用户运行），也可以作为账户的用户单元放在 `~/.config/systemd/user`。两个单元文件都以一行标记开头。只有 id 带此前缀且 `FragmentPath` 正好是上述位置时，窗口才把它视为 Arcnix 的定时器，所以名称相似的临时单元不算；服务器端的每个操作还会再次检查两个文件的标记。创建时先用 `systemd-analyze calendar` 检查 `OnCalendar=`（表单的“检查”按钮会显示 systemd 的规范形式和接下来的触发时间），再把单元写入私有临时目录并运行 `systemd-analyze verify`；提到这些单元的问题会在安装任何内容之前拒绝创建。脚本以运行用户身份写入 `~/.arcnix/schedules/<system|user>/<名称>/run.sh`（权限 700，除非自带 `#!`，否则用 `/bin/sh` 运行），单元以不覆盖任何文件的方式链接到位。任一步失败时，已写入的内容会被删除。服务为 `Type=oneshot`，输出写入 journal。可执行的操作有立即运行（`systemctl start --no-block`）、启用和停用（`--now`）以及删除；删除会停止定时器并移除两个单元和脚本。用户定时器只在账户的用户管理器运行时运行，因此 lingering 关闭时表单会给出提示。
+- 已保存的脚本：运行对话框中的“按计划运行…”会用填好的参数渲染普通脚本，并在当前连接的服务器上打开新建定时器表单。需要管理员权限的脚本默认以 root 运行。
+
+系统定时器的修改使用 `administrator.rs`：先尝试免密码 sudo，再使用为本次修改输入的密码。Linux CI 也运行编辑测试：在 runner 的 crontab 中添加、暂停、恢复和删除任务并每次核对字节，确认读取后在别处做的修改会被拒绝；然后创建以 runner 账户运行的系统定时器，校验已安装的单元，运行、停用、启用它，确认会拒绝临时单元 `arcnix-schedule-ci` 和 systemd 不接受的计划，最后删除它。为 runner 开启 lingering 后，再对用户定时器做同样的检查。
 
 ## 跨服务器配置发布与恢复（历史设计，桌面页面已移除）
 
