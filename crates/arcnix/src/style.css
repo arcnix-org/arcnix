@@ -1232,6 +1232,9 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
   overflow-wrap: anywhere;
 }
 .desktop-settings-group { min-width: 0; gap: 5px; }
+.desktop-settings-page .software-update-card { gap: 0; }
+.software-update-card > * + * { border-block-start: 1px solid var(--line); margin-block-start: 8px; padding-block-start: 8px; }
+.software-update-summary { gap: 4px; }
 .desktop-settings-pane > * + .desktop-settings-group,
 .desktop-preferences > .desktop-settings-pane + .desktop-settings-pane { margin-block-start: 12px; }
 .desktop-settings-pane .section-title { font-size: 15px; font-weight: 600; }

@@ -20,6 +20,7 @@ pub(crate) struct DesktopState {
     clock_checked_at: Option<Instant>,
     pub time_zone: desktop_system_settings::TimeZoneState,
     pub device: device_info_ui::Runtime,
+    pub system_update: system_update_ui::Runtime,
     pub power_pending: Option<(u64, arcnix_core::host::PowerAction)>,
     pub connected_address: String,
     pub discover_pending: Option<u64>,
@@ -384,6 +385,13 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         }
         return;
     }
+    if ui
+        .state
+        .with(|s| s.server_apps.system_update.pending == Some(serial))
+    {
+        system_update_ui::received(ui, result);
+        return;
+    }
     if wallpaper_ui::pending(ui, serial) {
         wallpaper_ui::received(ui, result);
         return;
@@ -689,6 +697,7 @@ pub(crate) fn settings(ui: Ui) -> impl Widget {
                         device_info_ui::details(ui.clone()),
                         general_settings(ui.clone()),
                     )),
+                    SettingsPage::SoftwareUpdate => fragment(system_update_ui::page(ui.clone())),
                     SettingsPage::Network => fragment(network_ui::page(ui.clone())),
                     SettingsPage::DefaultApps => fragment(
                         col().class("desktop-settings-pane").fill(
@@ -719,7 +728,7 @@ pub(crate) fn settings(ui: Ui) -> impl Widget {
                     when(
                         !matches!(
                             page,
-                            SettingsPage::Network | SettingsPage::DefaultApps | SettingsPage::About
+                            SettingsPage::Network | SettingsPage::DefaultApps | SettingsPage::About | SettingsPage::SoftwareUpdate
                         ),
                         move || {
                             let keep_local = keep_local.clone();

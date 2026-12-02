@@ -21,4 +21,5 @@ pub mod server_inventory;
 pub mod software_capabilities;
 pub mod software_catalog;
 pub mod software_install;
+pub mod system_update;
 pub mod updates;

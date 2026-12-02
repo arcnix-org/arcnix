@@ -23,6 +23,7 @@ jobs:
       - run: python3 -m py_compile tools/check_release.py tools/package_release.py
       - run: python3 tools/redis_e2e_verify.py --helper-only
       - run: python3 tools/file_helper_check.py
+      - run: python3 -B tools/apt_mirror_test.py
 
   format:
     name: Rustfmt

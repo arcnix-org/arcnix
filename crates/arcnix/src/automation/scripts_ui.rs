@@ -523,6 +523,7 @@ pub(crate) fn event(ui: &Ui, event: batch_worker::Event) {
         ui.docker_task_finished(&id);
     }
     if let Some(id) = finished {
+        system_update_ui::completed(ui, &id);
         ui.docker_pull_finished(&id);
         ui.docker_run_finished(&id);
     }
@@ -861,10 +862,11 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
                     task.name.clone(),
                     task.installation.clone(),
                     task.revision.clone(),
+                    task.script_id == system_update::SCRIPT_ID,
                 )
             })
     });
-    let (name, installation, revision) = metadata.unwrap_or_default();
+    let (name, installation, revision, updating_system) = metadata.unwrap_or_default();
     let task_id = id.clone();
     let targets = state.map(move |s| {
         s.scripts
@@ -875,14 +877,11 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
             .unwrap_or_default()
     });
     let active_id = id.clone();
-    let awaiting_submit = state.map(move |s| {
-        if s.scripts.active.as_ref() == Some(&active_id) && !s.scripts.submitted {
-            "Cancel"
-        } else {
-            "Close"
-        }
-        .to_owned()
-    });
+    let awaiting_submit =
+        move |s: &State| s.scripts.active.as_ref() == Some(&active_id) && !s.scripts.submitted;
+    let button_label = awaiting_submit.clone();
+    let button_label =
+        state.map(move |s| if button_label(s) { "Cancel" } else { "Close" }.to_owned());
     let submit_id = id.clone();
     let back_id = id.clone();
     let back = ui.clone();
@@ -924,6 +923,27 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
                     text()
                         .class("subtle")
                         .content(target.map(|t| t.endpoint.clone())),
+                    when(
+                        target.map(move |t| {
+                            updating_system
+                                && t.status.active()
+                                && system_update::apt_progress(&t.output).is_some()
+                        }),
+                        move || {
+                            col().class("form-stack").fill((
+                                sapid::progress(target.map(|t| {
+                                    system_update::apt_progress(&t.output).map_or(0.0, |(p, _)| p)
+                                }))
+                                .name(i18n::bind("Software Update")),
+                                text().content(target.map(|t| {
+                                    system_update::apt_progress(&t.output)
+                                        .map_or_else(String::new, |(p, message)| {
+                                            format!("{p:.0}% · {message}")
+                                        })
+                                })),
+                            ))
+                        },
+                    ),
                     when(
                         state.map(move |s| {
                             s.scripts.active.as_ref() == Some(&review_id)
@@ -1019,10 +1039,16 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
                     })
                 },
             ),
-            sapid::button()
-                .class("button")
-                .label(i18n::bind(awaiting_submit))
-                .on_press(move || close.close_dialog()),
+            when(
+                state.map(move |s| !updating_system || awaiting_submit(s)),
+                move || {
+                    let close = close.clone();
+                    sapid::button()
+                        .class("button")
+                        .label(i18n::bind(button_label))
+                        .on_press(move || close.close_dialog())
+                },
+            ),
             when(
                 state.map(move |s| {
                     s.scripts.active.as_ref() == Some(&submit_id)
