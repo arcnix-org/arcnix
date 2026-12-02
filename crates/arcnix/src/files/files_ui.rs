@@ -990,7 +990,6 @@ fn folder_icon_picker(ui: Ui, path: String) -> impl Widget {
         let folder_path = path.clone();
         let current = path.clone();
         let restore = ui.clone();
-        let done = ui.clone();
         let mounted = scope.mount_with(|| {
             modal_with_header(
                 ui.clone(),
@@ -1052,7 +1051,7 @@ fn folder_icon_picker(ui: Ui, path: String) -> impl Widget {
                     ),
                     folder_icon_gallery(ui.clone(), path.clone(), query),
                 ),
-                btn("Done", move || done.close_dialog()).class("button primary"),
+                (),
             )
         })?;
         scope.retain(mounted)?;

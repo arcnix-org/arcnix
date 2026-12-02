@@ -2,12 +2,12 @@
 import re
 import time
 
-from desktop_fixture import Desktop, Peer, ROOT, eventually, expect
+from desktop_fixture import Desktop, Peer, ROOT, close_dialog, eventually, expect
 
 
 def drop_to_local(page, row):
     target = page.locator('.workspace-header .files-download-drop')
-    expect(row).to_be_visible()
+    row.hover(trial=True)
     src = row.bounding_box()
     x, y = src['x'] + 100, src['y'] + src['height'] / 2
     page.mouse.move(x, y)
@@ -93,7 +93,8 @@ def main():
         upload_dialog = page.get_by_role('dialog', name='Upload details', exact=True)
         expect(upload_dialog.locator('.queue-row')).to_have_count(1)
         expect(upload_dialog.locator('.job-name')).to_contain_text(source.name)
-        upload_dialog.get_by_role('button', name='Close', exact=True).click()
+        expect(upload_dialog.locator('.modal-footer')).to_be_hidden()
+        close_dialog(upload_dialog)
 
         row = pane.locator('.file-row', has=page.get_by_role('button', name=download_name, exact=True))
         row.click(button='right')
@@ -112,6 +113,7 @@ def main():
         expect(upload).to_be_visible()
         download.click()
         dialog = page.get_by_role('dialog', name='Download details', exact=True)
+        expect(dialog.locator('.modal-footer')).to_be_hidden()
         job = dialog.locator('.queue-row')
         expect(job.locator('.job-name')).to_contain_text(download_name)
         expect(job.locator('.job-percent')).to_have_text(re.compile(r"^(?!0\.0%|100\.0%)\d"))
@@ -127,7 +129,7 @@ def main():
         expect(job.locator('.job-status')).to_have_text('Completed', timeout=25000)
         assert (destination / download_name).read_bytes() == download_data
         assert not (local / download_name).exists()
-        dialog.get_by_role('button', name='Close', exact=True).click()
+        close_dialog(dialog)
 
         app.workspace('Transfer files')
         remote = page.locator('.remote-slot:visible .file-pane')
@@ -154,6 +156,19 @@ def main():
         expect(job.locator('.job-status')).to_have_text(re.compile(r'^Cancel(l)?ed$'))
         assert not (local / source.name).exists()
         app.workspace('Desktop')
+        # Retrying from the details dialog makes the conflict arrive while it is open.
+        existing = local / source.name
+        existing.write_bytes(b'keep local file')
+        download.click()
+        dialog.locator('.queue-row').filter(has_text=source.name).get_by_role(
+            'button', name='Retry transfer', exact=True).click()
+        footer = dialog.locator('.modal-footer')
+        expect(footer.get_by_role('button', name='Close', exact=True)).to_be_visible()
+        footer.get_by_role('button', name='Resolve file conflict', exact=True).click()
+        page.get_by_role('dialog', name='Destination file exists').get_by_role(
+            'button', name='Skip file', exact=True).click()
+        assert existing.read_bytes() == b'keep local file'
+
         app.application('Monitor')
         app.application('Settings')
         settings = page.locator('.desktop-window.app-settings')

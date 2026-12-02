@@ -54,7 +54,6 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                 state.with(|s| matches!(s.dialog, Some(Dialog::FileColumns { remote: true })));
             let desktop = state.with(server_desktop::owns_dialog);
             let restore = ui.clone();
-            let close = ui.clone();
             modal_with_header(
                 ui.clone(),
                 "显示列",
@@ -82,10 +81,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                             .collect::<Vec<_>>(),
                     ),
                 )),
-                sapid::button()
-                    .class("button primary")
-                    .label(i18n::bind_in(desktop, "完成"))
-                    .on_press(move || close.close_dialog()),
+                (),
             )
         },
     )

@@ -77,7 +77,7 @@ def main():
             expect(picker.get_by_text('No matching icons', exact=True)).to_be_visible()
             search.fill('云盘')
             expect(tiles).to_have_count(1)
-            picker.get_by_role('button', name='Done', exact=True).click()
+            picker.get_by_role('button', name='Close dialog', exact=True).click()
             app.application('Settings')
             panel = page.locator('.desktop-settings-page')
             panel.get_by_role('button', name='Appearance', exact=True).click()
@@ -102,7 +102,7 @@ def main():
             picker.screenshot(path=str(out / 'folder-icon-picker-color.png'))
             eventually(lambda: prefs().get('folder_icons', {}).get('/Inbox') == 'cloud')
             expect(cloud).to_have_attribute('aria-pressed', 'true')
-            picker.get_by_role('button', name='Done', exact=True).click()
+            picker.get_by_role('button', name='Close dialog', exact=True).click()
 
             action('notes.txt', 'Duplicate')
             expect(app.file('notes copy.txt')).to_be_visible()

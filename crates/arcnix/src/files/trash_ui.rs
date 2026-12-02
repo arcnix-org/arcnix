@@ -541,7 +541,6 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
             let remote = ui
                 .state
                 .with(|s| s.dialog == Some(Dialog::Trash { remote: true }));
-            let close = ui.clone();
             modal(
                 ui.clone(),
                 if remote {
@@ -550,7 +549,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                     "本地回收站"
                 },
                 panel(ui.clone(), remote, false),
-                btn("关闭", move || close.close_dialog()),
+                (),
             )
         },
     )

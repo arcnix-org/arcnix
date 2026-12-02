@@ -1020,31 +1020,26 @@ pub(crate) fn transfer_progress_dialog(ui: Ui) -> impl Widget {
         when(
             state.map(move |s| s.dialog == Some(Dialog::TransferProgress(direction))),
             move || {
-                let close = ui.clone();
-                let conflict = ui.clone();
+                let actions = ui.clone();
                 modal(
                     ui.clone(),
                     direction_label(direction),
                     queue(ui.clone(), Some(direction)),
-                    (
-                        when(
-                            state.map(move |s| {
-                                s.transfer_conflict
-                                    .as_ref()
-                                    .is_some_and(|pending| pending.info.direction == direction)
-                            }),
-                            move || {
-                                let conflict = conflict.clone();
-                                sapid::button()
-                                    .class("button primary")
-                                    .label(i18n::bind("处理文件冲突"))
-                                    .on_press(move || conflict.close_dialog())
-                            },
-                        ),
-                        sapid::button()
-                            .class("button")
-                            .label(i18n::bind("关闭"))
-                            .on_press(move || close.close_dialog()),
+                    when(
+                        state.map(move |s| {
+                            s.transfer_conflict
+                                .as_ref()
+                                .is_some_and(|pending| pending.info.direction == direction)
+                        }),
+                        move || {
+                            let conflict = actions.clone();
+                            let close = actions.clone();
+                            fragment((
+                                btn("处理文件冲突", move || conflict.close_dialog())
+                                    .class("button primary"),
+                                btn("关闭", move || close.close_dialog()),
+                            ))
+                        },
                     ),
                 )
             },

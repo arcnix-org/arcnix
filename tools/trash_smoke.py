@@ -75,7 +75,7 @@ def main():
                 if remote:
                     app.workspace('Transfer files')
                 else:
-                    panel.get_by_role('button', name='Close', exact=True).click()
+                    panel.get_by_role('button', name='Close dialog', exact=True).click()
 
             def trash_action(panel, row, label):
                 if panel.evaluate("e => e.classList.contains('files-trash')"):
@@ -250,7 +250,7 @@ def main():
             trash_action(panel, row, 'Restore')
             expect(row).to_have_count(0)
             assert local_file.read_bytes() == b'local original'
-            panel.get_by_role('button', name='Close', exact=True).click()
+            panel.get_by_role('button', name='Close dialog', exact=True).click()
             local_entry.click(button='right')
             app.action('Move to Trash')
             expect(local_entry).to_have_count(0)

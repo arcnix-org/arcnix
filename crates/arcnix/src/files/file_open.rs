@@ -900,7 +900,6 @@ pub(crate) fn settings_dialog(ui: Ui) -> impl Widget {
     when(
         state.map(|s| matches!(s.dialog, Some(Dialog::FileAssociation { .. }))),
         move || {
-            let done = ui.clone();
             modal(
                 ui.clone(),
                 "File association",
@@ -962,7 +961,7 @@ pub(crate) fn settings_dialog(ui: Ui) -> impl Widget {
                         move || association_apps(ui.clone())
                     }),
                 ),
-                btn("Done", move || done.close_dialog()).class("button primary"),
+                (),
             )
         },
     )

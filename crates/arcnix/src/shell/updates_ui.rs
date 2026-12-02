@@ -611,12 +611,11 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
     when(
         ui.state.map(|s| s.dialog == Some(Dialog::Update)),
         move || {
-            let later = ui.clone();
             modal(
                 ui.clone(),
                 "Software update",
                 release_controls(ui.clone(), true),
-                btn("Later", move || later.close_dialog()),
+                (),
             )
         },
     )

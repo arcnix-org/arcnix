@@ -879,14 +879,12 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
     let active_id = id.clone();
     let awaiting_submit =
         move |s: &State| s.scripts.active.as_ref() == Some(&active_id) && !s.scripts.submitted;
-    let button_label = awaiting_submit.clone();
-    let button_label =
-        state.map(move |s| if button_label(s) { "Cancel" } else { "Close" }.to_owned());
     let submit_id = id.clone();
     let back_id = id.clone();
     let back = ui.clone();
     let submit = ui.clone();
     let close = ui.clone();
+    let cancel = ui.clone();
     let submit_label = if installation.is_some()
         && state.with(|s| s.scripts.software_task.as_ref() == Some(&id))
     {
@@ -1034,21 +1032,19 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
                 }),
                 move || {
                     let back = back.clone();
-                    btn("Back to installation", move || {
-                        back.open_dialog(Dialog::SoftwareInstall)
-                    })
-                },
-            ),
-            when(
-                state.map(move |s| !updating_system || awaiting_submit(s)),
-                move || {
                     let close = close.clone();
-                    sapid::button()
-                        .class("button")
-                        .label(i18n::bind(button_label))
-                        .on_press(move || close.close_dialog())
+                    fragment((
+                        btn("Back to installation", move || {
+                            back.open_dialog(Dialog::SoftwareInstall)
+                        }),
+                        btn("Close", move || close.close_dialog()),
+                    ))
                 },
             ),
+            when(state.map(awaiting_submit), move || {
+                let cancel = cancel.clone();
+                btn("Cancel", move || cancel.close_dialog())
+            }),
             when(
                 state.map(move |s| {
                     s.scripts.active.as_ref() == Some(&submit_id)

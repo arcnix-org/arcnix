@@ -178,7 +178,7 @@ with Peer(out/'peer-a') as a,Peer(out/'peer-b') as b:
         d=p.get_by_role('dialog',name='Backup snapshots',exact=True);d.get_by_role('textbox',name='SSH password or key passphrase',exact=True).fill('arcnix-test')
         d.get_by_role('button',name='Load snapshots',exact=True).click();expect(d.locator('.backup-snapshot')).to_have_count(1)
         expect(d.get_by_role('button',name='Run recovery drill…',exact=True)).to_have_count(0)
-        d.get_by_role('button',name='Close',exact=True).click();passed('unsupported MySQL recovery drill is not offered')
+        d.get_by_role('button',name='Close dialog',exact=True).click();passed('unsupported MySQL recovery drill is not offered')
         d=open_drill(app);file_input(d,'/restore/narrow')
         p.set_viewport_size(dict(width=900,height=700));assert p.evaluate('document.documentElement.scrollWidth <= innerWidth')
         box=d.get_by_role('button',name='Review recovery drill…',exact=True).bounding_box();assert box and box['y']+box['height']<=700

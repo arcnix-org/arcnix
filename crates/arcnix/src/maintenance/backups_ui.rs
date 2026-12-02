@@ -775,7 +775,6 @@ fn recovery_access_picker(ui: Ui) -> impl Widget {
 fn browse_dialog(ui: Ui) -> impl Widget {
     let state = ui.state;
     let query = ui.clone();
-    let close = ui.clone();
     modal(
         ui.clone(),
         "Backup snapshots",
@@ -944,7 +943,7 @@ fn browse_dialog(ui: Ui) -> impl Widget {
                     }
                 }),
         )),
-        btn("Close", move || close.close_dialog()),
+        (),
     )
 }
 

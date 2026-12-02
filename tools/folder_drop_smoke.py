@@ -192,7 +192,7 @@ def main():
             job = page.get_by_role('dialog', name='Upload details').locator('.queue-job').filter(has_text=incoming.name)
             expect(job.locator('.job-status')).to_have_text('Completed', timeout=20000)
             assert existing.read_bytes() == b''
-            page.get_by_role('dialog', name='Upload details').get_by_role('button', name='Close', exact=True).click()
+            page.get_by_role('dialog', name='Upload details').get_by_role('button', name='Close dialog', exact=True).click()
             verify_direct_uploads(app, peer, local)
             assert not errors, errors
     print('External folder drops, merge, skip, overwrite and both type conflicts passed.')

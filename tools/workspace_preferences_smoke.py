@@ -96,7 +96,7 @@ def main():
             page.locator('.file-actions-menu').get_by_role('button', name='Transfer defaults', exact=True).click()
             defaults=page.get_by_role('dialog', name='Transfer defaults', exact=True)
             defaults.get_by_role('button', name='Overwrite', exact=True).first.click()
-            defaults.get_by_role('button', name='Done', exact=True).click()
+            defaults.get_by_role('button', name='Close dialog', exact=True).click()
             app.file('config.txt', False).click(); page.locator('.local-slot').get_by_role('button', name='Upload', exact=True).click()
             expect(page.locator('.queue-row')).to_have_count(2); expect(page.locator('.queue-row').last).to_contain_text('Completed')
             assert (remote/'config.txt').read_bytes()==b'uploaded replacement\n'
