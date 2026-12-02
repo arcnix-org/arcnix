@@ -109,60 +109,80 @@ pub(crate) fn completed(ui: &Ui, id: &str) {
     }
 }
 
+fn update_section(
+    title: &'static str,
+    actions: impl glory::ui::IntoChildren,
+    rows: impl glory::ui::IntoChildren,
+) -> impl Widget {
+    col().class("desktop-settings-group").fill((
+        settings::section_heading(title, true, actions),
+        col()
+            .class("desktop-settings-card software-update-card")
+            .fill(rows),
+    ))
+}
+
+fn summary(s: &State) -> String {
+    let label = match snapshot(s) {
+        None if s.server_apps.system_update.pending.is_some() => "Detecting system…",
+        None => "",
+        Some(info) if info.provider.is_none() => "Package updates are unavailable for this distribution.",
+        Some(info) if !info.hosted => "Server-owned jobs require a running systemd manager and systemd-run",
+        Some(info) if !info.environment.is_root && !info.environment.sudo_available =>
+            "To change system software, connect with an account that can use sudo or log in as root.",
+        Some(_) => "Refresh repository metadata and upgrade installed system packages.",
+    };
+    label.to_owned()
+}
+
 pub(crate) fn page(ui: Ui) -> impl Widget {
     let state = ui.state;
     let reload = ui.clone();
     let mirrors = ui.clone();
     let details = ui.clone();
     col().class("desktop-settings-pane").fill((
-        col().class("desktop-settings-card").fill((
-            settings::section_heading("Software Update", true,
-                i18n::icon_action("Refresh", Icon::Refresh)
-                    .on_press(move || refresh(&reload))
-                    .enabled(state.map(|s| s.server_apps.system_update.pending.is_none()))),
-            text().content(state.map(|s| snapshot(s).map_or_else(String::new, |info|
-                format!("{} · {}", info.environment.distribution, info.environment.manager.label())))),
-            text().class("subtle").content(i18n::bind(state.map(|s| {
-                let label = match snapshot(s) {
-                    None if s.server_apps.system_update.pending.is_some() => "Detecting system…",
-                    None => "",
-                    Some(info) if info.provider.is_none() => "Package updates are unavailable for this distribution.",
-                    Some(info) if !info.hosted => "Server-owned jobs require a running systemd manager and systemd-run",
-                    Some(info) if !info.environment.is_root && !info.environment.sudo_available => "To change system software, connect with an account that can use sudo or log in as root.",
-                    Some(_) => "Refresh repository metadata and upgrade installed system packages.",
-                };
-                label.to_owned()
-            }))),
-            when(state.map(|s| snapshot(s).is_some_and(|i| i.provider.is_some())), move || action(&ui, Operation::Upgrade)),
+        update_section("Software Update",
+            sapid::button().class("icon-button settings-restore")
+                .name(i18n::bind("Refresh"))
+                .fill(icons::glyph(Icon::Refresh))
+                .on_press(move || refresh(&reload))
+                .enabled(state.map(|s| s.server_apps.system_update.pending.is_none())), (
+            when(state.map(|s| snapshot(s).is_some() || s.server_apps.system_update.pending.is_some()), move || {
+                col().class("software-update-summary").fill((
+                    when(state.map(|s| snapshot(s).is_some()), move ||
+                        text().content(state.map(|s| snapshot(s).map_or_else(String::new, |info|
+                            format!("{} · {}", info.environment.distribution, info.environment.manager.label()))))),
+                    text().class("subtle").content(i18n::bind(state.map(summary))),
+                ))
+            }),
+            when(state.map(|s| snapshot(s).is_some_and(|i| i.provider.is_some())), move || col().fill(action(&ui, Operation::Upgrade))),
             settings::feedback(&details, |s| s.server_apps.system_update.error.clone(), "error"),
         )),
         when(state.map(|s| snapshot(s).is_some_and(|i| i.provider.is_some_and(|p| p.apt()))), move || {
             let mirrors = mirrors.clone();
-            col().class("desktop-settings-card").fill((
-                text().class("section-title").content(i18n::bind("Package mirror")),
+            update_section("Package mirror", (),
                 when(state.map(|s| snapshot(s).is_some_and(|i| !i.archives.is_empty())), move || {
-                    col().class("form-stack").fill((
+                    fragment((
                         settings_row("Current archive", text().selectable(true).content(state.map(|s|
                             snapshot(s).map_or_else(String::new, |i| i.archives.join("\n"))))),
                         row().class("choice-list").fill((action(&mirrors, Operation::Official), action(&mirrors, Operation::Tsinghua))),
                     ))
                 }).otherwise(move || text().class("subtle").content(i18n::bind(state.map(|s| snapshot(s).map_or("", |i| i.archive_notice).to_owned())))),
-            ))
+            )
         }),
         when(state.map(|s| recent(s).is_some()), move || {
             let details = details.clone();
-            col().class("desktop-settings-card").fill((
-                text().class("section-title").content(i18n::bind("Latest operation")),
+            update_section("Latest operation", (), (
                 text().content(state.map(|s| recent(s).map_or_else(String::new, |(t, target)| {
                     let language = desktop_system_settings::language(s);
                     format!("{} · {}", crate::i18n::translate_for(&t.name, language),
                             crate::i18n::translate_for(target.status.label(), language))
                 }))),
-                i18n::btn("View progress", move || {
+                col().fill(i18n::btn("View progress", move || {
                     if let Some(id) = state.with(|s| recent(s).map(|(t, _)| t.id.clone())) {
                         details.open_dialog(Dialog::DesktopTask(id));
                     }
-                }),
+                })),
             ))
         }),
     ))
