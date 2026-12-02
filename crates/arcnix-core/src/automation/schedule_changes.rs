@@ -527,7 +527,7 @@ mv -f "$HOME/{dir}/run.sh.new" "$HOME/{dir}/run.sh"
         let (setup, as_user, remove_script) = match self.scope {
             Scope::System => (
                 format!(
-                    r#"test "$(id -u)" = 0
+                    r#"[ "$(id -u)" = 0 ] || {{ echo 'The timer command did not run as root.' >&2; exit 1; }}
 command -v runuser >/dev/null 2>&1 || {{ echo 'The server has no runuser.' >&2; exit 1; }}
 run_user={user}
 run_home=$(getent passwd "$run_user" | cut -d: -f6)
@@ -607,7 +607,12 @@ for unit in "$id.timer" "$id.service"; do
   temp=$(mktemp "$unit_dir/.arcnix-schedule.XXXXXXXX")
   cat "$work/$unit" > "$temp"
   chmod 644 "$temp"
-  if ! ln -- "$temp" "$unit_dir/$unit" 2>/dev/null; then rm -f -- "$temp"; printf 'ARCNIX_SCHEDULE\texists\n'; exit 0; fi
+  if ! errors=$(ln -- "$temp" "$unit_dir/$unit" 2>&1); then
+    rm -f -- "$temp"
+    if [ -e "$unit_dir/$unit" ] || [ -L "$unit_dir/$unit" ]; then printf 'ARCNIX_SCHEDULE\texists\n'; exit 0; fi
+    printf 'ARCNIX_SCHEDULE\tinstall\t%s\n' "$(printf '%s' "$errors" | one_line)"
+    exit 0
+  fi
   installed="$installed $unit"
   rm -f -- "$temp"
 done
@@ -634,13 +639,13 @@ pub fn timer_command(scope: Scope, name: &str, action: TimerAction) -> Result<St
     validate_name(name)?;
     let setup = match scope {
         Scope::System => {
-            r#"test "$(id -u)" = 0
+            r#"[ "$(id -u)" = 0 ] || { echo 'The timer command did not run as root.' >&2; exit 1; }
 unit_dir=/etc/systemd/system
 sc() { systemctl "$@"; }
 "#
         }
         Scope::User => {
-            r#"case "$HOME" in /*) ;; *) exit 1;; esac
+            r#"case "$HOME" in /*) ;; *) echo "The account has no home folder." >&2; exit 1;; esac
 if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then export XDG_RUNTIME_DIR="/run/user/$(id -u)"; fi
 unit_dir=$HOME/.config/systemd/user
 sc() { systemctl --user "$@"; }
@@ -662,13 +667,20 @@ esac"#
         TimerAction::Enable => r#"sc enable --now -- "$id.timer""#.to_owned(),
         TimerAction::Disable => r#"sc disable --now -- "$id.timer""#.to_owned(),
         TimerAction::Run => r#"sc start --no-block -- "$id.service""#.to_owned(),
+        // Checked before anything stops, so a refusal leaves the timer as it was.
         TimerAction::Delete => format!(
-            r#"sc disable --now -- "$id.timer" || true
+            r#"{precheck}sc disable --now -- "$id.timer" || true
 sc stop -- "$id.service" || true
 {remove_script}
 rm -f -- "$timer" "$service"
 sc daemon-reload
-sc reset-failed -- "$id.timer" "$id.service" >/dev/null 2>&1 || true"#
+sc reset-failed -- "$id.timer" "$id.service" >/dev/null 2>&1 || true"#,
+            precheck = match scope {
+                Scope::System => {
+                    "command -v runuser >/dev/null 2>&1 || { echo 'The server has no runuser, so Arcnix cannot remove the script as its user.' >&2; exit 1; }\n"
+                }
+                Scope::User => "",
+            }
         ),
     };
     Ok(format!(
@@ -711,6 +723,7 @@ pub fn timer_result(output: &str) -> Result<()> {
         [_, "invalid", message] => {
             bail!("systemd found a problem in the timer: {}", message.trim())
         }
+        [_, "install", message] => bail!("Could not install the timer: {}", message.trim()),
         [_, "enable", message] => bail!(
             "systemd could not start the timer, so nothing was kept: {}",
             message.trim()
@@ -880,6 +893,8 @@ mod tests {
             ("61 * * * *", "x"),
             ("0 3 * *", "x"),
             ("@fortnightly", "x"),
+            // cron matches macro names exactly.
+            ("@Daily", "x"),
             ("0 3 * * *", ""),
             ("0 3 * * *", "one\ntwo"),
         ] {

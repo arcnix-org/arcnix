@@ -4154,3 +4154,5 @@ systemd 无法启动定时器，因此没有保留任何内容：{}	systemd coul
 定时器命令失败（退出码 {}）：{}	The timer command failed (exit {}): {}
 保存 crontab 失败（退出码 {}）：{}	Could not save the crontab (exit {}): {}
 宏计划只能是一个词	A macro schedule is one word
+更改已完成，但重新读取计划失败：{}	The change was made, but reading the schedule again failed: {}
+无法安装定时器：{}	Could not install the timer: {}

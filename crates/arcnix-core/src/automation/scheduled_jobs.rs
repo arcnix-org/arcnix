@@ -111,7 +111,12 @@ timers() {
   # scope, systemctl options
   scope=$1; shift
   list=$(systemctl "$@" list-units --all --type=timer --plain --no-legend --no-pager 2>/dev/null) || { printf 'ARCNIX_TIMERS_ERROR\t%s\n' "$scope"; return; }
-  ids=$(printf '%s\n' "$list" | awk '$1 ~ /\.timer$/ { print $1 }' | head -n 200)
+  # A stopped, disabled timer isn't loaded, so list-units misses it; Arcnix's
+  # own come from their unit files too, so they can be enabled again.
+  ids=$({
+    printf '%s\n' "$list" | awk '$1 ~ /\.timer$/ { print $1 }'
+    systemctl "$@" list-unit-files --type=timer --no-legend --no-pager 'arcnix-schedule-*.timer' 2>/dev/null | awk '$1 ~ /\.timer$/ { print $1 }'
+  } | sort -u | head -n 200)
   [ -n "$ids" ] || return
   # list-timers converts monotonic deadlines to wall-clock time and selects
   # the earliest deadline for timers with both kinds of trigger.
@@ -563,7 +568,8 @@ pub fn parse_schedule(text: &str) -> Result<Schedule> {
         if text == "@reboot" {
             return Ok(Schedule::Reboot);
         }
-        return macro_fields(&text.to_ascii_lowercase())
+        // cron compares macro names exactly: `@Daily` is refused.
+        return macro_fields(text)
             .map(Schedule::Fields)
             .ok_or_else(|| anyhow::anyhow!("Unknown schedule {text}"));
     }
@@ -588,7 +594,7 @@ fn parse_job(
         };
         let schedule = if head[0] == "@reboot" {
             Schedule::Reboot
-        } else if let Some(fields) = macro_fields(&head[0].to_ascii_lowercase()) {
+        } else if let Some(fields) = macro_fields(head[0]) {
             Schedule::Fields(fields)
         } else {
             return Err(format!("Unknown schedule {}", head[0]));
@@ -619,14 +625,15 @@ fn parse_job(
 }
 
 /// Reads a crontab. System crontabs (`/etc/crontab`, `/etc/cron.d`) have a
-/// user field after the schedule. A job Arcnix paused (a line starting with
-/// [`DISABLED`]) is listed as disabled; other comments are skipped.
+/// user field after the schedule. In the account's own crontab, a job Arcnix
+/// paused (a line starting with [`DISABLED`]) is listed as disabled; other
+/// comments, and the marker in files Arcnix doesn't edit, are skipped.
 pub fn parse_crontab(text: &str, source: Source, implementation: Implementation) -> Vec<Line> {
     let mut out = Vec::new();
     let mut zone = String::new();
     for (index, raw) in text.lines().enumerate() {
         let number = index + 1;
-        if let Some(paused) = raw.strip_prefix(DISABLED) {
+        if let Some(paused) = raw.strip_prefix(DISABLED).filter(|_| source == Source::Own) {
             if let Ok(job) = parse_job(paused.trim(), number, source, &zone) {
                 out.push(Line::Job(Job {
                     disabled: true,
@@ -1683,6 +1690,12 @@ ARCNIX_END
         let names: Vec<Option<&str>> = reading.timers.iter().map(Timer::arcnix_name).collect();
         assert_eq!(names, [None, Some("mine"), Some("nightly")]);
         assert_eq!(reading.timers[2].run.as_ref().unwrap().user, "deploy");
+        // The marker means nothing in files Arcnix doesn't edit.
+        assert!(
+            parse_crontab(text, Source::CronD, Implementation::Debian)
+                .iter()
+                .all(|l| !matches!(l, Line::Job(_)))
+        );
         // A digest that doesn't match the text read means it can't be edited.
         assert!(parse(&output(&digest("other"))).unwrap().own.is_none());
         // No crontab yet: an empty one can be edited.

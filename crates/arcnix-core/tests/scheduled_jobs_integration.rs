@@ -394,9 +394,14 @@ fn creates_runs_and_removes_arcnix_timers() -> Result<()> {
     act(TimerAction::Run)?;
     ensure!(wait_for(&marker)?.trim() == user, "ran as someone else");
     act(TimerAction::Disable)?;
+    // Stopped and disabled, systemd unloads it; it must still be listed so
+    // it can be enabled again.
+    let reading = read()?;
+    let timer = arcnix_timer(&reading, "ci-edit", false)
+        .ok_or_else(|| anyhow::anyhow!("disabled timer not listed: {:?}", reading.timers))?;
     ensure!(
-        arcnix_timer(&read()?, "ci-edit", false).is_some_and(|t| t.enabled == "disabled"),
-        "still enabled"
+        timer.enabled == "disabled" && timer.active != "active",
+        "{timer:?}"
     );
     act(TimerAction::Enable)?;
     ensure!(

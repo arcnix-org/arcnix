@@ -195,10 +195,11 @@ pub enum Reply {
     Schedule(arcnix_core::scheduled_jobs::Reading),
     ScheduleSpool(arcnix_core::scheduled_jobs::Spool),
     /// sudo's answer to the change (it ran only when granted), and the
-    /// schedule read afterwards.
+    /// schedule read afterwards, or why that read failed. A failed read
+    /// doesn't undo the change, so it isn't reported as the change failing.
     ScheduleChanged(
         arcnix_core::administrator::Access,
-        arcnix_core::scheduled_jobs::Reading,
+        Result<arcnix_core::scheduled_jobs::Reading, String>,
     ),
     ScheduleCalendar(arcnix_core::schedule_changes::Calendar),
 }
@@ -369,7 +370,9 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
                 Some(sudo.as_str()).filter(|p| !p.is_empty()),
                 &cancel,
             )?;
-            Reply::ScheduleChanged(access, arcnix_core::scheduled_jobs::read(session)?)
+            let reading =
+                arcnix_core::scheduled_jobs::read(session).map_err(|error| format!("{error:#}"));
+            Reply::ScheduleChanged(access, reading)
         }
         Action::ScheduleCalendar(calendar) => Reply::ScheduleCalendar(
             arcnix_core::schedule_changes::check_calendar(session, &calendar)?,

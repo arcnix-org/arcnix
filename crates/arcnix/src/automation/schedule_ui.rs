@@ -38,6 +38,9 @@ enum Form {
         line: Option<usize>,
         schedule: String,
         command: String,
+        /// The crontab the line number belongs to, as read when the form
+        /// opened; the save goes through only if the server still has it.
+        base: Option<(scheduled_jobs::OwnCrontab, scheduled_jobs::Implementation)>,
     },
     /// A new Arcnix timer; `delay` is the random delay as typed.
     Timer {
@@ -83,8 +86,11 @@ pub(crate) struct ScheduleState {
     /// sudo asked for a password for a timer change this session.
     needs_change_password: bool,
     change_password: Zeroizing<String>,
-    calendar: Option<std::result::Result<Calendar, String>>,
-    calendar_pending: Option<u64>,
+    /// The last check, and the expression it checked; shown only while the
+    /// form still has that expression.
+    calendar: Option<(String, std::result::Result<Calendar, String>)>,
+    /// A check on its way, and the expression it checks.
+    calendar_pending: Option<(u64, String)>,
 }
 
 pub(crate) fn reset(s: &mut State) {
@@ -469,7 +475,9 @@ impl Ui {
     }
 
     fn schedule_open_job(&self, job: Option<Job>) {
+        let base = self.state.with(own);
         self.schedule_show(Form::Job {
+            base,
             line: job.as_ref().map(|j| j.line),
             schedule: job
                 .as_ref()
@@ -524,7 +532,12 @@ impl Ui {
         };
         if let Some((name, text, administrator)) = script {
             definition.name = schedule_changes::suggest_name(&name);
-            definition.description = name.chars().take(120).collect();
+            // At most 120 bytes, cut on a character boundary.
+            let mut end = name.len().min(120);
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            definition.description = name[..end].to_owned();
             definition.script = text;
             if administrator {
                 definition.user = "root".into();
@@ -579,9 +592,11 @@ impl Ui {
             }
         });
         if let Some(calendar) = calendar {
-            let serial = self.send(Action::ServerApps(AppAction::ScheduleCalendar(calendar)));
+            let serial = self.send(Action::ServerApps(AppAction::ScheduleCalendar(
+                calendar.clone(),
+            )));
             self.state.revise(|s| {
-                s.schedule.calendar_pending = Some(serial);
+                s.schedule.calendar_pending = Some((serial, calendar));
                 s.schedule.calendar = None;
             });
         }
@@ -635,9 +650,11 @@ impl Ui {
                     line,
                     schedule,
                     command,
+                    base,
                 } => (|| {
-                    let (base, implementation) =
-                        own(s).ok_or_else(|| anyhow::anyhow!("Arcnix can't edit this crontab"))?;
+                    let (base, implementation) = base
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("Arcnix can't edit this crontab"))?;
                     let edit = match line {
                         None => CrontabEdit::Add {
                             schedule: schedule.clone(),
@@ -724,8 +741,19 @@ pub(crate) fn event(
             s.schedule.change = None;
             match result {
                 Ok(Reply::ScheduleChanged(access, reading)) => {
-                    s.schedule.reading = Some(Rc::new(reading));
-                    match access {
+                    let reread = match reading {
+                        Ok(reading) => {
+                            s.schedule.reading = Some(Rc::new(reading));
+                            false
+                        }
+                        Err(error) => {
+                            s.schedule.error = i18n::translate(&format!(
+                                "The change was made, but reading the schedule again failed: {error}"
+                            ));
+                            true
+                        }
+                    };
+                    let (reopen, _) = match access {
                         Access::Granted => {
                             s.schedule.info = sent.done;
                             (false, false)
@@ -749,7 +777,8 @@ pub(crate) fn event(
                             s.schedule.error = i18n::translate(&message);
                             (false, false)
                         }
-                    }
+                    };
+                    (reopen, reread)
                 }
                 // The crontab may have changed meanwhile: read it again.
                 Err(error) => {
@@ -772,17 +801,24 @@ pub(crate) fn event(
         }
         return None;
     }
-    if ui
-        .state
-        .with(|s| s.schedule.calendar_pending == Some(serial))
-    {
+    if ui.state.with(|s| {
+        s.schedule
+            .calendar_pending
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == serial)
+    }) {
         ui.state.revise(|s| {
-            s.schedule.calendar_pending = None;
-            s.schedule.calendar = Some(match result {
-                Ok(Reply::ScheduleCalendar(calendar)) => Ok(calendar),
-                Err(error) => Err(i18n::translate(&error)),
-                Ok(_) => Err(i18n::translate("Invalid schedule response")),
-            });
+            let Some((_, checked)) = s.schedule.calendar_pending.take() else {
+                return;
+            };
+            s.schedule.calendar = Some((
+                checked,
+                match result {
+                    Ok(Reply::ScheduleCalendar(calendar)) => Ok(calendar),
+                    Err(error) => Err(i18n::translate(&error)),
+                    Ok(_) => Err(i18n::translate("Invalid schedule response")),
+                },
+            ));
         });
         return None;
     }
@@ -1458,6 +1494,12 @@ fn timer_definition(s: &State) -> Option<&Definition> {
     }
 }
 
+/// The last calendar check, if it was of the expression now in the form.
+fn checked_calendar(s: &State) -> Option<&std::result::Result<Calendar, String>> {
+    let (checked, result) = s.schedule.calendar.as_ref()?;
+    (timer_definition(s).map(|d| &d.calendar) == Some(checked)).then_some(result)
+}
+
 fn revise_timer(state: Cage<State>, change: impl FnOnce(&mut Definition)) {
     state.revise(|s| {
         if let Some(Form::Timer { definition, .. }) = s.schedule.form.as_mut() {
@@ -1702,7 +1744,7 @@ fn timer_form(ui: Ui) -> impl Widget {
         )),
         text()
             .class(state.map(|s| {
-                match &s.schedule.calendar {
+                match checked_calendar(s) {
                     None => "hidden",
                     Some(Ok(_)) => "hint schedule-preview",
                     Some(Err(_)) => "nginx-error",
@@ -1710,7 +1752,7 @@ fn timer_form(ui: Ui) -> impl Widget {
                 .to_owned()
             }))
             .selectable(true)
-            .content(state.map(|s| match &s.schedule.calendar {
+            .content(state.map(|s| match checked_calendar(s) {
                 Some(Ok(calendar)) => format!(
                     "{}\n{}",
                     i18n::translate(&format!("systemd reads it as {}", calendar.normalized)),
