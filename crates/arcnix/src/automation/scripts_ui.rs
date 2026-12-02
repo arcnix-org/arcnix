@@ -523,6 +523,7 @@ pub(crate) fn event(ui: &Ui, event: batch_worker::Event) {
         ui.docker_task_finished(&id);
     }
     if let Some(id) = finished {
+        system_update_ui::completed(ui, &id);
         ui.docker_pull_finished(&id);
         ui.docker_run_finished(&id);
     }
@@ -861,10 +862,11 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
                     task.name.clone(),
                     task.installation.clone(),
                     task.revision.clone(),
+                    task.script_id == system_update::SCRIPT_ID,
                 )
             })
     });
-    let (name, installation, revision) = metadata.unwrap_or_default();
+    let (name, installation, revision, updating_system) = metadata.unwrap_or_default();
     let task_id = id.clone();
     let targets = state.map(move |s| {
         s.scripts
@@ -924,6 +926,27 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
                     text()
                         .class("subtle")
                         .content(target.map(|t| t.endpoint.clone())),
+                    when(
+                        target.map(move |t| updating_system && t.status.active()),
+                        move || {
+                            col().class("form-stack").fill((
+                                sapid::progress(target.map(|t| {
+                                    system_update::apt_progress(&t.output).map_or(0.0, |(p, _)| p)
+                                }))
+                                .name(i18n::bind("Software Update"))
+                                .indeterminate(
+                                    target
+                                        .map(|t| system_update::apt_progress(&t.output).is_none()),
+                                ),
+                                text().content(target.map(|t| {
+                                    system_update::apt_progress(&t.output)
+                                        .map_or_else(String::new, |(p, message)| {
+                                            format!("{p:.0}% · {message}")
+                                        })
+                                })),
+                            ))
+                        },
+                    ),
                     when(
                         state.map(move |s| {
                             s.scripts.active.as_ref() == Some(&review_id)

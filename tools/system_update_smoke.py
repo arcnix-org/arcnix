@@ -1,0 +1,40 @@
+"""Check Software Update from server discovery through a hosted fixture job."""
+import time
+from desktop_fixture import Desktop, Peer, ROOT, expect
+
+
+def main():
+    out = ROOT / "artifacts/system-update" / str(time.time_ns())
+    with Peer(out) as peer:
+        config = peer.config([peer.profile("Software update fixture")], out)
+        with Desktop(out, config) as app:
+            app.connect()
+            app.application("Settings")
+            settings = app.page.locator(".desktop-settings-page")
+            settings.get_by_role("button", name="Software Update", exact=True).click()
+            expect(settings.get_by_text("http://archive.ubuntu.com/ubuntu/", exact=True)).to_be_visible()
+            app.screenshot("software-update.png")
+            settings.get_by_role("button", name="Use Tsinghua mirror").click()
+            dialog = app.page.get_by_role("dialog", name="Use Tsinghua mirror")
+            expect(dialog.get_by_text("Verify the selected mirror", exact=False)).to_be_visible()
+            dialog.get_by_role("button", name="Run operation").click()
+            status = app.page.get_by_role("dialog", name="Operation status")
+            expect(status.get_by_text("Succeeded", exact=True)).to_be_visible(timeout=45000)
+            status.get_by_role("button", name="Close", exact=True).click()
+            expect(settings.get_by_text("Use Tsinghua mirror · Succeeded")).to_be_visible()
+            settings.get_by_role("button", name="View progress").click()
+            expect(status.get_by_text("Succeeded", exact=True)).to_be_visible()
+            status.get_by_role("button", name="Close", exact=True).click()
+            settings.get_by_role("button", name="Update installed packages").click()
+            dialog = app.page.get_by_role("dialog", name="Update installed packages")
+            dialog.get_by_role("button", name="Run operation").click()
+            expect(status.get_by_text("Succeeded", exact=True)).to_be_visible(timeout=45000)
+            status.get_by_role("button", name="Close", exact=True).click()
+            (peer.root / "installer-unsupported").touch()
+            settings.get_by_role("button", name="Refresh", exact=True).click()
+            expect(settings.get_by_text("Package updates are unavailable for this distribution.")).to_be_visible()
+            expect(settings.get_by_role("button", name="Update installed packages")).to_have_count(0)
+
+
+if __name__ == "__main__":
+    main()
