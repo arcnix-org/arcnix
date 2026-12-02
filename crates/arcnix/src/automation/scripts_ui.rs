@@ -927,17 +927,17 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
                         .class("subtle")
                         .content(target.map(|t| t.endpoint.clone())),
                     when(
-                        target.map(move |t| updating_system && t.status.active()),
+                        target.map(move |t| {
+                            updating_system
+                                && t.status.active()
+                                && system_update::apt_progress(&t.output).is_some()
+                        }),
                         move || {
                             col().class("form-stack").fill((
                                 sapid::progress(target.map(|t| {
                                     system_update::apt_progress(&t.output).map_or(0.0, |(p, _)| p)
                                 }))
-                                .name(i18n::bind("Software Update"))
-                                .indeterminate(
-                                    target
-                                        .map(|t| system_update::apt_progress(&t.output).is_none()),
-                                ),
+                                .name(i18n::bind("Software Update")),
                                 text().content(target.map(|t| {
                                     system_update::apt_progress(&t.output)
                                         .map_or_else(String::new, |(p, message)| {
@@ -1042,10 +1042,16 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
                     })
                 },
             ),
-            sapid::button()
-                .class("button")
-                .label(i18n::bind(awaiting_submit))
-                .on_press(move || close.close_dialog()),
+            when(
+                awaiting_submit.map(move |label| !updating_system || label == "Cancel"),
+                move || {
+                    let close = close.clone();
+                    sapid::button()
+                        .class("button")
+                        .label(i18n::bind(awaiting_submit))
+                        .on_press(move || close.close_dialog())
+                },
+            ),
             when(
                 state.map(move |s| {
                     s.scripts.active.as_ref() == Some(&submit_id)
