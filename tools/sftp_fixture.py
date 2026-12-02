@@ -1330,8 +1330,11 @@ ARCNIX_METRICS_END
                 if (self.fixture_root/'installer-before-truncated').exists():output=''
                 channel.sendall(output.encode());channel.send_exit_status(0)
             elif text.startswith("python3 -I - ubuntu inspect <<'ARCNIX_PY'"):
-                channel.sendall(b'["http://archive.ubuntu.com/ubuntu/"]\n')
-                channel.send_exit_status(0)
+                if (self.fixture_root / "no-python3").exists():
+                    channel.send_exit_status(127)
+                else:
+                    channel.sendall(b'["http://archive.ubuntu.com/ubuntu/"]\n')
+                    channel.send_exit_status(0)
             elif text.startswith("# arcnix:packages:"):
                 marker = text.splitlines()[0]
                 if marker.endswith(":detect"):

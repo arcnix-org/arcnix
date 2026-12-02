@@ -117,7 +117,8 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
     col().class("desktop-settings-pane").fill((
         col().class("desktop-settings-card").fill((
             settings::section_heading("Software Update", true,
-                i18n::btn("Refresh", move || refresh(&reload))
+                i18n::icon_action("Refresh", Icon::Refresh)
+                    .on_press(move || refresh(&reload))
                     .enabled(state.map(|s| s.server_apps.system_update.pending.is_none()))),
             text().content(state.map(|s| snapshot(s).map_or_else(String::new, |info|
                 format!("{} · {}", info.environment.distribution, info.environment.manager.label())))),
@@ -145,7 +146,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
                             snapshot(s).map_or_else(String::new, |i| i.archives.join("\n"))))),
                         row().class("choice-list").fill((action(&mirrors, Operation::Official), action(&mirrors, Operation::Tsinghua))),
                     ))
-                }).otherwise(|| text().class("subtle").content(i18n::bind("Mirror switching requires Python 3 and one recognized main archive file."))),
+                }).otherwise(move || text().class("subtle").content(i18n::bind(state.map(|s| snapshot(s).map_or("", |i| i.archive_notice).to_owned())))),
             ))
         }),
         when(state.map(|s| recent(s).is_some()), move || {

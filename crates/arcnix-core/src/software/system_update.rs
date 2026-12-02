@@ -12,6 +12,7 @@ pub struct Snapshot {
     pub environment: SystemEnvironment,
     pub provider: Option<Provider>,
     pub archives: Vec<String>,
+    pub archive_notice: &'static str,
     pub hosted: bool,
 }
 
@@ -78,10 +79,15 @@ pub fn read(remote: &RemoteSession) -> Result<Snapshot> {
         _ => None,
     };
     let mut archives = Vec::new();
+    let mut archive_notice = "No single supported main archive file was found.";
     if let Some(apt) = provider.filter(|p| p.apt()) {
         let output = remote.exec(&mirror_command(apt, "inspect"))?;
         if output.exit_code == 0 {
             archives = serde_json::from_str(&output.stdout)?;
+        } else if output.exit_code == 127 {
+            archive_notice = "Install Python 3 on the server to switch APT mirrors.";
+        } else {
+            archive_notice = "Could not read the APT source configuration.";
         }
     }
     let hosted = provider.is_some() && crate::remote_tasks::preflight(remote).is_ok();
@@ -89,6 +95,7 @@ pub fn read(remote: &RemoteSession) -> Result<Snapshot> {
         environment,
         provider,
         archives,
+        archive_notice,
         hosted,
     })
 }
@@ -202,6 +209,7 @@ mod tests {
                 },
                 provider: Some(provider),
                 archives: vec!["https://deb.debian.org/debian".into()],
+                archive_notice: "",
                 hosted: true,
             };
             for operation in [Operation::Upgrade, Operation::Official, Operation::Tsinghua] {

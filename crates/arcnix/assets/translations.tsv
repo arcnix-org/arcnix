@@ -4079,6 +4079,8 @@ Debian cron 会跳过此文件：文件名包含字母、数字、_ 和 - 以外
 查看进度	View progress
 此发行版暂不支持软件包更新。	Package updates are unavailable for this distribution.
 刷新软件源索引并升级已安装的系统软件包。	Refresh repository metadata and upgrade installed system packages.
-换源需要 Python 3，且主软件源必须位于一个可识别的标准配置文件中。	Mirror switching requires Python 3 and one recognized main archive file.
+未找到可单独切换的主软件源配置文件。	No single supported main archive file was found.
+要切换 APT 镜像，请在服务器上安装 Python 3。	Install Python 3 on the server to switch APT mirrors.
+无法读取 APT 软件源配置。	Could not read the APT source configuration.
 已安装的软件包及其依赖可能发生变化。更新期间，部分服务可能重启。	Installed packages and their dependencies may change. Services may restart during the update.
 验证选定的镜像，并保存此服务器的主软件源地址。	Verify the selected mirror and save the main archive URL on this server.

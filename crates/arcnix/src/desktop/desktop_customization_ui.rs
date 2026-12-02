@@ -1454,12 +1454,6 @@ const SETTINGS_SECTIONS: [(SettingsPage, &str, Icon, &[&str]); 11] = [
         &["Display language", "Numbers and file sizes"],
     ),
     (
-        SettingsPage::SoftwareUpdate,
-        "Software Update",
-        Icon::Download,
-        &["Package mirror", "Update installed packages"],
-    ),
-    (
         SettingsPage::DateTime,
         "Date & time",
         Icon::Monitor,
@@ -1476,6 +1470,12 @@ const SETTINGS_SECTIONS: [(SettingsPage, &str, Icon, &[&str]); 11] = [
         "Keyboard shortcuts",
         Icon::Terminal,
         &["Key bindings"],
+    ),
+    (
+        SettingsPage::SoftwareUpdate,
+        "Software Update",
+        Icon::Download,
+        &["Package mirror", "Update installed packages"],
     ),
     (
         SettingsPage::About,
