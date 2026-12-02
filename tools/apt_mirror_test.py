@@ -35,6 +35,31 @@ class MirrorTest(unittest.TestCase):
         restored, _ = mirror.rewrite(switched, False, "ubuntu", "official")
         self.assertEqual(restored, original.replace("http://us.archive.", "https://archive.", 1))
 
+    def test_apt_reads_candidate_as_the_only_source(self):
+        # Ask the real APT parser for download URIs without fetching or installing.
+        real_run = subprocess.run
+        for suffix in (".list", ".sources"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                etc = Path(tmp)
+                (etc / "sources.list.d").mkdir()
+                if suffix == ".list":
+                    source = etc / "sources.list"
+                    source.write_text("deb http://deb.debian.org/debian trixie main\n")
+                else:
+                    source = etc / "sources.list.d/debian.sources"
+                    source.write_text("Types: deb\nURIs: http://deb.debian.org/debian\n"
+                                      "Suites: trixie\nComponents: main\n")
+
+                def print_uris(command, **kwargs):
+                    result = real_run([command[0], "--print-uris", *command[1:]],
+                                      capture_output=True, text=True, **kwargs)
+                    self.assertIn("https://" + mirror.TUNA + "/debian/dists/trixie/InRelease",
+                                  result.stdout)
+
+                with patch.object(subprocess, "run", side_effect=print_uris):
+                    mirror.run("debian", "tuna", etc)
+                self.assertIn(mirror.TUNA, source.read_text())
+
     def test_verification_and_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             etc = Path(tmp)

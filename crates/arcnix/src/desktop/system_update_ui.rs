@@ -74,7 +74,10 @@ fn action(ui: &Ui, operation: Operation) -> impl Widget + use<> {
             if !ready(s) {
                 return None;
             }
-            Some((s.selected.clone()?, system_update::template(snapshot(s)?, operation)))
+            Some((
+                s.selected.clone()?,
+                system_update::template(snapshot(s)?, operation),
+            ))
         });
         if let Some((target, result)) = request {
             match result {

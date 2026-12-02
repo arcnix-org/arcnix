@@ -1,4 +1,5 @@
 """Check Software Update from server discovery through a hosted fixture job."""
+import json
 import time
 from desktop_fixture import Desktop, Peer, ROOT, expect
 
@@ -27,7 +28,12 @@ def main():
             status.get_by_role("button", name="Close", exact=True).click()
             settings.get_by_role("button", name="Update installed packages").click()
             dialog = app.page.get_by_role("dialog", name="Update installed packages")
+            (peer.root / "task-observation.json").write_text(json.dumps({
+                "output": "pmstatus:curl:amd64:40:Unpacking curl\n"
+            }))
             dialog.get_by_role("button", name="Run operation").click()
+            expect(status.get_by_text("40% · Unpacking curl", exact=True)).to_be_visible(timeout=20000)
+            expect(status.get_by_role("progressbar", name="Software Update")).to_be_visible()
             expect(status.get_by_text("Succeeded", exact=True)).to_be_visible(timeout=45000)
             status.get_by_role("button", name="Close", exact=True).click()
             (peer.root / "installer-unsupported").touch()
