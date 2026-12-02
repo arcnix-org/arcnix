@@ -1148,6 +1148,7 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
             move || {
                 let prepare = ui.clone();
                 let cancel = ui.clone();
+                let schedule = ui.clone();
                 modal(ui.clone(),"Run script on servers",col().class("form-stack").fill((
             row().class("help-heading").fill((text().class("section-title").content(state.map(|s|s.scripts.template.as_ref().map(|t|t.snippet.name.clone()).unwrap_or_default())),crate::help_ui::tip("Check targets",state.map(|s|if s.scripts.template.as_ref().is_some_and(|t|t.configuration.is_some()) {"Preflight uploads a private candidate and saves the original on each server. Review the session-only diff before publishing. The live file is unchanged until execution."} else if s.scripts.template.as_ref().is_some_and(|t|t.recovery.is_some()) {"Preflight freezes a private recovery plan without copying or releasing files. Review residuals and destination. Release verifies exported checksums on the server before deletion."} else if s.scripts.template.as_ref().is_some_and(|t|t.cleanup.is_some()||t.audit_cleanup.is_some()) {"Preflight rechecks candidates and freezes a private server plan. It does not remove records. Review every exact file plan before submitting irreversible server cleanup."} else {"Preflight is read-only. Review every target plan before submitting server jobs. Root or sudo and systemd-run are required."}.to_owned())))),
             text().class("script-code").selectable(true).content(state.map(|s|s.scripts.template.as_ref().map(|t|t.drill.as_ref().and_then(|j|j.review().ok()).unwrap_or_else(||t.snippet.command.clone())).unwrap_or_default())),
@@ -1163,7 +1164,7 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
             row().class("script-actions").fill((text().class("field-label").content(i18n::bind("Parallel submissions")),row().class("script-actions").fill(each(state.map(|s|if s.scripts.template.as_ref().and_then(|t|t.backup.as_ref()).is_some_and(|j|!matches!(j.action,arcnix_core::backups::Action::Backup)){vec![1usize]}else{vec![1usize,3,5,8]})).key(|n|*n).children(move|item|{let n=item.value.get();btn(format!("{n}"),move||state.revise(|s|s.scripts.concurrency=n)).class(state.map(move|s|if s.scripts.concurrency==n {"choice active"}else{"choice"}.to_owned()))})),crate::help_ui::group("Parallel submissions",&["Maximum parallel submissions; accepted jobs run independently on all servers","Each server runs one global Arcnix operation at a time. Server locks survive client closure."]))),
             task_target_picker::picker(ui.clone()),
             text().class("hint").content(i18n::bind("Parameters and script text must not contain passwords or tokens. Credentials are used only for this submission.")),
-        )),(btn("Cancel",move||cancel.close_dialog()),btn("Check targets",move||prepare.prepare_script(Submission::ReviewBatch)).class("button primary").enabled(state.map(|s|task_target_picker::hidden(s)==0))))
+        )),(btn("Cancel",move||cancel.close_dialog()),btn("Run on a schedule…",move||schedule.schedule_saved_script()).class(state.map(|s|if schedule_ui::schedulable(s){"button"}else{"hidden"}.to_owned())),btn("Check targets",move||prepare.prepare_script(Submission::ReviewBatch)).class("button primary").enabled(state.map(|s|task_target_picker::hidden(s)==0))))
             },
         ),
     ))

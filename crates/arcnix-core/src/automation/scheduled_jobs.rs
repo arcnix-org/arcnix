@@ -1,10 +1,11 @@
-//! What the server itself schedules: systemd timers and cron, read-only.
+//! What the server itself schedules: systemd timers and cron.
 //!
 //! Arcnix has no scheduler of its own; the server keeps owning its schedule.
 //! This reads, as the SSH account, the system timers and the account's user
 //! timers with their last result, the account's crontab, `/etc/crontab`,
 //! `/etc/cron.d`, the periodic folders and anacron. Other users' crontabs
-//! are read through sudo, only when asked for. Nothing is written.
+//! are read through sudo, only when asked for. Nothing is written here;
+//! [`crate::schedule_changes`] edits the only two places Arcnix may change.
 //!
 //! Cron runs jobs by the wall clock of the server's time zone (or of
 //! `CRON_TZ` where the implementation supports it), so next runs are computed
@@ -17,6 +18,7 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest, Sha256};
 use time::{Date, Month, PrimitiveDateTime, Time};
 
 use crate::administrator::{self, Access, Ran};
@@ -24,9 +26,15 @@ use crate::remote::RemoteSession;
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const FILE_LIMIT: usize = 64 * 1024;
-const TIMER_PROPERTIES: &str = "Id,Description,Unit,NextElapseUSecRealtime,LastTriggerUSec,TimersCalendar,TimersMonotonic,ActiveState,UnitFileState,Persistent";
+const TIMER_PROPERTIES: &str = "Id,Description,Unit,NextElapseUSecRealtime,LastTriggerUSec,TimersCalendar,TimersMonotonic,ActiveState,UnitFileState,Persistent,FragmentPath";
 const SERVICE_PROPERTIES: &str =
-    "Id,Result,ExecMainStatus,ExecMainExitTimestamp,ActiveState,SubState";
+    "Id,Result,ExecMainStatus,ExecMainExitTimestamp,ActiveState,SubState,User";
+/// Arcnix pauses a job in the account's crontab by putting this in front of
+/// the line, and takes exactly this off again to resume it, so the line
+/// comes back byte for byte.
+pub const DISABLED: &str = "# arcnix-disabled: ";
+/// The prefix of the timers Arcnix creates.
+pub const ARCNIX_TIMER: &str = "arcnix-schedule-";
 
 /// The read, as the SSH account.
 const READ: &str = r#"# arcnix:schedule:read
@@ -58,15 +66,29 @@ for unit in cron.service crond.service; do
 done
 printf 'ARCNIX_CRON\t%s\t%s\n' "$cron" "$state"
 if command -v anacron >/dev/null 2>&1 || [ -x /usr/sbin/anacron ]; then printf 'ARCNIX_ANACRON\t1\n'; else printf 'ARCNIX_ANACRON\t0\n'; fi
-own=$(crontab -l 2>&1); code=$?
-if [ "$code" -eq 0 ]; then
-  printf 'ARCNIX_FILE\tuser\tcrontab -l\tok\n'
-  printf '%s\n' "$own" | head -c 65537 | base64 | tr -d '\n'; printf '\n'
-elif printf '%s' "$own" | grep -qi 'no crontab'; then
-  printf 'ARCNIX_FILE\tuser\tcrontab -l\tmissing\n'
-else
-  printf 'ARCNIX_FILE\tuser\tcrontab -l\tunavailable\n'
-fi
+# The x keeps the crontab's trailing newlines, so it is read byte for byte.
+own=$(crontab -l 2>/dev/null && printf x)
+case $own in
+  *x)
+    own=${own%x}
+    printf 'ARCNIX_FILE\tuser\tcrontab -l\tok\n'
+    printf '%s' "$own" | head -c 65537 | base64 | tr -d '\n'; printf '\n'
+    # The digest of crontab -l itself: a crontab the shell can't hold
+    # exactly (a NUL byte) then doesn't match and isn't offered for editing.
+    if command -v sha256sum >/dev/null 2>&1; then
+      printf 'ARCNIX_OWN_DIGEST\t%s\n' "$(crontab -l 2>/dev/null | sha256sum | cut -d' ' -f1)"
+    fi
+    ;;
+  *)
+    own=
+    if crontab -l 2>&1 | grep -qi 'no crontab'; then
+      printf 'ARCNIX_FILE\tuser\tcrontab -l\tmissing\n'
+      command -v sha256sum >/dev/null 2>&1 && printf 'ARCNIX_OWN_DIGEST\t%s\n' "$(printf '' | sha256sum | cut -d' ' -f1)"
+    else
+      printf 'ARCNIX_FILE\tuser\tcrontab -l\tunavailable\n'
+    fi
+    ;;
+esac
 file system /etc/crontab
 file anacrontab /etc/anacrontab
 if [ -d /etc/cron.d ]; then
@@ -89,7 +111,12 @@ timers() {
   # scope, systemctl options
   scope=$1; shift
   list=$(systemctl "$@" list-units --all --type=timer --plain --no-legend --no-pager 2>/dev/null) || { printf 'ARCNIX_TIMERS_ERROR\t%s\n' "$scope"; return; }
-  ids=$(printf '%s\n' "$list" | awk '$1 ~ /\.timer$/ { print $1 }' | head -n 200)
+  # A stopped, disabled timer isn't loaded, so list-units misses it; Arcnix's
+  # own come from their unit files too, so they can be enabled again.
+  ids=$({
+    printf '%s\n' "$list" | awk '$1 ~ /\.timer$/ { print $1 }'
+    systemctl "$@" list-unit-files --type=timer --no-legend --no-pager 'arcnix-schedule-*.timer' 2>/dev/null | awk '$1 ~ /\.timer$/ { print $1 }'
+  } | sort -u | head -n 200)
   [ -n "$ids" ] || return
   # list-timers converts monotonic deadlines to wall-clock time and selects
   # the earliest deadline for timers with both kinds of trigger.
@@ -116,6 +143,7 @@ timers() {
 timers system
 if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then export XDG_RUNTIME_DIR="/run/user/$(id -u)"; fi
 [ "$(id -u)" -ne 0 ] && timers user --user
+printf 'ARCNIX_LINGER\t%s\n' "$(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null)"
 printf 'ARCNIX_END\n'
 "#;
 
@@ -229,6 +257,8 @@ pub enum Schedule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub line: usize,
+    /// Paused by Arcnix: the line starts with [`DISABLED`], so cron skips it.
+    pub disabled: bool,
     pub schedule: Schedule,
     /// The user it runs as, for system crontabs.
     pub user: String,
@@ -287,6 +317,8 @@ pub struct Stamp {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Run {
+    /// The user the service runs as; empty for root or a user unit.
+    pub user: String,
     pub result: String,
     pub status: Option<i32>,
     pub exited: Option<Stamp>,
@@ -312,6 +344,27 @@ pub struct Timer {
     pub enabled: String,
     pub persistent: bool,
     pub run: Option<Run>,
+    /// The unit file systemd loaded the timer from.
+    pub path: String,
+}
+
+impl Timer {
+    /// The name of a timer Arcnix created, `arcnix-schedule-<name>.timer`
+    /// loaded from `/etc/systemd/system` or the account's
+    /// `~/.config/systemd/user`. Only these may be changed. A transient or
+    /// distribution unit with a similar name is not one.
+    pub fn arcnix_name(&self) -> Option<&str> {
+        let name = self.id.strip_prefix(ARCNIX_TIMER)?.strip_suffix(".timer")?;
+        crate::schedule_changes::validate_name(name).ok()?;
+        let expected = if self.user {
+            self.path
+                .strip_suffix(&format!("/.config/systemd/user/{}", self.id))
+                .is_some_and(|home| home.starts_with('/'))
+        } else {
+            self.path == format!("/etc/systemd/system/{}", self.id)
+        };
+        expected.then_some(name)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -336,6 +389,24 @@ impl Clock {
     }
 }
 
+/// The account's crontab exactly as `crontab -l` printed it, when Arcnix
+/// can edit it: read whole, valid UTF-8, and matching the server's digest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnCrontab {
+    /// Empty when the account has no crontab.
+    pub text: String,
+    /// SHA-256 of `text`, in hex; a save goes through only while
+    /// `crontab -l` still has this digest.
+    pub digest: String,
+}
+
+pub fn digest(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reading {
     pub clock: Clock,
@@ -353,6 +424,11 @@ pub struct Reading {
     pub timers: Vec<Timer>,
     /// The user manager didn't answer, so user timers aren't listed.
     pub user_timers_unavailable: bool,
+    /// The account's crontab, when it can be edited.
+    pub own: Option<OwnCrontab>,
+    /// Whether the account's user manager keeps running after logout
+    /// (`loginctl enable-linger`); `None` when loginctl didn't say.
+    pub linger: Option<bool>,
 }
 
 impl Reading {
@@ -481,22 +557,100 @@ fn words(text: &str, count: usize) -> Option<(Vec<&str>, &str)> {
     Some((out, rest))
 }
 
+/// A schedule as written in a crontab: five fields or a macro.
+pub fn parse_schedule(text: &str) -> Result<Schedule> {
+    let text = text.trim();
+    if text.starts_with('@') {
+        ensure!(
+            !text.contains(char::is_whitespace),
+            "A macro schedule is one word"
+        );
+        if text == "@reboot" {
+            return Ok(Schedule::Reboot);
+        }
+        // cron compares macro names exactly: `@Daily` is refused.
+        return macro_fields(text)
+            .map(Schedule::Fields)
+            .ok_or_else(|| anyhow::anyhow!("Unknown schedule {text}"));
+    }
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    Ok(Schedule::Fields(fields(&parts)?))
+}
+
+/// One job line, or why it isn't one.
+fn parse_job(
+    line: &str,
+    number: usize,
+    source: Source,
+    zone: &str,
+) -> std::result::Result<Job, String> {
+    let user_field = usize::from(source.has_user());
+    let (schedule, rest) = if line.starts_with('@') {
+        let Some((head, rest)) = words(line, 1 + user_field).or_else(|| {
+            // A macro with nothing after it.
+            (user_field == 0 && !line.contains(char::is_whitespace)).then_some((vec![line], ""))
+        }) else {
+            return Err("Missing command".into());
+        };
+        let schedule = if head[0] == "@reboot" {
+            Schedule::Reboot
+        } else if let Some(fields) = macro_fields(head[0]) {
+            Schedule::Fields(fields)
+        } else {
+            return Err(format!("Unknown schedule {}", head[0]));
+        };
+        (schedule, (head.get(1).copied().unwrap_or_default(), rest))
+    } else {
+        let Some((head, rest)) = words(line, 5 + user_field) else {
+            return Err("A job has five schedule fields and a command".into());
+        };
+        let fields = fields(&head[..5]).map_err(|error| format!("{error:#}"))?;
+        (
+            Schedule::Fields(fields),
+            (head.get(5).copied().unwrap_or_default(), rest),
+        )
+    };
+    let (user, command) = rest;
+    if command.is_empty() {
+        return Err("Missing command".into());
+    }
+    Ok(Job {
+        line: number,
+        disabled: false,
+        schedule,
+        user: user.to_owned(),
+        command: command.to_owned(),
+        zone: zone.to_owned(),
+    })
+}
+
 /// Reads a crontab. System crontabs (`/etc/crontab`, `/etc/cron.d`) have a
-/// user field after the schedule.
+/// user field after the schedule. In a user's crontab (the account's own, or
+/// another user's read through sudo, which that user may have edited with
+/// Arcnix), a job Arcnix paused (a line starting with [`DISABLED`]) is listed
+/// as disabled. Other comments, and the marker in `/etc/crontab` and
+/// `/etc/cron.d`, which Arcnix never edits, are skipped.
 pub fn parse_crontab(text: &str, source: Source, implementation: Implementation) -> Vec<Line> {
     let mut out = Vec::new();
     let mut zone = String::new();
     for (index, raw) in text.lines().enumerate() {
         let number = index + 1;
+        if let Some(paused) = raw
+            .strip_prefix(DISABLED)
+            .filter(|_| matches!(source, Source::Own | Source::Spool))
+        {
+            if let Ok(job) = parse_job(paused.trim(), number, source, &zone) {
+                out.push(Line::Job(Job {
+                    disabled: true,
+                    ..job
+                }));
+            }
+            continue;
+        }
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let unparsed = |reason: &str| Line::Unparsed {
-            line: number,
-            text: raw.to_owned(),
-            reason: reason.to_owned(),
-        };
         // `NAME = value`, before a schedule could be read from it.
         if let Some((name, value)) = line.split_once('=') {
             let name = name.trim();
@@ -516,52 +670,14 @@ pub fn parse_crontab(text: &str, source: Source, implementation: Implementation)
                 continue;
             }
         }
-        let user_field = usize::from(source.has_user());
-        let (schedule, rest) = if line.starts_with('@') {
-            let Some((head, rest)) = words(line, 1 + user_field).or_else(|| {
-                // A macro with nothing after it.
-                (user_field == 0 && !line.contains(char::is_whitespace)).then_some((vec![line], ""))
-            }) else {
-                out.push(unparsed("Missing command"));
-                continue;
-            };
-            let schedule = if head[0] == "@reboot" {
-                Schedule::Reboot
-            } else if let Some(fields) = macro_fields(&head[0].to_ascii_lowercase()) {
-                Schedule::Fields(fields)
-            } else {
-                out.push(unparsed(&format!("Unknown schedule {}", head[0])));
-                continue;
-            };
-            (schedule, (head.get(1).copied().unwrap_or_default(), rest))
-        } else {
-            let Some((head, rest)) = words(line, 5 + user_field) else {
-                out.push(unparsed("A job has five schedule fields and a command"));
-                continue;
-            };
-            match fields(&head[..5]) {
-                Ok(fields) => (
-                    Schedule::Fields(fields),
-                    (head.get(5).copied().unwrap_or_default(), rest),
-                ),
-                Err(error) => {
-                    out.push(unparsed(&format!("{error:#}")));
-                    continue;
-                }
-            }
-        };
-        let (user, command) = rest;
-        if command.is_empty() {
-            out.push(unparsed("Missing command"));
-            continue;
-        }
-        out.push(Line::Job(Job {
-            line: number,
-            schedule,
-            user: user.to_owned(),
-            command: command.to_owned(),
-            zone: zone.clone(),
-        }));
+        out.push(match parse_job(line, number, source, &zone) {
+            Ok(job) => Line::Job(job),
+            Err(reason) => Line::Unparsed {
+                line: number,
+                text: raw.to_owned(),
+                reason,
+            },
+        });
     }
     out
 }
@@ -760,13 +876,17 @@ fn parse_local(text: &str) -> Option<PrimitiveDateTime> {
     ))
 }
 
-fn decode(line: Option<&str>) -> Result<Option<String>> {
+fn decode_bytes(line: Option<&str>) -> Result<Option<Vec<u8>>> {
     let Some(line) = line else {
         return Ok(None);
     };
     let bytes = STANDARD.decode(line.trim())?;
     ensure!(bytes.len() <= FILE_LIMIT + 1, "File too large");
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    Ok(Some(bytes))
+}
+
+fn decode(line: Option<&str>) -> Result<Option<String>> {
+    Ok(decode_bytes(line)?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Debian cron reads /etc/cron.d files only with run-parts style names.
@@ -864,6 +984,9 @@ pub fn parse(output: &str) -> Result<Reading> {
     );
     let mut reading = Reading::default();
     let mut files: Vec<(String, String, String, Option<String>)> = Vec::new();
+    // The account's crontab byte for byte, and the server's digest of it.
+    let mut own_exact: Option<String> = None;
+    let mut own_digest: Option<String> = None;
     let mut stamps = BTreeMap::new();
     let mut deadlines = BTreeMap::new();
     // (user scope, timers block, services block)
@@ -922,10 +1045,28 @@ pub fn parse(output: &str) -> Result<Reading> {
                 reading.cron_state = (*state).to_owned();
             }
             ["ARCNIX_ANACRON", present] => reading.anacron = *present == "1",
+            ["ARCNIX_OWN_DIGEST", value] => own_digest = Some((*value).to_owned()),
+            ["ARCNIX_LINGER", value] => {
+                reading.linger = match *value {
+                    "yes" => Some(true),
+                    "no" => Some(false),
+                    _ => None,
+                }
+            }
             ["ARCNIX_FILE", kind, path, status] => {
                 let text = if *status == "ok" {
-                    decode(lines.next())?
+                    let bytes = decode_bytes(lines.next())?;
+                    if *kind == "user" {
+                        own_exact = bytes
+                            .clone()
+                            .filter(|b| b.len() <= FILE_LIMIT)
+                            .and_then(|b| String::from_utf8(b).ok());
+                    }
+                    bytes.map(|b| String::from_utf8_lossy(&b).into_owned())
                 } else {
+                    if *kind == "user" && *status == "missing" {
+                        own_exact = Some(String::new());
+                    }
                     None
                 };
                 ensure!(files.len() < 1000, "Too many crontab files");
@@ -969,6 +1110,10 @@ pub fn parse(output: &str) -> Result<Reading> {
         }
     }
     ensure!(ended, "Incomplete schedule response");
+    reading.own = own_exact.and_then(|text| {
+        let digest = digest(&text);
+        (own_digest.as_deref() == Some(digest.as_str())).then_some(OwnCrontab { text, digest })
+    });
     for (kind, path, status, text) in files {
         let source = match kind.as_str() {
             "user" => Source::Own,
@@ -1007,6 +1152,7 @@ pub fn parse(output: &str) -> Result<Reading> {
                 Some((
                     u.get("Id")?.clone(),
                     Run {
+                        user: u.get("User").cloned().unwrap_or_default(),
                         result: u.get("Result").cloned().unwrap_or_default(),
                         status: u.get("ExecMainStatus").and_then(|s| s.parse().ok()),
                         exited: stamp(u.get("ExecMainExitTimestamp"), &stamps),
@@ -1042,6 +1188,7 @@ pub fn parse(output: &str) -> Result<Reading> {
                 active: u.get("ActiveState").cloned().unwrap_or_default(),
                 enabled: u.get("UnitFileState").cloned().unwrap_or_default(),
                 persistent: u.get("Persistent").is_some_and(|p| p == "yes"),
+                path: u.get("FragmentPath").cloned().unwrap_or_default(),
             });
         }
     }
@@ -1133,6 +1280,31 @@ pub fn parse_spool(output: &str, implementation: Implementation, own: &str) -> R
     })
 }
 
+/// The SSH account, and whether it can reach root.
+pub(crate) struct Account {
+    pub root: bool,
+    pub name: String,
+    pub sudo: bool,
+}
+
+impl Account {
+    pub(crate) fn probe(session: &RemoteSession) -> Result<Self> {
+        let probe = session.exec(
+            "# arcnix:schedule:probe\nprintf '%s\\t%s\\t' \"$(id -u)\" \"$(id -un)\"\nif command -v sudo >/dev/null 2>&1; then printf 1; else printf 0; fi",
+        )?;
+        ensure!(probe.exit_code == 0, "Cannot inspect the server account");
+        let parts: Vec<&str> = probe.stdout.trim().split('\t').collect();
+        let [uid, name, sudo] = parts.as_slice() else {
+            anyhow::bail!("Cannot inspect the server account");
+        };
+        Ok(Self {
+            root: *uid == "0",
+            name: (*name).to_owned(),
+            sudo: *sudo == "1",
+        })
+    }
+}
+
 /// Reads other users' crontabs through sudo (or as root).
 pub fn read_spool(
     session: &RemoteSession,
@@ -1140,16 +1312,9 @@ pub fn read_spool(
     implementation: Implementation,
     cancel: &AtomicBool,
 ) -> Result<Spool> {
-    let probe = session.exec(
-        "# arcnix:schedule:probe\nprintf '%s\\t%s\\t' \"$(id -u)\" \"$(id -un)\"\nif command -v sudo >/dev/null 2>&1; then printf 1; else printf 0; fi",
-    )?;
-    ensure!(probe.exit_code == 0, "Cannot inspect the server account");
-    let parts: Vec<&str> = probe.stdout.trim().split('\t').collect();
-    let [uid, own, sudo_present] = parts.as_slice() else {
-        anyhow::bail!("Cannot inspect the server account");
-    };
-    let root = *uid == "0";
-    if !root && *sudo_present != "1" {
+    let account = Account::probe(session)?;
+    let (root, own) = (account.root, account.name.as_str());
+    if !root && !account.sudo {
         return Ok(Spool {
             access: Access::Unavailable(
                 "Other users' crontabs need root. This account isn't root and the server has no sudo.".into(),
@@ -1507,6 +1672,45 @@ ARCNIX_END
         assert_eq!(fstrim.next.as_ref().unwrap().epoch, Some(1_796_256_000));
         assert!(fstrim.last.is_none() && fstrim.run.is_none());
         assert!(parse("ARCNIX_SCHEDULE_V1\nARCNIX_NOW\t1\t2\t3\n").is_err());
+    }
+
+    #[test]
+    fn offers_the_own_crontab_for_editing_only_when_exact() {
+        let text = "MAILTO=me\n# arcnix-disabled: 0 3 * * * /bin/backup\n\n";
+        let output = |digest: &str| {
+            format!(
+                "ARCNIX_SCHEDULE_V1\nARCNIX_USER\tdeploy\t1000\nARCNIX_CRON\tdebian\tactive\nARCNIX_FILE\tuser\tcrontab -l\tok\n{}\nARCNIX_OWN_DIGEST\t{digest}\nARCNIX_TIMERS\tsystem\nId=arcnix-schedule-nightly.timer\nUnit=arcnix-schedule-nightly.service\nFragmentPath=/etc/systemd/system/arcnix-schedule-nightly.timer\n\nId=arcnix-schedule-ci.timer\nFragmentPath=/run/systemd/transient/arcnix-schedule-ci.timer\nARCNIX_SERVICES\tsystem\nId=arcnix-schedule-nightly.service\nUser=deploy\nARCNIX_END_UNITS\nARCNIX_TIMERS\tuser\nId=arcnix-schedule-mine.timer\nFragmentPath=/home/deploy/.config/systemd/user/arcnix-schedule-mine.timer\nARCNIX_SERVICES\tuser\nARCNIX_END_UNITS\nARCNIX_LINGER\tno\nARCNIX_END\n",
+                STANDARD.encode(text)
+            )
+        };
+        let reading = parse(&output(&digest(text))).unwrap();
+        let own = reading.own.as_ref().unwrap();
+        assert_eq!(own.text, text);
+        assert_eq!(reading.linger, Some(false));
+        let lines = &reading.crontabs[0].lines;
+        assert!(
+            matches!(&lines[1], Line::Job(j) if j.disabled && j.line == 2 && j.command == "/bin/backup")
+        );
+        // Sorted by name when nothing is scheduled; the transient one isn't Arcnix's.
+        let names: Vec<Option<&str>> = reading.timers.iter().map(Timer::arcnix_name).collect();
+        assert_eq!(names, [None, Some("mine"), Some("nightly")]);
+        assert_eq!(reading.timers[2].run.as_ref().unwrap().user, "deploy");
+        // It counts in other users' crontabs, but not in system files.
+        assert!(
+            parse_crontab(text, Source::Spool, Implementation::Debian)
+                .iter()
+                .any(|l| matches!(l, Line::Job(j) if j.disabled))
+        );
+        assert!(
+            parse_crontab(text, Source::CronD, Implementation::Debian)
+                .iter()
+                .all(|l| !matches!(l, Line::Job(_)))
+        );
+        // A digest that doesn't match the text read means it can't be edited.
+        assert!(parse(&output(&digest("other"))).unwrap().own.is_none());
+        // No crontab yet: an empty one can be edited.
+        let missing = "ARCNIX_SCHEDULE_V1\nARCNIX_FILE\tuser\tcrontab -l\tmissing\nARCNIX_OWN_DIGEST\te3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nARCNIX_END\n";
+        assert_eq!(parse(missing).unwrap().own.unwrap().text, "");
     }
 
     #[test]

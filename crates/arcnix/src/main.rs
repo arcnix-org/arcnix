@@ -91,6 +91,7 @@ enum Dialog {
     RedisNewKey,
     RedisDeleteKey,
     Fail2banChange,
+    ScheduleChange,
     CaddySite,
     FirewallChange,
     TerminalRename {
@@ -812,6 +813,7 @@ impl Ui {
                 s.docker.login.clear_password();
             }
             fail2ban_ui::dismiss(s);
+            schedule_ui::dismiss(s);
             firewall_ui::dismiss(s);
             if s.background {
                 s.dialog = None;
@@ -1108,7 +1110,7 @@ impl Ui {
                     s.office_viewports.clear();
                     desktop_file_picker::dismiss(s);
                     file_elevation::reset(s);
-                    if matches!(s.dialog, Some(Dialog::DesktopTimeZone | Dialog::DesktopIcons | Dialog::DockShortcuts | Dialog::Launcher | Dialog::SystemPower(..) | Dialog::ConfirmOfficeSave(_) | Dialog::RedisNewKey | Dialog::RedisDeleteKey | Dialog::Fail2banChange | Dialog::FirewallChange | Dialog::CaddySite)) {
+                    if matches!(s.dialog, Some(Dialog::DesktopTimeZone | Dialog::DesktopIcons | Dialog::DockShortcuts | Dialog::Launcher | Dialog::SystemPower(..) | Dialog::ConfirmOfficeSave(_) | Dialog::RedisNewKey | Dialog::RedisDeleteKey | Dialog::Fail2banChange | Dialog::ScheduleChange | Dialog::FirewallChange | Dialog::CaddySite)) {
                         s.dialog = None;
                     }
                 });
@@ -1365,6 +1367,7 @@ impl Ui {
                         | Dialog::RedisNewKey
                         | Dialog::RedisDeleteKey
                         | Dialog::Fail2banChange
+                        | Dialog::ScheduleChange
                         | Dialog::CaddySite
                         | Dialog::FirewallChange
                 )
@@ -1854,6 +1857,9 @@ fn show_dialog(s: &mut State, dialog: Dialog) {
     if dialog != Dialog::Fail2banChange {
         fail2ban_ui::dismiss(s);
     }
+    if dialog != Dialog::ScheduleChange {
+        schedule_ui::dismiss(s);
+    }
     if dialog != Dialog::FirewallChange {
         firewall_ui::dismiss(s);
     }
@@ -2041,6 +2047,7 @@ fn modal_with_header(
                             | Dialog::RedisNewKey
                             | Dialog::RedisDeleteKey
                             | Dialog::Fail2banChange
+                            | Dialog::ScheduleChange
                             | Dialog::CaddySite
                             | Dialog::FirewallChange
                     )
@@ -2375,6 +2382,7 @@ fn app(ui: Ui) -> impl Widget {
                     fragment(nginx_ui::dialogs(ui.clone())),
                     fragment(redis_ui::dialogs(ui.clone())),
                     fragment(fail2ban_ui::dialogs(ui.clone())),
+                    fragment(schedule_ui::dialogs(ui.clone())),
                     fragment(caddy_ui::dialogs(ui.clone())),
                     fragment(firewall_ui::dialogs(ui.clone())),
                     terminal_menu::dialogs(ui.clone()),
