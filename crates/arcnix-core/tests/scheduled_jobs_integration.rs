@@ -2,10 +2,12 @@
 //! installs cron, gives the runner account a crontab, gives `nobody` one
 //! through sudo, and has systemd timers of its own. With
 //! `ARCNIX_TEST_RHEL_IMAGE` set, it also reads a RHEL-family layout (cronie)
-//! in a container of that image.
+//! in a container of that image. The edit tests change the runner's crontab
+//! and create real system and user timers, and put everything back.
 use std::process::Command;
 
 use anyhow::{Result, ensure};
+use arcnix_core::schedule_changes::{self, CrontabEdit, Definition, Scope, TimerAction};
 use arcnix_core::scheduled_jobs::{self, Implementation, Line, Schedule, Source};
 
 fn sh(script: &str) -> Result<String> {
@@ -174,5 +176,291 @@ fn reads_a_rhel_family_layout() -> Result<()> {
         "{:?}",
         reading.anacrontab
     );
+    Ok(())
+}
+
+/// Runs a schedule change script as root, as the Scheduled jobs app does
+/// through sudo.
+fn sudo_sh(script: &str) -> Result<String> {
+    let output = Command::new("sudo")
+        .args(["-n", "sh", "-c", script])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn read() -> Result<scheduled_jobs::Reading> {
+    scheduled_jobs::parse(&sh(&scheduled_jobs::read_command())?)
+}
+
+fn save(base: &scheduled_jobs::OwnCrontab, edit: CrontabEdit) -> Result<String> {
+    let text = schedule_changes::apply(&base.text, &edit, Implementation::Debian)?;
+    let output = sh(&schedule_changes::crontab_command(&base.digest, &text)?)?;
+    schedule_changes::crontab_result(&output, &text)?;
+    Ok(text)
+}
+
+fn own_job(reading: &scheduled_jobs::Reading, marker: &str) -> Option<scheduled_jobs::Job> {
+    reading
+        .crontabs
+        .iter()
+        .find(|c| c.source == Source::Own)?
+        .lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Job(job) if job.command.contains(marker) => Some(job.clone()),
+            _ => None,
+        })
+}
+
+#[test]
+#[ignore = "requires the Linux CI runner's cron and the account's crontab"]
+fn edits_the_own_crontab_line_by_line() -> Result<()> {
+    let reading = read()?;
+    let original = reading
+        .own
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("own crontab not editable: {:?}", reading.crontabs))?;
+    ensure!(!original.text.is_empty(), "the CI crontab is missing");
+
+    let added = save(
+        &original,
+        CrontabEdit::Add {
+            schedule: "15 4 * * 1-5".into(),
+            command: "/bin/true arcnix-edit".into(),
+        },
+    )?;
+    ensure!(
+        added.starts_with(&original.text)
+            && added.ends_with("15 4 * * 1-5 /bin/true arcnix-edit\n"),
+        "{added:?}"
+    );
+    let reading = read()?;
+    let own = reading
+        .own
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("not editable"))?;
+    ensure!(own.text == added, "crontab -l shows {:?}", own.text);
+    let job =
+        own_job(&reading, "arcnix-edit").ok_or_else(|| anyhow::anyhow!("added job missing"))?;
+
+    // A change made elsewhere after reading is refused, and nothing is saved.
+    sh("crontab -l | { cat; printf '%s\\n' '# changed elsewhere'; } | crontab -")?;
+    let stale = save(&own, CrontabEdit::Delete { line: job.line }).unwrap_err();
+    ensure!(
+        format!("{stale:#}").contains("changed on the server"),
+        "{stale:#}"
+    );
+    let reading = read()?;
+    let own = reading
+        .own
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("not editable"))?;
+    ensure!(
+        own.text == format!("{added}# changed elsewhere\n"),
+        "{:?}",
+        own.text
+    );
+    let job = own_job(&reading, "arcnix-edit").ok_or_else(|| anyhow::anyhow!("job missing"))?;
+
+    let paused = save(&own, CrontabEdit::Disable { line: job.line })?;
+    let reading = read()?;
+    let job =
+        own_job(&reading, "arcnix-edit").ok_or_else(|| anyhow::anyhow!("paused job missing"))?;
+    ensure!(job.disabled, "{job:?}");
+    let own = reading
+        .own
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("not editable"))?;
+    ensure!(own.text == paused, "{:?}", own.text);
+    save(&own, CrontabEdit::Enable { line: job.line })?;
+
+    let reading = read()?;
+    let own = reading
+        .own
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("not editable"))?;
+    let job = own_job(&reading, "arcnix-edit").ok_or_else(|| anyhow::anyhow!("job missing"))?;
+    ensure!(!job.disabled && own.text == format!("{added}# changed elsewhere\n"));
+    let without = save(&own, CrontabEdit::Delete { line: job.line })?;
+    ensure!(
+        without == format!("{}# changed elsewhere\n", original.text),
+        "{without:?}"
+    );
+    // Put the CI crontab back as it was.
+    let own = read()?.own.ok_or_else(|| anyhow::anyhow!("not editable"))?;
+    let restored = schedule_changes::crontab_command(&own.digest, &original.text)?;
+    schedule_changes::crontab_result(&sh(&restored)?, &original.text)?;
+    Ok(())
+}
+
+fn arcnix_timer<'a>(
+    reading: &'a scheduled_jobs::Reading,
+    name: &str,
+    user: bool,
+) -> Option<&'a scheduled_jobs::Timer> {
+    reading
+        .timers
+        .iter()
+        .find(|t| t.user == user && t.arcnix_name() == Some(name))
+}
+
+fn wait_for(path: &str) -> Result<String> {
+    for _ in 0..40 {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return Ok(text);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    anyhow::bail!("{path} never appeared")
+}
+
+#[test]
+#[ignore = "requires systemd, runuser and passwordless sudo on the Linux CI runner"]
+fn creates_runs_and_removes_arcnix_timers() -> Result<()> {
+    let user = sh("id -un")?.trim().to_owned();
+    let home = std::env::var("HOME")?;
+    let marker = format!("{home}/.arcnix-ci-system-ran");
+    let _ = std::fs::remove_file(&marker);
+    let definition = Definition {
+        name: "ci-edit".into(),
+        description: "Arcnix CI 100%".into(),
+        scope: Scope::System,
+        user: user.clone(),
+        calendar: "*-*-* 04:00".into(),
+        persistent: true,
+        delay_seconds: 60,
+        script: format!("echo \"$(id -un)\" > {marker}"),
+    };
+    schedule_changes::timer_result(&sudo_sh(&definition.command()?)?)?;
+    // The same name again is refused.
+    let again = schedule_changes::timer_result(&sudo_sh(&definition.command()?)?).unwrap_err();
+    ensure!(format!("{again}").contains("already exists"), "{again}");
+
+    sudo_sh(
+        "systemd-analyze verify /etc/systemd/system/arcnix-schedule-ci-edit.timer /etc/systemd/system/arcnix-schedule-ci-edit.service",
+    )?;
+    let script = format!("{home}/.arcnix/schedules/system/ci-edit/run.sh");
+    let mode = sh(&format!("stat -c '%a %U' {script}"))?;
+    ensure!(mode.trim() == format!("700 {user}"), "{mode}");
+
+    let reading = read()?;
+    let timer = arcnix_timer(&reading, "ci-edit", false)
+        .ok_or_else(|| anyhow::anyhow!("created timer not listed: {:?}", reading.timers))?;
+    ensure!(timer.enabled == "enabled" && timer.persistent, "{timer:?}");
+    ensure!(timer.description == "Arcnix CI 100%", "{timer:?}");
+    ensure!(
+        timer
+            .next
+            .as_ref()
+            .and_then(|n| n.epoch)
+            .is_some_and(|e| e > reading.clock.epoch),
+        "{timer:?}"
+    );
+    ensure!(
+        timer.run.as_ref().is_some_and(|r| r.user == user),
+        "{timer:?}"
+    );
+    // The CI step's transient arcnix-schedule-ci is not Arcnix's to change.
+    ensure!(
+        reading
+            .timers
+            .iter()
+            .any(|t| t.id == "arcnix-schedule-ci.timer" && t.arcnix_name().is_none()),
+        "transient timer taken for Arcnix's"
+    );
+    let foreign = schedule_changes::timer_result(&sudo_sh(&schedule_changes::timer_command(
+        Scope::System,
+        "ci",
+        TimerAction::Delete,
+    )?)?)
+    .unwrap_err();
+    ensure!(
+        format!("{foreign}").contains("not created by Arcnix"),
+        "{foreign}"
+    );
+
+    let act = |action| -> Result<()> {
+        schedule_changes::timer_result(&sudo_sh(&schedule_changes::timer_command(
+            Scope::System,
+            "ci-edit",
+            action,
+        )?)?)
+    };
+    act(TimerAction::Run)?;
+    ensure!(wait_for(&marker)?.trim() == user, "ran as someone else");
+    act(TimerAction::Disable)?;
+    ensure!(
+        arcnix_timer(&read()?, "ci-edit", false).is_some_and(|t| t.enabled == "disabled"),
+        "still enabled"
+    );
+    act(TimerAction::Enable)?;
+    ensure!(
+        arcnix_timer(&read()?, "ci-edit", false).is_some_and(|t| t.enabled == "enabled"),
+        "not enabled again"
+    );
+    act(TimerAction::Delete)?;
+    ensure!(
+        arcnix_timer(&read()?, "ci-edit", false).is_none(),
+        "deleted timer still listed"
+    );
+    ensure!(
+        !std::path::Path::new("/etc/systemd/system/arcnix-schedule-ci-edit.timer").exists()
+            && !std::path::Path::new(&script).exists(),
+        "files left behind"
+    );
+    let _ = std::fs::remove_file(&marker);
+
+    // A schedule systemd can't read is refused before anything is written.
+    let bad = Definition {
+        calendar: "every other blue moon".into(),
+        ..definition.clone()
+    };
+    let refused = schedule_changes::timer_result(&sudo_sh(&bad.command()?)?).unwrap_err();
+    ensure!(format!("{refused}").contains("did not accept"), "{refused}");
+    ensure!(
+        !std::path::Path::new(&script).exists(),
+        "script written for a refused timer"
+    );
+
+    // User timers, when the CI step started the account's user manager.
+    if std::env::var("ARCNIX_TEST_USER_TIMERS").is_ok() {
+        let marker = format!("{home}/.arcnix-ci-user-ran");
+        let _ = std::fs::remove_file(&marker);
+        let mine = Definition {
+            scope: Scope::User,
+            user: String::new(),
+            name: "ci-user".into(),
+            script: format!("echo user > {marker}"),
+            ..definition
+        };
+        schedule_changes::timer_result(&sh(&mine.command()?)?)?;
+        let reading = read()?;
+        ensure!(
+            arcnix_timer(&reading, "ci-user", true).is_some_and(|t| t.enabled == "enabled"),
+            "user timer not listed: {:?}",
+            reading.timers
+        );
+        let act = |action| -> Result<()> {
+            schedule_changes::timer_result(&sh(&schedule_changes::timer_command(
+                Scope::User,
+                "ci-user",
+                action,
+            )?)?)
+        };
+        act(TimerAction::Run)?;
+        ensure!(wait_for(&marker)?.trim() == "user");
+        act(TimerAction::Delete)?;
+        ensure!(
+            arcnix_timer(&read()?, "ci-user", true).is_none(),
+            "user timer left"
+        );
+        let _ = std::fs::remove_file(&marker);
+        println!("user timers checked");
+    }
     Ok(())
 }

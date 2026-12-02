@@ -147,7 +147,7 @@ jobs:
             echo "The firewall SSH checks were skipped" >&2
             exit 1
           fi
-      - name: Test the scheduled jobs reader against real cron and timers
+      - name: Test the scheduled jobs reader and editor against real cron and timers
         run: |
           set -o pipefail
           sudo apt-get install --yes --no-install-recommends cron
@@ -155,14 +155,22 @@ jobs:
           sudo systemd-run --unit=arcnix-schedule-ci --on-active=2h /usr/bin/true
           printf '*/7 * * * * /bin/true arcnix-ci\n' | crontab -
           printf '%s\n' 'CRON_TZ=Etc/UTC' '0 4 * * * /bin/true arcnix-nobody' | sudo crontab -u nobody -
+          # Start the account's user manager so user timers can be created.
+          sudo loginctl enable-linger "$USER"
+          for _ in $(seq 1 40); do [ -S "/run/user/$(id -u)/systemd/private" ] && break; sleep 0.25; done
           cleanup() {
             sudo systemctl stop arcnix-schedule-ci.timer || true
             crontab -r || true
             sudo crontab -u nobody -r || true
+            sudo loginctl disable-linger "$USER" || true
           }
           trap cleanup EXIT
-          ARCNIX_TEST_RHEL_IMAGE=rockylinux:9 cargo test --locked -p arcnix-core --test scheduled_jobs_integration -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/schedule.log"
-          grep -q 'test result: ok. 2 passed' "$RUNNER_TEMP/schedule.log"
+          ARCNIX_TEST_USER_TIMERS=1 ARCNIX_TEST_RHEL_IMAGE=rockylinux:9 cargo test --locked -p arcnix-core --test scheduled_jobs_integration -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/schedule.log"
+          grep -q 'test result: ok. 4 passed' "$RUNNER_TEMP/schedule.log"
+          if ! grep -q 'user timers checked' "$RUNNER_TEMP/schedule.log"; then
+            echo "The user timer checks were skipped" >&2
+            exit 1
+          fi
       - name: Test the Caddy reader and publisher against a real Caddy
         run: |
           set -o pipefail

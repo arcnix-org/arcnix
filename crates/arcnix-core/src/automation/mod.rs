@@ -2,6 +2,7 @@ pub mod administrator;
 pub mod native_tasks;
 pub mod operations;
 pub mod remote_tasks;
+pub mod schedule_changes;
 pub mod scheduled_jobs;
 pub mod script_bundles;
 pub mod script_favorites;
