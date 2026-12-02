@@ -877,14 +877,11 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
             .unwrap_or_default()
     });
     let active_id = id.clone();
-    let awaiting_submit = state.map(move |s| {
-        if s.scripts.active.as_ref() == Some(&active_id) && !s.scripts.submitted {
-            "Cancel"
-        } else {
-            "Close"
-        }
-        .to_owned()
-    });
+    let awaiting_submit =
+        move |s: &State| s.scripts.active.as_ref() == Some(&active_id) && !s.scripts.submitted;
+    let button_label = awaiting_submit.clone();
+    let button_label =
+        state.map(move |s| if button_label(s) { "Cancel" } else { "Close" }.to_owned());
     let submit_id = id.clone();
     let back_id = id.clone();
     let back = ui.clone();
@@ -1043,12 +1040,12 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
                 },
             ),
             when(
-                awaiting_submit.map(move |label| !updating_system || label == "Cancel"),
+                state.map(move |s| !updating_system || awaiting_submit(s)),
                 move || {
                     let close = close.clone();
                     sapid::button()
                         .class("button")
-                        .label(i18n::bind(awaiting_submit))
+                        .label(i18n::bind(button_label))
                         .on_press(move || close.close_dialog())
                 },
             ),
