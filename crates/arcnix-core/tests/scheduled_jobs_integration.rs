@@ -336,6 +336,15 @@ fn creates_runs_and_removes_arcnix_timers() -> Result<()> {
         delay_seconds: 60,
         script: format!("echo \"$(id -un)\" > {marker}"),
     };
+    let script_dir = std::path::Path::new(&home).join(".arcnix/schedules/system/ci-edit");
+    std::fs::create_dir_all(script_dir.parent().unwrap())?;
+    std::fs::create_dir(&script_dir)?;
+    let sentinel = script_dir.join("notes");
+    std::fs::write(&sentinel, b"keep")?;
+    ensure!(sudo_sh(&definition.command()?).is_err());
+    ensure!(std::fs::read(&sentinel)? == b"keep");
+    std::fs::remove_file(&sentinel)?;
+    std::fs::remove_dir(&script_dir)?;
     schedule_changes::timer_result(&sudo_sh(&definition.command()?)?)?;
     // The same name again is refused.
     let again = schedule_changes::timer_result(&sudo_sh(&definition.command()?)?).unwrap_err();
@@ -408,7 +417,11 @@ fn creates_runs_and_removes_arcnix_timers() -> Result<()> {
         arcnix_timer(&read()?, "ci-edit", false).is_some_and(|t| t.enabled == "enabled"),
         "not enabled again"
     );
+    std::fs::write(&sentinel, b"keep")?;
     act(TimerAction::Delete)?;
+    ensure!(std::fs::read(&sentinel)? == b"keep");
+    std::fs::remove_file(&sentinel)?;
+    std::fs::remove_dir(&script_dir)?;
     ensure!(
         arcnix_timer(&read()?, "ci-edit", false).is_none(),
         "deleted timer still listed"

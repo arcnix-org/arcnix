@@ -287,20 +287,29 @@ export LC_ALL=C
 cd /
 one_line() {{ head -n 4 | tr '\t\n' '  '; }}
 command -v sha256sum >/dev/null 2>&1 || {{ printf 'ARCNIX_CRONTAB\tunsupported\n'; exit 0; }}
-if errors=$(crontab -l 2>&1 >/dev/null); then
-  current=$(crontab -l 2>/dev/null | sha256sum | cut -d' ' -f1)
+# Serialize Arcnix writers for this account, including the final read-back.
+exec 9<"$HOME" || exit 1
+flock -x 9 || exit 1
+tmp=$(mktemp) || exit 1
+trap 'rm -f -- "$tmp"' EXIT
+if errors=$(crontab -l 2>&1 > "$tmp"); then
+  :
 elif printf '%s' "$errors" | grep -qi 'no crontab'; then
-  current=$(printf '' | sha256sum | cut -d' ' -f1)
+  : > "$tmp"
 else
   printf 'ARCNIX_CRONTAB\tunavailable\t%s\n' "$(printf '%s' "$errors" | one_line)"
   exit 0
 fi
+current=$(sha256sum < "$tmp") || exit 1
+current=${{current%% *}}
 if [ "$current" != {expected} ]; then printf 'ARCNIX_CRONTAB\tchanged\n'; exit 0; fi
 if ! errors=$(printf '%s' {encoded} | base64 -d | crontab - 2>&1); then
   printf 'ARCNIX_CRONTAB\trejected\t%s\n' "$(printf '%s' "$errors" | one_line)"
   exit 0
 fi
-printf 'ARCNIX_CRONTAB\tsaved\t%s\n' "$(crontab -l 2>/dev/null | sha256sum | cut -d' ' -f1)"
+crontab -l > "$tmp" || exit 1
+after=$(sha256sum < "$tmp") || exit 1
+printf 'ARCNIX_CRONTAB\tsaved\t%s\n' "${{after%% *}}"
 "#,
         expected = q(expected),
         encoded = q(&STANDARD.encode(text)),
@@ -516,11 +525,13 @@ case "$HOME" in /*) ;; *) echo "The user has no home folder." >&2; exit 1;; esac
 for d in "$HOME/.arcnix" "$HOME/.arcnix/schedules" "$HOME/.arcnix/schedules/{folder}" "$HOME/{dir}"; do
   if [ -L "$d" ]; then echo "$d is a symbolic link." >&2; exit 1; fi
 done
-mkdir -p "$HOME/{dir}"
-chmod 700 "$HOME/{dir}"
+mkdir -p "$HOME/.arcnix/schedules/{folder}"
+mkdir -m 700 -- "$HOME/{dir}"
+trap 'rm -f -- "$HOME/{dir}/run.sh.new"; rmdir -- "$HOME/{dir}"' EXIT
 printf '%s' {script} | base64 -d > "$HOME/{dir}/run.sh.new"
 chmod 700 "$HOME/{dir}/run.sh.new"
-mv -f "$HOME/{dir}/run.sh.new" "$HOME/{dir}/run.sh"
+mv -- "$HOME/{dir}/run.sh.new" "$HOME/{dir}/run.sh"
+trap - EXIT
 "#,
             script = q(&STANDARD.encode(self.script_file())),
         );
@@ -542,7 +553,7 @@ analyze() {{ systemd-analyze "$@"; }}
                     r#"runuser -u "$run_user" -- env HOME="$run_home" /bin/sh -c {}"#,
                     q(&write)
                 ),
-                format!(r#"runuser -u "$run_user" -- rm -rf -- "$run_home/{dir}""#),
+                format!(r#"runuser -u "$run_user" -- rm -f -- "$run_home/{dir}/run.sh" && runuser -u "$run_user" -- rmdir -- "$run_home/{dir}""#),
             ),
             Scope::User => (
                 r#"case "$HOME" in /*) ;; *) echo "The account has no home folder." >&2; exit 1;; esac
@@ -553,7 +564,7 @@ analyze() { systemd-analyze --user "$@"; }
 "#
                 .to_owned(),
                 format!("/bin/sh -c {}", q(&write)),
-                format!(r#"rm -rf -- "$HOME/{dir}""#),
+                format!(r#"rm -f -- "$HOME/{dir}/run.sh" && rmdir -- "$HOME/{dir}""#),
             ),
         };
         let command = format!(
@@ -566,6 +577,9 @@ command -v systemctl >/dev/null 2>&1 || {{ echo 'The server has no systemd.' >&2
 {setup}id=arcnix-schedule-{name}
 timer=$unit_dir/$id.timer
 service=$unit_dir/$id.service
+mkdir -p "$unit_dir"
+exec 9<"$unit_dir"
+flock -x 9
 for f in "$timer" "$service"; do
   if [ -e "$f" ] || [ -L "$f" ]; then printf 'ARCNIX_SCHEDULE\texists\n'; exit 0; fi
 done
@@ -597,9 +611,8 @@ if ! errors=$(analyze verify -- "$work/$id.timer" "$work/$id.service" 2>&1); the
     exit 0
   fi
 fi
-script_written=1
 {as_user}
-mkdir -p "$unit_dir"
+script_written=1
 for unit in "$id.timer" "$id.service"; do
   chmod 644 "$work/$unit"
   # Same file system as the unit folder, so the link is atomic and never
@@ -652,17 +665,20 @@ sc() { systemctl --user "$@"; }
 "#
         }
     };
+    // The operator may have added files alongside the script after creation.
     let remove_script = match scope {
         Scope::System => {
             r#"if [ -n "$run_home" ]; then
-  if [ "$run_user" = root ]; then
-    rm -rf -- "$run_home/.arcnix/schedules/system/$name"
-  else
-    runuser -u "$run_user" -- rm -rf -- "$run_home/.arcnix/schedules/system/$name" || true
-  fi
+  dir="$run_home/.arcnix/schedules/system/$name"
+  runuser -u "$run_user" -- rm -f -- "$dir/run.sh"
+  runuser -u "$run_user" -- rmdir -- "$dir" 2>/dev/null || true
 fi"#
         }
-        Scope::User => r#"rm -rf -- "$HOME/.arcnix/schedules/user/$name""#,
+        Scope::User => {
+            r#"dir="$HOME/.arcnix/schedules/user/$name"
+rm -f -- "$dir/run.sh"
+rmdir -- "$dir" 2>/dev/null || true"#
+        }
     };
     let act = match action {
         TimerAction::Enable => r#"sc enable --now -- "$id.timer""#.to_owned(),
@@ -684,7 +700,7 @@ sc reset-failed -- "$id.timer" "$id.service" >/dev/null 2>&1 || true"#,
 run_user=${run_user:-root}
 run_home=$(getent passwd "$run_user" | cut -d: -f6 || true)
 case "$run_home" in /*) ;; *) run_home=;; esac
-if [ -n "$run_home" ] && [ "$run_user" != root ] && ! command -v runuser >/dev/null 2>&1; then
+if [ -n "$run_home" ] && ! command -v runuser >/dev/null 2>&1; then
   echo 'The server has no runuser, so Arcnix cannot remove the script as its user.' >&2
   exit 1
 fi
@@ -703,6 +719,9 @@ cd /
 id=arcnix-schedule-$name
 timer=$unit_dir/$id.timer
 service=$unit_dir/$id.service
+[ -d "$unit_dir" ] || {{ printf 'ARCNIX_SCHEDULE\tforeign\n'; exit 0; }}
+exec 9<"$unit_dir"
+flock -x 9
 for f in "$timer" "$service"; do
   if [ ! -f "$f" ] || [ -L "$f" ] || [ "$(head -n 1 -- "$f")" != {mark} ]; then
     printf 'ARCNIX_SCHEDULE\tforeign\n'
