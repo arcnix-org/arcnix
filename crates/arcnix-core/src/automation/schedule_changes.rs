@@ -654,12 +654,13 @@ sc() { systemctl --user "$@"; }
     };
     let remove_script = match scope {
         Scope::System => {
-            r#"run_user=$(sed -n 's/^User=//p' "$service" | head -n 1)
-run_user=${run_user:-root}
-run_home=$(getent passwd "$run_user" | cut -d: -f6)
-case "$run_home" in
-  /*) runuser -u "$run_user" -- rm -rf -- "$run_home/.arcnix/schedules/system/$name" || true;;
-esac"#
+            r#"if [ -n "$run_home" ]; then
+  if [ "$run_user" = root ]; then
+    rm -rf -- "$run_home/.arcnix/schedules/system/$name"
+  else
+    runuser -u "$run_user" -- rm -rf -- "$run_home/.arcnix/schedules/system/$name" || true
+  fi
+fi"#
         }
         Scope::User => r#"rm -rf -- "$HOME/.arcnix/schedules/user/$name""#,
     };
@@ -675,9 +676,19 @@ sc stop -- "$id.service" || true
 rm -f -- "$timer" "$service"
 sc daemon-reload
 sc reset-failed -- "$id.timer" "$id.service" >/dev/null 2>&1 || true"#,
+            // runuser is needed only to remove another user's script; a
+            // timer of a deleted user loses only its units.
             precheck = match scope {
                 Scope::System => {
-                    "command -v runuser >/dev/null 2>&1 || { echo 'The server has no runuser, so Arcnix cannot remove the script as its user.' >&2; exit 1; }\n"
+                    r#"run_user=$(sed -n 's/^User=//p' "$service" | head -n 1)
+run_user=${run_user:-root}
+run_home=$(getent passwd "$run_user" | cut -d: -f6 || true)
+case "$run_home" in /*) ;; *) run_home=;; esac
+if [ -n "$run_home" ] && [ "$run_user" != root ] && ! command -v runuser >/dev/null 2>&1; then
+  echo 'The server has no runuser, so Arcnix cannot remove the script as its user.' >&2
+  exit 1
+fi
+"#
                 }
                 Scope::User => "",
             }

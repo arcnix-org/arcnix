@@ -625,15 +625,20 @@ fn parse_job(
 }
 
 /// Reads a crontab. System crontabs (`/etc/crontab`, `/etc/cron.d`) have a
-/// user field after the schedule. In the account's own crontab, a job Arcnix
-/// paused (a line starting with [`DISABLED`]) is listed as disabled; other
-/// comments, and the marker in files Arcnix doesn't edit, are skipped.
+/// user field after the schedule. In a user's crontab (the account's own, or
+/// another user's read through sudo, which that user may have edited with
+/// Arcnix), a job Arcnix paused (a line starting with [`DISABLED`]) is listed
+/// as disabled. Other comments, and the marker in `/etc/crontab` and
+/// `/etc/cron.d`, which Arcnix never edits, are skipped.
 pub fn parse_crontab(text: &str, source: Source, implementation: Implementation) -> Vec<Line> {
     let mut out = Vec::new();
     let mut zone = String::new();
     for (index, raw) in text.lines().enumerate() {
         let number = index + 1;
-        if let Some(paused) = raw.strip_prefix(DISABLED).filter(|_| source == Source::Own) {
+        if let Some(paused) = raw
+            .strip_prefix(DISABLED)
+            .filter(|_| matches!(source, Source::Own | Source::Spool))
+        {
             if let Ok(job) = parse_job(paused.trim(), number, source, &zone) {
                 out.push(Line::Job(Job {
                     disabled: true,
@@ -1690,7 +1695,12 @@ ARCNIX_END
         let names: Vec<Option<&str>> = reading.timers.iter().map(Timer::arcnix_name).collect();
         assert_eq!(names, [None, Some("mine"), Some("nightly")]);
         assert_eq!(reading.timers[2].run.as_ref().unwrap().user, "deploy");
-        // The marker means nothing in files Arcnix doesn't edit.
+        // It counts in other users' crontabs, but not in system files.
+        assert!(
+            parse_crontab(text, Source::Spool, Implementation::Debian)
+                .iter()
+                .any(|l| matches!(l, Line::Job(j) if j.disabled))
+        );
         assert!(
             parse_crontab(text, Source::CronD, Implementation::Debian)
                 .iter()

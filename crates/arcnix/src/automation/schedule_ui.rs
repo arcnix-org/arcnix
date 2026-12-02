@@ -741,21 +741,23 @@ pub(crate) fn event(
             s.schedule.change = None;
             match result {
                 Ok(Reply::ScheduleChanged(access, reading)) => {
-                    let reread = match reading {
+                    let read_error = match reading {
                         Ok(reading) => {
                             s.schedule.reading = Some(Rc::new(reading));
-                            false
+                            None
                         }
-                        Err(error) => {
-                            s.schedule.error = i18n::translate(&format!(
-                                "The change was made, but reading the schedule again failed: {error}"
-                            ));
-                            true
-                        }
+                        Err(error) => Some(error),
                     };
-                    let (reopen, _) = match access {
+                    // No refresh here: the read just failed, and a refresh
+                    // would block the password dialog until it ends.
+                    match access {
                         Access::Granted => {
                             s.schedule.info = sent.done;
+                            if let Some(error) = read_error {
+                                s.schedule.error = i18n::translate(&format!(
+                                    "The change was made, but reading the schedule again failed: {error}"
+                                ));
+                            }
                             (false, false)
                         }
                         Access::PasswordRequired { error } => {
@@ -773,12 +775,12 @@ pub(crate) fn event(
                             });
                             (true, false)
                         }
+                        // Nothing ran, so the old list still holds.
                         Access::Unavailable(message) => {
                             s.schedule.error = i18n::translate(&message);
                             (false, false)
                         }
-                    };
-                    (reopen, reread)
+                    }
                 }
                 // The crontab may have changed meanwhile: read it again.
                 Err(error) => {
@@ -797,7 +799,10 @@ pub(crate) fn event(
             ui.state.revise(|s| s.dialog_error = error);
         }
         if refresh {
+            // Reading again clears the error; keep the reason on screen.
+            let error = ui.state.with(|s| s.schedule.error.clone());
             ui.schedule_refresh();
+            ui.state.revise(|s| s.schedule.error = error);
         }
         return None;
     }
