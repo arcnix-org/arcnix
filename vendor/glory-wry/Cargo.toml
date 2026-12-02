@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "glory-wry"
-version = "0.9.1"
+version = "0.10.0"
 authors = ["Chris Young <chris@veco.id>"]
 build = false
 autolib = false
@@ -30,6 +30,8 @@ repository = "https://github.com/glory-rs/glory"
 css = ["glory-html/css"]
 default = []
 shell = [
+    "dep:glory-core",
+    "dep:glory-ui",
     "dep:wry",
     "dep:tao",
     "dep:url",
@@ -63,6 +65,14 @@ path = "tests/window.rs"
 harness = false
 required-features = ["shell"]
 
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies.glory-core]
+workspace = true
+optional = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies.glory-ui]
+workspace = true
+optional = true
+
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies.tao]
 workspace = true
 optional = true
@@ -75,16 +85,13 @@ optional = true
 workspace = true
 optional = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.glory-core]
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.base64]
 workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.glory-html]
 workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.glory-render]
-workspace = true
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.glory-ui]
 workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.serde]

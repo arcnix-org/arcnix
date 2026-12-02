@@ -403,7 +403,7 @@ fn credential_input(
     ))
 }
 
-fn access_options(state: Cage<State>, install: bool) -> impl Widget {
+pub(crate) fn access_options(state: Cage<State>, install: bool) -> impl Widget {
     each(state.map(|s| selected_profile(s).cloned().into_iter().collect::<Vec<_>>()))
         .key(|p| p.id.clone())
         .children(move |item| {
@@ -431,6 +431,9 @@ fn access_options(state: Cage<State>, install: bool) -> impl Widget {
                 }),
                 when(
                     state.map(|s| {
+                        if matches!(s.dialog, Some(Dialog::SystemUpdate(_))) {
+                            return system_update_ui::needs_sudo(s);
+                        }
                         s.software
                             .app_center
                             .inventory

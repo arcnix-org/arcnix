@@ -15,6 +15,7 @@ pub enum Action {
     Discover,
     Clock,
     DeviceInfo,
+    SystemUpdate,
     SystemPower(arcnix_core::host::PowerAction),
     ReadTimeZone,
     SetTimeZone(String),
@@ -130,6 +131,7 @@ pub enum Reply {
     Applications(server_apps::Applications),
     Clock(server_apps::ClockSample),
     DeviceInfo(arcnix_core::device_info::DeviceInfo),
+    SystemUpdate(arcnix_core::system_update::Snapshot),
     TimeZone(desktop_time_zone::TimeZones),
     FileLocations(Vec<arcnix_core::remote::FileLocation>),
     FileItem(arcnix_core::permissions::Metadata),
@@ -250,6 +252,7 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
         Action::DeviceInfo => {
             Reply::DeviceInfo(arcnix_core::device_info::DeviceInfo::read_remote(session)?)
         }
+        Action::SystemUpdate => Reply::SystemUpdate(arcnix_core::system_update::read(session)?),
         Action::ReadTimeZone => Reply::TimeZone(session.read_system_time_zone()?),
         Action::SetTimeZone(zone) => Reply::TimeZone(session.change_system_time_zone(&zone)?),
         Action::FileLocations => Reply::FileLocations(session.file_locations()?),

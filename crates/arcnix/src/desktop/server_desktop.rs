@@ -489,6 +489,7 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
                     | Dialog::FileAssociation { .. }
                     | Dialog::OpenWith { .. }
                     | Dialog::SoftwareAction(..)
+                    | Dialog::SystemUpdate(_)
                     | Dialog::DesktopTask(..)
                     | Dialog::ScriptRefresh(_, _, true)
                     | Dialog::ConfigureNetwork

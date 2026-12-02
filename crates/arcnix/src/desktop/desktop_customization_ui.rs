@@ -32,6 +32,7 @@ pub(crate) enum SettingsPage {
     Appearance,
     Region,
     DateTime,
+    SoftwareUpdate,
     Shortcuts,
     About,
 }
@@ -1368,7 +1369,7 @@ pub(crate) fn context_menu(ui: Ui) -> impl Widget {
     )
 }
 
-const SETTINGS_SECTIONS: [(SettingsPage, &str, Icon, &[&str]); 10] = [
+const SETTINGS_SECTIONS: [(SettingsPage, &str, Icon, &[&str]); 11] = [
     (
         SettingsPage::General,
         "General",
@@ -1471,6 +1472,12 @@ const SETTINGS_SECTIONS: [(SettingsPage, &str, Icon, &[&str]); 10] = [
         &["Key bindings"],
     ),
     (
+        SettingsPage::SoftwareUpdate,
+        "Software Update",
+        Icon::Download,
+        &["Package mirror", "Update installed packages"],
+    ),
+    (
         SettingsPage::About,
         "About",
         Icon::Info,
@@ -1499,6 +1506,7 @@ fn settings_sections(s: &State) -> Vec<(SettingsPage, &'static str, Icon)> {
             s.local_desktop.is_none()
                 || !matches!(page, SettingsPage::Network | SettingsPage::DefaultApps)
         })
+        .filter(|(page, ..)| *page != SettingsPage::SoftwareUpdate || system_update_ui::visible(s))
         .filter(|(_, label, _, terms)| {
             query.split_whitespace().all(|word| {
                 std::iter::once(label).chain(terms.iter()).any(|term| {
@@ -1620,6 +1628,9 @@ pub(crate) fn settings_tabs(ui: Ui) -> impl Widget {
                                 });
                                 network_ui::enter(&choose);
                                 device_info_ui::enter(&choose);
+                                if page == SettingsPage::SoftwareUpdate {
+                                    system_update_ui::refresh(&choose);
+                                }
                                 if page == SettingsPage::DateTime {
                                     choose.read_desktop_time_zone();
                                     choose.tick_desktop_clock();

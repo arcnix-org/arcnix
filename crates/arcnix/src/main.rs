@@ -63,6 +63,7 @@ enum Dialog {
         selected: Option<arcnix_core::file_associations::FileApp>,
     },
     SoftwareInstall,
+    SystemUpdate(arcnix_core::system_update::Operation),
     SoftwareAction(
         arcnix_core::software_install::Action,
         String,
@@ -857,7 +858,9 @@ impl Ui {
             }
             if matches!(
                 s.dialog,
-                Some(Dialog::SoftwareInstall | Dialog::SoftwareAction(..))
+                Some(
+                    Dialog::SoftwareInstall | Dialog::SoftwareAction(..) | Dialog::SystemUpdate(_)
+                )
             ) {
                 s.scripts.credentials.clear();
             }
@@ -2364,7 +2367,10 @@ fn app(ui: Ui) -> impl Widget {
                         file_open::settings_dialog(ui.clone()),
                         trash_ui::dialog(ui.clone()),
                     )),
-                    software_install_ui::dialogs(ui.clone()),
+                    fragment((
+                        software_install_ui::dialogs(ui.clone()),
+                        system_update_ui::dialog(ui.clone()),
+                    )),
                     fragment(docker_ui::dialogs(ui.clone())),
                     fragment(nginx_ui::dialogs(ui.clone())),
                     fragment(redis_ui::dialogs(ui.clone())),
