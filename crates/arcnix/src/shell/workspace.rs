@@ -1017,33 +1017,41 @@ pub(crate) fn transfer_progress_buttons(ui: Ui) -> impl Widget {
 pub(crate) fn transfer_progress_dialog(ui: Ui) -> impl Widget {
     fn details(ui: Ui, direction: TransferDirection) -> impl Widget {
         let state = ui.state;
-        when(
-            state.map(move |s| s.dialog == Some(Dialog::TransferProgress(direction))),
-            move || {
-                let actions = ui.clone();
-                modal(
-                    ui.clone(),
-                    direction_label(direction),
-                    queue(ui.clone(), Some(direction)),
-                    when(
-                        state.map(move |s| {
-                            s.transfer_conflict
-                                .as_ref()
-                                .is_some_and(|pending| pending.info.direction == direction)
-                        }),
-                        move || {
-                            let conflict = actions.clone();
-                            let close = actions.clone();
-                            fragment((
-                                btn("处理文件冲突", move || conflict.close_dialog())
-                                    .class("button primary"),
-                                btn("关闭", move || close.close_dialog()),
-                            ))
-                        },
-                    ),
-                )
-            },
-        )
+        each(state.map(move |s| {
+            s.selected
+                .iter()
+                .filter(|_| {
+                    s.navigation == navigation::Page::Servers
+                        && s.dialog == Some(Dialog::TransferProgress(direction))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        }))
+        .key(Clone::clone)
+        .children(move |_| {
+            let actions = ui.clone();
+            modal(
+                ui.clone(),
+                direction_label(direction),
+                queue(ui.clone(), Some(direction)),
+                when(
+                    state.map(move |s| {
+                        s.transfer_conflict
+                            .as_ref()
+                            .is_some_and(|pending| pending.info.direction == direction)
+                    }),
+                    move || {
+                        let conflict = actions.clone();
+                        let close = actions.clone();
+                        fragment((
+                            btn("处理文件冲突", move || conflict.close_dialog())
+                                .class("button primary"),
+                            btn("关闭", move || close.close_dialog()),
+                        ))
+                    },
+                ),
+            )
+        })
     }
     fragment((
         details(ui.clone(), TransferDirection::Upload),

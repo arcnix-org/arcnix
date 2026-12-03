@@ -65,6 +65,7 @@ impl Ui {
 /// Keep leaving-page cleanup consistent for rail and application actions.
 pub(crate) fn change_page(s: &mut State, page: Page, _source: &'static str) {
     if page != Page::Servers {
+        s.suspend_transfer_progress();
         s.workbench.fullscreen = false;
     }
     if s.navigation != page {
@@ -104,6 +105,9 @@ pub(crate) fn change_page(s: &mut State, page: Page, _source: &'static str) {
         );
     }
     s.navigation = page;
+    if page == Page::Servers {
+        s.resume_transfer_progress();
+    }
 }
 
 pub(crate) fn workspace_visible(s: &State) -> bool {
@@ -491,10 +495,20 @@ fn global_sidebar(ui: Ui) -> impl Widget {
 
 pub(crate) fn shell(ui: Ui) -> impl Widget {
     let state = ui.state;
+    let workspace_semantics = state.map(|s| {
+        Some(Box::new(Semantics {
+            inert: matches!(s.dialog, Some(Dialog::TransferProgress(_))),
+            ..Default::default()
+        }))
+    });
+    let content = col()
+        .class("workspace-content")
+        .semantics(workspace_semantics.clone());
     let workbench = state
         .map(|s| s.navigation == Page::Servers && s.selected.is_some() && !s.local_wsl_selected());
     let view_log = ui.clone();
     let dismiss = ui.clone();
+    let transfer_progress = workspace::transfer_progress_dialog(ui.clone());
     row()
         .class(state.map(|s| {
             if server_desktop::fullscreen(s) {
@@ -523,6 +537,7 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
             }),
             col().class("main-panel").fill((
                 row()
+                    .semantics(workspace_semantics)
                     .class_fn(move || {
                         if workbench.get() {
                             "page-header workspace-header"
@@ -565,7 +580,7 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                             || text().class("header-product").content("Arcnix"),
                         ),
                     )),
-                col().class("workspace-content").fill((
+                content.fill((
                     when(
                         state.map(|s| {
                             s.config.settings.debug_mode && s.settings.config_diagnostic.is_some()
@@ -682,6 +697,7 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                         }),
                     )),
                 )),
+                transfer_progress,
             )),
         ))
 }

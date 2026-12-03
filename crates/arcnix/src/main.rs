@@ -255,6 +255,8 @@ define_state! {
         #[cfg(windows)]
         wsl: wsl_workspace::Workspace = Default::default(),
         dialog: Option<Dialog> = None,
+        // Preserve details while another page or a higher-priority dialog is in front.
+        suspended_transfer_progress: Option<TransferDirection> = None,
         dialog_error: String = String::new(),
         file_menu: Option<bool> = None,
         file_context: Option<file_context::Target> = None,
@@ -406,7 +408,27 @@ impl State {
             .as_ref()
             .is_some_and(local_desktop::Target::read_only)
     }
+    fn suspend_transfer_progress(&mut self) {
+        if let Some(Dialog::TransferProgress(direction)) = self.dialog {
+            self.suspended_transfer_progress = Some(direction);
+            self.dialog = None;
+        }
+    }
+
+    fn resume_transfer_progress(&mut self) {
+        if self.navigation == navigation::Page::Servers && self.dialog.is_none() {
+            self.dialog = self
+                .suspended_transfer_progress
+                .take()
+                .map(Dialog::TransferProgress);
+        }
+    }
+
     fn advance_epoch(&mut self) {
+        self.suspended_transfer_progress = None;
+        if matches!(self.dialog, Some(Dialog::TransferProgress(_))) {
+            self.dialog = None;
+        }
         file_elevation::reset(self);
         self.next_epoch += 1;
         self.epoch = self.next_epoch;
@@ -891,6 +913,7 @@ impl Ui {
         {
             self.open_dialog(Dialog::TransferConflict);
         }
+        self.state.revise(State::resume_transfer_progress);
         if terminal_rename
             && self.state.with(|s| {
                 s.dialog.is_none()
@@ -1854,6 +1877,9 @@ fn dismiss_menus(s: &mut State) {
 }
 /// Shows `dialog` in place of any open menu. Callers check [`file_task_busy`].
 fn show_dialog(s: &mut State, dialog: Dialog) {
+    if !matches!(dialog, Dialog::TransferProgress(_)) {
+        s.suspend_transfer_progress();
+    }
     if dialog != Dialog::Fail2banChange {
         fail2ban_ui::dismiss(s);
     }
@@ -2249,6 +2275,12 @@ fn connection_controls(ui: Ui) -> impl Widget {
     ))
 }
 
+fn shell_blocked(s: &State) -> bool {
+    (s.dialog.is_some() && !matches!(s.dialog, Some(Dialog::TransferProgress(_))))
+        || s.fingerprint.is_some()
+        || updates_ui::applying(s)
+}
+
 fn app(ui: Ui) -> impl Widget {
     let state = ui.state;
     let menus = ui.clone();
@@ -2273,6 +2305,11 @@ fn app(ui: Ui) -> impl Widget {
             {
                 if keyboard_ui.state.with(|s| s.fingerprint.is_some()) {
                     keyboard_ui.disconnect();
+                } else if keyboard_ui.state.with(|s| {
+                    matches!(s.dialog, Some(Dialog::TransferProgress(_)))
+                        && (s.host_menu.is_some() || s.group_menu.is_some())
+                }) {
+                    keyboard_ui.state.revise(dismiss_menus);
                 } else if keyboard_ui.state.with(|s| {
                     server_desktop::fullscreen(s)
                         && s.dialog.is_none()
@@ -2319,16 +2356,14 @@ fn app(ui: Ui) -> impl Widget {
                 .node_ref(ui.shell_focus)
                 .semantics(state.map(|s| {
                     Some(Box::new(Semantics {
-                        inert: s.dialog.is_some()
-                            || s.fingerprint.is_some()
-                            || updates_ui::applying(s),
+                        inert: shell_blocked(s),
                         ..Default::default()
                     }))
                 }))
                 .fill(navigation::shell(ui.clone())),
             button()
                 .class(state.map(|s| {
-                    if s.dialog.is_none()
+                    if !shell_blocked(s)
                         && (s.host_menu.is_some()
                             || s.group_menu.is_some()
                             || (s.file_menu.is_some() && !file_context::desktop_menu_open(s)))
@@ -2405,7 +2440,6 @@ fn app(ui: Ui) -> impl Widget {
             backups_ui::dialogs(ui.clone()),
             fragment((
                 transfer_ui::dialogs(ui.clone()),
-                workspace::transfer_progress_dialog(ui.clone()),
                 files_transfer::download_dialog(ui.clone()),
                 files_transfer::send_dialog(ui.clone()),
             )),

@@ -22,6 +22,44 @@ def drop_to_local(page, row):
     return page.get_by_role('dialog', name='Download directory', exact=True)
 
 
+def check_details_size(page, dialog):
+    desktop = page.locator('.desktop-canvas')
+    frame = desktop.bounding_box()
+
+    def drag(selector, x, y):
+        dialog.locator(selector).hover()
+        page.mouse.down()
+        page.mouse.move(x, y, steps=5)
+        page.mouse.up()
+
+    def at_limit(axis):
+        size = dialog.bounding_box()[axis]
+        limit = desktop.bounding_box()[axis] * .8
+        return abs(size - limit) < 1
+
+    left, top = frame['x'] + 2, frame['y'] + 2
+    right, bottom = left + frame['width'] - 4, top + frame['height'] - 4
+    drag('.dialog-title', left, top)
+    drag('.edge-e', right, dialog.bounding_box()['y'] + 30)
+    assert at_limit('width')
+    drag('.edge-s', right, bottom)
+    assert at_limit('height')
+    drag('.dialog-title', right, bottom)
+    # Shrink first so a broken west or north handle cannot pass at the old size.
+    box = dialog.bounding_box()
+    drag('.edge-w', box['x'] + 60, bottom)
+    drag('.edge-n', left, box['y'] + 60)
+    assert not at_limit('width') and not at_limit('height')
+    drag('.edge-w', left, bottom)
+    drag('.edge-n', left, top)
+    assert at_limit('width') and at_limit('height')
+    viewport = page.viewport_size
+    page.set_viewport_size(dict(width=viewport['width'] - 200, height=viewport['height'] - 150))
+    eventually(lambda: desktop.bounding_box()['width'] < frame['width']
+               and at_limit('width') and at_limit('height'))
+    page.set_viewport_size(viewport)
+
+
 def main():
     out = ROOT / 'artifacts' / 'files-transfer' / f'run-{time.time_ns()}'
     local = out / 'local'
@@ -35,7 +73,7 @@ def main():
     source.write_bytes(payload)
 
     with Peer(out / 'peer', io_delay=.012) as peer, Desktop(
-        out / 'desktop', peer.config([peer.profile('Files transfers')], local),
+        out / 'desktop', peer.config([peer.profile('Files transfers'), peer.profile('Second server')], local),
     ) as app:
         download_name = 'download-with-controls.bin'
         download_data = bytes(range(256)) * 32768
@@ -76,14 +114,18 @@ def main():
                 assert circle[size] > arrow[size]
                 assert abs(circle[axis] + circle[size] / 2 - arrow[axis] - arrow[size] / 2) < 1
 
-        box = pane.bounding_box()
         client = page.context.new_cdp_session(page)
-        drop = dict(x=box['x'] + box['width'] / 2, y=box['y'] + box['height'] / 2,
-                    data=dict(items=[], files=[str(source)], dragOperationsMask=1))
-        for event in ('dragEnter', 'dragOver'):
-            client.send('Input.dispatchDragEvent', dict(type=event, **drop))
-        expect(pane).to_have_attribute('data-file-drop-target', 'true')
-        client.send('Input.dispatchDragEvent', dict(type='drop', **drop))
+
+        def drop_upload(path):
+            box = pane.bounding_box()
+            drop = dict(x=box['x'] + box['width'] / 2, y=box['y'] + box['height'] / 2,
+                        data=dict(items=[], files=[str(path)], dragOperationsMask=1))
+            for event in ('dragEnter', 'dragOver'):
+                client.send('Input.dispatchDragEvent', dict(type=event, **drop))
+            expect(pane).to_have_attribute('data-file-drop-target', 'true')
+            client.send('Input.dispatchDragEvent', dict(type='drop', **drop))
+
+        drop_upload(source)
         expect_running(upload)
         expect(download).to_be_hidden()
         expect(upload).to_have_accessible_name('Upload details · Completed', timeout=25000)
@@ -94,6 +136,34 @@ def main():
         expect(upload_dialog.locator('.queue-row')).to_have_count(1)
         expect(upload_dialog.locator('.job-name')).to_contain_text(source.name)
         expect(upload_dialog.locator('.modal-footer')).to_be_hidden()
+        check_details_size(page, upload_dialog)
+        hosts = page.locator('.host-select')
+        assert not hosts.first.evaluate("el => !!el.closest('[inert]')")
+        assert pane.evaluate("el => !!el.closest('[inert]')")
+        assert header.evaluate("el => !!el.closest('[inert]')")
+        app.settings('General')
+        expect(upload_dialog).to_have_count(0)
+        app.servers()
+        expect(upload_dialog.locator('.job-name')).to_have_text(re.compile(re.escape(source.name)))
+
+        app.connect(1)
+        app.application('Files')
+        expect(upload_dialog).to_have_count(0)
+        expect(upload).to_be_hidden()
+        other = incoming / 'second-server.txt'
+        other.write_text('second server')
+        drop_upload(other)
+        expect(upload).to_have_accessible_name('Upload details · Completed')
+        upload.click()
+        expect(upload_dialog.locator('.job-name')).to_contain_text(other.name)
+        hosts.first.press('Enter')
+        expect(upload_dialog.locator('.job-name')).to_contain_text(source.name)
+        hosts.nth(1).click()
+        expect(upload_dialog.locator('.job-name')).to_contain_text(other.name)
+        upload_dialog.press('Escape')
+        expect(upload_dialog).to_have_count(0)
+        hosts.first.click()
+        expect(upload_dialog.locator('.job-name')).to_contain_text(source.name)
         close_dialog(upload_dialog)
 
         row = pane.locator('.file-row', has=page.get_by_role('button', name=download_name, exact=True))
