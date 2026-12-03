@@ -457,6 +457,29 @@ fn active_job(job: &TransferJob) -> bool {
     matches!(job.status, TransferStatus::Queued | TransferStatus::Running)
 }
 
+fn can_pause(s: &State, job: &TransferJob) -> bool {
+    active_job(job)
+        && !s
+            .transfer_cancel(&job.id)
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn set_paused(s: &mut State, id: String, paused: bool) {
+    let waiting = transfer_details::waiting(s, &id);
+    s.transfer_now = std::time::Instant::now();
+    if let Some(meter) = s.transfer_meters.get_mut(&id) {
+        if paused || waiting {
+            meter.pause(s.transfer_now);
+        } else {
+            meter.resume(s.transfer_now);
+        }
+    }
+    s.transfer_pauses
+        .entry(id)
+        .or_default()
+        .store(paused, Ordering::Release);
+}
+
 fn pause_button(ui: Ui, job: Cage<TransferJob>, paused: bool) -> impl Widget {
     icon_action(
         if paused {
@@ -467,31 +490,12 @@ fn pause_button(ui: Ui, job: Cage<TransferJob>, paused: bool) -> impl Widget {
         if paused { Icon::Play } else { Icon::Pause },
     )
     .class("icon-button job-pause")
-    .enabled(ui.state.map(move |s| {
-        let job = job.get();
-        active_job(&job)
-            && !s
-                .transfer_cancel(&job.id)
-                .is_some_and(|c| c.load(Ordering::Relaxed))
-    }))
+    .enabled(ui.state.map(move |s| can_pause(s, &job.get())))
     .on_press(move || {
         ui.state.revise(|s| {
             let id = job.get().id;
-            if !s.jobs.iter().any(|job| job.id == id && active_job(job)) {
-                return;
-            }
-            s.transfer_pauses
-                .entry(id.clone())
-                .or_default()
-                .store(!paused, Ordering::Release);
-            s.transfer_now = std::time::Instant::now();
-            let waiting = transfer_details::waiting(s, &id);
-            if let Some(meter) = s.transfer_meters.get_mut(&id) {
-                if paused && !waiting {
-                    meter.resume(s.transfer_now);
-                } else {
-                    meter.pause(s.transfer_now);
-                }
+            if s.jobs.iter().any(|job| job.id == id && can_pause(s, job)) {
+                set_paused(s, id, !paused);
             }
         });
         ui.schedule();
@@ -578,7 +582,7 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                     )
                                 })
                         }))
-                        .on_press(move || retry.retry(None)),
+                        .on_press(move || retry.retry(|_| true)),
                     icon_action("清除已结束的传输", Icon::Clear).on_press(move || {
                         clear.state.revise(|s| {
                             s.jobs.retain(|j| {
@@ -771,7 +775,10 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                             TransferStatus::Failed(_) | TransferStatus::Cancelled
                                         )
                                 }))
-                                .on_press(move || retry.retry(Some(job.get().id))),
+                                .on_press(move || {
+                                    let id = job.get().id;
+                                    retry.retry(|j| j.id == id);
+                                }),
                         )),
                         when(
                             state.map(move |s| {
@@ -1014,6 +1021,86 @@ pub(crate) fn transfer_progress_buttons(ui: Ui) -> impl Widget {
     ))
 }
 
+fn bulk_pause(ui: Ui, direction: TransferDirection, paused: bool) -> impl Widget {
+    let eligible = move |s: &State, job: &TransferJob| {
+        queue_job_visible(s, job, Some(direction))
+            && can_pause(s, job)
+            && transfer_paused(s, &job.id) != paused
+    };
+    icon_action(
+        if paused {
+            "全部暂停"
+        } else {
+            "全部继续"
+        },
+        if paused { Icon::Pause } else { Icon::Play },
+    )
+    .enabled(
+        ui.state
+            .map(move |s| s.jobs.iter().any(|job| eligible(s, job))),
+    )
+    .on_press(move || {
+        ui.state.revise(|s| {
+            let ids: Vec<_> = s
+                .jobs
+                .iter()
+                .filter(|job| eligible(s, job))
+                .map(|job| job.id.clone())
+                .collect();
+            for id in ids {
+                set_paused(s, id, paused);
+            }
+        });
+        ui.schedule();
+    })
+}
+
+fn transfer_header(ui: Ui, direction: TransferDirection) -> impl Widget {
+    let state = ui.state;
+    let retry = ui.clone();
+    let failed = move |j: &TransferJob| {
+        j.direction == direction && matches!(j.status, TransferStatus::Failed(_))
+    };
+    row().class("transfer-header-actions").fill((
+        bulk_pause(ui.clone(), direction, true),
+        bulk_pause(ui, direction, false),
+        icon_action("重试失败项", Icon::Refresh)
+            .enabled(state.map(move |s| {
+                s.connected
+                    && s.jobs.iter().any(|j| {
+                        failed(j)
+                            && Some(&j.server_id) == s.selected.as_ref()
+                            && !s.cancels.contains_key(&j.id)
+                    })
+            }))
+            .on_press(move || retry.retry(failed)),
+        icon_action("清除已完成记录", Icon::Clear)
+            .enabled(state.map(move |s| {
+                s.jobs.iter().any(|j| {
+                    queue_job_visible(s, j, Some(direction))
+                        && j.status == TransferStatus::Completed
+                })
+            }))
+            .on_press(move || {
+                state.revise(|s| {
+                    s.jobs.retain(|j| {
+                        if j.direction != direction
+                            || Some(&j.server_id) != s.selected.as_ref()
+                            || j.status != TransferStatus::Completed
+                        {
+                            return true;
+                        }
+                        s.transfer_meters.remove(&j.id);
+                        s.transfer_details.remove(&j.id);
+                        s.transfer_summaries.remove(&j.id);
+                        s.batch_ids.remove(&j.id);
+                        false
+                    });
+                })
+            }),
+    ))
+}
+
 pub(crate) fn transfer_progress_dialog(ui: Ui) -> impl Widget {
     fn details(ui: Ui, direction: TransferDirection) -> impl Widget {
         let state = ui.state;
@@ -1030,9 +1117,10 @@ pub(crate) fn transfer_progress_dialog(ui: Ui) -> impl Widget {
         .key(Clone::clone)
         .children(move |_| {
             let actions = ui.clone();
-            modal(
+            modal_with_header(
                 ui.clone(),
                 direction_label(direction),
+                transfer_header(ui.clone(), direction),
                 queue(ui.clone(), Some(direction)),
                 when(
                     state.map(move |s| {

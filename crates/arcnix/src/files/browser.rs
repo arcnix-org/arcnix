@@ -26,11 +26,11 @@ pub fn retry(
     jobs: &mut [TransferJob],
     active: &HashSet<String>,
     server: Option<&str>,
-    id: Option<&str>,
+    include: impl Fn(&TransferJob) -> bool,
 ) {
     for job in jobs {
         if Some(job.server_id.as_str()) == server
-            && id.is_none_or(|id| id == job.id)
+            && include(job)
             && !active.contains(&job.id)
             && matches!(
                 job.status,
@@ -111,7 +111,9 @@ mod tests {
             relay: None,
         };
         let mut jobs = vec![make("a", "one"), make("b", "one"), make("c", "two")];
-        retry(&mut jobs, &HashSet::from(["b".into()]), Some("one"), None);
+        retry(&mut jobs, &HashSet::from(["b".into()]), Some("one"), |_| {
+            true
+        });
         assert_ne!(jobs[0].id, "a");
         assert_eq!(jobs[0].status, TransferStatus::Queued);
         assert_eq!(jobs[1].id, "b");

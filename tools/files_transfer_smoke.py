@@ -187,7 +187,9 @@ def main():
         job = dialog.locator('.queue-row')
         expect(job.locator('.job-name')).to_contain_text(download_name)
         expect(job.locator('.job-percent')).to_have_text(re.compile(r"^(?!0\.0%|100\.0%)\d"))
-        job.get_by_role('button', name='Pause transfer', exact=True).click()
+        actions = dialog.locator('.modal-header')
+        expect(actions.get_by_role('button', name='Resume all')).to_be_disabled()
+        actions.get_by_role('button', name='Pause all').click()
         expect(job.locator('.job-status')).to_have_text('Paused')
         expect(download.locator('..')).to_have_class(re.compile(r'\bpaused\b'))
         time.sleep(.45)
@@ -195,10 +197,17 @@ def main():
         time.sleep(.45)
         assert job.locator('.job-percent').inner_text() == before
         app.screenshot('paused-download.png')
-        job.get_by_role('button', name='Resume transfer', exact=True).click()
+        expect(actions.get_by_role('button', name='Pause all')).to_be_disabled()
+        actions.get_by_role('button', name='Resume all').click()
         expect(job.locator('.job-status')).to_have_text('Completed', timeout=25000)
         assert (destination / download_name).read_bytes() == download_data
         assert not (local / download_name).exists()
+        expect(actions.get_by_role('button', name='Retry failed transfers')).to_be_disabled()
+        actions.get_by_role('button', name='Clear completed transfers').click()
+        expect(job).to_have_count(0)
+        expect(actions.get_by_role('button', name='Clear completed transfers')).to_be_disabled()
+        expect(upload).to_be_visible()
+        assert (destination / download_name).read_bytes() == download_data
         close_dialog(dialog)
 
         app.workspace('Transfer files')
@@ -225,7 +234,23 @@ def main():
         job.get_by_role('button', name='Cancel transfer', exact=True).click()
         expect(job.locator('.job-status')).to_have_text(re.compile(r'^Cancel(l)?ed$'))
         assert not (local / source.name).exists()
+        # Remove a queued source to force a failure, then restore it for bulk retry.
+        page.get_by_role('button', name='Pause queue', exact=True).click()
+        app.file(download_name, remote=True).click()
+        remote.get_by_role('button', name='Download', exact=True).click()
+        expect(job.locator('.job-status')).to_have_text('Queued')
+        (peer.root / download_name).unlink()
+        page.get_by_role('button', name='Resume queue', exact=True).click()
+        expect(job.locator('.job-status')).to_contain_text(re.compile('Failed', re.I))
+        (peer.root / download_name).write_bytes(download_data)
         app.workspace('Desktop')
+        download.click()
+        actions.get_by_role('button', name='Retry failed transfers').click()
+        expect(dialog.locator('.queue-row').last.locator('.job-status')).to_have_text('Completed', timeout=25000)
+        assert (local / download_name).read_bytes() == download_data
+        actions.get_by_role('button', name='Clear completed transfers').click()
+        expect(dialog.locator('.job-status')).to_have_text([re.compile(r'^Cancel(l)?ed$')] * 2)
+        close_dialog(dialog)
         # Retrying from the details dialog makes the conflict arrive while it is open.
         existing = local / source.name
         existing.write_bytes(b'keep local file')

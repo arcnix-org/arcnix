@@ -1217,7 +1217,7 @@ impl Ui {
             }
         }
     }
-    fn retry(&self, id: Option<String>) {
+    fn retry(&self, include: impl Fn(&TransferJob) -> bool) {
         if !self.state.with(|s| s.connected) {
             self.log("请先连接原服务器再重试传输");
             return;
@@ -1225,7 +1225,7 @@ impl Ui {
         self.state.revise(|s| {
             let active = s.cancels.keys().cloned().collect();
             let previous: Vec<_> = s.jobs.iter().map(|job| job.id.clone()).collect();
-            browser::retry(&mut s.jobs, &active, s.selected.as_deref(), id.as_deref());
+            browser::retry(&mut s.jobs, &active, s.selected.as_deref(), include);
             let changes: Vec<_> = previous
                 .into_iter()
                 .zip(s.jobs.iter().map(|job| job.id.clone()))
