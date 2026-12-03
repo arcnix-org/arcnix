@@ -503,7 +503,7 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
     });
     let content = col()
         .class("workspace-content")
-        .semantics(workspace_semantics.clone());
+        .semantics(workspace_semantics);
     let workbench = state
         .map(|s| s.navigation == Page::Servers && s.selected.is_some() && !s.local_wsl_selected());
     let view_log = ui.clone();
