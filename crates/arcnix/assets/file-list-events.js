@@ -9,6 +9,11 @@
         bridge.value = JSON.stringify({kind, path: row?.getAttribute("aria-label") || "", toggle: !!additive(event), range: !!event.shiftKey, ...extra, sequence: ++sequence});
         bridge.dispatchEvent(new Event("input", {bubbles: true}));
     }
+    // A drag handle or other non-focusable surface can retain the input's focus.
+    document.addEventListener('pointerdown', event => {
+        const field = document.activeElement;
+        if (field?.matches('.app-files .path-input') && !field.contains(event.target)) field.blur();
+    }, true);
     const cancelledNames = new WeakSet();
     function finishName(field, cancel) {
         send(validPane(field), 'finish_name', field.closest('.file-row'), {}, {name: cancel ? null : field.value});

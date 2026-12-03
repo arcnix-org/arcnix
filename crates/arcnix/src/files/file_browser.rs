@@ -260,7 +260,9 @@ impl BrowserState {
     }
 
     pub(crate) fn cancel_path_edit(&mut self, remote: bool) {
-        self.pane_mut(remote).editing = false;
+        let pane = self.pane_mut(remote);
+        pane.editing = false;
+        pane.draft.clear();
     }
 
     pub(crate) fn cancel_drag(&mut self) {
@@ -1549,7 +1551,6 @@ pub(crate) fn pathbar(
     let state = ui.state;
     let edit_ui = ui.clone();
     let enter_ui = ui.clone();
-    let cancel_ui = ui.clone();
     let up_ui = ui.clone();
     let refresh_ui = ui.clone();
     let copy_ui = ui.clone();
@@ -1663,15 +1664,18 @@ pub(crate) fn pathbar(
                         .with(|s| s.file_browser.pane(remote).draft.clone());
                     navigate(&enter_ui, remote, target);
                 })
+                .on(glory::render::EventKind::FocusChanged, move |event| {
+                    if files && matches!(event, Event::FocusChanged(false)) {
+                        state.revise(|s| s.file_browser.cancel_path_edit(remote));
+                    }
+                })
                 .on(keyboard, move |event| {
                     if let Event::Keyboard {
                         command: glory::render::KeyboardCommand::Dismiss,
                         ..
                     } = event
                     {
-                        cancel_ui
-                            .state
-                            .revise(|s| s.file_browser.pane_mut(remote).editing = false);
+                        state.revise(|s| s.file_browser.cancel_path_edit(remote));
                     }
                 }),
             when(
