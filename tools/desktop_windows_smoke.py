@@ -202,9 +202,7 @@ def main():
 
             eventually(narrow_snapshot)
             p.set_viewport_size(dict(width=720, height=820))
-            eventually(lambda: abs(bounds()['x'] - overhang['x']) <= 1
-                       and abs(bounds()['width'] - overhang['width']) <= 1
-                       and 0 < bounds()['x'] + bounds()['width'] - work_area()['x'] - work_area()['width'] < 21)
+            eventually(lambda: same(bounds(), overhang) and work_area()['width'] > narrow_area['width'] + 8)
             before_resize = bounds()
             slightly_wider = dict(before_resize, x=before_resize['x'] - 6, width=before_resize['width'] + 6)
             drag(p.locator('.desktop-window.active .edge-w'), -6, 0, expected=slightly_wider)
@@ -324,7 +322,7 @@ def main():
             tags.get_by_role('button', name=file_path, exact=True).click()
             expect(p.locator('.app-editor.active .remote-editor-content')).to_have_value('desktop file')
             p.locator('.desktop-window.active .window-close').click()
-            app.application('Files')
+            expect(p.locator('.desktop-window.app-files.active')).to_be_visible()
             sidebar.get_by_role('button', name='All tags', exact=True).click()
             expect(tags.locator('.files-tag-item')).to_have_count(2)
             tags.get_by_role('button', name=desktop_path, exact=True).click()
@@ -371,6 +369,7 @@ def main():
             assert same(restored.bounding_box(), original_dialog)
             restored.get_by_role('button', name='Restore default folder icon', exact=True).click()
             restored.get_by_role('button', name='Close dialog', exact=True).click()
+            expect(restored).to_be_hidden()
             expect(p.locator(f'.file-row[aria-label="{desktop_path}"] .glyph-folder')).to_be_visible()
             eventually(lambda: 'folder_icons' not in prefs()['files'])
             area = work_area()
@@ -407,15 +406,21 @@ def main():
             drag_from(original['x'] + 24, original['y'] + 20,
                       partly_hidden['x'] - original['x'], partly_hidden['y'] - original['y'])
             eventually(lambda: same(bounds(), partly_hidden))
+            p.set_viewport_size(dict(width=1410, height=960))
+            eventually(lambda: work_area()['width'] < area['width'] - 25 and same(bounds(), partly_hidden))
+            # Only the horizontal axis grows; the vertical axis continues to shrink.
+            p.set_viewport_size(dict(width=1430, height=950))
+            eventually(lambda: same(bounds(), dict(partly_hidden, x=partly_hidden['x'] + 20)))
             p.set_viewport_size(dict(width=1460, height=986))
-            eventually(lambda: same(bounds(), dict(partly_hidden, x=area['x'] - 20, y=area['y'] - 6)))
+            eventually(lambda: projected(partly_hidden, area))
             p.set_viewport_size(dict(width=1800, height=1200))
             eventually(lambda: projected(partly_hidden, area))
             assert bounds()['x'] > work_area()['x'] + 2 and bounds()['y'] > work_area()['y'] + 2
             p.set_viewport_size(dict(width=1440, height=980))
-            eventually(lambda: same(bounds(), partly_hidden))
-            drag_from(area['x'] + 24, area['y'] + 12,
-                      original['x'] - partly_hidden['x'], original['y'] - partly_hidden['y'])
+            eventually(lambda: projected(partly_hidden, area))
+            fitted = bounds()
+            drag_from(fitted['x'] + 24, fitted['y'] + 12,
+                      original['x'] - fitted['x'], original['y'] - fitted['y'])
             eventually(lambda: same(bounds(), original))
             max_x = area['x'] + area['width'] - 64
             max_y = area['y'] + area['height'] - 18
@@ -566,14 +571,10 @@ def main():
                 return !!app(x - 4) && !app(x + 4);
             }''', [edge_x, clipped['y'] + 80])
             p.set_viewport_size(dict(width=1485, height=1015))
-            eventually(lambda: same(bounds(), clipped) and player_area()['width'] > reference['width'] + 30)
-            expanded = player_area()
-            assert 0 < clipped['x'] + clipped['width'] - expanded['x'] - expanded['width'] < 60
-            assert 0 < clipped['y'] + clipped['height'] - expanded['y'] - expanded['height'] < 45
+            eventually(lambda: player_area()['width'] > reference['width'] + 30
+                       and same(bounds(), clipped))
             p.set_viewport_size(dict(width=1530, height=1045))
-            eventually(lambda: same(bounds(), clipped)
-                       and abs(bounds()['x'] + bounds()['width'] - player_area()['x'] - player_area()['width']) <= 2
-                       and abs(bounds()['y'] + bounds()['height'] - player_area()['y'] - player_area()['height']) <= 2)
+            eventually(lambda: projected(clipped, reference, player_area()))
             p.set_viewport_size(dict(width=1590, height=1150))
             eventually(lambda: projected(clipped, reference, player_area()))
             restored = bounds()
@@ -586,10 +587,7 @@ def main():
             assert bounds()['x'] > restored['x'] + 2 and bounds()['y'] > restored['y'] + 2
 
             p.set_viewport_size(dict(width=1370, height=920))
-            eventually(lambda: 0 < bounds()['x'] - reference['x'] < clipped['x'] - reference['x'] - 2
-                       and 0 < bounds()['y'] - reference['y'] < clipped['y'] - reference['y'] - 2
-                       and abs(bounds()['width'] - clipped['width']) <= 1
-                       and abs(bounds()['height'] - clipped['height']) <= 1)
+            eventually(lambda: projected(clipped, reference, player_area()))
             flush_width = round(1440 - (reference['width'] - clipped['width']))
             p.set_viewport_size(dict(width=flush_width, height=980))
             eventually(lambda: abs(bounds()['x'] - player_area()['x']) <= 3
@@ -598,7 +596,7 @@ def main():
             p.set_viewport_size(dict(width=990, height=600))
             eventually(lambda: same(bounds(), player_area()))
             p.set_viewport_size(dict(width=1440, height=980))
-            eventually(lambda: same(bounds(), clipped))
+            eventually(lambda: projected(clipped, reference, player_area()))
             assert prefs()['windows']['player']['bounds'] == player_bounds
             app.application('Files')
             app.settings('General')
@@ -611,13 +609,13 @@ def main():
         'All desktop edges can clip floating windows while keeping a titlebar grip reachable',
         'Floating windows stay visible beside the Dock down to the desktop edge',
         'Floating dock leaves a four-pixel gap at the desktop edge',
-        'Growth reveals top and left overhangs first, then follows the saved relative center on both axes',
+        'Shrink consumes blank space beside hidden top and left edges, and growth reveals each axis independently',
         'Independent window geometry across apps, reopen, resize, maximize and client restart',
         'A drag in a narrow Desktop saves the full rectangle and both reference dimensions, and a partially visible window moves and resizes by the pointer delta',
         'A right-aligned Settings window stays inside the desktop on shrink, reflows, and restores its saved placement',
         'Settings search filters sections live and the split panes stay aligned with balanced content margins',
         'Windows can move past the bottom, left, and right Dock boundaries and be dragged back',
-        'Player reveals its right and bottom overhang, then follows its relative center inside the side Dock; shrink eventually fits flush',
+        'Growth reveals Player beside the side Dock, then shrink keeps the revealed window in view',
         'Native monitor fullscreen with Escape restoring the original OS window',
         'Breadcrumb double-click editing and single-click navigation',
         'File and folder favorites, drag ordering, tag filters and sidebar persistence over SSH',
