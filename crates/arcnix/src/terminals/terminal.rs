@@ -157,6 +157,26 @@ struct UiCommand {
 pub(crate) fn directory_supported(directory: &str) -> bool {
     arcnix_core::terminal::validate_directory(directory).is_ok()
 }
+fn quote_dropped_path(_s: &State, path: &str) -> Option<String> {
+    if !directory_supported(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    if _s.local_desktop == Some(local_desktop::Target::Native) {
+        let physical = local_desktop::windows_host::physical(path).ok()?;
+        // PowerShell also treats typographic single quotes as string delimiters.
+        let mut quoted = String::from("'");
+        for ch in physical.to_str()?.chars() {
+            if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
+                quoted.push('\'');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('\'');
+        return Some(quoted);
+    }
+    Some(arcnix_core::remote_tasks::quote(path))
+}
 pub(crate) fn layout(s: &State) -> arcnix_core::server_apps::TerminalLayout {
     let groups = &s.terminal.groups;
     arcnix_core::server_apps::TerminalLayout {
@@ -589,6 +609,35 @@ impl Ui {
             }
         });
     }
+    pub(crate) fn terminal_drop_paths(&self, id: u64, paths: &[String]) {
+        let target = self.state.with(|s| {
+            let window = s.terminal.groups.owner(id)?;
+            let page = window_tabs::page(arcnix_core::server_apps::DesktopApp::Terminal, window);
+            if paths.is_empty()
+                || s.terminal.groups.selected(window) != Some(id)
+                || session_status(s, id) != Some(Status::Running)
+                || !s.workbench.window_visible(page)
+            {
+                return None;
+            }
+            let words: Option<Vec<_>> = paths
+                .iter()
+                .map(|path| quote_dropped_path(s, path))
+                .collect();
+            Some((page, words?.join(" ")))
+        });
+        if let Some((page, text)) = target {
+            self.focus_desktop_app(page);
+            self.stage_terminal_paste(text);
+            self.terminal_ui_command(id, "focus");
+        }
+    }
+    fn stage_terminal_paste(&self, text: String) {
+        self.state.revise(|s| {
+            s.terminal.paste_revision += 1;
+            s.terminal.paste = text;
+        });
+    }
     fn terminal_paste(&self, id: u64) {
         if !self
             .state
@@ -597,10 +646,7 @@ impl Ui {
             return;
         }
         match clipboard::read(256 * 1024) {
-            Ok(text) => self.state.revise(|s| {
-                s.terminal.paste_revision += 1;
-                s.terminal.paste = text;
-            }),
+            Ok(text) => self.stage_terminal_paste(text),
             Err(error) => self.error(format!("Cannot paste into terminal: {error:#}")),
         }
     }

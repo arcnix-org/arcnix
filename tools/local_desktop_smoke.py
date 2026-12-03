@@ -124,6 +124,22 @@ def main():
             app.page.keyboard.press('Enter')
             eventually(lambda: int((directory / 'terminal-result').read_text().strip()) >= 5)
             expect(screen).to_be_visible()
+            app.page.keyboard.type('[IO.File]::ReadAllText(')
+            app.application('Files')
+            placement = app.page.add_style_tag(content="""
+                .desktop-window.app-files, .desktop-window.app-terminal {
+                    top: 50px !important; width: 48% !important; height: 65% !important;
+                }
+                .desktop-window.app-files { left: 0 !important; }
+                .desktop-window.app-terminal { left: 51% !important; }
+            """)
+            app.file(name).drag_to(app.page.locator('.app-terminal .terminal-module'),
+                                   target_position=dict(x=75, y=65))
+            expect(keyboard).to_be_focused()
+            app.page.keyboard.type(') | Set-Content -Encoding ascii drop-result')
+            app.page.keyboard.press('Enter')
+            eventually(lambda: (directory / 'drop-result').read_text().strip() == '# Local desktop')
+            placement.evaluate('el => el.remove()')
             app.application('Settings')
             set_desktop_mode(app.page.locator('.app-settings.active'), 'Dark')
             prefs = eventually(lambda: next(out.glob('self-demo-server/local-windows/desktop.json'), None))

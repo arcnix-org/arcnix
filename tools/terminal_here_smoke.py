@@ -186,6 +186,42 @@ def main():
             expect(reader).to_contain_text('/home/arcnix/Desktop/desktop-terminal')
             checks.append('A folder shortcut on the desktop opens its own remote directory in Terminal')
 
+            # Leave a partial line in the first window, then drop onto it while
+            # a different window owns the live xterm surface.
+            keyboard.focus()
+            page.keyboard.type('echo ')
+            app.application('Files')
+            files.get_by_role('button', name='terminal-folder', exact=True).click(button='right')
+            app.open_in('New Terminal window')
+            first = page.locator('.desktop-window.tab-window-app-terminal-0')
+            second = page.locator('.desktop-window.app-terminal:not(.tab-window-app-terminal-0)')
+            expect(second.locator('.terminal-status')).to_have_text('Interactive SSH')
+            app.application('Files')
+            page.add_style_tag(content="""
+                .desktop-window.app-files, .desktop-window.app-terminal {
+                    top: 55px !important; width: 48% !important; height: 65% !important;
+                }
+                .desktop-window.app-files { left: 0 !important; }
+                .desktop-window.app-terminal { left: 51% !important; }
+                .desktop-window.app-terminal:not(.tab-window-app-terminal-0) { top: 82% !important; }
+            """)
+
+            def drop_path(name):
+                source = page.locator('.desktop-window.app-files .file-row').get_by_role('button', name=name, exact=True)
+                source.drag_to(first.locator('.terminal-module'), target_position=dict(x=75, y=65))
+
+            drop_path('other.txt')
+            expect(first.locator('.xterm-helper-textarea')).to_be_focused()
+            expect(first.locator('.xterm-accessibility-tree')).to_contain_text("echo '/other.txt'")
+            page.keyboard.type('-suffix')
+            page.keyboard.press('Enter')
+            expect(first.locator('.xterm-accessibility-tree')).to_contain_text("'/other.txt'-suffix")
+            expect(second.locator('.xterm-accessibility-tree')).not_to_contain_text('other.txt')
+            drop_path(literal_name)
+            quoted = "'/" + literal_name.replace("'", "'\\''") + "'"
+            expect(first.locator('.xterm-accessibility-tree')).to_contain_text(quoted)
+            checks.append('Dropping a file or folder pastes its quoted path at the cursor, focuses the target shell and preserves the other terminal session')
+
     result = dict(passed=len(checks), checks=checks, output=str(output))
     (output / 'results.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps(result, ensure_ascii=False), flush=True)

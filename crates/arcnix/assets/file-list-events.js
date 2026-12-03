@@ -101,6 +101,16 @@
     function itemTarget(event) {
         if (!favoriteDrag?.sourcePane) return null;
         const canvas = event.target.closest?.('.desktop-canvas');
+        const terminal = event.target.closest?.('.terminal-module');
+        if (terminal && canvas === favoriteDrag.window.closest('.desktop-canvas')
+            && !terminal.closest('[inert],.hidden,[hidden]')) {
+            const window = terminal.closest('.desktop-window.app-terminal');
+            const tab = window?.querySelector('.terminal-tab-item:has(.terminal-tab.active) .terminal-tab-id');
+            if (tab && window.querySelector('.terminal-status.running')) {
+                return {bridge: favoriteDrag.window.querySelector('.files-item-drop-input'),
+                    mark: terminal, copy: true, effect: 'copy', data: {kind: 'terminal', session: Number(tab.textContent)}};
+            }
+        }
         const editor = event.target.closest?.('.editor-file-drop');
         if (editor && canvas === favoriteDrag.window.closest('.desktop-canvas')
             && !editor.closest('[inert],.hidden,[hidden]')) {

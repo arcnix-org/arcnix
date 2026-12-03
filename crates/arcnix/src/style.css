@@ -3301,7 +3301,7 @@ button,
 .editor-tab.dirty::before { content: ''; flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 .editor-tab-close { height: 23px !important; min-width: 23px !important; width: 23px !important; flex: none; margin-right: 3px; padding: 4px !important; }
 .editor-empty { display: flex; flex: 1; flex-direction: column; gap: 8px; align-items: center; justify-content: center; }
-.editor-file-drop[data-files-item-target] { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
+.editor-file-drop[data-files-item-target], .terminal-module[data-files-item-target] { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 6px; }
 .app-editor > .desktop-window-content { padding: 0; }
 .desktop-editor .remote-editor { gap: 0; flex: 1; min-height: 0; }
 .editor-sheet {
