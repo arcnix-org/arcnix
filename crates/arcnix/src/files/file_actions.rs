@@ -298,6 +298,7 @@ enum DropTarget {
     Favorite { anchor: Option<String>, after: bool },
     Desktop { action: DesktopDrop },
     TextEditor { window: u32 },
+    Terminal { session: u64 },
 }
 
 #[derive(Deserialize)]
@@ -326,10 +327,10 @@ pub(crate) fn drop_input(ui: Ui, window: u32) -> impl Widget {
 
 fn drop_files(ui: &Ui, window: u32, drop: Drop) {
     let valid = ui.state.with(|s| {
-        (if let DropTarget::TextEditor { window } = drop.target {
-            text_editor::accepts_drop(s, window)
-        } else {
-            available(s)
+        (match drop.target {
+            DropTarget::TextEditor { window } => text_editor::accepts_drop(s, window),
+            DropTarget::Terminal { .. } => server_desktop::visible(s) && s.dialog.is_none(),
+            _ => available(s),
         }) && s.workbench.window_visible(WorkspacePage::Files(window))
             && s.workbench
                 .window_visible(WorkspacePage::Files(drop.source))
@@ -349,6 +350,7 @@ fn drop_files(ui: &Ui, window: u32, drop: Drop) {
         .map(|item| item.path.clone())
         .collect();
     match drop.target {
+        DropTarget::Terminal { session } => ui.terminal_drop_paths(session, &paths),
         DropTarget::TextEditor { window } => {
             ui.focus_desktop_app(text_editor::window_page(window));
             for entry in entries
