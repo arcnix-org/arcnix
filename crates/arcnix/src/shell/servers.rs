@@ -61,7 +61,7 @@ fn apply_tree_drop(ui: &Ui, value: &str) {
     let Ok(gesture) = serde_json::from_str::<TreeDrop>(value) else {
         return;
     };
-    if ui.state.with(|s| tree_filtered(s) || s.dialog.is_some()) {
+    if ui.state.with(|s| tree_filtered(s) || shell_blocked(s)) {
         return;
     }
     let result = ui.state.with(|s| -> anyhow::Result<Option<AppConfig>> {
