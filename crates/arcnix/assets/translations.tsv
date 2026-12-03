@@ -361,6 +361,9 @@ SSH 已连接，但 SFTP 不可用（服务器未启用或当前账号无访问�
 进行中	Active
 失败 / 取消	Failed / Canceled
 已完成	Completed
+全部暂停	Pause all
+全部继续	Resume all
+清除已完成记录	Clear completed transfers
 重试失败项	Retry failed transfers
 清除已结束的传输	Clear finished transfers
 等待中	Queued

@@ -427,6 +427,7 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
   max-height: var(--modal-max-height);
 }
 .modal-backdrop[data-modal-sized] > .modal-card > .modal-body { flex: 1; }
+.transfer-header-actions { display: flex; align-items: center; gap: 4px; margin-inline-start: auto; }
 .modal-header { cursor: grab; touch-action: none; }
 .modal-header .sapid-close-button:focus { outline: none; }
 .keyboard-navigation .modal-header .sapid-close-button:focus-visible {
