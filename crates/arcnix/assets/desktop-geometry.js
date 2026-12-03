@@ -8,11 +8,10 @@ const desktopGeometry = (() => {
     const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
     const moveWithin = (start, delta, minimum, maximum) =>
         clamp(start + delta, Math.min(start, minimum), Math.max(start, maximum));
-    let canvas, layout, gesture, observedArea, areaFrame;
+    let canvas, layout, gesture, observedArea;
     let lastDragEnd = -Infinity;
     const pending = new Map();
-    const openingAreas = new Map();
-    const fullSpanOffsets = new WeakMap();
+    const placements = new Map();
     const resizes = new Map();
     const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -32,7 +31,7 @@ const desktopGeometry = (() => {
         };
     }
 
-    function fit(bounds, range) {
+    function keepTitlebarReachable(bounds, range) {
         const position = positionRange(bounds, range);
         return {
             ...bounds,
@@ -53,54 +52,55 @@ const desktopGeometry = (() => {
         };
     }
 
-    function preferredBounds(item, limits) {
-        if (!openingAreas.has(item.class)) openingAreas.set(item.class, {width: limits.width, height: limits.height});
-        const opening = openingAreas.get(item.class);
-        const bounds = pending.get(item.class)?.bounds ?? item.bounds ?? initialBounds(item, opening);
-        return { bounds, reference: bounds.reference ?? opening };
+    function captureAxis(position, size, extent) {
+        return {
+            center: (position + size / 2) / extent, size, extent,
+            // Negative at the leading edge, positive at the trailing edge.
+            hidden: position < 0 ? position : Math.max(0, position + size - extent),
+        };
     }
 
-    function projectAxis(position, size, reference, extent, hasSnapshot, offsets, axis) {
-        const center = (position + size / 2) / reference;
-        const centered = Math.round(center * extent - size / 2);
-        if (hasSnapshot && size === reference && position !== 0) {
-            // A full-span window has no free space to scale its offset against.
-            // Honor a manual overhang at the saved size. Resizing reveals it
-            // progressively; reversing direction must not hide the controls again.
-            const previous = offsets[axis];
-            const overhang = previous?.position === position && previous.size === size
-                ? Math.max(0, previous.overhang - Math.abs(extent - previous.extent))
-                : extent === reference ? Math.abs(position) : 0;
-            offsets[axis] = {position, size, extent, overhang};
-            const space = Math.max(0, extent - size);
-            return clamp(centered, position < 0 ? -overhang : 0, position > 0 ? space + overhang : space);
-        }
-        delete offsets[axis];
-        if (extent < size) return 0;
-        const space = extent - size;
-        const originalSpace = reference - size;
-        if (hasSnapshot && originalSpace >= 0 && (position < 0 || position > originalSpace)) {
-            if (extent < reference) return Math.round(position * space / originalSpace);
-
-            // Reveal a deliberately clipped edge before following the saved center.
-            const revealed = position < 0 ? Math.min(0, position + extent - reference) : position;
-            if (revealed < 0 || revealed > space) return revealed;
-        }
-        return clamp(centered, 0, space);
+    function projectAxis(axis, extent) {
+        // Growth reveals one pixel per pixel gained. Shrink keeps the same
+        // overhang and consumes the opposite margin before reflowing content.
+        const growth = Math.max(0, extent - axis.extent);
+        const hidden = Math.sign(axis.hidden) * Math.max(0, Math.abs(axis.hidden) - growth);
+        axis.hidden = hidden;
+        axis.extent = extent;
+        const size = Math.min(axis.size, extent + Math.abs(hidden));
+        if (hidden < 0) return {position: hidden, size};
+        if (hidden > 0) return {position: extent + hidden - size, size};
+        const position = clamp(Math.round(axis.center * extent - size / 2), 0, extent - size);
+        return {position, size};
     }
 
-    function place(element, {bounds, reference}, limits, range) {
-        const width = Math.min(bounds.width, limits.width);
-        const height = Math.min(bounds.height, limits.height);
-        const hasSnapshot = Boolean(bounds.reference);
-        const offsets = fullSpanOffsets.get(element) ?? {};
-        fullSpanOffsets.set(element, offsets);
-        return fit({
-            x: projectAxis(bounds.x, bounds.width, reference.width, limits.width, hasSnapshot, offsets, 'x'),
-            y: projectAxis(bounds.y, bounds.height, reference.height, limits.height, hasSnapshot, offsets, 'y'),
-            width,
-            height,
-        }, range);
+    function openingAxis(position, size, reference, extent) {
+        const axis = captureAxis(position, size, reference);
+        if (reference === extent) return axis;
+        const opened = projectAxis(axis, extent);
+        return captureAxis(opened.position, opened.size, extent);
+    }
+
+    function place(element, item, limits) {
+        const saved = pending.get(item.class)?.bounds ?? item.bounds;
+        const key = saved && JSON.stringify([saved.x, saved.y, saved.width, saved.height,
+            saved.reference?.width, saved.reference?.height]);
+        let placement = placements.get(item.class);
+        if (!placement || placement.key !== key) {
+            const bounds = saved ?? initialBounds(item, limits);
+            const reference = bounds.reference ?? limits;
+            const range = reachable(reference, element.querySelector('.desktop-window-titlebar').offsetHeight);
+            const start = keepTitlebarReachable(bounds, range);
+            placement = {
+                key,
+                x: openingAxis(start.x, start.width, reference.width, limits.width),
+                y: openingAxis(start.y, start.height, reference.height, limits.height),
+            };
+            placements.set(item.class, placement);
+        }
+        const x = projectAxis(placement.x, limits.width);
+        const y = projectAxis(placement.y, limits.height);
+        return {x: x.position, y: y.position, width: x.size, height: y.size};
     }
 
     function draw(element, bounds, limits) {
@@ -135,9 +135,19 @@ const desktopGeometry = (() => {
         });
     }
 
-    function drawWindows(maximizeChanges) {
+    function drawWindows(maximizeChanges, areaUpdate = false) {
         if (!layout?.shown || !canvas?.offsetWidth || !canvas.offsetHeight) return;
-        const limits = desktopFrame.workArea(canvas);
+        const measured = desktopFrame.workArea(canvas);
+        if (!observedArea || Object.keys(measured).some(key => measured[key] !== observedArea[key])) {
+            observedArea = measured;
+            cancelResizes();
+            maximizeChanges = null;
+            if (gesture) {
+                finish(false);
+                return;
+            }
+        } else if (areaUpdate) return;
+        const limits = observedArea;
         for (const edge of ['left', 'right', 'bottom', 'width']) {
             const property = `--desktop-work-${edge}`;
             const value = limits[edge] + 'px';
@@ -161,11 +171,9 @@ const desktopGeometry = (() => {
                 const recorded = JSON.stringify(item.bounds);
                 if (recorded === local.saved || !local.previous.has(recorded)) pending.delete(item.class);
             }
-            const bounds = preferredBounds(item, limits);
-            const range = reachable(limits, element.querySelector('.desktop-window-titlebar').offsetHeight);
             const nextBounds = item.maximized
                 ? {x: 0, y: 0, width: limits.width, height: limits.height}
-                : place(element, bounds, limits, range);
+                : place(element, item, limits);
             let start;
             if (maximizeChanges?.has(item.class) && element.animate && element.hasAttribute('data-positioned')) {
                 // Sample the actual rectangle, including an in-flight restore or maximize.
@@ -206,7 +214,7 @@ const desktopGeometry = (() => {
         if (commit && !Object.keys(drag.start).every(key => drag.start[key] === drag.current[key])) {
             // Save the displayed rectangle and the workspace it belongs to as one snapshot.
             const bounds = { ...drag.current, reference: {width: drag.limits.width, height: drag.limits.height} };
-            fullSpanOffsets.delete(drag.element);
+            placements.delete(drag.app);
             const earlier = pending.get(drag.app);
             const previous = earlier?.previous ?? new Set();
             previous.add(drag.original);
@@ -218,25 +226,14 @@ const desktopGeometry = (() => {
     }
 
     function updateArea() {
-        if (!canvas || !layout?.shown) return;
-        const current = desktopFrame.workArea(canvas);
-        if (observedArea && Object.keys(current).every(key => current[key] === observedArea[key])) return;
-        observedArea = current;
-        cancelResizes();
-        finish(false);
-        drawWindows();
+        drawWindows(null, true);
     }
-    function scheduleAreaUpdate() {
-        if (!areaFrame) areaFrame = requestAnimationFrame(() => {
-            areaFrame = 0;
-            updateArea();
-        });
-    }
-    const observer = new ResizeObserver(scheduleAreaUpdate);
-    const dockPosition = new MutationObserver(scheduleAreaUpdate);
+    // ResizeObserver runs before paint. Deferring here exposes the previous
+    // window rectangle for a frame whenever the host shrinks past its edge.
+    const observer = new ResizeObserver(updateArea);
+    const dockPosition = new MutationObserver(updateArea);
 
     function sync(next) {
-        if (next?.epoch !== layout?.epoch) openingAreas.clear();
         const nextCanvas = document.querySelector('.desktop-canvas');
         const reset = next?.epoch !== layout?.epoch || nextCanvas !== canvas;
         const changedFrame = reset || !!next?.overviewCount !== !!layout?.overviewCount || !next?.shown || next.fullscreen !== layout?.fullscreen;
@@ -269,6 +266,10 @@ const desktopGeometry = (() => {
             const previous = new Map(layout.windows.map(item => [item.class, item.maximized]));
             maximizeChanges = new Set(next.windows.filter(item =>
                 previous.has(item.class) && previous.get(item.class) !== item.maximized).map(item => item.class));
+        }
+        if (next?.epoch !== layout?.epoch) placements.clear();
+        else for (const name of placements.keys()) {
+            if (!nextCanvas?.querySelector(`.desktop-window.${name}`)) placements.delete(name);
         }
         canvas = nextCanvas;
         layout = next;
