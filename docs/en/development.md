@@ -47,6 +47,8 @@ SSH uses OpenSSL compiled from source and statically linked, and supports OpenSS
 
 After an upgrade, existing host trust records are still used. Even if the default negotiated host key type changes, the client first renegotiates and checks the original fingerprints; if no keys match, the connection is refused before any authentication information is sent.
 
+Trust records are kept per address (host and port), not per server entry. When a server presents a different key, the connection is still refused before authentication, and Arcnix shows both fingerprints with a **Replace trusted host key** dialog. Replacing saves exactly the fingerprint shown, removes the saved SSH credentials bound to the old key, and reconnects; the reconnect pins that fingerprint, so a key that changed again in between is refused. Deleting the last server entry that uses an address also removes that address's trust record, so a different machine that later takes the address (a reassigned LAN IP, a rebuilt VM) is verified like a first connection.
+
 Make sure `perl` and `nasm` can be invoked from the build terminal; a portable Perl can also be specified with the full path to its `perl.exe` via `OPENSSL_SRC_PERL`. The Perl bundled with Git for Windows is not suitable for this MSVC OpenSSL build. Do not set `OPENSSL_NO_VENDOR` or `LIBSSH2_SYS_USE_PKG_CONFIG` to switch to system libraries; the built program should be checked to confirm its import table has no `libssl` / `libcrypto` DLL dependencies.
 
 ```powershell

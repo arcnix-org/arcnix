@@ -279,6 +279,26 @@ pub struct RemoteSession {
     admin_pages: std::collections::HashMap<u64, file_pager::Reader>,
 }
 
+/// The server presented a different key than the one trusted for its address.
+/// Callers can downcast to offer an explicit, user-confirmed replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKeyChanged {
+    pub expected: String,
+    pub observed: String,
+}
+
+impl std::fmt::Display for HostKeyChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SSH host key changed. Saved: {}; current: {}. Authentication was not attempted. Verify the server identity through a trusted channel.",
+            self.expected, self.observed
+        )
+    }
+}
+
+impl std::error::Error for HostKeyChanged {}
+
 struct SearchReader {
     cursor: u64,
     path: String,
@@ -342,9 +362,11 @@ impl PendingConnection {
                 return Ok(candidate);
             }
         }
-        bail!(
-            "SSH host key changed. Saved: {expected}; current: {observed}. Authentication was not attempted. Verify the server identity through a trusted channel."
-        )
+        Err(HostKeyChanged {
+            expected: expected.to_owned(),
+            observed,
+        }
+        .into())
     }
 
     fn open_with_host_key_preference(

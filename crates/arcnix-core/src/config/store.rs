@@ -533,7 +533,20 @@ impl AppConfig {
         let before = self.servers.len();
         self.servers.retain(|s| s.id != id);
         self.transfer_rules.retain(|rule| rule.server_id != id);
+        self.forget_unused_trust();
         before != self.servers.len()
+    }
+
+    /// Trust is keyed by address, so a record outliving every server at that
+    /// address would silently pin whatever machine later takes the address.
+    fn forget_unused_trust(&mut self) {
+        let servers = &self.servers;
+        self.trusted_hosts.retain(|trusted| {
+            let host = host_key(&trusted.host);
+            servers
+                .iter()
+                .any(|server| server.port == trusted.port && host_key(&server.host) == host)
+        });
     }
 
     pub fn set_transfer_rule(
@@ -658,6 +671,7 @@ impl AppConfig {
         self.servers.retain(|s| !removed.contains(&s.id));
         self.transfer_rules
             .retain(|rule| !removed.contains(&rule.server_id));
+        self.forget_unused_trust();
         self.delete_group(id)
     }
 
@@ -871,7 +885,8 @@ mod tests {
         let dir = TestDir::new();
         let store = dir.store();
         let mut config = AppConfig::default();
-        let first = server();
+        let mut first = server();
+        first.id = "first".into();
         let mut second = server();
         second.name = "另一台".into();
         second.host = "another.example.org".into();
@@ -1226,6 +1241,49 @@ mod tests {
         assert!(config.trust_host("host", 22, "SHA256:invalid").is_err());
         config.trust_host("[::1]", 22, &first).unwrap();
         assert_eq!(config.trusted_fingerprint("::1", 22), Some(first.as_str()));
+    }
+    #[test]
+    fn deleting_the_last_server_at_an_address_forgets_its_trust() {
+        let mut config = AppConfig::default();
+        let first = server();
+        let mut second = server();
+        second.id = "second".into();
+        second.name = "second".into();
+        second.host = first.host.to_ascii_uppercase();
+        let mut other = server();
+        other.id = "other".into();
+        other.name = "other".into();
+        other.port = 2222;
+        config.servers = vec![first.clone(), second.clone(), other.clone()];
+        config
+            .trust_host(&first.host, first.port, &fingerprint())
+            .unwrap();
+        config
+            .trust_host(&other.host, other.port, &fingerprint())
+            .unwrap();
+
+        assert!(config.delete_server(&first.id));
+        assert_eq!(
+            config.trusted_fingerprint(&first.host, first.port),
+            Some(fingerprint().as_str()),
+            "another server still uses the address"
+        );
+        assert!(config.delete_server(&second.id));
+        assert_eq!(config.trusted_fingerprint(&first.host, first.port), None);
+        assert_eq!(
+            config.trusted_fingerprint(&other.host, other.port),
+            Some(fingerprint().as_str()),
+            "a different port is a different address"
+        );
+
+        let group = ServerGroup {
+            id: "group".into(),
+            name: "group".into(),
+        };
+        config.groups.push(group);
+        config.servers[0].group_id = Some("group".into());
+        assert!(config.delete_group_and_servers("group"));
+        assert!(config.trusted_hosts.is_empty());
     }
     #[test]
     fn retired_file_size_options_migrate_when_loading_a_configuration() {

@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result};
 use arcnix_core::private_keys::{KeyProtection, key_protection};
-use arcnix_core::remote::{PendingConnection, RemoteSession};
+use arcnix_core::remote::{HostKeyChanged, PendingConnection, RemoteSession};
 use arcnix_core::{AuthMethod, ServerProfile, new_id};
 
 fn fixture_profile(key: &str) -> Result<(ServerProfile, serde_json::Value)> {
@@ -169,6 +169,12 @@ fn changed_host_keys_are_rejected_without_sending_credentials() -> Result<()> {
     let message = format!("{error:#}");
     assert!(message.contains("SSH host key changed"), "{message}");
     assert!(message.contains(expected));
+    let changed = error
+        .downcast_ref::<HostKeyChanged>()
+        .context("a changed host key must be reported as HostKeyChanged")?;
+    assert_eq!(changed.expected, expected);
+    assert_ne!(changed.observed, expected);
+    assert!(message.contains(&changed.observed));
     let audit = fs::read_to_string(fixture["auth_audit"].as_str().context("auth audit")?)?;
     assert!(
         !audit.contains(&profile.username),

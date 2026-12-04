@@ -46,6 +46,12 @@ use workers::*;
 #[derive(Clone, PartialEq, Eq)]
 enum Dialog {
     Update,
+    /// The selected server presented `observed` where `saved` is trusted.
+    ReplaceHostKey {
+        server: String,
+        saved: String,
+        observed: String,
+    },
     OpenDesktopFile(desktop_file_picker::Purpose),
     ConfirmOfficeSave(u64),
     TextEditor,
@@ -1077,8 +1083,8 @@ impl Ui {
             Update::Terminal(event)=>terminal::update(events,event),
             Update::Fingerprint(fingerprint)=>{
                 let known=state.with(|s|s.config.servers.iter().find(|p|Some(&p.id)==s.selected.as_ref()).and_then(|p|s.config.trusted_fingerprint(&p.host,p.port)).map(str::to_owned));
-                if known.as_ref().is_some_and(|f|f!=&fingerprint){
-                    events.disconnect();events.log(format!("拒绝连接：主机密钥发生变化。已保存：{}；当前：{fingerprint}。请通过可信渠道核实后手动更新配置。",known.unwrap()));
+                if let Some(saved)=known.clone().filter(|f|f!=&fingerprint){
+                    events.disconnect();events.host_key_changed(saved,fingerprint);
                 }else{state.revise(|s|s.fingerprint=Some(fingerprint));if known.is_some(){events.authenticate(false);}}
             }
             Update::LocalDesktop(result)=>match result {
@@ -1193,6 +1199,7 @@ impl Ui {
                 else {events.error(format!("错误：{message}"));}
             },
             Update::ConnectionError(message)=>events.connection_failed(Some(&format!("连接失败：{message}")),false),
+            Update::HostKeyChanged{saved,observed}=>events.host_key_changed(saved,observed),
             Update::CredentialPrompt(detail)=>events.connection_failed(detail,true),
             Update::CredentialNotice(message)=>events.error(message),
             Update::Metrics(result)=>observability::metrics_event(events,response.serial,result),
@@ -1572,6 +1579,36 @@ impl Ui {
         if !keys.is_empty() {
             self.send(Action::ForgetCredentials(keys, false));
         }
+    }
+    /// Never trusts the new key here: the user replaces it explicitly after
+    /// verifying it, and the reconnect then pins exactly that key.
+    fn host_key_changed(&self, saved: String, observed: String) {
+        let message = format!(
+            "连接失败：SSH 主机密钥发生变化。已保存：{saved}；当前：{observed}。未尝试认证，请通过可信渠道核实服务器身份。"
+        );
+        self.state.revise(|s| {
+            s.connecting = false;
+            s.fingerprint = None;
+            s.sync_scope = None;
+            s.secret.clear();
+            s.connecting_with_saved_credential = false;
+            s.remember_ssh_credential = false;
+            s.connect_prompt_skipped = false;
+            if let Some(server) = s.selected.clone()
+                && matches!(s.dialog, None | Some(Dialog::Connect))
+                && !file_task_busy(s)
+            {
+                show_dialog(
+                    s,
+                    Dialog::ReplaceHostKey {
+                        server,
+                        saved,
+                        observed,
+                    },
+                );
+            }
+        });
+        self.error(message);
     }
     fn connection_failed(&self, detail: Option<&str>, prompt: bool) {
         self.state.revise(|s| {
