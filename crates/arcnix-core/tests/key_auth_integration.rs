@@ -163,7 +163,17 @@ fn changed_host_keys_are_rejected_without_sending_credentials() -> Result<()> {
     let (mut profile, fixture) = fixture_profile("client_key_ed25519")?;
     profile.username = format!("must-not-authenticate-{}", new_id());
     let expected = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    let error = PendingConnection::open_for_known_host(&profile, expected)
+    let background = PendingConnection::open_for_known_host(&profile, expected)
+        .err()
+        .context("a different host key was accepted")?;
+    assert!(
+        !background
+            .downcast_ref::<HostKeyChanged>()
+            .context("background connections report the change too")?
+            .complete,
+        "background connections never read the key offer"
+    );
+    let error = PendingConnection::open_for_known_host_to_replace(&profile, expected)
         .err()
         .context("a different host key was accepted")?;
     let message = format!("{error:#}");

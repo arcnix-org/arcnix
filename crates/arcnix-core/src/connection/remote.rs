@@ -318,25 +318,47 @@ fn host_key_family(algorithm: &str) -> &str {
     }
 }
 
-/// Real KEXINIT packets are a few KiB; this bounds a hostile server.
+/// Real KEXINIT packets are a few KiB; this bounds a hostile server's memory.
 const MAX_KEXINIT_PACKET: usize = 35_000;
+const KEY_OFFER_BUDGET: Duration = Duration::from_secs(3);
+
+/// Bounds every read by one overall deadline, not a fresh timeout per read.
+struct DeadlineReader<'a> {
+    socket: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        self.socket.set_read_timeout(Some(remaining))?;
+        (&*self.socket).read(buf)
+    }
+}
 
 /// The host key algorithms a server offers, from the cleartext KEXINIT it
 /// sends before any key exchange. libssh2 reports a type the server lacks
 /// and a timed-out or dropped exchange with the same error (-5), so only
 /// the offer itself shows which keys a search left unchecked.
 fn offered_host_key_algorithms(peer: SocketAddr, deadline: Instant) -> Result<Vec<String>> {
+    // A server that waits for our KEXINIT, or sends slowly, only makes the
+    // search incomplete; it must not hold the refusal much longer.
+    let deadline = deadline.min(Instant::now() + KEY_OFFER_BUDGET);
     let remaining = deadline
         .checked_duration_since(Instant::now())
         .context("SSH connection timed out")?;
     let socket = TcpStream::connect_timeout(&peer, remaining)?;
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .context("SSH connection timed out")?;
-    socket.set_read_timeout(Some(remaining))?;
     socket.set_write_timeout(Some(remaining))?;
     (&socket).write_all(b"SSH-2.0-Arcnix\r\n")?;
-    let mut reader = io::BufReader::new(&socket).take((MAX_KEXINIT_PACKET + 8 * 1024) as u64);
+    let reader = DeadlineReader {
+        socket: &socket,
+        deadline,
+    };
+    let mut reader = io::BufReader::new(reader).take((MAX_KEXINIT_PACKET + 8 * 1024) as u64);
     // RFC 4253 allows other lines before the identification string.
     loop {
         let mut line = Vec::new();
@@ -412,16 +434,33 @@ impl PendingConnection {
             profile,
             None,
             Instant::now() + Duration::from_secs(settings.timeout_seconds.into()),
+            None,
         )
     }
 
     /// Re-negotiate the previously trusted host key when crypto backends have
     /// different defaults. Never trusts a different key or sends credentials.
     pub fn open_for_known_host(profile: &ServerProfile, expected: &str) -> Result<Self> {
+        Self::search_known_host(profile, expected, false)
+    }
+
+    /// Like [`Self::open_for_known_host`], but on a mismatch also reads the
+    /// server's key offer so [`HostKeyChanged::complete`] can be true. For the
+    /// interactive connection that offers a replacement; background
+    /// connections skip the extra connection.
+    pub fn open_for_known_host_to_replace(profile: &ServerProfile, expected: &str) -> Result<Self> {
+        Self::search_known_host(profile, expected, true)
+    }
+
+    fn search_known_host(
+        profile: &ServerProfile,
+        expected: &str,
+        read_offer: bool,
+    ) -> Result<Self> {
         let settings = profile.connection.unwrap_or_default();
         settings.validate()?;
         let deadline = Instant::now() + Duration::from_secs(settings.timeout_seconds.into());
-        let initial = Self::open_with_host_key_preference(profile, None, deadline)?;
+        let initial = Self::open_with_host_key_preference(profile, None, deadline, None)?;
         if initial.fingerprint == expected {
             return Ok(initial);
         }
@@ -457,7 +496,7 @@ impl PendingConnection {
             // A failure leaves this type unchecked; the offer below decides
             // whether the server actually has such a key.
             if let Ok(candidate) =
-                Self::open_with_host_key_preference(profile, Some(preference), deadline)
+                Self::open_with_host_key_preference(profile, Some(preference), deadline, peer)
             {
                 if candidate.fingerprint == expected {
                     return Ok(candidate);
@@ -474,13 +513,15 @@ impl PendingConnection {
         // Read only now, when the connection is refused anyway. Complete
         // means every key the server offers was compared, including types
         // this client cannot negotiate.
-        let complete = peer
-            .and_then(|peer| offered_host_key_algorithms(peer, deadline).ok())
-            .is_some_and(|offered| {
-                offered
-                    .iter()
-                    .all(|algorithm| checked.contains(host_key_family(algorithm)))
-            });
+        let complete = read_offer
+            && peer
+                .and_then(|peer| offered_host_key_algorithms(peer, deadline).ok())
+                .is_some_and(|offered| {
+                    !offered.is_empty()
+                        && offered
+                            .iter()
+                            .all(|algorithm| checked.contains(host_key_family(algorithm)))
+                });
         Err(HostKeyChanged {
             expected: expected.to_owned(),
             observed,
@@ -496,10 +537,13 @@ impl PendingConnection {
         .into())
     }
 
+    /// `address` pins the connection to an already reached address instead
+    /// of resolving the host again.
     fn open_with_host_key_preference(
         profile: &ServerProfile,
         preference: Option<&str>,
         deadline: Instant,
+        address: Option<SocketAddr>,
     ) -> Result<Self> {
         ensure!(
             !profile.host.trim().is_empty() && profile.port != 0,
@@ -533,19 +577,24 @@ impl PendingConnection {
             }
             None => (host, None),
         };
-        let (resolved, receiver) = std::sync::mpsc::sync_channel(1);
-        let hostname = host.to_owned();
         let port = profile.port;
-        std::thread::spawn(move || {
-            let result = (hostname.as_str(), port)
-                .to_socket_addrs()
-                .map(|addresses| addresses.collect::<Vec<_>>());
-            let _ = resolved.send(result);
-        });
-        let addresses = receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("SSH name resolution timed out")?
-            .context("Cannot resolve SSH host")?;
+        let addresses = match address {
+            Some(address) => vec![address],
+            None => {
+                let (resolved, receiver) = std::sync::mpsc::sync_channel(1);
+                let hostname = host.to_owned();
+                std::thread::spawn(move || {
+                    let result = (hostname.as_str(), port)
+                        .to_socket_addrs()
+                        .map(|addresses| addresses.collect::<Vec<_>>());
+                    let _ = resolved.send(result);
+                });
+                receiver
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .context("SSH name resolution timed out")?
+                    .context("Cannot resolve SSH host")?
+            }
+        };
         let mut last_error = None;
         let mut socket = None;
         for addr in addresses {

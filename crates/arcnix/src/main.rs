@@ -1595,7 +1595,8 @@ impl Ui {
         let message = format!(
             "连接失败：SSH 主机密钥发生变化。已保存：{saved}；当前：{observed}。未尝试认证，请通过可信渠道核实服务器身份。"
         );
-        let mut shown = true;
+        // Why the dialog could not open; reconnecting later offers it.
+        let mut blocked = None;
         self.state.revise(|s| {
             s.connecting = false;
             s.fingerprint = None;
@@ -1618,8 +1619,12 @@ impl Ui {
                         complete,
                     },
                 );
-            } else {
-                shown = false;
+            } else if s.selected.is_some() {
+                blocked = Some(if file_task_busy(s) {
+                    "等待文件任务完成后，重新连接即可核对并替换主机密钥。"
+                } else {
+                    "关闭当前对话框后，重新连接即可核对并替换主机密钥。"
+                });
                 if s.dialog == Some(Dialog::Connect) {
                     // A running file task keeps the Connect dialog; explain there.
                     s.dialog_error = message.clone();
@@ -1627,9 +1632,8 @@ impl Ui {
             }
         });
         self.error(message);
-        if !shown {
-            // Reconnecting when no other window is open offers the replacement.
-            self.log("关闭当前对话框并等待文件任务完成后，重新连接即可核对并替换主机密钥。");
+        if let Some(hint) = blocked {
+            self.log(hint);
         }
     }
     fn connection_failed(&self, detail: Option<&str>, prompt: bool) {

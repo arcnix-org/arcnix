@@ -1626,9 +1626,9 @@ pub(crate) fn start_with_limiter(
                             }
                         }
                         let connection = match expected {
-                            Some(expected) => {
-                                PendingConnection::open_for_known_host(&profile, &expected)?
-                            }
+                            Some(expected) => PendingConnection::open_for_known_host_to_replace(
+                                &profile, &expected,
+                            )?,
                             None => PendingConnection::open(&profile)?,
                         };
                         let fingerprint = connection.fingerprint().to_string();
