@@ -205,7 +205,12 @@ pub struct Restored {
 pub fn prepare_restore(source: &Loaded, current: &AppConfig, path: &Path) -> Result<RestorePlan> {
     let mut candidate = (*source.config).clone();
     let imported_trust = candidate.trusted_hosts.len();
-    candidate.trusted_hosts = current.trusted_hosts.clone();
+    // Drop records that were already orphaned, so a restored server at a
+    // reused address is not pinned to an old machine. Trust for servers the
+    // restore removes stays, so undoing the restore keeps it.
+    let mut local = current.clone();
+    local.forget_unused_trust();
+    candidate.trusted_hosts = local.trusted_hosts;
     config_bytes(&candidate)?;
     let disk = CurrentFile::capture(path)?;
     ensure!(
@@ -388,6 +393,42 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".arcnix-config-snapshot-")
         }));
+    }
+    #[test]
+    fn restore_does_not_pin_a_restored_server_to_an_orphaned_record() {
+        let root = Root::new();
+        let backup = prepare_export(&sample(&root), &root.0, "backup.json").unwrap();
+        backup.write().unwrap();
+        let source = read(&backup.destination).unwrap();
+        let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode([9; 32]));
+        let mut current = AppConfig::default();
+        let dropped = ServerProfile {
+            id: "dropped".into(),
+            name: "Dropped by restore".into(),
+            host: "dropped.test".into(),
+            username: "ops".into(),
+            ..Default::default()
+        };
+        current.servers.push(dropped);
+        for host in ["alpha.test", "dropped.test"] {
+            current.trusted_hosts.push(TrustedHost {
+                host: host.into(),
+                port: 22,
+                fingerprint: fingerprint.clone(),
+            });
+        }
+        let store = ConfigStore::at(root.path("config.json"));
+        let plan = prepare_restore(&source, &current, store.path()).unwrap();
+        assert_eq!(
+            plan.candidate.trusted_fingerprint("alpha.test", 22),
+            None,
+            "no current server used alpha.test, so the restored one starts untrusted"
+        );
+        assert_eq!(
+            plan.candidate.trusted_fingerprint("dropped.test", 22),
+            Some(fingerprint.as_str()),
+            "trust for a server the restore removes survives for an undo"
+        );
     }
     #[test]
     fn restore_preserves_local_trust_and_original_bytes_and_refuses_stale_inputs() {
