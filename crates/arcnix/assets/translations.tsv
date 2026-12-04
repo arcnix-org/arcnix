@@ -58,6 +58,7 @@ Arcnix 已就绪。新建服务器并连接，或浏览本地目录。	Arcnix is
 已信任的主机密钥已变化，请关闭对话框后重新连接。	The trusted host key changed. Close this dialog and connect again.
 已替换 SSH 主机密钥	SSH host key replaced
 文件任务仍在处理当前请求，请等待完成后再替换。	A file task is still processing the current request. Wait for it to finish before replacing the key.
+系统软件任务正在执行，请等待完成后再替换。	A system software task is running. Wait for it to finish before replacing the key.
 拒绝连接：连接期间已保存了此地址的主机密钥（{saved}），与本次收到的密钥（{fingerprint}）不一致。请重新连接以核对。	Connection refused: a host key for this address ({saved}) was saved during the connection and does not match the received key ({fingerprint}). Connect again to check it.
 等待文件任务完成后，重新连接即可核对并替换主机密钥。	Let the file task finish, then connect again to check and replace the host key.
 关闭当前对话框后，重新连接即可核对并替换主机密钥。	Close the open dialog, then connect again to check and replace the host key.
