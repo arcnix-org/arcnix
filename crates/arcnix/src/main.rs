@@ -1512,13 +1512,25 @@ impl Ui {
         let details = self.state.with(|s| {
             let profile = selected_profile(s)?.clone();
             let fingerprint = s.fingerprint.clone()?;
-            let known =
-                s.config.trusted_fingerprint(&profile.host, profile.port) == Some(&fingerprint);
-            Some((profile, fingerprint, known))
+            let saved = s
+                .config
+                .trusted_fingerprint(&profile.host, profile.port)
+                .map(str::to_owned);
+            Some((profile, fingerprint, saved))
         });
-        let Some((profile, fingerprint, mut trusted)) = details else {
+        let Some((profile, fingerprint, saved)) = details else {
             return;
         };
+        // Trust for this address may have been saved while the first-connection
+        // prompt was open; never overwrite or bypass it from here.
+        if let Some(saved) = saved.as_ref().filter(|saved| **saved != fingerprint) {
+            self.disconnect();
+            self.error(format!(
+                "拒绝连接：连接期间已保存了此地址的主机密钥（{saved}），与本次收到的密钥（{fingerprint}）不一致。请重新连接以核对。"
+            ));
+            return;
+        }
+        let mut trusted = saved.is_some();
         if save_trust {
             let mut config = self.state.with(|s| s.config.clone());
             let result = config
@@ -1606,7 +1618,10 @@ impl Ui {
             s.remember_ssh_credential = false;
             s.connect_prompt_skipped = false;
             if let Some(server) = s.selected.clone()
-                && matches!(s.dialog, None | Some(Dialog::Connect))
+                && matches!(
+                    s.dialog,
+                    None | Some(Dialog::Connect | Dialog::ReplaceHostKey { .. })
+                )
                 && !file_task_busy(s)
             {
                 show_dialog(
