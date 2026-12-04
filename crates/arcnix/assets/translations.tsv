@@ -49,6 +49,9 @@ Arcnix 已就绪。新建服务器并连接，或浏览本地目录。	Arcnix is
 可能是该地址已换成另一台机器，或服务器重装了系统；也可能有人正在冒充这台服务器。请先通过可信渠道（例如服务器控制台）核对当前指纹，确认无误后再替换。	The address may now belong to another machine, or the server was reinstalled. Someone may also be impersonating this server. Verify the current fingerprint through a trusted channel, such as the server console, before replacing it.
 已信任	Trusted
 当前	Current
+当前（{type}）	Current ({type})
+此服务器的 SSH 主机密钥与已信任的密钥不一致。	This server's SSH host key does not match the trusted key.
+无法将服务器的其他主机密钥与已保存的指纹 {fingerprint} 核对：{error}。未尝试认证，请重新连接。	Could not check the server's other host keys against the saved fingerprint {fingerprint}: {error}. Authentication was not attempted. Try connecting again.
 替换后会清除此地址已保存的 SSH 凭据，连接时需要重新输入。	Replacing the key removes saved SSH credentials for this address. Enter them again to connect.
 替换并连接	Replace and connect
 连接状态已变化，请关闭对话框后重新连接。	The connection state changed. Close this dialog and connect again.

@@ -348,6 +348,7 @@ pub enum Update {
     HostKeyChanged {
         saved: String,
         observed: String,
+        key_type: Option<String>,
     },
     CredentialPrompt(Option<&'static str>),
     CredentialNotice(&'static str),
@@ -2218,6 +2219,7 @@ pub(crate) fn start_with_limiter(
                             Some(changed) => Update::HostKeyChanged {
                                 saved: changed.expected.clone(),
                                 observed: changed.observed.clone(),
+                                key_type: changed.key_type.clone(),
                             },
                             None => Update::ConnectionError(format!("{error:#}")),
                         },
@@ -2494,9 +2496,14 @@ mod tests {
             Update::HostKeyChanged {
                 saved: reported,
                 observed,
+                key_type,
             } => {
                 assert_eq!(reported, saved);
                 assert!(observed.starts_with("SHA256:") && observed != saved);
+                assert!(
+                    matches!(key_type.as_deref(), Some("ssh-rsa" | "ssh-ed25519")),
+                    "{key_type:?}"
+                );
             }
             Update::ConnectionError(error) => anyhow::bail!("untyped failure: {error}"),
             _ => anyhow::bail!("expected a host key change"),

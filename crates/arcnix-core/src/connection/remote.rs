@@ -285,6 +285,18 @@ pub struct RemoteSession {
 pub struct HostKeyChanged {
     pub expected: String,
     pub observed: String,
+    /// The key type of `observed`, such as `ssh-ed25519`, when negotiated.
+    pub key_type: Option<String>,
+}
+
+/// libssh2 reports a host key type the server does not offer as a key
+/// exchange failure; the initial handshake already agreed on everything else.
+fn offers_no_such_host_key(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ssh2::Error>()
+            .is_some_and(|error| error.code() == ErrorCode::Session(-5))
+    })
 }
 
 impl std::fmt::Display for HostKeyChanged {
@@ -338,6 +350,7 @@ impl PendingConnection {
         drop(initial);
         // RSA SHA-2 signatures use the same RSA public key/fingerprint as the
         // old backend. Do not re-enable SHA-1/DSA to recover a historical pin.
+        let mut inconclusive = None;
         for preference in [
             "rsa-sha2-512,rsa-sha2-256",
             "ecdsa-sha2-nistp256",
@@ -345,9 +358,6 @@ impl PendingConnection {
             "ecdsa-sha2-nistp521",
             "ssh-ed25519",
         ] {
-            if Instant::now() >= deadline {
-                break;
-            }
             if preference
                 .split(',')
                 .any(|item| Some(item) == method.as_deref())
@@ -355,16 +365,37 @@ impl PendingConnection {
             {
                 continue;
             }
-            if let Ok(candidate) =
-                Self::open_with_host_key_preference(profile, Some(preference), deadline)
-                && candidate.fingerprint == expected
-            {
-                return Ok(candidate);
+            if Instant::now() >= deadline {
+                inconclusive = Some(anyhow::anyhow!("SSH connection timed out"));
+                break;
             }
+            match Self::open_with_host_key_preference(profile, Some(preference), deadline) {
+                Ok(candidate) if candidate.fingerprint == expected => return Ok(candidate),
+                Ok(_) => {}
+                // The server has no key of this type, so the pin is not one.
+                Err(error) if offers_no_such_host_key(&error) => {}
+                Err(error) => {
+                    inconclusive.get_or_insert(error);
+                }
+            }
+        }
+        // Only a complete search proves the key changed. A replacement offer
+        // must not follow a timeout or a dropped connection.
+        if let Some(error) = inconclusive {
+            bail!(
+                "Could not check the server's other host keys against the saved fingerprint {expected}: {error:#}. Authentication was not attempted. Try connecting again."
+            );
         }
         Err(HostKeyChanged {
             expected: expected.to_owned(),
             observed,
+            key_type: method.map(|method| {
+                if method.starts_with("rsa-sha2-") {
+                    "ssh-rsa".to_owned()
+                } else {
+                    method
+                }
+            }),
         }
         .into())
     }

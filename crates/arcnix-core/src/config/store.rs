@@ -523,6 +523,7 @@ impl AppConfig {
                 server.locations.last_remote = None;
             }
             *existing = server;
+            self.forget_unused_trust();
         } else {
             self.servers.push(server);
         }
@@ -1284,6 +1285,29 @@ mod tests {
         config.servers[0].group_id = Some("group".into());
         assert!(config.delete_group_and_servers("group"));
         assert!(config.trusted_hosts.is_empty());
+    }
+    #[test]
+    fn moving_the_last_server_off_an_address_forgets_its_trust() {
+        let mut config = AppConfig::default();
+        let mut moved = server();
+        moved.id = "moved".into();
+        config.upsert_server(moved.clone()).unwrap();
+        config
+            .trust_host(&moved.host, moved.port, &fingerprint())
+            .unwrap();
+
+        moved.name = "renamed".into();
+        config.upsert_server(moved.clone()).unwrap();
+        assert!(
+            config
+                .trusted_fingerprint(&moved.host, moved.port)
+                .is_some()
+        );
+
+        let old_host = moved.host.clone();
+        moved.host = "example.net".into();
+        config.upsert_server(moved).unwrap();
+        assert_eq!(config.trusted_fingerprint(&old_host, 22), None);
     }
     #[test]
     fn retired_file_size_options_migrate_when_loading_a_configuration() {

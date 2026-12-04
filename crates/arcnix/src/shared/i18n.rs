@@ -297,6 +297,17 @@ mod tests {
             ),
             "Connection failed: SSH host key changed. Saved: SHA256:old; current: SHA256:new. Authentication was not attempted. Verify the server identity through a trusted channel."
         );
+        assert_eq!(
+            translate_for("当前（ssh-ed25519）", Language::English),
+            "Current (ssh-ed25519)"
+        );
+        assert_eq!(
+            translate_for(
+                "Could not check the server's other host keys against the saved fingerprint SHA256:old: SSH connection timed out. Authentication was not attempted. Try connecting again.",
+                Language::SimplifiedChinese
+            ),
+            "无法将服务器的其他主机密钥与已保存的指纹 SHA256:old 核对：SSH connection timed out。未尝试认证，请重新连接。"
+        );
     }
     #[test]
     fn translates_templates_preserving_values_and_reordering() {

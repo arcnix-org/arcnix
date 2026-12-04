@@ -1349,53 +1349,64 @@ fn delete_dialog(ui: Ui, kind: DeleteKind) -> impl Widget {
 
 fn replace_host_key_dialog(ui: Ui) -> impl Widget {
     let state = ui.state;
-    let (server, saved, observed) = state
+    let (server, saved, observed, key_type) = state
         .with(|s| match &s.dialog {
             Some(Dialog::ReplaceHostKey {
                 server,
                 saved,
                 observed,
-            }) => Some((server.clone(), saved.clone(), observed.clone())),
+                key_type,
+            }) => Some((
+                server.clone(),
+                saved.clone(),
+                observed.clone(),
+                key_type.clone(),
+            )),
             _ => None,
         })
         .unwrap_or_default();
-    let (name, address) = state
+    let description = state
         .with(|s| {
-            s.config
-                .available_servers()
-                .find(|p| p.id == server)
-                .map(|p| {
-                    let address = if p.host.contains(':') && !p.host.starts_with('[') {
-                        format!("[{}]:{}", p.host, p.port)
-                    } else {
-                        format!("{}:{}", p.host, p.port)
-                    };
-                    (p.name.clone(), address)
-                })
+            s.config.servers.iter().find(|p| p.id == server).map(|p| {
+                let address = if p.host.contains(':') && !p.host.starts_with('[') {
+                    format!("[{}]:{}", p.host, p.port)
+                } else {
+                    format!("{}:{}", p.host, p.port)
+                };
+                format!(
+                    "“{}”（{address}）的 SSH 主机密钥与已信任的密钥不一致。",
+                    p.name
+                )
+            })
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| "此服务器的 SSH 主机密钥与已信任的密钥不一致。".to_owned());
+    // The console check needs the matching key file, e.g. ssh_host_ed25519_key.pub.
+    let current = match &key_type {
+        Some(key_type) => format!("当前（{key_type}）"),
+        None => "当前".to_owned(),
+    };
     let confirm = ui.clone();
     modal(
         ui.clone(),
         "替换已信任的主机密钥",
         col().class("dialog-stack").fill((
-            text().class("dialog-description").content(i18n::translate(&format!(
-                "“{name}”（{address}）的 SSH 主机密钥与已信任的密钥不一致。"
-            ))),
-            text().class("subtle").content(i18n::translate(
+            text()
+                .class("dialog-description")
+                .content(i18n::bind(description)),
+            text().class("subtle").content(i18n::bind(
                 "可能是该地址已换成另一台机器，或服务器重装了系统；也可能有人正在冒充这台服务器。请先通过可信渠道（例如服务器控制台）核对当前指纹，确认无误后再替换。",
             )),
-            text().class("field-label").content(i18n::translate("已信任")),
+            text().class("field-label").content(i18n::bind("已信任")),
             text()
                 .class("fingerprint")
                 .selectable(true)
                 .content(saved.clone()),
-            text().class("field-label").content(i18n::translate("当前")),
+            text().class("field-label").content(i18n::bind(current)),
             text()
                 .class("fingerprint")
                 .selectable(true)
                 .content(observed.clone()),
-            text().class("hint").content(i18n::translate(
+            text().class("hint").content(i18n::bind(
                 "替换后会清除此地址已保存的 SSH 凭据，连接时需要重新输入。",
             )),
         )),
