@@ -525,6 +525,9 @@ impl AppConfig {
             *existing = server;
             self.forget_unused_trust();
         } else {
+            // A record left from before (an older version, a restore) must
+            // not pin a new server that reuses the address.
+            self.forget_unused_trust();
             self.servers.push(server);
         }
         Ok(())
@@ -1308,6 +1311,25 @@ mod tests {
         moved.host = "example.net".into();
         config.upsert_server(moved).unwrap();
         assert_eq!(config.trusted_fingerprint(&old_host, 22), None);
+    }
+    #[test]
+    fn a_new_server_does_not_inherit_an_orphaned_trust_record() {
+        let mut config = AppConfig::default();
+        // As left by an older version after deleting the only server there.
+        config
+            .trust_host("example.org", 22, &fingerprint())
+            .unwrap();
+        let mut kept = server();
+        kept.id = "kept".into();
+        kept.host = "kept.example".into();
+        config.servers.push(kept.clone());
+        config.trust_host(&kept.host, 22, &fingerprint()).unwrap();
+
+        let mut added = server();
+        added.id = "added".into();
+        config.upsert_server(added.clone()).unwrap();
+        assert_eq!(config.trusted_fingerprint(&added.host, added.port), None);
+        assert!(config.trusted_fingerprint(&kept.host, 22).is_some());
     }
     #[test]
     fn retired_file_size_options_migrate_when_loading_a_configuration() {

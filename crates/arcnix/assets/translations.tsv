@@ -51,7 +51,7 @@ Arcnix 已就绪。新建服务器并连接，或浏览本地目录。	Arcnix is
 当前	Current
 当前（{type}）	Current ({type})
 此服务器的 SSH 主机密钥与已信任的密钥不一致。	This server's SSH host key does not match the trusted key.
-部分密钥类型未能检查（连接超时或中断），已保存的密钥可能仍然有效。建议先取消并重新连接。	Some key types could not be checked (the connection timed out or dropped), so the saved key may still be valid. Cancel and connect again first.
+部分密钥类型未能检查（连接超时或中断），已保存的密钥可能仍然有效。建议先取消，稍后再重新连接。	Some key types could not be checked (the connection timed out or dropped), so the saved key may still be valid. Cancel and connect again a little later.
 替换后会清除此地址已保存的 SSH 凭据，连接时需要重新输入。	Replacing the key removes saved SSH credentials for this address. Enter them again to connect.
 替换并连接	Replace and connect
 连接状态已变化，请关闭对话框后重新连接。	The connection state changed. Close this dialog and connect again.

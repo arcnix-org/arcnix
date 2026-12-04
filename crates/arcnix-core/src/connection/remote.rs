@@ -525,13 +525,7 @@ impl PendingConnection {
         Err(HostKeyChanged {
             expected: expected.to_owned(),
             observed,
-            key_type: method.map(|method| {
-                if method.starts_with("rsa-sha2-") {
-                    "ssh-rsa".to_owned()
-                } else {
-                    method
-                }
-            }),
+            key_type: method.as_deref().map(host_key_family).map(str::to_owned),
             complete,
         }
         .into())
