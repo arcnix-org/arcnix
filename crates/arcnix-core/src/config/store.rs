@@ -512,6 +512,9 @@ impl AppConfig {
         if let Some(group) = &server.group_id {
             ensure!(self.groups.iter().any(|g| &g.id == group), "所选分组不存在");
         }
+        // A record left from before (an older version, a restore) must not
+        // pin a server that is added at, or moved to, a reused address.
+        self.forget_unused_trust();
         if let Some(existing) = self.servers.iter_mut().find(|s| s.id == server.id) {
             if existing.host != server.host
                 || existing.port != server.port
@@ -525,9 +528,6 @@ impl AppConfig {
             *existing = server;
             self.forget_unused_trust();
         } else {
-            // A record left from before (an older version, a restore) must
-            // not pin a new server that reuses the address.
-            self.forget_unused_trust();
             self.servers.push(server);
         }
         Ok(())
@@ -1330,6 +1330,17 @@ mod tests {
         config.upsert_server(added.clone()).unwrap();
         assert_eq!(config.trusted_fingerprint(&added.host, added.port), None);
         assert!(config.trusted_fingerprint(&kept.host, 22).is_some());
+
+        config
+            .trust_host("orphan.example", 22, &fingerprint())
+            .unwrap();
+        kept.host = "orphan.example".into();
+        config.upsert_server(kept).unwrap();
+        assert_eq!(
+            config.trusted_fingerprint("orphan.example", 22),
+            None,
+            "a server moved onto an orphaned address starts untrusted"
+        );
     }
     #[test]
     fn retired_file_size_options_migrate_when_loading_a_configuration() {

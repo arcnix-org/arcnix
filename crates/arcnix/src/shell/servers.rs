@@ -1427,7 +1427,7 @@ fn replace_host_key_dialog(ui: Ui) -> impl Widget {
                     if request(s).4 { "hidden" } else { "form-error" }.to_owned()
                 }))
                 .content(i18n::bind(
-                    "部分密钥类型未能检查（连接超时或中断），已保存的密钥可能仍然有效。建议先取消，稍后再重新连接。",
+                    "部分密钥类型未能检查（连接超时、中断，或服务器提供了阿牛桌面无法核对的类型），已保存的密钥可能仍然有效。若是连接问题，稍后重新连接可能会有帮助。",
                 )),
             text().class("hint").content(i18n::bind(
                 "替换后会清除此地址已保存的 SSH 凭据，连接时需要重新输入。",
