@@ -513,9 +513,15 @@ impl AppConfig {
             ensure!(self.groups.iter().any(|g| &g.id == group), "所选分组不存在");
         }
         // A record left from before (an older version, a restore) must not
-        // pin a server that is added at, or moved to, a reused address.
-        // Restores keep local trust as is, so an undo does not lose it.
-        self.forget_unused_trust();
+        // pin a server that is added at, or moved to, a reused address. Only
+        // the addresses involved are touched: a restore keeps other records
+        // so that undoing it does not lose them.
+        self.forget_trust_if_unused(&server.host, server.port);
+        let previous = self
+            .servers
+            .iter()
+            .find(|s| s.id == server.id)
+            .map(|s| (s.host.clone(), s.port));
         if let Some(existing) = self.servers.iter_mut().find(|s| s.id == server.id) {
             if existing.host != server.host
                 || existing.port != server.port
@@ -527,31 +533,37 @@ impl AppConfig {
                 server.locations.last_remote = None;
             }
             *existing = server;
-            self.forget_unused_trust();
         } else {
             self.servers.push(server);
+        }
+        if let Some((host, port)) = previous {
+            self.forget_trust_if_unused(&host, port);
         }
         Ok(())
     }
 
     pub fn delete_server(&mut self, id: &str) -> bool {
-        let before = self.servers.len();
+        let removed = self
+            .servers
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.host.clone(), s.port));
         self.servers.retain(|s| s.id != id);
         self.transfer_rules.retain(|rule| rule.server_id != id);
-        self.forget_unused_trust();
-        before != self.servers.len()
+        if let Some((host, port)) = &removed {
+            self.forget_trust_if_unused(host, *port);
+        }
+        removed.is_some()
     }
 
     /// Trust is keyed by address, so a record outliving every server at that
     /// address would silently pin whatever machine later takes the address.
-    fn forget_unused_trust(&mut self) {
-        let servers = &self.servers;
-        self.trusted_hosts.retain(|trusted| {
-            let host = host_key(&trusted.host);
-            servers
-                .iter()
-                .any(|server| server.port == trusted.port && host_key(&server.host) == host)
-        });
+    fn forget_trust_if_unused(&mut self, host: &str, port: u16) {
+        let host = host_key(host);
+        let at_address = |h: &str, p: u16| p == port && host_key(h) == host;
+        if !self.servers.iter().any(|s| at_address(&s.host, s.port)) {
+            self.trusted_hosts.retain(|t| !at_address(&t.host, t.port));
+        }
     }
 
     pub fn set_transfer_rule(
@@ -673,10 +685,18 @@ impl AppConfig {
             .filter(|s| s.group_id.as_deref() == Some(id))
             .map(|s| s.id.clone())
             .collect();
+        let addresses: Vec<_> = self
+            .servers
+            .iter()
+            .filter(|s| removed.contains(&s.id))
+            .map(|s| (s.host.clone(), s.port))
+            .collect();
         self.servers.retain(|s| !removed.contains(&s.id));
         self.transfer_rules
             .retain(|rule| !removed.contains(&rule.server_id));
-        self.forget_unused_trust();
+        for (host, port) in addresses {
+            self.forget_trust_if_unused(&host, port);
+        }
         self.delete_group(id)
     }
 
@@ -1341,6 +1361,28 @@ mod tests {
             config.trusted_fingerprint("orphan.example", 22),
             None,
             "a server moved onto an orphaned address starts untrusted"
+        );
+    }
+    #[test]
+    fn unrelated_edits_keep_trust_a_restore_left_for_an_undo() {
+        let mut config = AppConfig::default();
+        config
+            .trust_host("removed-by-restore.example", 22, &fingerprint())
+            .unwrap();
+        let mut other = server();
+        other.id = "other".into();
+        config.upsert_server(other.clone()).unwrap();
+        other.tags = vec!["edited".into()];
+        config.upsert_server(other.clone()).unwrap();
+        let mut gone = server();
+        gone.id = "gone".into();
+        gone.host = "gone.example".into();
+        config.upsert_server(gone).unwrap();
+        assert!(config.delete_server("gone"));
+        assert!(
+            config
+                .trusted_fingerprint("removed-by-restore.example", 22)
+                .is_some()
         );
     }
     #[test]
