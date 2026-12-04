@@ -514,6 +514,7 @@ impl AppConfig {
         }
         // A record left from before (an older version, a restore) must not
         // pin a server that is added at, or moved to, a reused address.
+        // Restores keep local trust as is, so an undo does not lose it.
         self.forget_unused_trust();
         if let Some(existing) = self.servers.iter_mut().find(|s| s.id == server.id) {
             if existing.host != server.host
@@ -543,7 +544,7 @@ impl AppConfig {
 
     /// Trust is keyed by address, so a record outliving every server at that
     /// address would silently pin whatever machine later takes the address.
-    pub(crate) fn forget_unused_trust(&mut self) {
+    fn forget_unused_trust(&mut self) {
         let servers = &self.servers;
         self.trusted_hosts.retain(|trusted| {
             let host = host_key(&trusted.host);

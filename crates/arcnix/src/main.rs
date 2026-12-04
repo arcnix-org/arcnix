@@ -1625,10 +1625,6 @@ impl Ui {
                 } else {
                     "关闭当前对话框后，重新连接即可核对并替换主机密钥。"
                 });
-                if s.dialog == Some(Dialog::Connect) {
-                    // A running file task keeps the Connect dialog; explain there.
-                    s.dialog_error = message.clone();
-                }
             }
         });
         self.error(message);
