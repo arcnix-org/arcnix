@@ -1427,6 +1427,12 @@ fn replace_host_key_dialog(ui: Ui) -> impl Widget {
                             && !s.connecting,
                         "连接状态已变化，请关闭对话框后重新连接。"
                     );
+                    // The reconnect would stop at a running file task after the
+                    // key was replaced and the saved credentials removed.
+                    anyhow::ensure!(
+                        !file_task_busy(s),
+                        "文件任务仍在处理当前请求，请等待完成后再替换。"
+                    );
                     let profile = s
                         .config
                         .available_servers()
