@@ -307,13 +307,14 @@ impl std::fmt::Display for HostKeyChanged {
 
 impl std::error::Error for HostKeyChanged {}
 
-/// Algorithms that sign with the same key share its fingerprint.
+/// RSA signature variants use the same host key blob. A certificate and a
+/// plain key have distinct blobs, even when their public key material matches.
 fn host_key_family(algorithm: &str) -> &str {
-    match algorithm
-        .strip_suffix("-cert-v01@openssh.com")
-        .unwrap_or(algorithm)
-    {
+    match algorithm {
         "rsa-sha2-256" | "rsa-sha2-512" => "ssh-rsa",
+        "rsa-sha2-256-cert-v01@openssh.com" | "rsa-sha2-512-cert-v01@openssh.com" => {
+            "ssh-rsa-cert-v01@openssh.com"
+        }
         family => family,
     }
 }
@@ -3327,17 +3328,22 @@ mod tests {
     }
     #[test]
     fn algorithms_signing_with_one_key_share_a_family() {
-        for algorithm in [
-            "ssh-rsa",
-            "rsa-sha2-256",
-            "rsa-sha2-512",
-            "rsa-sha2-512-cert-v01@openssh.com",
-        ] {
+        for algorithm in ["ssh-rsa", "rsa-sha2-256", "rsa-sha2-512"] {
             assert_eq!(host_key_family(algorithm), "ssh-rsa", "{algorithm}");
         }
-        assert_eq!(
+        for algorithm in [
+            "rsa-sha2-256-cert-v01@openssh.com",
+            "rsa-sha2-512-cert-v01@openssh.com",
+        ] {
+            assert_eq!(
+                host_key_family(algorithm),
+                host_key_family("ssh-rsa-cert-v01@openssh.com")
+            );
+            assert_ne!(host_key_family(algorithm), host_key_family("ssh-rsa"));
+        }
+        assert_ne!(
             host_key_family("ssh-ed25519-cert-v01@openssh.com"),
-            "ssh-ed25519"
+            host_key_family("ssh-ed25519")
         );
         assert_ne!(
             host_key_family("ecdsa-sha2-nistp256"),
