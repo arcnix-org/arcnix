@@ -206,6 +206,8 @@ pub fn prepare_restore(source: &Loaded, current: &AppConfig, path: &Path) -> Res
     let mut candidate = (*source.config).clone();
     let imported_trust = candidate.trusted_hosts.len();
     candidate.trusted_hosts = current.trusted_hosts.clone();
+    // Keep only trust for addresses the restored servers use, as deletion does.
+    candidate.forget_unused_trust();
     config_bytes(&candidate)?;
     let disk = CurrentFile::capture(path)?;
     ensure!(
@@ -388,6 +390,30 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".arcnix-config-snapshot-")
         }));
+    }
+    #[test]
+    fn restore_keeps_local_trust_only_for_restored_addresses() {
+        let root = Root::new();
+        let backup = prepare_export(&sample(&root), &root.0, "backup.json").unwrap();
+        backup.write().unwrap();
+        let source = read(&backup.destination).unwrap();
+        let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode([9; 32]));
+        let mut current = AppConfig::default();
+        for host in ["ALPHA.test", "gone.test"] {
+            current.trusted_hosts.push(TrustedHost {
+                host: host.into(),
+                port: 22,
+                fingerprint: fingerprint.clone(),
+            });
+        }
+        let store = ConfigStore::at(root.path("config.json"));
+        let plan = prepare_restore(&source, &current, store.path()).unwrap();
+        assert_eq!(
+            plan.candidate.trusted_fingerprint("alpha.test", 22),
+            Some(fingerprint.as_str()),
+            "local trust, not the backup's, stays for a restored address"
+        );
+        assert_eq!(plan.candidate.trusted_fingerprint("gone.test", 22), None);
     }
     #[test]
     fn restore_preserves_local_trust_and_original_bytes_and_refuses_stale_inputs() {

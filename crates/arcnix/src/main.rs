@@ -1085,7 +1085,8 @@ impl Ui {
             Update::Fingerprint(fingerprint)=>{
                 let known=state.with(|s|s.config.servers.iter().find(|p|Some(&p.id)==s.selected.as_ref()).and_then(|p|s.config.trusted_fingerprint(&p.host,p.port)).map(str::to_owned));
                 if let Some(saved)=known.clone().filter(|f|f!=&fingerprint){
-                    events.disconnect();events.host_key_changed(saved,fingerprint,None);
+                    // Trust was saved after this probe began; only open_for_known_host searches every key type.
+                    events.disconnect();events.error(format!("拒绝连接：连接期间已保存了此地址的主机密钥（{saved}），与本次收到的密钥（{fingerprint}）不一致。请重新连接以核对。"));
                 }else{state.revise(|s|s.fingerprint=Some(fingerprint));if known.is_some(){events.authenticate(false);}}
             }
             Update::LocalDesktop(result)=>match result {
@@ -1587,6 +1588,7 @@ impl Ui {
         let message = format!(
             "连接失败：SSH 主机密钥发生变化。已保存：{saved}；当前：{observed}。未尝试认证，请通过可信渠道核实服务器身份。"
         );
+        let mut shown = true;
         self.state.revise(|s| {
             s.connecting = false;
             s.fingerprint = None;
@@ -1608,12 +1610,19 @@ impl Ui {
                         key_type,
                     },
                 );
-            } else if s.dialog == Some(Dialog::Connect) {
-                // A running file task keeps the Connect dialog; explain there.
-                s.dialog_error = message.clone();
+            } else {
+                shown = false;
+                if s.dialog == Some(Dialog::Connect) {
+                    // A running file task keeps the Connect dialog; explain there.
+                    s.dialog_error = message.clone();
+                }
             }
         });
         self.error(message);
+        if !shown {
+            // Reconnecting when no other window is open offers the replacement.
+            self.log("关闭当前对话框并等待文件任务完成后，重新连接即可核对并替换主机密钥。");
+        }
     }
     fn connection_failed(&self, detail: Option<&str>, prompt: bool) {
         self.state.revise(|s| {

@@ -1,7 +1,7 @@
 //! Blocking SSH/SFTP primitives, intended to run on the application worker.
 //! A pending handshake never sends authentication credentials until trust is checked.
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -289,14 +289,126 @@ pub struct HostKeyChanged {
     pub key_type: Option<String>,
 }
 
-/// libssh2 reports a host key type the server does not offer as a key
-/// exchange failure; the initial handshake already agreed on everything else.
-fn offers_no_such_host_key(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<ssh2::Error>()
-            .is_some_and(|error| error.code() == ErrorCode::Session(-5))
-    })
+/// Resolves and connects within the deadline. The inner error is the last
+/// connection failure, so callers can word it for their kind of target.
+fn connect_tcp(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<std::result::Result<TcpStream, Option<io::Error>>> {
+    let (resolved, receiver) = std::sync::mpsc::sync_channel(1);
+    let hostname = host.to_owned();
+    std::thread::spawn(move || {
+        let result = (hostname.as_str(), port)
+            .to_socket_addrs()
+            .map(|addresses| addresses.collect::<Vec<_>>());
+        let _ = resolved.send(result);
+    });
+    let addresses = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .context("SSH name resolution timed out")?
+        .context("Cannot resolve SSH host")?;
+    let mut last_error = None;
+    for addr in addresses {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .context("SSH connection timed out")?;
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => return Ok(Ok(stream)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Ok(Err(last_error))
+}
+
+/// Real KEXINIT packets are a few KiB; this bounds a hostile server.
+const MAX_KEXINIT_PACKET: usize = 35_000;
+
+/// The host key algorithms a server offers, from the cleartext KEXINIT it
+/// sends before any key exchange. libssh2 reports a type the server lacks
+/// and a timed-out or dropped exchange with the same error code, so a
+/// search for a pinned key must not infer the offer from failures.
+fn offered_host_key_algorithms(profile: &ServerProfile, deadline: Instant) -> Result<Vec<String>> {
+    let host = if profile.wsl_distribution.is_some() {
+        "127.0.0.1"
+    } else {
+        profile
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+    };
+    let socket = connect_tcp(host, profile.port, deadline)?.map_err(|error| {
+        anyhow::anyhow!(
+            "Cannot connect to SSH server: {}",
+            error
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no resolved addresses".into())
+        )
+    })?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .context("SSH connection timed out")?;
+    socket.set_read_timeout(Some(remaining))?;
+    socket.set_write_timeout(Some(remaining))?;
+    (&socket).write_all(b"SSH-2.0-Arcnix\r\n")?;
+    let mut reader = io::BufReader::new(&socket).take((MAX_KEXINIT_PACKET + 8 * 1024) as u64);
+    // RFC 4253 allows other lines before the identification string.
+    loop {
+        let mut line = Vec::new();
+        reader.read_until(b'\n', &mut line)?;
+        ensure!(line.ends_with(b"\n"), "SSH server sent no identification");
+        if line.starts_with(b"SSH-") {
+            ensure!(
+                line.starts_with(b"SSH-2.0-") || line.starts_with(b"SSH-1.99-"),
+                "SSH server does not support SSH 2"
+            );
+            break;
+        }
+    }
+    let mut header = [0; 5];
+    reader.read_exact(&mut header)?;
+    let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let padding = usize::from(header[4]);
+    ensure!(
+        (2..=MAX_KEXINIT_PACKET).contains(&length) && padding < length,
+        "Invalid SSH packet"
+    );
+    let mut packet = vec![0; length - 1];
+    reader.read_exact(&mut packet)?;
+    kexinit_host_key_algorithms(&packet[..length - 1 - padding])
+}
+
+fn kexinit_host_key_algorithms(payload: &[u8]) -> Result<Vec<String>> {
+    const SSH_MSG_KEXINIT: u8 = 20;
+    ensure!(
+        payload.first() == Some(&SSH_MSG_KEXINIT),
+        "SSH server sent no key exchange offer"
+    );
+    // Message byte and 16-byte cookie, then name-lists: key exchange first,
+    // server host key algorithms second.
+    let mut rest = payload
+        .get(17..)
+        .context("Truncated SSH key exchange offer")?;
+    let mut list = &[][..];
+    for _ in 0..2 {
+        let length = rest
+            .get(..4)
+            .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+            .context("Truncated SSH key exchange offer")?;
+        let end = length
+            .checked_add(4)
+            .filter(|end| *end <= rest.len())
+            .context("Truncated SSH key exchange offer")?;
+        list = &rest[4..end];
+        rest = &rest[end..];
+    }
+    Ok(std::str::from_utf8(list)
+        .context("Invalid SSH host key algorithm list")?
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 impl std::fmt::Display for HostKeyChanged {
@@ -350,6 +462,12 @@ impl PendingConnection {
         drop(initial);
         // RSA SHA-2 signatures use the same RSA public key/fingerprint as the
         // old backend. Do not re-enable SHA-1/DSA to recover a historical pin.
+        let offered = match offered_host_key_algorithms(profile, deadline) {
+            Ok(offered) => offered,
+            Err(error) => bail!(
+                "Could not check the server's other host keys against the saved fingerprint {expected}: {error:#}. Authentication was not attempted. Try connecting again."
+            ),
+        };
         let mut inconclusive = None;
         for preference in [
             "rsa-sha2-512,rsa-sha2-256",
@@ -361,7 +479,9 @@ impl PendingConnection {
             if preference
                 .split(',')
                 .any(|item| Some(item) == method.as_deref())
-                || !preference.split(',').any(|item| supported.contains(&item))
+                || !preference
+                    .split(',')
+                    .any(|item| supported.contains(&item) && offered.iter().any(|o| o == item))
             {
                 continue;
             }
@@ -372,8 +492,7 @@ impl PendingConnection {
             match Self::open_with_host_key_preference(profile, Some(preference), deadline) {
                 Ok(candidate) if candidate.fingerprint == expected => return Ok(candidate),
                 Ok(_) => {}
-                // The server has no key of this type, so the pin is not one.
-                Err(error) if offers_no_such_host_key(&error) => {}
+                // The server offers this type, so a failure leaves it unchecked.
                 Err(error) => {
                     inconclusive.get_or_insert(error);
                 }
@@ -437,34 +556,8 @@ impl PendingConnection {
             }
             None => (host, None),
         };
-        let (resolved, receiver) = std::sync::mpsc::sync_channel(1);
-        let hostname = host.to_owned();
         let port = profile.port;
-        std::thread::spawn(move || {
-            let result = (hostname.as_str(), port)
-                .to_socket_addrs()
-                .map(|addresses| addresses.collect::<Vec<_>>());
-            let _ = resolved.send(result);
-        });
-        let addresses = receiver
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("SSH name resolution timed out")?
-            .context("Cannot resolve SSH host")?;
-        let mut last_error = None;
-        let mut socket = None;
-        for addr in addresses {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .context("SSH connection timed out")?;
-            match TcpStream::connect_timeout(&addr, remaining) {
-                Ok(stream) => {
-                    socket = Some(stream);
-                    break;
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        let socket = socket.ok_or_else(|| {
+        let socket = connect_tcp(host, port, deadline)?.map_err(|last_error| {
             #[cfg(windows)]
             if wsl_keys.is_some() {
                 return anyhow::anyhow!("Cannot reach WSL SSH on 127.0.0.1:{port}. Check the SSH service, port and Windows localhost forwarding.");
@@ -3146,6 +3239,45 @@ fn replace_local(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn kexinit(lists: &[&[u8]]) -> Vec<u8> {
+        let mut payload = vec![20];
+        payload.extend([7; 16]);
+        for list in lists {
+            payload.extend((list.len() as u32).to_be_bytes());
+            payload.extend(*list);
+        }
+        payload
+    }
+    #[test]
+    fn kexinit_yields_the_server_host_key_algorithms() {
+        let payload = kexinit(&[
+            b"curve25519-sha256",
+            b"rsa-sha2-512,rsa-sha2-256,ssh-ed25519",
+            b"aes128-ctr",
+        ]);
+        assert_eq!(
+            kexinit_host_key_algorithms(&payload).unwrap(),
+            ["rsa-sha2-512", "rsa-sha2-256", "ssh-ed25519"]
+        );
+        assert!(
+            kexinit_host_key_algorithms(&kexinit(&[b"kex", b""]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn malformed_kexinit_is_an_error_not_an_empty_offer() {
+        let mut wrong_message = kexinit(&[b"kex", b"ssh-ed25519"]);
+        wrong_message[0] = 21;
+        assert!(kexinit_host_key_algorithms(&wrong_message).is_err());
+        assert!(kexinit_host_key_algorithms(&[20; 10]).is_err());
+        let mut truncated = kexinit(&[b"kex", b"ssh-ed25519"]);
+        truncated.truncate(truncated.len() - 3);
+        assert!(kexinit_host_key_algorithms(&truncated).is_err());
+        let mut oversized = kexinit(&[b"kex"]);
+        oversized.extend(u32::MAX.to_be_bytes());
+        assert!(kexinit_host_key_algorithms(&oversized).is_err());
+    }
     #[test]
     fn tree_download_names_cannot_escape_or_alias_windows_files() {
         for name in ["..", ".", "a/b", "a\\b", "D:escape", "file:stream", ""] {

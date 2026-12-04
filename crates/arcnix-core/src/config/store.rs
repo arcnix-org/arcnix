@@ -540,7 +540,7 @@ impl AppConfig {
 
     /// Trust is keyed by address, so a record outliving every server at that
     /// address would silently pin whatever machine later takes the address.
-    fn forget_unused_trust(&mut self) {
+    pub(crate) fn forget_unused_trust(&mut self) {
         let servers = &self.servers;
         self.trusted_hosts.retain(|trusted| {
             let host = host_key(&trusted.host);
