@@ -52,6 +52,7 @@ enum Dialog {
         saved: String,
         observed: String,
         key_type: Option<String>,
+        complete: bool,
     },
     OpenDesktopFile(desktop_file_picker::Purpose),
     ConfirmOfficeSave(u64),
@@ -1201,7 +1202,7 @@ impl Ui {
                 else {events.error(format!("错误：{message}"));}
             },
             Update::ConnectionError(message)=>events.connection_failed(Some(&format!("连接失败：{message}")),false),
-            Update::HostKeyChanged{saved,observed,key_type}=>events.host_key_changed(saved,observed,key_type),
+            Update::HostKeyChanged{saved,observed,key_type,complete}=>events.host_key_changed(saved,observed,key_type,complete),
             Update::CredentialPrompt(detail)=>events.connection_failed(detail,true),
             Update::CredentialNotice(message)=>events.error(message),
             Update::Metrics(result)=>observability::metrics_event(events,response.serial,result),
@@ -1584,7 +1585,13 @@ impl Ui {
     }
     /// Never trusts the new key here: the user replaces it explicitly after
     /// verifying it, and the reconnect then pins exactly that key.
-    fn host_key_changed(&self, saved: String, observed: String, key_type: Option<String>) {
+    fn host_key_changed(
+        &self,
+        saved: String,
+        observed: String,
+        key_type: Option<String>,
+        complete: bool,
+    ) {
         let message = format!(
             "连接失败：SSH 主机密钥发生变化。已保存：{saved}；当前：{observed}。未尝试认证，请通过可信渠道核实服务器身份。"
         );
@@ -1608,6 +1615,7 @@ impl Ui {
                         saved,
                         observed,
                         key_type,
+                        complete,
                     },
                 );
             } else {

@@ -174,6 +174,8 @@ fn changed_host_keys_are_rejected_without_sending_credentials() -> Result<()> {
         .context("a changed host key must be reported as HostKeyChanged")?;
     assert_eq!(changed.expected, expected);
     assert_ne!(changed.observed, expected);
+    // The fixture has no ECDSA key; an absent type must not make the search incomplete.
+    assert!(changed.complete);
     assert!(message.contains(&changed.observed));
     let audit = fs::read_to_string(fixture["auth_audit"].as_str().context("auth audit")?)?;
     assert!(

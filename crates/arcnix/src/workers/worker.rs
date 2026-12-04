@@ -349,6 +349,7 @@ pub enum Update {
         saved: String,
         observed: String,
         key_type: Option<String>,
+        complete: bool,
     },
     CredentialPrompt(Option<&'static str>),
     CredentialNotice(&'static str),
@@ -2220,6 +2221,7 @@ pub(crate) fn start_with_limiter(
                                 saved: changed.expected.clone(),
                                 observed: changed.observed.clone(),
                                 key_type: changed.key_type.clone(),
+                                complete: changed.complete,
                             },
                             None => Update::ConnectionError(format!("{error:#}")),
                         },
@@ -2497,8 +2499,11 @@ mod tests {
                 saved: reported,
                 observed,
                 key_type,
+                complete,
             } => {
                 assert_eq!(reported, saved);
+                // The fixture offers no ECDSA key: an absent type still counts as checked.
+                assert!(complete);
                 assert!(observed.starts_with("SHA256:") && observed != saved);
                 assert!(
                     matches!(key_type.as_deref(), Some("ssh-rsa" | "ssh-ed25519")),
