@@ -978,6 +978,12 @@ ServerProfile 增加可缺省且空值不序列化的 environment／tags，保�
 
 验证入口：`cargo test -p arcnix-core --lib --locked configuration_backups` 与 `python tools/configuration_backup_smoke.py`。桌面专项包含真实回环 SSH／SFTP 连接、限速传输中的替换阻止、恢复前后信任及历史／草稿保持、源／当前文件变更、损坏配置恢复和重启。它验证 Windows 当前宿主行为，不代替其他平台的文件系统／权限矩阵。
 
+## SSH 端口映射
+
+服务器桌面的 **端口映射（Port forwarding）** 应用按服务器管理本地转发（`-L`）、远程转发（`-R`）与动态 SOCKS5 代理（`-D`）隧道，无需远程 Agent、Python、SFTP 或额外命令行工具。每台 `ServerProfile` 在本地 `config.json` 中最多保存 64 条规则（空列表不写入 JSON，保持配置 schema 1），保存和加载时校验主机格式与同侧端口冲突。
+
+每条启动的规则建立经过主机指纹核验的独立 SSH 传输连接，默认仅绑定 `127.0.0.1`（也可显式选择 `0.0.0.0`），支持监听端口填 `0` 自动分配空闲端口，并实时展示实际绑定端口、活动／累计连接数及转发诊断信息。勾选“连接服务器后自动启动”的规则会在 SSH 认证成功后自动拉起。关闭桌面窗口不会中断已运行的隧道；停止规则、删除规则或断开 SSH 连接会立即释放监听端口并向服务器取消 `tcpip-forward` 绑定。
+
 ## 脚本收藏
 
 `AppConfig::script_favorites` 保存 `script_favorites::Favorite { source, script }`，复用官方／个人的 `Source` 身份，缺省为空且空列表不写入 JSON。最多 256 个不同引用，标识沿用脚本的 256 字节及无控制字符限制。读取配置允许旧目录中已不可用的引用，避免应用目录版本变化阻止全部配置加载；只呈现当前实际存在的脚本，新增引用必须指向当前来源的定义。

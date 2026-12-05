@@ -214,18 +214,18 @@ pub fn run_fixed(
     )
 }
 
-struct Target {
-    host: String,
-    port: u16,
+pub(super) struct Target {
+    pub(super) host: String,
+    pub(super) port: u16,
 }
 
-enum Request {
+pub(super) enum Request {
     Incomplete,
     Reject(u8),
     Connect(Target, usize),
 }
 
-fn request(bytes: &[u8]) -> Request {
+pub(super) fn request(bytes: &[u8]) -> Request {
     if bytes.len() < 4 {
         return Request::Incomplete;
     }
@@ -425,17 +425,17 @@ impl Pipe {
     }
 }
 
-struct Relay {
+pub(super) struct Relay {
     channel: Channel,
     to_remote: Pipe,
     to_local: Pipe,
     sent_eof: bool,
     local_shutdown: bool,
-    closing: bool,
+    pub(super) closing: bool,
 }
 
 impl Relay {
-    fn new(channel: Channel, input: &[u8]) -> Self {
+    pub(super) fn new(channel: Channel, input: &[u8]) -> Self {
         let mut to_remote = Pipe::default();
         to_remote.data[..input.len()].copy_from_slice(input);
         to_remote.end = input.len();
@@ -449,7 +449,7 @@ impl Relay {
         }
     }
 
-    fn tick(&mut self, socket: &mut TcpStream, session: &Session) -> Result<bool> {
+    pub(super) fn tick(&mut self, socket: &mut TcpStream, session: &Session) -> Result<bool> {
         let mut progress = false;
         if !self.closing {
             let local = self
@@ -493,7 +493,7 @@ impl Relay {
         Ok(progress)
     }
 
-    fn closed(&mut self) -> bool {
+    pub(super) fn closed(&mut self) -> bool {
         self.closing && !matches!(self.channel.close(), Err(error) if error.code() == EAGAIN)
     }
 }

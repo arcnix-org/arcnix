@@ -344,6 +344,27 @@ mod tests {
         }
     }
     #[test]
+    fn port_forwarding_texts_translate_both_directions() {
+        for (zh, en) in [
+            ("端口映射", "Port forwarding"),
+            ("本地转发 (-L)", "Local (-L)"),
+            ("远程转发 (-R)", "Remote (-R)"),
+            ("动态代理 (-D)", "SOCKS5 (-D)"),
+            ("2 个运行中", "2 active"),
+            (
+                "正在监听 127.0.0.1:15432 · 1 个活动连接（共 5 次）",
+                "Listening on 127.0.0.1:15432 · 1 active (5 total)",
+            ),
+            (
+                "删除端口映射规则“PostgreSQL”？此规则的运行中隧道将立即停止。",
+                "Delete port forwarding rule “PostgreSQL”? Any active tunnel for this rule will stop immediately.",
+            ),
+        ] {
+            assert_eq!(translate_for(en, Language::SimplifiedChinese), zh);
+            assert_eq!(translate_for(zh, Language::English), en);
+        }
+    }
+    #[test]
     fn recovery_access_and_unconfirmed_request_labels_translate_both_directions() {
         for (zh, en) in [
             ("异机恢复…", "Recover on another server…"),

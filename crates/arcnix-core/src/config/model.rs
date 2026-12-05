@@ -82,6 +82,8 @@ pub struct ServerProfile {
     pub locations: crate::preferences::FileLocations,
     #[serde(default)]
     pub connection: Option<crate::preferences::ConnectionSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port_forwards: Vec<crate::port_forwarding::PortForwardRule>,
 }
 
 impl ServerProfile {
@@ -135,6 +137,7 @@ impl Default for ServerProfile {
             file_columns: FileColumnSettings::default(),
             locations: Default::default(),
             connection: None,
+            port_forwards: Vec::new(),
         }
     }
 }

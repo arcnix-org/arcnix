@@ -2,6 +2,7 @@ pub mod browser_proxy;
 pub mod file_capabilities;
 pub mod host;
 pub mod local_desktop;
+pub mod port_forwarding;
 pub mod private_keys;
 pub(crate) mod private_program;
 pub mod remote;

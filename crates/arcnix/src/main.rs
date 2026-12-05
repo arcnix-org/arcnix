@@ -37,7 +37,7 @@ use shared::*;
 use shell::*;
 use software::{
     app_center_ui, caddy_ui, compose_ui, docker_ui, fail2ban_ui, firewall_ui, installation_ui,
-    nginx_ui, pgadmin_native, pgadmin_ui, redis_ui, software_install_ui,
+    nginx_ui, pgadmin_native, pgadmin_ui, port_forwarding_ui, redis_ui, software_install_ui,
 };
 use terminals::{terminal, *};
 use worker::{Action, Request, Update};
@@ -102,6 +102,8 @@ enum Dialog {
     ScheduleChange,
     CaddySite,
     FirewallChange,
+    PortForwardRule,
+    PortForwardDelete,
     TerminalRename {
         id: u64,
     },
@@ -197,6 +199,7 @@ enum WorkspacePage {
     Caddy,
     Firewall,
     Schedule,
+    PortForwarding,
 }
 
 impl WorkspacePage {
@@ -331,6 +334,7 @@ define_state! {
         caddy: caddy_ui::CaddyState = Default::default(),
         firewall: firewall_ui::FirewallState = Default::default(),
         schedule: schedule_ui::ScheduleState = Default::default(),
+        port_forwards: port_forwarding_ui::PortForwardState = Default::default(),
         disks: disks_ui::DiskState = Default::default(),
         compose: compose_ui::ComposeState = Default::default(),
         install: software_install_ui::InstallState = Default::default(),
@@ -845,6 +849,7 @@ impl Ui {
             fail2ban_ui::dismiss(s);
             schedule_ui::dismiss(s);
             firewall_ui::dismiss(s);
+            port_forwarding_ui::dismiss(s);
             if s.background {
                 s.dialog = None;
                 s.dialog_error.clear();
@@ -1071,6 +1076,7 @@ impl Ui {
             #[cfg(windows)]
             Update::WslFiles(result)=>wsl_workspace::receive(events,response.serial,result),
             Update::PgAdmin(reply)=>pgadmin_ui::reply(events,response.serial,reply),
+            Update::PortForward{rule_id,update}=>port_forwarding_ui::event(events,response.serial,rule_id,update),
             Update::OfficeSync { .. } => unreachable!("global sync events are routed separately"),
             Update::OfficePending(result)=>office_reader::pending_received(events,response.serial,result),
             Update::OfficeSaved(result)=>office_reader::saved(events,response.serial,result),
@@ -1097,7 +1103,7 @@ impl Ui {
             Update::Connected(sftp,address)=>{state.revise(|s|{s.server_apps.connected_address=address;s.connected=true;s.connecting=false;s.connecting_with_saved_credential=false;s.keepalive_pending=false;s.sftp_available=sftp;if s.workbench.active==server_desktop::Tab::Home{server_desktop::select_tab(s,server_desktop::Tab::Desktop);}});
                 #[cfg(any(windows, target_os = "linux"))]
                 if state.with(|s| server_desktop::launcher_running(s, WorkspacePage::Browser)) { events.open_web_browser(); }
-                events.log("SSH 认证成功");events.server_apps_connected();if sftp{events.send(Action::ResumeOffice(events.store.as_ref().clone()));events.refresh(true);events.files_enter();}else{events.log("服务器未启用 SFTP；SSH 系统软件管理仍可使用。");}events.terminal_enter();events.pgadmin_enter();events.observability_enter();if state.with(|s|s.workspace_page==WorkspacePage::AppCenter){events.software_detect();}}
+                events.log("SSH 认证成功");events.server_apps_connected();events.auto_start_port_forwards();if sftp{events.send(Action::ResumeOffice(events.store.as_ref().clone()));events.refresh(true);events.files_enter();}else{events.log("服务器未启用 SFTP；SSH 系统软件管理仍可使用。");}events.terminal_enter();events.pgadmin_enter();events.observability_enter();if state.with(|s|s.workspace_page==WorkspacePage::AppCenter){events.software_detect();}}
             Update::Disconnected=>events.log("连接已断开"),
             Update::Local(path,entries)=>{if !accepts_listing(state.with(|s|s.local_request),response.serial){return;}state.revise(|s|{s.local_path=local_display(&path);s.local_ready=true;s.local=entries;file_browser::listed(s,false);if !s.background{s.config.local_directory=Some(path.clone());};if let Some(profile)=s.config.servers.iter_mut().find(|p|Some(&p.id)==s.selected.as_ref())&& profile.locations.remember_paths{profile.locations.last_local=Some(path);}});events.save();}
             Update::Remote(path, entries, skipped) => {
@@ -1142,13 +1148,13 @@ impl Ui {
                     s.office_viewports.clear();
                     desktop_file_picker::dismiss(s);
                     file_elevation::reset(s);
-                    if matches!(s.dialog, Some(Dialog::DesktopTimeZone | Dialog::DesktopIcons | Dialog::DockShortcuts | Dialog::Launcher | Dialog::SystemPower(..) | Dialog::ConfirmOfficeSave(_) | Dialog::RedisNewKey | Dialog::RedisDeleteKey | Dialog::Fail2banChange | Dialog::ScheduleChange | Dialog::FirewallChange | Dialog::CaddySite)) {
+                    if matches!(s.dialog, Some(Dialog::DesktopTimeZone | Dialog::DesktopIcons | Dialog::DockShortcuts | Dialog::Launcher | Dialog::SystemPower(..) | Dialog::ConfirmOfficeSave(_) | Dialog::RedisNewKey | Dialog::RedisDeleteKey | Dialog::Fail2banChange | Dialog::ScheduleChange | Dialog::FirewallChange | Dialog::PortForwardRule | Dialog::PortForwardDelete | Dialog::CaddySite)) {
                         s.dialog = None;
                     }
                 });
                 events.player.close(events);
                 #[cfg(any(windows, target_os = "linux"))]
-                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();fail2ban_ui::reset(s);schedule_ui::reset(s);firewall_ui::reset(s);caddy_ui::reset(s);pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
+                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();fail2ban_ui::reset(s);schedule_ui::reset(s);firewall_ui::reset(s);port_forwarding_ui::reset(s);caddy_ui::reset(s);pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
             Update::TransferConflict(id,info,reply)=>transfer_ui::show(events,id,info,reply),
             Update::TransferPlan(id,plan)=>state.revise(|s|transfer_details::plan(s,&id,&plan)),
             Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
@@ -1354,6 +1360,7 @@ impl Ui {
                 caddy_ui::reset(s);
                 firewall_ui::reset(s);
                 schedule_ui::reset(s);
+                port_forwarding_ui::reset(s);
                 pgadmin_ui::reset(s);
                 s.disks = Default::default();
                 s.compose = Default::default();
@@ -1403,6 +1410,8 @@ impl Ui {
                         | Dialog::ScheduleChange
                         | Dialog::CaddySite
                         | Dialog::FirewallChange
+                        | Dialog::PortForwardRule
+                        | Dialog::PortForwardDelete
                 )
             )
         }) {
@@ -1441,6 +1450,7 @@ impl Ui {
             caddy_ui::reset(s);
             firewall_ui::reset(s);
             schedule_ui::reset(s);
+            port_forwarding_ui::reset(s);
             pgadmin_ui::reset(s);
             s.disks = Default::default();
             s.compose = Default::default();
@@ -1963,6 +1973,9 @@ fn show_dialog(s: &mut State, dialog: Dialog) {
     if dialog != Dialog::FirewallChange {
         firewall_ui::dismiss(s);
     }
+    if !matches!(dialog, Dialog::PortForwardRule | Dialog::PortForwardDelete) {
+        port_forwarding_ui::dismiss(s);
+    }
     if s.dialog == Some(Dialog::DockerLogins) && dialog != Dialog::DockerLogins {
         s.docker.login.clear_password();
     }
@@ -2150,6 +2163,8 @@ fn modal_with_header(
                             | Dialog::ScheduleChange
                             | Dialog::CaddySite
                             | Dialog::FirewallChange
+                            | Dialog::PortForwardRule
+                            | Dialog::PortForwardDelete
                     )
                 )
         });
@@ -2494,6 +2509,7 @@ fn app(ui: Ui) -> impl Widget {
                     fragment(schedule_ui::dialogs(ui.clone())),
                     fragment(caddy_ui::dialogs(ui.clone())),
                     fragment(firewall_ui::dialogs(ui.clone())),
+                    fragment(port_forwarding_ui::dialogs(ui.clone())),
                     terminal_menu::dialogs(ui.clone()),
                     resource_ports_ui::dialog(ui.clone()),
                 )),

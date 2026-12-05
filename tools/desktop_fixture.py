@@ -69,13 +69,14 @@ def set_desktop_mode(panel, mode):
 
 
 class Peer:
-    def __init__(self, out, io_delay=0, browser_port=0, browser_web=None):
+    def __init__(self, out, io_delay=0, browser_port=0, browser_web=None, port_forwarding=False):
         self.out = out
         self.io_delay = io_delay
         self.browser_port = browser_port
         if browser_web is None:
             browser_web = preview_run_directory(out) is not None
         self.browser_web = browser_web
+        self.port_forwarding = port_forwarding
     def __enter__(self):
         self.out.mkdir(parents=True, exist_ok=True)
         ready = self.out / f'peer-{time.time_ns()}.json'
@@ -84,6 +85,8 @@ class Peer:
                    '--io-delay', str(self.io_delay), '--browser-port', str(self.browser_port)]
         if self.browser_web:
             command.append('--browser-web')
+        if self.port_forwarding:
+            command.append('--port-forwarding')
         self.process = subprocess.Popen(command, cwd=ROOT, stdout=self.log, stderr=self.log)
         self.data = eventually(lambda: json.loads(ready.read_text()))
         self.root = Path(self.data['root'])

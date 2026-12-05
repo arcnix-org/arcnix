@@ -374,6 +374,7 @@ impl ServerProfile {
         if let Some(connection) = self.connection {
             connection.validate()?;
         }
+        crate::port_forwarding::validate_rules(&self.port_forwards)?;
         for path in [&self.locations.local_directory, &self.locations.last_local]
             .into_iter()
             .flatten()
