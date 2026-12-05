@@ -306,6 +306,11 @@ impl Host {
             return false;
         };
         context.allow_tls_certificate_for_host(certificate, &problem.host);
+        if problem.host.contains(':') {
+            // An IPv6 address: allow the form with brackets too, as WebKit may
+            // compare against the URL's host as written.
+            context.allow_tls_certificate_for_host(certificate, &format!("[{}]", problem.host));
+        }
         self.applied.push(exception.clone());
         true
     }

@@ -1177,10 +1177,17 @@ fn observe_resources(
     })
 }
 
+fn without_fragment(uri: &str) -> &str {
+    uri.split_once('#').map_or(uri, |(address, _)| address)
+}
+
 fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
     let core = view.webview();
     let controller = view.controller();
     let requests = Rc::new(RefCell::new(BTreeMap::new()));
+    // The page's own address, so a refused subresource or a request from the
+    // previous page is not shown as the certificate that blocked the page.
+    let document = Rc::new(RefCell::new(String::new()));
     let _ = observe_resources(&core, events.clone(), requests.clone());
     unsafe {
         let settings = core.Settings()?;
@@ -1212,6 +1219,7 @@ fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
         )?;
 
         let started = events.clone();
+        let navigating = document.clone();
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
@@ -1219,7 +1227,9 @@ fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
                     args.NavigationId(&mut id)?;
                     let mut source = PWSTR::null();
                     args.Uri(&mut source)?;
-                    if parse_address(&CoTaskMemPWSTR::from(source).to_string()).is_ok() {
+                    let source = CoTaskMemPWSTR::from(source).to_string();
+                    *navigating.borrow_mut() = without_fragment(&source).to_owned();
+                    if parse_address(&source).is_ok() {
                         requests.borrow_mut().clear();
                         let mut redirected = BOOL::default();
                         args.IsRedirected(&mut redirected)?;
@@ -1324,7 +1334,7 @@ fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
                         .contains(&problem.exception())
                     {
                         args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW)?;
-                    } else {
+                    } else if without_fragment(&uri) == *document.borrow() {
                         certificates.send(BrowserEvent::Certificate(problem));
                     }
                     Ok(())

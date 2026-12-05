@@ -15,8 +15,6 @@ use crate::i18n::desktop::{btn, close_action, icon_action, text_action};
 use crate::*;
 
 pub(crate) const TAB_LIMIT: usize = 12;
-/// Certificates allowed with Continue anyway in one run; the oldest go first.
-const CERTIFICATE_EXCEPTION_LIMIT: usize = 64;
 
 #[derive(Clone, Default)]
 pub(crate) struct Browser {
@@ -269,9 +267,6 @@ impl Browser {
         if self.certificate_exceptions.contains(&exception) {
             return;
         }
-        if self.certificate_exceptions.len() >= CERTIFICATE_EXCEPTION_LIMIT {
-            self.certificate_exceptions.remove(0);
-        }
         self.certificate_exceptions.push(exception);
     }
 
@@ -389,6 +384,9 @@ impl Ui {
             // Preserve tab identities across a close/reopen while native events drain.
             s.web_browser = Browser {
                 next_id: s.web_browser.next_id,
+                // The engines keep allowed certificates for the session, so
+                // keep the list in step with them.
+                certificate_exceptions: std::mem::take(&mut s.web_browser.certificate_exceptions),
                 ..Browser::default()
             };
         });
