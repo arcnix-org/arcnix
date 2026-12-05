@@ -120,10 +120,11 @@ pub struct CertificateException {
 }
 
 impl CertificateProblem {
-    /// Describe the leaf certificate `der` served for `url`. `None` when the
-    /// address isn't an HTTPS page Arcnix may open.
+    /// Describe the leaf certificate `der` served for `url`. `None` unless
+    /// the address is HTTPS with a host. Any length is accepted: a refused
+    /// page may be a long redirect.
     pub fn new(url: &str, der: &[u8], subject: &str, issuer: &str) -> Option<Self> {
-        let address = parse_address(url).ok()?;
+        let address = Url::parse(url).ok()?;
         if address.scheme() != "https" || der.is_empty() {
             return None;
         }
@@ -134,7 +135,12 @@ impl CertificateProblem {
         let short = |value: &str| -> String {
             value
                 .chars()
-                .filter(|c| !c.is_control())
+                // Control and bidi formatting characters could make a name
+                // read as something else.
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
                 .take(512)
                 .collect()
         };
@@ -250,6 +256,14 @@ mod tests {
         assert!(CertificateProblem::new("http://panel/", der, "", "").is_none());
         assert!(CertificateProblem::new("https://panel/", b"", "", "").is_none());
         assert!(CertificateProblem::new("file:///etc/passwd", der, "", "").is_none());
+        let long = format!("https://panel/callback?{}", "a".repeat(8000));
+        assert_eq!(
+            CertificateProblem::new(&long, der, "", "").map(|p| p.host),
+            Some("panel".into())
+        );
+        let spoofed = CertificateProblem::new("https://panel/", der, "CN=\u{202e}moc.lapyap", "")
+            .expect("problem");
+        assert_eq!(spoofed.subject, "CN=moc.lapyap");
     }
 
     #[test]

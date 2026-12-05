@@ -29,10 +29,9 @@ pub(crate) struct Browser {
     pub last_download: Option<FinishedDownload>,
     /// Host and certificate pairs allowed with Continue anyway. Kept in
     /// memory only, so they last until Arcnix closes.
+    /// Each server's browser keeps its own list (the browser state belongs to
+    /// the server session), as each server resolves names itself.
     pub certificate_exceptions: Vec<CertificateException>,
-    /// The server the exceptions were allowed on: each server resolves names
-    /// itself, so another server's site with the same certificate asks again.
-    certificate_server: Option<String>,
     next_id: u64,
     next_attempt: u64,
     draft: String,
@@ -283,11 +282,7 @@ impl Browser {
 
 /// The certificates allowed on the connected server.
 pub(crate) fn certificate_exceptions(s: &State) -> &[CertificateException] {
-    if s.web_browser.certificate_server == s.selected {
-        &s.web_browser.certificate_exceptions
-    } else {
-        &[]
-    }
+    &s.web_browser.certificate_exceptions
 }
 
 pub(crate) fn visible_tabs(s: &State) -> impl Iterator<Item = (u32, &Tab, &Viewport)> {
@@ -399,7 +394,6 @@ impl Ui {
                 // The engines keep allowed certificates for the session, so
                 // keep the list in step with them.
                 certificate_exceptions: std::mem::take(&mut s.web_browser.certificate_exceptions),
-                certificate_server: s.web_browser.certificate_server.take(),
                 ..Browser::default()
             };
         });
@@ -478,10 +472,6 @@ impl Ui {
                 return false;
             };
             let (id, url) = (tab.id, tab.url.clone());
-            if browser.certificate_server != s.selected {
-                browser.certificate_exceptions.clear();
-                browser.certificate_server = s.selected.clone();
-            }
             browser.allow_certificate(problem.exception());
             browser.load_tab(id, url, None);
             true
@@ -987,6 +977,10 @@ fn can_diagnose(tab: &Tab) -> bool {
 
 /// The certificate the selected tab refused, while its page shows that error.
 fn refused_certificate(s: &State) -> Option<&CertificateProblem> {
+    // Only while the certificate error is the one shown (see error()).
+    if s.web_browser.input_error || matches!(s.web_browser.proxy, Proxy::Failed(_)) {
+        return None;
+    }
     s.web_browser
         .selected()
         .filter(|tab| tab.error.as_deref() == Some(CERTIFICATE_ERROR))
