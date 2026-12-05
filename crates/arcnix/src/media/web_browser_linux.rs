@@ -65,14 +65,23 @@ struct Page {
     refused: Option<(CertificateProblem, String)>,
 }
 
+struct Refused {
+    uri: String,
+    der: Vec<u8>,
+    /// Rebuilds the certificate, which cannot cross threads.
+    pem: String,
+    subject: String,
+    issuer: String,
+}
+
 enum Event {
     Location(String, bool, bool),
     Title(String),
     Started,
     Finished,
     Failed(String, gtk::glib::Error),
-    /// Address, DER and PEM of a refused certificate.
-    Certificate(String, Vec<u8>, String),
+    /// A refused certificate.
+    Certificate(Refused),
     ResourceFailed(String),
     DownloadStarted {
         download: u64,
@@ -250,8 +259,7 @@ impl Host {
         };
         // Before any queued load, so a page reloaded with Continue anyway is allowed.
         let pending: Vec<CertificateException> = self.ui.state.with(|s| {
-            s.web_browser
-                .certificate_exceptions
+            web_browser::certificate_exceptions(s)
                 .iter()
                 .filter(|exception| !self.applied.contains(exception))
                 .cloned()
@@ -356,10 +364,15 @@ impl Host {
             return;
         }
         let refused = match &event {
-            Event::Certificate(uri, der, _) => CertificateProblem::new(uri, der, "", ""),
+            Event::Certificate(refused) => CertificateProblem::new(
+                &refused.uri,
+                &refused.der,
+                &refused.subject,
+                &refused.issuer,
+            ),
             _ => None,
         };
-        if let (Event::Certificate(uri, _, pem), Some(problem)) = (&event, &refused) {
+        if let (Event::Certificate(Refused { uri, pem, .. }), Some(problem)) = (&event, &refused) {
             if let Some(page) = self.pages.get_mut(&id) {
                 page.refused = Some((problem.clone(), pem.clone()));
             }
@@ -370,12 +383,20 @@ impl Host {
                 && self
                     .ui
                     .state
-                    .with(|s| s.web_browser.certificate_exceptions.contains(&exception))
+                    .with(|s| web_browser::certificate_exceptions(s).contains(&exception))
                 && allow(&self.pages, &mut self.applied, &exception)
-                && let Some(page) = self.pages.get(&id)
-                && page.web.load_url(uri).is_ok()
+                && let Some(page) = self.pages.get_mut(&id)
             {
-                return;
+                // A certificate error happened: never fall back to plain HTTP.
+                page.attempt = None;
+                self.ui.state.revise(|s| {
+                    if let Some(tab) = s.web_browser.tab_mut(id) {
+                        tab.http_fallback = None;
+                    }
+                });
+                if page.web.load_url(uri).is_ok() {
+                    return;
+                }
             }
         }
         let Some(page) = self.pages.get_mut(&id) else {
@@ -664,7 +685,20 @@ fn page_view(
             .certificate_pem()
             .map(String::from)
             .unwrap_or_default();
-        events.send(Event::Certificate(uri.to_owned(), der, pem));
+        // GLib 2.70+ names the subject and issuer.
+        let name = |property: &str| {
+            certificate
+                .find_property(property)
+                .and_then(|_| certificate.property::<Option<String>>(property))
+                .unwrap_or_default()
+        };
+        events.send(Event::Certificate(Refused {
+            uri: uri.to_owned(),
+            der,
+            pem,
+            subject: name("subject-name"),
+            issuer: name("issuer-name"),
+        }));
         true
     });
     Ok(web)

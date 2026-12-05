@@ -30,6 +30,9 @@ pub(crate) struct Browser {
     /// Host and certificate pairs allowed with Continue anyway. Kept in
     /// memory only, so they last until Arcnix closes.
     pub certificate_exceptions: Vec<CertificateException>,
+    /// The server the exceptions were allowed on: each server resolves names
+    /// itself, so another server's site with the same certificate asks again.
+    certificate_server: Option<String>,
     next_id: u64,
     next_attempt: u64,
     draft: String,
@@ -278,6 +281,15 @@ impl Browser {
     }
 }
 
+/// The certificates allowed on the connected server.
+pub(crate) fn certificate_exceptions(s: &State) -> &[CertificateException] {
+    if s.web_browser.certificate_server == s.selected {
+        &s.web_browser.certificate_exceptions
+    } else {
+        &[]
+    }
+}
+
 pub(crate) fn visible_tabs(s: &State) -> impl Iterator<Item = (u32, &Tab, &Viewport)> {
     s.web_browser.viewports.iter().filter_map(move |(&id, vp)| {
         let page = window_tabs::page(DesktopApp::Browser, id);
@@ -387,6 +399,7 @@ impl Ui {
                 // The engines keep allowed certificates for the session, so
                 // keep the list in step with them.
                 certificate_exceptions: std::mem::take(&mut s.web_browser.certificate_exceptions),
+                certificate_server: s.web_browser.certificate_server.take(),
                 ..Browser::default()
             };
         });
@@ -465,6 +478,10 @@ impl Ui {
                 return false;
             };
             let (id, url) = (tab.id, tab.url.clone());
+            if browser.certificate_server != s.selected {
+                browser.certificate_exceptions.clear();
+                browser.certificate_server = s.selected.clone();
+            }
             browser.allow_certificate(problem.exception());
             browser.load_tab(id, url, None);
             true

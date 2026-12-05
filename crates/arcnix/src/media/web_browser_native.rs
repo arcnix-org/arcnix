@@ -693,8 +693,9 @@ impl Host {
         // Before any queued load, so a page reloaded with Continue anyway is allowed.
         if let Ok(mut current) = self.exceptions.lock() {
             state.with(|s| {
-                if *current != s.web_browser.certificate_exceptions {
-                    current.clone_from(&s.web_browser.certificate_exceptions);
+                let allowed = web_browser::certificate_exceptions(s);
+                if *current != allowed {
+                    *current = allowed.to_vec();
                 }
             });
         }
