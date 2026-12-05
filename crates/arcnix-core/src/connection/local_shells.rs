@@ -42,18 +42,28 @@ pub fn discover() -> Vec<Shell> {
     }
     #[cfg(unix)]
     {
-        let login = std::env::var_os("SHELL").map(PathBuf::from);
-        let listed = std::fs::read_to_string("/etc/shells").unwrap_or_default();
-        unix_shells(login.as_deref(), &listed, executable, |path| {
-            path.canonicalize().ok()
-        })
+        unique(installed(), |path| path.canonicalize().ok())
     }
 }
 
-/// The installed shell with this id.
+/// Every usable `$SHELL` and `/etc/shells` entry, duplicates included.
+#[cfg(unix)]
+fn installed() -> Vec<Shell> {
+    let login = std::env::var_os("SHELL").map(PathBuf::from);
+    let listed = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+    unix_candidates(login.as_deref(), &listed, executable)
+}
+
+/// The installed shell with this id. On macOS and Linux this also finds an
+/// entry the list hides as a duplicate, so a saved choice keeps working when
+/// another entry for the same file moves ahead of it (for example after `chsh`).
 pub fn find(id: &str) -> Result<Shell> {
     validate_id(id)?;
-    discover()
+    #[cfg(windows)]
+    let shells = discover();
+    #[cfg(unix)]
+    let shells = installed();
+    shells
         .into_iter()
         .find(|shell| shell.id == id)
         .with_context(|| format!("The shell {id} is no longer available on this computer."))
@@ -77,19 +87,26 @@ fn unix_login_args(name: &str) -> Vec<String> {
     }
 }
 
+/// Programs listed in `/etc/shells` that don't give an interactive prompt.
+fn interactive(name: &str) -> bool {
+    !name.contains("nologin")
+        && !matches!(
+            name,
+            "false" | "true" | "git-shell" | "rbash" | "screen" | "tmux" | "byobu" | "sync"
+        )
+}
+
 #[cfg_attr(not(unix), allow(dead_code))]
-fn unix_shells(
+fn unix_candidates(
     login: Option<&Path>,
     listed: &str,
     usable: impl Fn(&Path) -> bool,
-    identity: impl Fn(&Path) -> Option<PathBuf>,
 ) -> Vec<Shell> {
     let listed = listed
         .lines()
         .map(|line| line.split('#').next().unwrap_or("").trim())
         .filter(|line| !line.is_empty())
         .map(Path::new);
-    let mut seen = Vec::new();
     let mut shells = Vec::new();
     for (index, path) in login.into_iter().chain(listed).enumerate() {
         let Some(id) = path.to_str() else {
@@ -98,19 +115,9 @@ fn unix_shells(
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if !path.is_absolute()
-            || validate_id(id).is_err()
-            || name.contains("nologin")
-            || matches!(name, "false" | "true")
-            || !usable(path)
-        {
+        if !path.is_absolute() || validate_id(id).is_err() || !interactive(name) || !usable(path) {
             continue;
         }
-        let same = identity(path).unwrap_or_else(|| path.to_path_buf());
-        if seen.contains(&same) {
-            continue;
-        }
-        seen.push(same);
         shells.push(Shell {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -120,6 +127,22 @@ fn unix_shells(
             default: index == 0 && login.is_some(),
         });
     }
+    shells
+}
+
+/// One entry per file, keeping the first (the login shell, if usable).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn unique(candidates: Vec<Shell>, identity: impl Fn(&Path) -> Option<PathBuf>) -> Vec<Shell> {
+    let mut seen = Vec::new();
+    let mut shells: Vec<Shell> = candidates
+        .into_iter()
+        .filter(|shell| {
+            let same = identity(&shell.program).unwrap_or_else(|| shell.program.clone());
+            let new = !seen.contains(&same);
+            seen.push(same);
+            new
+        })
+        .collect();
     if !shells.iter().any(|shell| shell.default)
         && let Some(first) = shells.first_mut()
     {
@@ -133,7 +156,8 @@ fn unix_shells(
 #[derive(Default)]
 struct WindowsLocations {
     system_root: Option<PathBuf>,
-    /// `ProgramW6432` first, then `ProgramFiles`, so 64-bit installs win.
+    /// `ProgramW6432` first, then `ProgramFiles` and `ProgramFiles(x86)`, so
+    /// 64-bit installs win over 32-bit ones.
     program_files: Vec<PathBuf>,
     local_app_data: Option<PathBuf>,
     path: Vec<PathBuf>,
@@ -144,7 +168,7 @@ impl WindowsLocations {
     fn current() -> Self {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
         let mut program_files = Vec::new();
-        for name in ["ProgramW6432", "ProgramFiles"] {
+        for name in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(path) = var(name)
                 && !program_files.contains(&path)
             {
@@ -256,14 +280,26 @@ mod tests {
     fn unix_lists_login_shell_first_and_skips_duplicates_and_unusable_entries() {
         let listed = "# List of acceptable shells\n/bin/sh\n/bin/bash\n/usr/bin/bash\n\
                       /bin/zsh # comment\n/usr/sbin/nologin\n/bin/false\nrelative/fish\n\
-                      /missing/fish\n\n";
+                      /missing/fish\n/usr/bin/git-shell\n/bin/rbash\n/usr/bin/screen\n\n";
         let usable = |path: &Path| path.to_str() != Some("/missing/fish");
         let identity = |path: &Path| match path.to_str() {
             Some("/usr/bin/bash") => Some(PathBuf::from("/bin/bash")),
             Some("/usr/bin/zsh") => Some(PathBuf::from("/bin/zsh")),
             _ => Some(path.to_path_buf()),
         };
-        let shells = unix_shells(Some(Path::new("/usr/bin/zsh")), listed, usable, identity);
+        let candidates = unix_candidates(Some(Path::new("/usr/bin/zsh")), listed, usable);
+        assert_eq!(
+            ids(&candidates),
+            [
+                "/usr/bin/zsh",
+                "/bin/sh",
+                "/bin/bash",
+                "/usr/bin/bash",
+                "/bin/zsh"
+            ],
+            "saved ids still resolve to entries the list hides as duplicates"
+        );
+        let shells = unique(candidates, identity);
         assert_eq!(ids(&shells), ["/usr/bin/zsh", "/bin/sh", "/bin/bash"]);
         assert!(shells[0].default);
         assert!(shells[1..].iter().all(|shell| !shell.default));
@@ -274,10 +310,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_without_a_usable_login_shell_defaults_to_the_first_listed() {
-        let shells = unix_shells(
-            Some(Path::new("/opt/gone/zsh")),
-            "/bin/bash\n/usr/local/bin/elvish\n",
-            |path| path.starts_with("/bin") || path.starts_with("/usr"),
+        let shells = unique(
+            unix_candidates(
+                Some(Path::new("/opt/gone/zsh")),
+                "/bin/bash\n/usr/local/bin/elvish\n",
+                |path| path.starts_with("/bin") || path.starts_with("/usr"),
+            ),
             |path| Some(path.to_path_buf()),
         );
         assert_eq!(ids(&shells), ["/bin/bash", "/usr/local/bin/elvish"]);

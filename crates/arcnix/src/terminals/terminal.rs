@@ -315,6 +315,8 @@ impl Ui {
             navigation::workspace_visible(s)
                 && s.workspace_page.base() == WorkspacePage::Terminal
                 && s.terminal.status == Status::Idle
+                // A shell chosen from Local terminal opens its own tab.
+                && s.pending_local_shell.is_none()
                 && s.server_apps.discover_pending.is_none()
                 && s.server_apps.preferences_pending.is_none()
         }) {
@@ -424,8 +426,8 @@ impl Ui {
             let page = window_tabs::current(s, WorkspacePage::Terminal);
             server_desktop::select_app(s, page);
         });
-        let shell = self.state.with(|s| s.terminal.shell.clone());
-        self.terminal_open(100, 30, None, shell, true);
+        // The command is written for the default shell, whatever the current tab runs.
+        self.terminal_open(100, 30, None, None, true);
         self.state.revise(|s| s.terminal.paste = command);
     }
 
@@ -784,7 +786,7 @@ pub(crate) fn disconnected(ui: &Ui) {
     ui.send(Action::Terminal(TerminalAction::Detach));
 }
 pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
-    ui.state.revise(|s| {
+    let forgot_shell = ui.state.revise(|s| {
         let id = match &event {
             TerminalEvent::Started { id }
             | TerminalEvent::Output { id, .. }
@@ -794,7 +796,7 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
         };
         let Some(session) = s.terminal.session_mut(id) else {
             s.code.terminals.receive(id, event);
-            return;
+            return false;
         };
         match event {
             TerminalEvent::Started { .. } if session.status == Status::Starting => {
@@ -832,10 +834,18 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
                     data: STANDARD.encode(text.as_bytes()),
                     bytes: 0,
                 });
+                // The saved shell is gone: forget it, so new tabs and the next
+                // restore start the default shell without repeating this notice.
+                session.shell = None;
+                return true;
             }
             _ => {}
         }
+        false
     });
+    if forgot_shell {
+        ui.remember_desktop_layout();
+    }
 }
 
 fn consume(ui: &Ui, id: u64, packet: u64) {

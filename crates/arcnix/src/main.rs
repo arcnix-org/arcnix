@@ -620,6 +620,14 @@ impl Ui {
     }
 
     fn enter_local_desktop(&self, target: local_desktop::Target) {
+        self.enter_local_desktop_with(target, None);
+    }
+
+    /// Enter a local desktop. `shell` is a local shell to open a Terminal tab
+    /// with once the desktop is ready; it is a session field, so it is set
+    /// after switching to the local session and before the desktop enters,
+    /// which would otherwise start a default-shell tab of its own.
+    fn enter_local_desktop_with(&self, target: local_desktop::Target, shell: Option<String>) {
         if self.state.with(|s| s.system_task_running) {
             return;
         }
@@ -657,6 +665,7 @@ impl Ui {
             dismiss_menus(s);
             server_desktop::select_tab(s, server_desktop::Tab::Desktop);
             s.local_desktop = Some(target.clone());
+            s.pending_local_shell = shell.filter(|_| target == local_desktop::Target::Native);
             if s.connected || s.connecting {
                 return false;
             }
@@ -679,12 +688,7 @@ impl Ui {
         if self.state.with(|s| s.system_task_running) {
             return;
         }
-        self.enter_local_desktop(local_desktop::Target::Native);
-        self.state.revise(|s| {
-            if s.local_desktop == Some(local_desktop::Target::Native) {
-                s.pending_local_shell = Some(shell);
-            }
-        });
+        self.enter_local_desktop_with(local_desktop::Target::Native, Some(shell));
         self.open_pending_local_shell();
     }
 

@@ -67,7 +67,7 @@ pub(crate) fn terminal_dialog(ui: Ui) -> impl Widget {
                             .class("local-terminal-shell")
                             .name(i18n::bind(shell.map(|shell| shell.name.clone())))
                             .label("")
-                            .enabled(supported && !state.with(|s| s.system_task_running))
+                            .enabled(state.map(move |s| supported && !s.system_task_running))
                             .fill((
                                 row().class("local-terminal-shell-title").fill((
                                     text()
