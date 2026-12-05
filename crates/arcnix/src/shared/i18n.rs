@@ -282,6 +282,27 @@ mod tests {
         );
     }
     #[test]
+    fn host_key_replacement_texts_translate_with_their_values() {
+        assert_eq!(
+            translate_for(
+                "“家里 NAS”（192.168.1.8:22）的 SSH 主机密钥与已信任的密钥不一致。",
+                Language::English
+            ),
+            "The SSH host key of “家里 NAS” (192.168.1.8:22) does not match the trusted key."
+        );
+        assert_eq!(
+            translate_for(
+                "连接失败：SSH 主机密钥发生变化。已保存：SHA256:old；当前：SHA256:new。未尝试认证，请通过可信渠道核实服务器身份。",
+                Language::English
+            ),
+            "Connection failed: SSH host key changed. Saved: SHA256:old; current: SHA256:new. Authentication was not attempted. Verify the server identity through a trusted channel."
+        );
+        assert_eq!(
+            translate_for("当前（ssh-ed25519）", Language::English),
+            "Current (ssh-ed25519)"
+        );
+    }
+    #[test]
     fn translates_templates_preserving_values_and_reordering() {
         assert_eq!(
             translate_for("SFTP · 12 个项目", Language::English),

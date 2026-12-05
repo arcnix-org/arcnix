@@ -44,7 +44,24 @@ SSH 工作台	SSH workspace
 信任并保存	Trust and save
 配置读取失败，禁止覆盖: {e:#}	Configuration could not be read; saving is disabled: {e:#}
 Arcnix 已就绪。新建服务器并连接，或浏览本地目录。	Arcnix is ready. Add a server and connect, or browse local files.
-拒绝连接：主机密钥发生变化。已保存：{}；当前：{fingerprint}。请通过可信渠道核实后手动更新配置。	Connection refused: the host key changed. Saved: {}; current: {fingerprint}. Verify it through a trusted channel before updating configuration.
+替换已信任的主机密钥	Replace trusted host key
+“{name}”（{address}）的 SSH 主机密钥与已信任的密钥不一致。	The SSH host key of “{name}” ({address}) does not match the trusted key.
+可能是该地址已换成另一台机器，或服务器重装了系统；也可能有人正在冒充这台服务器。请先通过可信渠道（例如服务器控制台）核对当前指纹，确认无误后再替换。	The address may now belong to another machine, or the server was reinstalled. Someone may also be impersonating this server. Verify the current fingerprint through a trusted channel, such as the server console, before replacing it.
+已信任	Trusted
+当前	Current
+当前（{type}）	Current ({type})
+此服务器的 SSH 主机密钥与已信任的密钥不一致。	This server's SSH host key does not match the trusted key.
+部分密钥类型未能检查（连接超时、中断，或服务器提供了阿牛桌面无法核对的类型），已保存的密钥可能仍然有效。若是连接问题，稍后重新连接可能会有帮助。	Some key types could not be checked (the connection timed out or dropped, or the server offers a type Arcnix cannot check), so the saved key may still be valid. If it was a connection problem, connecting again a little later may help.
+替换后会清除此地址已保存的 SSH 凭据，连接时需要重新输入。	Replacing the key removes saved SSH credentials for this address. Enter them again to connect.
+替换并连接	Replace and connect
+连接状态已变化，请关闭对话框后重新连接。	The connection state changed. Close this dialog and connect again.
+已信任的主机密钥已变化，请关闭对话框后重新连接。	The trusted host key changed. Close this dialog and connect again.
+已替换 SSH 主机密钥	SSH host key replaced
+文件任务仍在处理当前请求，请等待完成后再替换。	A file task is still processing the current request. Wait for it to finish before replacing the key.
+系统软件任务正在执行，请等待完成后再替换。	A system software task is running. Wait for it to finish before replacing the key.
+拒绝连接：连接期间已保存了此地址的主机密钥（{saved}），与本次收到的密钥（{fingerprint}）不一致。请重新连接以核对。	Connection refused: a host key for this address ({saved}) was saved during the connection and does not match the received key ({fingerprint}). Connect again to check it.
+等待文件任务完成后，重新连接即可核对并替换主机密钥。	Let the file task finish, then connect again to check and replace the host key.
+关闭当前对话框后，重新连接即可核对并替换主机密钥。	Close the open dialog, then connect again to check and replace the host key.
 SSH 认证成功	SSH authentication succeeded.
 服务器未启用 SFTP；SSH 系统软件管理仍可使用。	SFTP is unavailable; SSH software management remains available.
 连接已断开	Disconnected.

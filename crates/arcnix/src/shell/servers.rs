@@ -1347,9 +1347,160 @@ fn delete_dialog(ui: Ui, kind: DeleteKind) -> impl Widget {
     )
 }
 
+/// The open replacement request: server id, saved and observed fingerprints,
+/// observed key type and whether the search was complete.
+type HostKeyReplacement = (String, String, String, Option<String>, bool);
+
+fn host_key_replacement(s: &State) -> Option<HostKeyReplacement> {
+    match &s.dialog {
+        Some(Dialog::ReplaceHostKey {
+            server,
+            saved,
+            observed,
+            key_type,
+            complete,
+        }) => Some((
+            server.clone(),
+            saved.clone(),
+            observed.clone(),
+            key_type.clone(),
+            *complete,
+        )),
+        _ => None,
+    }
+}
+
+/// Everything is read from state, so a session switch to another pending
+/// replacement shows that server's request.
+fn replace_host_key_dialog(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let request = move |s: &State| host_key_replacement(s).unwrap_or_default();
+    let description = state.map(move |s| {
+        let (server, ..) = request(s);
+        s.config
+            .servers
+            .iter()
+            .find(|p| p.id == server)
+            .map(|p| {
+                let address = if p.host.contains(':') && !p.host.starts_with('[') {
+                    format!("[{}]:{}", p.host, p.port)
+                } else {
+                    format!("{}:{}", p.host, p.port)
+                };
+                format!(
+                    "“{}”（{address}）的 SSH 主机密钥与已信任的密钥不一致。",
+                    p.name
+                )
+            })
+            .unwrap_or_else(|| "此服务器的 SSH 主机密钥与已信任的密钥不一致。".to_owned())
+    });
+    // The console check needs the matching key file, e.g. ssh_host_ed25519_key.pub.
+    let current = state.map(move |s| match request(s).3 {
+        Some(key_type) => format!("当前（{key_type}）"),
+        None => "当前".to_owned(),
+    });
+    let confirm = ui.clone();
+    modal(
+        ui.clone(),
+        "替换已信任的主机密钥",
+        col().class("dialog-stack").fill((
+            text()
+                .class("dialog-description")
+                .content(i18n::bind(description.with_partial_eq())),
+            text().class("subtle").content(i18n::bind(
+                "可能是该地址已换成另一台机器，或服务器重装了系统；也可能有人正在冒充这台服务器。请先通过可信渠道（例如服务器控制台）核对当前指纹，确认无误后再替换。",
+            )),
+            text().class("field-label").content(i18n::bind("已信任")),
+            text()
+                .class("fingerprint")
+                .selectable(true)
+                .content(state.map(move |s| request(s).1)),
+            text()
+                .class("field-label")
+                .content(i18n::bind(current.with_partial_eq())),
+            text()
+                .class("fingerprint")
+                .selectable(true)
+                .content(state.map(move |s| request(s).2)),
+            text()
+                .class(state.map(move |s| {
+                    if request(s).4 { "hidden" } else { "form-error" }.to_owned()
+                }))
+                .content(i18n::bind(
+                    "部分密钥类型未能检查（连接超时、中断，或服务器提供了阿牛桌面无法核对的类型），已保存的密钥可能仍然有效。若是连接问题，稍后重新连接可能会有帮助。",
+                )),
+            text().class("hint").content(i18n::bind(
+                "替换后会清除此地址已保存的 SSH 凭据，连接时需要重新输入。",
+            )),
+        )),
+        (
+            cancel(ui),
+            btn("替换并连接", move || {
+                let result = state.with(|s| -> anyhow::Result<AppConfig> {
+                    let (server, saved, observed, ..) = host_key_replacement(s)
+                        .ok_or_else(|| anyhow::anyhow!("目标已不存在，请关闭对话框后重试。"))?;
+                    anyhow::ensure!(
+                        s.selected.as_deref() == Some(server.as_str())
+                            && !s.connected
+                            && !s.connecting,
+                        "连接状态已变化，请关闭对话框后重新连接。"
+                    );
+                    // The reconnect would stop at a running file or system task
+                    // after the key was replaced and the saved credentials removed.
+                    anyhow::ensure!(
+                        !file_task_busy(s),
+                        "文件任务仍在处理当前请求，请等待完成后再替换。"
+                    );
+                    anyhow::ensure!(
+                        !s.system_task_running,
+                        "系统软件任务正在执行，请等待完成后再替换。"
+                    );
+                    let profile = s
+                        .config
+                        .available_servers()
+                        .find(|p| p.id == server)
+                        .ok_or_else(|| anyhow::anyhow!("目标已不存在，请关闭对话框后重试。"))?;
+                    // Replace only the key the user saw, never a newer record.
+                    anyhow::ensure!(
+                        s.config.trusted_fingerprint(&profile.host, profile.port)
+                            == Some(saved.as_str()),
+                        "已信任的主机密钥已变化，请关闭对话框后重新连接。"
+                    );
+                    let mut config = s.config.clone();
+                    config.trust_host(&profile.host, profile.port, &observed)?;
+                    persist(&confirm, &config)?;
+                    Ok(config)
+                });
+                match result {
+                    Ok(config) => {
+                        // Saved credentials are bound to the old fingerprint.
+                        confirm.forget_changed_credentials(&config);
+                        state.revise(|s| {
+                            s.config = config;
+                            s.dialog = None;
+                            s.notice.clear();
+                        });
+                        confirm.log("已替换 SSH 主机密钥");
+                        confirm.request_connect();
+                    }
+                    Err(error) => state.revise(|s| s.dialog_error = format!("{error:#}")),
+                }
+            })
+            .class("button danger"),
+        ),
+    )
+}
+
 pub(crate) fn dialogs(ui: Ui) -> impl Widget {
     let state = ui.state;
     fragment((
+        when(
+            state.map(|s| matches!(s.dialog, Some(Dialog::ReplaceHostKey { .. }))),
+            {
+                let ui = ui.clone();
+                move || replace_host_key_dialog(ui.clone())
+            },
+        ),
         when(state.map(|s| s.dialog == Some(Dialog::Server)), {
             let ui = ui.clone();
             move || server_dialog(ui.clone())

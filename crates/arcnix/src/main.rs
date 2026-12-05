@@ -46,6 +46,14 @@ use workers::*;
 #[derive(Clone, PartialEq, Eq)]
 enum Dialog {
     Update,
+    /// The selected server presented `observed` where `saved` is trusted.
+    ReplaceHostKey {
+        server: String,
+        saved: String,
+        observed: String,
+        key_type: Option<String>,
+        complete: bool,
+    },
     OpenDesktopFile(desktop_file_picker::Purpose),
     ConfirmOfficeSave(u64),
     TextEditor,
@@ -1077,8 +1085,9 @@ impl Ui {
             Update::Terminal(event)=>terminal::update(events,event),
             Update::Fingerprint(fingerprint)=>{
                 let known=state.with(|s|s.config.servers.iter().find(|p|Some(&p.id)==s.selected.as_ref()).and_then(|p|s.config.trusted_fingerprint(&p.host,p.port)).map(str::to_owned));
-                if known.as_ref().is_some_and(|f|f!=&fingerprint){
-                    events.disconnect();events.log(format!("拒绝连接：主机密钥发生变化。已保存：{}；当前：{fingerprint}。请通过可信渠道核实后手动更新配置。",known.unwrap()));
+                if let Some(saved)=known.clone().filter(|f|f!=&fingerprint){
+                    // Trust was saved after this probe began; only open_for_known_host searches every key type.
+                    events.disconnect();events.error(format!("拒绝连接：连接期间已保存了此地址的主机密钥（{saved}），与本次收到的密钥（{fingerprint}）不一致。请重新连接以核对。"));
                 }else{state.revise(|s|s.fingerprint=Some(fingerprint));if known.is_some(){events.authenticate(false);}}
             }
             Update::LocalDesktop(result)=>match result {
@@ -1193,6 +1202,7 @@ impl Ui {
                 else {events.error(format!("错误：{message}"));}
             },
             Update::ConnectionError(message)=>events.connection_failed(Some(&format!("连接失败：{message}")),false),
+            Update::HostKeyChanged{saved,observed,key_type,complete}=>events.host_key_changed(saved,observed,key_type,complete),
             Update::CredentialPrompt(detail)=>events.connection_failed(detail,true),
             Update::CredentialNotice(message)=>events.error(message),
             Update::Metrics(result)=>observability::metrics_event(events,response.serial,result),
@@ -1502,13 +1512,25 @@ impl Ui {
         let details = self.state.with(|s| {
             let profile = selected_profile(s)?.clone();
             let fingerprint = s.fingerprint.clone()?;
-            let known =
-                s.config.trusted_fingerprint(&profile.host, profile.port) == Some(&fingerprint);
-            Some((profile, fingerprint, known))
+            let saved = s
+                .config
+                .trusted_fingerprint(&profile.host, profile.port)
+                .map(str::to_owned);
+            Some((profile, fingerprint, saved))
         });
-        let Some((profile, fingerprint, mut trusted)) = details else {
+        let Some((profile, fingerprint, saved)) = details else {
             return;
         };
+        // Trust for this address may have been saved while the first-connection
+        // prompt was open; never overwrite or bypass it from here.
+        if let Some(saved) = saved.as_ref().filter(|saved| **saved != fingerprint) {
+            self.disconnect();
+            self.error(format!(
+                "拒绝连接：连接期间已保存了此地址的主机密钥（{saved}），与本次收到的密钥（{fingerprint}）不一致。请重新连接以核对。"
+            ));
+            return;
+        }
+        let mut trusted = saved.is_some();
         if save_trust {
             let mut config = self.state.with(|s| s.config.clone());
             let result = config
@@ -1571,6 +1593,58 @@ impl Ui {
         });
         if !keys.is_empty() {
             self.send(Action::ForgetCredentials(keys, false));
+        }
+    }
+    /// Never trusts the new key here: the user replaces it explicitly after
+    /// verifying it, and the reconnect then pins exactly that key.
+    fn host_key_changed(
+        &self,
+        saved: String,
+        observed: String,
+        key_type: Option<String>,
+        complete: bool,
+    ) {
+        let message = format!(
+            "连接失败：SSH 主机密钥发生变化。已保存：{saved}；当前：{observed}。未尝试认证，请通过可信渠道核实服务器身份。"
+        );
+        // Why the dialog could not open; reconnecting later offers it.
+        let mut blocked = None;
+        self.state.revise(|s| {
+            s.connecting = false;
+            s.fingerprint = None;
+            s.sync_scope = None;
+            s.secret.clear();
+            s.connecting_with_saved_credential = false;
+            s.remember_ssh_credential = false;
+            s.connect_prompt_skipped = false;
+            if let Some(server) = s.selected.clone()
+                && matches!(
+                    s.dialog,
+                    None | Some(Dialog::Connect | Dialog::ReplaceHostKey { .. })
+                )
+                && !file_task_busy(s)
+            {
+                show_dialog(
+                    s,
+                    Dialog::ReplaceHostKey {
+                        server,
+                        saved,
+                        observed,
+                        key_type,
+                        complete,
+                    },
+                );
+            } else if s.selected.is_some() {
+                blocked = Some(if file_task_busy(s) {
+                    "等待文件任务完成后，重新连接即可核对并替换主机密钥。"
+                } else {
+                    "关闭当前对话框后，重新连接即可核对并替换主机密钥。"
+                });
+            }
+        });
+        self.error(message);
+        if let Some(hint) = blocked {
+            self.log(hint);
         }
     }
     fn connection_failed(&self, detail: Option<&str>, prompt: bool) {

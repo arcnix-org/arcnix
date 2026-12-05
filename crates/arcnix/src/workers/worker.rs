@@ -345,6 +345,12 @@ pub enum Update {
     },
     Error(String),
     ConnectionError(String),
+    HostKeyChanged {
+        saved: String,
+        observed: String,
+        key_type: Option<String>,
+        complete: bool,
+    },
     CredentialPrompt(Option<&'static str>),
     CredentialNotice(&'static str),
     Imported(arcnix_core::ssh_config::ImportReport),
@@ -1620,9 +1626,9 @@ pub(crate) fn start_with_limiter(
                             }
                         }
                         let connection = match expected {
-                            Some(expected) => {
-                                PendingConnection::open_for_known_host(&profile, &expected)?
-                            }
+                            Some(expected) => PendingConnection::open_for_known_host_to_replace(
+                                &profile, &expected,
+                            )?,
                             None => PendingConnection::open(&profile)?,
                         };
                         let fingerprint = connection.fingerprint().to_string();
@@ -2209,7 +2215,17 @@ pub(crate) fn start_with_limiter(
                     });
                 } else if connecting {
                     saved_login = None;
-                    send(Update::ConnectionError(format!("{error:#}")));
+                    send(
+                        match error.downcast_ref::<arcnix_core::remote::HostKeyChanged>() {
+                            Some(changed) => Update::HostKeyChanged {
+                                saved: changed.expected.clone(),
+                                observed: changed.observed.clone(),
+                                key_type: changed.key_type.clone(),
+                                complete: changed.complete,
+                            },
+                            None => Update::ConnectionError(format!("{error:#}")),
+                        },
+                    );
                 } else {
                     send(Update::Error(format!("{error:#}")));
                 }
@@ -2452,6 +2468,53 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires tools/sftp_fixture.py and ARCNIX_TEST_SSH_ADDR"]
+    fn changed_host_key_is_reported_for_explicit_replacement() -> Result<()> {
+        let addr: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")
+            .context("start loopback fixture and set ARCNIX_TEST_SSH_ADDR")?
+            .parse()?;
+        anyhow::ensure!(addr.ip().is_loopback(), "fixture must be loopback-only");
+        let profile = ServerProfile {
+            id: "worker-fixture".into(),
+            name: "Worker integration".into(),
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            username: "arcnix".into(),
+            auth: AuthMethod::Password,
+            ..Default::default()
+        };
+        let (tx, rx) = start();
+        let saved = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned();
+        tx.send(Request {
+            epoch: 78,
+            serial: 78,
+            action: Action::Probe(profile.into(), Some(saved.clone())),
+        })
+        .map_err(|_| anyhow::anyhow!("worker request channel closed"))?;
+        let response = receive(&rx)?;
+        assert_eq!(response.epoch, 78);
+        match response.update {
+            Update::HostKeyChanged {
+                saved: reported,
+                observed,
+                key_type,
+                complete,
+            } => {
+                assert_eq!(reported, saved);
+                // The fixture offers no ECDSA key: an absent type still counts as checked.
+                assert!(complete);
+                assert!(observed.starts_with("SHA256:") && observed != saved);
+                assert!(
+                    matches!(key_type.as_deref(), Some("ssh-rsa" | "ssh-ed25519")),
+                    "{key_type:?}"
+                );
+            }
+            Update::ConnectionError(error) => anyhow::bail!("untyped failure: {error}"),
+            _ => anyhow::bail!("expected a host key change"),
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "requires tools/sftp_fixture.py and ARCNIX_TEST_SSH_ADDR"]
     fn worker_bridge_authenticates_browses_and_rejects_wrong_server() -> Result<()> {
