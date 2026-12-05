@@ -1,4 +1,5 @@
-//! The Port forwarding desktop app: local (`-L`), remote (`-R`), and SOCKS5 (`-D`) SSH tunnels.
+//! The Port forwarding server workspace: local (`-L`), remote (`-R`), and SOCKS5 (`-D`) SSH
+//! tunnels.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,8 +10,6 @@ use arcnix_core::port_forwarding::{
     BindScope, ForwardKind, MAX_RULES_PER_SERVER, PortForwardRule, TunnelEvent, validate_rules,
 };
 
-use crate::i18n::desktop as i18n;
-use crate::i18n::desktop::{btn, icon_action, text_action};
 use crate::*;
 
 struct TunnelGuard {
@@ -522,12 +521,17 @@ fn tunnel_status_line(rule: &PortForwardRule, tunnel: Option<&RuntimeTunnel>) ->
                     format!("{}:{}", rule.bind_scope.address(), bound_port)
                 }
             };
-            if *total_connections == 0 {
-                i18n::translate(&format!("Listening on {endpoint}"))
-            } else {
-                i18n::translate(&format!(
-                    "Listening on {endpoint} · {active_connections} active ({total_connections} total)"
-                ))
+            match (rule.kind, *total_connections == 0) {
+                (ForwardKind::Remote, true) => {
+                    i18n::translate(&format!("Listening on SSH server at {endpoint}"))
+                }
+                (ForwardKind::Remote, false) => i18n::translate(&format!(
+                    "Listening on SSH server at {endpoint} · {active_connections} active ({total_connections} total)"
+                )),
+                (_, true) => i18n::translate(&format!("Listening on this computer at {endpoint}")),
+                (_, false) => i18n::translate(&format!(
+                    "Listening on this computer at {endpoint} · {active_connections} active ({total_connections} total)"
+                )),
             }
         }
         TunnelPhase::Failed(_) => i18n::translate("Failed"),
@@ -545,6 +549,23 @@ fn tunnel_error_line(tunnel: Option<&RuntimeTunnel>) -> String {
             .map(warning_message)
             .map(i18n::translate)
             .unwrap_or_default(),
+    }
+}
+
+fn route_line(rule: &PortForwardRule, bound_port: Option<u16>) -> String {
+    let listen = rule.listen_endpoint(bound_port);
+    match rule.kind {
+        ForwardKind::Local => i18n::translate(&format!(
+            "This computer {listen} -> Server {}",
+            rule.format_target()
+        )),
+        ForwardKind::Remote => i18n::translate(&format!(
+            "Server {listen} -> This computer {}",
+            rule.format_target()
+        )),
+        ForwardKind::Dynamic => {
+            i18n::translate(&format!("This computer socks5h://{listen} -> Server"))
+        }
     }
 }
 
@@ -585,7 +606,7 @@ fn rule_row(ui: Ui, item: Cage<PortForwardRule>) -> impl Widget {
                             .tunnels
                             .get(&route_id)
                             .and_then(RuntimeTunnel::bound_port);
-                        item.get().route_summary(bound)
+                        route_line(&item.get(), bound)
                     })),
             )),
             text()
@@ -688,8 +709,8 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
     let create_empty = ui.clone();
     let start_all = ui.clone();
     let stop_all = ui.clone();
-    col().class("nginx-main port-forwarding-page").fill((
-        col().class("nginx-header").fill((
+    col().class("port-forwarding-page page-scroll").fill((
+        col().class("port-forward-header").fill((
             row().class("nginx-title-row").fill((
                 text()
                     .class("nginx-title")
@@ -719,7 +740,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
                 )),
             )),
             text().class("nginx-details subtle").content(i18n::bind(
-                "Forward local ports, remote server ports, or a SOCKS5 proxy over this SSH connection.",
+                "Forward ports between this computer and the SSH server, or run a SOCKS5 proxy through the server.",
             )),
         )),
         when(
@@ -745,7 +766,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
                     .class("section-title")
                     .content(i18n::bind("No port forwarding rules yet")),
                 text().class("subtle").content(i18n::bind(
-                    "Create a rule to map a remote service to localhost, expose a local port on the server, or open a SOCKS5 proxy.",
+                    "Map a server-side service to this computer (-L), expose a port on this computer to the server (-R), or open a SOCKS5 proxy (-D).",
                 )),
                 text_action("New rule…", Icon::Plus)
                     .class("button with-icon primary")
@@ -805,14 +826,16 @@ fn scope_segment(state: Cage<State>, label: &'static str, scope: BindScope) -> i
 
 fn form_input(
     state: Cage<State>,
-    label: &'static str,
+    label: fn(&State) -> &'static str,
     read: fn(&RuleForm) -> String,
     write: fn(&mut RuleForm, String),
 ) -> impl Widget {
     col().class("field").fill((
-        text().class("field-label").content(i18n::bind(label)),
+        text()
+            .class("field-label")
+            .content(i18n::bind(state.map(move |s| label(s).to_owned()))),
         input()
-            .name(i18n::bind(label))
+            .name(i18n::bind(state.map(move |s| label(s).to_owned())))
             .value(state.map(move |s| s.port_forwards.form.as_ref().map(read).unwrap_or_default()))
             .on(value_changed, move |event| {
                 if let Event::ValueChanged { value, .. } = event {
@@ -827,15 +850,56 @@ fn form_input(
     ))
 }
 
+fn form_kind(s: &State) -> ForwardKind {
+    s.port_forwards
+        .form
+        .as_ref()
+        .map_or(ForwardKind::Local, |f| f.kind)
+}
+
+fn scope_label(s: &State) -> &'static str {
+    match form_kind(s) {
+        ForwardKind::Remote => "Listen address on SSH server",
+        ForwardKind::Local | ForwardKind::Dynamic => "Listen address on this computer",
+    }
+}
+
+fn scope_warning(s: &State) -> &'static str {
+    match form_kind(s) {
+        ForwardKind::Remote => {
+            "Binding 0.0.0.0 on the SSH server requires GatewayPorts enabled in sshd_config."
+        }
+        ForwardKind::Local | ForwardKind::Dynamic => {
+            "0.0.0.0 exposes this tunnel to other devices on your local network."
+        }
+    }
+}
+
+fn listen_port_label(s: &State) -> &'static str {
+    match form_kind(s) {
+        ForwardKind::Remote => "Listen port on SSH server (0 for automatic)",
+        ForwardKind::Local | ForwardKind::Dynamic => {
+            "Listen port on this computer (0 for automatic)"
+        }
+    }
+}
+
+fn target_host_label(s: &State) -> &'static str {
+    match form_kind(s) {
+        ForwardKind::Remote => "Target host (on this computer)",
+        ForwardKind::Local | ForwardKind::Dynamic => "Target host (from SSH server)",
+    }
+}
+
 fn mode_description(s: &State) -> &'static str {
-    match s.port_forwards.form.as_ref().map(|f| f.kind) {
-        Some(ForwardKind::Local) | None => {
+    match form_kind(s) {
+        ForwardKind::Local => {
             "Listen on this computer and forward connections through SSH to a host reachable from the server."
         }
-        Some(ForwardKind::Remote) => {
+        ForwardKind::Remote => {
             "Listen on the SSH server and forward incoming connections back to a target on this computer."
         }
-        Some(ForwardKind::Dynamic) => {
+        ForwardKind::Dynamic => {
             "Run a local SOCKS5 proxy on this computer that routes traffic and DNS through the SSH server."
         }
     }
@@ -874,14 +938,14 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
                             .content(i18n::bind(state.map(|s| mode_description(s).to_owned()))),
                         form_input(
                             state,
-                            "Rule name (optional)",
+                            |_| "Rule name (optional)",
                             |f| f.name.clone(),
                             |f, v| f.name = v,
                         ),
                         col().class("field").fill((
                             text()
                                 .class("field-label")
-                                .content(i18n::bind("Bind scope")),
+                                .content(i18n::bind(state.map(|s| scope_label(s).to_owned()))),
                             row().class("nginx-segments").fill((
                                 scope_segment(state, "Loopback (127.0.0.1)", BindScope::Loopback),
                                 scope_segment(
@@ -890,10 +954,23 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
                                     BindScope::AllInterfaces,
                                 ),
                             )),
+                            when(
+                                state.map(|s| {
+                                    s.port_forwards
+                                        .form
+                                        .as_ref()
+                                        .is_some_and(|f| f.bind_scope == BindScope::AllInterfaces)
+                                }),
+                                move || {
+                                    text().class("port-forward-scope-hint").content(i18n::bind(
+                                        state.map(|s| scope_warning(s).to_owned()),
+                                    ))
+                                },
+                            ),
                         )),
                         form_input(
                             state,
-                            "Listen port (0 for automatic)",
+                            listen_port_label,
                             |f| f.listen_port.clone(),
                             |f, v| f.listen_port = v,
                         ),
@@ -908,48 +985,55 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
                                 row().class("port-forward-target-fields").fill((
                                     form_input(
                                         state,
-                                        "Target host",
+                                        target_host_label,
                                         |f| f.target_host.clone(),
                                         |f, v| f.target_host = v,
                                     ),
                                     form_input(
                                         state,
-                                        "Target port",
+                                        |_| "Target port",
                                         |f| f.target_port.clone(),
                                         |f, v| f.target_port = v,
                                     ),
                                 ))
                             },
                         ),
-                        sapid::checkbox()
-                            .label(i18n::bind("Start automatically when connected"))
-                            .checked(state.map(|s| {
-                                s.port_forwards.form.as_ref().is_some_and(|f| f.auto_start)
-                            }))
-                            .on_checked_change(move |checked| {
-                                state.revise(|s| {
-                                    if let Some(form) = s.port_forwards.form.as_mut() {
-                                        form.auto_start = checked;
-                                    }
-                                })
-                            }),
-                        when(
-                            state.map(|s| s.connected && s.local_desktop.is_none()),
-                            move || {
-                                sapid::checkbox()
-                                    .label(i18n::bind("Start rule after saving"))
-                                    .checked(state.map(|s| {
-                                        s.port_forwards.form.as_ref().is_some_and(|f| f.start_now)
-                                    }))
-                                    .on_checked_change(move |checked| {
-                                        state.revise(|s| {
-                                            if let Some(form) = s.port_forwards.form.as_mut() {
-                                                form.start_now = checked;
-                                            }
-                                        })
+                        col().class("port-forward-checks").fill((
+                            sapid::checkbox()
+                                .class("preference-check port-forward-check")
+                                .label(i18n::bind("Start automatically when connected"))
+                                .checked(state.map(|s| {
+                                    s.port_forwards.form.as_ref().is_some_and(|f| f.auto_start)
+                                }))
+                                .on_checked_change(move |checked| {
+                                    state.revise(|s| {
+                                        if let Some(form) = s.port_forwards.form.as_mut() {
+                                            form.auto_start = checked;
+                                        }
                                     })
-                            },
-                        ),
+                                }),
+                            when(
+                                state.map(|s| s.connected && s.local_desktop.is_none()),
+                                move || {
+                                    sapid::checkbox()
+                                        .class("preference-check port-forward-check")
+                                        .label(i18n::bind("Start rule after saving"))
+                                        .checked(state.map(|s| {
+                                            s.port_forwards
+                                                .form
+                                                .as_ref()
+                                                .is_some_and(|f| f.start_now)
+                                        }))
+                                        .on_checked_change(move |checked| {
+                                            state.revise(|s| {
+                                                if let Some(form) = s.port_forwards.form.as_mut() {
+                                                    form.start_now = checked;
+                                                }
+                                            })
+                                        })
+                                },
+                            ),
+                        )),
                     )),
                     (
                         btn("Cancel", move || cancel.close_dialog()),

@@ -1965,11 +1965,13 @@ SIGKILL 会立即结束此进程，未保存的数据可能丢失。此进程的
 传输文件	Transfer files
 终端、资源、软件与服务，尽在服务器桌面。	Terminal, resources, software and services in one desktop.
 在本地与服务器之间浏览、上传和下载文件。	Browse, upload and download between your computer and server.
-选择桌面管理服务器，或打开独立的文件传输工作区。	Open your server desktop, or start a separate file transfer workspace.
+在这台电脑与服务器之间转发端口和 SOCKS5 流量。	Forward ports and SOCKS5 traffic between this computer and your server.
+选择服务器桌面，或打开独立的文件传输与端口映射工作区。	Open your server desktop, or start a separate file transfer or port forwarding workspace.
 选择应用，开始工作。	Open an app to get started.
 连接服务器以打开此工作区。	Connect to your server to open this workspace.
 关闭桌面标签	Close Desktop tab
 关闭文件传输标签	Close Transfer files tab
+关闭端口映射标签	Close Port forwarding tab
 最小化窗口	Minimize window
 切换最大化	Toggle maximize
 关闭应用	Close application
@@ -3967,17 +3969,22 @@ IPv6 已关闭	IPv6 off
 {count} 个运行中	{count} active
 暂无规则	No rules
 已停止 · 自动启动	Stopped · Auto-start
-正在监听 {endpoint}	Listening on {endpoint}
-正在监听 {endpoint} · {active} 个活动连接（共 {total} 次）	Listening on {endpoint} · {active} active ({total} total)
+本机正在监听 {endpoint}	Listening on this computer at {endpoint}
+本机正在监听 {endpoint} · {active} 个活动连接（共 {total} 次）	Listening on this computer at {endpoint} · {active} active ({total} total)
+服务器正在监听 {endpoint}	Listening on SSH server at {endpoint}
+服务器正在监听 {endpoint} · {active} 个活动连接（共 {total} 次）	Listening on SSH server at {endpoint} · {active} active ({total} total)
+本机 {listen} -> 服务器 {target}	This computer {listen} -> Server {target}
+服务器 {listen} -> 本机 {target}	Server {listen} -> This computer {target}
+本机 socks5h://{listen} -> 服务器	This computer socks5h://{listen} -> Server
 本地转发 (-L)	Local (-L)
 远程转发 (-R)	Remote (-R)
 动态代理 (-D)	SOCKS5 (-D)
 全部启动	Start all
 全部停止	Stop all
 新建规则…	New rule…
-通过当前 SSH 连接转发本地端口、远程服务器端口或 SOCKS5 动态代理。	Forward local ports, remote server ports, or a SOCKS5 proxy over this SSH connection.
+在这台电脑与 SSH 服务器之间转发端口，或通过服务器运行 SOCKS5 动态代理。	Forward ports between this computer and the SSH server, or run a SOCKS5 proxy through the server.
 暂无端口映射规则	No port forwarding rules yet
-创建规则以将远程服务映射到本地端口、将本机端口暴露到服务器，或开启 SOCKS5 动态代理。	Create a rule to map a remote service to localhost, expose a local port on the server, or open a SOCKS5 proxy.
+将服务器侧服务映射到这台电脑（-L）、将这台电脑端口反向暴露到服务器（-R），或开启 SOCKS5 动态代理（-D）。	Map a server-side service to this computer (-L), expose a port on this computer to the server (-R), or open a SOCKS5 proxy (-D).
 复制地址	Copy address
 已复制 {address}	Copied {address}
 编辑规则	Edit rule
@@ -3986,11 +3993,16 @@ IPv6 已关闭	IPv6 off
 删除端口映射规则	Delete port forwarding rule
 删除端口映射规则“{label}”？此规则的运行中隧道将立即停止。	Delete port forwarding rule “{label}”? Any active tunnel for this rule will stop immediately.
 规则名称（可选）	Rule name (optional)
-绑定范围	Bind scope
+本机监听地址	Listen address on this computer
+服务器监听地址	Listen address on SSH server
 仅本机回环 (127.0.0.1)	Loopback (127.0.0.1)
 所有网卡接口 (0.0.0.0)	All interfaces (0.0.0.0)
-监听端口（填 0 自动分配）	Listen port (0 for automatic)
-目标主机	Target host
+0.0.0.0 会将此隧道暴露给本机所在局域网的其他设备。	0.0.0.0 exposes this tunnel to other devices on your local network.
+在服务器绑定 0.0.0.0 需要服务端 sshd_config 启用 GatewayPorts。	Binding 0.0.0.0 on the SSH server requires GatewayPorts enabled in sshd_config.
+本机监听端口（填 0 自动分配）	Listen port on this computer (0 for automatic)
+服务器监听端口（填 0 自动分配）	Listen port on SSH server (0 for automatic)
+目标主机（从服务器访问）	Target host (from SSH server)
+目标主机（本机侧地址）	Target host (on this computer)
 目标端口	Target port
 连接服务器后自动启动	Start automatically when connected
 保存后立即启动规则	Start rule after saving

@@ -11,6 +11,7 @@ pub(crate) enum Tab {
     Home,
     Desktop,
     TransferFiles,
+    PortForwarding,
 }
 
 impl Tab {
@@ -19,6 +20,7 @@ impl Tab {
             Self::Home => "Home",
             Self::Desktop => "Desktop",
             Self::TransferFiles => "Transfer files",
+            Self::PortForwarding => "Port forwarding",
         }
     }
     fn icon(self) -> Icon {
@@ -26,6 +28,7 @@ impl Tab {
             Self::Home => Icon::Server,
             Self::Desktop => Icon::Grid,
             Self::TransferFiles => Icon::Folder,
+            Self::PortForwarding => Icon::PortForwarding,
         }
     }
 }
@@ -90,7 +93,6 @@ pub(crate) fn app_id(page: WorkspacePage) -> Option<DesktopApp> {
         WorkspacePage::Caddy => DesktopApp::Caddy,
         WorkspacePage::Firewall => DesktopApp::Firewall,
         WorkspacePage::Schedule => DesktopApp::Schedule,
-        WorkspacePage::PortForwarding => DesktopApp::PortForwarding,
         _ => return None,
     })
 }
@@ -119,7 +121,6 @@ pub(crate) fn app_page(app: DesktopApp) -> WorkspacePage {
         DesktopApp::Caddy => WorkspacePage::Caddy,
         DesktopApp::Firewall => WorkspacePage::Firewall,
         DesktopApp::Schedule => WorkspacePage::Schedule,
-        DesktopApp::PortForwarding => WorkspacePage::PortForwarding,
     }
 }
 
@@ -236,7 +237,7 @@ fn focus_window(ui: &Ui, input: &str) {
     }
 }
 
-pub(crate) const APP_LAUNCHERS: [WorkspacePage; 21] = [
+pub(crate) const APP_LAUNCHERS: [WorkspacePage; 20] = [
     WorkspacePage::Files(0),
     WorkspacePage::Terminal,
     WorkspacePage::Editor,
@@ -253,7 +254,6 @@ pub(crate) const APP_LAUNCHERS: [WorkspacePage; 21] = [
     WorkspacePage::Caddy,
     WorkspacePage::Firewall,
     WorkspacePage::Schedule,
-    WorkspacePage::PortForwarding,
     WorkspacePage::AppCenter,
     WorkspacePage::Monitor,
     WorkspacePage::Settings,
@@ -311,7 +311,6 @@ pub(crate) fn app_label(page: WorkspacePage) -> &'static str {
         WorkspacePage::Caddy => "Caddy",
         WorkspacePage::Firewall => "Firewall",
         WorkspacePage::Schedule => "Scheduled jobs",
-        WorkspacePage::PortForwarding => "Port forwarding",
         WorkspacePage::PgAdmin => "pgAdmin",
         WorkspacePage::Files(_) => "文件管理",
         WorkspacePage::Code => "Code Editor",
@@ -383,7 +382,6 @@ pub(crate) fn app_class(page: WorkspacePage) -> &'static str {
         WorkspacePage::Caddy => "app-caddy",
         WorkspacePage::Firewall => "app-firewall",
         WorkspacePage::Schedule => "app-schedule",
-        WorkspacePage::PortForwarding => "app-port-forwarding",
         WorkspacePage::PgAdmin => "app-pgadmin",
         WorkspacePage::Files(_) => "app-files",
         WorkspacePage::Code => "app-code",
@@ -435,7 +433,6 @@ pub(crate) fn app_icon(page: WorkspacePage) -> Icon {
         WorkspacePage::Caddy => Icon::Caddy,
         WorkspacePage::Firewall => Icon::Firewall,
         WorkspacePage::Schedule => Icon::Schedule,
-        WorkspacePage::PortForwarding => Icon::PortForwarding,
         _ => Icon::Grid,
     }
 }
@@ -461,6 +458,7 @@ pub(crate) fn select_tab(s: &mut State, tab: Tab) {
         Tab::Home => WorkspacePage::Desktop,
         Tab::Desktop => s.workbench.desktop_page,
         Tab::TransferFiles => WorkspacePage::TransferFiles,
+        Tab::PortForwarding => WorkspacePage::PortForwarding,
     };
 }
 
@@ -650,7 +648,9 @@ impl Ui {
     }
 
     fn enter_workbench(&self, tab: Tab, connect: bool) {
-        if tab == Tab::TransferFiles && self.state.with(|s| s.local_desktop.is_some()) {
+        if matches!(tab, Tab::TransferFiles | Tab::PortForwarding)
+            && self.state.with(|s| s.local_desktop.is_some())
+        {
             return;
         }
         if self.state.with(|s| s.workbench.active != tab) {
@@ -915,9 +915,6 @@ impl Ui {
         if page == WorkspacePage::Schedule {
             self.state.revise(schedule_ui::reset);
         }
-        if page == WorkspacePage::PortForwarding {
-            self.state.revise(port_forwarding_ui::dismiss);
-        }
         if page == WorkspacePage::ImageViewer {
             self.state.revise(|s| s.images = Default::default());
         }
@@ -1001,6 +998,7 @@ pub(crate) fn tabs(ui: Ui) -> impl Widget {
                         when(tab != Tab::Home, move || {
                             close_action(match tab {
                                 Tab::Desktop => "Close Desktop tab",
+                                Tab::PortForwarding => "Close Port forwarding tab",
                                 _ => "Close Transfer files tab",
                             })
                             .class("icon-button workbench-tab-close")
@@ -1008,6 +1006,9 @@ pub(crate) fn tabs(ui: Ui) -> impl Widget {
                                 let close = close.clone();
                                 move || {
                                     close.state.revise(|s| {
+                                        if tab == Tab::PortForwarding {
+                                            port_forwarding_ui::dismiss(s);
+                                        }
                                         if s.workbench.active == tab {
                                             select_tab(s, Tab::Home);
                                         }
@@ -1085,13 +1086,14 @@ fn fullscreen_bar(ui: Ui) -> impl Widget {
 pub(crate) fn entry(ui: Ui, tab: Tab) -> impl Widget {
     let description = match tab {
         Tab::Desktop => "终端、资源、软件与服务，尽在服务器桌面。",
+        Tab::PortForwarding => "在这台电脑与服务器之间转发端口和 SOCKS5 流量。",
         _ => "在本地与服务器之间浏览、上传和下载文件。",
     };
     sapid::button()
-        .class(if tab == Tab::Desktop {
-            "workspace-entry overview-connect"
-        } else {
-            "workspace-entry overview-transfer"
+        .class(match tab {
+            Tab::Desktop => "workspace-entry overview-connect",
+            Tab::PortForwarding => "workspace-entry overview-port-forwarding",
+            _ => "workspace-entry overview-transfer",
         })
         .name(i18n::bind(tab.label()))
         .fill((
@@ -1110,7 +1112,6 @@ pub(crate) fn launcher_running(s: &State, page: WorkspacePage) -> bool {
         .apps
         .iter()
         .any(|open| app_id(*open) == app_id(page))
-        || (page == WorkspacePage::PortForwarding && port_forwarding_ui::has_active_tunnels(s))
 }
 
 fn launcher_active(s: &State, page: WorkspacePage) -> bool {
@@ -1252,7 +1253,6 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
         WorkspacePage::Caddy => fragment(caddy_ui::page(ui)),
         WorkspacePage::Firewall => fragment(firewall_ui::page(ui)),
         WorkspacePage::Schedule => fragment(schedule_ui::page(ui)),
-        WorkspacePage::PortForwarding => fragment(port_forwarding_ui::page(ui)),
         WorkspacePage::Code => fragment(code_workbench::page(ui)),
         WorkspacePage::Editor => fragment(text_editor::page(ui, id)),
         WorkspacePage::Player => fragment(video_player::panel(ui)),

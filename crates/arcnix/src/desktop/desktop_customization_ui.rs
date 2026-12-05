@@ -199,8 +199,7 @@ fn default_app_shortcut(s: &State, app: DesktopApp) -> bool {
         | DesktopApp::Fail2ban
         | DesktopApp::Caddy
         | DesktopApp::Firewall
-        | DesktopApp::Schedule
-        | DesktopApp::PortForwarding => false,
+        | DesktopApp::Schedule => false,
         _ => true,
     }
 }

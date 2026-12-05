@@ -680,6 +680,10 @@ fn server_rows(ui: Ui, group: Option<String>) -> impl Widget {
                                         fragment((
                                             entry("连接桌面", server_desktop::Tab::Desktop),
                                             entry("传输文件", server_desktop::Tab::TransferFiles),
+                                            entry(
+                                                "Port forwarding",
+                                                server_desktop::Tab::PortForwarding,
+                                            ),
                                         ))
                                     }),
                                     when(
