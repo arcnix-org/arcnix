@@ -393,6 +393,7 @@ fn process_row(ui: Ui, index: usize) -> glory::ui::View {
                     s.connected
                         && !s.system_task_running
                         && s.dialog.is_none()
+                        && monitor_ui::has_linux_details(s)
                         && process_details_ui::idle_for_new(s)
                 }))
                 .on_press(move || {

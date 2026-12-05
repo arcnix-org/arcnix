@@ -2,6 +2,7 @@
 import json
 import os
 import select
+import shlex
 import signal
 import stat
 import sys
@@ -123,18 +124,34 @@ def session_chain():
     return {pid for pid, _ in ancestry(os.getpid())}
 
 
-def same_connection(pid):
-    """Whether `pid` belongs to the SSH connection running this helper, such as
-    its SFTP server or a terminal shell. Their nearest shared ancestor is that
-    connection's sshd, which (unlike the listening sshd) has an sshd parent."""
+def connection_sshd():
+    """The sshd process of the connection running this helper: the nearest
+    sshd ancestor whose own parent is an sshd too (the listening sshd's isn't)."""
     mine = ancestry(os.getpid())
-    names = dict(mine)
-    parents = {child: parent for (child, _), (parent, _) in zip(mine, mine[1:])}
-    for ancestor, _ in ancestry(pid):
-        if ancestor in names:
-            parent = parents.get(ancestor)
-            return names[ancestor] in SSHD and parent is not None and names.get(parent) in SSHD
-    return False
+    for (pid, name), (_, parent) in zip(mine, mine[1:]):
+        if name in SSHD and parent in SSHD:
+            return pid
+    return None
+
+
+def same_connection(pid):
+    """Whether `pid` serves the SSH connection running this helper: the SFTP
+    server or a terminal shell, which are children of that connection's sshd.
+    Programs started from such a shell can still be ended."""
+    entry = parent_and_name(pid)
+    sshd = connection_sshd()
+    return entry is not None and sshd is not None and entry[0] == sshd
+
+
+def pidfd_supported():
+    """Python has the pidfd calls and the kernel (Linux 5.3+) implements them."""
+    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
+        return False
+    try:
+        os.close(os.pidfd_open(os.getpid(), 0))
+        return True
+    except OSError:
+        return False
 
 
 def protected(pid):
@@ -163,7 +180,8 @@ def describe(pid):
         except OSError:
             pass
         words = [word.decode('utf-8', 'backslashreplace') for word in raw.rstrip(b'\0').split(b'\0') if raw]
-        line = visible(' '.join(words), COMMAND_LINE_LIMIT)
+        # Quoted like a shell would need it, so a copied line keeps its arguments.
+        line = visible(' '.join(shlex.quote(word) for word in words), COMMAND_LINE_LIMIT)
         start_ticks = int(fields[19])
         started = boot_time() + start_ticks // os.sysconf('SC_CLK_TCK')
         # Re-read the start time: the PID must still name the same process.
@@ -191,13 +209,16 @@ def describe(pid):
         command_line=line,
         command_line_truncated=len(raw) >= 65536 or line.endswith('…'),
         protected=protected(pid),
-        signals=hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'),
+        signals=pidfd_supported(),
     )
 
 
+PIDFD_REQUIRED = 'Ending processes requires Linux pidfd support and Python 3.9 or newer on the server'
+
+
 def send(target):
-    if not hasattr(os, 'pidfd_open') or not hasattr(signal, 'pidfd_send_signal'):
-        raise RuntimeError('Ending processes requires Linux pidfd support and Python 3.9 or newer on the server')
+    if not pidfd_supported():
+        raise RuntimeError(PIDFD_REQUIRED)
     pid = target['pid']
     number = {'term': signal.SIGTERM, 'kill': signal.SIGKILL}[target['signal']]
     if pid == 1:

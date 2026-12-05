@@ -4289,3 +4289,9 @@ Nice 值	Nice
 进程详情响应无效	Invalid process details response
 进程信号响应无效	Invalid process signal response
 无法读取进程的所有者	Cannot read the process owner
+命令行太长，无法完整显示，因此不能复制。	This command line is too long to show in full, so it can't be copied.
+进程详情无效	Invalid process details
+进程信号回执无效	Invalid process signal receipt
+进程操作已取消	Process action cancelled
+进程操作的响应超出限制	Process action response exceeded its limit
+进程操作失败（退出码 {}）	Process action failed (exit {})

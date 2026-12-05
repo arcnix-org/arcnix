@@ -94,7 +94,6 @@ impl Details {
         ensure!(
             self.version == 1
                 && self.pid == pid
-                && self.start_ticks > 0
                 && self.boot_id.len() == 36
                 && short(&self.command, 64)
                 && short(&self.command_line, 4096)

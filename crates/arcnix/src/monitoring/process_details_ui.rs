@@ -206,23 +206,31 @@ pub(crate) fn event(
                 return true;
             }
             Ok(Reply::ProcessSignal(Outcome::Signalled(_))) => {
-                view.outcome = match sent {
+                let outcome = match sent {
                     Signal::Term => "The process is still running. It may need more time to shut down, or it ignores the request; Force end stops it now.",
                     Signal::Kill => "SIGKILL was sent, but the process hasn't exited yet. It may be waiting on a disk or network operation.",
+                };
+                if showing {
+                    view.outcome = outcome.into();
+                } else {
+                    s.server_apps.processes.notice = outcome.into();
                 }
-                .into();
             }
             Ok(Reply::ProcessSignal(Outcome::Refused(access))) => {
                 view.administrator = true;
+                let message = match access {
+                    Access::PasswordRequired { error } if !error.is_empty() => error,
+                    Access::PasswordRequired { .. } => {
+                        "Enter the administrator password to end this process.".into()
+                    }
+                    Access::Unavailable(message) => message,
+                    Access::Granted => String::new(),
+                };
                 if showing {
-                    s.dialog_error = match access {
-                        Access::PasswordRequired { error } if !error.is_empty() => error,
-                        Access::PasswordRequired { .. } => {
-                            i18n::translate("Enter the administrator password to end this process.")
-                        }
-                        Access::Unavailable(message) => message,
-                        Access::Granted => String::new(),
-                    };
+                    s.dialog_error = i18n::translate(&message);
+                } else {
+                    // Closed meanwhile: the process wasn't ended, so say so in the list.
+                    s.server_apps.processes.error = message;
                 }
             }
             Ok(_) => view.error = "Invalid process signal response".into(),
@@ -261,6 +269,13 @@ fn copy_command_line(ui: &Ui) {
     let line = ui
         .state
         .with(|s| view(s).details.as_ref().map(|d| d.command_line.clone()));
+    let line = ui.state.with(|s| {
+        view(s)
+            .details
+            .as_ref()
+            .filter(|d| !d.command_line_truncated)
+            .and(line)
+    });
     if let Some(line) = line.filter(|line| !line.is_empty()) {
         match clipboard::copy(&line) {
             Ok(()) => ui.log(i18n::translate("Command line copied")),
@@ -357,6 +372,19 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                         })
                                         .unwrap_or_default()
                                 })),
+                            when(
+                                state.map(|s| {
+                                    view(s)
+                                        .details
+                                        .as_ref()
+                                        .is_some_and(|d| d.command_line_truncated)
+                                }),
+                                || {
+                                    text().class("subtle").content(i18n::bind(
+                                        "This command line is too long to show in full, so it can't be copied.",
+                                    ))
+                                },
+                            ),
                         )),
                         row().class("process-details-tools").fill((
                             btn("Copy command line", {
@@ -368,7 +396,9 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                     view(s)
                                         .details
                                         .as_ref()
-                                        .is_some_and(|d| !d.command_line.is_empty())
+                                        .is_some_and(|d| {
+                                            !d.command_line.is_empty() && !d.command_line_truncated
+                                        })
                                 })),
                             btn("Open working folder in Files", {
                                 let folder = folder.clone();

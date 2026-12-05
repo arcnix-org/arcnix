@@ -1355,6 +1355,8 @@ impl Ui {
                 }
                 .unwrap_or_else(|| profile.initial_remote_path.clone());
                 s.software = Default::default();
+                // Before server_apps is replaced: it cancels the dialog's work.
+                process_details_ui::reset(s);
                 s.server_apps = Default::default();
                 s.docker = Default::default();
                 s.redis = Default::default();
@@ -1370,7 +1372,6 @@ impl Ui {
                 s.operations = Default::default();
                 s.metrics = Default::default();
                 resource_ports_ui::reset(s);
-                process_details_ui::reset(s);
                 s.system_logs = Default::default();
             });
             let known = self.state.with(|s| {
@@ -1446,6 +1447,8 @@ impl Ui {
             s.file_browser.reset_session();
             s.trash[1] = Default::default();
             s.software = Default::default();
+            // Before server_apps is replaced: it cancels the dialog's work.
+            process_details_ui::reset(s);
             s.server_apps = Default::default();
             s.docker = Default::default();
             s.redis = Default::default();
@@ -1467,7 +1470,6 @@ impl Ui {
             s.operations = Default::default();
             s.metrics = Default::default();
             resource_ports_ui::reset(s);
-            process_details_ui::reset(s);
             s.system_logs = Default::default();
             s.session_rules.clear();
             s.queue_rules.clear();
