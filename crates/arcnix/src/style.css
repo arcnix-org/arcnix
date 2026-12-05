@@ -2908,6 +2908,11 @@ html[data-files-downloading] .files-download-drop {
 .browser-diagnostic:empty { display: none; }
 .browser-resource-warning { flex: none; display: flex; flex-direction: column; padding: 4px 10px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .browser-resource-warning-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
+.browser-download-bar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 3px 8px 3px 10px; border-bottom: 1px solid var(--line); background: var(--surface); font-size: var(--font-label); }
+.browser-download-bar.failed { color: var(--danger, #e05d68); }
+.browser-download-text { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-download-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+.browser-download-actions > .icon-button { width: 26px !important; height: 26px !important; min-width: 26px !important; }
 .browser-page:has(.browser-surface.loading) .browser-tabs::after { content: ''; position: absolute; inset: 0 auto auto 0; width: 32%; height: 2px; background: var(--accent); }
 
 .app-image { --tile-tint: #368478; --tile-shade: #205b59; }

@@ -1,5 +1,7 @@
 #[cfg(windows)]
 pub(crate) mod browser_cookies;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod browser_downloads;
 pub(crate) mod document_tabs;
 pub(crate) mod image_viewer;
 #[cfg(target_os = "macos")]

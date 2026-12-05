@@ -4191,3 +4191,7 @@ systemd 无法启动定时器，因此没有保留任何内容：{}	systemd coul
 无法读取 APT 软件源配置。	Could not read the APT source configuration.
 已安装的软件包及其依赖可能发生变化。更新期间，部分服务可能重启。	Installed packages and their dependencies may change. Services may restart during the update.
 验证选定的镜像，并保存此服务器的主软件源地址。	Verify the selected mirror and save the main archive URL on this server.
+正在下载“{name}”…	Downloading “{name}”…
+正在下载 {count} 个文件…	Downloading {count} files…
+打开下载文件夹	Open download folder
+关闭下载提示	Dismiss download notice

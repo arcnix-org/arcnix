@@ -113,6 +113,44 @@ class Site(BaseHTTPRequestHandler):
                 client=json.loads(identity),
             )
             body = 'Recorded'
+        elif self.path == '/releases/trigger':
+            body = """<title>Release assets</title><h1>JDK release</h1>
+                      <script>
+                      setTimeout(() => {
+                        const link = document.createElement('a');
+                        link.href = '/releases/download/OpenJDK21U.tar.gz';
+                        document.body.appendChild(link);
+                        link.click();
+                      }, 40);
+                      </script>"""
+        elif self.path == '/releases/download/OpenJDK21U.tar.gz':
+            self.send_response(302)
+            self.send_header('Location', '/objects/OpenJDK21U.tar.gz')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            return
+        elif self.path == '/objects/OpenJDK21U.tar.gz':
+            archive = b'arcnix-jdk-release-archive-' * 256
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/gzip')
+            self.send_header('Content-Disposition', 'attachment; filename="OpenJDK21U-jdk_21.0.13.tar.gz"')
+            self.send_header('Content-Length', str(len(archive)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(archive)
+            return
+        elif self.path == '/releases/blob':
+            body = """<title>Blob export</title>
+                      <script>
+                      setTimeout(() => {
+                        const url = URL.createObjectURL(new Blob(['id,value\\n1,ok\\n'], {type: 'text/csv'}));
+                        const link = document.createElement('a');
+                        link.href = url;
+                        link.download = 'report.csv';
+                        document.body.appendChild(link);
+                        link.click();
+                      }, 40);
+                      </script>"""
         else:
             body = '<title>Fixture</title>'
         data = body.encode()
@@ -240,8 +278,10 @@ def main():
             trust = peer.config([], out)['config']['trusted_hosts']
             config['config']['trusted_hosts'].extend(trust)
         # Let the application select separate shell and SSH browser profiles.
+        downloads = out / 'downloads'
         with Desktop(out / 'desktop', config, binary=binary,
-                     extra_env={'WEBVIEW2_USER_DATA_FOLDER': ''}) as app:
+                     extra_env={'WEBVIEW2_USER_DATA_FOLDER': '',
+                                'ARCNIX_TEST_DOWNLOAD_DIR': str(downloads)}) as app:
             page = app.page
             page.emulate_media(reduced_motion='reduce')
             errors = []
@@ -305,6 +345,29 @@ def main():
             expect(label).to_have_text('Routed first page')
             browser.get_by_role('button', name='Forward', exact=True).click()
             expect(label).to_have_text('Routed second page')
+
+            expected_archive = b'arcnix-jdk-release-archive-' * 256
+            download_bar = browser.locator('.browser-download-bar')
+            visit(endpoint + '/releases/trigger', 'Release assets')
+            expect(download_bar).to_contain_text(
+                'Saved “OpenJDK21U-jdk_21.0.13.tar.gz” to “downloads”', timeout=20000)
+            expect(browser.locator('.browser-error')).to_have_count(0)
+            expect(label).to_have_text('Release assets')
+            expect(address).to_have_value(endpoint + '/releases/trigger')
+            assert (downloads / 'OpenJDK21U-jdk_21.0.13.tar.gz').read_bytes() == expected_archive
+
+            browser.get_by_role('button', name='Reload page', exact=True).click()
+            expect(download_bar).to_contain_text(
+                'Saved “OpenJDK21U-jdk_21.0.13 (1).tar.gz” to “downloads”', timeout=20000)
+            assert (downloads / 'OpenJDK21U-jdk_21.0.13.tar.gz').read_bytes() == expected_archive
+            assert (downloads / 'OpenJDK21U-jdk_21.0.13 (1).tar.gz').read_bytes() == expected_archive
+
+            visit(endpoint + '/releases/blob', 'Blob export')
+            expect(download_bar).to_contain_text('Saved “report.csv” to “downloads”', timeout=20000)
+            assert (downloads / 'report.csv').read_bytes() == b'id,value\n1,ok\n'
+            download_bar.get_by_role('button', name='Dismiss download notice', exact=True).click()
+            expect(download_bar).to_have_count(0)
+            visit(endpoint + '/second', 'Routed second page')
 
             browser.get_by_role('button', name='New web tab', exact=True).last.click()
             expect(browser.locator('.browser-tab')).to_have_count(2)
