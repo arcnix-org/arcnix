@@ -615,6 +615,7 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         ui.schedule_enter();
     }
     if kind <= 1 {
+        ui.open_pending_local_shell();
         ui.terminal_enter();
     }
     if save_local_geometry {
