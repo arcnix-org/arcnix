@@ -1113,7 +1113,6 @@ fn tabs(ui: Ui, window: u32) -> impl Widget {
                 }),
         ))
 }
-/// The shell a local tab runs, by its display name.
 /// The explicit shell of the active tab, if it has one.
 pub(crate) fn tab_shell(s: &State) -> Option<&str> {
     s.terminal
@@ -1122,6 +1121,7 @@ pub(crate) fn tab_shell(s: &State) -> Option<&str> {
         .filter(|_| !s.terminal.fell_back)
 }
 
+/// The shell a local tab runs, by its display name.
 fn shell_label(s: &State, window: u32) -> String {
     s.terminal
         .groups

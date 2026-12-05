@@ -69,8 +69,9 @@ fn writable(s: &State) -> bool {
 /// own `sh` (through sudo when it needs administrator rights and the account
 /// isn't root): nothing in it can close or change the interactive shell.
 /// What is typed is one line that bash, zsh, fish, csh and tcsh all read the
-/// same way: a script with several lines, or with `!`, which csh expands
-/// even in quotes, is passed in base64.
+/// same way. A script with several lines, `!` (which csh expands even in
+/// quotes) or `\` (an escape in fish's single quotes) is passed in base64
+/// and run with `eval`, so its commands still read from the terminal.
 fn insertable(snippet: &Snippet, root: bool) -> Option<String> {
     let template = Template::custom(snippet.clone());
     let values = if snippet.parameters.is_empty() && template.parameters().ok()?.is_empty() {
@@ -88,10 +89,13 @@ fn insertable(snippet: &Snippet, root: bool) -> Option<String> {
     } else {
         "sh"
     };
-    Some(if command.contains(['\n', '!']) {
+    Some(if command.contains(['\n', '!', '\\']) {
         use base64::Engine as _;
         let encoded = base64::engine::general_purpose::STANDARD.encode(command);
-        format!("echo {encoded} | base64 -d | {shell}")
+        // macOS before 13 decodes with -D only.
+        format!(
+            "{shell} -c 's={encoded}; eval \"$(printf %s \"$s\" | base64 -d 2>/dev/null || printf %s \"$s\" | base64 -D)\"'"
+        )
     } else {
         format!("{shell} -c {}", arcnix_core::remote_tasks::quote(command))
     })
@@ -101,7 +105,7 @@ fn insertable(snippet: &Snippet, root: bool) -> Option<String> {
 /// Unix shell to start `sh`.
 fn unix_shell(s: &State) -> bool {
     if terminal::windows_terminal(s) {
-        return false;
+        return terminal::tab_shell(s) == Some("git-bash");
     }
     let name = terminal::tab_shell(s)
         .and_then(|shell| std::path::Path::new(shell).file_stem())
@@ -288,7 +292,7 @@ impl Ui {
             parameters: vec![],
             id: new_id(),
             name,
-            description: String::new(),
+            description: i18n::translate("From shell history. Quick commands run in sh."),
             command,
             administrator: false,
         }));
@@ -452,6 +456,9 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     let view = panel(s);
                     match view.tab {
                         Tab::History if view.reading.is_some() => "Reading shell history…".into(),
+                        Tab::History if view.history.is_none() && !s.terminal_available() => {
+                            "Connect to the server to read its shell history.".into()
+                        }
                         Tab::History if !view.error.is_empty() => view.error.clone(),
                         Tab::History if view.history.as_ref().is_some_and(|h| h.is_empty()) => {
                             "No shell history was found for this account.".into()
@@ -513,25 +520,27 @@ mod tests {
             insertable(&snippet("ulimit -n 16; echo it's"), false).as_deref(),
             Some(r"sh -c 'ulimit -n 16; echo it'\''s'")
         );
-        // Several lines, or csh's `!`, go in base64 so they stay one line.
-        let script = "set -e\nsystemctl restart app\nexit 0";
+        // Several lines, csh's `!` or fish's `\` go in base64 so they stay
+        // one line that every shell reads alike.
+        let script = "set -e\nread -r name\nprintf '%s\\n' \"$name\"\nexit 0";
         let typed = insertable(&snippet(script), false).unwrap();
-        let encoded = typed
-            .strip_prefix("echo ")
-            .and_then(|rest| rest.strip_suffix(" | base64 -d | sh"))
-            .unwrap();
-        use base64::Engine as _;
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .unwrap(),
-            script.as_bytes()
-        );
+        assert!(!typed.contains(['\n', '!', '\\']), "{typed}");
         assert!(
             insertable(&snippet("echo hi!"), false)
                 .unwrap()
-                .starts_with("echo ")
+                .contains("eval")
         );
+        #[cfg(unix)]
+        {
+            // The decoded script runs in sh with the caller's standard input.
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("printf 'Ada\\n' | {typed}"))
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "Ada\n");
+            assert!(output.status.success());
+        }
         let mut admin = snippet("apt-get update");
         admin.administrator = true;
         assert_eq!(
