@@ -498,8 +498,8 @@ impl Ui {
                 persistent_id,
                 status: Status::Starting,
                 directory: directory.clone(),
-                // Shells are chosen on this computer only.
-                shell: shell.filter(|_| s.local_desktop.is_some()),
+                // Shells are chosen for this computer's own desktop only.
+                shell: shell.filter(|_| s.local_desktop == Some(local_desktop::Target::Native)),
                 name,
                 ..Default::default()
             };
@@ -821,7 +821,9 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
                 session.status = Status::Failed;
                 session.error = message;
             }
-            TerminalEvent::Notice { message, .. } => {
+            TerminalEvent::Notice {
+                message, forget, ..
+            } => {
                 let text = format!(
                     "\x1b[33m{} {}\x1b[0m\r\n",
                     i18n::translate(&message),
@@ -834,10 +836,12 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
                     data: STANDARD.encode(text.as_bytes()),
                     bytes: 0,
                 });
-                // The saved shell is gone: forget it, so new tabs and the next
-                // restore start the default shell without repeating this notice.
-                session.shell = None;
-                return true;
+                // A shell whose file is gone is forgotten, so new tabs and the
+                // next restore start the default shell without this notice.
+                if forget {
+                    session.shell = None;
+                }
+                return forget;
             }
             _ => {}
         }
@@ -1053,8 +1057,21 @@ fn shell_label(s: &State, window: u32) -> String {
         .selected(window)
         .and_then(|id| s.terminal.session(id))
         .and_then(|session| session.shell.as_deref())
-        .and_then(|id| s.local_shells.iter().find(|shell| shell.id == id))
-        .map(|shell| shell.name.clone())
+        .filter(|_| s.local_desktop == Some(local_desktop::Target::Native))
+        .and_then(|id| {
+            s.local_shells
+                .iter()
+                .find(|shell| shell.id == id)
+                .map(|shell| shell.name.clone())
+                // A path the list hides as a duplicate of another entry.
+                .or_else(|| {
+                    std::path::Path::new(id)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|_| id.starts_with('/'))
+                        .map(str::to_owned)
+                })
+        })
         .unwrap_or_else(|| "本机终端".to_owned())
 }
 

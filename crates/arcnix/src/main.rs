@@ -447,6 +447,8 @@ impl State {
             self.dialog = None;
         }
         file_elevation::reset(self);
+        // A shell chosen for the previous connection isn't opened by the next one.
+        self.pending_local_shell = None;
         self.next_epoch += 1;
         self.epoch = self.next_epoch;
     }
@@ -665,12 +667,14 @@ impl Ui {
             dismiss_menus(s);
             server_desktop::select_tab(s, server_desktop::Tab::Desktop);
             s.local_desktop = Some(target.clone());
-            s.pending_local_shell = shell.filter(|_| target == local_desktop::Target::Native);
+            let shell = shell.filter(|_| target == local_desktop::Target::Native);
             if s.connected || s.connecting {
+                s.pending_local_shell = shell;
                 return false;
             }
             s.local_terminal_supported = terminal_supported;
             s.advance_epoch();
+            s.pending_local_shell = shell;
             s.sync_scope = Some(session_scope.clone());
             s.connecting = true;
             s.notice.clear();

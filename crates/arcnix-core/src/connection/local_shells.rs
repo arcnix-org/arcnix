@@ -49,9 +49,29 @@ pub fn discover() -> Vec<Shell> {
 /// Every usable `$SHELL` and `/etc/shells` entry, duplicates included.
 #[cfg(unix)]
 fn installed() -> Vec<Shell> {
-    let login = std::env::var_os("SHELL").map(PathBuf::from);
+    let login = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            // Without $SHELL, a default tab starts the account's shell from
+            // the password database, so mark that one as the default.
+            let user = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .ok()?;
+            passwd_shell(&std::fs::read_to_string("/etc/passwd").ok()?, &user)
+        });
     let listed = std::fs::read_to_string("/etc/shells").unwrap_or_default();
     unix_candidates(login.as_deref(), &listed, executable)
+}
+
+/// The login shell `/etc/passwd` lists for `user`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn passwd_shell(passwd: &str, user: &str) -> Option<PathBuf> {
+    passwd.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.len() == 7 && fields[0] == user && fields[6].starts_with('/'))
+            .then(|| PathBuf::from(fields[6]))
+    })
 }
 
 /// The installed shell with this id. On macOS and Linux this also finds an
@@ -78,6 +98,7 @@ fn executable(path: &Path) -> bool {
 
 /// Login-capable shells take `-l`, so macOS `path_helper` and the user's
 /// profile run as they do in a terminal app.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn unix_login_args(name: &str) -> Vec<String> {
     match name {
         "bash" | "zsh" | "fish" | "ksh" | "mksh" | "oksh" | "sh" | "dash" | "yash" | "tcsh"
@@ -88,6 +109,7 @@ fn unix_login_args(name: &str) -> Vec<String> {
 }
 
 /// Programs listed in `/etc/shells` that don't give an interactive prompt.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn interactive(name: &str) -> bool {
     !name.contains("nologin")
         && !matches!(
@@ -260,6 +282,29 @@ fn windows_shells(locations: &WindowsLocations, exists: impl Fn(&Path) -> bool) 
         default.default = true;
     }
     shells
+}
+
+#[cfg(test)]
+mod passwd_tests {
+    use super::*;
+
+    #[test]
+    fn passwd_shell_reads_the_named_account() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      # comment\n\
+                      deploy:x:1000:1000:Deploy,,,:/home/deploy:/usr/bin/zsh\n\
+                      broken:x:1001\n";
+        assert_eq!(
+            passwd_shell(passwd, "deploy"),
+            Some(PathBuf::from("/usr/bin/zsh"))
+        );
+        assert_eq!(
+            passwd_shell(passwd, "root"),
+            Some(PathBuf::from("/bin/bash"))
+        );
+        assert_eq!(passwd_shell(passwd, "broken"), None);
+        assert_eq!(passwd_shell(passwd, "missing"), None);
+    }
 }
 
 #[cfg(test)]

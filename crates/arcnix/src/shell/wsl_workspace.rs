@@ -433,7 +433,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
                             s.terminal.id == 0
                         });
                         if start {
-                            term.terminal_open(100, 30, Some(state.with(path)), false);
+                            term.terminal_open(100, 30, Some(state.with(path)), None, false);
                         }
                     }),
                     btn("在文件资源管理器中打开", move || {

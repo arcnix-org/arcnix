@@ -48,7 +48,25 @@ pub(super) struct LocalTerminal {
     child_exit: Option<i32>,
     remainder: Vec<u8>,
     /// Why the chosen shell was not started, for the session to show.
-    pub(super) notice: Option<String>,
+    pub(super) notice: Option<Notice>,
+}
+
+/// A chosen shell that didn't start.
+#[derive(Debug)]
+pub(super) struct Notice {
+    pub(super) message: String,
+    /// The shell's file is gone for good, so the saved choice can be dropped.
+    /// A shell found through `PATH` or `$SHELL` may only be missing because
+    /// Arcnix started with a different environment, so it is kept.
+    pub(super) gone: bool,
+}
+
+/// Whether a saved shell id names a file that no longer exists. Ids that
+/// aren't paths, such as Windows shells found in `Program Files` or `PATH`,
+/// are never treated as gone.
+fn gone(id: &str) -> bool {
+    let path = std::path::Path::new(id);
+    path.is_absolute() && !path.exists()
 }
 
 impl LocalTerminal {
@@ -68,7 +86,13 @@ impl LocalTerminal {
         let (chosen, notice) = match shell.filter(|_| matches!(target, Target::Native)) {
             Some(id) => match local_shells::find(id) {
                 Ok(shell) => (Some(shell), None),
-                Err(error) => (None, Some(format!("{error:#}"))),
+                Err(error) => (
+                    None,
+                    Some(Notice {
+                        message: format!("{error:#}"),
+                        gone: gone(id),
+                    }),
+                ),
             },
             None => (None, None),
         };
@@ -318,8 +342,12 @@ mod tests {
                 80,
                 24,
             )?;
-            let notice = pty.notice.take().unwrap_or_default();
-            assert!(notice.contains("/nonexistent/arcnix-shell"), "{notice}");
+            let notice = pty.notice.take().expect("a notice for the missing shell");
+            assert!(
+                notice.message.contains("/nonexistent/arcnix-shell"),
+                "{notice:?}"
+            );
+            assert!(notice.gone);
             run_until(
                 &mut pty,
                 &folder,

@@ -87,6 +87,8 @@ pub enum Event {
     Notice {
         id: u64,
         message: String,
+        /// The tab's saved shell is gone and can be forgotten.
+        forget: bool,
     },
 }
 pub enum Target {
@@ -253,8 +255,17 @@ fn spawn_session(
         if !publish(&events, credentials.epoch, serial, Event::Started { id }) {
             return;
         }
-        if let Some(message) = notice
-            && !publish(&events, credentials.epoch, 0, Event::Notice { id, message })
+        if let Some(notice) = notice
+            && !publish(
+                &events,
+                credentials.epoch,
+                0,
+                Event::Notice {
+                    id,
+                    message: notice.message,
+                    forget: notice.gone,
+                },
+            )
         {
             return;
         }
