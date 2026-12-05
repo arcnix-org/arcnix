@@ -642,7 +642,6 @@ impl PendingConnection {
         socket.set_read_timeout(Some(timeout))?;
         socket.set_write_timeout(Some(timeout))?;
         session.set_timeout(settings.timeout_seconds * 1000);
-        session.set_keepalive(true, settings.keepalive_seconds);
         let (key, _) = session.host_key().context("Server supplied no host key")?;
         #[cfg(windows)]
         if let Some(keys) = wsl_keys {
@@ -744,6 +743,8 @@ impl PendingConnection {
             }
         }
         ensure!(self.session.authenticated(), "SSH authentication failed");
+        let settings = self.profile.connection.unwrap_or_default();
+        self.session.set_keepalive(true, settings.keepalive_seconds);
         Ok(self.session)
     }
 }

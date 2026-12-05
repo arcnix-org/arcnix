@@ -977,6 +977,12 @@ New files are published through an own temporary file, sync and the existing no-
 
 Verification entries: `cargo test -p arcnix-core --lib --locked configuration_backups` and `python tools/configuration_backup_smoke.py`. The desktop suite includes real loopback SSH/SFTP connections, replacement blocking during a rate-limited transfer, trust and history/draft retention before and after recovery, source/current file changes, corrupted configuration recovery and restart. It verifies the current Windows host behavior and does not replace the filesystem/permission matrix of other platforms.
 
+## SSH port forwarding
+
+The server desktop's **Port forwarding** app manages per-server local (`-L`), remote (`-R`), and dynamic SOCKS5 (`-D`) SSH tunnels without requiring a remote agent, Python, SFTP, or shell tools on the server. Up to 64 rules are stored per `ServerProfile` in `config.json` (omitted when empty, keeping configuration schema 1), with strict field validation and duplicate listen-port checks per side.
+
+Each started rule opens its own host-key-verified SSH transport (`PendingConnection::open_for_known_host`), binds `127.0.0.1` by default (or `0.0.0.0` when explicitly selected), supports port `0` for automatic port assignment, and reports the bound port, active/total connection counts, and SSH forwarding diagnostics in place. Rules marked "Start automatically when connected" start upon SSH authentication. Closing the Port forwarding window keeps running tunnels alive for the current SSH session; stopping a rule, deleting it, or disconnecting tears down the listener and cancels remote `tcpip-forward` bindings immediately.
+
 ## Script favorites
 
 `AppConfig::script_favorites` stores `script_favorites::Favorite { source, script }`, reusing the official/personal `Source` identity, empty by default, and an empty list is not written to JSON. There are at most 256 distinct references, and identifiers follow the script's 256-byte and no-control-character limits. Reading the configuration allows references that are no longer available in the old catalog, so that a change in the application catalog version does not block loading the entire configuration; only scripts that actually exist now are presented, and a new reference must point to a definition in the current source.

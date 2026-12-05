@@ -282,10 +282,11 @@ pub enum DesktopApp {
     Caddy,
     Firewall,
     Schedule,
+    PortForwarding,
 }
 
 impl DesktopApp {
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 25;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -737,6 +738,7 @@ mod tests {
             DesktopApp::Caddy,
             DesktopApp::Firewall,
             DesktopApp::Schedule,
+            DesktopApp::PortForwarding,
         ];
         // Exhaustive check so adding a DesktopApp variant without updating COUNT fails to compile.
         for app in all {
@@ -764,7 +766,8 @@ mod tests {
                 | DesktopApp::Fail2ban
                 | DesktopApp::Caddy
                 | DesktopApp::Firewall
-                | DesktopApp::Schedule => {}
+                | DesktopApp::Schedule
+                | DesktopApp::PortForwarding => {}
             }
         }
         assert_eq!(DesktopApp::COUNT, all.len());

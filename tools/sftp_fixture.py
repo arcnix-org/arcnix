@@ -608,6 +608,16 @@ class Authentication(paramiko.ServerInterface):
 
     def check_channel_direct_tcpip_request(self, channel_id, origin, destination):
         host, port = destination
+        if getattr(self, 'port_forwarding', False):
+            if (self.fixture_root / 'browser-forwarding-denied').exists():
+                return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+            if host == 'tunnel-fixture.test':
+                destination = ('127.0.0.1', port)
+                host = '127.0.0.1'
+            if host in {'127.0.0.1', 'localhost', '::1'}:
+                self.browser_channels[channel_id] = (destination, True)
+                return paramiko.OPEN_SUCCEEDED
+            return paramiko.OPEN_FAILED_CONNECT_FAILED
         if self.browser_port:
             with (self.fixture_root / 'browser-connect-attempts.jsonl').open('a', encoding='utf-8') as trace:
                 trace.write(json.dumps(dict(host=host, port=port)) + '\n')
@@ -632,6 +642,48 @@ class Authentication(paramiko.ServerInterface):
             return paramiko.OPEN_FAILED_CONNECT_FAILED
         self.browser_channels[channel_id] = (destination, local)
         return paramiko.OPEN_SUCCEEDED
+
+    def check_port_forward_request(self, address, port):
+        if not getattr(self, 'port_forwarding', False) or (self.fixture_root / 'browser-forwarding-denied').exists():
+            return False
+        bind_host = '127.0.0.1' if address in ('', '127.0.0.1', 'localhost', '0.0.0.0') else address
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((bind_host, port))
+            listener.listen(16)
+            listener.settimeout(0.2)
+        except OSError:
+            listener.close()
+            return False
+        actual_port = listener.getsockname()[1]
+        self.remote_forwards[(address, actual_port)] = listener
+        transport = self.transport
+
+        def pump_remote():
+            try:
+                while transport.is_active() and self.remote_forwards.get((address, actual_port)) is listener:
+                    try:
+                        client, origin = listener.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    threading.Thread(
+                        target=relay_remote_forward,
+                        args=(transport, client, origin, (address or '127.0.0.1', actual_port)),
+                        daemon=True,
+                    ).start()
+            finally:
+                listener.close()
+
+        threading.Thread(target=pump_remote, daemon=True).start()
+        return actual_port
+
+    def cancel_port_forward_request(self, address, port):
+        listener = self.remote_forwards.pop((address, port), None)
+        if listener is not None:
+            listener.close()
 
     def check_channel_request(self, kind, channel_id):
         return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
@@ -1730,6 +1782,34 @@ def forward_browser_channel(channel, destination, local, root):
         channel.close()
 
 
+def relay_remote_forward(transport, client, origin, server_addr):
+    channel = None
+    try:
+        channel = transport.open_forwarded_tcpip_channel(origin, server_addr)
+        if channel is None:
+            return
+        client.settimeout(None)
+
+        def to_channel():
+            try:
+                while data := client.recv(16384):
+                    channel.sendall(data)
+                channel.shutdown_write()
+            except (EOFError, OSError):
+                pass
+
+        threading.Thread(target=to_channel, daemon=True).start()
+        while data := channel.recv(16384):
+            client.sendall(data)
+        client.shutdown(socket.SHUT_WR)
+    except (EOFError, OSError, paramiko.SSHException):
+        pass
+    finally:
+        client.close()
+        if channel is not None:
+            channel.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0)
@@ -1738,6 +1818,8 @@ def main():
     parser.add_argument("--browser-https-address", default='', help="Test-only public address for example.com; TLS still verifies example.com")
     parser.add_argument("--browser-web", action="store_true",
                         help="Allow forwarding to public HTTP/HTTPS destinations in the loopback preview")
+    parser.add_argument("--port-forwarding", action="store_true",
+                        help="Enable loopback local, dynamic, and remote SSH port forwarding for tests")
     parser.add_argument("--ready", type=Path, required=True)
     parser.add_argument("--io-delay", type=float, default=0, help="Test-only delay per SFTP read/write (0–0.1 seconds)")
     args = parser.parse_args()
@@ -1820,9 +1902,11 @@ def main():
                             repaired = root / 'browser-forwarding-repaired.json'
                             authentication.browser_forwarding_repaired = json.loads(repaired.read_text()) if repaired.exists() else {}
                             authentication.browser_channels = {}
+                            authentication.port_forwarding = args.port_forwarding
+                            authentication.remote_forwards = {}
                             transport.start_server(server=authentication)
                             while transport.is_active():
-                                if not (args.browser_port or args.browser_web):
+                                if not (args.browser_port or args.browser_web or args.port_forwarding):
                                     time.sleep(0.1)
                                     continue
                                 channel = transport.accept(timeout=0.1)
@@ -1836,6 +1920,8 @@ def main():
                         except (EOFError, paramiko.SSHException):
                             pass
                         finally:
+                            for fwd in list(getattr(authentication, 'remote_forwards', {}).values()):
+                                fwd.close()
                             transport.close()
                     threading.Thread(target=serve, daemon=True).start()
             except KeyboardInterrupt:

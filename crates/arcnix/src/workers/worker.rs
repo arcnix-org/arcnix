@@ -203,6 +203,10 @@ pub enum Action {
     RepairBrowserForwarding {
         sudo: zeroize::Zeroizing<String>,
     },
+    StartPortForward {
+        rule: arcnix_core::port_forwarding::PortForwardRule,
+        stop: Arc<AtomicBool>,
+    },
     PgAdminOpen(PathBuf),
     PgAdminStart {
         base: PathBuf,
@@ -289,6 +293,10 @@ pub enum Update {
     OfficePending(Result<Vec<String>, String>),
     OfficeSaved(Result<(String, crate::office_reader::Document), String>),
     PgAdmin(crate::pgadmin_ui::Reply),
+    PortForward {
+        rule_id: String,
+        update: crate::port_forwarding_ui::TunnelUpdate,
+    },
     Video(Result<Arc<crate::video_player::Source>, String>),
     #[cfg(any(windows, target_os = "linux"))]
     Html(Result<String, String>),
@@ -1248,6 +1256,50 @@ pub(crate) fn start_with_limiter(
                             )
                         })();
                         reply(Reply::Ended(result.map_err(|error| format!("{error:#}"))));
+                    });
+                    continue;
+                }
+                Action::StartPortForward { rule, stop } => {
+                    let access = connection().map(|(profile, access)| {
+                        let (fingerprint, secret) = access.clone();
+                        (profile.clone(), fingerprint, secret)
+                    });
+                    let events = events.clone();
+                    let generation = generation.clone();
+                    thread::spawn(move || {
+                        use crate::port_forwarding_ui::TunnelUpdate;
+                        let rule_id = rule.id.clone();
+                        let reply = |update| {
+                            let _ = events.send_blocking(Response {
+                                epoch,
+                                serial,
+                                update: Update::PortForward {
+                                    rule_id: rule_id.clone(),
+                                    update,
+                                },
+                            });
+                        };
+                        let stopped = || {
+                            stop.load(Ordering::Acquire)
+                                || generation.load(Ordering::Acquire) != epoch
+                        };
+                        let result = match access {
+                            Some((profile, fingerprint, secret)) => {
+                                arcnix_core::port_forwarding::run_rule(
+                                    &profile,
+                                    &fingerprint,
+                                    secret,
+                                    &rule,
+                                    stopped,
+                                    |event| reply(TunnelUpdate::Event(event)),
+                                )
+                                .map_err(|error| format!("{error:#}"))
+                            }
+                            None => Err("Connect a server first".into()),
+                        };
+                        if !stopped() {
+                            reply(TunnelUpdate::Ended(result));
+                        }
                     });
                     continue;
                 }

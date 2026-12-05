@@ -3963,6 +3963,54 @@ IPv6 已关闭	IPv6 off
 添加规则：{}入站 {}，来源 {}。	Add a rule: {} incoming {} from {}.
 启用 UFW？未被规则允许的入站连接将被拒绝。	Turn on UFW? Incoming connections not allowed by a rule will be refused.
 停用 UFW？服务器将不再过滤连接。	Turn off UFW? The server will stop filtering connections.
+端口映射	Port forwarding
+{count} 个运行中	{count} active
+暂无规则	No rules
+已停止 · 自动启动	Stopped · Auto-start
+正在监听 {endpoint}	Listening on {endpoint}
+正在监听 {endpoint} · {active} 个活动连接（共 {total} 次）	Listening on {endpoint} · {active} active ({total} total)
+本地转发 (-L)	Local (-L)
+远程转发 (-R)	Remote (-R)
+动态代理 (-D)	SOCKS5 (-D)
+全部启动	Start all
+全部停止	Stop all
+新建规则…	New rule…
+通过当前 SSH 连接转发本地端口、远程服务器端口或 SOCKS5 动态代理。	Forward local ports, remote server ports, or a SOCKS5 proxy over this SSH connection.
+暂无端口映射规则	No port forwarding rules yet
+创建规则以将远程服务映射到本地端口、将本机端口暴露到服务器，或开启 SOCKS5 动态代理。	Create a rule to map a remote service to localhost, expose a local port on the server, or open a SOCKS5 proxy.
+复制地址	Copy address
+已复制 {address}	Copied {address}
+编辑规则	Edit rule
+新建端口映射规则	New port forwarding rule
+编辑端口映射规则	Edit port forwarding rule
+删除端口映射规则	Delete port forwarding rule
+删除端口映射规则“{label}”？此规则的运行中隧道将立即停止。	Delete port forwarding rule “{label}”? Any active tunnel for this rule will stop immediately.
+规则名称（可选）	Rule name (optional)
+绑定范围	Bind scope
+仅本机回环 (127.0.0.1)	Loopback (127.0.0.1)
+所有网卡接口 (0.0.0.0)	All interfaces (0.0.0.0)
+监听端口（填 0 自动分配）	Listen port (0 for automatic)
+目标主机	Target host
+目标端口	Target port
+连接服务器后自动启动	Start automatically when connected
+保存后立即启动规则	Start rule after saving
+保存规则	Save rule
+在本机监听端口，并通过 SSH 将连接转发到服务器可访问的目标主机。	Listen on this computer and forward connections through SSH to a host reachable from the server.
+在 SSH 服务器上监听端口，并将入站连接转发回本机目标地址。	Listen on the SSH server and forward incoming connections back to a target on this computer.
+在本机运行 SOCKS5 代理，通过 SSH 服务器转发流量与域名解析。	Run a local SOCKS5 proxy on this computer that routes traffic and DNS through the SSH server.
+SSH 拒绝了 TCP 转发。请检查服务器的 AllowTcpForwarding 与 PermitOpen 配置。	SSH denied TCP forwarding. Check AllowTcpForwarding and PermitOpen on the server.
+无法连接目标主机或端口。	Target host or port could not be reached.
+转发连接超时。	Forwarding attempt timed out.
+SSH 隧道已断开。	SSH tunnel disconnected.
+转发连接被拒绝。	A forwarded connection was rejected.
+监听端口应为 0–65535 的数字	Listen port must be between 0 and 65535
+目标端口应为 1–65535 的数字	Target port must be between 1 and 65535
+请输入目标主机	Enter a target host
+请输入有效的主机名或 IP 地址	Enter a valid hostname or IP address
+每台服务器最多支持 64 条端口映射规则	At most 64 port forwarding rules are supported per server
+监听端口 {port} 已被此服务器的另一条规则使用	Listen port {port} is already used by another rule on this server
+无法绑定本地地址 {addr}: {e}	Cannot bind local address {addr}: {e}
+SSH 服务器拒绝监听远程端口 {port}（{reason}）	The SSH server refused remote port {port} ({reason})
 将默认{}策略设为{}？	Set the default {} policy to {}?
 删除规则 {}？	Delete rule {}?
 路由转发：{}	Routed: {}
