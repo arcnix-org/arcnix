@@ -4291,4 +4291,6 @@ Shell 历史超出限制	Shell history exceeded its limit
 从 Linux 和 macOS 服务器读取 shell 历史	Shell history is read from Linux and macOS servers
 无法读取 shell 历史：{}	Cannot read shell history: {}
 来自 shell 历史。快捷命令在 sh 中运行。	From shell history. Quick commands run in sh.
-连接服务器后即可读取其 shell 历史。	Connect to the server to read its shell history.
+终端可用后即可读取 shell 历史。	Shell history can be read once the terminal is available.
+按“刷新”读取 shell 历史。	Press Refresh to read the shell history.
+已保存命令是 sh 脚本。请打开 Git Bash 标签页以在此使用。	Saved commands are sh scripts. Open a Git Bash tab to use them here.

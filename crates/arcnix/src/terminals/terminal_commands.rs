@@ -91,10 +91,14 @@ fn insertable(snippet: &Snippet, root: bool) -> Option<String> {
     };
     Some(if command.contains(['\n', '!', '\\']) {
         use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(command);
-        // macOS before 13 decodes with -D only.
+        // The script starts by forgetting the two variables that carry it,
+        // so it sees the same environment as in Scripts.
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("unset s c\n{command}"));
+        // macOS before 13 decodes with -D only. A failed decode stops with
+        // an error instead of running nothing.
         format!(
-            "{shell} -c 's={encoded}; eval \"$(printf %s \"$s\" | base64 -d 2>/dev/null || printf %s \"$s\" | base64 -D)\"'"
+            "{shell} -c 's={encoded}; c=$(printf %s \"$s\" | base64 -d 2>/dev/null || printf %s \"$s\" | base64 -D) && [ -n \"$c\" ] || exit 1; eval \"$c\"'"
         )
     } else {
         format!("{shell} -c {}", arcnix_core::remote_tasks::quote(command))
@@ -115,14 +119,16 @@ fn unix_shell(s: &State) -> bool {
     !["cmd", "powershell", "pwsh", "nu", "elvish", "xonsh"].contains(&name.as_str())
 }
 
-/// Whether the terminal's account is root, so sudo isn't needed.
+/// Whether sudo is left out: the account is root, or the tab is Git Bash on
+/// Windows, which has no sudo.
 fn root(s: &State) -> bool {
-    s.local_desktop.is_none()
-        && s.config
-            .servers
-            .iter()
-            .find(|profile| Some(&profile.id) == s.selected.as_ref())
-            .is_some_and(|profile| profile.username == "root")
+    terminal::windows_terminal(s)
+        || s.local_desktop.is_none()
+            && s.config
+                .servers
+                .iter()
+                .find(|profile| Some(&profile.id) == s.selected.as_ref())
+                .is_some_and(|profile| profile.username == "root")
 }
 
 /// Text that can't be typed: control characters other than newlines and
@@ -457,11 +463,17 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     match view.tab {
                         Tab::History if view.reading.is_some() => "Reading shell history…".into(),
                         Tab::History if view.history.is_none() && !s.terminal_available() => {
-                            "Connect to the server to read its shell history.".into()
+                            "Shell history can be read once the terminal is available.".into()
+                        }
+                        Tab::History if view.history.is_none() => {
+                            "Press Refresh to read the shell history.".into()
                         }
                         Tab::History if !view.error.is_empty() => view.error.clone(),
                         Tab::History if view.history.as_ref().is_some_and(|h| h.is_empty()) => {
                             "No shell history was found for this account.".into()
+                        }
+                        Tab::Quick if !unix_shell(s) && terminal::windows_terminal(s) => {
+                            "Saved commands are sh scripts. Open a Git Bash tab to use them here.".into()
                         }
                         Tab::Quick if !unix_shell(s) => {
                             "Saved commands are sh scripts. Open a bash, zsh or fish tab to use them here.".into()
@@ -525,6 +537,7 @@ mod tests {
         let script = "set -e\nread -r name\nprintf '%s\\n' \"$name\"\nexit 0";
         let typed = insertable(&snippet(script), false).unwrap();
         assert!(!typed.contains(['\n', '!', '\\']), "{typed}");
+
         assert!(
             insertable(&snippet("echo hi!"), false)
                 .unwrap()
@@ -540,6 +553,14 @@ mod tests {
                 .unwrap();
             assert_eq!(String::from_utf8_lossy(&output.stdout), "Ada\n");
             assert!(output.status.success());
+            // The variables that carry the script don't leak into it.
+            let leak = insertable(&snippet("echo \"${s:-unset} ${c:-unset}\"\n"), false).unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&leak)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "unset unset\n");
         }
         let mut admin = snippet("apt-get update");
         admin.administrator = true;
