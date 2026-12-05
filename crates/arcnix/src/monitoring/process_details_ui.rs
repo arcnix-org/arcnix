@@ -26,6 +26,29 @@ pub(crate) struct View {
     cancel: Arc<AtomicBool>,
 }
 
+/// Forget the typed password when the dialog closes. A signal still running
+/// keeps its place, so its result is reported after the dialog is gone.
+pub(crate) fn dismiss(s: &mut State) {
+    if open(s) {
+        view_mut(s).password.clear();
+    }
+}
+
+/// The connection changed: close the dialog and stop what it was doing.
+pub(crate) fn reset(s: &mut State) {
+    view(s).cancel.store(true, Ordering::Release);
+    *view_mut(s) = View::default();
+    if open(s) {
+        s.dialog = None;
+        s.dialog_error.clear();
+    }
+}
+
+/// No signal from an earlier dialog is still waiting for its result.
+pub(crate) fn idle_for_new(s: &State) -> bool {
+    view(s).signalling.is_none()
+}
+
 fn view(s: &State) -> &View {
     &s.server_apps.processes.details
 }
@@ -64,7 +87,13 @@ fn can_signal(s: &State) -> bool {
 /// Open the dialog for `pid` and read its details.
 pub(crate) fn show(ui: &Ui, pid: u32, program: String) {
     let ready = ui.state.revise(|s| {
-        if !s.connected || s.system_task_running || s.dialog.is_some() || pid == 0 {
+        // A signal from an earlier dialog is still running: wait for its result.
+        if !s.connected
+            || s.system_task_running
+            || s.dialog.is_some()
+            || pid == 0
+            || view(s).signalling.is_some()
+        {
             return false;
         }
         view(s).cancel.store(true, Ordering::Release);

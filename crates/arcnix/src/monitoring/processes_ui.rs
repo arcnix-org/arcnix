@@ -324,7 +324,7 @@ fn process_list(ui: Ui) -> impl Widget {
                 if let Event::Resize { viewport, .. } = event {
                     height.revise(|value| *value = viewport.height);
                     row_height
-                        .revise(|value| *value = if viewport.width <= 510.0 { 56.0 } else { 35.0 });
+                        .revise(|value| *value = if viewport.width <= 510.0 { 66.0 } else { 35.0 });
                 }
             })
             .fill((
@@ -389,7 +389,12 @@ fn process_row(ui: Ui, index: usize) -> glory::ui::View {
                 })),
             icon_action("Process details", Icon::Info)
                 .class("monitor-process-details")
-                .enabled(state.map(|s| s.connected && !s.system_task_running && s.dialog.is_none()))
+                .enabled(state.map(|s| {
+                    s.connected
+                        && !s.system_task_running
+                        && s.dialog.is_none()
+                        && process_details_ui::idle_for_new(s)
+                }))
                 .on_press(move || {
                     let process = ui.state.with(|s| {
                         s.server_apps

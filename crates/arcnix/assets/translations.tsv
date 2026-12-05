@@ -4288,3 +4288,4 @@ Nice 值	Nice
 结束进程需要服务器支持 Linux pidfd 并安装 Python 3.9 或更高版本	Ending processes requires Linux pidfd support and Python 3.9 or newer on the server
 进程详情响应无效	Invalid process details response
 进程信号响应无效	Invalid process signal response
+无法读取进程的所有者	Cannot read the process owner

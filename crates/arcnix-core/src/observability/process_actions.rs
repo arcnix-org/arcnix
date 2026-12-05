@@ -133,7 +133,10 @@ fn command(request: &serde_json::Value) -> Result<String> {
     Ok(format!(
         "# arcnix:process-actions\ncd /\nexport LC_ALL=C\n\
          command -v python3 >/dev/null 2>&1 || {{ printf '%s\\n' 'Process details require Python 3 on the server.' >&2; exit 127; }}\n\
-         exec timeout --kill-after=2 15 python3 -I -c {} {}",
+         helper={}\nrequest={}\n\
+         # BusyBox timeout takes only short options, and some builds lack -k.\n\
+         if timeout -k 2 15 true 2>/dev/null; then exec timeout -k 2 15 python3 -I -c \"$helper\" \"$request\"; fi\n\
+         exec python3 -I -c \"$helper\" \"$request\"",
         quote(&HELPER.replace("\r\n", "\n")),
         quote(&serde_json::to_string(request)?)
     ))
@@ -510,7 +513,7 @@ mod tests {
     fn the_helper_command_quotes_its_request() -> Result<()> {
         let script = command(&serde_json::json!({"action": "describe", "pid": 7}))?;
         assert!(script.starts_with("# arcnix:process-actions\n"));
-        assert!(script.ends_with(r#"'{"action":"describe","pid":7}'"#));
+        assert!(script.contains("\nrequest='{\"action\":\"describe\",\"pid\":7}'\n"));
         Ok(())
     }
 }

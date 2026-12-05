@@ -60,7 +60,9 @@ def stat_fields(directory):
 
 def identity(directory):
     status = text_at(directory, 'status', 16384).splitlines()
-    uid = next(line.split()[2] for line in status if line.startswith('Uid:'))
+    uid = next((line.split()[2] for line in status if line.startswith('Uid:') and len(line.split()) > 2), None)
+    if uid is None:
+        raise ValueError('Cannot read the process owner')
     command = visible(text_at(directory, 'comm', 1024).rstrip('\n'), 64)
     executable = None
     try:
@@ -79,20 +81,64 @@ def open_process(pid):
         raise ProcessLookupError(EXITED)
 
 
+SSHD = ('sshd', 'sshd-session')
+
+
+def parent_and_name(pid):
+    """The parent PID and command name, or None when the process can't be read
+    (gone, or hidden by a hidepid mount)."""
+    try:
+        directory = os.open(PROC + '/' + str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        return int(stat_fields(directory)[1]), text_at(directory, 'comm', 1024).rstrip('\n')
+    except (OSError, ValueError, IndexError):
+        return None
+    finally:
+        os.close(directory)
+
+
+def ancestry(pid):
+    """`pid` and its readable ancestors, nearest first, as (pid, name) pairs."""
+    chain = []
+    seen = set()
+    current = pid
+    for _ in range(256):
+        if current <= 0 or current in seen:
+            break
+        seen.add(current)
+        entry = parent_and_name(current)
+        if entry is None:
+            break
+        chain.append((current, entry[1]))
+        if current == 1:
+            break
+        current = entry[0]
+    return chain
+
+
 def session_chain():
     """This helper and the processes that run it, up to init."""
-    chain = set()
-    current = os.getpid()
-    for _ in range(256):
-        if current <= 1 or current in chain:
-            return chain
-        chain.add(current)
-        directory = os.open(PROC + '/' + str(current), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
-        try:
-            current = int(stat_fields(directory)[1])
-        finally:
-            os.close(directory)
-    raise RuntimeError('Cannot verify the connection process ancestry')
+    return {pid for pid, _ in ancestry(os.getpid())}
+
+
+def same_connection(pid):
+    """Whether `pid` belongs to the SSH connection running this helper, such as
+    its SFTP server or a terminal shell. Their nearest shared ancestor is that
+    connection's sshd, which (unlike the listening sshd) has an sshd parent."""
+    mine = ancestry(os.getpid())
+    names = dict(mine)
+    parents = {child: parent for (child, _), (parent, _) in zip(mine, mine[1:])}
+    for ancestor, _ in ancestry(pid):
+        if ancestor in names:
+            parent = parents.get(ancestor)
+            return names[ancestor] in SSHD and parent is not None and names.get(parent) in SSHD
+    return False
+
+
+def protected(pid):
+    return pid == 1 or pid in session_chain() or same_connection(pid)
 
 
 def describe(pid):
@@ -144,7 +190,7 @@ def describe(pid):
         directory=folder if folder and folder.startswith('/') else None,
         command_line=line,
         command_line_truncated=len(raw) >= 65536 or line.endswith('…'),
-        protected=pid == 1 or pid in session_chain(),
+        protected=protected(pid),
         signals=hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'),
     )
 
@@ -158,7 +204,7 @@ def send(target):
         raise ValueError('The system init process cannot be ended')
     if boot_id() != target['boot_id']:
         raise ValueError('The server restarted; refresh the list')
-    if pid in session_chain():
+    if protected(pid):
         raise ValueError('The active connection and its parent processes cannot be ended')
     pidfd = directory = None
     try:
@@ -170,6 +216,10 @@ def send(target):
         directory = open_process(pid)
         poller = select.poll()
         poller.register(pidfd, select.POLLIN)
+        # An exited process that isn't reaped yet has lost its executable link:
+        # report it as exited before comparing identities.
+        if poller.poll(0):
+            raise ProcessLookupError(EXITED)
         try:
             if int(stat_fields(directory)[19]) != target['start_ticks']:
                 raise ValueError(CHANGED)
@@ -181,8 +231,6 @@ def send(target):
                     target['executable'] is not None and executable != target['executable']):
                 raise ValueError(CHANGED)
         except FileNotFoundError:
-            raise ProcessLookupError(EXITED)
-        if poller.poll(0):
             raise ProcessLookupError(EXITED)
         signal.pidfd_send_signal(pidfd, number, None, 0)
         deadline = time.monotonic() + (3 if number == signal.SIGTERM else 2)
@@ -216,6 +264,6 @@ if __name__ == '__main__':
     except PermissionError:
         print('Permission denied. Use End as administrator for processes of other users.', file=sys.stderr)
         sys.exit(4)
-    except (KeyError, TypeError, ValueError, RuntimeError, OSError) as error:
+    except (KeyError, TypeError, ValueError, IndexError, StopIteration, RuntimeError, OSError) as error:
         print(str(error) or type(error).__name__, file=sys.stderr)
         sys.exit(2)

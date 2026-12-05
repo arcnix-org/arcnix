@@ -858,6 +858,7 @@ impl Ui {
             }
             backups_ui::dismiss(s);
             resource_ports_ui::dismiss(s);
+            process_details_ui::dismiss(s);
             #[cfg(any(windows, target_os = "linux"))]
             if s.dialog == Some(Dialog::BrowserForwardingRepair) {
                 web_browser::cancel_forwarding_review(s);
@@ -1155,7 +1156,7 @@ impl Ui {
                 });
                 events.player.close(events);
                 #[cfg(any(windows, target_os = "linux"))]
-                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();fail2ban_ui::reset(s);schedule_ui::reset(s);firewall_ui::reset(s);port_forwarding_ui::reset(s);caddy_ui::reset(s);pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
+                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);process_details_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();fail2ban_ui::reset(s);schedule_ui::reset(s);firewall_ui::reset(s);port_forwarding_ui::reset(s);caddy_ui::reset(s);pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
             Update::TransferConflict(id,info,reply)=>transfer_ui::show(events,id,info,reply),
             Update::TransferPlan(id,plan)=>state.revise(|s|transfer_details::plan(s,&id,&plan)),
             Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
@@ -1369,6 +1370,7 @@ impl Ui {
                 s.operations = Default::default();
                 s.metrics = Default::default();
                 resource_ports_ui::reset(s);
+                process_details_ui::reset(s);
                 s.system_logs = Default::default();
             });
             let known = self.state.with(|s| {
@@ -1465,6 +1467,7 @@ impl Ui {
             s.operations = Default::default();
             s.metrics = Default::default();
             resource_ports_ui::reset(s);
+            process_details_ui::reset(s);
             s.system_logs = Default::default();
             s.session_rules.clear();
             s.queue_rules.clear();
