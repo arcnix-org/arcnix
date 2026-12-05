@@ -5,6 +5,9 @@ use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::btn;
 use crate::*;
 
+/// Menu actions that open a tab with an installed local shell end in its id.
+pub(crate) const SHELL_ACTION: &str = "shell:";
+
 #[derive(Clone)]
 pub(crate) struct Context {
     pub epoch: u64,
@@ -79,6 +82,45 @@ fn action(
         })
 }
 
+/// One entry per installed shell, on the read-write local desktop only.
+fn shells(ui: Ui, context: Cage<Context>) -> impl Widget {
+    let state = ui.state;
+    when(
+        state.map(|s| {
+            s.local_desktop == Some(local_desktop::Target::Native) && s.local_shells.len() > 1
+        }),
+        move || {
+            let ui = ui.clone();
+            col()
+                .class("terminal-menu-group terminal-menu-shells")
+                .fill((
+                    text().class("menu-divider").content(""),
+                    text()
+                        .class("terminal-menu-heading")
+                        .content(i18n::bind("New tab with")),
+                    each(state.map(|s| s.local_shells.clone()).with_partial_eq())
+                        .key(|shell| shell.id.clone())
+                        .children(move |item| {
+                            let shell = item.value;
+                            let open = ui.clone();
+                            sapid::button()
+                                .class("menu-item terminal-menu-action terminal-menu-shell")
+                                .name(i18n::bind(shell.map(|shell| shell.name.clone())))
+                                .label(i18n::bind(shell.map(|shell| shell.name.clone())))
+                                .enabled(state.map(move |s| {
+                                    context.with(|context| enabled(s, context, "new_tab"))
+                                }))
+                                .on_press(move || {
+                                    let identity = context.with(|context| context.identity.clone());
+                                    let action = format!("{SHELL_ACTION}{}", shell.get().id);
+                                    open.terminal_menu_action(&identity, &action);
+                                })
+                        }),
+                ))
+        },
+    )
+}
+
 pub(crate) fn menu(ui: Ui) -> impl Widget {
     let state = ui.state;
     each(state.map(|s| {
@@ -147,6 +189,7 @@ pub(crate) fn menu(ui: Ui) -> impl Widget {
                         "New terminal tab",
                         Some(Shortcut::TerminalNewTab),
                     ),
+                    shells(ui.clone(), context),
                     when(context.map(|context| context.id > 0), {
                         let ui = ui.clone();
                         move || {

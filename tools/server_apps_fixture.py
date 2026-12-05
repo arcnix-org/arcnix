@@ -682,6 +682,13 @@ def windows_inventory_reply(server, channel, command):
             result = [dict(name="Git.Git", version="2.52.0", summary="Git", installed=True)]
             if "Find-WinGetPackage -Query" in script:
                 result.append(dict(name="BurntSushi.ripgrep.MSVC", version="15.1.0", summary="ripgrep", installed=False))
+        elif "ARCNIX_WINDOWS_TERMINAL_PROFILES_V1" in script and "$result = @($profiles.Keys)" in script:
+            result = ["powershell", "cmd"]
+        elif "ARCNIX_WINDOWS_TERMINAL_PROFILES_V1" in script and "$program = $profiles['cmd']" in script:
+            (server.fixture_root / "windows-terminal-profile.txt").write_text("cmd", encoding="ascii")
+            channel.sendall(b"Fixture Windows Command Prompt\r\n")
+            status = 0
+            return
         elif "Get-Command docker.exe" in script:
             result = True
         elif "Get-TimeZone -ListAvailable" in script:

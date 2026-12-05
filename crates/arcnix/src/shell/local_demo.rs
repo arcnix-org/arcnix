@@ -35,3 +35,64 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
     ));
     modal(ui, "Try the local desktop", intro, modes)
 }
+
+/// Choose an installed shell to open in the read-write local desktop.
+pub(crate) fn terminal_dialog(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let warning = terminals::check_local_terminal(&local_desktop::Target::Native)
+        .err()
+        .map(|error| error.to_string());
+    let supported = warning.is_none();
+    let cancel = ui.clone();
+    let list = ui.clone();
+    let body = col().class("local-terminal-intro").fill((
+        text().content(i18n::bind(
+            "Choose a shell to run on this computer. It opens in the read-write local desktop, where Files can also change your files.",
+        )),
+        warning.map(|message| text().class("subtle").content(i18n::bind(message))),
+        when(
+            state.map(move |s| supported && s.local_shells.is_empty()),
+            || text().class("subtle").content(i18n::bind("No shells were found on this computer.")),
+        ),
+        col()
+            .class("local-terminal-shells")
+            .name(i18n::bind("Shells"))
+            .fill(
+                each(state.map(|s| s.local_shells.clone()).with_partial_eq())
+                    .key(|shell| shell.id.clone())
+                    .children(move |item| {
+                        let shell = item.value;
+                        let open = list.clone();
+                        sapid::button()
+                            .class("local-terminal-shell")
+                            .name(i18n::bind(shell.map(|shell| shell.name.clone())))
+                            .label("")
+                            .enabled(state.map(move |s| supported && !s.system_task_running))
+                            .fill((
+                                text()
+                                    .class("local-terminal-shell-name")
+                                    .content(i18n::bind(shell.map(|shell| shell.name.clone()))),
+                                when(shell.map(|shell| shell.default), || {
+                                    text()
+                                        .class("local-terminal-shell-default")
+                                        .content(i18n::bind("Default"))
+                                }),
+                                text()
+                                    .class("local-terminal-shell-path subtle")
+                                    .content(shell.map(|shell| shell.program.display().to_string())),
+                            ))
+                            .on_press(move || {
+                                let id = shell.get().id;
+                                open.close_dialog();
+                                open.open_local_terminal(id);
+                            })
+                    }),
+            ),
+    ));
+    modal(
+        ui,
+        "Local terminal",
+        body,
+        btn("Cancel", move || cancel.close_dialog()),
+    )
+}
