@@ -250,12 +250,12 @@ impl Ui {
 
 fn answer_widget(ui: Ui) -> impl Widget {
     let state = ui.state;
-    let (insert, copy) = (ui.clone(), ui.clone());
+    let (insert, copy, explain) = (ui.clone(), ui.clone(), ui.clone());
     fragment((
         when(
             state.map(|s| matches!(bar(s).answer, Answer::Command(_))),
             move || {
-                let (insert, copy) = (insert.clone(), copy.clone());
+                let (insert, copy, explain) = (insert.clone(), copy.clone(), explain.clone());
                 col().class("terminal-assistant-answer").fill((
                     text()
                         .class("terminal-assistant-command")
@@ -284,6 +284,18 @@ fn answer_widget(ui: Ui) -> impl Widget {
                             .class("button")
                             .label(i18n::bind("Copy"))
                             .on_press(move || copy.copy_assistant_command()),
+                        sapid::button()
+                            .class("button")
+                            .label(i18n::bind("Explain"))
+                            .on_press(move || {
+                                let command = explain.state.with(|s| match &bar(s).answer {
+                                    Answer::Command(command) => Some(command.command.clone()),
+                                    _ => None,
+                                });
+                                if let Some(command) = command {
+                                    explain.explain_terminal_text(command);
+                                }
+                            }),
                         text().class("subtle").content(i18n::bind(state.map(|s| {
                             match &bar(s).answer {
                                 Answer::Command(c) if !typeable(&c.command) => {

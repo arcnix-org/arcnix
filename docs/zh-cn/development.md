@@ -170,7 +170,7 @@ Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Sh
 
 助手（`arcnix-core::ai`、`assistant_ui.rs`、`terminal_assistant.rs`）通过三种协议与服务商通信：Anthropic Messages API（`anthropic-version: 2026-10-21`）、OpenAI 兼容的 Chat Completions，以及 Google Gemini 的 `generateContent`。预设涵盖 Anthropic、OpenAI、Gemini、DeepSeek、通义千问（DashScope）、月之暗面、智谱、Mistral、xAI、Groq、OpenRouter、Azure OpenAI、Ollama 以及任意 OpenAI 兼容接口。设置中只保存服务商、模型和接口地址（`settings.ai`，关闭时不写入文件）。API 密钥保存在系统钥匙串中（`org.arcnix.ai`，每个服务商一项），只在请求所在的线程中读取。除本机回环地址外，密钥不会通过明文 HTTP 发送。请求在后台线程中使用阻塞式 `reqwest`，超时 120 秒，回复上限 4 MiB；助手栏关闭或发出新请求后才到达的回复按序号丢弃。
 
-在终端中，点击 AI 助手按钮或按 Ctrl+Shift+I（macOS 为 ⌘I，可在键盘快捷键中以「AI 助手」修改）会在终端下方打开助手栏。发送的内容只有不超过 2048 个字符的描述，以及操作系统、shell 名称和回复语言，不包含终端屏幕上的任何内容。模型必须回复一个包含单条命令和简短说明的 JSON 对象，命令须通过与已保存脚本相同的校验。「插入」会粘贴单行命令但不按回车；多行命令只能复制。终端右键菜单中的「用 AI 解释」会发送选中的文本（最多 16 KiB）。
+在终端中，点击 AI 助手按钮或按 Ctrl+Shift+I（macOS 为 ⌘I，可在键盘快捷键中以「AI 助手」修改）会在终端下方打开助手栏。发送的内容只有不超过 2048 个字符的描述，以及操作系统、shell 名称和回复语言，不包含终端屏幕上的任何内容。模型必须回复一个包含单条命令和简短说明的 JSON 对象，命令须通过与已保存脚本相同的校验。「插入」会粘贴单行命令但不按回车；多行命令只能复制。建议命令上的「解释」或终端右键菜单中的「用 AI 解释」会发送该命令或选中的文本（最多 16 KiB）。
 
 ## 系统软件
 

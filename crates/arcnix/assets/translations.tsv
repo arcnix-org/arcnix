@@ -4347,3 +4347,4 @@ Ollama（本机）	Ollama (local)
 服务商暂时不可用（HTTP {}）：{}	The provider is unavailable (HTTP {}): {}
 服务商拒绝了请求（HTTP {}）	The provider refused the request (HTTP {})
 服务商拒绝了请求（HTTP {}）：{}	The provider refused the request (HTTP {}): {}
+解释	Explain
