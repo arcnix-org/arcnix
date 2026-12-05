@@ -1,6 +1,7 @@
 """Exercise the homepage local desktop on a native Windows host, in both access modes."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -45,10 +46,15 @@ def check_default_terminal_profile(app):
     expect(chooser).to_contain_text('System default')
     chooser.click()
     page.get_by_role('option', name='Command Prompt', exact=True).click()
+    expect(chooser).to_contain_text('Command Prompt')
     window.get_by_role('button', name='Close terminal settings', exact=True).click()
     window.locator('.terminal-new-tab').click()
     expect(window.locator('.terminal-status')).to_have_text('Command Prompt', timeout=15000)
-    expect(window.locator('.xterm-rows:visible').first).to_contain_text('Microsoft Windows')
+    window.locator('.xterm-helper-textarea:visible').first.focus()
+    page.keyboard.type('echo %COMSPEC%')
+    page.keyboard.press('Enter')
+    expect(window.locator('.xterm-rows:visible').first).to_contain_text(
+        re.compile(r'\\cmd\.exe', re.IGNORECASE), timeout=20000)
     window.get_by_role('button', name='Settings', exact=True).click()
     expect(chooser).to_contain_text('Command Prompt')
     font_size = window.get_by_role('combobox', name='Font size', exact=True)
