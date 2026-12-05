@@ -5,11 +5,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::task::Waker;
 
 use anyhow::{Context, Result};
+use arcnix_core::browser::{CertificateException, CertificateProblem};
 use glory::wry::shell::NativeWindow;
+use gtk::gio::prelude::TlsCertificateExt;
 use gtk::gio::{IOErrorEnum, TlsError};
 use gtk::prelude::*;
 use tao::platform::unix::WindowExtUnix;
-use webkit2gtk::{LoadEvent, SettingsExt, WebResourceExt, WebViewExt};
+use webkit2gtk::{LoadEvent, SettingsExt, WebContextExt, WebResourceExt, WebViewExt};
 use wry::{
     ProxyConfig, ProxyEndpoint, WebContext, WebView, WebViewBuilder, WebViewBuilderExtUnix,
     WebViewExtUnix,
@@ -23,6 +25,9 @@ struct Page {
     web: WebView,
     attempt: Option<(u64, String)>,
     certificate_error: bool,
+    /// The certificate WebKit last refused for this page, kept so Continue
+    /// anyway can allow that exact certificate.
+    refused: Option<(CertificateProblem, gtk::gio::TlsCertificate)>,
 }
 
 enum Event {
@@ -31,7 +36,7 @@ enum Event {
     Started,
     Finished,
     Failed(String, gtk::glib::Error),
-    Certificate,
+    Certificate(String, gtk::gio::TlsCertificate),
     ResourceFailed(String),
     DownloadStarted {
         download: u64,
@@ -70,6 +75,9 @@ pub(crate) struct Host {
     pages: BTreeMap<u64, Page>,
     html: BTreeMap<u64, (u64, WebView)>,
     container: Option<gtk::Fixed>,
+    /// Exceptions given to the current WebKit context, which forgets them
+    /// when it is replaced.
+    applied: Vec<CertificateException>,
 }
 
 impl Host {
@@ -87,6 +95,7 @@ impl Host {
             pages: BTreeMap::new(),
             html: BTreeMap::new(),
             container: None,
+            applied: Vec::new(),
         }
     }
     pub fn set_wake(&mut self, wake: Waker) {
@@ -197,11 +206,22 @@ impl Host {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
             self.context = Some(WebContext::new(Some(directory)));
+            self.applied.clear();
             self.session = Some(session.clone());
         }
         let Some(wake) = &self.wake else {
             return Ok(());
         };
+        // Before any queued load, so a page reloaded with Continue anyway is allowed.
+        let exceptions = self
+            .ui
+            .state
+            .with(|s| s.web_browser.certificate_exceptions.clone());
+        for exception in exceptions {
+            if !self.applied.contains(&exception) {
+                self.allow(&exception);
+            }
+        }
         let commands = self
             .ui
             .state
@@ -232,6 +252,7 @@ impl Host {
                         web,
                         attempt: None,
                         certificate_error: false,
+                        refused: None,
                     },
                 );
             }
@@ -267,6 +288,33 @@ impl Host {
         }
         Ok(())
     }
+    /// Give WebKit an allowed certificate, if a page has refused it in this
+    /// context. Returns whether it was applied.
+    fn allow(&mut self, exception: &CertificateException) -> bool {
+        let Some((problem, certificate)) = self
+            .pages
+            .values()
+            .filter_map(|page| page.refused.as_ref())
+            .find(|(problem, _)| problem.exception() == *exception)
+        else {
+            return false;
+        };
+        let Some(page) = self.pages.values().next() else {
+            return false;
+        };
+        let Some(context) = WebViewExt::context(&page.web.webview()) else {
+            return false;
+        };
+        context.allow_tls_certificate_for_host(certificate, &problem.host);
+        if problem.host.contains(':') {
+            // An IPv6 address: allow the form with brackets too, as WebKit may
+            // compare against the URL's host as written.
+            context.allow_tls_certificate_for_host(certificate, &format!("[{}]", problem.host));
+        }
+        self.applied.push(exception.clone());
+        true
+    }
+
     fn event(&mut self, id: u64, event: Event) {
         match event {
             Event::DownloadStarted { download, name } => {
@@ -296,6 +344,31 @@ impl Host {
             }
             return;
         }
+        let refused = match &event {
+            Event::Certificate(uri, certificate) => certificate
+                .certificate()
+                .and_then(|der| CertificateProblem::new(uri, &der, "", "")),
+            _ => None,
+        };
+        if let (Event::Certificate(uri, certificate), Some(problem)) = (&event, &refused) {
+            if let Some(page) = self.pages.get_mut(&id) {
+                page.refused = Some((problem.clone(), certificate.clone()));
+            }
+            // Allowed earlier in this run, but this WebKit context is new (a
+            // reconnect): allow it again and reload instead of asking.
+            let exception = problem.exception();
+            if !self.applied.contains(&exception)
+                && self
+                    .ui
+                    .state
+                    .with(|s| s.web_browser.certificate_exceptions.contains(&exception))
+                && self.allow(&exception)
+                && let Some(page) = self.pages.get(&id)
+                && page.web.load_url(uri).is_ok()
+            {
+                return;
+            }
+        }
         let Some(page) = self.pages.get_mut(&id) else {
             return;
         };
@@ -319,6 +392,7 @@ impl Host {
                     tab.clear_diagnostic();
                     tab.loading = true;
                     tab.error = None;
+                    tab.certificate = None;
                 }
             }
             Event::Finished => {
@@ -336,13 +410,14 @@ impl Host {
                     tab.resources_blocked = true;
                 }
             }
-            Event::Certificate => {
+            Event::Certificate(..) => {
                 page.certificate_error = true;
                 page.attempt = None;
                 if let Some(tab) = s.web_browser.tab_mut(id) {
                     tab.http_fallback = None;
                     tab.loading = false;
                     tab.error = Some(web_browser::CERTIFICATE_ERROR.into());
+                    tab.certificate = refused;
                 }
             }
             Event::Failed(url, error) => {
@@ -571,8 +646,8 @@ fn page_view(
         failure.send(Event::Failed(uri.into(), error.clone()));
         true
     });
-    native.connect_load_failed_with_tls_errors(move |_, _, _, _| {
-        events.send(Event::Certificate);
+    native.connect_load_failed_with_tls_errors(move |_, uri, certificate, _| {
+        events.send(Event::Certificate(uri.to_owned(), certificate.clone()));
         true
     });
     Ok(web)

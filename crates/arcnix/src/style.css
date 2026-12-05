@@ -2906,6 +2906,9 @@ html[data-files-downloading] .files-download-drop {
 .browser-error { white-space: pre-wrap; overflow-wrap: anywhere; }
 .browser-error-panel .choice-list { justify-content: center; }
 .browser-diagnostic:empty { display: none; }
+.browser-certificate { display: flex; flex-direction: column; align-items: stretch; gap: 8px; width: 100%; text-align: start; }
+.browser-certificate-facts { padding: 8px 10px; border: 1px solid var(--line); border-radius: 5px; font: var(--font-code)/1.6 'Cascadia Code', Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.browser-certificate > .row, .browser-certificate > div:last-child { justify-content: center; }
 .browser-resource-warning { flex: none; display: flex; flex-direction: column; padding: 4px 10px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .browser-resource-warning-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
 .browser-download-bar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 3px 8px 3px 10px; border-bottom: 1px solid var(--line); background: var(--surface); font-size: var(--font-label); }

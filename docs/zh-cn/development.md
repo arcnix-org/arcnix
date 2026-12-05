@@ -69,7 +69,7 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 连接 SSH 后，可从服务器桌面打开 Browser。Linux 使用独立的 WebKitGTK 上下文，通过现有 SOCKS5 隧道访问网页及其 CSS、脚本、请求和远端回环地址。主机名交给 SSH 服务器解析。网页没有桌面界面的 IPC 桥，原生权限和新窗口请求由宿主拒绝；来自 HTTP(S)、页面 Blob 及受限 Data URL 的文件下载会先在临时目录暂存，完成后不覆盖已有文件地保存到本地下载目录。浏览数据保存在配置文件旁的 `browser-data/<服务器配置摘要>`，目录权限为 0700；摘要包括服务器配置与已验证的 SSH 主机指纹。
 
-未指定协议的地址先尝试 HTTPS，连接失败且不涉及证书错误时才尝试 HTTP。明确输入的协议保持不变。证书验证失败会显示错误，不自动添加证书例外或降级。
+未指定协议的地址先尝试 HTTPS，连接失败且不涉及证书错误时才尝试 HTTP。明确输入的协议保持不变。证书验证失败会显示错误，并列出站点主机和证书的 SHA-256 指纹，不会降级为 HTTP。点击“仍然继续”后，在阿牛桌面关闭前，这台主机的这张证书会被允许。例外只保存在内存中；同一主机换了证书会再次询问。Windows 上，WebView2 的 `ServerCertificateErrorDetected` 只对已允许的主机和指纹返回 `ALWAYS_ALLOW`；Linux 上，把被拒绝的证书交给 WebKitGTK 的 `webkit_web_context_allow_tls_certificate_for_host`。
 
 浏览器通过 GTK 容器嵌入，兼容 Wayland 与 X11。其他桌面窗口或菜单遮挡网页时，Linux 会暂时隐藏原生网页表面，避免网页盖住桌面控件或拦截其输入；遮挡移除后恢复网页。
 
