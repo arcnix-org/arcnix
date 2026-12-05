@@ -66,7 +66,11 @@ pub(super) struct Notice {
 /// are never treated as gone.
 fn gone(id: &str) -> bool {
     let path = std::path::Path::new(id);
-    path.is_absolute() && !path.exists()
+    // Only a path that is certainly missing: an unmounted volume or a
+    // permission error may come back.
+    path.is_absolute()
+        && std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl LocalTerminal {

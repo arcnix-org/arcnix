@@ -44,6 +44,8 @@ pub struct SessionState {
     directory: Option<String>,
     /// The installed local shell this tab runs; `None` is the default shell.
     shell: Option<String>,
+    /// The saved shell couldn't start, so the default shell runs instead.
+    fell_back: bool,
     persistent_id: String,
     name: Option<String>,
     command: Option<UiCommand>,
@@ -767,7 +769,13 @@ impl Ui {
                     .state
                     .with(|s| s.local_shells.iter().any(|shell| shell.id == id))
                 {
-                    self.terminal_open_shell(id.to_owned());
+                    // Like New terminal tab, start in the source tab's folder.
+                    let directory = self.state.with(|s| {
+                        s.terminal
+                            .session(context.id)
+                            .and_then(|session| session.directory.clone())
+                    });
+                    self.terminal_open_in(directory, false, Some(id.to_owned()));
                 }
             }
             "rename" => self.terminal_begin_name(context.id),
@@ -837,6 +845,7 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
                 if forget {
                     session.shell = None;
                 }
+                session.fell_back = true;
                 return forget;
             }
             _ => {}
@@ -1055,6 +1064,7 @@ fn shell_label(s: &State, window: u32) -> String {
         .groups
         .selected(window)
         .and_then(|id| s.terminal.session(id))
+        .filter(|session| !session.fell_back)
         .and_then(|session| session.shell.as_deref())
         .filter(|_| s.local_desktop == Some(local_desktop::Target::Native))
         .and_then(|id| {
