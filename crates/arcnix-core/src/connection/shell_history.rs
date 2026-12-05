@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 
+use crate::host::HostOs;
 use crate::remote::{CommandStream, RemoteSession};
 
 /// Bytes read from the end of each history file.
@@ -157,23 +158,28 @@ const FILES: &[(&str, Format)] = &[
 
 /// The history of the account a remote session logs in as.
 pub fn read_remote(remote: &RemoteSession, cancel: &AtomicBool) -> Result<Vec<String>> {
-    // The login shell may be fish or csh, so run the script with sh. Files go
-    // most recently written first (`ls -t`); each is a marker line with its
-    // name and whether it was read whole, then its tail. The marker carries a
-    // random part, so a history line can't fake one.
+    ensure!(
+        matches!(remote.host_os()?, HostOs::Linux | HostOs::MacOs),
+        "Shell history is read from Linux and macOS servers"
+    );
+    // The login shell may be fish or csh, so it only starts sh, which reads
+    // the script from standard input. Files go most recently written first;
+    // each is a marker line with its name and whether it was read whole,
+    // then its tail. The marker carries a random part, so a history line
+    // can't fake one.
     let marker = marker(&crate::new_id());
-    let script = script(&marker);
     let mut stdout = Vec::new();
-    remote.exec_stream_checked(
-        &script,
-        None,
+    let limit = FILES.len() * (TAIL_BYTES + 4096);
+    let output = remote.exec_stream_checked(
+        "exec /bin/sh -s",
+        Some(script(&marker).as_bytes()),
         Duration::from_secs(20),
         Some(cancel),
         false,
         |stream, bytes| {
             if matches!(stream, CommandStream::Stdout) {
                 ensure!(
-                    stdout.len() + bytes.len() <= 5 * TAIL_BYTES,
+                    stdout.len() + bytes.len() <= limit,
                     "Shell history exceeded its limit"
                 );
                 stdout.extend_from_slice(bytes);
@@ -181,19 +187,24 @@ pub fn read_remote(remote: &RemoteSession, cancel: &AtomicBool) -> Result<Vec<St
             Ok(())
         },
     )?;
+    ensure!(
+        output.exit_code == 0,
+        "Cannot read shell history: {}",
+        reason(&output.stderr, output.exit_code)
+    );
     Ok(recent(split_remote(&stdout, &marker)))
 }
 
-/// The command that prints the history files, run as the login shell.
+/// The sh script that prints the history files.
 fn script(marker: &str) -> String {
     let files = FILES
         .iter()
         .map(|(path, _)| format!("\"$HOME/{path}\""))
         .collect::<Vec<_>>()
         .join(" ");
-    let script = format!(
+    format!(
         "export LC_ALL=C\n\
-         ls -t -- {files} 2>/dev/null | while IFS= read -r f; do\n\
+         ls -tL -- {files} 2>/dev/null | while IFS= read -r f; do\n\
          [ -f \"$f\" ] && [ -r \"$f\" ] || continue\n\
          size=$(wc -c < \"$f\" 2>/dev/null | tr -d ' ')\n\
          whole=1; [ \"${{size:-0}}\" -gt {TAIL_BYTES} ] && whole=0\n\
@@ -201,8 +212,18 @@ fn script(marker: &str) -> String {
          tail -c {TAIL_BYTES} \"$f\"\n\
          done\n\
          exit 0\n"
-    );
-    format!("exec /bin/sh -c {}", crate::remote_tasks::quote(&script))
+    )
+}
+
+/// The last line sh wrote to standard error, or the exit status.
+fn reason(stderr: &str, exit_code: i32) -> String {
+    stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().filter(|c| !c.is_control()).take(300).collect())
+        .unwrap_or_else(|| format!("exit status {exit_code}"))
 }
 
 fn marker(nonce: &str) -> String {
@@ -399,12 +420,18 @@ mod tests {
                 .open(home.join(".bash_history"))?
                 .set_modified(old)?;
             let marker = marker("t");
-            // The login shell runs the command line; here that is sh too.
-            let output = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(script(&marker))
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-s")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
                 .env("HOME", &home)
-                .output()?;
+                .spawn()?;
+            std::io::Write::write_all(
+                &mut child.stdin.take().expect("stdin"),
+                script(&marker).as_bytes(),
+            )?;
+            let output = child.wait_with_output()?;
             assert!(output.status.success(), "{output:?}");
             assert_eq!(
                 recent(split_remote(&output.stdout, &marker)),

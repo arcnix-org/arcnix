@@ -24,7 +24,7 @@ pub(crate) fn windows_profiles(s: &State) -> Option<Vec<WindowsProfile>> {
     s.server_apps.applications.windows_profiles.clone()
 }
 
-fn windows_terminal(s: &State) -> bool {
+pub(crate) fn windows_terminal(s: &State) -> bool {
     (cfg!(windows) && s.local_desktop == Some(local_desktop::Target::Native))
         || s.server_apps.applications.windows_profiles.is_some()
 }
@@ -1114,6 +1114,14 @@ fn tabs(ui: Ui, window: u32) -> impl Widget {
         ))
 }
 /// The shell a local tab runs, by its display name.
+/// The explicit shell of the active tab, if it has one.
+pub(crate) fn tab_shell(s: &State) -> Option<&str> {
+    s.terminal
+        .shell
+        .as_deref()
+        .filter(|_| !s.terminal.fell_back)
+}
+
 fn shell_label(s: &State, window: u32) -> String {
     s.terminal
         .groups

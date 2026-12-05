@@ -33,10 +33,6 @@ pub(crate) struct Panel {
     reading: Option<u64>,
     error: String,
     cancel: Arc<AtomicBool>,
-    /// The rows shown and how many matched, kept here so terminal output
-    /// doesn't rebuild them: see `refresh`.
-    rows: Arc<[Item]>,
-    matched: usize,
 }
 
 /// One row of either list.
@@ -69,36 +65,60 @@ fn writable(s: &State) -> bool {
 }
 
 /// The command a saved command types, with its parameters' default values.
-/// Saved commands are scripts for `sh -c`, so anything but a plain one-liner
-/// runs in its own `sh` (with sudo when it needs administrator rights): an
-/// `exit` or `set -e` in it can't close or change the interactive shell.
-fn insertable(snippet: &Snippet) -> Option<String> {
+/// Saved commands are scripts for `sh -c`, as in Scripts, so each runs in its
+/// own `sh` (through sudo when it needs administrator rights and the account
+/// isn't root): nothing in it can close or change the interactive shell.
+/// What is typed is one line that bash, zsh, fish, csh and tcsh all read the
+/// same way: a script with several lines, or with `!`, which csh expands
+/// even in quotes, is passed in base64.
+fn insertable(snippet: &Snippet, root: bool) -> Option<String> {
     let template = Template::custom(snippet.clone());
     let values = if snippet.parameters.is_empty() && template.parameters().ok()?.is_empty() {
         BTreeMap::new()
     } else {
         arcnix_core::script_parameters::defaults(snippet).ok()?
     };
-    let command = template.render(&values).ok()?.command;
+    let command = template.render(&values).ok()?.command.replace("\r\n", "\n");
     let command = command.trim();
-    if !snippet.administrator && plain(command) {
-        return Some(command.to_owned());
+    if command.is_empty() || !typeable(command) {
+        return None;
     }
-    let wrapped = format!("sh -c {}", arcnix_core::remote_tasks::quote(command));
-    Some(if snippet.administrator {
-        format!("sudo {wrapped}")
+    let shell = if snippet.administrator && !root {
+        "sudo sh"
     } else {
-        wrapped
+        "sh"
+    };
+    Some(if command.contains(['\n', '!']) {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(command);
+        format!("echo {encoded} | base64 -d | {shell}")
+    } else {
+        format!("{shell} -c {}", arcnix_core::remote_tasks::quote(command))
     })
 }
 
-/// One line without words that change or leave the shell running it.
-fn plain(command: &str) -> bool {
-    const SHELL_STATE: &[&str] = &["exit", "exec", "set", "return", "shift", "trap", "logout"];
-    !command.contains('\n')
-        && !command
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|word| SHELL_STATE.contains(&word))
+/// Whether the active tab's shell can type saved commands: they need a
+/// Unix shell to start `sh`.
+fn unix_shell(s: &State) -> bool {
+    if terminal::windows_terminal(s) {
+        return false;
+    }
+    let name = terminal::tab_shell(s)
+        .and_then(|shell| std::path::Path::new(shell).file_stem())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    !["cmd", "powershell", "pwsh", "nu", "elvish", "xonsh"].contains(&name.as_str())
+}
+
+/// Whether the terminal's account is root, so sudo isn't needed.
+fn root(s: &State) -> bool {
+    s.local_desktop.is_none()
+        && s.config
+            .servers
+            .iter()
+            .find(|profile| Some(&profile.id) == s.selected.as_ref())
+            .is_some_and(|profile| profile.username == "root")
 }
 
 /// Text that can't be typed: control characters other than newlines and
@@ -126,19 +146,15 @@ fn matches(filter: &str, texts: &[&str]) -> bool {
             .any(|text| text.to_lowercase().contains(&filter))
 }
 
-/// Rebuild the shown rows after the tab, search, history or saved commands
-/// change.
-pub(crate) fn refresh(s: &mut State) {
-    let (rows, matched) = items(s);
-    let view = panel_mut(s);
-    view.rows = rows.into();
-    view.matched = matched;
-}
-
-/// The rows of the current tab that match the search, and how many matched.
-fn items(s: &State) -> (Vec<Item>, usize) {
+/// The rows of the current tab that match the search, at most `SHOWN`.
+fn items(s: &State) -> Vec<Item> {
     let view = panel(s);
-    let all: Vec<Item> = match view.tab {
+    if !view.open {
+        return Vec::new();
+    }
+    let root = root(s);
+    match view.tab {
+        Tab::Quick if !unix_shell(s) => Vec::new(),
         Tab::Quick => s
             .config
             .snippets
@@ -149,10 +165,11 @@ fn items(s: &State) -> (Vec<Item>, usize) {
                     &[&snippet.name, &snippet.description, &snippet.command],
                 )
             })
+            .take(SHOWN)
             .map(|snippet| Item {
                 key: snippet.id.clone(),
                 name: snippet.name.clone(),
-                command: insertable(snippet).filter(|command| typeable(command)),
+                command: insertable(snippet, root),
                 preview: preview(&snippet.command),
                 administrator: snippet.administrator,
                 multiline: false,
@@ -164,6 +181,7 @@ fn items(s: &State) -> (Vec<Item>, usize) {
             .unwrap_or_default()
             .iter()
             .filter(|command| matches(&view.filter, &[command]))
+            .take(SHOWN)
             .map(|command| Item {
                 key: command.clone(),
                 name: String::new(),
@@ -173,9 +191,32 @@ fn items(s: &State) -> (Vec<Item>, usize) {
                 multiline: command.trim().contains('\n'),
             })
             .collect(),
-    };
-    let count = all.len();
-    (all.into_iter().take(SHOWN).collect(), count)
+    }
+}
+
+/// How many rows of the current tab match the search.
+fn matched(s: &State) -> usize {
+    let view = panel(s);
+    match view.tab {
+        Tab::Quick => s
+            .config
+            .snippets
+            .iter()
+            .filter(|snippet| {
+                matches(
+                    &view.filter,
+                    &[&snippet.name, &snippet.description, &snippet.command],
+                )
+            })
+            .count(),
+        Tab::History => view
+            .history
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|command| matches(&view.filter, &[command]))
+            .count(),
+    }
 }
 
 impl Ui {
@@ -183,9 +224,7 @@ impl Ui {
         let open = self.state.revise(|s| {
             let view = panel_mut(s);
             view.open = !view.open;
-            let open = view.open;
-            refresh(s);
-            open
+            view.open
         });
         if open {
             self.read_history_if_needed();
@@ -193,10 +232,7 @@ impl Ui {
     }
 
     fn select_commands_tab(&self, tab: Tab) {
-        self.state.revise(|s| {
-            panel_mut(s).tab = tab;
-            refresh(s);
-        });
+        self.state.revise(|s| panel_mut(s).tab = tab);
         self.read_history_if_needed();
     }
 
@@ -276,7 +312,6 @@ pub(crate) fn event(
             Ok(_) => view.error = "Invalid shell history response".into(),
             Err(error) => view.error = error,
         }
-        refresh(s);
     });
     None
 }
@@ -408,10 +443,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 .value(state.map(|s| panel(s).filter.clone()))
                 .on(value_changed, move |event| {
                     if let Event::ValueChanged { value, .. } = event {
-                        state.revise(|s| {
-                            panel_mut(s).filter = value;
-                            refresh(s);
-                        });
+                        state.revise(|s| panel_mut(s).filter = value);
                     }
                 }),
             text()
@@ -424,6 +456,9 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         Tab::History if view.history.as_ref().is_some_and(|h| h.is_empty()) => {
                             "No shell history was found for this account.".into()
                         }
+                        Tab::Quick if !unix_shell(s) => {
+                            "Saved commands are sh scripts. Open a bash, zsh or fish tab to use them here.".into()
+                        }
                         Tab::Quick if s.config.snippets.is_empty() => {
                             "Save commands in Scripts to list them here.".into()
                         }
@@ -431,7 +466,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     }
                 }))),
             col().class("terminal-commands-list").fill(
-                each(state.map(|s| panel(s).rows.to_vec()).with_partial_eq())
+                each(state.map(items).with_partial_eq())
                     .key(|item| item.key.clone())
                     .children(move |item| row_widget(list.clone(), item.value)),
             ),
@@ -439,12 +474,10 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 .class("terminal-commands-more subtle")
                 .content(i18n::bind(state.map(|s| {
                     let view = panel(s);
-                    if view.matched > view.rows.len() {
-                        format!(
-                            "Showing {} of {}. Search to find others.",
-                            view.rows.len(),
-                            view.matched
-                        )
+                    let count = matched(s);
+                    let listed = view.tab == Tab::History || unix_shell(s);
+                    if view.open && listed && count > SHOWN {
+                        format!("Showing {SHOWN} of {count}. Search to find others.")
                     } else {
                         String::new()
                     }
@@ -474,23 +507,42 @@ mod tests {
 
     #[test]
     fn saved_commands_use_default_parameter_values() {
-        assert_eq!(insertable(&snippet("uptime")).as_deref(), Some("uptime"));
-        // Scripts that change the shell, span lines or need sudo get their own sh.
+        // Each saved command gets its own sh, so `exit` or `ulimit` can't
+        // change the interactive shell.
         assert_eq!(
-            insertable(&snippet("set -e\nsystemctl restart app\nexit 0")).as_deref(),
-            Some("sh -c 'set -e\nsystemctl restart app\nexit 0'")
+            insertable(&snippet("ulimit -n 16; echo it's"), false).as_deref(),
+            Some(r"sh -c 'ulimit -n 16; echo it'\''s'")
         );
+        // Several lines, or csh's `!`, go in base64 so they stay one line.
+        let script = "set -e\nsystemctl restart app\nexit 0";
+        let typed = insertable(&snippet(script), false).unwrap();
+        let encoded = typed
+            .strip_prefix("echo ")
+            .and_then(|rest| rest.strip_suffix(" | base64 -d | sh"))
+            .unwrap();
+        use base64::Engine as _;
         assert_eq!(
-            insertable(&snippet("test -f x || exit 1")).as_deref(),
-            Some("sh -c 'test -f x || exit 1'")
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+            script.as_bytes()
+        );
+        assert!(
+            insertable(&snippet("echo hi!"), false)
+                .unwrap()
+                .starts_with("echo ")
         );
         let mut admin = snippet("apt-get update");
         admin.administrator = true;
         assert_eq!(
-            insertable(&admin).as_deref(),
+            insertable(&admin, false).as_deref(),
             Some("sudo sh -c 'apt-get update'")
         );
-        assert!(plain("systemctl status nginx"));
+        // Root needs no sudo, which a minimal server may not have.
+        assert_eq!(
+            insertable(&admin, true).as_deref(),
+            Some("sh -c 'apt-get update'")
+        );
         assert!(typeable("a\tb\nc"));
         assert!(!typeable("a\u{1b}[201~b"));
         let mut with_default = snippet("journalctl -u {{unit}}");
@@ -498,11 +550,11 @@ mod tests {
         unit.default_value = "nginx.service".into();
         with_default.parameters = vec![unit];
         assert_eq!(
-            insertable(&with_default).as_deref(),
-            Some("journalctl -u 'nginx.service'")
+            insertable(&with_default, false).as_deref(),
+            Some(r"sh -c 'journalctl -u '\''nginx.service'\'''")
         );
         // A placeholder without a value can't be typed.
-        assert_eq!(insertable(&snippet("ping {{host}}")), None);
+        assert_eq!(insertable(&snippet("ping {{host}}"), false), None);
     }
 
     #[test]

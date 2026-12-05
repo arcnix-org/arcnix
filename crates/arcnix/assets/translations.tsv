@@ -4287,3 +4287,6 @@ shell 历史响应无效	Invalid shell history response
 Shell 历史超出限制	Shell history exceeded its limit
 此命令包含双花括号，“脚本”会将其视为参数，因此无法保存为快捷命令。	This command contains double braces, which Scripts reads as a parameter, so it can't be saved as a quick command.
 跨越多行，只能运行。	Spans several lines, so it can only be run.
+已保存命令是 sh 脚本。请打开 bash、zsh 或 fish 标签页以在此使用。	Saved commands are sh scripts. Open a bash, zsh or fish tab to use them here.
+从 Linux 和 macOS 服务器读取 shell 历史	Shell history is read from Linux and macOS servers
+无法读取 shell 历史：{}	Cannot read shell history: {}
