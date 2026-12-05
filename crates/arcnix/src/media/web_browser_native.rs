@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
@@ -180,7 +181,7 @@ pub(crate) struct Host {
     exiting: bool,
     html_preview: BTreeMap<u64, HtmlView>,
     /// The certificates the user allowed, shared with every page's handler.
-    exceptions: Rc<RefCell<Vec<CertificateException>>>,
+    exceptions: Arc<Mutex<Vec<CertificateException>>>,
 }
 
 enum AddressOutcome {
@@ -221,7 +222,7 @@ struct Events {
     id: u64,
     tx: Sender<(u64, BrowserEvent)>,
     wake: Waker,
-    exceptions: Rc<RefCell<Vec<CertificateException>>>,
+    exceptions: Arc<Mutex<Vec<CertificateException>>>,
 }
 
 impl Events {
@@ -286,7 +287,7 @@ impl Host {
             retiring: false,
             exiting: false,
             html_preview: Default::default(),
-            exceptions: Rc::default(),
+            exceptions: Arc::default(),
         }
     }
 
@@ -690,9 +691,12 @@ impl Host {
             .retain(|id, _| state.with(|s| s.web_browser.tab(*id).is_some()));
         self.sync_theme();
         // Before any queued load, so a page reloaded with Continue anyway is allowed.
-        let exceptions = state.with(|s| s.web_browser.certificate_exceptions.clone());
-        if *self.exceptions.borrow() != exceptions {
-            *self.exceptions.borrow_mut() = exceptions;
+        if let Ok(mut current) = self.exceptions.lock() {
+            state.with(|s| {
+                if *current != s.web_browser.certificate_exceptions {
+                    current.clone_from(&s.web_browser.certificate_exceptions);
+                }
+            });
         }
         let commands =
             if state.with(|s| s.web_browser.reconnecting || s.web_browser.commands.is_empty()) {
@@ -1328,11 +1332,11 @@ fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
                     else {
                         return Ok(());
                     };
-                    if certificates
+                    let allowed = certificates
                         .exceptions
-                        .borrow()
-                        .contains(&problem.exception())
-                    {
+                        .lock()
+                        .is_ok_and(|allowed| allowed.contains(&problem.exception()));
+                    if allowed {
                         args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW)?;
                     } else if without_fragment(&uri) == *document.borrow() {
                         certificates.send(BrowserEvent::Certificate(problem));

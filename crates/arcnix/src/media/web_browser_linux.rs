@@ -21,13 +21,48 @@ use crate::browser_downloads::{FinishedDownload, PendingDownloads};
 use crate::web_browser::{self, Command, Proxy, Viewport};
 use crate::*;
 
+/// Give WebKit an allowed certificate, if a page has refused it in this
+/// context. Returns whether it was applied.
+fn allow(
+    pages: &BTreeMap<u64, Page>,
+    applied: &mut Vec<CertificateException>,
+    exception: &CertificateException,
+) -> bool {
+    let Some((problem, pem)) = pages
+        .values()
+        .filter_map(|page| page.refused.as_ref())
+        .find(|(problem, _)| problem.exception() == *exception)
+    else {
+        return false;
+    };
+    let Ok(certificate) = gtk::gio::TlsCertificate::from_pem(pem) else {
+        return false;
+    };
+    let Some(context) = pages
+        .values()
+        .next()
+        .and_then(|page| WebViewExt::context(&page.web.webview()))
+    else {
+        return false;
+    };
+    context.allow_tls_certificate_for_host(&certificate, &problem.host);
+    if problem.host.contains(':') {
+        // An IPv6 address: allow the form with brackets too, as WebKit may
+        // compare against the URL's host as written.
+        context.allow_tls_certificate_for_host(&certificate, &format!("[{}]", problem.host));
+    }
+    applied.push(exception.clone());
+    true
+}
+
 struct Page {
     web: WebView,
     attempt: Option<(u64, String)>,
     certificate_error: bool,
     /// The certificate WebKit last refused for this page, kept so Continue
     /// anyway can allow that exact certificate.
-    refused: Option<(CertificateProblem, gtk::gio::TlsCertificate)>,
+    /// The PEM text rebuilds the certificate, which cannot cross threads.
+    refused: Option<(CertificateProblem, String)>,
 }
 
 enum Event {
@@ -36,7 +71,8 @@ enum Event {
     Started,
     Finished,
     Failed(String, gtk::glib::Error),
-    Certificate(String, gtk::gio::TlsCertificate),
+    /// Address, DER and PEM of a refused certificate.
+    Certificate(String, Vec<u8>, String),
     ResourceFailed(String),
     DownloadStarted {
         download: u64,
@@ -213,14 +249,16 @@ impl Host {
             return Ok(());
         };
         // Before any queued load, so a page reloaded with Continue anyway is allowed.
-        let exceptions = self
-            .ui
-            .state
-            .with(|s| s.web_browser.certificate_exceptions.clone());
-        for exception in exceptions {
-            if !self.applied.contains(&exception) {
-                self.allow(&exception);
-            }
+        let pending: Vec<CertificateException> = self.ui.state.with(|s| {
+            s.web_browser
+                .certificate_exceptions
+                .iter()
+                .filter(|exception| !self.applied.contains(exception))
+                .cloned()
+                .collect()
+        });
+        for exception in pending {
+            allow(&self.pages, &mut self.applied, &exception);
         }
         let commands = self
             .ui
@@ -288,33 +326,6 @@ impl Host {
         }
         Ok(())
     }
-    /// Give WebKit an allowed certificate, if a page has refused it in this
-    /// context. Returns whether it was applied.
-    fn allow(&mut self, exception: &CertificateException) -> bool {
-        let Some((problem, certificate)) = self
-            .pages
-            .values()
-            .filter_map(|page| page.refused.as_ref())
-            .find(|(problem, _)| problem.exception() == *exception)
-        else {
-            return false;
-        };
-        let Some(page) = self.pages.values().next() else {
-            return false;
-        };
-        let Some(context) = WebViewExt::context(&page.web.webview()) else {
-            return false;
-        };
-        context.allow_tls_certificate_for_host(certificate, &problem.host);
-        if problem.host.contains(':') {
-            // An IPv6 address: allow the form with brackets too, as WebKit may
-            // compare against the URL's host as written.
-            context.allow_tls_certificate_for_host(certificate, &format!("[{}]", problem.host));
-        }
-        self.applied.push(exception.clone());
-        true
-    }
-
     fn event(&mut self, id: u64, event: Event) {
         match event {
             Event::DownloadStarted { download, name } => {
@@ -345,14 +356,12 @@ impl Host {
             return;
         }
         let refused = match &event {
-            Event::Certificate(uri, certificate) => certificate
-                .certificate()
-                .and_then(|der| CertificateProblem::new(uri, &der, "", "")),
+            Event::Certificate(uri, der, _) => CertificateProblem::new(uri, der, "", ""),
             _ => None,
         };
-        if let (Event::Certificate(uri, certificate), Some(problem)) = (&event, &refused) {
+        if let (Event::Certificate(uri, _, pem), Some(problem)) = (&event, &refused) {
             if let Some(page) = self.pages.get_mut(&id) {
-                page.refused = Some((problem.clone(), certificate.clone()));
+                page.refused = Some((problem.clone(), pem.clone()));
             }
             // Allowed earlier in this run, but this WebKit context is new (a
             // reconnect): allow it again and reload instead of asking.
@@ -362,7 +371,7 @@ impl Host {
                     .ui
                     .state
                     .with(|s| s.web_browser.certificate_exceptions.contains(&exception))
-                && self.allow(&exception)
+                && allow(&self.pages, &mut self.applied, &exception)
                 && let Some(page) = self.pages.get(&id)
                 && page.web.load_url(uri).is_ok()
             {
@@ -647,7 +656,15 @@ fn page_view(
         true
     });
     native.connect_load_failed_with_tls_errors(move |_, uri, certificate, _| {
-        events.send(Event::Certificate(uri.to_owned(), certificate.clone()));
+        let der = certificate
+            .certificate()
+            .map(|der| der.to_vec())
+            .unwrap_or_default();
+        let pem = certificate
+            .certificate_pem()
+            .map(String::from)
+            .unwrap_or_default();
+        events.send(Event::Certificate(uri.to_owned(), der, pem));
         true
     });
     Ok(web)
