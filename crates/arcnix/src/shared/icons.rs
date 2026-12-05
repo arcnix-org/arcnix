@@ -80,6 +80,7 @@ icons! {
     Download => "download", "download";
     Star => "star", "star";
     StarFilled => "star-filled";
+    Assistant => "sparkle";
     Fullscreen => "fullscreen";
     ExitFullscreen => "exit-fullscreen";
     Pin => "pin";

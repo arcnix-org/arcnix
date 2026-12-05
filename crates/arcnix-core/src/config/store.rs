@@ -431,6 +431,7 @@ impl AppConfig {
             );
         }
         self.settings.logging.validate()?;
+        self.settings.ai.validate()?;
         ensure!(
             self.settings.display.decimals <= crate::preferences::DisplaySettings::MAX_DECIMALS,
             "Use 0–2 decimal places"

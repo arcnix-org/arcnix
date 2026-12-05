@@ -33,6 +33,12 @@ fn enabled(s: &State, context: &Context, action: &str) -> bool {
         }
         "paste" => !context.tab && status == Some(terminal::Status::Running),
         "select_all" | "clear" => !context.tab && context.id > 0 && status.is_some(),
+        "explain" => {
+            !context.tab
+                && status.is_some()
+                && !context.too_large
+                && !context.selection.trim().is_empty()
+        }
         "new_tab" => {
             s.terminal_available() && s.terminal.session_count() < terminal_worker::SESSION_LIMIT
         }
@@ -179,6 +185,18 @@ pub(crate) fn menu(ui: Ui) -> impl Widget {
                                 "Clear display",
                                 Some(Shortcut::TerminalClear),
                             ),
+                            when(state.map(crate::assistant_ui::configured), {
+                                let surface = surface.clone();
+                                move || {
+                                    action(
+                                        surface.clone(),
+                                        context,
+                                        "explain",
+                                        "Explain with AI",
+                                        None,
+                                    )
+                                }
+                            }),
                             text().class("menu-divider").content(""),
                         ))
                     }),

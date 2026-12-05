@@ -256,6 +256,9 @@ pub struct AppSettings {
     pub transfer_concurrency: u8,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub file_associations: crate::file_associations::Associations,
+    /// The AI assistant's provider; its API key is in the system keychain.
+    #[serde(default, skip_serializing_if = "crate::ai::AiSettings::is_off")]
+    pub ai: crate::ai::AiSettings,
 }
 impl AppSettings {
     pub const RESOURCE_INTERVALS: [u64; 4] = [3, 5, 10, 30];
@@ -289,6 +292,7 @@ impl Default for AppSettings {
             download_conflict: None,
             transfer_concurrency: default_transfer_concurrency(),
             file_associations: Default::default(),
+            ai: Default::default(),
         }
     }
 }

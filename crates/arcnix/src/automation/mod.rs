@@ -1,3 +1,4 @@
+pub(crate) mod assistant_ui;
 pub(crate) mod operations;
 pub(crate) mod operations_worker;
 pub(crate) mod schedule_ui;

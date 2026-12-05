@@ -89,6 +89,7 @@ pub struct TerminalState {
     next_id: u64,
     pub(crate) menu: Option<terminal_menu::Context>,
     pub(crate) rename_draft: String,
+    pub(crate) assistant: terminal_assistant::Bar,
 }
 impl std::ops::Deref for TerminalState {
     type Target = SessionState;
@@ -706,7 +707,7 @@ impl Ui {
             self.terminal_ui_command(id, "focus");
         }
     }
-    fn stage_terminal_paste(&self, text: String) {
+    pub(crate) fn stage_terminal_paste(&self, text: String) {
         self.state.revise(|s| {
             s.terminal.paste_revision += 1;
             s.terminal.paste = text;
@@ -821,6 +822,9 @@ impl Ui {
                     });
                     self.terminal_open_in(directory, false, Some(id.to_owned()));
                 }
+            }
+            "explain" if !context.too_large && !context.selection.trim().is_empty() => {
+                self.explain_terminal_text(context.selection)
             }
             "rename" => self.terminal_begin_name(context.id),
             "close" if context.id > 0 => self.terminal_close_tab(context.id),
@@ -976,6 +980,7 @@ fn handle_input(ui: &Ui, json: String) {
                 "previous_tab" => ui.terminal_cycle(-1),
                 "select_all" => ui.terminal_ui_command(id, "select_all"),
                 "clear" => ui.terminal_clear(id),
+                "assistant" => ui.toggle_terminal_assistant(),
                 _ => {}
             }
         }
@@ -1102,6 +1107,14 @@ fn tabs(ui: Ui, window: u32) -> impl Widget {
                 }),
         ))
 }
+/// The explicit shell of the active tab, if it has one.
+pub(crate) fn tab_shell(s: &State) -> Option<&str> {
+    s.terminal
+        .shell
+        .as_deref()
+        .filter(|_| !s.terminal.fell_back)
+}
+
 /// The shell a local tab runs, by its display name.
 fn shell_label(s: &State, window: u32) -> String {
     s.terminal
@@ -1150,6 +1163,7 @@ pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
             .unwrap_or(Status::Idle)
     };
     let reconnect = ui.clone();
+    let assistant = ui.clone();
     row().class("terminal-controls").fill((
         tabs(ui, window),
         text()
@@ -1185,6 +1199,16 @@ pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
                     .on_press(move || reconnect.terminal_start(100, 30))
             },
         ),
+        icon_action("AI assistant", Icon::Assistant)
+            .class(state.map(|s| {
+                if s.terminal.assistant.open {
+                    "icon-button terminal-assistant-toggle active"
+                } else {
+                    "icon-button terminal-assistant-toggle"
+                }
+                .to_owned()
+            }))
+            .on_press(move || assistant.toggle_terminal_assistant()),
         sapid::button()
             .class("icon-button terminal-overflow")
             .name(i18n::bind("Terminal actions"))
@@ -1301,6 +1325,7 @@ fn page(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let bridge = ui.clone();
     let menu_ui = ui.clone();
+    let assistant = ui.clone();
     col()
         .class(state.map(|s| {
             if s.local_wsl_selected()
@@ -1365,5 +1390,8 @@ fn page(ui: Ui, window: u32) -> impl Widget {
                     }
                     "交互式 SSH 终端".to_owned()
                 }))),
+            when(state.map(|s| s.terminal.assistant.open), move || {
+                terminal_assistant::bar_widget(assistant.clone())
+            }),
         ))
 }

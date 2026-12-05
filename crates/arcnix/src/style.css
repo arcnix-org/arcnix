@@ -3745,3 +3745,17 @@ button,
 .fail2ban-jail .nginx-site-row { padding: 6px 8px 6px 14px; }
 .fail2ban-jail .nginx-site-row>.nginx-site-name { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .nginx-badge.fail2ban-banned { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 50%, transparent); }
+.terminal-assistant { display: flex; flex-direction: column; gap: 8px; flex: none; max-height: 45%; padding: 10px 12px; border-top: 1px solid var(--line); background: var(--surface); overflow: auto; }
+.terminal-assistant-prompt { display: flex; align-items: center; gap: 8px; }
+.terminal-assistant-prompt > .glyph { flex: none; color: var(--accent); }
+.terminal-assistant-input { flex: 1; min-width: 0; }
+.terminal-assistant-setup, .terminal-assistant-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.terminal-assistant-answer { display: flex; flex-direction: column; gap: 6px; }
+.terminal-assistant-command { padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font: var(--font-body)/1.5 'Cascadia Code', Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.terminal-assistant-explanation { white-space: pre-wrap; line-height: 1.5; }
+.terminal-assistant-subject { font: var(--font-small)/1.5 'Cascadia Code', Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-assistant-busy, .terminal-assistant-error { font-size: var(--font-small); }
+.terminal-assistant-toggle.active { background: var(--accent-bg) !important; }
+.assistant-field { display: flex; flex-direction: column; gap: 4px; }
+.assistant-models { display: flex; flex-wrap: wrap; gap: 6px; max-height: 160px; overflow: auto; }
+.assistant-model { font-family: 'Cascadia Code', Consolas, monospace; font-size: var(--font-small); padding: 2px 8px !important; }

@@ -166,6 +166,12 @@ Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Sh
 
 界面状态、连接和交互桥接由 Rust 管理，终端字符渲染使用随程序本地打包的 xterm.js，不需要 Node、网络 CDN 或系统 SSH 客户端。第三方版本、来源、校验值与 MIT 许可证位于 `crates/arcnix/assets/vendor`。每个终端使用独立传输连接，新标签连接时保持其他会话响应；断开服务器清理全部标签。`python tools/terminal_here_smoke.py` 使用隔离桌面及回环 SSH 验证菜单、目录、路径字面值、会话保留及断开清理。全屏程序在真实 Linux 主机上的兼容性仍需实际环境验证。
 
+### AI 助手
+
+助手（`arcnix-core::ai`、`assistant_ui.rs`、`terminal_assistant.rs`）通过三种协议与服务商通信：Anthropic Messages API（`anthropic-version: 2026-10-21`）、OpenAI 兼容的 Chat Completions，以及 Google Gemini 的 `generateContent`。预设涵盖 Anthropic、OpenAI、Gemini、DeepSeek、通义千问（DashScope）、月之暗面、智谱、Mistral、xAI、Groq、OpenRouter、Azure OpenAI、Ollama 以及任意 OpenAI 兼容接口。设置中只保存服务商、模型和接口地址（`settings.ai`，关闭时不写入文件）。API 密钥保存在系统钥匙串中（`org.arcnix.ai`，每个服务商一项），只在请求所在的线程中读取。除本机回环地址外，密钥不会通过明文 HTTP 发送。请求在后台线程中使用阻塞式 `reqwest`，超时 120 秒，回复上限 4 MiB；助手栏关闭或发出新请求后才到达的回复按序号丢弃。
+
+在终端中，点击 AI 助手按钮或按 Ctrl+Shift+I（macOS 为 ⌘I，可在键盘快捷键中以「AI 助手」修改）会在终端下方打开助手栏。发送的内容只有不超过 2048 个字符的描述，以及操作系统、shell 名称和回复语言，不包含终端屏幕上的任何内容。模型必须回复一个包含单条命令和简短说明的 JSON 对象，命令须通过与已保存脚本相同的校验。「插入」会粘贴单行命令但不按回车；多行命令只能复制。终端右键菜单中的「用 AI 解释」会发送选中的文本（最多 16 KiB）。
+
 ## 系统软件
 
 1. 连接服务器，切换“系统软件”；应用识别发行版、包管理器和管理员权限，并读取已安装软件。

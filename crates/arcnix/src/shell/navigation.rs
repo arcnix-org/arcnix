@@ -20,6 +20,7 @@ pub(crate) enum SettingsSection {
     Files,
     Transfers,
     Monitoring,
+    Assistant,
     Logging,
     Updates,
     About,
@@ -33,6 +34,7 @@ impl SettingsSection {
             Self::Files => "Files",
             Self::Transfers => "Transfers",
             Self::Monitoring => "Monitoring",
+            Self::Assistant => "AI assistant",
             Self::Logging => "Logging",
             Self::Updates => "Updates",
             Self::About => "About",
@@ -228,6 +230,7 @@ fn context_sidebar(ui: Ui) -> impl Widget {
                         SettingsSection::Files,
                         SettingsSection::Transfers,
                         SettingsSection::Monitoring,
+                        SettingsSection::Assistant,
                         SettingsSection::Logging,
                         SettingsSection::Updates,
                         SettingsSection::About,
@@ -249,7 +252,10 @@ fn context_sidebar(ui: Ui) -> impl Widget {
                                 }))
                                 .label(i18n::bind(section.label()))
                                 .on_press(move || {
-                                    choose.state.revise(|s| s.settings_section = section)
+                                    choose.state.revise(|s| s.settings_section = section);
+                                    if section == SettingsSection::Assistant {
+                                        choose.check_ai_key();
+                                    }
                                 })
                         }
                     }),

@@ -1,4 +1,5 @@
 pub mod administrator;
+pub mod ai;
 pub mod native_tasks;
 pub mod operations;
 pub mod remote_tasks;
