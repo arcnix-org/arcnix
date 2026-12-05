@@ -2,7 +2,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use arcnix_core::browser::{
-    BOOKMARK_LIMIT, Bookmark, URL_LIMIT, address_candidates, parse_address,
+    BOOKMARK_LIMIT, Bookmark, CertificateException, CertificateProblem, URL_LIMIT,
+    address_candidates, parse_address,
 };
 use arcnix_core::browser_proxy::Diagnosis;
 use arcnix_core::server_apps::DesktopApp;
@@ -14,6 +15,8 @@ use crate::i18n::desktop::{btn, close_action, icon_action, text_action};
 use crate::*;
 
 pub(crate) const TAB_LIMIT: usize = 12;
+/// Certificates allowed with Continue anyway in one run; the oldest go first.
+const CERTIFICATE_EXCEPTION_LIMIT: usize = 64;
 
 #[derive(Clone, Default)]
 pub(crate) struct Browser {
@@ -26,6 +29,9 @@ pub(crate) struct Browser {
     pub reconnecting: bool,
     pub downloads: Vec<ActiveDownload>,
     pub last_download: Option<FinishedDownload>,
+    /// Host and certificate pairs allowed with Continue anyway. Kept in
+    /// memory only, so they last until Arcnix closes.
+    pub certificate_exceptions: Vec<CertificateException>,
     next_id: u64,
     next_attempt: u64,
     draft: String,
@@ -57,6 +63,8 @@ pub(crate) struct Tab {
     pub error: Option<String>,
     pub resources_blocked: bool,
     pub http_fallback: Option<(u64, String)>,
+    /// The certificate the last navigation refused, if any.
+    pub certificate: Option<CertificateProblem>,
     diagnostic: Option<Diagnostic>,
     forwarding_error: String,
     html: Option<HtmlPreview>,
@@ -172,6 +180,7 @@ impl Browser {
             error: None,
             resources_blocked: false,
             http_fallback: None,
+            certificate: None,
             diagnostic: None,
             forwarding_error: String::new(),
             html: None,
@@ -241,6 +250,7 @@ impl Browser {
         tab.url = url.clone();
         tab.title.clear();
         tab.error = None;
+        tab.certificate = None;
         tab.diagnostic = None;
         tab.forwarding_error.clear();
         tab.resources_blocked = false;
@@ -253,6 +263,16 @@ impl Browser {
         }
         self.commands.retain(|(tab, _)| *tab != id);
         self.commands.push_back((id, Command::Load(url, attempt)));
+    }
+
+    fn allow_certificate(&mut self, exception: CertificateException) {
+        if self.certificate_exceptions.contains(&exception) {
+            return;
+        }
+        if self.certificate_exceptions.len() >= CERTIFICATE_EXCEPTION_LIMIT {
+            self.certificate_exceptions.remove(0);
+        }
+        self.certificate_exceptions.push(exception);
     }
 
     fn reconnect(&mut self) {
@@ -425,6 +445,34 @@ impl Ui {
                     tab.diagnostic = Some(Diagnostic::Running(serial));
                 }
             });
+        }
+    }
+
+    /// Allow the certificate the selected tab refused, for its host, and load
+    /// the page again.
+    fn continue_anyway(&self) {
+        let ready = self.state.revise(|s| {
+            if !s.connected || s.web_browser.reconnecting {
+                return false;
+            }
+            let browser = &mut s.web_browser;
+            let Some(tab) = browser.selected() else {
+                return false;
+            };
+            let Some(problem) = tab
+                .certificate
+                .clone()
+                .filter(|_| tab.error.as_deref() == Some(CERTIFICATE_ERROR))
+            else {
+                return false;
+            };
+            let (id, url) = (tab.id, tab.url.clone());
+            browser.allow_certificate(problem.exception());
+            browser.load_tab(id, url, None);
+            true
+        });
+        if ready {
+            self.start_web_proxy();
         }
     }
 
@@ -922,6 +970,47 @@ fn can_diagnose(tab: &Tab) -> bool {
         && tab.error.as_deref() != Some(CERTIFICATE_ERROR)
 }
 
+/// The certificate the selected tab refused, while its page shows that error.
+fn refused_certificate(s: &State) -> Option<&CertificateProblem> {
+    s.web_browser
+        .selected()
+        .filter(|tab| tab.error.as_deref() == Some(CERTIFICATE_ERROR))
+        .and_then(|tab| tab.certificate.as_ref())
+}
+
+fn certificate_panel(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    col().class("browser-certificate").fill((
+        text()
+            .class("browser-certificate-facts")
+            .selectable(true)
+            .content(state.map(|s| {
+                let Some(problem) = refused_certificate(s) else {
+                    return String::new();
+                };
+                let mut lines = vec![
+                    format!("{}: {}", i18n::translate("Host"), problem.host),
+                    format!("SHA-256: {}", problem.fingerprint),
+                ];
+                if !problem.subject.is_empty() {
+                    lines.push(format!("{}: {}", i18n::translate("Issued to"), problem.subject));
+                }
+                if !problem.issuer.is_empty() {
+                    lines.push(format!("{}: {}", i18n::translate("Issued by"), problem.issuer));
+                }
+                lines.join("\n")
+            })),
+        text().class("observability-warning").content(i18n::bind(
+            "Continue only if you trust this server and the fingerprint is the one you expect. Arcnix allows this certificate for this site until it closes; a different certificate asks again.",
+        )),
+        row().fill(
+            btn("Continue anyway", move || ui.continue_anyway())
+                .class("button danger browser-certificate-continue")
+                .enabled(state.map(|s| s.connected && !s.web_browser.reconnecting)),
+        ),
+    ))
+}
+
 fn can_reconnect(s: &State) -> bool {
     matches!(s.web_browser.proxy, Proxy::Ready { .. })
         && s.web_browser.selected().is_some_and(|tab| {
@@ -1306,6 +1395,10 @@ fn live_content(ui: Ui) -> impl Widget {
                                 ))
                             },
                         ),
+                        when(state.map(|s| refused_certificate(s).is_some()), {
+                            let proceed = error_ui.clone();
+                            move || certificate_panel(proceed.clone())
+                        }),
                         text()
                             .class("subtle browser-diagnostic")
                             .content(i18n::bind(state.map(|s| diagnostic_text(s).to_owned()))),
