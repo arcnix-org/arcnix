@@ -125,22 +125,6 @@ def session_chain():
     return {pid for pid, _ in ancestry(os.getpid())}
 
 
-def connection_sshd():
-    """The SSH daemon process of the connection running this helper: its
-    nearest sshd or dropbear ancestor (the listening daemon is further up)."""
-    mine = ancestry(os.getpid())
-    for pid, name in mine:
-        if name in SSH_DAEMONS:
-            return pid
-    # The walk stopped at a process it can't read (a hidepid mount hides the
-    # root-owned connection process): that process serves the connection.
-    if mine:
-        entry = parent_and_name(mine[-1][0])
-        if entry is not None and entry[0] > 1:
-            return entry[0]
-    return None
-
-
 def account_uid():
     """The account Arcnix signs in as, also when this runs through sudo."""
     try:
@@ -149,31 +133,72 @@ def account_uid():
         return os.getuid()
 
 
-def serves_ssh(pid):
-    """Whether `pid` serves an SSH session that ending it would cut off: the
-    SFTP server or a terminal of the connection running this helper, or a
-    terminal login of this account (Arcnix's terminals use their own
-    connections). Commands run without a terminal, and programs started from
-    a shell, can still be ended."""
+def facts(pid):
+    """(parent, terminal, name, real uid, login) of `pid`, or None when it
+    can't be read. `login` is whether argv[0] starts with '-', as for the
+    login shell an SSH daemon starts for an interactive session."""
     try:
         directory = os.open(PROC + '/' + str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError:
-        return False
+        return None
     try:
         fields = stat_fields(directory)
-        parent, terminal = int(fields[1]), int(fields[4])
+        uid = identity(directory)[0]
         name = text_at(directory, 'comm', 1024).rstrip('\n')
-        owner = os.fstat(directory).st_uid
+        login = read_at(directory, 'cmdline', 2).startswith(b'-')
+        return int(fields[1]), int(fields[4]), name, uid, login
     except (OSError, ValueError, IndexError):
-        return False
+        return None
     finally:
         os.close(directory)
-    if parent == connection_sshd() and (name == 'sftp-server' or terminal != 0):
-        return True
-    if terminal == 0 or owner != account_uid():
+
+
+def sftp_sessions(account):
+    """The SFTP servers of this account under an SSH daemon, with the
+    processes between each and its daemon (a login shell such as fish runs
+    `$SHELL -c sftp-server` without exec'ing it)."""
+    found = set()
+    try:
+        entries = os.listdir(PROC)
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        named = parent_and_name(pid)
+        if named is None or named[1] != 'sftp-server':
+            continue
+        known = facts(pid)
+        if known is None or known[3] != account:
+            continue
+        chain = []
+        for ancestor, name in ancestry(pid):
+            if name in SSH_DAEMONS:
+                found.update(chain)
+                break
+            chain.append(ancestor)
+    return found
+
+
+def serves_ssh(pid):
+    """Whether ending `pid` would cut off an SSH session: an SFTP server of
+    this account (Arcnix's file connections), or a terminal login of this
+    account (Arcnix's terminals use their own connections). Commands run
+    without a terminal, `ssh -t host command`, and programs started from a
+    shell can still be ended."""
+    known = facts(pid)
+    if known is None:
         return False
-    daemon = parent_and_name(parent)
-    return daemon is not None and daemon[1] in SSH_DAEMONS
+    parent, terminal, _, uid, login = known
+    account = account_uid()
+    if uid != account:
+        return False
+    if terminal != 0 and login:
+        daemon = parent_and_name(parent)
+        # Unreadable: a hidepid mount hides a root-owned daemon (Dropbear).
+        return daemon is None and parent > 1 or daemon is not None and daemon[1] in SSH_DAEMONS
+    return pid in sftp_sessions(account)
 
 
 def pidfd_supported():

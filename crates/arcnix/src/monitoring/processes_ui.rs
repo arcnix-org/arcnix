@@ -99,10 +99,8 @@ pub(crate) fn event(
         let view = &mut s.server_apps.processes;
         view.pending = None;
         if std::mem::take(&mut view.stale) {
-            // Read before a process was ended: read again, or when Processes opens.
-            view.snapshot = None;
-            view.filtered = None;
-            view.error.clear();
+            // Read before a process was ended: keep the rows on screen and
+            // read again.
             return true;
         }
         match result {
@@ -116,7 +114,17 @@ pub(crate) fn event(
         false
     });
     if again {
-        refresh_processes(ui);
+        if ui.state.with(ready) {
+            refresh_processes(ui);
+        } else {
+            // Read again when Processes opens or Refresh is pressed.
+            ui.state.revise(|s| {
+                let view = &mut s.server_apps.processes;
+                view.snapshot = None;
+                view.filtered = None;
+                view.error = "The list may be out of date; refresh it.".into();
+            });
+        }
     }
     None
 }

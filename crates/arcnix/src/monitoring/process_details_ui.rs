@@ -30,7 +30,7 @@ pub(crate) struct View {
 /// keeps its place, so its result is reported after the dialog is gone.
 pub(crate) fn dismiss(s: &mut State) {
     if open(s) {
-        view_mut(s).password.clear();
+        view_mut(s).password = Zeroizing::default();
     }
 }
 
@@ -201,12 +201,12 @@ pub(crate) fn event(
             return false;
         };
         if !showing {
-            view.password.clear();
+            view.password = Zeroizing::default();
         }
         match result {
             Ok(Reply::ProcessSignal(Outcome::Signalled(receipt))) if receipt.exited => {
                 let message = format!("Process {} ended", view.pid);
-                view.password.clear();
+                view.password = Zeroizing::default();
                 if showing {
                     s.dialog = None;
                     s.dialog_error.clear();
@@ -456,7 +456,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                         if idle(s) {
                                             let view = view_mut(s);
                                             view.administrator = checked;
-                                            view.password.clear();
+                                            view.password = Zeroizing::default();
                                             s.dialog_error.clear();
                                         }
                                     })
