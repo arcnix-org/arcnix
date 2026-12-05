@@ -335,10 +335,7 @@ pub(crate) fn sidebar(ui: Ui) -> impl Widget {
                     move || root_menu(ui.clone())
                 }),
             )),
-        row().class("local-entries").fill((
-            navigation::local_desktop_entry(ui.clone()),
-            navigation::local_terminal_entry(ui.clone()),
-        )),
+        navigation::local_desktop_entry(ui.clone()),
         row().class("server-search").fill((
             input()
                 .name(i18n::bind("搜索"))

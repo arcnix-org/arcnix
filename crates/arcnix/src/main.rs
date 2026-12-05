@@ -490,8 +490,14 @@ impl State {
                 .and_then(ServerProfile::direct_wsl)
                 .is_some()
     }
+    fn terminal_preview(&self) -> bool {
+        self.local_desktop == Some(local_desktop::Target::ReadOnlyHost)
+    }
+
     fn terminal_available(&self) -> bool {
-        self.connection_active() && (self.local_desktop.is_none() || self.local_terminal_supported)
+        self.connection_active()
+            && !self.terminal_preview()
+            && (self.local_desktop.is_none() || self.local_terminal_supported)
     }
 
     fn connection_active(&self) -> bool {
@@ -2955,6 +2961,7 @@ mod tests {
         state.connected = true;
         state.local_desktop = Some(local_desktop::Target::ReadOnlyHost);
         assert!(!state.terminal_available());
+        assert!(server_desktop::available_apps(&state).contains(&WorkspacePage::Terminal));
         assert_eq!(state.connected_epochs(), [1]);
 
         let mut session = ServerSession::new(String::new());

@@ -7,6 +7,106 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowsProfile {
+    Powershell,
+    Pwsh,
+    Cmd,
+    GitBash,
+}
+
+impl WindowsProfile {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Powershell => "powershell",
+            Self::Pwsh => "pwsh",
+            Self::Cmd => "cmd",
+            Self::GitBash => "git-bash",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "powershell" => Some(Self::Powershell),
+            "pwsh" => Some(Self::Pwsh),
+            "cmd" => Some(Self::Cmd),
+            "git-bash" => Some(Self::GitBash),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Powershell => "Windows PowerShell",
+            Self::Pwsh => "PowerShell 7",
+            Self::Cmd => "Command Prompt",
+            Self::GitBash => "Git Bash",
+        }
+    }
+
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Powershell | Self::Pwsh => &["-NoLogo"],
+            Self::Cmd => &[],
+            Self::GitBash => &["--login", "-i"],
+        }
+    }
+}
+
+// Run as the SSH account so per-user installs and PATH are scoped to the server.
+const WINDOWS_PROFILE_LOCATIONS: &str = include_str!("windows_terminal_profiles.ps1");
+
+pub fn remote_windows_profiles(
+    remote: &crate::remote::RemoteSession,
+) -> Result<Vec<WindowsProfile>> {
+    crate::host::powershell_json(
+        remote,
+        &format!("{WINDOWS_PROFILE_LOCATIONS}\n$result = @($profiles.Keys)"),
+        "terminal profile detection",
+    )
+}
+
+pub(crate) fn remote_windows_profile_command(
+    profile: WindowsProfile,
+    directory: Option<&str>,
+) -> Result<String> {
+    let directory = if let Some(directory) = directory {
+        crate::terminal::validate_directory(directory)?;
+        // SFTP exposes Windows drive paths with a leading slash.
+        let path = if directory.as_bytes().get(2) == Some(&b':') {
+            &directory[1..]
+        } else {
+            directory
+        };
+        format!(
+            "Set-Location -LiteralPath ({}) -ErrorAction Stop\n",
+            crate::host::powershell_literal(path)
+        )
+    } else {
+        String::new()
+    };
+    let environment = if profile == WindowsProfile::GitBash {
+        "$env:CHERE_INVOKING = '1'"
+    } else {
+        ""
+    };
+    let id = profile.id();
+    let args = profile.args().join(" ");
+    let script = format!(
+        "{WINDOWS_PROFILE_LOCATIONS}\n$program = $profiles['{id}']\n\
+         if (!$program) {{ throw 'Terminal profile is unavailable' }}\n\
+         {directory}{environment}\n& $program {args}\nexit $LASTEXITCODE"
+    );
+    let command = crate::host::powershell_command(&script);
+    ensure!(
+        command.len() < 8191,
+        "Windows terminal command exceeds the shell limit"
+    );
+    Ok(command)
+}
 
 /// The longest shell id a terminal tab may save. Unix ids are absolute paths.
 pub const ID_LIMIT: usize = 256;
@@ -241,22 +341,17 @@ fn windows_shells(locations: &WindowsLocations, exists: impl Fn(&Path) -> bool) 
             })
             .collect::<Vec<_>>()
     };
-    let shell = |id: &str, name: &str, program: PathBuf, args: &[&str]| Shell {
-        id: id.to_owned(),
-        name: name.to_owned(),
+    let shell = |profile: WindowsProfile, program: PathBuf| Shell {
+        id: profile.id().to_owned(),
+        name: profile.name().to_owned(),
         program,
-        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        args: profile.args().iter().map(|arg| (*arg).to_owned()).collect(),
         env: Vec::new(),
         default: false,
     };
     let mut shells = Vec::new();
     if let Some(program) = first(system(r"WindowsPowerShell\v1.0\powershell.exe")) {
-        shells.push(shell(
-            "powershell",
-            "Windows PowerShell",
-            program,
-            &["-NoLogo"],
-        ));
+        shells.push(shell(WindowsProfile::Powershell, program));
     }
     let mut pwsh = installed(&["PowerShell", "7", "pwsh.exe"]);
     pwsh.extend(
@@ -266,10 +361,10 @@ fn windows_shells(locations: &WindowsLocations, exists: impl Fn(&Path) -> bool) 
             .map(|directory| directory.join("pwsh.exe")),
     );
     if let Some(program) = first(pwsh) {
-        shells.push(shell("pwsh", "PowerShell 7", program, &["-NoLogo"]));
+        shells.push(shell(WindowsProfile::Pwsh, program));
     }
     if let Some(program) = first(system("cmd.exe")) {
-        shells.push(shell("cmd", "Command Prompt", program, &[]));
+        shells.push(shell(WindowsProfile::Cmd, program));
     }
     let mut git = installed(&["Git", "bin", "bash.exe"]);
     git.extend(locations.local_app_data.iter().map(|root| {
@@ -279,7 +374,7 @@ fn windows_shells(locations: &WindowsLocations, exists: impl Fn(&Path) -> bool) 
             .join("bash.exe")
     }));
     if let Some(program) = first(git) {
-        let mut bash = shell("git-bash", "Git Bash", program, &["--login", "-i"]);
+        let mut bash = shell(WindowsProfile::GitBash, program);
         // Git's profile changes to the home folder unless this is set.
         bash.env.push(("CHERE_INVOKING".to_owned(), "1".to_owned()));
         shells.push(bash);

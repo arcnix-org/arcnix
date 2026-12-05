@@ -321,7 +321,9 @@ impl Ui {
     pub(crate) fn remember_desktop_layout(&self) {
         let prefs = self.state.with(|s| {
             let mut prefs = desired(s);
-            prefs.terminal = terminal::layout(s);
+            if !s.terminal_preview() {
+                prefs.terminal = terminal::layout(s);
+            }
             prefs.windows = s.workbench.windows.clone();
             prefs
         });
@@ -543,7 +545,7 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
                         .pending
                         .as_ref()
                         .map_or(&prefs, |pending| &pending.desired);
-                    if !s.server_apps.preferences_loaded {
+                    if !s.server_apps.preferences_loaded && !s.terminal_preview() {
                         restore = Some(prefs_for_layout.terminal.clone());
                     }
                     let mut windows = prefs_for_layout.windows.clone();

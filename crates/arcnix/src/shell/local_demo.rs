@@ -69,16 +69,14 @@ pub(crate) fn terminal_dialog(ui: Ui) -> impl Widget {
                             .label("")
                             .enabled(state.map(move |s| supported && !s.system_task_running))
                             .fill((
-                                row().class("local-terminal-shell-title").fill((
+                                text()
+                                    .class("local-terminal-shell-name")
+                                    .content(i18n::bind(shell.map(|shell| shell.name.clone()))),
+                                when(shell.map(|shell| shell.default), || {
                                     text()
-                                        .class("local-terminal-shell-name")
-                                        .content(i18n::bind(shell.map(|shell| shell.name.clone()))),
-                                    when(shell.map(|shell| shell.default), || {
-                                        text()
-                                            .class("local-terminal-shell-default")
-                                            .content(i18n::bind("Default"))
-                                    }),
-                                )),
+                                        .class("local-terminal-shell-default")
+                                        .content(i18n::bind("Default"))
+                                }),
                                 text()
                                     .class("local-terminal-shell-path subtle")
                                     .content(shell.map(|shell| shell.program.display().to_string())),

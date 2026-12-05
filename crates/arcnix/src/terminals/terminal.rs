@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use arcnix_core::local_shells::WindowsProfile;
 use arcnix_core::server_apps::{NewTabPosition, TerminalPalette};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -9,6 +10,35 @@ use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{close_action, icon_action};
 use crate::terminal_worker::{Action as TerminalAction, Event as TerminalEvent};
 use crate::*;
+
+pub(crate) fn windows_profiles(s: &State) -> Option<Vec<WindowsProfile>> {
+    #[cfg(windows)]
+    if s.local_desktop == Some(local_desktop::Target::Native) {
+        return Some(
+            s.local_shells
+                .iter()
+                .filter_map(|shell| WindowsProfile::from_id(&shell.id))
+                .collect(),
+        );
+    }
+    s.server_apps.applications.windows_profiles.clone()
+}
+
+fn windows_terminal(s: &State) -> bool {
+    (cfg!(windows) && s.local_desktop == Some(local_desktop::Target::Native))
+        || s.server_apps.applications.windows_profiles.is_some()
+}
+
+fn new_tab_shell(s: &State, source: Option<&SessionState>) -> Option<String> {
+    if windows_terminal(s) {
+        return server_apps_ui::current(s)
+            .app_settings
+            .terminal
+            .default_profile
+            .map(|profile| profile.id().to_owned());
+    }
+    source.and_then(|session| session.shell.clone())
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,7 +72,7 @@ pub struct SessionState {
     input_ack: u64,
     copied: bool,
     directory: Option<String>,
-    /// The installed local shell this tab runs; `None` is the default shell.
+    /// The explicit shell this tab runs; `None` uses the target's default shell.
     shell: Option<String>,
     /// The saved shell couldn't start, so the default shell runs instead.
     fell_back: bool,
@@ -314,7 +344,8 @@ struct Metadata<'a> {
 impl Ui {
     pub(crate) fn terminal_enter(&self) {
         if self.state.with(|s| {
-            navigation::workspace_visible(s)
+            s.terminal_available()
+                && navigation::workspace_visible(s)
                 && s.workspace_page.base() == WorkspacePage::Terminal
                 && s.terminal.status == Status::Idle
                 // A shell chosen from Local terminal opens its own tab.
@@ -340,9 +371,14 @@ impl Ui {
             self.terminal_launch(columns, rows);
             return;
         }
-        let (directory, shell) = self
-            .state
-            .with(|s| (s.terminal.directory.clone(), s.terminal.shell.clone()));
+        let (directory, shell) = self.state.with(|s| {
+            let shell = if s.terminal.id == 0 {
+                new_tab_shell(s, None)
+            } else {
+                s.terminal.shell.clone()
+            };
+            (s.terminal.directory.clone(), shell)
+        });
         self.terminal_open(columns, rows, directory, shell, false);
     }
     pub(crate) fn terminal_here(&self, directory: String) {
@@ -352,13 +388,18 @@ impl Ui {
         if !directory_supported(&directory) {
             return;
         }
-        let shell = self.state.with(|s| s.terminal.shell.clone());
+        let shell = self
+            .state
+            .with(|s| new_tab_shell(s, Some(&s.terminal.active)));
         self.terminal_open_in(Some(directory), new_window, shell);
     }
     pub(crate) fn terminal_new_window(&self) {
-        let (directory, shell) = self
-            .state
-            .with(|s| (s.terminal.directory.clone(), s.terminal.shell.clone()));
+        let (directory, shell) = self.state.with(|s| {
+            (
+                s.terminal.directory.clone(),
+                new_tab_shell(s, Some(&s.terminal.active)),
+            )
+        });
         self.terminal_open_in(directory, true, shell);
     }
     /// Open a tab running an installed local shell, after any saved tabs.
@@ -457,6 +498,10 @@ impl Ui {
                 .app_settings
                 .terminal
                 .new_tab_position;
+            let shell = shell.filter(|id| {
+                s.local_desktop == Some(local_desktop::Target::Native)
+                    || (windows_terminal(s) && WindowsProfile::from_id(id).is_some())
+            });
             let terminal = &mut s.terminal;
             terminal.menu = None;
             let name = if keep_active {
@@ -500,8 +545,7 @@ impl Ui {
                 persistent_id,
                 status: Status::Starting,
                 directory: directory.clone(),
-                // Shells are chosen for this computer's own desktop only.
-                shell: shell.filter(|_| s.local_desktop == Some(local_desktop::Target::Native)),
+                shell,
                 name,
                 ..Default::default()
             };
@@ -609,11 +653,11 @@ impl Ui {
     }
     pub(crate) fn terminal_new_tab(&self, source: u64) {
         let (directory, shell) = self.state.with(|s| {
-            s.terminal
-                .session(source)
-                .filter(|session| session.id > 0)
-                .map(|session| (session.directory.clone(), session.shell.clone()))
-                .unwrap_or_default()
+            let session = s.terminal.session(source).filter(|session| session.id > 0);
+            (
+                session.and_then(|session| session.directory.clone()),
+                new_tab_shell(s, session),
+            )
         });
         self.terminal_open(100, 30, directory, shell, true);
     }
@@ -1066,8 +1110,13 @@ fn shell_label(s: &State, window: u32) -> String {
         .and_then(|id| s.terminal.session(id))
         .filter(|session| !session.fell_back)
         .and_then(|session| session.shell.as_deref())
-        .filter(|_| s.local_desktop == Some(local_desktop::Target::Native))
         .and_then(|id| {
+            if windows_terminal(s) {
+                return WindowsProfile::from_id(id).map(|profile| profile.name().to_owned());
+            }
+            if s.local_desktop != Some(local_desktop::Target::Native) {
+                return None;
+            }
             s.local_shells
                 .iter()
                 .find(|shell| shell.id == id)
@@ -1081,7 +1130,14 @@ fn shell_label(s: &State, window: u32) -> String {
                         .map(str::to_owned)
                 })
         })
-        .unwrap_or_else(|| "本机终端".to_owned())
+        .unwrap_or_else(|| {
+            if s.local_desktop.is_some() {
+                "本机终端"
+            } else {
+                "交互式 SSH"
+            }
+            .to_owned()
+        })
 }
 
 pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
@@ -1109,10 +1165,7 @@ pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
                 match status(s) {
                     #[cfg(windows)]
                     Status::Running if s.local_wsl_selected() => "WSL",
-                    Status::Running if s.local_desktop.is_some() => {
-                        return shell_label(s, window);
-                    }
-                    Status::Running => "交互式 SSH",
+                    Status::Running => return shell_label(s, window),
                     Status::Starting => "正在启动终端…",
                     Status::Exited => "终端已关闭",
                     Status::Failed => "终端连接失败",
@@ -1161,41 +1214,89 @@ fn packets(state: Cage<State>, window: u32) -> impl Widget {
 pub(crate) fn window_page(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let live = ui.clone();
-    when(
-        state.map(move |s| s.terminal.groups.current == window),
-        move || page(live.clone(), window),
-    )
-    .otherwise(move || {
+    when(state.map(State::terminal_preview), move || preview(state)).otherwise(move || {
+        let live = live.clone();
         let ui = ui.clone();
-        col().class("terminal-module terminal-parked").fill((
-            text()
-                .class("hidden terminal-parked-key")
-                .content(state.map(move |s| {
-                    format!(
-                        "{}:{}",
-                        s.epoch,
-                        s.terminal.groups.selected(window).unwrap_or_default()
-                    )
-                })),
-            packets(state, window),
-            input()
-                .class("terminal-output-ack hidden")
-                .on(value_changed, move |event| {
-                    if let Event::ValueChanged { value, .. } = event
-                        && value.len() <= 128
-                        && let Ok((epoch, id, packet)) =
-                            serde_json::from_str::<(u64, u64, u64)>(&value)
-                        && state.with(|s| {
-                            s.epoch == epoch && s.terminal.groups.selected(window) == Some(id)
-                        })
-                    {
-                        consume(&ui, id, packet);
-                    }
-                }),
-            view().class("terminal-parked-surface"),
-        ))
+        when(
+            state.map(move |s| s.terminal.groups.current == window),
+            move || page(live.clone(), window),
+        )
+        .otherwise(move || {
+            let ui = ui.clone();
+            col().class("terminal-module terminal-parked").fill((
+                text()
+                    .class("hidden terminal-parked-key")
+                    .content(state.map(move |s| {
+                        format!(
+                            "{}:{}",
+                            s.epoch,
+                            s.terminal.groups.selected(window).unwrap_or_default()
+                        )
+                    })),
+                packets(state, window),
+                input()
+                    .class("terminal-output-ack hidden")
+                    .on(value_changed, move |event| {
+                        if let Event::ValueChanged { value, .. } = event
+                            && value.len() <= 128
+                            && let Ok((epoch, id, packet)) =
+                                serde_json::from_str::<(u64, u64, u64)>(&value)
+                            && state.with(|s| {
+                                s.epoch == epoch && s.terminal.groups.selected(window) == Some(id)
+                            })
+                        {
+                            consume(&ui, id, packet);
+                        }
+                    }),
+                view().class("terminal-parked-surface"),
+            ))
+        })
     })
 }
+
+fn preview(state: Cage<State>) -> impl Widget {
+    col()
+        .class(state.map(|s| {
+            let prefs = server_apps_ui::current(s).app_settings.terminal;
+            let scheme = if prefs.theme.is_dark(s.system_dark) {
+                "theme-dark"
+            } else {
+                "theme-light"
+            };
+            let palette = if prefs.palette == TerminalPalette::Solarized {
+                " terminal-preview-solarized"
+            } else {
+                ""
+            };
+            format!("terminal-module terminal-preview {scheme}{palette}")
+        }))
+        .style(state.map(|s| {
+            let prefs = server_apps_ui::current(s).app_settings.terminal;
+            use glory::style::{Family, Style};
+            let families = prefs.font_family.css().split(',').filter_map(|family| {
+                let family = family.trim().trim_matches('"');
+                match family {
+                    "ui-monospace" | "monospace" => None,
+                    named => Some(Family::Named(named.to_owned())),
+                }
+            });
+            Style {
+                font_size: Some(f64::from(prefs.font_size)),
+                ..Style::new().font_family(families.chain([Family::Mono]))
+            }
+        }))
+        .fill((
+            text().class("terminal-preview-message").content(i18n::bind(
+                "Read-only terminal preview. Open the read-write desktop to run commands.",
+            )),
+            text().content(if cfg!(windows) {
+                r"PS C:\Demo>"
+            } else {
+                "demo@localhost:~$"
+            }),
+        ))
+}
+
 fn page(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let bridge = ui.clone();

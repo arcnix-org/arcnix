@@ -6,6 +6,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use arcnix_core::ServerProfile;
+use arcnix_core::local_shells::{self, WindowsProfile};
 use arcnix_core::remote::PendingConnection;
 use arcnix_core::terminal::{Pty, TerminalMode, TerminalSessionOpener};
 use zeroize::Zeroizing;
@@ -221,7 +222,25 @@ fn spawn_session(
                 current(&credentials, &generation, &stop),
                 "Terminal connection was cancelled"
             );
-            let mode = if let Some(session) = persistent.as_deref() {
+            let profile = shell.as_deref().and_then(WindowsProfile::from_id);
+            let mode = if let Some(profile) = profile
+                && remote.host_os()? == arcnix_core::host::HostOs::Windows
+            {
+                if local_shells::remote_windows_profiles(&remote)
+                    .is_ok_and(|profiles| profiles.contains(&profile))
+                {
+                    TerminalMode::WindowsProfile {
+                        profile,
+                        directory: directory.as_deref(),
+                    }
+                } else {
+                    notice = Some(super::local_terminal::Notice {
+                        message: format!("{} is unavailable on this server.", profile.name()),
+                        gone: false,
+                    });
+                    TerminalMode::Interactive
+                }
+            } else if let Some(session) = persistent.as_deref() {
                 TerminalMode::Persistent {
                     session,
                     directory: directory.as_deref(),
@@ -231,6 +250,10 @@ fn spawn_session(
             } else {
                 TerminalMode::Interactive
             };
+            anyhow::ensure!(
+                current(&credentials, &generation, &stop),
+                "Terminal connection was cancelled"
+            );
             let pty = remote.open_terminal(columns, rows, mode)?;
             Ok(Box::new(pty))
         })();

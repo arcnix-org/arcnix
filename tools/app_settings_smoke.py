@@ -16,6 +16,100 @@ def contrast(foreground, background):
     return (light + 0.05) / (dark + 0.05)
 
 
+def check_windows_ssh_profile(out):
+    with Peer(out / 'peer') as peer:
+        profile = peer.profile('Windows server')
+        profile.update(username='arcnix-windows', auth='Password', private_key=None)
+        with Desktop(out / 'app', peer.config([profile], out)) as app:
+            page = app.page
+            page.locator('.host-select').click()
+            page.locator('.overview-connect').click()
+            connect = page.get_by_role('dialog', name='Connect to server', exact=True)
+            connect.get_by_role('textbox', name='Password or key passphrase', exact=True).fill('arcnix-test')
+            connect.get_by_role('button', name='Connect', exact=True).click()
+            expect(page.locator('.connection-state')).to_have_text('SSH connected')
+            app.application('Terminal')
+            window = page.locator('.desktop-window.app-terminal.active')
+            window.get_by_role('button', name='Settings', exact=True).click()
+            chooser = window.get_by_role('combobox', name='Default profile', exact=True)
+            expect(chooser).to_contain_text('System default')
+            chooser.click()
+            expect(page.get_by_role('option')).to_have_count(3)
+            for name in ('System default', 'Windows PowerShell', 'Command Prompt'):
+                expect(page.get_by_role('option', name=name, exact=True)).to_be_visible()
+            page.get_by_role('option', name='Command Prompt', exact=True).click()
+            expect(chooser).to_contain_text('Command Prompt')
+            window.get_by_role('button', name='Close terminal settings', exact=True).click()
+            window.locator('.terminal-new-tab').click()
+            eventually(lambda: (peer.root / 'windows-terminal-profile.txt').read_text() == 'cmd')
+            eventually(lambda: '"default_profile": "cmd"' in (peer.root / 'windows-desktop.v1').read_text())
+
+
+def check_short_app_drawers(out):
+    with Desktop(out, None) as app:
+        page = app.page
+        page.emulate_media(reduced_motion='reduce')
+        page.get_by_role('button', name='Try the local desktop', exact=True).click()
+        page.get_by_role('dialog', name='Try the local desktop', exact=True).get_by_role(
+            'button', name='Read-write mode', exact=True).click()
+        expect(page.locator('.connection-state')).to_have_text('Connected locally', timeout=30000)
+        for label, app_class in (
+            ('Terminal', 'terminal'), ('Files', 'files'), ('Text Editor', 'editor'), ('Player', 'player'),
+        ):
+            app.application(label)
+            window = page.locator(f'.desktop-window.active.app-{app_class}')
+            window.get_by_role('button', name='Settings', exact=True).click()
+            drawer = window.locator('.app-settings-drawer')
+            expect(drawer).to_be_visible()
+            corner = window.locator('.edge-se')
+            assert corner.evaluate('''handle => {
+                const rect = handle.getBoundingClientRect();
+                const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                return hit === handle && getComputedStyle(hit).cursor === 'nwse-resize';
+            }'''), label
+            if app_class == 'terminal':
+                before = window.bounding_box()
+                box = corner.bounding_box()
+                x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+                page.mouse.move(x, y)
+                page.mouse.down()
+                page.mouse.move(x - 45, y - 35, steps=8)
+                page.mouse.up()
+                def resized():
+                    after = window.bounding_box()
+                    return after['width'] < before['width'] - 20 and after['height'] < before['height'] - 20
+                eventually(resized)
+                expect(drawer).to_be_visible()
+            height = window.evaluate('el => el.style.height')
+            window.evaluate("el => el.style.setProperty('height', '180px', 'important')")
+            try:
+                layout = drawer.evaluate('''drawer => {
+                    const heading = drawer.querySelector('.app-settings-heading');
+                    const list = drawer.querySelector('.app-settings-rows');
+                    const top = heading.getBoundingClientRect().top;
+                    const bounds = list.getBoundingClientRect();
+                    const rows = list.querySelectorAll(':scope > *, .desktop-setting-row, .folder-default-row');
+                    const clippedRows = [...rows]
+                        .filter(row => row.scrollHeight > row.clientHeight + 1)
+                        .map(row => row.innerText);
+                    list.scrollTop = list.scrollHeight;
+                    return {
+                        clippedRows,
+                        scrollable: list.scrollTop > 0,
+                        reachesEnd: list.scrollHeight - list.clientHeight - list.scrollTop <= 1,
+                        headingFixed: Math.abs(heading.getBoundingClientRect().top - top) < 1,
+                        contained: bounds.top >= heading.getBoundingClientRect().bottom - 1
+                            && bounds.bottom <= drawer.getBoundingClientRect().bottom + 1,
+                    };
+                }''')
+                clipped_rows = layout.pop('clippedRows')
+                assert not clipped_rows and all(layout.values()), (label, clipped_rows, layout)
+                drawer.locator('.app-settings-dismiss').click()
+                expect(drawer).to_be_hidden()
+            finally:
+                window.evaluate('(el, height) => el.style.height = height', height)
+
+
 def main():
     out = ROOT / 'artifacts/app-settings' / str(time.time_ns())
     with Peer(out / 'peer') as peer:
@@ -242,4 +336,6 @@ def main():
 
 
 if __name__ == '__main__':
+    check_short_app_drawers(ROOT / 'artifacts/app-settings' / str(time.time_ns()))
     main()
+    check_windows_ssh_profile(ROOT / 'artifacts/app-settings' / str(time.time_ns()))

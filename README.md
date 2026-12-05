@@ -20,7 +20,9 @@ Choose **Try the local desktop** above the server search field. Each visit lets 
 
 On Windows, Terminal uses the built-in Windows PowerShell first and can use PowerShell 7 in its standard location or on PATH if needed. If neither is available, Files and Monitor still work. Monitor reads CPU, memory and disk usage directly from Windows.
 
-To open a shell on this computer directly, choose **Local terminal** next to **Try the local desktop**, or **New local terminal** in the server list's **⋯** menu, then pick a shell. On Windows, the list shows the installed Windows PowerShell, PowerShell 7, Command Prompt and Git Bash. On macOS and Linux, it shows your default shell and the others listed in `/etc/shells`. The terminal opens in the read-write local desktop. Tabs keep their shell when you open a new tab or reconnect, and the Terminal actions (**⋯**) menu can open a new tab with another shell. A shell you choose loads its normal profile.
+To open a shell on this computer directly, choose **New local terminal** in the server list’s **⋯** menu and pick a shell. Windows lists installed Windows PowerShell, PowerShell 7, Command Prompt and Git Bash. macOS and Linux list the login shell and executable shells from `/etc/shells`. The terminal opens in the read-write local desktop.
+
+On the local Windows desktop and Windows SSH servers, open **Terminal → Settings → Default profile** to choose the shell for new tabs. The list comes from the machine that runs the terminal. **System default** uses the existing local default or the server’s SSH login shell. A running or restored tab keeps its own shell.
 
 In the local desktop, double-click a DOCX, XLSX or PPTX file in Files, or launch **Office**. The reader supports worksheet and slide navigation and zoom. In the read-write local desktop, DOCX files open for editing. You can change text and paragraph styles, apply bold and italic formatting, and undo or redo edits. **Save** shows the current path for confirmation. Choose **Save as DOCX** to write a separate copy. Files up to 32 MiB are supported. Layout fidelity depends on Syntra’s Office importer.
 

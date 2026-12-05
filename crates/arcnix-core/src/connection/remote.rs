@@ -1180,6 +1180,16 @@ impl RemoteSession {
         crate::terminal::validate_directory(directory)?;
         crate::terminal::Pty::open_here(self.into_ssh_session(), columns, rows, directory)
     }
+    pub(crate) fn into_windows_terminal(
+        self,
+        columns: u32,
+        rows: u32,
+        profile: crate::local_shells::WindowsProfile,
+        directory: Option<&str>,
+    ) -> Result<crate::terminal::Pty> {
+        let command = crate::local_shells::remote_windows_profile_command(profile, directory)?;
+        crate::terminal::Pty::open_command(self.into_ssh_session(), columns, rows, Some(&command))
+    }
     pub fn into_terminal_persistent(
         self,
         columns: u32,

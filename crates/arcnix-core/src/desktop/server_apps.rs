@@ -43,6 +43,7 @@ pub struct Applications {
     pub ufw: bool,
     /// cron or systemd, whose schedule the Scheduled jobs app shows.
     pub schedule: bool,
+    pub windows_profiles: Option<Vec<crate::local_shells::WindowsProfile>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +93,8 @@ pub struct TerminalAppearance {
     pub palette: TerminalPalette,
     #[serde(skip_serializing_if = "is_default")]
     pub new_tab_position: NewTabPosition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<crate::local_shells::WindowsProfile>,
     pub font_size: u8,
     pub font_family: TerminalFont,
     pub cursor_style: CursorStyle,
@@ -156,6 +159,7 @@ impl Default for TerminalAppearance {
             theme: Theme::System,
             palette: TerminalPalette::default(),
             new_tab_position: NewTabPosition::default(),
+            default_profile: None,
             font_size: 13,
             font_family: TerminalFont::Automatic,
             cursor_style: CursorStyle::Block,
@@ -662,6 +666,9 @@ pub fn discover(session: &RemoteSession) -> Result<Applications> {
         HostOs::Windows => {
             return Ok(Applications {
                 docker: crate::docker::windows_available(session)?,
+                windows_profiles: Some(
+                    crate::local_shells::remote_windows_profiles(session).unwrap_or_default(),
+                ),
                 ..Default::default()
             });
         }
