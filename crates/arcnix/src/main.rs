@@ -911,6 +911,7 @@ impl Ui {
             schedule_ui::dismiss(s);
             firewall_ui::dismiss(s);
             port_forwarding_ui::dismiss(s);
+            process_details_ui::dismiss(s);
             if s.background {
                 s.dialog = None;
                 s.dialog_error.clear();
@@ -918,7 +919,6 @@ impl Ui {
             }
             backups_ui::dismiss(s);
             resource_ports_ui::dismiss(s);
-            process_details_ui::dismiss(s);
             #[cfg(any(windows, target_os = "linux"))]
             if s.dialog == Some(Dialog::BrowserForwardingRepair) {
                 web_browser::cancel_forwarding_review(s);

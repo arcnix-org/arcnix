@@ -83,11 +83,6 @@ def open_process(pid):
 
 
 SSH_DAEMONS = ('sshd', 'sshd-session', 'dropbear')
-# Children of the connection's daemon that serve the connection itself: the
-# SFTP server and terminal shells. Other children (commands Arcnix runs on the
-# connection) can still be ended.
-CONNECTION_PROGRAMS = ('sftp-server', 'sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh',
-                       'mksh', 'tcsh', 'csh', 'busybox')
 ZOMBIE = 'The process has already exited; it stays listed until its parent process collects it'
 
 
@@ -146,15 +141,39 @@ def connection_sshd():
     return None
 
 
-def same_connection(pid):
-    """Whether `pid` serves the SSH connection running this helper: the SFTP
-    server or a terminal shell, which are children of that connection's
-    daemon. Programs started from such a shell can still be ended."""
-    entry = parent_and_name(pid)
-    if entry is None or entry[1] not in CONNECTION_PROGRAMS:
+def account_uid():
+    """The account Arcnix signs in as, also when this runs through sudo."""
+    try:
+        return int(os.environ.get('SUDO_UID', os.getuid()))
+    except ValueError:
+        return os.getuid()
+
+
+def serves_ssh(pid):
+    """Whether `pid` serves an SSH session that ending it would cut off: the
+    SFTP server or a terminal of the connection running this helper, or a
+    terminal login of this account (Arcnix's terminals use their own
+    connections). Commands run without a terminal, and programs started from
+    a shell, can still be ended."""
+    try:
+        directory = os.open(PROC + '/' + str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
         return False
-    sshd = connection_sshd()
-    return sshd is not None and entry[0] == sshd
+    try:
+        fields = stat_fields(directory)
+        parent, terminal = int(fields[1]), int(fields[4])
+        name = text_at(directory, 'comm', 1024).rstrip('\n')
+        owner = os.fstat(directory).st_uid
+    except (OSError, ValueError, IndexError):
+        return False
+    finally:
+        os.close(directory)
+    if parent == connection_sshd() and (name == 'sftp-server' or terminal != 0):
+        return True
+    if terminal == 0 or owner != account_uid():
+        return False
+    daemon = parent_and_name(parent)
+    return daemon is not None and daemon[1] in SSH_DAEMONS
 
 
 def pidfd_supported():
@@ -169,11 +188,11 @@ def pidfd_supported():
 
 
 def protected(pid):
-    return pid == 1 or pid in session_chain() or same_connection(pid)
+    return pid == 1 or pid in session_chain() or serves_ssh(pid)
 
 
 def quote(word):
-    """One argument for a POSIX shell. Printable UTF-8 uses plain quoting;
+    """One argument for bash or zsh. Printable UTF-8 uses plain POSIX quoting;
     anything else uses $'...' escapes, so a copied line keeps the exact bytes."""
     try:
         text = word.decode('utf-8')
@@ -190,12 +209,9 @@ def quote(word):
             out.append('\\' + c)
         elif c.isprintable():
             out.append(c)
-        elif code < 0x100:
-            out.append('\\x%02x' % code)
-        elif code <= 0xFFFF:
-            out.append('\\u%04x' % code)
         else:
-            out.append('\\U%08x' % code)
+            # Each UTF-8 byte as \xHH: \u depends on the shell's locale.
+            out.extend('\\x%02x' % byte for byte in c.encode('utf-8'))
     return "$'" + ''.join(out) + "'"
 
 
@@ -248,9 +264,10 @@ def describe(pid):
         executable=executable,
         directory=folder if folder and folder.startswith('/') else None,
         command_line=line,
-        # Kernels before 4.2 cut the file at one page, mid-argument: a line
-        # without its final NUL is incomplete.
-        command_line_truncated=len(raw) >= 65536 or (bool(raw) and not raw.endswith(b'\0'))
+        # Kernels before 4.2 cut the file at one page, mid-argument: a page
+        # without its final NUL is incomplete. (A short line may lack it too,
+        # when a process rewrites its title.)
+        command_line_truncated=len(raw) >= 65536 or (len(raw) >= 4095 and not raw.endswith(b'\0'))
         or line.endswith('…'),
         protected=protected(pid),
         signals=pidfd_supported(),
@@ -270,7 +287,7 @@ def send(target):
     if boot_id() != target['boot_id']:
         raise ValueError('The server restarted; refresh the list')
     if protected(pid):
-        raise ValueError('The active connection and its parent processes cannot be ended')
+        raise ValueError('The system, the active connection and SSH sessions cannot be ended')
     pidfd = directory = None
     try:
         try:
@@ -284,11 +301,15 @@ def send(target):
         # An exited process that isn't reaped yet has lost its executable link:
         # report it as exited before comparing identities.
         if poller.poll(0):
+            # Exited. A zombie stays listed until its parent collects it.
+            try:
+                if stat_fields(directory)[0] == 'Z':
+                    raise ValueError(ZOMBIE)
+            except (OSError, IndexError):
+                pass
             raise ProcessLookupError(EXITED)
         try:
             fields = stat_fields(directory)
-            if fields[0] == 'Z':
-                raise ValueError(ZOMBIE)
             if int(fields[19]) != target['start_ticks']:
                 raise ValueError(CHANGED)
             uid, command, executable = identity(directory)

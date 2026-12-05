@@ -4286,7 +4286,7 @@ Nice 值	Nice
 结束进程	End process
 进程 {pid} 已结束	Process {pid} ended
 输入管理员密码以结束此进程。	Enter the administrator password to end this process.
-此进程运行着系统或当前连接，Arcnix 不会结束它。	This process runs the system or the current connection, so Arcnix won't end it.
+此进程运行着系统或服务于 SSH 会话，Arcnix 不会结束它。	This process runs the system or serves an SSH session, so Arcnix won't end it.
 结束进程需要服务器上的 Python 3.9 或更高版本。	Ending processes needs Python 3.9 or newer on the server.
 “结束进程”会请求进程退出（SIGTERM）并最多等待 3 秒。“强制结束”会立即停止进程（SIGKILL），可能丢失未保存的数据。服务管理器可能会再次启动它。	End process asks the process to exit (SIGTERM) and waits up to 3 seconds. Force end stops it at once (SIGKILL) and may lose unsaved data. A service manager may start it again.
 进程仍在运行。它可能需要更多时间退出，或忽略了此请求；“强制结束”可立即停止它。	The process is still running. It may need more time to shut down, or it ignores the request; Force end stops it now.
@@ -4297,7 +4297,7 @@ Nice 值	Nice
 读取详情后进程已发生变化，请刷新后重试	The process changed since its details were read; refresh and try again
 系统 init 进程不能被结束	The system init process cannot be ended
 服务器已重启，请刷新列表	The server restarted; refresh the list
-不能结束当前连接及其父进程	The active connection and its parent processes cannot be ended
+不能结束系统进程、当前连接和 SSH 会话	The system, the active connection and SSH sessions cannot be ended
 权限不足。结束其他用户的进程请使用“以管理员身份结束”。	Permission denied. Use End as administrator for processes of other users.
 结束进程需要服务器支持 Linux pidfd 并安装 Python 3.9 或更高版本	Ending processes requires Linux pidfd support and Python 3.9 or newer on the server
 进程详情响应无效	Invalid process details response

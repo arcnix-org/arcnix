@@ -8,6 +8,8 @@ use crate::*;
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
     pending: Option<u64>,
+    /// The pending read started before a process was ended.
+    stale: bool,
     snapshot: Option<Arc<[Process]>>,
     filter: String,
     filtered: Option<Arc<[usize]>>,
@@ -55,13 +57,19 @@ fn refresh(ui: &Ui) {
 
 /// Read the list again after the details dialog ended a process.
 pub(crate) fn refresh_after_signal(ui: &Ui) {
-    if ui
-        .state
-        .with(|s| monitor_ui::active(s) != Some(monitor_ui::Section::Processes))
-    {
-        // Not on the list now: reload it when Processes opens again.
-        ui.state.revise(|s| s.server_apps.processes.snapshot = None);
-    }
+    ui.state.revise(|s| {
+        let hidden = monitor_ui::active(s) != Some(monitor_ui::Section::Processes);
+        let view = &mut s.server_apps.processes;
+        if view.pending.is_some() {
+            // A list read before the signal may still show the process.
+            view.stale = true;
+        } else if hidden {
+            // Not on the list now: reload it when Processes opens again.
+            view.snapshot = None;
+            view.filtered = None;
+            view.error.clear();
+        }
+    });
     refresh_processes(ui);
     ui.ports_refresh_as_user();
 }
@@ -87,9 +95,16 @@ pub(crate) fn event(
     {
         return Some(result);
     }
-    ui.state.revise(|s| {
+    let again = ui.state.revise(|s| {
         let view = &mut s.server_apps.processes;
         view.pending = None;
+        if std::mem::take(&mut view.stale) {
+            // Read before a process was ended: read again, or when Processes opens.
+            view.snapshot = None;
+            view.filtered = None;
+            view.error.clear();
+            return true;
+        }
         match result {
             Ok(Reply::Processes(rows)) => {
                 view.snapshot = Some(rows.into());
@@ -98,7 +113,11 @@ pub(crate) fn event(
             Ok(_) => view.error = "Invalid process inventory response".into(),
             Err(error) => view.error = error,
         }
+        false
     });
+    if again {
+        refresh_processes(ui);
+    }
     None
 }
 

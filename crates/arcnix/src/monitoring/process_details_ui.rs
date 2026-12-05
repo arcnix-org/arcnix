@@ -67,12 +67,12 @@ fn idle(s: &State) -> bool {
 
 /// Why ending this process isn't offered, or `None` when it is.
 fn unavailable(details: &Details) -> Option<&'static str> {
-    if details.state == "Z" {
+    if details.state == "Z" && details.threads <= 1 {
         Some(
             "This process has already exited. It stays listed until its parent process collects it.",
         )
     } else if details.protected {
-        Some("This process runs the system or the current connection, so Arcnix won't end it.")
+        Some("This process runs the system or serves an SSH session, so Arcnix won't end it.")
     } else if !details.signals {
         Some("Ending processes needs Python 3.9 or newer on the server.")
     } else {
@@ -200,9 +200,13 @@ pub(crate) fn event(
         let Some((_, sent)) = view.signalling.take() else {
             return false;
         };
+        if !showing {
+            view.password.clear();
+        }
         match result {
             Ok(Reply::ProcessSignal(Outcome::Signalled(receipt))) if receipt.exited => {
                 let message = format!("Process {} ended", view.pid);
+                view.password.clear();
                 if showing {
                     s.dialog = None;
                     s.dialog_error.clear();
