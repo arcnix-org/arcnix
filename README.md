@@ -52,6 +52,8 @@ Edit a Markdown file on the server, save it and open the preview beside the sour
 
 Check network throughput, then open the Services tab to read Nginx logs.
 
+On Linux servers, the details button on a process in Processes shows its user, start time, full command line and working folder. From there you can end the process (SIGTERM), force end it (SIGKILL) or end it as administrator. Before signalling, Arcnix checks that the PID still belongs to the same process. This needs Python 3.9 or newer on the server.
+
 ![Arcnix Monitor switches from network interface statistics to the logs for nginx.service.](docs/media/server-monitoring.gif)
 
 ### Docker
