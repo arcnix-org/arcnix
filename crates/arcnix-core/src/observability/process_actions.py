@@ -134,23 +134,33 @@ def account_uid():
 
 
 def facts(pid):
-    """(parent, terminal, name, real uid, login) of `pid`, or None when it
-    can't be read. `login` is whether argv[0] starts with '-', as for the
-    login shell an SSH daemon starts for an interactive session."""
+    """(parent, terminal, name, real uid, interactive) of `pid`, or None when
+    it can't be read. `interactive` is whether it is a login shell (argv[0]
+    starting with '-', as an SSH daemon starts for a terminal session) or a
+    shell started with -i (Arcnix's terminals opened in a folder)."""
     try:
         directory = os.open(PROC + '/' + str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError:
         return None
     try:
         fields = stat_fields(directory)
-        uid = identity(directory)[0]
+        status = text_at(directory, 'status', 16384).splitlines()
+        uid = int(next(line.split()[1] for line in status if line.startswith('Uid:')))
         name = text_at(directory, 'comm', 1024).rstrip('\n')
-        login = read_at(directory, 'cmdline', 2).startswith(b'-')
-        return int(fields[1]), int(fields[4]), name, uid, login
-    except (OSError, ValueError, IndexError):
+        words = read_at(directory, 'cmdline', 4096).split(b'\0')
+        interactive = words[0].startswith(b'-') or b'-i' in words[1:]
+        return int(fields[1]), int(fields[4]), name, uid, interactive
+    except (OSError, ValueError, IndexError, StopIteration):
         return None
     finally:
         os.close(directory)
+
+
+def hidden_daemon(pid):
+    """Whether `pid`'s parent can't be read though it isn't init: a hidepid
+    mount hides a root-owned SSH daemon (Dropbear) from the account."""
+    entry = parent_and_name(pid)
+    return entry is not None and entry[0] > 1 and parent_and_name(entry[0]) is None
 
 
 def sftp_sessions(account):
@@ -178,6 +188,9 @@ def sftp_sessions(account):
                 found.update(chain)
                 break
             chain.append(ancestor)
+        else:
+            if chain and hidden_daemon(chain[-1]):
+                found.update(chain)
     return found
 
 
@@ -190,14 +203,13 @@ def serves_ssh(pid):
     known = facts(pid)
     if known is None:
         return False
-    parent, terminal, _, uid, login = known
+    parent, terminal, _, uid, interactive = known
     account = account_uid()
     if uid != account:
         return False
-    if terminal != 0 and login:
+    if terminal != 0 and interactive:
         daemon = parent_and_name(parent)
-        # Unreadable: a hidepid mount hides a root-owned daemon (Dropbear).
-        return daemon is None and parent > 1 or daemon is not None and daemon[1] in SSH_DAEMONS
+        return daemon is not None and daemon[1] in SSH_DAEMONS or hidden_daemon(pid)
     return pid in sftp_sessions(account)
 
 

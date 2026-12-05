@@ -117,12 +117,18 @@ pub(crate) fn event(
         if ui.state.with(ready) {
             refresh_processes(ui);
         } else {
-            // Read again when Processes opens or Refresh is pressed.
             ui.state.revise(|s| {
+                let hidden = monitor_ui::active(s) != Some(monitor_ui::Section::Processes);
                 let view = &mut s.server_apps.processes;
-                view.snapshot = None;
-                view.filtered = None;
-                view.error = "The list may be out of date; refresh it.".into();
+                if hidden {
+                    // Read again when Processes opens.
+                    view.snapshot = None;
+                    view.filtered = None;
+                    view.error.clear();
+                } else {
+                    // Shown but busy (a system task): keep the rows.
+                    view.notice = "The list may be out of date; refresh it.".into();
+                }
             });
         }
     }
