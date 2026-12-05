@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::ServerProfile;
 
 pub const URL_LIMIT: usize = 4096;
+pub const DATA_URL_LIMIT: usize = 16 * 1024 * 1024;
 pub const BOOKMARK_LIMIT: usize = 32;
 pub(crate) const BOOKMARK_TITLE_LIMIT: usize = 256;
 
@@ -33,6 +34,17 @@ pub fn parse_address(value: &str) -> Result<Url> {
         "Enter an HTTP or HTTPS address",
     );
     Ok(url)
+}
+
+/// Permit HTTP(S) attachments, page-created blobs on HTTP(S) origins, and bounded data URLs.
+pub fn downloadable_address(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix("blob:") {
+        parse_address(rest).is_ok()
+    } else if value.starts_with("data:") {
+        value.len() <= DATA_URL_LIMIT && !value.chars().any(char::is_control)
+    } else {
+        parse_address(value).is_ok()
+    }
 }
 
 /// An explicit scheme is binding. For bare addresses the browser can try HTTP
@@ -116,6 +128,27 @@ mod tests {
             "javascript:alert(1)",
         ] {
             assert!(address_candidates(invalid).is_err());
+        }
+        for allowed in [
+            "https://github.com/openjdk/jdk21u/releases/download/tag/jdk.tar.gz",
+            "http://192.168.4.64:8080/export.zip",
+            "blob:https://example.com/550e8400-e29b-41d4-a716-446655440000",
+            "blob:http://127.0.0.1:3000/id",
+            "data:text/csv;base64,aWQsbmFtZQo=",
+        ] {
+            assert!(downloadable_address(allowed), "{allowed}");
+        }
+        for denied in [
+            "",
+            "about:blank",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "blob:null/550e8400",
+            "blob:about:blank",
+            "https://user:secret@example.com/archive.zip",
+            "data:text/plain,bad\ncontrol",
+        ] {
+            assert!(!downloadable_address(denied), "{denied}");
         }
         Ok(())
     }

@@ -15,6 +15,7 @@ use wry::{
     WebViewExtUnix,
 };
 
+use crate::browser_downloads::{FinishedDownload, PendingDownloads};
 use crate::web_browser::{self, Command, Proxy, Viewport};
 use crate::*;
 
@@ -32,6 +33,14 @@ enum Event {
     Failed(String, gtk::glib::Error),
     Certificate,
     ResourceFailed(String),
+    DownloadStarted {
+        download: u64,
+        name: String,
+    },
+    DownloadFinished {
+        download: u64,
+        result: FinishedDownload,
+    },
     Focus,
 }
 
@@ -56,6 +65,8 @@ pub(crate) struct Host {
     rx: Receiver<(u64, Event)>,
     session: Option<(u16, String)>,
     context: Option<WebContext>,
+    downloads_registered: bool,
+    pending_downloads: PendingDownloads,
     pages: BTreeMap<u64, Page>,
     html: BTreeMap<u64, (u64, WebView)>,
     container: Option<gtk::Fixed>,
@@ -71,6 +82,8 @@ impl Host {
             rx,
             session: None,
             context: None,
+            downloads_registered: false,
+            pending_downloads: PendingDownloads::default(),
             pages: BTreeMap::new(),
             html: BTreeMap::new(),
             container: None,
@@ -92,7 +105,10 @@ impl Host {
         self.pages.clear();
         self.html.clear();
         self.context = None;
+        self.downloads_registered = false;
+        self.pending_downloads = PendingDownloads::default();
         self.session = None;
+        self.ui.state.revise(|s| s.web_browser.downloads.clear());
     }
     pub fn poll(&mut self, window: &NativeWindow) {
         if let Err(error) = self.update(window) {
@@ -159,12 +175,18 @@ impl Host {
         let Some(session) = session else {
             self.pages.clear();
             self.context = None;
+            self.downloads_registered = false;
+            self.pending_downloads = PendingDownloads::default();
             self.session = None;
+            self.ui.state.revise(|s| s.web_browser.downloads.clear());
             return Ok(());
         };
         if self.session.as_ref() != Some(&session) {
             self.pages.clear();
             self.context = None;
+            self.downloads_registered = false;
+            self.pending_downloads = PendingDownloads::default();
+            self.ui.state.revise(|s| s.web_browser.downloads.clear());
             let directory = self
                 .ui
                 .store
@@ -194,7 +216,16 @@ impl Host {
                     tx: self.tx.clone(),
                     wake: wake.clone(),
                 };
-                let web = page_view(container, self.context.as_mut().unwrap(), session.0, events)?;
+                let attach_downloads =
+                    (!self.downloads_registered).then(|| self.pending_downloads.clone());
+                let web = page_view(
+                    container,
+                    self.context.as_mut().unwrap(),
+                    session.0,
+                    events,
+                    attach_downloads,
+                )?;
+                self.downloads_registered = true;
                 self.pages.insert(
                     id,
                     Page {
@@ -237,6 +268,21 @@ impl Host {
         Ok(())
     }
     fn event(&mut self, id: u64, event: Event) {
+        match event {
+            Event::DownloadStarted { download, name } => {
+                self.ui
+                    .state
+                    .revise(|s| s.web_browser.download_started(download, None, name));
+                return;
+            }
+            Event::DownloadFinished { download, result } => {
+                self.ui
+                    .state
+                    .revise(|s| s.web_browser.download_finished(download, result));
+                return;
+            }
+            _ => {}
+        }
         if matches!(event, Event::Focus) {
             if let Some(page) = self.ui.state.with(|s| {
                 web_browser::visible_tabs(s)
@@ -254,7 +300,7 @@ impl Host {
             return;
         };
         self.ui.state.revise(|s| match event {
-            Event::Focus => {}
+            Event::Focus | Event::DownloadStarted { .. } | Event::DownloadFinished { .. } => {}
             Event::Location(url, back, forward) => {
                 s.web_browser.update_location(id, url, back, forward)
             }
@@ -302,9 +348,12 @@ impl Host {
             Event::Failed(url, error) => {
                 if error.matches(IOErrorEnum::Cancelled)
                     || error.matches(webkit2gtk::NetworkError::Cancelled)
+                    || error.matches(webkit2gtk::PolicyError::FrameLoadInterruptedByPolicyChange)
                 {
+                    page.attempt = None;
                     if let Some(tab) = s.web_browser.tab_mut(id) {
                         tab.loading = false;
+                        tab.http_fallback = None;
                     }
                     return;
                 }
@@ -412,8 +461,9 @@ fn page_view(
     context: &mut WebContext,
     port: u16,
     events: Events,
+    downloads: Option<PendingDownloads>,
 ) -> Result<WebView> {
-    let web = WebViewBuilder::new_with_web_context(context)
+    let mut builder = WebViewBuilder::new_with_web_context(context)
         .with_visible(false)
         .with_focused(false)
         .with_devtools(false)
@@ -425,9 +475,48 @@ fn page_view(
             url == "about:blank" || arcnix_core::browser::parse_address(&url).is_ok()
         })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_permission_handler(|_| wry::PermissionResponse::Deny)
-        .with_download_started_handler(|_, _| false)
-        .build_gtk(container)?;
+        .with_permission_handler(|_| wry::PermissionResponse::Deny);
+    // Wry attaches GTK download callbacks to the shared WebContext, so register once per session.
+    if let Some(pending) = downloads {
+        let started_events = events.clone();
+        let completed_events = events.clone();
+        let completed_pending = pending.clone();
+        builder = builder
+            .with_download_started_handler(move |url, path| {
+                if !arcnix_core::browser::downloadable_address(&url) {
+                    return false;
+                }
+                match pending.begin(url, path) {
+                    Ok((download, name)) => {
+                        started_events.send(Event::DownloadStarted { download, name });
+                        true
+                    }
+                    Err(name) => {
+                        started_events.send(Event::DownloadFinished {
+                            download: 0,
+                            result: FinishedDownload {
+                                name,
+                                path: std::path::PathBuf::new(),
+                                success: false,
+                            },
+                        });
+                        false
+                    }
+                }
+            })
+            .with_download_completed_handler(move |url, reported, success| {
+                let done_events = completed_events.clone();
+                completed_pending.complete(
+                    &url,
+                    reported.as_deref(),
+                    success,
+                    move |download, result| {
+                        done_events.send(Event::DownloadFinished { download, result });
+                    },
+                );
+            });
+    }
+    let web = builder.build_gtk(container)?;
     let native = web.webview();
     if let Some(settings) = WebViewExt::settings(&native) {
         settings.set_enable_webrtc(false);
@@ -512,6 +601,13 @@ mod tests {
     use super::*;
     #[test]
     fn certificates_and_cancellation_never_trigger_http_fallback() {
+        assert!(
+            gtk::glib::Error::new(
+                webkit2gtk::PolicyError::FrameLoadInterruptedByPolicyChange,
+                "Download policy"
+            )
+            .matches(webkit2gtk::PolicyError::FrameLoadInterruptedByPolicyChange)
+        );
         for kind in [
             TlsError::BadCertificate,
             TlsError::CertificateRequired,

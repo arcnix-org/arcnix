@@ -8,6 +8,7 @@ use arcnix_core::browser_proxy::Diagnosis;
 use arcnix_core::server_apps::DesktopApp;
 use zeroize::Zeroizing;
 
+use crate::browser_downloads::{self, FinishedDownload};
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{btn, close_action, icon_action, text_action};
 use crate::*;
@@ -23,6 +24,8 @@ pub(crate) struct Browser {
     pub viewports: BTreeMap<u32, Viewport>,
     pub commands: VecDeque<(u64, Command)>,
     pub reconnecting: bool,
+    pub downloads: Vec<ActiveDownload>,
+    pub last_download: Option<FinishedDownload>,
     next_id: u64,
     next_attempt: u64,
     draft: String,
@@ -33,6 +36,13 @@ pub(crate) struct Browser {
     forwarding_password: Zeroizing<String>,
     forwarding_pending: Option<(u64, u64, String)>,
     forwarding_applied: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct ActiveDownload {
+    pub id: u64,
+    pub tab: Option<u64>,
+    pub name: String,
 }
 
 #[derive(Clone)]
@@ -174,16 +184,26 @@ impl Browser {
     }
 
     pub fn update_location(&mut self, id: u64, url: String, back: bool, forward: bool) {
+        let valid = parse_address(&url).is_ok();
         if let Some(tab) = self.tab_mut(id) {
-            if !url.is_empty() {
+            if valid {
                 tab.url = url.clone();
             }
             tab.back = back;
             tab.forward = forward;
-            if !url.is_empty() && self.active == Some(id) && !self.draft_dirty {
+            if valid && self.active == Some(id) && !self.draft_dirty {
                 self.draft = url;
             }
         }
+    }
+
+    pub fn download_started(&mut self, id: u64, tab: Option<u64>, name: String) {
+        self.downloads.push(ActiveDownload { id, tab, name });
+    }
+
+    pub fn download_finished(&mut self, id: u64, finished: FinishedDownload) {
+        self.downloads.retain(|item| item.id != id);
+        self.last_download = Some(finished);
     }
 
     pub(crate) fn close_tab(&mut self, id: u64) {
@@ -193,6 +213,7 @@ impl Browser {
         self.tabs.remove(index);
         self.groups.remove(id);
         self.commands.retain(|(tab, _)| *tab != id);
+        self.downloads.retain(|item| item.tab != Some(id));
         if self.active != Some(id) {
             return;
         }
@@ -200,6 +221,7 @@ impl Browser {
             self.proxy.stop();
             self.proxy = Proxy::Idle;
             self.reconnecting = false;
+            self.downloads.clear();
             self.add_tab(None);
         } else {
             let next = self
@@ -1090,10 +1112,79 @@ pub(crate) fn window_page(ui: Ui, window: u32) -> impl Widget {
     ))
 }
 
+fn download_status_text(s: &State) -> String {
+    match s.web_browser.downloads.as_slice() {
+        [single] => format!("Downloading “{}”…", single.name),
+        [_, ..] => format!("Downloading {} files…", s.web_browser.downloads.len()),
+        [] => s
+            .web_browser
+            .last_download
+            .as_ref()
+            .map(FinishedDownload::message)
+            .unwrap_or_default(),
+    }
+}
+
+fn download_bar(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    row()
+        .class(state.map(|s| {
+            let failed = s.web_browser.downloads.is_empty()
+                && s.web_browser
+                    .last_download
+                    .as_ref()
+                    .is_some_and(|done| !done.success);
+            if failed {
+                "browser-download-bar failed"
+            } else {
+                "browser-download-bar"
+            }
+            .to_owned()
+        }))
+        .fill((
+            text()
+                .class("browser-download-text")
+                .content(i18n::bind(state.map(download_status_text))),
+            row().class("browser-download-actions").fill((
+                when(
+                    state.map(|s| {
+                        s.web_browser.downloads.is_empty()
+                            && s.web_browser
+                                .last_download
+                                .as_ref()
+                                .is_some_and(|done| done.success)
+                    }),
+                    move || {
+                        icon_action(browser_downloads::REVEAL_LABEL, Icon::Folder).on_press(
+                            move || {
+                                if let Some(done) =
+                                    state.with(|s| s.web_browser.last_download.clone())
+                                {
+                                    browser_downloads::reveal(&done);
+                                }
+                            },
+                        )
+                    },
+                ),
+                when(
+                    state.map(|s| {
+                        s.web_browser.downloads.is_empty() && s.web_browser.last_download.is_some()
+                    }),
+                    move || {
+                        close_action("Dismiss download notice")
+                            .class("icon-button")
+                            .on_press(move || state.revise(|s| s.web_browser.last_download = None))
+                    },
+                ),
+            )),
+        ))
+}
+
 fn live_content(ui: Ui) -> impl Widget {
     let state = ui.state;
     let error_ui = ui.clone();
     let resource_ui = ui.clone();
+    let download_ui = ui.clone();
     fragment((
         when(
             state.map(|s| {
@@ -1112,6 +1203,12 @@ fn live_content(ui: Ui) -> impl Widget {
         when(state.map(|s| s.web_browser.bookmarks_open), move || {
             bookmarks(ui.clone())
         }),
+        when(
+            state.map(|s| {
+                !s.web_browser.downloads.is_empty() || s.web_browser.last_download.is_some()
+            }),
+            move || download_bar(download_ui.clone()),
+        ),
         when(
             state.map(|s| {
                 error(s).is_empty()

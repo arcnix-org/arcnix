@@ -9,7 +9,7 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::browser::parse_address;
+use arcnix_core::browser::{downloadable_address, parse_address};
 use glory::wry::shell::NativeWindow;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
@@ -30,6 +30,7 @@ use wry::{
 };
 
 use crate::browser_cookies::{Cookie, Profile};
+use crate::browser_downloads::{FinishedDownload, PendingDownloads};
 use crate::web_browser::{self, BoxPx, Command, Proxy, Viewport};
 use crate::*;
 
@@ -197,6 +198,14 @@ enum BrowserEvent {
     Finished(u64, Option<&'static str>),
     ResourceFailed(String),
     Popup(String),
+    DownloadStarted {
+        download: u64,
+        name: String,
+    },
+    DownloadFinished {
+        download: u64,
+        result: FinishedDownload,
+    },
     Focus,
 }
 
@@ -294,6 +303,7 @@ impl Host {
         self.cancel_cookie_capture();
         self.last_capture = None;
         self.retiring = false;
+        self.ui.state.revise(|s| s.web_browser.downloads.clear());
     }
 
     pub fn close_requested(&mut self) -> bool {
@@ -405,6 +415,12 @@ impl Host {
                 }
                 continue;
             }
+            if let BrowserEvent::DownloadFinished { download, result } = event {
+                self.ui
+                    .state
+                    .revise(|s| s.web_browser.download_finished(download, result));
+                continue;
+            }
             if matches!(event, BrowserEvent::Finished(_, _)) {
                 self.last_capture = None;
             }
@@ -502,9 +518,13 @@ impl Host {
                     BrowserEvent::Popup(url) => {
                         browser.add_tab(Some(url));
                     }
+                    BrowserEvent::DownloadStarted { download, name } => {
+                        browser.download_started(download, Some(id), name);
+                    }
                     BrowserEvent::Focus
                     | BrowserEvent::IdentityReady
-                    | BrowserEvent::CookieCapture(..) => {}
+                    | BrowserEvent::CookieCapture(..)
+                    | BrowserEvent::DownloadFinished { .. } => {}
                 }
                 false
             });
@@ -922,6 +942,10 @@ fn child(
         .to_owned();
     std::fs::create_dir_all(&directory).context("Unable to create the browser profile")?;
     let title_events = events.clone();
+    let started_events = events.clone();
+    let completed_events = events.clone();
+    let pending = PendingDownloads::default();
+    let completed_pending = pending.clone();
     let mut builder = WebViewBuilder::new_with_web_context(context)
         .with_visible(false)
         .with_focused(false)
@@ -938,7 +962,39 @@ fn child(
         ))
         .with_navigation_handler(|url| url == "about:blank" || parse_address(&url).is_ok())
         .with_permission_handler(|_| PermissionResponse::Deny)
-        .with_download_started_handler(|_, _| false)
+        .with_download_started_handler(move |url, path| {
+            if !downloadable_address(&url) {
+                return false;
+            }
+            match pending.begin(url, path) {
+                Ok((download, name)) => {
+                    started_events.send(BrowserEvent::DownloadStarted { download, name });
+                    true
+                }
+                Err(name) => {
+                    started_events.send(BrowserEvent::DownloadFinished {
+                        download: 0,
+                        result: FinishedDownload {
+                            name,
+                            path: PathBuf::new(),
+                            success: false,
+                        },
+                    });
+                    false
+                }
+            }
+        })
+        .with_download_completed_handler(move |url, reported, success| {
+            let done_events = completed_events.clone();
+            completed_pending.complete(
+                &url,
+                reported.as_deref(),
+                success,
+                move |download, result| {
+                    done_events.send(BrowserEvent::DownloadFinished { download, result });
+                },
+            );
+        })
         .with_document_title_changed_handler(move |title| {
             title_events.send(BrowserEvent::Title(title))
         });
@@ -1168,9 +1224,14 @@ fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
                     {
                         let _ = finished.title(view);
                     }
+                    // Navigations converted into downloads or stopped by the page report
+                    // CONNECTION_ABORTED rather than a network or tunnel failure.
                     let error = if success.as_bool()
-                        || status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
-                    {
+                        || matches!(
+                            status,
+                            COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                                | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+                        ) {
                         None
                     } else {
                         Some(web_error(status))

@@ -376,6 +376,13 @@ mod tests {
                 "请输入 1 到 65535 的端口号：server_port",
                 "Enter a port from 1 to 65535: server_port",
             ),
+            (
+                "正在下载“OpenJDK21U.tar.gz”…",
+                "Downloading “OpenJDK21U.tar.gz”…",
+            ),
+            ("正在下载 3 个文件…", "Downloading 3 files…"),
+            ("打开下载文件夹", "Open download folder"),
+            ("关闭下载提示", "Dismiss download notice"),
         ] {
             assert_eq!(translate_for(en, Language::SimplifiedChinese), zh);
             assert_eq!(translate_for(zh, Language::English), en);
