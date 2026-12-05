@@ -786,6 +786,7 @@ pub(crate) fn disconnected(ui: &Ui) {
     ui.send(Action::Terminal(TerminalAction::Detach));
 }
 pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
+    let mut notice = None;
     let forgot_shell = ui.state.revise(|s| {
         let id = match &event {
             TerminalEvent::Started { id }
@@ -824,18 +825,13 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
             TerminalEvent::Notice {
                 message, forget, ..
             } => {
-                let text = format!(
-                    "\x1b[33m{} {}\x1b[0m\r\n",
+                // Shown in the notice bar, not as terminal text: the shell's
+                // first screen (ConPTY clears it on Windows) would erase it.
+                notice = Some(format!(
+                    "{} {}",
                     i18n::translate(&message),
                     i18n::translate("Started the default shell instead.")
-                );
-                session.sequence += 1;
-                // Not terminal output, so it is left out of flow control.
-                session.packets.push_back(Packet {
-                    id: session.sequence,
-                    data: STANDARD.encode(text.as_bytes()),
-                    bytes: 0,
-                });
+                ));
                 // A shell whose file is gone is forgotten, so new tabs and the
                 // next restore start the default shell without this notice.
                 if forget {
@@ -847,6 +843,9 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
         }
         false
     });
+    if let Some(notice) = notice {
+        ui.error(notice);
+    }
     if forgot_shell {
         ui.remember_desktop_layout();
     }

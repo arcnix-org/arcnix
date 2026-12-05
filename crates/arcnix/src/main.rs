@@ -669,7 +669,10 @@ impl Ui {
             s.local_desktop = Some(target.clone());
             let shell = shell.filter(|_| target == local_desktop::Target::Native);
             if s.connected || s.connecting {
-                s.pending_local_shell = shell;
+                // Entering again without a shell keeps one still waiting to open.
+                if shell.is_some() {
+                    s.pending_local_shell = shell;
+                }
                 return false;
             }
             s.local_terminal_supported = terminal_supported;

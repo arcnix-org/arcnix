@@ -152,19 +152,29 @@ fn unix_candidates(
     shells
 }
 
-/// One entry per file, keeping the first (the login shell, if usable).
+/// One entry per file, in the place of the first (the login shell, if
+/// usable). When several entries name one file, as `/bin/sh` and `/bin/bash`
+/// do where `sh` links to bash, the entry named like the file itself is kept,
+/// so the list says `bash` and starts it as bash.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn unique(candidates: Vec<Shell>, identity: impl Fn(&Path) -> Option<PathBuf>) -> Vec<Shell> {
-    let mut seen = Vec::new();
-    let mut shells: Vec<Shell> = candidates
-        .into_iter()
-        .filter(|shell| {
-            let same = identity(&shell.program).unwrap_or_else(|| shell.program.clone());
-            let new = !seen.contains(&same);
-            seen.push(same);
-            new
-        })
-        .collect();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut shells: Vec<Shell> = Vec::new();
+    for shell in candidates {
+        let same = identity(&shell.program).unwrap_or_else(|| shell.program.clone());
+        let named_like = |entry: &Shell| same.file_name() == entry.program.file_name();
+        match seen.iter().position(|path| *path == same) {
+            None => {
+                seen.push(same);
+                shells.push(shell);
+            }
+            Some(index) if !named_like(&shells[index]) && named_like(&shell) => {
+                let default = shells[index].default;
+                shells[index] = Shell { default, ..shell };
+            }
+            Some(_) => {}
+        }
+    }
     if !shells.iter().any(|shell| shell.default)
         && let Some(first) = shells.first_mut()
     {
@@ -350,6 +360,22 @@ mod tests {
         assert!(shells[1..].iter().all(|shell| !shell.default));
         assert_eq!(shells[0].name, "zsh");
         assert_eq!(shells[0].args, ["-l"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_lists_a_linked_shell_under_its_real_name() {
+        // Fedora: /bin/sh links to bash and is listed first.
+        let shells = unique(
+            unix_candidates(None, "/bin/sh\n/bin/bash\n/bin/zsh\n", |_| true),
+            |path| match path.to_str() {
+                Some("/bin/sh" | "/bin/bash") => Some(PathBuf::from("/usr/bin/bash")),
+                _ => Some(path.to_path_buf()),
+            },
+        );
+        assert_eq!(ids(&shells), ["/bin/bash", "/bin/zsh"]);
+        assert_eq!(shells[0].name, "bash");
+        assert!(shells[0].default);
     }
 
     #[cfg(unix)]
