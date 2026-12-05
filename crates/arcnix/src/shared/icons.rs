@@ -96,7 +96,7 @@ icons! {
     Caddy => "caddy", "caddy";
     Firewall => "firewall", "firewall";
     Schedule => "schedule", "schedule";
-    PortForwarding => "port-forwarding", "port-forwarding";
+    PortForwarding => "port-forwarding";
     Disks => "disks", "disks";
     Monitor => "monitor", "monitor";
     AppCenter => "app-center", "center";

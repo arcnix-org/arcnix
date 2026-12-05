@@ -47,7 +47,7 @@ def main():
             select('Password login')
             expect(page.locator('.connection-controls button')).to_have_count(0)
             cards = page.locator('.workspace-entries .workspace-entry')
-            expect(cards).to_have_count(2)
+            expect(cards).to_have_count(3)
             for prop in ('background-color', 'border-color', 'box-shadow'):
                 expect(cards.first).to_have_css(prop, cards.last.evaluate(
                     '(el, prop) => getComputedStyle(el).getPropertyValue(prop)', prop))

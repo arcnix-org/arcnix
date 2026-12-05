@@ -1469,10 +1469,10 @@ impl Ui {
             s.queue_rules.clear();
             s.workbench.reset_open_windows();
             s.workbench.fullscreen = false;
-            s.workspace_page = if s.workbench.active == server_desktop::Tab::TransferFiles {
-                WorkspacePage::TransferFiles
-            } else {
-                WorkspacePage::Desktop
+            s.workspace_page = match s.workbench.active {
+                server_desktop::Tab::TransferFiles => WorkspacePage::TransferFiles,
+                server_desktop::Tab::PortForwarding => WorkspacePage::PortForwarding,
+                _ => WorkspacePage::Desktop,
             };
         });
         self.send(Action::Disconnect);

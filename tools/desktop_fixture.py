@@ -215,7 +215,11 @@ class Desktop:
                 button.click()
         else:
             tabs.get_by_role('button', name='Home', exact=True).click()
-            self.page.locator('.overview-connect' if label == 'Desktop' else '.overview-transfer').click()
+            selector = {
+                'Desktop': '.overview-connect',
+                'Port forwarding': '.overview-port-forwarding',
+            }.get(label, '.overview-transfer')
+            self.page.locator(selector).click()
     def application(self, label):
         self.workspace('Desktop')
         launcher = self.page.locator('.desktop-dock').get_by_role('button', name=label, exact=True)

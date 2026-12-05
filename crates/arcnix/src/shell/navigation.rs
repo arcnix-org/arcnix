@@ -381,7 +381,7 @@ fn server_landing(ui: Ui) -> impl Widget {
                                 if s.connecting {
                                     "正在建立安全连接…"
                                 } else {
-                                    "选择桌面管理服务器，或打开独立的文件传输工作区。"
+                                    "选择服务器桌面，或打开独立的文件传输与端口映射工作区。"
                                 }
                                 .to_owned()
                             }))),
@@ -400,6 +400,7 @@ fn server_landing(ui: Ui) -> impl Widget {
                         row().class("workspace-entries").fill((
                             server_desktop::entry(ui.clone(), server_desktop::Tab::Desktop),
                             server_desktop::entry(ui.clone(), server_desktop::Tab::TransferFiles),
+                            server_desktop::entry(ui.clone(), server_desktop::Tab::PortForwarding),
                         )),
                         text()
                             .class("overview-footnote subtle")
@@ -690,6 +691,16 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                                         workspace::activity(ui.clone()),
                                     ))
                                 }
+                            },
+                        ),
+                        when(
+                            state.map(|s| {
+                                workspace_visible(s)
+                                    && s.workbench.active == server_desktop::Tab::PortForwarding
+                            }),
+                            {
+                                let ui = ui.clone();
+                                move || port_forwarding_ui::page(ui.clone())
                             },
                         ),
                         when(state.map(|s| !s.local_wsl_selected()), move || {
