@@ -67,6 +67,7 @@ fn terminal_remains_responsive_during_sftp_and_rejects_old_epochs() -> anyhow::R
             id: 9,
             columns: 80,
             rows: 24,
+            shell: None,
         }),
     )?;
     let mut output = String::new();
@@ -238,6 +239,7 @@ fn terminal_here_preserves_other_sessions_and_literal_working_directories() -> a
             id: 11,
             columns: 80,
             rows: 24,
+            shell: None,
         }),
     )?;
     wait_for(11, "Arcnix terminal fixture", &mut send)?;
@@ -256,6 +258,7 @@ fn terminal_here_preserves_other_sessions_and_literal_working_directories() -> a
             columns: 80,
             rows: 24,
             directory: directory.clone(),
+            shell: None,
         }),
     )?;
     send(

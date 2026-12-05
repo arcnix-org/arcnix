@@ -35,6 +35,7 @@ impl Sessions {
                 self.ids.remove(&token);
                 json!({"token":token,"error":message})
             }
+            Event::Notice { .. } => return,
         };
         self.events.push(payload);
     }
@@ -102,6 +103,7 @@ pub(crate) fn request(ui: &Ui, msg: Value) {
                 columns: cols.clamp(2, 500),
                 rows: rows.clamp(1, 300),
                 directory: s.code.root.clone(),
+                shell: None,
             });
         }
         let id = *sessions.ids.get(&token)?;

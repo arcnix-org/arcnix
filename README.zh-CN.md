@@ -20,6 +20,10 @@ Intel Mac 用户可从通过的 [CI 运行记录](https://github.com/arcnix-org/
 
 Windows 终端优先使用系统自带的 Windows PowerShell，也支持安装在标准位置或加入 PATH 的 PowerShell 7。如果两者都找不到，文件管理和监控仍可使用。监控直接从 Windows 获取 CPU、内存和磁盘使用情况。
 
+要直接打开本机 Shell，在服务器列表的「⋯」菜单中选择「新建本机终端」，再选择一个 Shell。Windows 会列出已安装的 Windows PowerShell、PowerShell 7、命令提示符和 Git Bash。macOS 和 Linux 会列出登录 Shell 以及 `/etc/shells` 中可执行的 Shell。终端在读写模式的本机桌面中打开。
+
+在 Windows 本机桌面和 Windows SSH 服务器上，可通过「终端 → 设置 → 默认配置文件」选择新标签页使用的 Shell。列表由实际运行终端的机器检测。「系统默认」沿用本机默认 Shell 或服务器的 SSH 登录 Shell。已打开或恢复的标签页保留各自的 Shell。
+
 在本机桌面的「文件」中双击 DOCX、XLSX 或 PPTX，或从启动器打开「Office」。支持缩放、切换工作表和幻灯片。在本机「读写模式」中，DOCX 默认进入编辑器，可修改正文、设置段落样式、加粗或斜体，也可以撤销和重做。「保存」会显示当前文件路径，确认后写回。也可选择「另存 DOCX」保存副本。单个文件上限为 32 MiB，复杂版式按 Syntra 的导入能力显示。
 
 在支持 SFTP 的 SSH 桌面中，双击远端 DOCX、XLSX 或 PPTX 即可打开本地缓存副本。每个服务器配置使用独立的缓存目录。编辑 Word 后选择「保存到服务器」，阿牛桌面会先保存本地副本，再核对远端内容和文件属性，确认版本一致才上传替换。遇到冲突或上传失败时，Office 会显示缓存路径。重启后可从 Office 的「待上传文件」找回副本并重试，即使远端原件已经删除。也可以选择「打开服务器版本」，同时保留本地副本。Excel 和 PowerPoint 文件支持阅读。

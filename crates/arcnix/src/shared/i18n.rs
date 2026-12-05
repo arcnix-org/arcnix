@@ -377,6 +377,26 @@ mod tests {
         }
     }
     #[test]
+    fn local_terminal_texts_translate_both_directions() {
+        for (zh, en) in [
+            ("本机终端", "Local terminal"),
+            ("新建本机终端", "New local terminal"),
+            ("新建标签页使用", "New tab with"),
+            ("命令提示符", "Command Prompt"),
+            (
+                "这台电脑上已找不到 Shell pwsh。",
+                "The shell pwsh is no longer available on this computer.",
+            ),
+            (
+                "已改为启动默认 Shell。",
+                "Started the default shell instead.",
+            ),
+        ] {
+            assert_eq!(translate_for(en, Language::SimplifiedChinese), zh);
+            assert_eq!(translate_for(zh, Language::English), en);
+        }
+    }
+    #[test]
     fn recovery_access_and_unconfirmed_request_labels_translate_both_directions() {
         for (zh, en) in [
             ("异机恢复…", "Recover on another server…"),
