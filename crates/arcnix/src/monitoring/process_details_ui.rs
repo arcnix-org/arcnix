@@ -67,7 +67,11 @@ fn idle(s: &State) -> bool {
 
 /// Why ending this process isn't offered, or `None` when it is.
 fn unavailable(details: &Details) -> Option<&'static str> {
-    if details.protected {
+    if details.state == "Z" {
+        Some(
+            "This process has already exited. It stays listed until its parent process collects it.",
+        )
+    } else if details.protected {
         Some("This process runs the system or the current connection, so Arcnix won't end it.")
     } else if !details.signals {
         Some("Ending processes needs Python 3.9 or newer on the server.")
@@ -140,7 +144,8 @@ fn signal(ui: &Ui, signal: Signal) {
         let request = (
             Box::new(view.details.as_deref()?.target(signal)),
             view.administrator,
-            std::mem::take(&mut view.password),
+            // Kept until the dialog closes, so Force end can follow End.
+            view.password.clone(),
             view.cancel.clone(),
         );
         view.outcome.clear();
@@ -233,7 +238,14 @@ pub(crate) fn event(
                     s.server_apps.processes.error = message;
                 }
             }
-            Ok(_) => view.error = "Invalid process signal response".into(),
+            Ok(_) => {
+                let message = "Invalid process signal response".to_owned();
+                if showing {
+                    view.error = message;
+                } else {
+                    s.server_apps.processes.error = message;
+                }
+            }
             Err(error) => {
                 if showing {
                     s.dialog_error = error;

@@ -82,7 +82,13 @@ def open_process(pid):
         raise ProcessLookupError(EXITED)
 
 
-SSHD = ('sshd', 'sshd-session')
+SSH_DAEMONS = ('sshd', 'sshd-session', 'dropbear')
+# Children of the connection's daemon that serve the connection itself: the
+# SFTP server and terminal shells. Other children (commands Arcnix runs on the
+# connection) can still be ended.
+CONNECTION_PROGRAMS = ('sftp-server', 'sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh',
+                       'mksh', 'tcsh', 'csh', 'busybox')
+ZOMBIE = 'The process has already exited; it stays listed until its parent process collects it'
 
 
 def parent_and_name(pid):
@@ -125,22 +131,30 @@ def session_chain():
 
 
 def connection_sshd():
-    """The sshd process of the connection running this helper: the nearest
-    sshd ancestor whose own parent is an sshd too (the listening sshd's isn't)."""
+    """The SSH daemon process of the connection running this helper: its
+    nearest sshd or dropbear ancestor (the listening daemon is further up)."""
     mine = ancestry(os.getpid())
-    for (pid, name), (_, parent) in zip(mine, mine[1:]):
-        if name in SSHD and parent in SSHD:
+    for pid, name in mine:
+        if name in SSH_DAEMONS:
             return pid
+    # The walk stopped at a process it can't read (a hidepid mount hides the
+    # root-owned connection process): that process serves the connection.
+    if mine:
+        entry = parent_and_name(mine[-1][0])
+        if entry is not None and entry[0] > 1:
+            return entry[0]
     return None
 
 
 def same_connection(pid):
     """Whether `pid` serves the SSH connection running this helper: the SFTP
-    server or a terminal shell, which are children of that connection's sshd.
-    Programs started from such a shell can still be ended."""
+    server or a terminal shell, which are children of that connection's
+    daemon. Programs started from such a shell can still be ended."""
     entry = parent_and_name(pid)
+    if entry is None or entry[1] not in CONNECTION_PROGRAMS:
+        return False
     sshd = connection_sshd()
-    return entry is not None and sshd is not None and entry[0] == sshd
+    return sshd is not None and entry[0] == sshd
 
 
 def pidfd_supported():
@@ -156,6 +170,33 @@ def pidfd_supported():
 
 def protected(pid):
     return pid == 1 or pid in session_chain() or same_connection(pid)
+
+
+def quote(word):
+    """One argument for a POSIX shell. Printable UTF-8 uses plain quoting;
+    anything else uses $'...' escapes, so a copied line keeps the exact bytes."""
+    try:
+        text = word.decode('utf-8')
+        if text.isprintable():
+            return shlex.quote(text)
+    except UnicodeDecodeError:
+        pass
+    out = []
+    for c in word.decode('utf-8', 'surrogateescape'):
+        code = ord(c)
+        if 0xDC80 <= code <= 0xDCFF:
+            out.append('\\x%02x' % (code - 0xDC00))
+        elif c in '\\\'':
+            out.append('\\' + c)
+        elif c.isprintable():
+            out.append(c)
+        elif code < 0x100:
+            out.append('\\x%02x' % code)
+        elif code <= 0xFFFF:
+            out.append('\\u%04x' % code)
+        else:
+            out.append('\\U%08x' % code)
+    return "$'" + ''.join(out) + "'"
 
 
 def describe(pid):
@@ -179,9 +220,9 @@ def describe(pid):
             raw = read_at(directory, 'cmdline', 65536)
         except OSError:
             pass
-        words = [word.decode('utf-8', 'backslashreplace') for word in raw.rstrip(b'\0').split(b'\0') if raw]
+        words = raw.rstrip(b'\0').split(b'\0') if raw else []
         # Quoted like a shell would need it, so a copied line keeps its arguments.
-        line = visible(' '.join(shlex.quote(word) for word in words), COMMAND_LINE_LIMIT)
+        line = visible(' '.join(quote(word) for word in words), COMMAND_LINE_LIMIT)
         start_ticks = int(fields[19])
         started = boot_time() + start_ticks // os.sysconf('SC_CLK_TCK')
         # Re-read the start time: the PID must still name the same process.
@@ -207,7 +248,10 @@ def describe(pid):
         executable=executable,
         directory=folder if folder and folder.startswith('/') else None,
         command_line=line,
-        command_line_truncated=len(raw) >= 65536 or line.endswith('…'),
+        # Kernels before 4.2 cut the file at one page, mid-argument: a line
+        # without its final NUL is incomplete.
+        command_line_truncated=len(raw) >= 65536 or (bool(raw) and not raw.endswith(b'\0'))
+        or line.endswith('…'),
         protected=protected(pid),
         signals=pidfd_supported(),
     )
@@ -242,7 +286,10 @@ def send(target):
         if poller.poll(0):
             raise ProcessLookupError(EXITED)
         try:
-            if int(stat_fields(directory)[19]) != target['start_ticks']:
+            fields = stat_fields(directory)
+            if fields[0] == 'Z':
+                raise ValueError(ZOMBIE)
+            if int(fields[19]) != target['start_ticks']:
                 raise ValueError(CHANGED)
             uid, command, executable = identity(directory)
             # The details may have been read without permission to see the
@@ -250,6 +297,9 @@ def send(target):
             # executable only when the details showed one.
             if (uid, command) != (target['uid'], target['command']) or (
                     target['executable'] is not None and executable != target['executable']):
+                # It may have exited just now, losing its executable link.
+                if poller.poll(0):
+                    raise ProcessLookupError(EXITED)
                 raise ValueError(CHANGED)
         except FileNotFoundError:
             raise ProcessLookupError(EXITED)

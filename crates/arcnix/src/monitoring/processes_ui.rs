@@ -55,6 +55,13 @@ fn refresh(ui: &Ui) {
 
 /// Read the list again after the details dialog ended a process.
 pub(crate) fn refresh_after_signal(ui: &Ui) {
+    if ui
+        .state
+        .with(|s| monitor_ui::active(s) != Some(monitor_ui::Section::Processes))
+    {
+        // Not on the list now: reload it when Processes opens again.
+        ui.state.revise(|s| s.server_apps.processes.snapshot = None);
+    }
     refresh_processes(ui);
     ui.ports_refresh_as_user();
 }

@@ -4295,3 +4295,5 @@ Nice 值	Nice
 进程操作已取消	Process action cancelled
 进程操作的响应超出限制	Process action response exceeded its limit
 进程操作失败（退出码 {}）	Process action failed (exit {})
+此进程已退出，在父进程回收它之前仍会显示在列表中。	This process has already exited. It stays listed until its parent process collects it.
+进程已退出；在父进程回收它之前仍会显示在列表中	The process has already exited; it stays listed until its parent process collects it
