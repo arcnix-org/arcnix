@@ -83,6 +83,8 @@ def open_process(pid):
 
 
 SSH_DAEMONS = ('sshd', 'sshd-session', 'dropbear')
+SHELLS = ('sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'mksh', 'oksh', 'yash', 'tcsh', 'csh',
+          'nu', 'xonsh', 'elvish', 'pwsh')
 ZOMBIE = 'The process has already exited; it stays listed until its parent process collects it'
 
 
@@ -147,8 +149,10 @@ def facts(pid):
         status = text_at(directory, 'status', 16384).splitlines()
         uid = int(next(line.split()[1] for line in status if line.startswith('Uid:')))
         name = text_at(directory, 'comm', 1024).rstrip('\n')
-        words = read_at(directory, 'cmdline', 4096).split(b'\0')
-        interactive = words[0].startswith(b'-') or b'-i' in words[1:]
+        words = read_at(directory, 'cmdline', 4096).rstrip(b'\0').split(b'\0')
+        # Exactly `<shell> -i`, as Arcnix runs it: other programs' -i flags
+        # (`ssh -t host grep -i …`) don't count.
+        interactive = words[0].startswith(b'-') or (name in SHELLS and words[1:] == [b'-i'])
         return int(fields[1]), int(fields[4]), name, uid, interactive
     except (OSError, ValueError, IndexError, StopIteration):
         return None

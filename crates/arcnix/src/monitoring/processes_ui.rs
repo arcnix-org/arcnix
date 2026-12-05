@@ -127,7 +127,12 @@ pub(crate) fn event(
                     view.error.clear();
                 } else {
                     // Shown but busy (a system task): keep the rows.
-                    view.notice = "The list may be out of date; refresh it.".into();
+                    let stale = i18n::translate("The list may be out of date; refresh it.");
+                    view.notice = if view.notice.is_empty() {
+                        stale
+                    } else {
+                        format!("{} {stale}", i18n::translate(&view.notice))
+                    };
                 }
             });
         }
