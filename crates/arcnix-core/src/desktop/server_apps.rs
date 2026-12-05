@@ -454,6 +454,10 @@ pub struct TerminalTab {
     pub id: String,
     pub name: Option<String>,
     pub directory: Option<String>,
+    /// An installed shell on this computer (local desktops only). Written only
+    /// when chosen, so layouts without one stay readable by older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
 }
 impl TerminalLayout {
     fn is_empty(&self) -> bool {
@@ -476,6 +480,9 @@ impl TerminalLayout {
             }
             if let Some(directory) = &tab.directory {
                 crate::terminal::validate_directory(directory)?;
+            }
+            if let Some(shell) = &tab.shell {
+                crate::local_shells::validate_id(shell)?;
             }
         }
         ensure!(

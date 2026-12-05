@@ -616,6 +616,7 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
     }
     if kind <= 1 {
         ui.terminal_enter();
+        ui.open_pending_local_shell();
     }
     if save_local_geometry {
         ui.remember_desktop_layout();

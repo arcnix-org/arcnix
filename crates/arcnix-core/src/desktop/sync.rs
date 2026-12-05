@@ -655,6 +655,7 @@ mod tests {
                     "/{}",
                     "\"".repeat(crate::terminal::DIRECTORY_LIMIT - 1)
                 )),
+                shell: Some("\"".repeat(crate::local_shells::ID_LIMIT)),
             })
             .collect();
         prefs.appearance.order = (0..MAX_ICONS)

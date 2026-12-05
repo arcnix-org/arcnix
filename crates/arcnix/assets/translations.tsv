@@ -4255,3 +4255,12 @@ systemd 无法启动定时器，因此没有保留任何内容：{}	systemd coul
 正在下载 {count} 个文件…	Downloading {count} files…
 打开下载文件夹	Open download folder
 关闭下载提示	Dismiss download notice
+本机终端	Local terminal
+新建本机终端	New local terminal
+选择要在这台电脑上运行的 Shell。终端会在读写模式的本机桌面中打开，在该桌面中“文件”也可以修改你的文件。	Choose a shell to run on this computer. It opens in the read-write local desktop, where Files can also change your files.
+这台电脑上没有找到可用的 Shell。	No shells were found on this computer.
+可用的 Shell	Shells
+新建标签页使用	New tab with
+已改为启动默认 Shell。	Started the default shell instead.
+这台电脑上已找不到 Shell {id}。	The shell {id} is no longer available on this computer.
+命令提示符	Command Prompt

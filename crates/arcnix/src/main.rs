@@ -127,6 +127,7 @@ enum Dialog {
     },
     Server,
     LocalDemo,
+    LocalTerminal,
     Group {
         id: Option<String>,
     },
@@ -263,6 +264,8 @@ define_state! {
         selected: Option<String> = None,
         local_desktop: Option<local_desktop::Target> = None,
         local_terminal_supported: bool = false,
+        // A shell to open once the read-write local desktop has loaded.
+        pending_local_shell: Option<String> = None,
         #[cfg(windows)]
         wsl: wsl_workspace::Workspace = Default::default(),
         dialog: Option<Dialog> = None,
@@ -381,6 +384,8 @@ define_state! {
         settings_section: navigation::SettingsSection = Default::default(),
         office_syncs: std::collections::BTreeMap<(String, String), office_sync::Entry> = Default::default(),
         unread_notifications: usize = 0,
+        // Shells found on this computer, read when a local terminal is offered.
+        local_shells: Vec<arcnix_core::local_shells::Shell> = Vec::new(),
         scripts: scripts_ui::ScriptsState = Default::default(),
         task_records: task_records_ui::RecordState = Default::default(),
         record_storage: record_maintenance_ui::StorageState = Default::default(),
@@ -627,6 +632,10 @@ impl Ui {
             }
         };
         let terminal_supported = terminals::check_local_terminal(&target).is_ok();
+        if terminal_supported {
+            let shells = arcnix_core::local_shells::discover();
+            self.state.revise(|s| s.local_shells = shells);
+        }
         let session_scope = if target.read_only() {
             format!("{scope}-readonly")
         } else {
@@ -662,6 +671,40 @@ impl Ui {
             self.send(Action::LocalDesktop(target, prefs));
         } else {
             self.desktop_enter();
+        }
+    }
+
+    /// Open the read-write local desktop with a Terminal tab running `shell`.
+    fn open_local_terminal(&self, shell: String) {
+        if self.state.with(|s| s.system_task_running) {
+            return;
+        }
+        self.enter_local_desktop(local_desktop::Target::Native);
+        self.state.revise(|s| {
+            if s.local_desktop == Some(local_desktop::Target::Native) {
+                s.pending_local_shell = Some(shell);
+            }
+        });
+        self.open_pending_local_shell();
+    }
+
+    /// Open the requested local shell once the desktop and its saved layout
+    /// have loaded, so the new tab joins the saved tabs instead of replacing them.
+    pub(crate) fn open_pending_local_shell(&self) {
+        let shell = self.state.revise(|s| {
+            if s.connected
+                && s.local_desktop == Some(local_desktop::Target::Native)
+                && s.server_apps.discover_pending.is_none()
+                && s.server_apps.preferences_pending.is_none()
+                && (s.server_apps.preferences_loaded || !s.server_apps.preferences_error.is_empty())
+            {
+                s.pending_local_shell.take()
+            } else {
+                None
+            }
+        });
+        if let Some(shell) = shell {
+            self.terminal_open_shell(shell);
         }
     }
 
@@ -1098,7 +1141,7 @@ impl Ui {
             }
             Update::LocalDesktop(result)=>match result {
                 Ok(home)=>{state.revise(|s| {s.connected=true;s.connecting=false;s.sftp_available=true;s.remote_path=home;});events.server_apps_connected();events.desktop_enter();}
-                Err(message)=>{state.revise(|s|{s.connecting=false;s.notice=message;});}
+                Err(message)=>{state.revise(|s|{s.connecting=false;s.notice=message;s.pending_local_shell=None;});}
             },
             Update::Connected(sftp,address)=>{state.revise(|s|{s.server_apps.connected_address=address;s.connected=true;s.connecting=false;s.connecting_with_saved_credential=false;s.keepalive_pending=false;s.sftp_available=sftp;if s.workbench.active==server_desktop::Tab::Home{server_desktop::select_tab(s,server_desktop::Tab::Desktop);}});
                 #[cfg(any(windows, target_os = "linux"))]

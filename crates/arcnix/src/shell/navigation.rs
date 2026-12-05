@@ -328,6 +328,24 @@ pub(crate) fn local_desktop_entry(ui: Ui) -> impl Widget {
         .on_press(move || ui.open_dialog(Dialog::LocalDemo))
 }
 
+pub(crate) fn local_terminal_entry(ui: Ui) -> impl Widget {
+    text_action("Local terminal", Icon::Terminal)
+        .class("button with-icon local-terminal-entry")
+        .enabled(ui.state.map(|s| !s.system_task_running))
+        .on_press(move || open_local_terminal_dialog(&ui))
+}
+
+/// List this computer's shells, then ask which one to open.
+pub(crate) fn open_local_terminal_dialog(ui: &Ui) {
+    let shells = if terminals::check_local_terminal(&local_desktop::Target::Native).is_ok() {
+        arcnix_core::local_shells::discover()
+    } else {
+        Vec::new()
+    };
+    ui.state.revise(|s| s.local_shells = shells);
+    ui.open_dialog(Dialog::LocalTerminal);
+}
+
 fn server_landing(ui: Ui) -> impl Widget {
     let state = ui.state;
     col().class("server-landing page-scroll").fill((

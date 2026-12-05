@@ -22,16 +22,19 @@ pub enum Action {
         session: String,
         directory: Option<String>,
     },
+    /// `shell` picks an installed local shell; SSH sessions ignore it.
     Open {
         id: u64,
         columns: u32,
         rows: u32,
+        shell: Option<String>,
     },
     OpenHere {
         id: u64,
         columns: u32,
         rows: u32,
         directory: String,
+        shell: Option<String>,
     },
     Input {
         id: u64,
@@ -64,10 +67,27 @@ pub enum Command {
     Reset,
 }
 pub enum Event {
-    Started { id: u64 },
-    Output { id: u64, bytes: Vec<u8> },
-    Exited { id: u64, code: Option<i32> },
-    Failed { id: u64, message: String },
+    Started {
+        id: u64,
+    },
+    Output {
+        id: u64,
+        bytes: Vec<u8>,
+    },
+    Exited {
+        id: u64,
+        code: Option<i32>,
+    },
+    Failed {
+        id: u64,
+        message: String,
+    },
+    /// A note to show in the session before its output, such as a missing
+    /// saved shell. The receiver translates it.
+    Notice {
+        id: u64,
+        message: String,
+    },
 }
 pub enum Target {
     Ssh {
@@ -137,6 +157,7 @@ struct OpenRequest {
     rows: u32,
     directory: Option<String>,
     persistent: Option<String>,
+    shell: Option<String>,
     serial: u64,
 }
 fn spawn_session(
@@ -151,6 +172,7 @@ fn spawn_session(
         rows,
         directory,
         persistent,
+        shell,
         serial,
     } = request;
     let (tx, rx) = mpsc::sync_channel(64);
@@ -163,6 +185,7 @@ fn spawn_session(
     };
     std::thread::spawn(move || {
         let _alive = Alive(alive);
+        let mut notice = None;
         let opened = (|| -> anyhow::Result<Box<dyn TerminalIo>> {
             anyhow::ensure!(
                 current(&credentials, &generation, &stop),
@@ -175,12 +198,15 @@ fn spawn_session(
                     secret,
                 } => (profile, fingerprint, secret),
                 Target::Local(target) => {
-                    return Ok(Box::new(super::local_terminal::LocalTerminal::open(
+                    let mut terminal = super::local_terminal::LocalTerminal::open(
                         target,
                         directory.as_deref(),
+                        shell.as_deref(),
                         columns,
                         rows,
-                    )?));
+                    )?;
+                    notice = terminal.notice.take();
+                    return Ok(Box::new(terminal));
                 }
             };
             let pending = PendingConnection::open_for_known_host(profile, fingerprint)?;
@@ -225,6 +251,11 @@ fn spawn_session(
             }
         };
         if !publish(&events, credentials.epoch, serial, Event::Started { id }) {
+            return;
+        }
+        if let Some(message) = notice
+            && !publish(&events, credentials.epoch, 0, Event::Notice { id, message })
+        {
             return;
         }
         let mut unconsumed = 0usize;
@@ -346,12 +377,11 @@ pub fn start(
                         continue;
                     }
                     match action {
-                        Action::Open { id, columns, rows }
+                        Action::Open {
+                            id, columns, rows, ..
+                        }
                         | Action::OpenHere {
-                            id,
-                            columns,
-                            rows,
-                            directory: _,
+                            id, columns, rows, ..
                         }
                         | Action::Resume {
                             id,
@@ -360,16 +390,22 @@ pub fn start(
                             session: _,
                             directory: _,
                         } => {
-                            let (directory, persistent) = match action {
-                                Action::OpenHere { directory, .. } => (Some(directory), None),
+                            let (directory, persistent, shell) = match action {
+                                Action::OpenHere {
+                                    directory, shell, ..
+                                } => (Some(directory), None, shell),
                                 Action::Resume {
                                     directory, session, ..
-                                } => (directory, Some(session)),
-                                _ => (None, None),
+                                } => (directory, Some(session), None),
+                                Action::Open { shell, .. } => (None, None, shell),
+                                _ => (None, None, None),
                             };
                             let result: anyhow::Result<()> = (|| {
                                 if let Some(directory) = &directory {
                                     arcnix_core::terminal::validate_directory(directory)?;
+                                }
+                                if let Some(shell) = &shell {
+                                    arcnix_core::local_shells::validate_id(shell)?;
                                 }
                                 if let Some(session) = &persistent {
                                     arcnix_core::terminal::validate_session(session)?;
@@ -397,6 +433,7 @@ pub fn start(
                                             rows,
                                             directory,
                                             persistent,
+                                            shell,
                                             serial,
                                         },
                                         credentials,

@@ -220,6 +220,7 @@ fn root_menu(ui: Ui) -> impl Widget {
     let add = ui.clone();
     let group = ui.clone();
     let import = ui.clone();
+    let terminal = ui.clone();
     let expand = ui.clone();
     let collapse = ui.clone();
     col().class("context-popover tree-root-menu").fill((
@@ -233,6 +234,12 @@ fn root_menu(ui: Ui) -> impl Widget {
             import.open_dialog(Dialog::Import)
         })
         .class("menu-item"),
+        btn("New local terminal", move || {
+            terminal.state.revise(|s| s.group_menu = None);
+            navigation::open_local_terminal_dialog(&terminal);
+        })
+        .class("menu-item")
+        .enabled(ui.state.map(|s| !s.system_task_running)),
         btn("展开全部", move || {
             expand.state.revise(|s| {
                 s.collapsed_groups.clear();
@@ -328,7 +335,10 @@ pub(crate) fn sidebar(ui: Ui) -> impl Widget {
                     move || root_menu(ui.clone())
                 }),
             )),
-        navigation::local_desktop_entry(ui.clone()),
+        row().class("local-entries").fill((
+            navigation::local_desktop_entry(ui.clone()),
+            navigation::local_terminal_entry(ui.clone()),
+        )),
         row().class("server-search").fill((
             input()
                 .name(i18n::bind("搜索"))
@@ -1523,6 +1533,10 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
                 move || local_demo::dialog(ui.clone())
             },
         ),
+        when(state.map(|s| s.dialog == Some(Dialog::LocalTerminal)), {
+            let ui = ui.clone();
+            move || local_demo::terminal_dialog(ui.clone())
+        }),
         when(state.map(|s| s.dialog == Some(Dialog::Import)), {
             let ui = ui.clone();
             move || import_dialog(ui.clone())
