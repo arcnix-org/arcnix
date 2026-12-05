@@ -20,8 +20,8 @@ use connection::private_program;
 #[cfg(windows)]
 pub use connection::wsl;
 pub use connection::{
-    browser_proxy, file_capabilities, host, local_desktop, port_forwarding, private_keys, remote,
-    ssh_config, terminal, transport_error,
+    browser_proxy, file_capabilities, host, local_desktop, local_shells, port_forwarding,
+    private_keys, remote, ssh_config, terminal, transport_error,
 };
 use desktop::desktop_storage;
 pub use desktop::{

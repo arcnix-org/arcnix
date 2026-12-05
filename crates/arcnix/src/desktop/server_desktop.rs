@@ -261,8 +261,8 @@ pub(crate) const APP_LAUNCHERS: [WorkspacePage; 20] = [
 ];
 
 fn local_app(s: &State, page: WorkspacePage) -> bool {
-    if page.base() == WorkspacePage::Terminal && !s.terminal_available() {
-        return false;
+    if page.base() == WorkspacePage::Terminal {
+        return s.terminal_available() || s.terminal_preview();
     }
     if page.base() == WorkspacePage::Monitor {
         return s
@@ -280,7 +280,6 @@ fn local_app(s: &State, page: WorkspacePage) -> bool {
             | WorkspacePage::PdfReader
             | WorkspacePage::Player
             | WorkspacePage::Editor
-            | WorkspacePage::Terminal
             | WorkspacePage::Settings
     )
 }
@@ -1187,7 +1186,12 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
         text().content(i18n::desktop::bind(app_label(page)))
     };
     let tools = match page.base() {
-        WorkspacePage::Terminal => fragment(terminal::header(ui.clone(), id)),
+        WorkspacePage::Terminal => {
+            let ui = ui.clone();
+            fragment(when(state.map(|s| !s.terminal_preview()), move || {
+                terminal::header(ui.clone(), id)
+            }))
+        }
         WorkspacePage::PdfReader | WorkspacePage::Office => fragment((
             document_tabs::strip(ui.clone(), app_id(page).unwrap(), id),
             tab_overflow(),

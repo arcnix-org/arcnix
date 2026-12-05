@@ -1,10 +1,76 @@
 """Exercise the homepage local desktop on a native Windows host, in both access modes."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 from desktop_fixture import Desktop, ROOT, eventually, expect, set_desktop_mode
+
+
+def check_local_terminal_dialog(app):
+    page = app.page
+    dialog = page.get_by_role('dialog', name='Local terminal', exact=True)
+    explorer = page.locator('.server-explorer')
+    expect(explorer.get_by_role('button', name='Local terminal', exact=True)).to_have_count(0)
+    explorer.get_by_role('button', name='Server list actions').click()
+    explorer.get_by_role('button', name='New local terminal', exact=True).click()
+    expect(dialog.get_by_role('button', name='Command Prompt', exact=True)).to_be_enabled()
+    expect(dialog.get_by_text('Default', exact=True)).to_be_visible()
+    dialog.get_by_role('button', name='Cancel', exact=True).click()
+    expect(dialog).to_have_count(0)
+
+
+def check_read_only_terminal_preview(app):
+    app.application('Terminal')
+    window = app.page.locator('.desktop-window.app-terminal.active')
+    preview = window.locator('.terminal-preview')
+    expect(preview).to_contain_text('Read-only terminal preview')
+    expect(window.locator('.terminal-input-bridge, .xterm, .terminal-new-tab')).to_have_count(0)
+    window.get_by_role('button', name='Settings', exact=True).click()
+    size = window.get_by_role('combobox', name='Font size', exact=True)
+    size.click()
+    app.page.get_by_role('option', name='18 px', exact=True).click()
+    expect(preview).to_have_css('font-size', '18px')
+    window.get_by_role('button', name='Restore terminal defaults', exact=True).click()
+    expect(preview).to_have_css('font-size', '13px')
+    window.locator('.window-close').click()
+
+
+def check_default_terminal_profile(app):
+    page = app.page
+    app.application('Terminal')
+    window = page.locator('.desktop-window.app-terminal.active')
+    window.get_by_role('button', name='Settings', exact=True).click()
+    chooser = window.get_by_role('combobox', name='Default profile', exact=True)
+    expect(chooser).to_contain_text('System default')
+    chooser.click()
+    page.get_by_role('option', name='Command Prompt', exact=True).click()
+    expect(chooser).to_contain_text('Command Prompt')
+    window.get_by_role('button', name='Close terminal settings', exact=True).click()
+    window.locator('.terminal-new-tab').click()
+    expect(window.locator('.terminal-status')).to_have_text('Command Prompt', timeout=15000)
+    window.locator('.xterm-helper-textarea:visible').first.focus()
+    page.keyboard.type('echo %COMSPEC%')
+    page.keyboard.press('Enter')
+    expect(window.locator('.xterm-rows:visible').first).to_contain_text(
+        re.compile(r'\\cmd\.exe', re.IGNORECASE), timeout=20000)
+    window.get_by_role('button', name='Settings', exact=True).click()
+    expect(chooser).to_contain_text('Command Prompt')
+    font_size = window.get_by_role('combobox', name='Font size', exact=True)
+    font_size.click()
+    page.get_by_role('option', name='18 px', exact=True).click()
+    expect(font_size).to_contain_text('18 px')
+    window.get_by_role('button', name='Restore terminal defaults', exact=True).click()
+    expect(chooser).to_contain_text('System default')
+    expect(font_size).to_contain_text('13 px')
+    expect(window.locator('.terminal-status')).to_have_text('Command Prompt')
+    expect(window.locator('.terminal-tab')).to_have_count(2)
+    window.get_by_role('button', name='Close terminal settings', exact=True).click()
+    tabs = window.locator('.terminal-tab-close')
+    for remaining in reversed(range(tabs.count())):
+        tabs.last.click()
+        expect(tabs).to_have_count(remaining)
 
 
 def main():
@@ -26,8 +92,7 @@ def main():
         catalog = app.apps()
         for label in ('Code Editor', 'Player'):
             expect(catalog.get_by_role('button', name=label, exact=True)).to_be_visible()
-        if mode == 'Read-only mode':
-            expect(catalog.get_by_role('button', name='Terminal', exact=True)).to_have_count(0)
+        expect(catalog.get_by_role('button', name='Terminal', exact=True)).to_be_visible()
         catalog.get_by_role('button', name='Close dialog', exact=True).click()
         expect(page.locator('.workbench-tabs').get_by_role('button', name='Transfer files')).to_have_count(0)
         assert 'Could not read directory' not in (app.out / 'logs/arcnix.log').read_text(encoding='utf-8')
@@ -41,7 +106,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='arcnix-demo-', dir=Path.home()) as temp:
         directory = Path(temp)
         with Desktop(out, cfg) as app:
+            check_local_terminal_dialog(app)
             enter(app, 'Read-only mode')
+            check_read_only_terminal_preview(app)
             rust = directory / 'readonly.rs'
             source = 'fn main() {}'
             rust.write_text(source, encoding='utf-8')
@@ -96,6 +163,7 @@ def main():
             expect(app.page.locator('.disk-mount-link').first).to_be_visible()
             expect(app.page.locator('.disks-error')).to_have_text('')
             enter(app, 'Read-write mode')
+            check_default_terminal_profile(app)
             app.application('Files')
             app.file(directory.name).dblclick()
             expect(app.page.get_by_text('This folder is empty', exact=True)).to_be_visible()

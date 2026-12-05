@@ -2664,6 +2664,9 @@ Player 无法识别受支持的视频格式	Player could not identify a supporte
 播放器设置	Player settings
 关闭播放器设置	Close Player settings
 新标签位置	New tab position
+默认配置文件	Default profile
+系统默认	System default
+新建终端标签页时使用的 Shell。	Shell used when opening a new terminal tab.
 末尾	At the end
 当前标签之后	After current tab
 自动	Auto
@@ -3755,6 +3758,7 @@ Redis 未配置明文端口或 Unix 套接字	Redis has no configured plaintext 
 恢复文件冲突默认处理方式	Restore file conflict defaults
 使用应用的传输默认设置	Use application transfer defaults
 恢复文件视图默认设置	Restore file view defaults
+恢复终端默认设置	Restore terminal defaults
 恢复默认语言和主题	Restore default language and theme
 关闭诊断模式	Turn off diagnostics
 恢复隐藏文件默认设置	Restore hidden file defaults
@@ -4255,6 +4259,16 @@ systemd 无法启动定时器，因此没有保留任何内容：{}	systemd coul
 正在下载 {count} 个文件…	Downloading {count} files…
 打开下载文件夹	Open download folder
 关闭下载提示	Dismiss download notice
+本机终端	Local terminal
+只读终端预览。要运行命令，请打开读写桌面。	Read-only terminal preview. Open the read-write desktop to run commands.
+新建本机终端	New local terminal
+选择要在这台电脑上运行的 Shell。终端会在读写模式的本机桌面中打开，在该桌面中“文件”也可以修改你的文件。	Choose a shell to run on this computer. It opens in the read-write local desktop, where Files can also change your files.
+这台电脑上没有找到可用的 Shell。	No shells were found on this computer.
+可用的 Shell	Shells
+新建标签页使用	New tab with
+已改为启动默认 Shell。	Started the default shell instead.
+这台电脑上已找不到 Shell {id}。	The shell {id} is no longer available on this computer.
+命令提示符	Command Prompt
 进程详情	Process details
 进程操作	Process actions
 正在读取进程详情…	Reading process details…

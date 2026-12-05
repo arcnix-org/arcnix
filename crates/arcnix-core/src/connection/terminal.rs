@@ -24,6 +24,10 @@ pub struct Output {
 pub enum TerminalMode<'a> {
     Interactive,
     Directory(&'a str),
+    WindowsProfile {
+        profile: crate::local_shells::WindowsProfile,
+        directory: Option<&'a str>,
+    },
     Persistent {
         session: &'a str,
         directory: Option<&'a str>,
@@ -39,6 +43,9 @@ impl TerminalSessionOpener for crate::remote::RemoteSession {
         match mode {
             TerminalMode::Interactive => self.into_terminal(columns, rows),
             TerminalMode::Directory(directory) => self.into_terminal_here(columns, rows, directory),
+            TerminalMode::WindowsProfile { profile, directory } => {
+                self.into_windows_terminal(columns, rows, profile, directory)
+            }
             TerminalMode::Persistent { session, directory } => {
                 self.into_terminal_persistent(columns, rows, session, directory)
             }
@@ -137,7 +144,7 @@ impl Pty {
             Some(&resume_command(id, directory)?),
         )
     }
-    fn open_command(
+    pub(crate) fn open_command(
         session: Session,
         columns: u32,
         rows: u32,
@@ -154,7 +161,7 @@ impl Pty {
         if let Some(command) = command {
             channel
                 .exec(command)
-                .context("Server refused a terminal in this directory")?;
+                .context("Server refused the terminal startup command")?;
         } else {
             channel
                 .shell()

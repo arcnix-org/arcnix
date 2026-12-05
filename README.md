@@ -20,6 +20,10 @@ Choose **Try the local desktop** above the server search field. Each visit lets 
 
 On Windows, Terminal uses the built-in Windows PowerShell first and can use PowerShell 7 in its standard location or on PATH if needed. If neither is available, Files and Monitor still work. Monitor reads CPU, memory and disk usage directly from Windows.
 
+To open a shell on this computer directly, choose **New local terminal** in the server list’s **⋯** menu and pick a shell. Windows lists installed Windows PowerShell, PowerShell 7, Command Prompt and Git Bash. macOS and Linux list the login shell and executable shells from `/etc/shells`. The terminal opens in the read-write local desktop.
+
+On the local Windows desktop and Windows SSH servers, open **Terminal → Settings → Default profile** to choose the shell for new tabs. The list comes from the machine that runs the terminal. **System default** uses the existing local default or the server’s SSH login shell. A running or restored tab keeps its own shell.
+
 In the local desktop, double-click a DOCX, XLSX or PPTX file in Files, or launch **Office**. The reader supports worksheet and slide navigation and zoom. In the read-write local desktop, DOCX files open for editing. You can change text and paragraph styles, apply bold and italic formatting, and undo or redo edits. **Save** shows the current path for confirmation. Choose **Save as DOCX** to write a separate copy. Files up to 32 MiB are supported. Layout fidelity depends on Syntra’s Office importer.
 
 On an SSH desktop with SFTP, double-click a DOCX, XLSX or PPTX in Files to open a local working copy. Each server profile has a separate cache. For Word files, **Save to server** first saves the DOCX locally, then checks the remote file’s contents and metadata before replacing it. If the upload fails or the remote file changed, Office shows the cached file’s location. Choose **Pending uploads** in Office to recover the working copy after a restart, even if the remote file was deleted. Retry the upload, or choose **Open server version** to read the current remote file and keep the local copy. Excel and PowerPoint files open for reading.
