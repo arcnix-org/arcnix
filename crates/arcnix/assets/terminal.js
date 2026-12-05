@@ -455,7 +455,11 @@
         if(engine.clear!==metadata.clear){engine.clear=metadata.clear;term.clear();}
         if(metadata.paste_revision>engine.paste){
             engine.paste=metadata.paste_revision;
-            if(metadata.paste&&metadata.status==="running")term.paste(metadata.paste);
+            if(metadata.paste&&metadata.status==="running"){
+                term.paste(metadata.paste);
+                // After the pasted text in the same input queue, so it runs it.
+                if(metadata.submit)data("\r",metadata.id);
+            }
             emit({kind:"pasted",id:metadata.id,revision:metadata.paste_revision});
         }
         const command=metadata.command;

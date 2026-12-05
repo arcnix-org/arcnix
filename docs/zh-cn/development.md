@@ -164,6 +164,8 @@ Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Sh
 
 终端通过内置 SSH 库申请 `xterm-256color` PTY，复用当前连接的认证信息与已核对的主机指纹建立独立传输连接，因此不会被文件上传下载阻塞。认证信息仅保留在当前连接的进程内存中，断开后清理，不写入配置；终端输入输出不写入应用操作日志。远程 OSC 52 剪贴板写入及链接激活已禁用。
 
+终端的命令面板（`terminal_commands.rs`）与右键菜单使用同一个暂存粘贴输入命令。「在终端中运行」会设置粘贴的 `submit` 标志，`terminal.js` 在粘贴文本之后排入回车，因此 shell 先收到命令再收到回车。历史由 `arcnix-core::shell_history` 按需读取：SSH 上用一个 POSIX `sh` 脚本输出 `~/.bash_history`、`~/.zsh_history`、`~/.histfile` 和 fish 的 `fish_history` 各自最后 256 KiB（20 秒限时，输出最多 1.25 MiB）。本机桌面读取相同的文件以及 PSReadLine 的 `ConsoleHost_history.txt`。从中间开始读取的文件会丢弃第一行不完整的内容。会解析 bash 的 `#<秒数>` 行、zsh 扩展历史前缀、续行、zsh 的 metafied 字节，以及 fish 的 `\n`/`\\` 转义。结果按从新到旧排列，去重并去掉超过 8 KiB 的条目，最多 1000 条，只保存在当前会话的终端状态中。
+
 界面状态、连接和交互桥接由 Rust 管理，终端字符渲染使用随程序本地打包的 xterm.js，不需要 Node、网络 CDN 或系统 SSH 客户端。第三方版本、来源、校验值与 MIT 许可证位于 `crates/arcnix/assets/vendor`。每个终端使用独立传输连接，新标签连接时保持其他会话响应；断开服务器清理全部标签。`python tools/terminal_here_smoke.py` 使用隔离桌面及回环 SSH 验证菜单、目录、路径字面值、会话保留及断开清理。全屏程序在真实 Linux 主机上的兼容性仍需实际环境验证。
 
 ## 系统软件

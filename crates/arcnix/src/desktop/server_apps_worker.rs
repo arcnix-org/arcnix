@@ -32,6 +32,8 @@ pub enum Action {
     Disks,
     NetworkSettings,
     Processes,
+    /// Recent commands from the account's shell history files.
+    ShellHistory(std::sync::Arc<std::sync::atomic::AtomicBool>),
     SoftwareQuery {
         source: arcnix_core::software_install::Source,
         query: Option<String>,
@@ -158,6 +160,7 @@ pub enum Reply {
     Disks(arcnix_core::disks::Snapshot),
     NetworkSettings(arcnix_core::host::HostOs, arcnix_core::network::Snapshot),
     Processes(Vec<arcnix_core::processes::Process>),
+    ShellHistory(Vec<String>),
     SoftwarePackages(Vec<arcnix_core::packages::Package>),
     ComposeProjects(arcnix_core::compose_apps::Projects),
     Preferences(server_apps::DesktopPreferences),
@@ -265,6 +268,9 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
             Reply::NetworkSettings(session.host_os()?, session.read_network_inventory()?)
         }
         Action::Processes => Reply::Processes(session.read_process_inventory()?),
+        Action::ShellHistory(cancel) => {
+            Reply::ShellHistory(arcnix_core::shell_history::read_remote(session, &cancel)?)
+        }
         Action::Discover => Reply::Applications(server_apps::discover(session)?),
         Action::Clock => Reply::Clock(session.read_host_clock()?),
         Action::DeviceInfo => {
