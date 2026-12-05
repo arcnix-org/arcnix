@@ -193,6 +193,7 @@ impl Ui {
                 self.state.revise(|s| {
                     s.config = config;
                     s.operations.editor = None;
+                    terminal_commands::refresh(s);
                 });
                 self.close_dialog();
             }
@@ -210,7 +211,10 @@ impl Ui {
             Err(anyhow::anyhow!("Configuration is read-only"))
         } {
             Ok(()) => {
-                self.state.revise(|s| s.config = config);
+                self.state.revise(|s| {
+                    s.config = config;
+                    terminal_commands::refresh(s);
+                });
                 self.close_dialog();
             }
             Err(e) => self.state.revise(|s| s.dialog_error = format!("{e:#}")),

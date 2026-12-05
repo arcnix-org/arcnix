@@ -87,7 +87,7 @@
         // again. UI operations must not replay after switching sessions.
         engine.outbound.push(...[pending,...queue].filter(packet=>packet &&
             packet.epoch===engine.epoch && packet.session===engine.id &&
-            (packet.kind==="data" || packet.kind==="binary")));
+            (packet.kind==="data" || packet.kind==="binary" || packet.kind==="pasted")));
         pending=null;queue=[];
         engine.resize.disconnect();
         engine.wrapper.remove();
@@ -293,6 +293,8 @@
             handledKeys.add(event);event.preventDefault();event.stopImmediatePropagation();return true;
         }
         if(event.target.closest('[role=dialog]'))return false;
+        // The Commands panel's search field keeps its own editing keys.
+        if(event.target.closest('.terminal-commands'))return false;
         if (event.target.closest('.app-terminal .app-settings-drawer.open')) return shortcutKey(event, tabCommands);
         const menu=event.target.closest('.terminal-context-menu');
         if(!menu && !terminalModule(event.target))return false;

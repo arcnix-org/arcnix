@@ -4285,3 +4285,5 @@ bash 在 shell 退出时才保存历史，因此仍打开的 shell 中的命令�
 shell 历史响应无效	Invalid shell history response
 只能读取这台计算机自身 shell 的历史	Shell history is available for this computer's own shells
 Shell 历史超出限制	Shell history exceeded its limit
+此命令包含双花括号，“脚本”会将其视为参数，因此无法保存为快捷命令。	This command contains double braces, which Scripts reads as a parameter, so it can't be saved as a quick command.
+跨越多行，只能运行。	Spans several lines, so it can only be run.

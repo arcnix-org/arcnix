@@ -33,11 +33,15 @@ pub(crate) struct Panel {
     reading: Option<u64>,
     error: String,
     cancel: Arc<AtomicBool>,
+    /// The rows shown and how many matched, kept here so terminal output
+    /// doesn't rebuild them: see `refresh`.
+    rows: Arc<[Item]>,
+    matched: usize,
 }
 
 /// One row of either list.
 #[derive(Clone, PartialEq)]
-struct Item {
+pub(crate) struct Item {
     key: String,
     /// A saved command's name; empty for history.
     name: String,
@@ -47,6 +51,8 @@ struct Item {
     /// The text shown for the command.
     preview: String,
     administrator: bool,
+    /// Spans lines: typing it could run the first lines, so it can only be run.
+    multiline: bool,
 }
 
 fn panel(s: &State) -> &Panel {
@@ -63,6 +69,9 @@ fn writable(s: &State) -> bool {
 }
 
 /// The command a saved command types, with its parameters' default values.
+/// Saved commands are scripts for `sh -c`, so anything but a plain one-liner
+/// runs in its own `sh` (with sudo when it needs administrator rights): an
+/// `exit` or `set -e` in it can't close or change the interactive shell.
 fn insertable(snippet: &Snippet) -> Option<String> {
     let template = Template::custom(snippet.clone());
     let values = if snippet.parameters.is_empty() && template.parameters().ok()?.is_empty() {
@@ -70,7 +79,34 @@ fn insertable(snippet: &Snippet) -> Option<String> {
     } else {
         arcnix_core::script_parameters::defaults(snippet).ok()?
     };
-    template.render(&values).ok().map(|snippet| snippet.command)
+    let command = template.render(&values).ok()?.command;
+    let command = command.trim();
+    if !snippet.administrator && plain(command) {
+        return Some(command.to_owned());
+    }
+    let wrapped = format!("sh -c {}", arcnix_core::remote_tasks::quote(command));
+    Some(if snippet.administrator {
+        format!("sudo {wrapped}")
+    } else {
+        wrapped
+    })
+}
+
+/// One line without words that change or leave the shell running it.
+fn plain(command: &str) -> bool {
+    const SHELL_STATE: &[&str] = &["exit", "exec", "set", "return", "shift", "trap", "logout"];
+    !command.contains('\n')
+        && !command
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| SHELL_STATE.contains(&word))
+}
+
+/// Text that can't be typed: control characters other than newlines and
+/// tabs could end a bracketed paste early or act as keys.
+fn typeable(command: &str) -> bool {
+    !command
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
 }
 
 fn preview(command: &str) -> String {
@@ -90,6 +126,15 @@ fn matches(filter: &str, texts: &[&str]) -> bool {
             .any(|text| text.to_lowercase().contains(&filter))
 }
 
+/// Rebuild the shown rows after the tab, search, history or saved commands
+/// change.
+pub(crate) fn refresh(s: &mut State) {
+    let (rows, matched) = items(s);
+    let view = panel_mut(s);
+    view.rows = rows.into();
+    view.matched = matched;
+}
+
 /// The rows of the current tab that match the search, and how many matched.
 fn items(s: &State) -> (Vec<Item>, usize) {
     let view = panel(s);
@@ -107,9 +152,10 @@ fn items(s: &State) -> (Vec<Item>, usize) {
             .map(|snippet| Item {
                 key: snippet.id.clone(),
                 name: snippet.name.clone(),
-                command: insertable(snippet),
+                command: insertable(snippet).filter(|command| typeable(command)),
                 preview: preview(&snippet.command),
                 administrator: snippet.administrator,
+                multiline: false,
             })
             .collect(),
         Tab::History => view
@@ -121,9 +167,10 @@ fn items(s: &State) -> (Vec<Item>, usize) {
             .map(|command| Item {
                 key: command.clone(),
                 name: String::new(),
-                command: Some(command.clone()),
+                command: Some(command.clone()).filter(|command| typeable(command)),
                 preview: preview(command),
                 administrator: false,
+                multiline: command.trim().contains('\n'),
             })
             .collect(),
     };
@@ -136,7 +183,9 @@ impl Ui {
         let open = self.state.revise(|s| {
             let view = panel_mut(s);
             view.open = !view.open;
-            view.open
+            let open = view.open;
+            refresh(s);
+            open
         });
         if open {
             self.read_history_if_needed();
@@ -144,7 +193,10 @@ impl Ui {
     }
 
     fn select_commands_tab(&self, tab: Tab) {
-        self.state.revise(|s| panel_mut(s).tab = tab);
+        self.state.revise(|s| {
+            panel_mut(s).tab = tab;
+            refresh(s);
+        });
         self.read_history_if_needed();
     }
 
@@ -176,16 +228,24 @@ impl Ui {
 
     /// Type `command` into the active terminal; `run` presses Enter too.
     fn type_command(&self, command: &str, run: bool) {
-        if !self.state.with(writable) {
+        let command = command.trim_end_matches(['\n', '\r']);
+        if !self.state.with(writable) || !typeable(command) {
             return;
         }
         let id = self.state.with(|s| s.terminal.id);
-        self.stage_terminal_input(command.trim_end_matches(['\n', '\r']).to_owned(), run);
+        self.stage_terminal_input(command.to_owned(), run);
         self.terminal_ui_command(id, "focus");
     }
 
     fn save_history_command(&self, command: &str) {
         let command = command.replace('\r', "");
+        // Scripts reads {{name}} as a parameter.
+        if command.contains("{{") {
+            self.error(i18n::translate(
+                "This command contains double braces, which Scripts reads as a parameter, so it can't be saved as a quick command.",
+            ));
+            return;
+        }
         let first = command.lines().next().unwrap_or_default().trim();
         let name: String = first.chars().take(60).collect();
         self.edit_snippet(Some(Snippet {
@@ -216,6 +276,7 @@ pub(crate) fn event(
             Ok(_) => view.error = "Invalid shell history response".into(),
             Err(error) => view.error = error,
         }
+        refresh(s);
     });
     None
 }
@@ -261,7 +322,10 @@ fn row_widget(ui: Ui, item: Cage<Item>) -> impl Widget {
                     item.name.clone()
                 }
             })))
-            .enabled(state.map(move |s| writable(s) && item.get().command.is_some()))
+            .enabled(state.map(move |s| {
+                let item = item.get();
+                writable(s) && item.command.is_some() && !item.multiline
+            }))
             .fill(
                 col().class("terminal-command-text").fill((
                     when(item.map(|item| !item.name.is_empty()), move || {
@@ -283,6 +347,11 @@ fn row_widget(ui: Ui, item: Cage<Item>) -> impl Widget {
                         text().class("subtle").content(i18n::bind(
                             "Set its parameter values in Scripts to use it here.",
                         ))
+                    }),
+                    when(item.map(|item| item.multiline), || {
+                        text()
+                            .class("subtle")
+                            .content(i18n::bind("Spans several lines, so it can only be run."))
                     }),
                 )),
             )
@@ -314,7 +383,7 @@ fn row_widget(ui: Ui, item: Cage<Item>) -> impl Widget {
 
 pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
     let state = ui.state;
-    let refresh = ui.clone();
+    let reread = ui.clone();
     let list = ui.clone();
     col()
         .class("terminal-commands")
@@ -324,13 +393,13 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 tab_button(ui.clone(), "Quick commands", Tab::Quick),
                 tab_button(ui.clone(), "History", Tab::History),
                 when(state.map(|s| panel(s).tab == Tab::History), move || {
-                    let refresh = refresh.clone();
+                    let reread = reread.clone();
                     text_action("Refresh history", Icon::Refresh)
                         .class("icon-button terminal-commands-refresh")
                         .enabled(state.map(|s| {
                             s.terminal_available() && panel(s).reading.is_none()
                         }))
-                        .on_press(move || refresh.read_shell_history())
+                        .on_press(move || reread.read_shell_history())
                 }),
             )),
             input()
@@ -339,7 +408,10 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 .value(state.map(|s| panel(s).filter.clone()))
                 .on(value_changed, move |event| {
                     if let Event::ValueChanged { value, .. } = event {
-                        state.revise(|s| panel_mut(s).filter = value);
+                        state.revise(|s| {
+                            panel_mut(s).filter = value;
+                            refresh(s);
+                        });
                     }
                 }),
             text()
@@ -359,16 +431,20 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     }
                 }))),
             col().class("terminal-commands-list").fill(
-                each(state.map(|s| items(s).0).with_partial_eq())
+                each(state.map(|s| panel(s).rows.to_vec()).with_partial_eq())
                     .key(|item| item.key.clone())
                     .children(move |item| row_widget(list.clone(), item.value)),
             ),
             text()
                 .class("terminal-commands-more subtle")
                 .content(i18n::bind(state.map(|s| {
-                    let (rows, count) = items(s);
-                    if count > rows.len() {
-                        format!("Showing {} of {}. Search to find others.", rows.len(), count)
+                    let view = panel(s);
+                    if view.matched > view.rows.len() {
+                        format!(
+                            "Showing {} of {}. Search to find others.",
+                            view.rows.len(),
+                            view.matched
+                        )
                     } else {
                         String::new()
                     }
@@ -399,6 +475,24 @@ mod tests {
     #[test]
     fn saved_commands_use_default_parameter_values() {
         assert_eq!(insertable(&snippet("uptime")).as_deref(), Some("uptime"));
+        // Scripts that change the shell, span lines or need sudo get their own sh.
+        assert_eq!(
+            insertable(&snippet("set -e\nsystemctl restart app\nexit 0")).as_deref(),
+            Some("sh -c 'set -e\nsystemctl restart app\nexit 0'")
+        );
+        assert_eq!(
+            insertable(&snippet("test -f x || exit 1")).as_deref(),
+            Some("sh -c 'test -f x || exit 1'")
+        );
+        let mut admin = snippet("apt-get update");
+        admin.administrator = true;
+        assert_eq!(
+            insertable(&admin).as_deref(),
+            Some("sudo sh -c 'apt-get update'")
+        );
+        assert!(plain("systemctl status nginx"));
+        assert!(typeable("a\tb\nc"));
+        assert!(!typeable("a\u{1b}[201~b"));
         let mut with_default = snippet("journalctl -u {{unit}}");
         let mut unit = arcnix_core::script_parameters::Parameter::text("unit".into());
         unit.default_value = "nginx.service".into();

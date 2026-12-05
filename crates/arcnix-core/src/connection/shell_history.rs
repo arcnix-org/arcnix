@@ -120,39 +120,49 @@ fn fish_unescape(text: &str) -> String {
     result
 }
 
-/// Newest first, each command once, without blank or oversized entries.
+/// Newest first, each command once, without blank, oversized or
+/// control-character entries. `sources` come most recently written first;
+/// each lists its commands oldest first.
 pub fn recent(sources: impl IntoIterator<Item = Vec<String>>) -> Vec<String> {
-    let mut all: Vec<String> = sources.into_iter().flatten().collect();
-    all.reverse();
     let mut seen = HashSet::new();
-    all.into_iter()
-        .filter(|command| {
-            !command.trim().is_empty()
-                && command.len() <= COMMAND_LIMIT
-                && !command.contains('\0')
-                && seen.insert(command.clone())
-        })
-        .take(LIMIT)
-        .collect()
+    let mut commands = Vec::new();
+    for source in sources {
+        for command in source.into_iter().rev() {
+            if command.trim().is_empty()
+                || command.len() > COMMAND_LIMIT
+                || command
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
+                || !seen.insert(command.clone())
+            {
+                continue;
+            }
+            commands.push(command);
+            if commands.len() == LIMIT {
+                return commands;
+            }
+        }
+    }
+    commands
 }
 
-const MARKER: &str = "ARCNIX_SHELL_HISTORY_V1 ";
+/// History files, as paths under the home directory, with their formats.
+const FILES: &[(&str, Format)] = &[
+    (".bash_history", Format::Bash),
+    (".zsh_history", Format::Zsh),
+    (".zhistory", Format::Zsh),
+    (".histfile", Format::Zsh),
+    (".local/share/fish/fish_history", Format::Fish),
+];
 
 /// The history of the account a remote session logs in as.
 pub fn read_remote(remote: &RemoteSession, cancel: &AtomicBool) -> Result<Vec<String>> {
-    // Each file: a marker line with its name and whether it was read whole,
-    // then its tail. `${HISTFILE}` is the login shell's, when exported.
-    let script = format!(
-        "export LC_ALL=C\n\
-         for f in \"$HOME/.bash_history\" \"$HOME/.zsh_history\" \"$HOME/.histfile\" \
-         \"$HOME/.local/share/fish/fish_history\"; do\n\
-         [ -f \"$f\" ] && [ -r \"$f\" ] || continue\n\
-         size=$(wc -c < \"$f\" 2>/dev/null || echo 0)\n\
-         whole=1; [ \"$size\" -gt {TAIL_BYTES} ] && whole=0\n\
-         printf '\\n{MARKER}%s %s\\n' \"$whole\" \"$f\"\n\
-         tail -c {TAIL_BYTES} \"$f\"\n\
-         done\n"
-    );
+    // The login shell may be fish or csh, so run the script with sh. Files go
+    // most recently written first (`ls -t`); each is a marker line with its
+    // name and whether it was read whole, then its tail. The marker carries a
+    // random part, so a history line can't fake one.
+    let marker = marker(&crate::new_id());
+    let script = script(&marker);
     let mut stdout = Vec::new();
     remote.exec_stream_checked(
         &script,
@@ -171,21 +181,43 @@ pub fn read_remote(remote: &RemoteSession, cancel: &AtomicBool) -> Result<Vec<St
             Ok(())
         },
     )?;
-    Ok(recent(split_remote(&stdout)))
+    Ok(recent(split_remote(&stdout, &marker)))
+}
+
+/// The command that prints the history files, run as the login shell.
+fn script(marker: &str) -> String {
+    let files = FILES
+        .iter()
+        .map(|(path, _)| format!("\"$HOME/{path}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script = format!(
+        "export LC_ALL=C\n\
+         ls -t -- {files} 2>/dev/null | while IFS= read -r f; do\n\
+         [ -f \"$f\" ] && [ -r \"$f\" ] || continue\n\
+         size=$(wc -c < \"$f\" 2>/dev/null | tr -d ' ')\n\
+         whole=1; [ \"${{size:-0}}\" -gt {TAIL_BYTES} ] && whole=0\n\
+         printf '\\n{marker}%s %s\\n' \"$whole\" \"$f\"\n\
+         tail -c {TAIL_BYTES} \"$f\"\n\
+         done\n\
+         exit 0\n"
+    );
+    format!("exec /bin/sh -c {}", crate::remote_tasks::quote(&script))
+}
+
+fn marker(nonce: &str) -> String {
+    format!("ARCNIX_SHELL_HISTORY_{nonce} ")
 }
 
 fn format_for(path: &str) -> Format {
-    if path.ends_with("fish_history") {
-        Format::Fish
-    } else if path.ends_with(".bash_history") {
-        Format::Bash
-    } else {
-        Format::Zsh
-    }
+    FILES
+        .iter()
+        .find(|(name, _)| path.ends_with(&format!("/{name}")))
+        .map_or(Format::Zsh, |(_, format)| *format)
 }
 
-fn split_remote(output: &[u8]) -> Vec<Vec<String>> {
-    let marker = format!("\n{MARKER}");
+fn split_remote(output: &[u8], marker: &str) -> Vec<Vec<String>> {
+    let marker = format!("\n{marker}");
     let marker = marker.as_bytes();
     let mut starts: Vec<usize> = output
         .windows(marker.len())
@@ -235,12 +267,10 @@ fn decode(bytes: &[u8], format: Format) -> String {
 /// Windows PSReadLine's PowerShell history.
 pub fn read_local(home: &std::path::Path) -> Result<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut files = vec![
-        (home.join(".bash_history"), Format::Bash),
-        (home.join(".zsh_history"), Format::Zsh),
-        (home.join(".histfile"), Format::Zsh),
-        (home.join(".local/share/fish/fish_history"), Format::Fish),
-    ];
+    let mut files: Vec<_> = FILES
+        .iter()
+        .map(|(path, format)| (home.join(path), *format))
+        .collect();
     if let Some(data) = std::env::var_os("APPDATA") {
         files.push((
             std::path::PathBuf::from(data)
@@ -248,11 +278,18 @@ pub fn read_local(home: &std::path::Path) -> Result<Vec<String>> {
             Format::PowerShell,
         ));
     }
+    // Most recently written first.
+    let mut opened: Vec<_> = files
+        .into_iter()
+        .filter_map(|(path, format)| {
+            let file = std::fs::File::open(path).ok()?;
+            let modified = file.metadata().and_then(|m| m.modified()).ok();
+            Some((modified, file, format))
+        })
+        .collect();
+    opened.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let mut sources = Vec::new();
-    for (path, format) in files {
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            continue;
-        };
+    for (_, mut file, format) in opened {
         let size = file.metadata()?.len();
         let whole = size <= TAIL_BYTES as u64;
         if !whole {
@@ -308,21 +345,33 @@ mod tests {
 
     #[test]
     fn recent_is_newest_first_without_duplicates_or_blanks() {
+        // bash was written last, so its commands come first.
         let bash = vec!["ls".into(), "git status".into(), "".into(), "ls".into()];
-        let zsh = vec!["top".into(), "git status".into()];
-        assert_eq!(recent([bash, zsh]), ["git status", "top", "ls"]);
+        let zsh = vec!["top".into(), "git status".into(), "a\u{1b}[201~b".into()];
+        assert_eq!(recent([bash, zsh]), ["ls", "git status", "top"]);
         let many = (0..LIMIT + 10).map(|n| n.to_string()).collect();
         assert_eq!(recent([many]).len(), LIMIT);
     }
 
     #[test]
     fn remote_output_splits_by_file_and_format() {
+        let marker = marker("n1");
         let output = format!(
-            "\n{MARKER}1 /home/u/.bash_history\nls\npwd\n\n{MARKER}0 /home/u/.zsh_history\ncut\n: 1:0;make\n"
+            "\n{marker}1 /home/u/.bash_history\nls\nARCNIX_SHELL_HISTORY_x 1 /fake\n\n{marker}0 /home/u/.zsh_history\ncut\n: 1:0;make\n"
         );
-        let sources = split_remote(output.as_bytes());
-        assert_eq!(sources, [vec!["ls", "pwd", ""], vec!["make", ""]]);
-        assert_eq!(recent(sources), ["make", "pwd", "ls"]);
+        let sources = split_remote(output.as_bytes(), &marker);
+        assert_eq!(
+            sources,
+            [
+                vec!["ls", "ARCNIX_SHELL_HISTORY_x 1 /fake", ""],
+                vec!["make", ""]
+            ]
+        );
+        assert_eq!(format_for("/home/u/.zhistory"), Format::Zsh);
+        assert_eq!(
+            format_for("/home/u/.local/share/fish/fish_history"),
+            Format::Fish
+        );
     }
 
     #[test]
@@ -331,6 +380,40 @@ mod tests {
         let bytes = [b'e', b'c', b'h', b'o', b' ', 0xc4, 0x83, 0xa3, b'\n'];
         assert_eq!(decode(&bytes, Format::Zsh), "echo ă\n");
         assert_eq!(decode("plain".as_bytes(), Format::Bash), "plain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_remote_script_prints_files_newest_first_under_sh() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("arcnix-history-sh-{}", crate::new_id()));
+        std::fs::create_dir_all(home.join(".local/share/fish"))?;
+        let result = (|| -> Result<()> {
+            std::fs::write(home.join(".bash_history"), "old bash\n")?;
+            std::fs::write(
+                home.join(".local/share/fish/fish_history"),
+                "- cmd: newer fish\n  when: 1\n",
+            )?;
+            let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            std::fs::File::options()
+                .write(true)
+                .open(home.join(".bash_history"))?
+                .set_modified(old)?;
+            let marker = marker("t");
+            // The login shell runs the command line; here that is sh too.
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script(&marker))
+                .env("HOME", &home)
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                recent(split_remote(&output.stdout, &marker)),
+                ["newer fish", "old bash"]
+            );
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&home)?;
+        result
     }
 
     #[test]
@@ -342,6 +425,12 @@ mod tests {
             big.push_str("\nlast command\n");
             std::fs::write(home.join(".bash_history"), big)?;
             std::fs::write(home.join(".zsh_history"), ": 1:0;zsh one\n")?;
+            // zsh's file is the more recent one.
+            let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+            std::fs::File::options()
+                .write(true)
+                .open(home.join(".bash_history"))?
+                .set_modified(old)?;
             let commands = read_local(&home)?;
             assert_eq!(commands.first().map(String::as_str), Some("zsh one"));
             assert!(commands.iter().any(|c| c == "last command"));
