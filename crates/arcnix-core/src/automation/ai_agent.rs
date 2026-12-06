@@ -163,6 +163,9 @@ fn text(value: &Value, key: &str, limit: usize) -> String {
         .collect()
 }
 
+/// A service name as the model gave it. Windows names may hold `$` and
+/// spaces (MSSQL$SQLEXPRESS); each reader still checks and quotes the name
+/// for its own system, so systemd refuses those there.
 fn unit(value: &Value) -> Result<String> {
     let unit = value["unit"].as_str().unwrap_or_default().trim();
     ensure!(
@@ -170,7 +173,7 @@ fn unit(value: &Value) -> Result<String> {
             && !unit.starts_with('-')
             && unit
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"-_.:@".contains(&c)),
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.:@$ ".contains(&c)),
         "The assistant asked for an invalid service name"
     );
     Ok(unit.to_owned())
@@ -364,7 +367,8 @@ const GROUP_LIMIT: usize = 40;
 
 /// Failed, stopped and running services. The listers differ: systemd marks
 /// failures and enabled units that aren't running, launchd leaves a
-/// non-zero exit status, and Windows reports only "Running" and "Stopped".
+/// non-zero exit status, and Windows reports its own state names in `sub`
+/// (Running, Stopped, Start Pending, Paused, ...).
 fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String {
     let failed: Vec<_> = list
         .iter()
@@ -387,7 +391,7 @@ fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String
     let changing: Vec<_> = list
         .iter()
         .filter(|s| match os {
-            HostOs::Windows => !matches!(s.sub.as_str(), "Running" | "Stopped"),
+            HostOs::Windows => matches!(s.sub.as_str(), "Start Pending" | "Stop Pending"),
             _ => !["active", "inactive", "failed"].contains(&s.active.as_str()),
         })
         .collect();
@@ -672,11 +676,23 @@ mod tests {
             &[
                 service("Spooler", "inactive", "Stopped", "enabled"),
                 service("W32Time", "active", "Running", "enabled"),
-                service("Spooler2", "inactive", "Stop Pending", "enabled"),
+                service("MSSQL$SQLEXPRESS", "inactive", "Stop Pending", "enabled"),
+                service("Fax", "inactive", "Paused", "manual"),
             ],
             HostOs::Windows,
         );
-        assert!(windows.contains("Starting, restarting or stopping: 1\nSpooler2"));
+        assert!(windows.contains("Starting, restarting or stopping: 1\nMSSQL$SQLEXPRESS\t"));
+        assert!(windows.contains("(some start later or on demand): 1\nSpooler\t"));
+        assert!(!windows.contains("Fax"));
+        assert_eq!(
+            parse_step(r#"{"tool":"service_status","unit":"MSSQL$SQLEXPRESS"}"#).unwrap(),
+            Step::Call {
+                note: String::new(),
+                tool: Tool::ServiceStatus {
+                    unit: "MSSQL$SQLEXPRESS".into()
+                }
+            }
+        );
         assert!(
             windows.contains("doesn't report failed services") && !windows.contains("Failed (")
         );
