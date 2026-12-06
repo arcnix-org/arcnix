@@ -146,13 +146,21 @@ fn ensure_linux(remote: &RemoteSession) -> Result<()> {
     Ok(())
 }
 
+/// Keep the login shell from interpreting the script, including backslashes
+/// inside Python strings. The carrier itself has no shell-specific escapes.
+fn shell_command(script: &str) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(script);
+    format!("exec /bin/sh -c 's=$(printf %s {encoded} | base64 -d) && exec /bin/sh -c \"$s\"'")
+}
+
 /// Run the helper as the connected account.
 fn run(remote: &RemoteSession, script: &str, cancel: &AtomicBool) -> Result<String> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let output = remote.exec_stream_checked(
-        script,
-        None,
+        "exec /bin/sh -s",
+        Some(script.as_bytes()),
         Duration::from_secs(25),
         Some(cancel),
         false,
@@ -227,13 +235,14 @@ pub fn send(
     if !administrator {
         return receipt(&run(remote, &script, cancel)?, target).map(Outcome::Signalled);
     }
-    let (root, sudo) = crate::operations::identity(remote)?;
+    let identity = run(remote, crate::operations::IDENTITY_COMMAND, cancel)?;
+    let (root, sudo) = crate::operations::parse_identity(&identity)?;
     ensure!(!cancel.load(Ordering::Acquire), "Process action cancelled");
     let ran = administrator::run(
         remote,
         administrator::Request {
             label: "End process",
-            script,
+            script: shell_command(&script),
             root,
             sudo,
             password,
@@ -365,6 +374,40 @@ mod tests {
                 Err(message) => Err(message),
             },
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn helper_preserves_trailing_empty_arguments() -> Result<()> {
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", "import time; time.sleep(60)", "", ""])
+            .spawn()?;
+        let result = (|| -> Result<()> {
+            let details = describe_local(child.id())?;
+            assert!(details.command_line.ends_with(" '' ''"), "{details:?}");
+            assert!(!details.command_line_truncated);
+            Ok(())
+        })();
+        let _ = child.kill();
+        child.wait()?;
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn administrator_carrier_preserves_script_bytes() -> Result<()> {
+        let shell =
+            std::env::var("ARCNIX_TEST_PROCESS_LOGIN_SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let script = r#"printf '%s' "backslash: \\ and quote: ' !""#;
+        let output = std::process::Command::new(shell)
+            .args(["-c", &shell_command(script)])
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout)?,
+            r"backslash: \ and quote: ' !"
+        );
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

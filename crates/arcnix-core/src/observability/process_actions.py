@@ -277,7 +277,8 @@ def describe(pid):
             raw = read_at(directory, 'cmdline', 65536)
         except OSError:
             pass
-        words = raw.rstrip(b'\0').split(b'\0') if raw else []
+        terminated = raw[:-1] if raw.endswith(b'\0') else raw
+        words = terminated.split(b'\0') if raw else []
         # Quoted like a shell would need it, so a copied line keeps its arguments.
         line = visible(' '.join(quote(word) for word in words), COMMAND_LINE_LIMIT)
         start_ticks = int(fields[19])
