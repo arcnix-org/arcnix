@@ -4252,7 +4252,7 @@ systemd 无法启动定时器，因此没有保留任何内容：{}	systemd coul
 这台电脑上已找不到 Shell {id}。	The shell {id} is no longer available on this computer.
 命令提示符	Command Prompt
 AI 助手	AI assistant
-在终端中描述任务即可获得命令，或请它解释选中的文本。只有你在助手中输入的内容或选择解释的文本会发送给服务商，并附带服务器的操作系统和 shell 名称。在你提问之前不会发送任何内容。	Describe a task in the terminal to get a command, or ask for an explanation of selected text. Only what you type in the assistant or choose to explain is sent to the provider, with the server's operating system and shell names. Nothing is sent until you ask.
+为整个主程序选择一个 AI 服务商，所有服务器共用。生成命令时会发送你的请求、操作系统和 shell 名称；解释时会发送你选择的文本。调查还会发送所显示的服务器结果，包括进程、服务、磁盘使用情况和最近的日志。只有在你提问时才会向所选服务商发送请求。	Choose one AI provider for the whole application, shared by all servers. Command generation sends your request, operating system and shell names; Explain sends the text you select. Investigate also sends the displayed server results, including processes, services, disk usage and recent logs. Requests go to your selected provider only when you ask.
 服务商	Provider
 模型	Model
 接口地址	Endpoint
@@ -4432,3 +4432,4 @@ Nice 值	Nice
 颁发者	Issued by
 仍然继续	Continue anyway
 只有在信任此服务器且指纹与预期一致时才继续。阿牛桌面会在关闭前允许此站点使用这张证书；证书不同时会再次询问。	Continue only if you trust this server and the fingerprint is the one you expect. Arcnix allows this certificate for this site until it closes; a different certificate asks again.
+调查会向你选择的 AI 服务商发送所显示的服务器结果，包括最近的日志。	Investigate sends the displayed server results, including recent logs, to your selected AI provider.

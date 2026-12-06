@@ -424,6 +424,11 @@ pub(crate) fn bar_widget(ui: Ui) -> impl Widget {
                     .class("icon-button")
                     .on_press(move || close.close_terminal_assistant()),
             )),
+            when(state.map(|s| assistant_ui::configured(s) && terminal_agent::available(s)), || {
+                text().class("subtle").content(i18n::bind(
+                    "Investigate sends the displayed server results, including recent logs, to your selected AI provider.",
+                ))
+            }),
             when(state.map(|s| !assistant_ui::configured(s)), move || {
                 let settings = settings.clone();
                 row().class("terminal-assistant-setup").fill((
