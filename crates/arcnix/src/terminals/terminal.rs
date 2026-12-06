@@ -824,7 +824,7 @@ impl Ui {
                 }
             }
             "explain" if !context.too_large && !context.selection.trim().is_empty() => {
-                self.explain_terminal_text(context.selection)
+                self.explain_terminal_text(context.selection, false)
             }
             "rename" => self.terminal_begin_name(context.id),
             "close" if context.id > 0 => self.terminal_close_tab(context.id),

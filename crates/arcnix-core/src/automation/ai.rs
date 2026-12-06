@@ -21,6 +21,10 @@ const ENDPOINT_LIMIT: usize = 512;
 pub const EXPLAIN_LIMIT: usize = 16 * 1024;
 /// A request typed for command generation at most.
 pub const REQUEST_LIMIT: usize = 2048;
+/// Output tokens allowed for a reply. Models that think spend part of this
+/// before they answer (some always think), so it is far above the answer's
+/// own length; only the tokens used are billed.
+pub const REPLY_TOKENS: u32 = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
@@ -216,7 +220,7 @@ pub fn preset_by_id(id: &str) -> Option<&'static Preset> {
 
 /// The assistant's provider choice. Off while `provider` is empty.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct AiSettings {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub provider: String,
@@ -259,7 +263,12 @@ impl AiSettings {
         if self.is_off() {
             return Ok(());
         }
-        ensure!(self.preset().is_some(), "Unknown AI provider");
+        // An unknown provider, from a newer version, leaves the assistant
+        // unusable until another is chosen, not the whole configuration.
+        ensure!(
+            self.provider.len() <= 64 && !self.provider.chars().any(char::is_control),
+            "Unknown AI provider"
+        );
         ensure!(
             self.model.len() <= MODEL_LIMIT && !self.model.chars().any(char::is_control),
             "Enter a model name of up to 128 characters"
@@ -313,8 +322,11 @@ fn check_model(protocol: Protocol, model: &str) -> Result<()> {
 fn check_endpoint(endpoint: &str, with_key: bool) -> Result<Url> {
     let url = Url::parse(endpoint).context("Enter the provider's endpoint URL in Settings")?;
     ensure!(
-        url.username().is_empty() && url.password().is_none() && url.query().is_none(),
-        "The endpoint can't contain a user name, password or query"
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "The endpoint can't contain a user name, password, query or fragment"
     );
     let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
     let local = host.eq_ignore_ascii_case("localhost")
@@ -539,6 +551,9 @@ fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .timeout(timeout)
         .user_agent(concat!("Arcnix/", env!("CARGO_PKG_VERSION")))
+        // A redirect would carry the key header to another address, maybe
+        // over plain HTTP: reqwest only strips standard auth headers.
+        .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
 
@@ -547,6 +562,11 @@ fn read_json(response: reqwest::blocking::Response) -> Result<Value> {
     let mut body = Vec::new();
     response.take(RESPONSE_LIMIT).read_to_end(&mut body)?;
     let text = String::from_utf8_lossy(&body);
+    ensure!(
+        !status.is_redirection(),
+        "The endpoint redirects to another address (HTTP {}); enter the final address in Settings",
+        status.as_u16()
+    );
     if !status.is_success() {
         return Err(status_error(status.as_u16(), &text));
     }
@@ -684,7 +704,7 @@ pub fn generate_command(
         connection,
         &command_prompt(request),
         &[Message::user(text)],
-        1024,
+        REPLY_TOKENS,
     )?;
     parse_command(&reply)
 }
@@ -754,7 +774,7 @@ pub fn explain(
          Be concise: a few short paragraphs or a short list. Plain text, no Markdown headings.\n\
          Write in {language}."
     );
-    let reply = complete(connection, &prompt, &[Message::user(text)], 1500)?;
+    let reply = complete(connection, &prompt, &[Message::user(text)], REPLY_TOKENS)?;
     Ok(reply.trim().to_owned())
 }
 
@@ -815,7 +835,15 @@ mod tests {
         };
         assert!(bad_model.connection("k").is_err());
         assert!(AiSettings::default().validate().is_ok());
-        assert!(settings("nope").validate().is_err());
+        // A provider from a newer version still loads; it just can't connect.
+        assert!(settings("bedrock").validate().is_ok());
+        assert!(
+            serde_json::from_str::<AiSettings>(r#"{"provider":"x","future":1}"#)
+                .unwrap()
+                .connection("k")
+                .is_err()
+        );
+        assert!(check_endpoint("https://llm.example/v1#prod", true).is_err());
     }
 
     #[test]

@@ -85,10 +85,13 @@ pub(crate) fn with_connection<T>(
     settings: &AiSettings,
     work: impl FnOnce(&ai::Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let key = if settings.is_off() {
-        Zeroizing::default()
-    } else {
-        read_key(&settings.provider)?
+    let optional = settings.preset().is_none_or(|preset| preset.key_optional);
+    let key = match read_key(&settings.provider) {
+        _ if settings.is_off() => Zeroizing::default(),
+        Ok(key) => key,
+        // A local server needs no key, so a missing keychain doesn't matter.
+        Err(_) if optional => Zeroizing::default(),
+        Err(error) => return Err(error),
     };
     work(&settings.connection(&key)?)
 }

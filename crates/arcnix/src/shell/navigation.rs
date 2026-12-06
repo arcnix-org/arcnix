@@ -61,6 +61,9 @@ impl Ui {
             self.observability_enter();
             self.terminal_enter();
         }
+        if page == Page::Settings {
+            self.check_ai_key();
+        }
     }
 }
 

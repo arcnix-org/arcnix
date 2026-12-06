@@ -4301,7 +4301,7 @@ API 密钥	API key
 模型名称只能包含字母、数字和 - . _ : @ /	The model name may contain letters, digits and - . _ : @ /
 请输入 Gemini 模型名称，例如 gemini-2.5-flash	Enter a Gemini model name such as gemini-2.5-flash
 请在设置中输入服务商的接口地址	Enter the provider's endpoint URL in Settings
-接口地址不能包含用户名、密码或查询参数	The endpoint can't contain a user name, password or query
+接口地址不能包含用户名、密码、查询参数或片段	The endpoint can't contain a user name, password, query or fragment
 请使用 HTTPS 接口地址，以免以明文发送 API 密钥	Use an HTTPS endpoint, so the API key isn't sent in plain text
 请输入 HTTP 或 HTTPS 接口地址	Enter an HTTP or HTTPS endpoint
 请在设置中输入你的 Azure OpenAI 接口地址	Enter your Azure OpenAI endpoint in Settings
@@ -4348,3 +4348,5 @@ Ollama（本机）	Ollama (local)
 服务商拒绝了请求（HTTP {}）	The provider refused the request (HTTP {})
 服务商拒绝了请求（HTTP {}）：{}	The provider refused the request (HTTP {}): {}
 解释	Explain
+接口地址会重定向到其他地址（HTTP {}）；请在设置中输入最终地址	The endpoint redirects to another address (HTTP {}); enter the final address in Settings
+此命令是为另一个终端标签页生成的。	This command was written for another terminal tab.

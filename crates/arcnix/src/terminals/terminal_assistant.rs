@@ -9,24 +9,17 @@ use crate::i18n::desktop::icon_action;
 use crate::terminal::Status;
 use crate::{assistant_ui, *};
 
-#[derive(Clone, Default, PartialEq)]
-enum Answer {
-    #[default]
-    None,
-    Command(GeneratedCommand),
-    /// An explanation and a short form of the text it explains.
-    Explanation {
-        text: String,
-        of: String,
-    },
-}
-
 #[derive(Clone, Default)]
 pub(crate) struct Bar {
     pub(crate) open: bool,
     request: String,
     busy: Option<u64>,
-    answer: Answer,
+    command: Option<GeneratedCommand>,
+    /// The terminal tab the command was written for: its OS and shell went
+    /// into the prompt, so it is only typed there.
+    session: u64,
+    /// An explanation and a short form of the text it explains.
+    explanation: Option<(String, String)>,
     error: String,
 }
 
@@ -74,7 +67,11 @@ fn shell(s: &State) -> String {
         return "the default WSL shell (usually bash)".into();
     }
     if system(s) == "Windows" {
-        return "PowerShell".into();
+        return if s.local_desktop.is_some() {
+            "Windows PowerShell".into()
+        } else {
+            "the SSH login shell (cmd.exe unless OpenSSH's DefaultShell is set)".into()
+        };
     }
     if s.local_desktop.is_some()
         && let Ok(shell) = std::env::var("SHELL")
@@ -96,6 +93,15 @@ fn typeable(command: &str) -> bool {
     !command.chars().any(char::is_control)
 }
 
+/// The suggested command, if it can be typed into the active tab now.
+fn insertable(s: &State) -> Option<&str> {
+    let bar = bar(s);
+    bar.command
+        .as_ref()
+        .map(|command| command.command.as_str())
+        .filter(|command| writable(s) && s.terminal.id == bar.session && typeable(command))
+}
+
 fn short(text: &str) -> String {
     let line = text.trim().replace(['\r', '\n'], " ");
     if line.chars().count() > 120 {
@@ -107,22 +113,20 @@ fn short(text: &str) -> String {
 
 impl Ui {
     pub(crate) fn toggle_terminal_assistant(&self) {
-        let open = self.state.revise(|s| {
-            let bar = bar_mut(s);
-            bar.open = !bar.open;
-            bar.open
-        });
-        if !open {
-            self.focus_terminal();
+        if self.state.with(|s| bar(s).open) {
+            self.close_terminal_assistant();
+        } else {
+            self.state.revise(|s| bar_mut(s).open = true);
         }
     }
 
     fn close_terminal_assistant(&self) {
-        self.state.revise(|s| bar_mut(s).open = false);
-        self.focus_terminal();
-    }
-
-    fn focus_terminal(&self) {
+        // A reply still on its way is dropped.
+        self.state.revise(|s| {
+            let bar = bar_mut(s);
+            bar.open = false;
+            bar.busy = None;
+        });
         let id = self.state.with(|s| s.terminal.id);
         self.terminal_ui_command(id, "focus");
     }
@@ -148,9 +152,12 @@ impl Ui {
         };
         let serial = assistant_ui::next_serial();
         self.state.revise(|s| {
+            let session = s.terminal.id;
             let bar = bar_mut(s);
             bar.busy = Some(serial);
-            bar.answer = Answer::None;
+            bar.command = None;
+            bar.session = session;
+            bar.explanation = None;
             bar.error.clear();
         });
         self.assistant_request(
@@ -166,15 +173,16 @@ impl Ui {
                 }
                 bar.busy = None;
                 match result {
-                    Ok(command) => bar.answer = Answer::Command(command),
+                    Ok(command) => bar.command = Some(command),
                     Err(error) => bar.error = error,
                 }
             },
         );
     }
 
-    /// Explain `text`, chosen in the terminal.
-    pub(crate) fn explain_terminal_text(&self, text: String) {
+    /// Explain `text`, chosen in the terminal, or the suggested command
+    /// when `suggestion` is set; the suggestion then stays.
+    pub(crate) fn explain_terminal_text(&self, text: String, suggestion: bool) {
         let text = ai::clip(text.trim(), ai::EXPLAIN_LIMIT).to_owned();
         if text.is_empty() {
             return;
@@ -192,7 +200,10 @@ impl Ui {
             let bar = bar_mut(s);
             bar.open = true;
             bar.busy = Some(serial);
-            bar.answer = Answer::None;
+            if !suggestion {
+                bar.command = None;
+            }
+            bar.explanation = None;
             bar.error.clear();
         });
         self.assistant_request(
@@ -208,7 +219,7 @@ impl Ui {
                 }
                 bar.busy = None;
                 match result {
-                    Ok(text) => bar.answer = Answer::Explanation { text, of },
+                    Ok(text) => bar.explanation = Some((text, of)),
                     Err(error) => bar.error = error,
                 }
             },
@@ -216,24 +227,19 @@ impl Ui {
     }
 
     fn insert_assistant_command(&self) {
-        let command = self.state.with(|s| match &bar(s).answer {
-            Answer::Command(command) if writable(s) && typeable(&command.command) => {
-                Some(command.command.clone())
-            }
-            _ => None,
-        });
-        if let Some(command) = command {
+        if let Some(command) = self.state.with(|s| insertable(s).map(str::to_owned)) {
             self.stage_terminal_paste(command);
             self.close_terminal_assistant();
         }
     }
 
+    fn suggested_command(&self) -> Option<String> {
+        self.state
+            .with(|s| bar(s).command.as_ref().map(|c| c.command.clone()))
+    }
+
     fn copy_assistant_command(&self) {
-        let command = self.state.with(|s| match &bar(s).answer {
-            Answer::Command(command) => Some(command.command.clone()),
-            _ => None,
-        });
-        if let Some(command) = command
+        if let Some(command) = self.suggested_command()
             && let Err(error) = clipboard::copy(&command)
         {
             self.error(format!("Cannot copy the command: {error:#}"));
@@ -244,98 +250,97 @@ impl Ui {
         self.state
             .revise(|s| s.settings_section = navigation::SettingsSection::Assistant);
         self.navigate(navigation::Page::Settings);
-        self.check_ai_key();
     }
 }
 
-fn answer_widget(ui: Ui) -> impl Widget {
+fn command_widget(ui: Ui) -> impl Widget {
     let state = ui.state;
     let (insert, copy, explain) = (ui.clone(), ui.clone(), ui.clone());
-    fragment((
-        when(
-            state.map(|s| matches!(bar(s).answer, Answer::Command(_))),
-            move || {
-                let (insert, copy, explain) = (insert.clone(), copy.clone(), explain.clone());
-                col().class("terminal-assistant-answer").fill((
-                    text()
-                        .class("terminal-assistant-command")
-                        .selectable(true)
-                        .content(state.map(|s| match &bar(s).answer {
-                            Answer::Command(command) => command.command.clone(),
-                            _ => String::new(),
-                        })),
-                    text()
-                        .class("terminal-assistant-explanation subtle")
-                        .selectable(true)
-                        .content(state.map(|s| match &bar(s).answer {
-                            Answer::Command(command) => command.explanation.clone(),
-                            _ => String::new(),
-                        })),
-                    row().class("terminal-assistant-actions").fill((
-                        sapid::button()
-                            .class("button primary")
-                            .label(i18n::bind("Insert"))
-                            .enabled(state.map(|s| {
-                                writable(s)
-                                    && matches!(&bar(s).answer, Answer::Command(c) if typeable(&c.command))
-                            }))
-                            .on_press(move || insert.insert_assistant_command()),
-                        sapid::button()
-                            .class("button")
-                            .label(i18n::bind("Copy"))
-                            .on_press(move || copy.copy_assistant_command()),
-                        sapid::button()
-                            .class("button")
-                            .label(i18n::bind("Explain"))
-                            .on_press(move || {
-                                let command = explain.state.with(|s| match &bar(s).answer {
-                                    Answer::Command(command) => Some(command.command.clone()),
-                                    _ => None,
-                                });
-                                if let Some(command) = command {
-                                    explain.explain_terminal_text(command);
-                                }
-                            }),
-                        text().class("subtle").content(i18n::bind(state.map(|s| {
-                            match &bar(s).answer {
-                                Answer::Command(c) if !typeable(&c.command) => {
-                                    "This command spans several lines, so it can only be copied."
-                                }
-                                _ => "Check the command before you press Enter.",
-                            }
-                            .to_owned()
-                        }))),
-                    )),
-                ))
-            },
-        ),
-        when(
-            state.map(|s| matches!(bar(s).answer, Answer::Explanation { .. })),
-            move || {
-                col().class("terminal-assistant-answer").fill((
-                    text()
-                        .class("terminal-assistant-subject subtle")
-                        .content(state.map(|s| match &bar(s).answer {
-                            Answer::Explanation { of, .. } => of.clone(),
-                            _ => String::new(),
-                        })),
-                    text()
-                        .class("terminal-assistant-explanation")
-                        .selectable(true)
-                        .content(state.map(|s| match &bar(s).answer {
-                            Answer::Explanation { text, .. } => text.clone(),
-                            _ => String::new(),
-                        })),
-                ))
-            },
-        ),
+    col().class("terminal-assistant-answer").fill((
+        text()
+            .class("terminal-assistant-command")
+            .selectable(true)
+            .content(state.map(|s| {
+                bar(s)
+                    .command
+                    .as_ref()
+                    .map(|c| c.command.clone())
+                    .unwrap_or_default()
+            })),
+        text()
+            .class("terminal-assistant-explanation subtle")
+            .selectable(true)
+            .content(state.map(|s| {
+                bar(s)
+                    .command
+                    .as_ref()
+                    .map(|c| c.explanation.clone())
+                    .unwrap_or_default()
+            })),
+        row().class("terminal-assistant-actions").fill((
+            sapid::button()
+                .class("button primary")
+                .label(i18n::bind("Insert"))
+                .enabled(state.map(|s| insertable(s).is_some()))
+                .on_press(move || insert.insert_assistant_command()),
+            sapid::button()
+                .class("button")
+                .label(i18n::bind("Copy"))
+                .on_press(move || copy.copy_assistant_command()),
+            sapid::button()
+                .class("button")
+                .label(i18n::bind("Explain"))
+                .enabled(state.map(|s| bar(s).busy.is_none()))
+                .on_press(move || {
+                    if let Some(command) = explain.suggested_command() {
+                        explain.explain_terminal_text(command, true);
+                    }
+                }),
+            text().class("subtle").content(i18n::bind(state.map(|s| {
+                let bar = bar(s);
+                match &bar.command {
+                    Some(c) if !typeable(&c.command) => {
+                        "This command spans several lines, so it can only be copied."
+                    }
+                    Some(_) if s.terminal.id != bar.session => {
+                        "This command was written for another terminal tab."
+                    }
+                    _ => "Check the command before you press Enter.",
+                }
+                .to_owned()
+            }))),
+        )),
+    ))
+}
+
+fn explanation_widget(state: Cage<State>) -> impl Widget {
+    col().class("terminal-assistant-answer").fill((
+        text()
+            .class("terminal-assistant-subject subtle")
+            .content(state.map(|s| {
+                bar(s)
+                    .explanation
+                    .as_ref()
+                    .map(|(_, of)| of.clone())
+                    .unwrap_or_default()
+            })),
+        text()
+            .class("terminal-assistant-explanation")
+            .selectable(true)
+            .content(state.map(|s| {
+                bar(s)
+                    .explanation
+                    .as_ref()
+                    .map(|(text, _)| text.clone())
+                    .unwrap_or_default()
+            })),
     ))
 }
 
 pub(crate) fn bar_widget(ui: Ui) -> impl Widget {
     let state = ui.state;
     let (ask, submit, close, settings) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
-    let dismiss = ui.clone();
+    let (dismiss, button, answer) = (ui.clone(), ui.clone(), ui.clone());
     col()
         .class("terminal-assistant")
         .name(i18n::bind("AI assistant"))
@@ -384,10 +389,7 @@ pub(crate) fn bar_widget(ui: Ui) -> impl Widget {
                             && bar(s).busy.is_none()
                             && !bar(s).request.trim().is_empty()
                     }))
-                    .on_press({
-                        let ui = ui.clone();
-                        move || ui.ask_terminal_assistant()
-                    }),
+                    .on_press(move || button.ask_terminal_assistant()),
                 icon_action("Close AI assistant", Icon::Close)
                     .class("icon-button")
                     .on_press(move || close.close_terminal_assistant()),
@@ -415,7 +417,12 @@ pub(crate) fn bar_widget(ui: Ui) -> impl Widget {
                     .selectable(true)
                     .content(i18n::bind(state.map(|s| bar(s).error.clone())))
             }),
-            answer_widget(ui),
+            when(state.map(|s| bar(s).command.is_some()), move || {
+                command_widget(answer.clone())
+            }),
+            when(state.map(|s| bar(s).explanation.is_some()), move || {
+                explanation_widget(state)
+            }),
         ))
 }
 
