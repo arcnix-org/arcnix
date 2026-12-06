@@ -609,7 +609,7 @@ impl Refused {
     /// account's balance can't cover.
     fn about_tokens(&self) -> bool {
         let reason = self.reason.to_ascii_lowercase();
-        matches!(self.status, 400 | 402 | 422)
+        matches!(self.status, 400 | 402 | 413 | 422)
             && [
                 "max_tokens",
                 "max_completion_tokens",
@@ -620,6 +620,7 @@ impl Refused {
                 "maximum context",
                 "in the completion",
                 "reduce the length",
+                "tokens per minute",
             ]
             .iter()
             .any(|word| reason.contains(word))
@@ -854,7 +855,7 @@ pub fn generate_command(
 }
 
 fn parse_command(reply: &str) -> Result<GeneratedCommand> {
-    let value = first_object(reply)
+    let value = first_object(reply, &["command"])
         .context("The assistant's reply wasn't in the expected format; try again")?;
     let command = value["command"]
         .as_str()
@@ -883,15 +884,24 @@ fn parse_command(reply: &str) -> Result<GeneratedCommand> {
     })
 }
 
-/// The first JSON object in a model's reply, ignoring text around it.
-pub fn first_object(reply: &str) -> Option<Value> {
-    reply.match_indices('{').find_map(|(start, _)| {
+/// The first JSON object in a model's reply that has one of `keys`, or
+/// else the first object at all, ignoring text around it: reasoning before
+/// the answer may hold `{}` or a draft.
+pub fn first_object(reply: &str, keys: &[&str]) -> Option<Value> {
+    let mut objects = reply.match_indices('{').filter_map(|(start, _)| {
         serde_json::Deserializer::from_str(&reply[start..])
             .into_iter::<Value>()
             .next()
             .and_then(|value| value.ok())
             .filter(Value::is_object)
-    })
+    });
+    let first = objects.next()?;
+    if keys.iter().any(|key| first[*key].is_string()) {
+        return Some(first);
+    }
+    objects
+        .find(|value| keys.iter().any(|key| value[*key].is_string()))
+        .or(Some(first))
 }
 
 /// `text` cut to at most `limit` bytes on a character boundary.
@@ -1032,13 +1042,32 @@ mod tests {
         assert!(!refused(400, "invalid model").about_tokens());
         assert!(
             refused(
+                413,
+                "Request too large on tokens per minute (TPM): Limit 6000, Requested 8300"
+            )
+            .about_tokens()
+        );
+        assert_eq!(
+            first_object(
+                r#"Use find . -exec rm {} \; then {"command":"find /var -size +1G","explanation":"x"}"#,
+                &["command"]
+            )
+            .unwrap()["command"],
+            "find /var -size +1G"
+        );
+        assert!(
+            refused(
                 400,
                 "This model's maximum context length is 8192 tokens. However, you requested 8250 tokens"
             )
             .about_tokens()
         );
         assert_eq!(
-            first_object(r#"{"command":"ls","explanation":"x"} Replace {file} first."#).unwrap()["command"],
+            first_object(
+                r#"{"command":"ls","explanation":"x"} Replace {file} first."#,
+                &["command"]
+            )
+            .unwrap()["command"],
             "ls"
         );
     }
