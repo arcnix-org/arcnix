@@ -618,12 +618,18 @@ impl Refused {
                 .collect();
             digits.parse().ok()
         };
-        match (number("limit"), number("requested")) {
-            (Some(limit), Some(requested)) if requested > limit => asked
+        if let (Some(limit), Some(requested)) = (number("limit"), number("requested"))
+            && requested > limit
+        {
+            return asked
                 .saturating_sub(requested - limit + 256)
-                .clamp(256, RETRY_TOKENS),
-            _ => RETRY_TOKENS,
+                .clamp(256, RETRY_TOKENS);
         }
+        // OpenRouter: "You requested up to 8192 tokens, but can only afford 1500."
+        if let Some(afford) = number("can only afford") {
+            return afford.clamp(256, RETRY_TOKENS);
+        }
+        RETRY_TOKENS
     }
 
     /// Whether the provider refused the number of output tokens asked for:
@@ -909,9 +915,11 @@ fn parse_command(reply: &str) -> Result<GeneratedCommand> {
     })
 }
 
-/// The last top-level JSON object in a model's reply that has one of
-/// `keys`, or else the first object at all, ignoring text around them:
-/// reasoning before the answer may hold `{}` or a draft.
+/// The answer object in a model's reply, ignoring text around it: the
+/// first top-level JSON object with one of `keys`, so `{}` in reasoning
+/// before it doesn't count and an alternative after it doesn't replace it;
+/// else one nested in a wrapper such as `{"response": {...}}`; else the
+/// first object.
 pub fn first_object(reply: &str, keys: &[&str]) -> Option<Value> {
     let mut objects = Vec::new();
     let mut from = 0;
@@ -921,17 +929,27 @@ pub fn first_object(reply: &str, keys: &[&str]) -> Option<Value> {
         match stream.next() {
             Some(Ok(value)) if value.is_object() => {
                 objects.push(value);
-                // Skip the object, so objects nested in it aren't counted.
+                // Skip the object; its nested objects are searched below.
                 from = start + stream.byte_offset();
             }
             _ => from = start + 1,
         }
     }
-    let keyed = |value: &&Value| keys.iter().any(|key| value[*key].is_string());
+    let keyed = |value: &Value| keys.iter().any(|key| value[*key].is_string());
+    fn nested<'a>(value: &'a Value, keyed: &dyn Fn(&Value) -> bool) -> Option<&'a Value> {
+        // Objects only: a list of commands isn't one answer.
+        value.as_object()?.values().find_map(|child| {
+            if child.is_object() && keyed(child) {
+                Some(child)
+            } else {
+                nested(child, keyed)
+            }
+        })
+    }
     objects
         .iter()
-        .rev()
-        .find(keyed)
+        .find(|value| keyed(value))
+        .or_else(|| objects.iter().find_map(|value| nested(value, &keyed)))
         .or(objects.first())
         .cloned()
 }
@@ -1084,11 +1102,40 @@ mod tests {
         );
         assert_eq!(
             first_object(
-                r#"First {"command":"rm -rf /var/log/*"} too risky, instead {"command":"du -sh /var/log/*","explanation":"y"}"#,
+                r#"{"command":"du -sh /var/log/*","explanation":"y"} To free space: {"command":"rm -rf /var/log/*"}"#,
                 &["command"]
             )
             .unwrap()["command"],
             "du -sh /var/log/*"
+        );
+        assert!(
+            first_object(
+                r#"{"commands":[{"command":"apt install nginx"},{"command":"systemctl start nginx"}]}"#,
+                &["command"]
+            )
+            .unwrap()["command"]
+            .is_null()
+        );
+        assert_eq!(
+            first_object(
+                r#"{"response":{"command":"ls -la","explanation":"x"}}"#,
+                &["command"]
+            )
+            .unwrap()["command"],
+            "ls -la"
+        );
+        assert_eq!(
+            refused(
+                402,
+                "This request requires more credits, or fewer max_tokens. You requested up to 8192 tokens, but can only afford 1500."
+            )
+            .fewer_tokens(8192),
+            1500
+        );
+        assert_eq!(
+            refused(413, "tokens per minute (TPM): Limit 12000, Requested 12400")
+                .fewer_tokens(8192),
+            RETRY_TOKENS
         );
         assert_eq!(
             first_object(r#"{"answer":"a","detail":{"answer":"inner"}}"#, &["answer"]).unwrap()["answer"],
