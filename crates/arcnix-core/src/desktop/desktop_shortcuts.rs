@@ -30,6 +30,7 @@ pub enum Action {
     TerminalSelectAll,
     TerminalClear,
     TerminalContext,
+    TerminalAssistant,
     FilesNewTab,
     FilesDuplicateWindow,
     FilesEditPath,
@@ -130,6 +131,7 @@ pub const GROUPS: &[(Scope, &[Binding])] = &[
             key(Action::TerminalSelectAll, "Select all", "Ctrl+Shift+A"),
             key(Action::TerminalClear, "Clear display", "Ctrl+Shift+L"),
             key(Action::TerminalContext, "Context menu", "Shift+F10"),
+            key(Action::TerminalAssistant, "AI assistant", "Ctrl+Shift+I"),
         ],
     ),
     (
@@ -248,6 +250,7 @@ impl Preset {
                 Action::TerminalPaste | Action::FilesPaste => return "Meta+V",
                 Action::TerminalSelectAll | Action::FilesSelectAll => return "Meta+A",
                 Action::TerminalClear => return "Meta+K",
+                Action::TerminalAssistant => return "Meta+I",
                 Action::FilesOpen => return "Meta+O",
                 Action::FilesCopyPaths => return "Alt+Meta+C",
                 Action::FilesProperties => return "Meta+I",

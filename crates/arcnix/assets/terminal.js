@@ -293,6 +293,14 @@
             handledKeys.add(event);event.preventDefault();event.stopImmediatePropagation();return true;
         }
         if(event.target.closest('[role=dialog]'))return false;
+        // The assistant's field keeps its editing keys; only its own shortcut
+        // (to close it) is handled here.
+        if(event.target.closest('.terminal-assistant')){
+            if(!arcnixKeys.matches(event, 'terminal_assistant', 'Ctrl+Shift+I'))return false;
+            const state=metadata();
+            if(state)emit({kind:'shortcut',id:state.id,action:'assistant'});
+            handledKeys.add(event);event.preventDefault();event.stopImmediatePropagation();return true;
+        }
         // The Commands panel's search field keeps its own editing keys.
         if(event.target.closest('.terminal-commands'))return false;
         if (event.target.closest('.app-terminal .app-settings-drawer.open')) return shortcutKey(event, tabCommands);
@@ -337,12 +345,22 @@
         ...tabCommands,
         ['terminal_select_all', 'Ctrl+Shift+A', 'select_all'],
         ['terminal_clear', 'Ctrl+Shift+L', 'clear'],
+        ['terminal_assistant', 'Ctrl+Shift+I', 'assistant'],
     ];
+    // Put the caret in the assistant's field once the bar appears.
+    function focusAssistant(tries = 20) {
+        requestAnimationFrame(() => {
+            const field = document.querySelector('.terminal-module:not(.hidden) .terminal-assistant input');
+            if (field) field.focus();
+            else if (tries > 0) focusAssistant(tries - 1);
+        });
+    }
     function shortcutKey(event, commands = terminalCommands) {
         const action = commands.find(([id, fallback]) => arcnixKeys.matches(event, id, fallback))?.[2];
         if(!action)return false;
         const state=metadata();
         if(!state)return false;
+        if(action==='assistant' && !document.querySelector('.terminal-module:not(.hidden) .terminal-assistant'))focusAssistant();
         emit({kind:'shortcut',id:state.id,action});
         handledKeys.add(event);event.preventDefault();event.stopImmediatePropagation();return true;
     }
@@ -379,6 +397,7 @@
             if(surface && openContext(surface,{clientX:box.right,clientY:box.bottom},false)){event.preventDefault();event.stopImmediatePropagation();}
             return;
         }
+        if(event.target.closest('.terminal-assistant-toggle:not(.active)'))focusAssistant();
         const copyButton=event.target.closest(".terminal-copy"),pasteButton=event.target.closest(".terminal-paste");
         if(copyButton && !copyButton.disabled){event.preventDefault();event.stopImmediatePropagation();copy();engine?.term.focus();}
         if(pasteButton && !pasteButton.disabled && engine){event.preventDefault();event.stopImmediatePropagation();emit({kind:"paste",id:engine.id});engine.term.focus();}

@@ -224,6 +224,7 @@ pub(crate) struct SettingsState {
     pub log_directory_draft: Option<String>,
     pub transfer_concurrency_draft: Option<String>,
     pub file_association_filter: String,
+    pub assistant: crate::assistant_ui::Form,
 }
 
 impl Ui {
@@ -472,6 +473,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
                     Ui::change_resource_interval,
                 ),
             ),
+            crate::assistant_ui::panel(ui.clone()),
             preferences_ui::logging(ui.clone()),
             panel(
                 &ui,
