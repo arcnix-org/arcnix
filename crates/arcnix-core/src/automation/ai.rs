@@ -621,7 +621,9 @@ impl Refused {
         if let (Some(limit), Some(requested)) = (number("limit"), number("requested"))
             && requested > limit
         {
-            return asked.saturating_sub(requested - limit + 256).max(256);
+            return asked
+                .saturating_sub(requested - limit + 256)
+                .clamp(256, RETRY_TOKENS);
         }
         // OpenRouter: "You requested up to 8192 tokens, but can only afford 1500."
         if let Some(afford) = number("can only afford") {
@@ -935,20 +937,14 @@ pub fn first_object(reply: &str, keys: &[&str]) -> Option<Value> {
     }
     let keyed = |value: &Value| keys.iter().any(|key| value[*key].is_string());
     fn nested<'a>(value: &'a Value, keyed: &dyn Fn(&Value) -> bool) -> Option<&'a Value> {
-        let children: Box<dyn Iterator<Item = &Value>> = match value {
-            Value::Object(map) => Box::new(map.values()),
-            Value::Array(items) => Box::new(items.iter()),
-            _ => return None,
-        };
-        children
-            .filter(|child| child.is_object() || child.is_array())
-            .find_map(|child| {
-                if child.is_object() && keyed(child) {
-                    Some(child)
-                } else {
-                    nested(child, keyed)
-                }
-            })
+        // Objects only: a list of commands isn't one answer.
+        value.as_object()?.values().find_map(|child| {
+            if child.is_object() && keyed(child) {
+                Some(child)
+            } else {
+                nested(child, keyed)
+            }
+        })
     }
     objects
         .iter()
@@ -1112,6 +1108,14 @@ mod tests {
             .unwrap()["command"],
             "du -sh /var/log/*"
         );
+        assert!(
+            first_object(
+                r#"{"commands":[{"command":"apt install nginx"},{"command":"systemctl start nginx"}]}"#,
+                &["command"]
+            )
+            .unwrap()["command"]
+            .is_null()
+        );
         assert_eq!(
             first_object(
                 r#"{"response":{"command":"ls -la","explanation":"x"}}"#,
@@ -1131,7 +1135,7 @@ mod tests {
         assert_eq!(
             refused(413, "tokens per minute (TPM): Limit 12000, Requested 12400")
                 .fewer_tokens(8192),
-            8192 - 400 - 256
+            RETRY_TOKENS
         );
         assert_eq!(
             first_object(r#"{"answer":"a","detail":{"answer":"inner"}}"#, &["answer"]).unwrap()["answer"],
