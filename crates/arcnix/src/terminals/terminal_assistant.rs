@@ -157,7 +157,7 @@ impl Ui {
         };
         let serial = assistant_ui::next_serial();
         self.state.revise(|s| {
-            let session = terminal::tab_key(s).to_owned();
+            let session = terminal::tab_key(s);
             let bar = bar_mut(s);
             bar.busy = Some(serial);
             bar.command = None;

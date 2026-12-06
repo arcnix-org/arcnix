@@ -1107,9 +1107,14 @@ fn tabs(ui: Ui, window: u32) -> impl Widget {
                 }),
         ))
 }
-/// The active tab's identity, kept when it reconnects.
-pub(crate) fn tab_key(s: &State) -> &str {
-    &s.terminal.persistent_id
+/// The active tab and the shell it runs: a suggestion is typed only into
+/// the tab and shell it was written for, even across a reconnect.
+pub(crate) fn tab_key(s: &State) -> String {
+    format!(
+        "{}\n{}",
+        s.terminal.persistent_id,
+        tab_shell(s).unwrap_or_default()
+    )
 }
 
 /// The explicit shell of the active tab, if it has one.

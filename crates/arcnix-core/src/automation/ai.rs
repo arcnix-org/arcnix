@@ -249,6 +249,20 @@ impl AiSettings {
         }
     }
 
+    /// Whether the endpoint is on this computer.
+    pub fn local(&self) -> bool {
+        Url::parse(self.endpoint())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .is_some_and(|host| {
+                let host = host.trim_start_matches('[').trim_end_matches(']');
+                host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+    }
+
     pub fn endpoint(&self) -> &str {
         match self.preset() {
             Some(preset) if !preset.endpoint_editable || self.endpoint.is_empty() => {
@@ -357,7 +371,9 @@ impl Connection<'_> {
             .any(|part| part.eq_ignore_ascii_case("8k"));
         if small {
             2048
-        } else if matches!(self.preset.id, "zhipu" | "openrouter") {
+        } else if self.preset.id == "zhipu"
+            && (self.model.starts_with("glm-4-") || self.model.starts_with("glm-4v"))
+        {
             4095
         } else {
             REPLY_TOKENS
@@ -508,7 +524,7 @@ fn reply_text(protocol: Protocol, reply: &Value) -> Result<String> {
             .filter_map(|part| part["text"].as_str())
             .collect(),
     };
-    let text = texts.concat();
+    let text = visible(&texts.concat()).to_owned();
     if text.trim().is_empty() {
         let reason = match protocol {
             Protocol::Anthropic => reply["stop_reason"].as_str(),
@@ -517,14 +533,80 @@ fn reply_text(protocol: Protocol, reply: &Value) -> Result<String> {
                 .as_str()
                 .or(reply["promptFeedback"]["blockReason"].as_str()),
         };
-        bail!(
-            "The provider returned no text{}",
-            reason
-                .map(|reason| format!(" ({reason})"))
-                .unwrap_or_default()
-        );
+        return Err(NoText(reason.map(str::to_owned)).into());
     }
     Ok(text)
+}
+
+/// The reply had no text, for example because thinking used the whole
+/// token budget.
+#[derive(Debug)]
+pub struct NoText(pub Option<String>);
+
+impl std::fmt::Display for NoText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(reason) => write!(f, "The provider returned no text ({reason})"),
+            None => f.write_str("The provider returned no text"),
+        }
+    }
+}
+
+impl std::error::Error for NoText {}
+
+/// A reply without the thinking some models put in `<think>` tags.
+fn visible(text: &str) -> &str {
+    if let Some((_, after)) = text.rsplit_once("</think>") {
+        after
+    } else if text.trim_start().starts_with("<think>") {
+        // Thinking that never ended: there is no answer.
+        ""
+    } else {
+        text
+    }
+}
+
+/// An error reply from the provider.
+#[derive(Debug)]
+pub struct Refused {
+    pub status: u16,
+    summary: &'static str,
+    pub reason: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.reason.is_empty() {
+            write!(f, "{} (HTTP {})", self.summary, self.status)
+        } else {
+            write!(
+                f,
+                "{} (HTTP {}): {}",
+                self.summary, self.status, self.reason
+            )
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl Refused {
+    /// Whether the provider refused the number of output tokens asked for:
+    /// older models accept fewer, and some services refuse what the
+    /// account's balance can't cover.
+    fn about_tokens(&self) -> bool {
+        let reason = self.reason.to_ascii_lowercase();
+        matches!(self.status, 400 | 402 | 422)
+            && [
+                "max_tokens",
+                "max_completion_tokens",
+                "maxoutputtokens",
+                "max_output_tokens",
+                "output tokens",
+            ]
+            .iter()
+            .any(|word| reason.contains(word))
+    }
 }
 
 /// A short reason from an error reply, for any of the three APIs.
@@ -559,11 +641,12 @@ fn status_error(status: u16, body: &str) -> anyhow::Error {
         500..=599 => "The provider is unavailable",
         _ => "The provider refused the request",
     };
-    if reason.is_empty() {
-        anyhow::anyhow!("{summary} (HTTP {status})")
-    } else {
-        anyhow::anyhow!("{summary} (HTTP {status}): {reason}")
+    Refused {
+        status,
+        summary,
+        reason,
     }
+    .into()
 }
 
 fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
@@ -613,12 +696,30 @@ pub fn complete(
     messages: &[Message],
     max_tokens: u32,
 ) -> Result<String> {
-    let prepared = prepare(
-        connection,
-        system,
-        messages,
-        max_tokens.min(connection.reply_tokens()),
-    );
+    let max_tokens = max_tokens.min(connection.reply_tokens());
+    match send_prepared(connection, system, messages, max_tokens) {
+        Err(error)
+            if max_tokens > RETRY_TOKENS
+                && error
+                    .downcast_ref::<Refused>()
+                    .is_some_and(Refused::about_tokens) =>
+        {
+            send_prepared(connection, system, messages, RETRY_TOKENS)
+        }
+        result => result,
+    }
+}
+
+/// Output tokens asked for again when a provider refuses more.
+const RETRY_TOKENS: u32 = 4096;
+
+fn send_prepared(
+    connection: &Connection,
+    system: &str,
+    messages: &[Message],
+    max_tokens: u32,
+) -> Result<String> {
+    let prepared = prepare(connection, system, messages, max_tokens);
     let mut request = client(Duration::from_secs(120))?.post(&prepared.url);
     for (name, value) in &prepared.headers {
         request = request.header(*name, value);
@@ -885,6 +986,24 @@ mod tests {
         assert_eq!(tokens("moonshot", "moonshot-v1-8k"), 2048);
         assert_eq!(tokens("moonshot", "moonshot-v1-128k"), REPLY_TOKENS);
         assert_eq!(tokens("zhipu", "glm-4-flash"), 4095);
+        assert_eq!(tokens("zhipu", "glm-4.6"), REPLY_TOKENS);
+        assert!(settings("ollama").local());
+        assert!(!settings("openai").local());
+        assert_eq!(
+            visible("<think>{\"command\":\"x\"}</think>{\"command\":\"ls\"}"),
+            "{\"command\":\"ls\"}"
+        );
+        assert_eq!(visible("<think>still thinking"), "");
+        assert_eq!(visible("plain"), "plain");
+        let refused = |status, reason: &str| Refused {
+            status,
+            summary: "x",
+            reason: reason.into(),
+        };
+        assert!(refused(400, "max_tokens: 8192 > 4096, which is the maximum").about_tokens());
+        assert!(refused(402, "requires more credits, or fewer max_tokens").about_tokens());
+        assert!(!refused(401, "max_tokens").about_tokens());
+        assert!(!refused(400, "invalid model").about_tokens());
         assert_eq!(
             first_object(r#"{"command":"ls","explanation":"x"} Replace {file} first."#).unwrap()["command"],
             "ls"

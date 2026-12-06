@@ -80,12 +80,19 @@ fn delete_key(provider: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Whether the provider is a local server that needs no key, so a keychain
+/// that can't be read doesn't matter. Other providers that may go without a
+/// key (Custom) usually have one, and need to hear the keychain failed.
+fn keyless(settings: &AiSettings) -> bool {
+    settings.preset().is_some_and(|preset| preset.key_optional) && settings.local()
+}
+
 /// Run `work` with a connection made from `settings` and the saved key.
 pub(crate) fn with_connection<T>(
     settings: &AiSettings,
     work: impl FnOnce(&ai::Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let optional = settings.preset().is_none_or(|preset| preset.key_optional);
+    let optional = keyless(settings);
     let key = match read_key(&settings.provider) {
         _ if settings.is_off() => Zeroizing::default(),
         Ok(key) => key,
@@ -146,10 +153,7 @@ impl Ui {
     pub(crate) fn check_ai_key(&self) {
         let (provider, optional) = self.state.with(|s| {
             let ai = &s.config.settings.ai;
-            (
-                ai.provider.clone(),
-                ai.preset().is_none_or(|preset| preset.key_optional),
-            )
+            (ai.provider.clone(), keyless(ai))
         });
         if provider.is_empty() {
             return;
@@ -274,12 +278,17 @@ impl Ui {
         self.assistant_request(
             move || {
                 with_connection(&settings, |connection| {
-                    ai::complete(
+                    // A small budget checks the key, endpoint and model. A
+                    // model that spends it all thinking still answered.
+                    match ai::complete(
                         connection,
                         "Reply with the single word OK.",
                         &[ai::Message::user("Are you there?")],
-                        ai::REPLY_TOKENS,
-                    )
+                        512,
+                    ) {
+                        Err(error) if error.is::<ai::NoText>() => Ok(String::new()),
+                        result => result,
+                    }
                 })
             },
             move |s, result| {
