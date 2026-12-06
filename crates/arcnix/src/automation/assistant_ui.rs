@@ -84,7 +84,12 @@ fn delete_key(provider: &str) -> anyhow::Result<()> {
 /// that can't be read doesn't matter. Other providers that may go without a
 /// key (Custom) usually have one, and need to hear the keychain failed.
 fn keyless(settings: &AiSettings) -> bool {
-    settings.preset().is_some_and(|preset| preset.key_optional) && settings.local()
+    key_optional(settings) && settings.local()
+}
+
+/// Whether requests may go out without a key.
+fn key_optional(settings: &AiSettings) -> bool {
+    settings.preset().is_some_and(|preset| preset.key_optional)
 }
 
 /// Run `work` with a connection made from `settings` and the saved key.
@@ -92,7 +97,9 @@ pub(crate) fn with_connection<T>(
     settings: &AiSettings,
     work: impl FnOnce(&ai::Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let optional = keyless(settings);
+    // A provider that works without a key still works when the keychain
+    // can't be read; Settings shows the keychain error unless it's local.
+    let optional = key_optional(settings);
     let key = match read_key(&settings.provider) {
         _ if settings.is_off() => Zeroizing::default(),
         Ok(key) => key,
@@ -286,7 +293,13 @@ impl Ui {
                         &[ai::Message::user("Are you there?")],
                         512,
                     ) {
-                        Err(error) if error.is::<ai::NoText>() => Ok(String::new()),
+                        Err(error)
+                            if error
+                                .downcast_ref::<ai::NoText>()
+                                .is_some_and(ai::NoText::at_token_limit) =>
+                        {
+                            Ok(String::new())
+                        }
                         result => result,
                     }
                 })

@@ -372,7 +372,10 @@ impl Connection<'_> {
         if small {
             2048
         } else if self.preset.id == "zhipu"
-            && (self.model.starts_with("glm-4-") || self.model.starts_with("glm-4v"))
+            && (self.model == "glm-4"
+                || self.model.starts_with("glm-4-")
+                || self.model.starts_with("glm-4v")
+                || self.model.starts_with("glm-3"))
         {
             4095
         } else {
@@ -554,16 +557,26 @@ impl std::fmt::Display for NoText {
 
 impl std::error::Error for NoText {}
 
+impl NoText {
+    /// Whether the reply stopped at the token limit, as when a model spends
+    /// a small budget thinking.
+    pub fn at_token_limit(&self) -> bool {
+        matches!(
+            self.0.as_deref(),
+            Some("length" | "max_tokens" | "MAX_TOKENS")
+        )
+    }
+}
+
 /// A reply without the thinking some models put in `<think>` tags.
 fn visible(text: &str) -> &str {
-    if let Some((_, after)) = text.rsplit_once("</think>") {
-        after
-    } else if text.trim_start().starts_with("<think>") {
-        // Thinking that never ended: there is no answer.
-        ""
-    } else {
-        text
-    }
+    let Some(thinking) = text.trim_start().strip_prefix("<think>") else {
+        return text;
+    };
+    // Thinking that never ended has no answer after it.
+    thinking
+        .split_once("</think>")
+        .map_or("", |(_, answer)| answer)
 }
 
 /// An error reply from the provider.
@@ -603,6 +616,10 @@ impl Refused {
                 "maxoutputtokens",
                 "max_output_tokens",
                 "output tokens",
+                "context length",
+                "maximum context",
+                "in the completion",
+                "reduce the length",
             ]
             .iter()
             .any(|word| reason.contains(word))
@@ -710,8 +727,9 @@ pub fn complete(
     }
 }
 
-/// Output tokens asked for again when a provider refuses more.
-const RETRY_TOKENS: u32 = 4096;
+/// Output tokens asked for again when a provider refuses more: within the
+/// 4095 or 4096 that older models accept.
+const RETRY_TOKENS: u32 = 4095;
 
 fn send_prepared(
     connection: &Connection,
@@ -995,6 +1013,14 @@ mod tests {
         );
         assert_eq!(visible("<think>still thinking"), "");
         assert_eq!(visible("plain"), "plain");
+        assert_eq!(
+            visible("{\"command\":\"grep -r '</think>' logs\"}"),
+            "{\"command\":\"grep -r '</think>' logs\"}"
+        );
+        assert_eq!(tokens("zhipu", "glm-4"), 4095);
+        assert!(NoText(Some("length".into())).at_token_limit());
+        assert!(!NoText(Some("content_filter".into())).at_token_limit());
+        assert!(!NoText(None).at_token_limit());
         let refused = |status, reason: &str| Refused {
             status,
             summary: "x",
@@ -1004,6 +1030,13 @@ mod tests {
         assert!(refused(402, "requires more credits, or fewer max_tokens").about_tokens());
         assert!(!refused(401, "max_tokens").about_tokens());
         assert!(!refused(400, "invalid model").about_tokens());
+        assert!(
+            refused(
+                400,
+                "This model's maximum context length is 8192 tokens. However, you requested 8250 tokens"
+            )
+            .about_tokens()
+        );
         assert_eq!(
             first_object(r#"{"command":"ls","explanation":"x"} Replace {file} first."#).unwrap()["command"],
             "ls"
