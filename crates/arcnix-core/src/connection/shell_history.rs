@@ -20,7 +20,7 @@ const COMMAND_LIMIT: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    /// One command per line; `#<seconds>` lines are timestamps.
+    /// Timestamp-delimited entries, which may span lines, or legacy plain lines.
     Bash,
     /// `: <seconds>:<duration>;command`, or plain lines; a trailing backslash
     /// continues a command on the next line.
@@ -41,14 +41,39 @@ pub fn parse(text: &str, format: Format, whole: bool) -> Vec<String> {
     let mut commands = Vec::new();
     match format {
         Format::Bash => {
-            for line in lines {
-                let line = line.trim_end_matches('\r');
-                let timestamp = line.strip_prefix('#').is_some_and(|rest| {
-                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
-                });
-                if !timestamp {
-                    commands.push(line.to_owned());
+            let timestamp = |line: &str| {
+                line.trim_end_matches('\r')
+                    .strip_prefix('#')
+                    .is_some_and(|rest| {
+                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                    })
+            };
+            if lines.iter().any(|line| timestamp(line)) {
+                // Timestamps delimit entries, not just metadata to discard:
+                // lithist stores conditions, loops and their bodies on separate
+                // physical lines. A tail may start in the middle of one; skip
+                // everything before the first complete timestamp in that case.
+                let mut current: Option<Vec<&str>> = None;
+                if lines.last() == Some(&"") {
+                    lines.pop();
                 }
+                for line in lines {
+                    let line = line.trim_end_matches('\r');
+                    if timestamp(line) {
+                        if let Some(entry) = current.replace(Vec::new()) {
+                            commands.push(entry.join("\n"));
+                        }
+                    } else if let Some(entry) = current.as_mut() {
+                        entry.push(line);
+                    }
+                }
+                commands.extend(current.map(|entry| entry.join("\n")));
+            } else {
+                commands.extend(
+                    lines
+                        .into_iter()
+                        .map(|line| line.trim_end_matches('\r').to_owned()),
+                );
             }
         }
         Format::Zsh | Format::PowerShell => {
@@ -328,13 +353,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bash_skips_timestamps_and_a_cut_first_line() {
-        let text = "partial cmd\n#1700000000\nls -la\ngit status\n#170x\n";
+    fn bash_preserves_timestamp_delimited_entries_and_skips_a_cut_record() {
+        let text = "partial cmd\nunsafe body\nfi\n#1700000000\nls -la\n#1700000001\ngit status\n#1700000002\n#170x\n";
         assert_eq!(
             parse(text, Format::Bash, false),
-            ["ls -la", "git status", "#170x", ""]
+            ["ls -la", "git status", "#170x"]
         );
         assert_eq!(parse("ls\n", Format::Bash, true), ["ls", ""]);
+    }
+
+    #[test]
+    fn bash_multiline_conditions_stay_in_one_entry() {
+        let command = "if false; then\n  printf unexpected\nfi";
+        let text = format!("#1700000000\n{command}\n#1700000001\necho next\n");
+        assert_eq!(parse(&text, Format::Bash, true), [command, "echo next"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_written_multiline_history_keeps_its_condition() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("history");
+        let command = "if false; then\n  printf unexpected\nfi";
+        let output = std::process::Command::new("bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                "HISTFILE=$1; HISTTIMEFORMAT='%s '; history -s \"$2\"; history -w",
+                "arcnix-history",
+            ])
+            .arg(&path)
+            .arg(command)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let entries = recent([parse(&std::fs::read_to_string(path)?, Format::Bash, true)]);
+        assert_eq!(entries, [command]);
+        let replay = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &entries[0]])
+            .output()?;
+        assert!(replay.status.success(), "{replay:?}");
+        assert!(replay.stdout.is_empty());
+        Ok(())
     }
 
     #[test]
