@@ -480,6 +480,8 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
             && let Some(result) = disks_ui::event(ui, serial, result)
             && let Some(result) = network_ui::event(ui, serial, result)
             && let Some(result) = processes_ui::event(ui, serial, result)
+            && let Some(result) = terminal_commands::event(ui, serial, result)
+            && let Some(result) = process_details_ui::event(ui, serial, result)
             && let Some(result) = nginx_ui::event(ui, serial, result)
             && let Some(result) = redis_ui::event(ui, serial, result)
             && let Some(result) = fail2ban_ui::event(ui, serial, result)

@@ -7,6 +7,7 @@ pub mod port_forwarding;
 pub mod private_keys;
 pub(crate) mod private_program;
 pub mod remote;
+pub mod shell_history;
 pub mod ssh_config;
 pub mod terminal;
 pub mod transport_error;

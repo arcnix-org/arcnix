@@ -71,15 +71,17 @@ pub fn identity(session: &RemoteSession) -> Result<(bool, bool)> {
         "Cannot identify remote account: {}",
         result.stderr.trim()
     );
-    let uid = result
-        .stdout
+    parse_identity(&result.stdout)
+}
+
+pub(crate) fn parse_identity(stdout: &str) -> Result<(bool, bool)> {
+    let uid = stdout
         .lines()
         .find_map(|s| s.strip_prefix("ARCNIX_UID\t"))
         .ok_or_else(|| anyhow::anyhow!("Missing remote user ID"))?
         .trim()
         .parse::<u32>()?;
-    let sudo = result
-        .stdout
+    let sudo = stdout
         .lines()
         .find_map(|s| s.strip_prefix("ARCNIX_SUDO\t"))
         .ok_or_else(|| anyhow::anyhow!("Missing privilege information"))?;

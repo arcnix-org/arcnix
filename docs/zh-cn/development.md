@@ -69,7 +69,7 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 连接 SSH 后，可从服务器桌面打开 Browser。Linux 使用独立的 WebKitGTK 上下文，通过现有 SOCKS5 隧道访问网页及其 CSS、脚本、请求和远端回环地址。主机名交给 SSH 服务器解析。网页没有桌面界面的 IPC 桥，原生权限和新窗口请求由宿主拒绝；来自 HTTP(S)、页面 Blob 及受限 Data URL 的文件下载会先在临时目录暂存，完成后不覆盖已有文件地保存到本地下载目录。浏览数据保存在配置文件旁的 `browser-data/<服务器配置摘要>`，目录权限为 0700；摘要包括服务器配置与已验证的 SSH 主机指纹。
 
-未指定协议的地址先尝试 HTTPS，连接失败且不涉及证书错误时才尝试 HTTP。明确输入的协议保持不变。证书验证失败会显示错误，不自动添加证书例外或降级。
+未指定协议的地址先尝试 HTTPS，连接失败且不涉及证书错误时才尝试 HTTP。明确输入的协议保持不变。证书验证失败会显示错误，并列出站点主机和证书的 SHA-256 指纹，不会降级为 HTTP。点击“仍然继续”后，在阿牛桌面关闭前，通过当前服务器访问这台主机时，这张证书会被允许。例外只保存在内存中；同一主机换了证书会再次询问。Windows 上，WebView2 的 `ServerCertificateErrorDetected` 只对已允许的主机和指纹返回 `ALWAYS_ALLOW`；Linux 上，把被拒绝的证书交给 WebKitGTK 的 `webkit_web_context_allow_tls_certificate_for_host`。
 
 浏览器通过 GTK 容器嵌入，兼容 Wayland 与 X11。其他桌面窗口或菜单遮挡网页时，Linux 会暂时隐藏原生网页表面，避免网页盖住桌面控件或拦截其输入；遮挡移除后恢复网页。
 
@@ -163,6 +163,8 @@ Terminal 标签栏右侧的“＋”直接新建标签。终端区域右键打�
 Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Shift+C 复制，Ctrl+Shift+V 粘贴。清空仅清除当前显示；关闭终端不影响文件管理与全局 SSH 连接，断开服务器会同时关闭终端并清理显示。
 
 终端通过内置 SSH 库申请 `xterm-256color` PTY，复用当前连接的认证信息与已核对的主机指纹建立独立传输连接，因此不会被文件上传下载阻塞。认证信息仅保留在当前连接的进程内存中，断开后清理，不写入配置；终端输入输出不写入应用操作日志。远程 OSC 52 剪贴板写入及链接激活已禁用。
+
+终端的命令面板（`terminal_commands.rs`）与右键菜单使用同一个暂存粘贴输入命令。「在终端中运行」会设置粘贴的 `submit` 标志，`terminal.js` 在粘贴文本之后排入回车，因此 shell 先收到命令再收到回车。已保存命令与「脚本」中一样是 `sh -c` 脚本，因此以 `sh -c '…'` 的形式输入，不会关闭或改变交互式 shell。管理员命令会加 `sudo`，SSH 账号为 root 或 Windows 上的 Git Bash 标签页除外。多行脚本或包含 `!`（csh 在引号内也会展开它）或 `\`（fish 单引号内的转义字符）的脚本以 `sh -c 's=<base64>; c=$(… | base64 -d) && … ; eval "$c"'` 的形式输入（脚本会先 unset `s` 和 `c`，解码失败时以状态 1 退出），因此在 bash、zsh、fish、csh 和 tcsh 中都是同样解析的一行，其中的命令仍从终端读取输入；macOS 13 之前的版本改用 `base64 -D`。输入形式超过 4000 字节的命令需在「脚本」中运行，因为没有行编辑器的 shell（如 dash）每行最多读取 4095 字节。cmd、PowerShell、Nushell、Elvish 和 xonsh 标签页中不提供快捷命令，Git Bash 标签页中提供。多行历史命令只能运行，因为在不支持括号粘贴的 shell 中输入它会运行前面的行。历史由 `arcnix-core::shell_history` 按需读取：SSH 上登录 shell 只运行 `exec /bin/sh -s`，由它从标准输入读取脚本，因此 fish 和 csh 账号同样可用；Windows 服务器会提示不支持，读取失败会显示为错误而不是空历史。脚本按写入时间从新到旧（`ls -tL`）输出 `~/.bash_history`、`~/.zsh_history`、`~/.zhistory`、`~/.histfile` 和 fish 的 `fish_history` 各自最后 256 KiB，每个文件前有一行带随机部分的标记（20 秒限时，输出最多约 1.3 MiB）。本机桌面读取相同的文件以及 PSReadLine 的 `ConsoleHost_history.txt`。从中间开始读取的文件会丢弃第一行不完整的内容。会解析 bash 的 `#<秒数>` 行、zsh 扩展历史前缀、续行、zsh 的 metafied 字节，以及 fish 的 `\n`/`\\` 转义。结果按文件从新到旧排列，去重并去掉含控制字符或超过 8 KiB 的条目，最多 1000 条，只保存在当前会话的终端状态中。
 
 界面状态、连接和交互桥接由 Rust 管理，终端字符渲染使用随程序本地打包的 xterm.js，不需要 Node、网络 CDN 或系统 SSH 客户端。第三方版本、来源、校验值与 MIT 许可证位于 `crates/arcnix/assets/vendor`。每个终端使用独立传输连接，新标签连接时保持其他会话响应；断开服务器清理全部标签。`python tools/terminal_here_smoke.py` 使用隔离桌面及回环 SSH 验证菜单、目录、路径字面值、会话保留及断开清理。全屏程序在真实 Linux 主机上的兼容性仍需实际环境验证。
 

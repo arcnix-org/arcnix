@@ -100,6 +100,90 @@ pub fn profile_key(profile: &ServerProfile, fingerprint: &str) -> String {
     format!("{:x}", key.finalize())
 }
 
+/// A certificate the browser refused, offered for "Continue anyway".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateProblem {
+    /// The host the page was loaded from, as the engine keys exceptions.
+    pub host: String,
+    /// SHA-256 of the DER certificate, as colon-separated uppercase hex.
+    pub fingerprint: String,
+    /// Subject and issuer names, when the engine reports them.
+    pub subject: String,
+    pub issuer: String,
+}
+
+/// A host and certificate the user chose to trust for this run.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CertificateException {
+    pub host: String,
+    pub fingerprint: String,
+}
+
+impl CertificateProblem {
+    /// Describe the leaf certificate `der` served for `url`. `None` unless
+    /// the address is HTTPS with a host. Any length is accepted: a refused
+    /// page may be a long redirect.
+    pub fn new(url: &str, der: &[u8], subject: &str, issuer: &str) -> Option<Self> {
+        let address = Url::parse(url).ok()?;
+        if address.scheme() != "https" || der.is_empty() {
+            return None;
+        }
+        let host = address
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let short = |value: &str| -> String {
+            value
+                .chars()
+                // Control and bidi formatting characters could make a name
+                // read as something else.
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                })
+                .take(512)
+                .collect()
+        };
+        Some(Self {
+            host: host.to_ascii_lowercase(),
+            fingerprint: fingerprint(der),
+            subject: short(subject),
+            issuer: short(issuer),
+        })
+    }
+
+    pub fn exception(&self) -> CertificateException {
+        CertificateException {
+            host: self.host.clone(),
+            fingerprint: self.fingerprint.clone(),
+        }
+    }
+}
+
+/// SHA-256 of a DER certificate, as browsers show it: `AB:CD:…`.
+pub fn fingerprint(der: &[u8]) -> String {
+    Sha256::digest(der)
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// The first certificate in PEM text, as DER.
+pub fn pem_der(pem: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let body = pem
+        .split("-----BEGIN CERTIFICATE-----")
+        .nth(1)?
+        .split("-----END CERTIFICATE-----")
+        .next()?;
+    let text: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()
+        .filter(|der| !der.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +235,54 @@ mod tests {
             assert!(!downloadable_address(denied), "{denied}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn certificate_problems_key_by_lowercase_host_and_der_fingerprint() {
+        let der = b"fixture certificate";
+        let problem = CertificateProblem::new(
+            "https://Panel.Example.com:8443/login?next=/",
+            der,
+            "CN=panel\n",
+            "CN=panel",
+        )
+        .expect("an HTTPS page");
+        assert_eq!(problem.host, "panel.example.com");
+        assert_eq!(problem.fingerprint, fingerprint(der));
+        assert_eq!(problem.fingerprint.len(), 32 * 3 - 1);
+        assert_eq!(problem.subject, "CN=panel");
+        let ipv6 = CertificateProblem::new("https://[fd00::1]/", der, "", "").expect("IPv6");
+        assert_eq!(ipv6.host, "fd00::1");
+        assert!(CertificateProblem::new("http://panel/", der, "", "").is_none());
+        assert!(CertificateProblem::new("https://panel/", b"", "", "").is_none());
+        assert!(CertificateProblem::new("file:///etc/passwd", der, "", "").is_none());
+        let long = format!("https://panel/callback?{}", "a".repeat(8000));
+        assert_eq!(
+            CertificateProblem::new(&long, der, "", "").map(|p| p.host),
+            Some("panel".into())
+        );
+        let spoofed = CertificateProblem::new("https://panel/", der, "CN=\u{202e}moc.lapyap", "")
+            .expect("problem");
+        assert_eq!(spoofed.subject, "CN=moc.lapyap");
+    }
+
+    #[test]
+    fn fingerprints_match_the_sha256_of_the_der_bytes() {
+        assert_eq!(
+            fingerprint(b""),
+            "E3:B0:C4:42:98:FC:1C:14:9A:FB:F4:C8:99:6F:B9:24:27:AE:41:E4:64:9B:93:4C:A4:95:99:1B:78:52:B8:55"
+        );
+    }
+
+    #[test]
+    fn pem_text_decodes_to_the_first_certificate() {
+        let pem = "-----BEGIN CERTIFICATE-----\r\nYWJj\r\nZGVm\r\n-----END CERTIFICATE-----\n\
+                   -----BEGIN CERTIFICATE-----\neHl6\n-----END CERTIFICATE-----\n";
+        assert_eq!(pem_der(pem).as_deref(), Some(&b"abcdef"[..]));
+        assert_eq!(pem_der("no certificate"), None);
+        assert_eq!(
+            pem_der("-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----"),
+            None
+        );
     }
 }

@@ -2,7 +2,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use arcnix_core::browser::{
-    BOOKMARK_LIMIT, Bookmark, URL_LIMIT, address_candidates, parse_address,
+    BOOKMARK_LIMIT, Bookmark, CertificateException, CertificateProblem, URL_LIMIT,
+    address_candidates, parse_address,
 };
 use arcnix_core::browser_proxy::Diagnosis;
 use arcnix_core::server_apps::DesktopApp;
@@ -26,6 +27,11 @@ pub(crate) struct Browser {
     pub reconnecting: bool,
     pub downloads: Vec<ActiveDownload>,
     pub last_download: Option<FinishedDownload>,
+    /// Host and certificate pairs allowed with Continue anyway. Kept in
+    /// memory only, so they last until Arcnix closes.
+    /// Each server's browser keeps its own list (the browser state belongs to
+    /// the server session), as each server resolves names itself.
+    pub certificate_exceptions: Vec<CertificateException>,
     next_id: u64,
     next_attempt: u64,
     draft: String,
@@ -57,6 +63,8 @@ pub(crate) struct Tab {
     pub error: Option<String>,
     pub resources_blocked: bool,
     pub http_fallback: Option<(u64, String)>,
+    /// The certificate the last navigation refused, if any.
+    pub certificate: Option<CertificateProblem>,
     diagnostic: Option<Diagnostic>,
     forwarding_error: String,
     html: Option<HtmlPreview>,
@@ -172,6 +180,7 @@ impl Browser {
             error: None,
             resources_blocked: false,
             http_fallback: None,
+            certificate: None,
             diagnostic: None,
             forwarding_error: String::new(),
             html: None,
@@ -241,6 +250,7 @@ impl Browser {
         tab.url = url.clone();
         tab.title.clear();
         tab.error = None;
+        tab.certificate = None;
         tab.diagnostic = None;
         tab.forwarding_error.clear();
         tab.resources_blocked = false;
@@ -255,12 +265,24 @@ impl Browser {
         self.commands.push_back((id, Command::Load(url, attempt)));
     }
 
+    fn allow_certificate(&mut self, exception: CertificateException) {
+        if self.certificate_exceptions.contains(&exception) {
+            return;
+        }
+        self.certificate_exceptions.push(exception);
+    }
+
     fn reconnect(&mut self) {
         if let Proxy::Ready { control, .. } = &self.proxy {
             self.reconnecting = true;
             control.reconnect.store(true, Ordering::Release);
         }
     }
+}
+
+/// The certificates allowed on the connected server.
+pub(crate) fn certificate_exceptions(s: &State) -> &[CertificateException] {
+    &s.web_browser.certificate_exceptions
 }
 
 pub(crate) fn visible_tabs(s: &State) -> impl Iterator<Item = (u32, &Tab, &Viewport)> {
@@ -369,6 +391,9 @@ impl Ui {
             // Preserve tab identities across a close/reopen while native events drain.
             s.web_browser = Browser {
                 next_id: s.web_browser.next_id,
+                // The engines keep allowed certificates for the session, so
+                // keep the list in step with them.
+                certificate_exceptions: std::mem::take(&mut s.web_browser.certificate_exceptions),
                 ..Browser::default()
             };
         });
@@ -425,6 +450,34 @@ impl Ui {
                     tab.diagnostic = Some(Diagnostic::Running(serial));
                 }
             });
+        }
+    }
+
+    /// Allow the certificate the selected tab refused, for its host, and load
+    /// the page again.
+    fn continue_anyway(&self) {
+        let ready = self.state.revise(|s| {
+            if !s.connected || s.web_browser.reconnecting {
+                return false;
+            }
+            let browser = &mut s.web_browser;
+            let Some(tab) = browser.selected() else {
+                return false;
+            };
+            let Some(problem) = tab
+                .certificate
+                .clone()
+                .filter(|_| tab.error.as_deref() == Some(CERTIFICATE_ERROR))
+            else {
+                return false;
+            };
+            let (id, url) = (tab.id, tab.url.clone());
+            browser.allow_certificate(problem.exception());
+            browser.load_tab(id, url, None);
+            true
+        });
+        if ready {
+            self.start_web_proxy();
         }
     }
 
@@ -922,6 +975,51 @@ fn can_diagnose(tab: &Tab) -> bool {
         && tab.error.as_deref() != Some(CERTIFICATE_ERROR)
 }
 
+/// The certificate the selected tab refused, while its page shows that error.
+fn refused_certificate(s: &State) -> Option<&CertificateProblem> {
+    // Only while the certificate error is the one shown (see error()).
+    if s.web_browser.input_error || matches!(s.web_browser.proxy, Proxy::Failed(_)) {
+        return None;
+    }
+    s.web_browser
+        .selected()
+        .filter(|tab| tab.error.as_deref() == Some(CERTIFICATE_ERROR))
+        .and_then(|tab| tab.certificate.as_ref())
+}
+
+fn certificate_panel(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    col().class("browser-certificate").fill((
+        text()
+            .class("browser-certificate-facts")
+            .selectable(true)
+            .content(state.map(|s| {
+                let Some(problem) = refused_certificate(s) else {
+                    return String::new();
+                };
+                let mut lines = vec![
+                    format!("{}: {}", i18n::translate("Host"), problem.host),
+                    format!("SHA-256: {}", problem.fingerprint),
+                ];
+                if !problem.subject.is_empty() {
+                    lines.push(format!("{}: {}", i18n::translate("Issued to"), problem.subject));
+                }
+                if !problem.issuer.is_empty() {
+                    lines.push(format!("{}: {}", i18n::translate("Issued by"), problem.issuer));
+                }
+                lines.join("\n")
+            })),
+        text().class("observability-warning").content(i18n::bind(
+            "Continue only if you trust this server and the fingerprint is the one you expect. Arcnix allows this certificate for this site until it closes; a different certificate asks again.",
+        )),
+        row().fill(
+            btn("Continue anyway", move || ui.continue_anyway())
+                .class("button danger browser-certificate-continue")
+                .enabled(state.map(|s| s.connected && !s.web_browser.reconnecting)),
+        ),
+    ))
+}
+
 fn can_reconnect(s: &State) -> bool {
     matches!(s.web_browser.proxy, Proxy::Ready { .. })
         && s.web_browser.selected().is_some_and(|tab| {
@@ -1306,6 +1404,10 @@ fn live_content(ui: Ui) -> impl Widget {
                                 ))
                             },
                         ),
+                        when(state.map(|s| refused_certificate(s).is_some()), {
+                            let proceed = error_ui.clone();
+                            move || certificate_panel(proceed.clone())
+                        }),
                         text()
                             .class("subtle browser-diagnostic")
                             .content(i18n::bind(state.map(|s| diagnostic_text(s).to_owned()))),
