@@ -923,21 +923,31 @@ enum Found<'a> {
 }
 
 /// The object with one of `keys` in `value`: the value itself, or one
-/// nested in a wrapper such as `{"response": {...}}` or `[{...}]`. A list
-/// with more than one is several answers, not the first of them.
+/// nested in a wrapper such as `{"response": {...}}` or `[{...}]`. In an
+/// object, a wrapped answer comes before lists such as alternatives. Two
+/// answers side by side, as in a list of steps, are several answers, not
+/// the first of them (an object's keys have no reliable order).
 fn find_answer<'a>(value: &'a Value, keys: &[&str]) -> Option<Found<'a>> {
+    fn one<'a>(mut found: impl Iterator<Item = Found<'a>>) -> Option<Found<'a>> {
+        match (found.next(), found.next()) {
+            (Some(_), Some(_)) | (Some(Found::Several), None) => Some(Found::Several),
+            (single, _) => single,
+        }
+    }
     match value {
         Value::Object(_) if keys.iter().any(|key| value[*key].is_string()) => {
             Some(Found::One(value))
         }
-        Value::Object(map) => map.values().find_map(|child| find_answer(child, keys)),
-        Value::Array(items) => {
-            let mut found = items.iter().filter_map(|item| find_answer(item, keys));
-            match (found.next(), found.next()) {
-                (Some(_), Some(_)) | (Some(Found::Several), None) => Some(Found::Several),
-                (one, _) => one,
-            }
+        Value::Object(map) => {
+            let within = |arrays: bool| {
+                one(map
+                    .values()
+                    .filter(move |child| child.is_array() == arrays)
+                    .filter_map(|child| find_answer(child, keys)))
+            };
+            within(false).or_else(|| within(true))
         }
+        Value::Array(items) => one(items.iter().filter_map(|item| find_answer(item, keys))),
         _ => None,
     }
 }
@@ -962,15 +972,19 @@ pub fn first_object(reply: &str, keys: &[&str]) -> Result<Option<Value>> {
             _ => from = start + 1,
         }
     }
+    // A single answer anywhere wins over a list of options before it.
+    let mut several = false;
     for value in &values {
         match find_answer(value, keys) {
             Some(Found::One(answer)) => return Ok(Some(answer.clone())),
-            Some(Found::Several) => {
-                bail!("The reply holds several answers; ask for one step at a time")
-            }
+            Some(Found::Several) => several = true,
             None => {}
         }
     }
+    ensure!(
+        !several,
+        "The reply holds several answers; ask for one step at a time"
+    );
     Ok(values.into_iter().find(Value::is_object))
 }
 
@@ -1130,6 +1144,28 @@ mod tests {
             "du -sh /var/log/*"
         );
         let several = |reply: &str| first_object(reply, &["command"]).is_err();
+        let command = |reply: &str| {
+            first_object(reply, &["command"]).unwrap().unwrap()["command"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            command(
+                r#"{"response":{"command":"df -h","explanation":"x"},"alternatives":[{"command":"du -sh /"},{"command":"ncdu"}]}"#
+            ),
+            "df -h"
+        );
+        assert_eq!(
+            command(
+                r#"Options: [{"command":"ss -tlnp"},{"command":"netstat -tlnp"}]
+Answer: {"command":"ss -tlnp","explanation":"Lists listening ports"}"#
+            ),
+            "ss -tlnp"
+        );
+        assert!(several(
+            r#"{"suggestion":{"command":"systemctl restart nginx"},"fallback":{"command":"reboot"}}"#
+        ));
         assert!(several(
             r#"{"commands":[{"command":"apt install nginx"},{"command":"systemctl start nginx"}]}"#
         ));
