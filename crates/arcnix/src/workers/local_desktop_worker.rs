@@ -40,6 +40,15 @@ impl Session {
             AppAction::Clock => Reply::Clock(target.read_host_clock()?),
             AppAction::DeviceInfo => Reply::DeviceInfo(target.device_info()?),
             AppAction::Disks => Reply::Disks(target.read_disk_inventory()?),
+            AppAction::ShellHistory(_) => {
+                ensure!(
+                    matches!(target, Target::Native),
+                    "Shell history is available for this computer's own shells"
+                );
+                Reply::ShellHistory(arcnix_core::shell_history::read_local(
+                    std::path::Path::new(&self.home),
+                )?)
+            }
             AppAction::ReadTimeZone => Reply::TimeZone(arcnix_core::desktop_time_zone::TimeZones {
                 system: false,
                 name: None,

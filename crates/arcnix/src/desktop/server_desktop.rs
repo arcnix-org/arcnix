@@ -518,6 +518,7 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
                     | Dialog::PortForwardDelete
                     | Dialog::TerminalRename { .. }
                     | Dialog::TerminatePortProcess
+                    | Dialog::ProcessDetails
                     | Dialog::CustomizeFolder { .. }
                     | Dialog::FileProperties
                     | Dialog::Trash { remote: true }

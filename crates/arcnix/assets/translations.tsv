@@ -451,10 +451,8 @@ SSH 端口必须介于 1 和 65535 之间	SSH port must be between 1 and 65535.
 配置文件格式错误，原文件已保留	Invalid configuration file; the original has been preserved.
 配置内容无效	Invalid configuration.
 无法确定配置目录；请提供配置文件路径	Could not determine the configuration directory; specify a configuration file.
-初始远程目录	Initial remote directory
 服务器标识	Server ID
 分组标识	Group ID
-主机地址	Host address
 系统日志（journalctl）	Journal (journalctl)
 系统日志 /var/log/syslog	System log /var/log/syslog
 系统日志 /var/log/messages	System log /var/log/messages
@@ -701,7 +699,6 @@ Shell 命令	Shell command
 路径	Path
 权限预览	Permission preview
 未统计	Not calculated
-字节	bytes
 删除已停止：{message}	Deletion stopped: {message}
 文件任务仍在处理当前请求，请稍后重试。	A file task is finishing its current request. Please try again shortly.
 名称始终显示。设置会自动保存到当前服务器。	Name is always visible. Changes are saved automatically for this server.
@@ -1021,8 +1018,6 @@ Nginx 使用完整配置，重载指定服务并检查 HTTP 健康状态。恢�
 安装 curl、lsof、dnsutils、coreutils、iproute2、openssl 和 findutils，仅支持 Debian / Ubuntu APT。	Install curl, lsof, dnsutils, coreutils, iproute2, openssl and findutils. Debian / Ubuntu APT.
 磁盘空间	Filesystem space
 检查通过	Check passed
-警告	Warning
-严重	Critical
 信息	Information
 采样时间 {time} · {count} 项问题 · {unknown} 项无法判断	Sampled {time} · {count} findings · {unknown} inconclusive
 用量警告 ≥{warning}%，严重 ≥{critical}%	Usage warning ≥{warning}%, critical ≥{critical}%
@@ -1262,7 +1257,6 @@ PEM：{path} · {days} 天	PEM: {path} · {days} days
 恢复完整快照	Restore the complete snapshot
 完整快照	Complete snapshot
 选中路径	Selected paths
-安装 Python 3…	Install Python 3…
 浏览快照文件和选定恢复需要服务器具备 Python 3.8+。	Snapshot file browsing and selected restores require Python 3.8+ on the server.
 正在提交	Submitting
 正在提交表示服务器尚未确认接收，关闭客户端可能中断该次提交。	Submitting means the server has not acknowledged receipt. Closing Arcnix may interrupt that submission.
@@ -1576,7 +1570,6 @@ APT 降级或版本比较无效，请重新核对计划	APT downgrade or invalid
 请选择绝对 ZIP 文件路径	Choose an absolute ZIP file path
 下载已取消	Download cancelled
 ZIP 包含导出的数据、原始元数据文件及审计依据。传输期间会重新核对校验值和导出的停止状态；服务器副本保留。仅核验通过才发布最终文件，绝不覆盖已有文件。关闭此弹窗或离开页面会取消本地传输；中断后可重新下载，强制关闭客户端可能留下 .partial 文件。	The ZIP includes exported data, original metadata sidecars and audit evidence. Checksums and the stopped export are checked again during transfer. The server copy remains intact. A final file is published only after verification; existing files are never overwritten. Closing this dialog or leaving the page cancels the local transfer. Interrupted downloads can be started again; forced client closure may leave a .partial file.
-未记录移除	No removal recorded
 目录身份已核验	Directory identity verified
 目录身份未核验	Directory identity unverified
 稳定快照	Stable snapshot
@@ -1911,7 +1904,6 @@ TCP 监听	TCP listeners
 收起文件进度	Collapse file progress
 展开文件进度	Expand file progress
 正在传输	Transferring
-已跳过	Skipped
 {} 个文件 · 已处理 {}	{} files · {} processed
 没有需要传输的文件	No files to transfer
 等待扫描文件…	Waiting to scan files…
@@ -1925,7 +1917,6 @@ TCP 监听	TCP listeners
 终端操作	Terminal actions
 复制	Copy
 粘贴	Paste
-全选	Select all
 清空显示	Clear display
 新建终端标签	New terminal tab
 重命名标签	Rename tab
@@ -3669,7 +3660,6 @@ TTL（秒）	TTL (seconds)
 TTL（秒，可选）	TTL in seconds (optional)
 删除键	Delete key
 键已删除	Key deleted
-已保存	Saved
 启动 Redis	Start Redis
 停止 Redis	Stop Redis
 重启 Redis	Restart Redis
@@ -3859,8 +3849,6 @@ Fail2ban 报告的 jail 过多	Fail2ban reported too many jails
 站点地址	Site addresses
 请求转发到	Send requests to
 从此文件夹提供文件	Serve files from folder
-反向代理	Reverse proxy
-文件	Files
 没有 systemd 服务	no systemd service
 已过期	expired
 剩余 {} 天	{} days left
@@ -3926,13 +3914,11 @@ Compose 文件已被手动修改；请自行添加 Caddyfile 挂载	The Compose 
 刷新防火墙	Refresh the firewall
 未启用	Inactive
 已锁定	Locked
-无响应	Not answering
 拒绝并回复	Reject
 限速	Limit
 入站	Incoming
 出站	Outgoing
 规则	Rules
-管理员密码	Administrator password
 TCP	TCP
 UDP	UDP
 TCP 和 UDP	TCP and UDP
@@ -3957,9 +3943,6 @@ TCP 和 UDP	TCP and UDP
 未知	unknown
 注释（可选）	Comment (optional)
 还没有规则。	No rules yet.
-管理员密码无效	Invalid administrator password
-请输入管理员密码以继续。	Enter the administrator password to continue.
-管理员密码未被接受。	The administrator password was not accepted.
 此账户不允许通过 sudo 运行 {} 命令。	This account isn't allowed to run {} commands with sudo.
 IPv6 已开启	IPv6 on
 IPv6 已关闭	IPv6 off
@@ -4134,7 +4117,6 @@ Debian cron 会跳过此文件：文件名包含字母、数字、_ 和 - 以外
 正在读取…	Reading…
 没有其他用户设置 crontab。	No other user has a crontab.
 其他用户的 crontab 需要 root。此账户不是 root，服务器上也没有 sudo。	Other users' crontabs need root. This account isn't root and the server has no sudo.
-此账户不允许通过 sudo 运行 {} 命令。	This account isn't allowed to run {} commands with sudo.
 读取计划失败（退出码 {}）：{}	Could not read the schedule (exit {}): {}
 周一	Mon
 周二	Tue
@@ -4376,3 +4358,77 @@ Ollama（本机）	Ollama (local)
 此任务是为另一台服务器提议的。	This task was proposed for another server.
 连接已断开，请重新提问。	The connection was lost; ask again.
 回复中包含多个答案，请一次只请求一个步骤	The reply holds several answers; ask for one step at a time
+快捷命令	Quick commands
+历史	History
+刷新历史	Refresh history
+搜索命令	Search commands
+正在读取 shell 历史…	Reading shell history…
+未找到此账户的 shell 历史。	No shell history was found for this account.
+在“脚本”中保存命令后会显示在这里。	Save commands in Scripts to list them here.
+显示 {} 条，共 {} 条。搜索以查找其他命令。	Showing {} of {}. Search to find others.
+bash 在 shell 退出时才保存历史，因此仍打开的 shell 中的命令可能不在其中。	bash saves history when a shell exits, so commands from open shells may be missing.
+管理员	Administrator
+请在“脚本”中设置参数值后再在这里使用。	Set its parameter values in Scripts to use it here.
+在终端中运行	Run in terminal
+保存为快捷命令	Save as quick command
+shell 历史响应无效	Invalid shell history response
+只能读取这台计算机自身 shell 的历史	Shell history is available for this computer's own shells
+Shell 历史超出限制	Shell history exceeded its limit
+此命令包含双花括号，“脚本”会将其视为参数，因此无法保存为快捷命令。	This command contains double braces, which Scripts reads as a parameter, so it can't be saved as a quick command.
+跨越多行，只能运行。	Spans several lines, so it can only be run.
+已保存命令是 sh 脚本。请打开 bash、zsh 或 fish 标签页以在此使用。	Saved commands are sh scripts. Open a bash, zsh or fish tab to use them here.
+从 Linux 和 macOS 服务器读取 shell 历史	Shell history is read from Linux and macOS servers
+无法读取 shell 历史：{}	Cannot read shell history: {}
+来自 shell 历史。快捷命令在 sh 中运行。	From shell history. Quick commands run in sh.
+终端可用后即可读取 shell 历史。	Shell history can be read once the terminal is available.
+按“刷新”读取 shell 历史。	Press Refresh to read the shell history.
+已保存命令是 sh 脚本。请打开 Git Bash 标签页以在此使用。	Saved commands are sh scripts. Open a Git Bash tab to use them here.
+太长，无法输入到终端；请在“脚本”中运行。	Too long to type into a terminal; run it from Scripts.
+太长，无法输入到终端；请将其保存为快捷命令，并在“脚本”中运行。	Too long to type into a terminal; save it as a quick command and run it from Scripts.
+进程详情	Process details
+进程操作	Process actions
+正在读取进程详情…	Reading process details…
+父进程 ID	Parent PID
+进程状态	State
+线程数	Threads
+Nice 值	Nice
+启动时间	Started
+可执行文件	Executable
+工作目录	Working folder
+命令行	Command line
+复制命令行	Copy command line
+命令行已复制	Command line copied
+在文件中打开工作目录	Open working folder in Files
+结束进程	End process
+进程 {pid} 已结束	Process {pid} ended
+输入管理员密码以结束此进程。	Enter the administrator password to end this process.
+此进程运行着系统或服务于 SSH 会话，Arcnix 不会结束它。	This process runs the system or serves an SSH session, so Arcnix won't end it.
+结束进程需要服务器上的 Python 3.9 或更高版本。	Ending processes needs Python 3.9 or newer on the server.
+“结束进程”会请求进程退出（SIGTERM）并最多等待 3 秒。“强制结束”会立即停止进程（SIGKILL），可能丢失未保存的数据。服务管理器可能会再次启动它。	End process asks the process to exit (SIGTERM) and waits up to 3 seconds. Force end stops it at once (SIGKILL) and may lose unsaved data. A service manager may start it again.
+进程仍在运行。它可能需要更多时间退出，或忽略了此请求；“强制结束”可立即停止它。	The process is still running. It may need more time to shut down, or it ignores the request; Force end stops it now.
+已发送 SIGKILL，但进程尚未退出。它可能正在等待磁盘或网络操作。	SIGKILL was sent, but the process hasn't exited yet. It may be waiting on a disk or network operation.
+进程详情和结束进程仅适用于 Linux 服务器。	Process details and ending processes are available on Linux servers.
+查看进程详情需要服务器上的 Python 3。	Process details require Python 3 on the server.
+进程已退出，请刷新列表	The process has exited; refresh the list
+读取详情后进程已发生变化，请刷新后重试	The process changed since its details were read; refresh and try again
+系统 init 进程不能被结束	The system init process cannot be ended
+服务器已重启，请刷新列表	The server restarted; refresh the list
+不能结束系统进程、当前连接和 SSH 会话	The system, the active connection and SSH sessions cannot be ended
+权限不足。结束其他用户的进程请使用“以管理员身份结束”。	Permission denied. Use End as administrator for processes of other users.
+结束进程需要服务器支持 Linux pidfd 并安装 Python 3.9 或更高版本	Ending processes requires Linux pidfd support and Python 3.9 or newer on the server
+进程详情响应无效	Invalid process details response
+进程信号响应无效	Invalid process signal response
+无法读取进程的所有者	Cannot read the process owner
+命令行太长，无法完整显示，因此不能复制。	This command line is too long to show in full, so it can't be copied.
+进程详情无效	Invalid process details
+进程信号回执无效	Invalid process signal receipt
+进程操作已取消	Process action cancelled
+进程操作的响应超出限制	Process action response exceeded its limit
+进程操作失败（退出码 {}）	Process action failed (exit {})
+此进程已退出，在父进程回收它之前仍会显示在列表中。	This process has already exited. It stays listed until its parent process collects it.
+进程已退出；在父进程回收它之前仍会显示在列表中	The process has already exited; it stays listed until its parent process collects it
+列表可能已过时，请刷新。	The list may be out of date; refresh it.
+颁发给	Issued to
+颁发者	Issued by
+仍然继续	Continue anyway
+只有在信任此服务器且指纹与预期一致时才继续。阿牛桌面会在关闭前允许此站点使用这张证书；证书不同时会再次询问。	Continue only if you trust this server and the fingerprint is the one you expect. Arcnix allows this certificate for this site until it closes; a different certificate asks again.

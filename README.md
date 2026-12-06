@@ -22,6 +22,8 @@ On Windows, Terminal uses the built-in Windows PowerShell first and can use Powe
 
 To open a shell on this computer directly, choose **New local terminal** in the server list’s **⋯** menu and pick a shell. Windows lists installed Windows PowerShell, PowerShell 7, Command Prompt and Git Bash. macOS and Linux list the login shell and executable shells from `/etc/shells`. The terminal opens in the read-write local desktop.
 
+The **Commands** button in the terminal header opens a panel beside the terminal. **Quick commands** lists the commands saved in Scripts, with their default parameter values. **History** lists recent commands from the account’s bash, zsh or fish history (and PowerShell history for local Windows terminals), newest first. Click a command to type it into the terminal without running it, or use **Run in terminal**. A quick command runs in its own `sh`, as in Scripts, so it needs a Unix shell tab. A history entry can be saved as a quick command. Only the end of each history file is read, when you open the list, and Arcnix doesn’t keep a copy. bash writes its history when a shell exits, so commands from open shells may be missing.
+
 On the local Windows desktop and Windows SSH servers, open **Terminal → Settings → Default profile** to choose the shell for new tabs. The list comes from the machine that runs the terminal. **System default** uses the existing local default or the server’s SSH login shell. A running or restored tab keeps its own shell.
 
 Open **Settings → AI assistant** to choose a provider: Anthropic (Claude), OpenAI, Google Gemini, DeepSeek, Qwen, Moonshot, Zhipu, Mistral, xAI, Groq, OpenRouter, Azure OpenAI, a local Ollama or any OpenAI-compatible endpoint. The API key is kept in the system keychain. In the terminal, press Ctrl+Shift+I (⌘I on macOS) or the AI assistant button and describe a task to get a command. **Insert** types it without running it, so you can check it before pressing Enter. To explain a command, an error or some output, select it and choose **Explain with AI** from the context menu. Only what you type in the assistant or choose to explain is sent, with the operating system and shell names; when investigating, the results of the steps shown are sent too. **Investigate** answers a question about the connected server instead, such as “why is nginx failing?”: the assistant reads the process list, services, a service's status, disk usage and recent logs, one step at a time, and each step and its result is shown. It can't run commands. When a change is needed it proposes a task, which you review and start in the usual task dialog.
@@ -57,6 +59,8 @@ Edit a Markdown file on the server, save it and open the preview beside the sour
 ### Server monitoring
 
 Check network throughput, then open the Services tab to read Nginx logs.
+
+On Linux servers, the details button on a process in Processes shows its user, start time, full command line and working folder. From there you can end the process (SIGTERM), force end it (SIGKILL) or end it as administrator. Before signalling, Arcnix checks that the PID still belongs to the same process. It won't end the system, its own connection, or a terminal login of your account; end the programs running in it instead. This needs Python 3.9 or newer on the server.
 
 ![Arcnix Monitor switches from network interface statistics to the logs for nginx.service.](docs/media/server-monitoring.gif)
 

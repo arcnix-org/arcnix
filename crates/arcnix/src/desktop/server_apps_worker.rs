@@ -36,6 +36,18 @@ pub enum Action {
     AgentTool(arcnix_core::ai_agent::Tool),
     /// The server's system, for the assistant's agent.
     AgentSystem,
+    /// Recent commands from the account's shell history files.
+    ShellHistory(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    /// Reads one Linux process for its details dialog.
+    ProcessDetails(u32),
+    /// Signals the process its details showed. The sudo password goes on
+    /// standard input; this enum is never logged.
+    ProcessSignal {
+        target: Box<arcnix_core::process_actions::Target>,
+        administrator: bool,
+        sudo: zeroize::Zeroizing<String>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
     SoftwareQuery {
         source: arcnix_core::software_install::Source,
         query: Option<String>,
@@ -164,6 +176,9 @@ pub enum Reply {
     Processes(Vec<arcnix_core::processes::Process>),
     AgentTool(String),
     AgentSystem(arcnix_core::host::HostOs),
+    ShellHistory(Vec<String>),
+    ProcessDetails(Box<arcnix_core::process_actions::Details>),
+    ProcessSignal(arcnix_core::process_actions::Outcome),
     SoftwarePackages(Vec<arcnix_core::packages::Package>),
     ComposeProjects(arcnix_core::compose_apps::Projects),
     Preferences(server_apps::DesktopPreferences),
@@ -273,6 +288,28 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
         Action::Processes => Reply::Processes(session.read_process_inventory()?),
         Action::AgentTool(tool) => Reply::AgentTool(arcnix_core::ai_agent::run(session, &tool)?),
         Action::AgentSystem => Reply::AgentSystem(session.host_os()?),
+        Action::ShellHistory(cancel) => {
+            Reply::ShellHistory(arcnix_core::shell_history::read_remote(session, &cancel)?)
+        }
+        Action::ProcessDetails(pid) => {
+            Reply::ProcessDetails(Box::new(arcnix_core::process_actions::describe(
+                session,
+                pid,
+                &std::sync::atomic::AtomicBool::new(false),
+            )?))
+        }
+        Action::ProcessSignal {
+            target,
+            administrator,
+            sudo,
+            cancel,
+        } => Reply::ProcessSignal(arcnix_core::process_actions::send(
+            session,
+            &target,
+            administrator,
+            (!sudo.is_empty()).then_some(sudo.as_str()),
+            &cancel,
+        )?),
         Action::Discover => Reply::Applications(server_apps::discover(session)?),
         Action::Clock => Reply::Clock(session.read_host_clock()?),
         Action::DeviceInfo => {

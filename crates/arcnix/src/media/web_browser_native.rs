@@ -5,18 +5,22 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::browser::{downloadable_address, parse_address};
+use arcnix_core::browser::{
+    CertificateException, CertificateProblem, downloadable_address, parse_address, pem_der,
+};
 use glory::wry::shell::NativeWindow;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR,
     DevToolsProtocolEventReceivedEventHandler, FocusChangedEventHandler,
     HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    NewWindowRequestedEventHandler, ServerCertificateErrorDetectedEventHandler,
+    SourceChangedEventHandler,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
@@ -176,6 +180,8 @@ pub(crate) struct Host {
     retiring: bool,
     exiting: bool,
     html_preview: BTreeMap<u64, HtmlView>,
+    /// The certificates the user allowed, shared with every page's handler.
+    exceptions: Arc<Mutex<Vec<CertificateException>>>,
 }
 
 enum AddressOutcome {
@@ -198,6 +204,8 @@ enum BrowserEvent {
     Finished(u64, Option<&'static str>),
     ResourceFailed(String),
     Popup(String),
+    /// A certificate WebView2 refused for a request of the page.
+    Certificate(CertificateProblem),
     DownloadStarted {
         download: u64,
         name: String,
@@ -214,6 +222,7 @@ struct Events {
     id: u64,
     tx: Sender<(u64, BrowserEvent)>,
     wake: Waker,
+    exceptions: Arc<Mutex<Vec<CertificateException>>>,
 }
 
 impl Events {
@@ -278,6 +287,7 @@ impl Host {
             retiring: false,
             exiting: false,
             html_preview: Default::default(),
+            exceptions: Arc::default(),
         }
     }
 
@@ -358,6 +368,7 @@ impl Host {
             id: 0,
             tx: self.tx.clone(),
             wake,
+            exceptions: self.exceptions.clone(),
         };
         let canceled = Rc::new(Cell::new(false));
         let is_canceled = canceled.clone();
@@ -493,8 +504,14 @@ impl Host {
                             tab.navigation = Some(navigation);
                             tab.loading = true;
                             tab.error = None;
+                            tab.certificate = None;
                             tab.clear_diagnostic();
                             tab.resources_blocked = false;
+                        }
+                    }
+                    BrowserEvent::Certificate(problem) => {
+                        if let Some(tab) = browser.tab_mut(id) {
+                            tab.certificate = Some(problem);
                         }
                     }
                     BrowserEvent::Finished(navigation, error) => {
@@ -673,6 +690,15 @@ impl Host {
         self.views
             .retain(|id, _| state.with(|s| s.web_browser.tab(*id).is_some()));
         self.sync_theme();
+        // Before any queued load, so a page reloaded with Continue anyway is allowed.
+        if let Ok(mut current) = self.exceptions.lock() {
+            state.with(|s| {
+                let allowed = web_browser::certificate_exceptions(s);
+                if *current != allowed {
+                    *current = allowed.to_vec();
+                }
+            });
+        }
         let commands =
             if state.with(|s| s.web_browser.reconnecting || s.web_browser.commands.is_empty()) {
                 Default::default()
@@ -750,6 +776,7 @@ impl Host {
                     id,
                     tx: self.tx.clone(),
                     wake: self.wake.clone().context("Browser host is not ready")?,
+                    exceptions: self.exceptions.clone(),
                 };
                 let environment = self
                     .views
@@ -1155,10 +1182,17 @@ fn observe_resources(
     })
 }
 
+fn without_fragment(uri: &str) -> &str {
+    uri.split_once('#').map_or(uri, |(address, _)| address)
+}
+
 fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
     let core = view.webview();
     let controller = view.controller();
     let requests = Rc::new(RefCell::new(BTreeMap::new()));
+    // The page's own address, so a refused subresource or a request from the
+    // previous page is not shown as the certificate that blocked the page.
+    let document = Rc::new(RefCell::new(String::new()));
     let _ = observe_resources(&core, events.clone(), requests.clone());
     unsafe {
         let settings = core.Settings()?;
@@ -1190,6 +1224,7 @@ fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
         )?;
 
         let started = events.clone();
+        let navigating = document.clone();
         core.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
@@ -1197,7 +1232,9 @@ fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
                     args.NavigationId(&mut id)?;
                     let mut source = PWSTR::null();
                     args.Uri(&mut source)?;
-                    if parse_address(&CoTaskMemPWSTR::from(source).to_string()).is_ok() {
+                    let source = CoTaskMemPWSTR::from(source).to_string();
+                    *navigating.borrow_mut() = without_fragment(&source).to_owned();
+                    if parse_address(&source).is_ok() {
                         requests.borrow_mut().clear();
                         let mut redirected = BOOL::default();
                         args.IsRedirected(&mut redirected)?;
@@ -1267,6 +1304,49 @@ fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
             })),
             &mut 0,
         )?;
+
+        // Continue anyway: a certificate the user allowed for this host loads;
+        // any other certificate error keeps WebView2's default (blocked) and
+        // is reported, so the page can offer the choice.
+        if let Ok(core) = core.cast::<ICoreWebView2_14>() {
+            let certificates = events.clone();
+            core.add_ServerCertificateErrorDetected(
+                &ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut uri = PWSTR::null();
+                    args.RequestUri(&mut uri)?;
+                    let uri = CoTaskMemPWSTR::from(uri).to_string();
+                    let certificate = args.ServerCertificate()?;
+                    let mut pem = PWSTR::null();
+                    certificate.ToPemEncoding(&mut pem)?;
+                    let pem = CoTaskMemPWSTR::from(pem).to_string();
+                    let mut subject = PWSTR::null();
+                    let _ = certificate.Subject(&mut subject);
+                    let subject = CoTaskMemPWSTR::from(subject).to_string();
+                    let mut issuer = PWSTR::null();
+                    let _ = certificate.Issuer(&mut issuer);
+                    let issuer = CoTaskMemPWSTR::from(issuer).to_string();
+                    let Some(problem) = pem_der(&pem)
+                        .and_then(|der| CertificateProblem::new(&uri, &der, &subject, &issuer))
+                    else {
+                        return Ok(());
+                    };
+                    let allowed = certificates
+                        .exceptions
+                        .lock()
+                        .is_ok_and(|allowed| allowed.contains(&problem.exception()));
+                    if allowed {
+                        args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW)?;
+                    } else if without_fragment(&uri) == *document.borrow() {
+                        certificates.send(BrowserEvent::Certificate(problem));
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+        }
 
         controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {

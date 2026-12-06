@@ -361,6 +361,21 @@ mod tests {
         }
     }
     #[test]
+    fn process_details_texts_translate_both_directions() {
+        for (zh, en) in [
+            ("进程详情", "Process details"),
+            ("结束进程", "End process"),
+            ("进程 4321 已结束", "Process 4321 ended"),
+            (
+                "读取详情后进程已发生变化，请刷新后重试",
+                "The process changed since its details were read; refresh and try again",
+            ),
+        ] {
+            assert_eq!(translate_for(en, Language::SimplifiedChinese), zh);
+            assert_eq!(translate_for(zh, Language::English), en);
+        }
+    }
+    #[test]
     fn port_forwarding_texts_translate_both_directions() {
         for (zh, en) in [
             ("端口映射", "Port forwarding"),

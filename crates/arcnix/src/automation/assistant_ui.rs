@@ -99,6 +99,13 @@ pub(crate) fn with_connection<T>(
     settings: &AiSettings,
     work: impl FnOnce(&ai::Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    with_key(settings, |key| work(&settings.connection(key)?))
+}
+
+fn with_key<T>(
+    settings: &AiSettings,
+    work: impl FnOnce(&str) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     // A provider that works without a key still works when the keychain
     // can't be read; Settings shows the keychain error unless it's local.
     let optional = key_optional(settings);
@@ -112,7 +119,7 @@ pub(crate) fn with_connection<T>(
         }
         Err(error) => return Err(error),
     };
-    work(&settings.connection(&key)?).map_err(|error| {
+    work(&key).map_err(|error| {
         // Without the key the provider refused: the keychain is the problem.
         let refused = error
             .downcast_ref::<ai::Refused>()
@@ -349,7 +356,11 @@ impl Ui {
             form.error.clear();
         });
         self.assistant_request(
-            move || with_connection(&settings, ai::list_models),
+            move || {
+                with_key(&settings, |key| {
+                    ai::list_models(&settings.model_list_connection(key)?)
+                })
+            },
             move |s, result| {
                 let form = form_mut(s);
                 if form.busy != Some(serial) {
