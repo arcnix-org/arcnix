@@ -758,6 +758,8 @@ impl Ui {
                 session
             });
             observability::metrics_leave(s);
+            // The provider's reply would land on the next session's state.
+            crate::terminals::terminal_agent::stop(s);
             s.terminal.menu = None;
             s.file_context = None;
             s.file_menu = None;

@@ -93,6 +93,7 @@ pub struct TerminalState {
     pub(crate) commands: terminal_commands::Panel,
     pub(crate) rename_draft: String,
     pub(crate) assistant: terminal_assistant::Bar,
+    pub(crate) agent: terminal_agent::Agent,
 }
 impl std::ops::Deref for TerminalState {
     type Target = SessionState;

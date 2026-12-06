@@ -452,7 +452,7 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
         navigation::SettingsSection::Assistant,
         "AI assistant",
         Some(
-            "Describe a task in the terminal to get a command, or ask for an explanation of selected text. Only what you type in the assistant or choose to explain is sent to the provider, with the server's operating system and shell names. Nothing is sent until you ask.",
+            "Choose one AI provider for the whole application, shared by all servers. Command generation sends your request, operating system and shell names; Explain sends the text you select. Investigate also sends the displayed server results, including processes, services, disk usage and recent logs. Requests go to your selected provider only when you ask.",
         ),
         (),
         col().class("preferences-stack assistant-settings").fill((

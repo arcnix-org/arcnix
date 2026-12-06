@@ -322,6 +322,23 @@ mod tests {
         );
     }
     #[test]
+    fn agent_tool_labels_translate() {
+        assert_eq!(
+            translate_for(
+                "Read the last 50 log lines of nginx.service",
+                Language::SimplifiedChinese
+            ),
+            "读取最近 50 行日志（nginx.service）"
+        );
+        assert_eq!(
+            translate_for(
+                "Read the status of ssh.service",
+                Language::SimplifiedChinese
+            ),
+            "读取 ssh.service 的状态"
+        );
+    }
+    #[test]
     fn bound_text_tracks_both_language_and_source_changes() {
         let app = glory::App::memory();
         let scope = app.scope();

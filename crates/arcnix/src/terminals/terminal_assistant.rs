@@ -12,7 +12,7 @@ use crate::{assistant_ui, *};
 #[derive(Clone, Default)]
 pub(crate) struct Bar {
     pub(crate) open: bool,
-    request: String,
+    pub(super) request: String,
     busy: Option<u64>,
     command: Option<GeneratedCommand>,
     /// The terminal tab the command was written for: its OS and shell went
@@ -102,6 +102,15 @@ fn insertable(s: &State) -> Option<&str> {
         .filter(|command| writable(s) && terminal::tab_key(s) == bar.session && typeable(command))
 }
 
+/// Forget the suggestion, explanation and error, and drop a reply on its way.
+pub(crate) fn clear(s: &mut State) {
+    let bar = bar_mut(s);
+    bar.busy = None;
+    bar.command = None;
+    bar.explanation = None;
+    bar.error.clear();
+}
+
 /// Whether a request is on its way.
 pub(crate) fn busy(s: &State) -> bool {
     bar(s).busy.is_some()
@@ -131,6 +140,7 @@ impl Ui {
             let bar = bar_mut(s);
             bar.open = false;
             bar.busy = None;
+            terminal_agent::stop(s);
         });
         let id = self.state.with(|s| s.terminal.id);
         self.terminal_ui_command(id, "focus");
@@ -164,6 +174,7 @@ impl Ui {
             bar.session = session;
             bar.explanation = None;
             bar.error.clear();
+            terminal_agent::reset(s);
         });
         self.assistant_request(
             move || {
@@ -210,6 +221,7 @@ impl Ui {
             }
             bar.explanation = None;
             bar.error.clear();
+            terminal_agent::reset(s);
         });
         self.assistant_request(
             move || {
@@ -346,6 +358,7 @@ pub(crate) fn bar_widget(ui: Ui) -> impl Widget {
     let state = ui.state;
     let (ask, submit, close, settings) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let (dismiss, button, answer) = (ui.clone(), ui.clone(), ui.clone());
+    let (investigate, conversation) = (ui.clone(), ui.clone());
     col()
         .class("terminal-assistant")
         .name(i18n::bind("AI assistant"))
@@ -395,10 +408,27 @@ pub(crate) fn bar_widget(ui: Ui) -> impl Widget {
                             && !bar(s).request.trim().is_empty()
                     }))
                     .on_press(move || button.ask_terminal_assistant()),
+                sapid::button()
+                    .class("button")
+                    .label(i18n::bind("Investigate"))
+                    .name(i18n::bind("Investigate this server"))
+                    .enabled(state.map(|s| {
+                        assistant_ui::configured(s)
+                            && terminal_agent::available(s)
+                            && !terminal_agent::busy(s)
+                            && bar(s).busy.is_none()
+                            && !bar(s).request.trim().is_empty()
+                    }))
+                    .on_press(move || investigate.start_investigation()),
                 icon_action("Close AI assistant", Icon::Close)
                     .class("icon-button")
                     .on_press(move || close.close_terminal_assistant()),
             )),
+            when(state.map(|s| assistant_ui::configured(s) && terminal_agent::available(s)), || {
+                text().class("subtle").content(i18n::bind(
+                    "Investigate sends the displayed server results, including recent logs, to your selected AI provider.",
+                ))
+            }),
             when(state.map(|s| !assistant_ui::configured(s)), move || {
                 let settings = settings.clone();
                 row().class("terminal-assistant-setup").fill((
@@ -427,6 +457,9 @@ pub(crate) fn bar_widget(ui: Ui) -> impl Widget {
             }),
             when(state.map(|s| bar(s).explanation.is_some()), move || {
                 explanation_widget(state)
+            }),
+            when(state.map(terminal_agent::active), move || {
+                terminal_agent::conversation(conversation.clone())
             }),
         ))
 }
