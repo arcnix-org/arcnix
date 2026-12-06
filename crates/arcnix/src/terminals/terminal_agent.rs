@@ -1,0 +1,436 @@
+//! The assistant's investigation mode: a question about the connected
+//! server is answered by an agent that calls read-only tools through the
+//! server worker. Every call and its result is shown. The agent's only way
+//! to change anything is a proposed task, which opens the usual task dialog
+//! for the person to review and start.
+use arcnix_core::ai::Message;
+use arcnix_core::ai_agent::{self, Proposal, Step, Tool};
+use arcnix_core::operations::Snippet;
+use arcnix_core::scripts::Template;
+
+use crate::i18n::desktop as i18n;
+use crate::server_apps_worker::{Action as AppAction, Reply};
+use crate::{assistant_ui, *};
+
+#[derive(Clone, PartialEq)]
+enum Entry {
+    Call {
+        label: String,
+        note: String,
+        /// `None` while it runs.
+        result: Option<std::result::Result<String, String>>,
+    },
+    Proposal(Proposal),
+    Answer(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Model(u64),
+    Tool(u64),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Agent {
+    transcript: Vec<Message>,
+    entries: Vec<Entry>,
+    calls: usize,
+    /// The tool being run, with its serial.
+    tool: Option<Tool>,
+    pending: Option<Pending>,
+    error: String,
+    /// The server the conversation is about.
+    server: Option<String>,
+}
+
+fn agent(s: &State) -> &Agent {
+    &s.terminal.agent
+}
+
+fn agent_mut(s: &mut State) -> &mut Agent {
+    &mut s.terminal.agent
+}
+
+/// Whether the agent is waiting for the provider or a tool.
+pub(crate) fn busy(s: &State) -> bool {
+    agent(s).pending.is_some()
+}
+
+/// Whether there is a conversation to show.
+pub(crate) fn active(s: &State) -> bool {
+    let agent = agent(s);
+    !agent.entries.is_empty() || agent.pending.is_some() || !agent.error.is_empty()
+}
+
+/// Investigating needs a connected server: its tools read it over SSH.
+pub(crate) fn available(s: &State) -> bool {
+    s.local_desktop.is_none() && s.connected && s.selected.is_some()
+}
+
+/// Whether the server the conversation is about is still the connected one.
+fn same_server(s: &State) -> bool {
+    available(s) && s.selected == agent(s).server
+}
+
+/// Stop and forget the conversation; a reply still on its way is dropped.
+pub(crate) fn reset(s: &mut State) {
+    *agent_mut(s) = Agent::default();
+}
+
+/// Stop waiting but keep what was found so far.
+pub(crate) fn stop(s: &mut State) {
+    let agent = agent_mut(s);
+    if agent.pending.take().is_some() {
+        agent.tool = None;
+        agent.error = "Stopped.".into();
+    }
+}
+
+enum Next {
+    Nothing,
+    Think,
+    Run(Tool),
+}
+
+impl Ui {
+    /// Answer the bar's request as a question about the connected server.
+    pub(crate) fn start_investigation(&self) {
+        let question = self
+            .state
+            .with(|s| s.terminal.assistant.request.trim().to_owned());
+        if question.is_empty()
+            || !self.state.with(|s| {
+                available(s)
+                    && assistant_ui::configured(s)
+                    && !busy(s)
+                    && !terminal_assistant::busy(s)
+            })
+        {
+            return;
+        }
+        self.state.revise(|s| {
+            terminal_assistant::clear(s);
+            let server = s.selected.clone();
+            *agent_mut(s) = Agent {
+                transcript: vec![Message::user(question)],
+                server,
+                ..Agent::default()
+            };
+        });
+        self.agent_think();
+    }
+
+    fn agent_think(&self) {
+        let (settings, transcript, system, language) = self.state.with(|s| {
+            (
+                s.config.settings.ai.clone(),
+                agent(s).transcript.clone(),
+                terminal_assistant::system(s).to_owned(),
+                assistant_ui::reply_language(s).to_owned(),
+            )
+        });
+        let serial = assistant_ui::next_serial();
+        self.state
+            .revise(|s| agent_mut(s).pending = Some(Pending::Model(serial)));
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let result = assistant_ui::with_connection(&settings, |connection| {
+                ai_agent::next_step(connection, &transcript, &system, &language)
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send_blocking(result);
+        });
+        let ui = self.clone();
+        let _ = self.scope.spawn(async move {
+            if let Ok(result) = rx.recv().await {
+                ui.agent_reply(serial, result);
+            }
+        });
+    }
+
+    fn agent_reply(&self, serial: u64, result: std::result::Result<(String, Step), String>) {
+        let next = self.state.revise(|s| {
+            let agent = agent_mut(s);
+            if agent.pending != Some(Pending::Model(serial)) {
+                return Next::Nothing;
+            }
+            agent.pending = None;
+            let (reply, step) = match result {
+                Ok(reply) => reply,
+                Err(error) => {
+                    agent.error = error;
+                    return Next::Nothing;
+                }
+            };
+            agent.transcript.push(Message {
+                role: arcnix_core::ai::Role::Assistant,
+                text: reply,
+            });
+            match step {
+                Step::Answer(answer) => {
+                    agent.entries.push(Entry::Answer(answer));
+                    Next::Nothing
+                }
+                Step::Call { .. } if agent.calls >= ai_agent::MAX_CALLS => {
+                    if agent.transcript.last() == Some(&ai_agent::last_call_message()) {
+                        agent.error = "The assistant didn't finish within its tool calls; ask a narrower question.".into();
+                        return Next::Nothing;
+                    }
+                    agent.transcript.push(ai_agent::last_call_message());
+                    Next::Think
+                }
+                Step::Call {
+                    tool: Tool::ProposeTask(proposal),
+                    ..
+                } => {
+                    agent.calls += 1;
+                    agent.entries.push(Entry::Proposal(proposal));
+                    agent.transcript.push(ai_agent::proposed_message());
+                    Next::Think
+                }
+                Step::Call { note, tool } => {
+                    agent.calls += 1;
+                    agent.entries.push(Entry::Call {
+                        label: tool.label(),
+                        note,
+                        result: None,
+                    });
+                    Next::Run(tool)
+                }
+            }
+        });
+        match next {
+            Next::Nothing => {}
+            Next::Think => self.agent_think(),
+            Next::Run(tool) => self.agent_run(tool),
+        }
+    }
+
+    fn agent_run(&self, tool: Tool) {
+        // The conversation is about one server; stop if another is connected.
+        if !self.state.with(same_server) {
+            self.state.revise(|s| {
+                agent_mut(s).error = "The server changed; ask again.".into();
+            });
+            return;
+        }
+        let serial = self.send(Action::ServerApps(AppAction::AgentTool(tool.clone())));
+        self.state.revise(|s| {
+            let agent = agent_mut(s);
+            agent.pending = Some(Pending::Tool(serial));
+            agent.tool = Some(tool);
+        });
+    }
+
+    fn review_proposal(&self, proposal: &Proposal) {
+        // A proposal was written for one server; never review it for another.
+        if !self.state.with(same_server) {
+            return;
+        }
+        self.choose_server_script(Template::custom(Snippet {
+            parameters: vec![],
+            id: new_id(),
+            name: proposal.name.clone(),
+            description: proposal.reason.clone(),
+            command: proposal.script.clone(),
+            administrator: proposal.administrator,
+        }));
+    }
+}
+
+/// A tool result for the agent, or the reply back when it isn't one.
+pub(crate) fn event(
+    ui: &Ui,
+    serial: u64,
+    result: std::result::Result<Reply, String>,
+) -> Option<std::result::Result<Reply, String>> {
+    let ours = ui
+        .state
+        .with(|s| agent(s).pending == Some(Pending::Tool(serial)));
+    if !ours {
+        // A result for a conversation that was closed or replaced.
+        return match result {
+            Ok(Reply::AgentTool(_)) => None,
+            other => Some(other),
+        };
+    }
+    ui.state.revise(|s| {
+        let agent = agent_mut(s);
+        agent.pending = None;
+        let output = match result {
+            Ok(Reply::AgentTool(output)) => Ok(output),
+            Ok(_) => Err("Invalid tool response".to_owned()),
+            Err(error) => Err(error),
+        };
+        if let Some(tool) = agent.tool.take() {
+            agent
+                .transcript
+                .push(ai_agent::result_message(&tool, &output));
+        }
+        if let Some(Entry::Call { result, .. }) = agent.entries.last_mut() {
+            *result = Some(
+                output.map(|text| arcnix_core::ai::clip(&text, ai_agent::RESULT_LIMIT).to_owned()),
+            );
+        }
+    });
+    ui.agent_think();
+    None
+}
+
+/// One entry's fields, read from the state so a call's result appears.
+#[derive(Clone, Copy)]
+struct Entries {
+    state: Cage<State>,
+    index: usize,
+}
+
+impl Entries {
+    fn map<T: 'static>(self, f: impl Fn(&Entry) -> T + 'static) -> glory::Bond<T> {
+        let Self { state, index } = self;
+        state.map(move |s| {
+            let empty = Entry::Answer(String::new());
+            f(agent(s).entries.get(index).unwrap_or(&empty))
+        })
+    }
+}
+
+fn entry_widget(ui: Ui, index: usize) -> impl Widget {
+    let review = ui.clone();
+    let state = ui.state;
+    let entry = Entries { state, index };
+    col().class("terminal-agent-entry").fill((
+        when(entry.map(|e| matches!(e, Entry::Call { .. })), move || {
+            col().class("terminal-agent-call").fill((
+                text()
+                    .class("terminal-agent-label")
+                    .content(i18n::bind(entry.map(|e| match e {
+                        Entry::Call { label, .. } => label.clone(),
+                        _ => String::new(),
+                    }))),
+                text().class("subtle").content(entry.map(|e| match e {
+                    Entry::Call { note, .. } => note.clone(),
+                    _ => String::new(),
+                })),
+                // Server output is shown as it is; only errors are translated.
+                text()
+                    .class("terminal-agent-result")
+                    .selectable(true)
+                    .content(entry.map(|e| match e {
+                        Entry::Call {
+                            result: Some(Ok(text)),
+                            ..
+                        } => text.clone(),
+                        _ => String::new(),
+                    })),
+                text()
+                    .class("terminal-agent-status")
+                    .content(i18n::bind(entry.map(|e| match e {
+                        Entry::Call { result: None, .. } => "Reading…".to_owned(),
+                        Entry::Call {
+                            result: Some(Ok(text)),
+                            ..
+                        } if text.trim().is_empty() => "No output.".to_owned(),
+                        _ => String::new(),
+                    }))),
+                text()
+                    .class("software-error terminal-agent-status")
+                    .selectable(true)
+                    .content(i18n::bind(entry.map(|e| match e {
+                        Entry::Call {
+                            result: Some(Err(error)),
+                            ..
+                        } => error.clone(),
+                        _ => String::new(),
+                    }))),
+            ))
+        }),
+        when(entry.map(|e| matches!(e, Entry::Proposal(_))), move || {
+            let review = review.clone();
+            let proposal = move || match state.with(|s| agent(s).entries.get(index).cloned()) {
+                Some(Entry::Proposal(proposal)) => Some(proposal),
+                _ => None,
+            };
+            col().class("terminal-agent-proposal").fill((
+                row().class("terminal-agent-proposal-title").fill((
+                    text()
+                        .class("terminal-agent-label")
+                        .content(entry.map(|e| match e {
+                            Entry::Proposal(p) => p.name.clone(),
+                            _ => String::new(),
+                        })),
+                    when(
+                        entry.map(|e| matches!(e, Entry::Proposal(p) if p.administrator)),
+                        || {
+                            text()
+                                .class("terminal-agent-badge")
+                                .content(i18n::bind("As administrator"))
+                        },
+                    ),
+                )),
+                text().class("subtle").content(entry.map(|e| match e {
+                    Entry::Proposal(p) => p.reason.clone(),
+                    _ => String::new(),
+                })),
+                text()
+                    .class("terminal-assistant-command")
+                    .selectable(true)
+                    .content(entry.map(|e| match e {
+                        Entry::Proposal(p) => p.script.clone(),
+                        _ => String::new(),
+                    })),
+                row().class("terminal-assistant-actions").fill((
+                    sapid::button()
+                        .class("button primary")
+                        .label(i18n::bind("Review task…"))
+                        .enabled(state.map(same_server))
+                        .on_press(move || {
+                            if let Some(proposal) = proposal() {
+                                review.review_proposal(&proposal);
+                            }
+                        }),
+                    text().class("subtle").content(i18n::bind(state.map(|s| {
+                        if same_server(s) {
+                            "Nothing runs until you start it in the task dialog."
+                        } else {
+                            "This task was proposed for another server."
+                        }
+                        .to_owned()
+                    }))),
+                )),
+            ))
+        }),
+        when(entry.map(|e| matches!(e, Entry::Answer(_))), move || {
+            text()
+                .class("terminal-assistant-explanation terminal-agent-answer")
+                .selectable(true)
+                .content(entry.map(|e| match e {
+                    Entry::Answer(answer) => answer.clone(),
+                    _ => String::new(),
+                }))
+        }),
+    ))
+}
+
+pub(crate) fn conversation(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    col().class("terminal-agent").fill((
+        each(
+            state
+                .map(|s| (0..agent(s).entries.len()).collect::<Vec<_>>())
+                .with_partial_eq(),
+        )
+        .key(|index| *index)
+        .children(move |item| entry_widget(ui.clone(), item.value.get())),
+        when(state.map(busy), || {
+            text()
+                .class("subtle terminal-assistant-busy")
+                .content(i18n::bind("Investigating…"))
+        }),
+        when(state.map(|s| !agent(s).error.is_empty()), move || {
+            text()
+                .class("software-error terminal-assistant-error")
+                .selectable(true)
+                .content(i18n::bind(state.map(|s| agent(s).error.clone())))
+        }),
+    ))
+}

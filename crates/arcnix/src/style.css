@@ -3759,3 +3759,13 @@ button,
 .assistant-field { display: flex; flex-direction: column; gap: 4px; }
 .assistant-models { display: flex; flex-wrap: wrap; gap: 6px; max-height: 160px; overflow: auto; }
 .assistant-model { font-family: 'Cascadia Code', Consolas, monospace; font-size: var(--font-small); padding: 2px 8px !important; }
+.terminal-agent { display: flex; flex-direction: column; gap: 10px; }
+.terminal-agent-entry:empty { display: none; }
+.terminal-agent-call, .terminal-agent-proposal { display: flex; flex-direction: column; gap: 4px; }
+.terminal-agent-label { font-weight: 600; }
+.terminal-agent-result:empty, .terminal-agent-status:empty, .terminal-agent-call > .subtle:empty, .terminal-agent-proposal > .subtle:empty { display: none; }
+.terminal-agent-result { max-height: 160px; overflow: auto; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font: var(--font-small)/1.45 'Cascadia Code', Consolas, monospace; white-space: pre; }
+.terminal-agent-status { font-size: var(--font-small); }
+.terminal-agent-proposal { padding: 8px 10px; border: 1px solid var(--accent); border-radius: 6px; }
+.terminal-agent-proposal-title { display: flex; align-items: center; gap: 8px; }
+.terminal-agent-badge { padding: 0 6px; border-radius: 4px; background: var(--accent-bg); font-size: var(--font-small); }

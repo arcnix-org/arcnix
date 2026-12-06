@@ -4350,3 +4350,27 @@ Ollama（本机）	Ollama (local)
 解释	Explain
 接口地址会重定向到其他地址（HTTP {}）；请在设置中输入最终地址	The endpoint redirects to another address (HTTP {}); enter the final address in Settings
 此命令是为另一个终端标签页生成的。	This command was written for another terminal tab.
+调查	Investigate
+调查此服务器	Investigate this server
+正在调查…	Investigating…
+无输出。	No output.
+审核任务…	Review task…
+在任务对话框中启动前不会运行任何内容。	Nothing runs until you start it in the task dialog.
+已停止。	Stopped.
+服务器已更换，请重新提问。	The server changed; ask again.
+助手未能在工具调用次数内完成，请缩小问题范围。	The assistant didn't finish within its tool calls; ask a narrower question.
+无效的工具响应	Invalid tool response
+读取进程列表	Read the process list
+读取服务列表	Read the service list
+读取 {} 的状态	Read the status of {}
+读取磁盘使用情况	Read disk usage
+读取最近 {} 行系统日志	Read the last {} system log lines
+读取最近 {} 条系统日志错误	Read the last {} system log errors
+读取最近 {} 行日志（{}）	Read the last {} log lines of {}
+读取最近 {} 条日志错误（{}）	Read the last {} log errors of {}
+提议任务：{}	Propose a task: {}
+以管理员身份	As administrator
+助手请求了无效的服务名称	The assistant asked for an invalid service name
+提议的脚本超过 8 KiB	The proposed script is longer than 8 KiB
+提议的任务由用户审核，不会直接运行	A proposed task is reviewed by the person, not run
+此任务是为另一台服务器提议的。	This task was proposed for another server.

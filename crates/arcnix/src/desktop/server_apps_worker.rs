@@ -32,6 +32,8 @@ pub enum Action {
     Disks,
     NetworkSettings,
     Processes,
+    /// A read-only tool call from the assistant's agent.
+    AgentTool(arcnix_core::ai_agent::Tool),
     SoftwareQuery {
         source: arcnix_core::software_install::Source,
         query: Option<String>,
@@ -158,6 +160,7 @@ pub enum Reply {
     Disks(arcnix_core::disks::Snapshot),
     NetworkSettings(arcnix_core::host::HostOs, arcnix_core::network::Snapshot),
     Processes(Vec<arcnix_core::processes::Process>),
+    AgentTool(String),
     SoftwarePackages(Vec<arcnix_core::packages::Package>),
     ComposeProjects(arcnix_core::compose_apps::Projects),
     Preferences(server_apps::DesktopPreferences),
@@ -265,6 +268,7 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
             Reply::NetworkSettings(session.host_os()?, session.read_network_inventory()?)
         }
         Action::Processes => Reply::Processes(session.read_process_inventory()?),
+        Action::AgentTool(tool) => Reply::AgentTool(arcnix_core::ai_agent::run(session, &tool)?),
         Action::Discover => Reply::Applications(server_apps::discover(session)?),
         Action::Clock => Reply::Clock(session.read_host_clock()?),
         Action::DeviceInfo => {

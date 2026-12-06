@@ -475,7 +475,8 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         }
     });
     if kind == 3 {
-        if let Some(result) = software::server_reply(ui, serial, result)
+        if let Some(result) = terminal_agent::event(ui, serial, result)
+            && let Some(result) = software::server_reply(ui, serial, result)
             && let Some(result) = compose_ui::event(ui, serial, result)
             && let Some(result) = disks_ui::event(ui, serial, result)
             && let Some(result) = network_ui::event(ui, serial, result)
