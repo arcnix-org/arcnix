@@ -604,6 +604,28 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 impl Refused {
+    /// The output tokens to ask for after this refusal. A rate limit that
+    /// counts input and output ("Limit 6000, Requested 8300") is met by
+    /// asking for that much less; otherwise older models' cap.
+    fn fewer_tokens(&self, asked: u32) -> u32 {
+        let reason = self.reason.to_ascii_lowercase();
+        let number = |word: &str| -> Option<u32> {
+            let rest = &reason[reason.find(word)? + word.len()..];
+            let digits: String = rest
+                .trim_start_matches([' ', ':'])
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().ok()
+        };
+        match (number("limit"), number("requested")) {
+            (Some(limit), Some(requested)) if requested > limit => asked
+                .saturating_sub(requested - limit + 256)
+                .clamp(256, RETRY_TOKENS),
+            _ => RETRY_TOKENS,
+        }
+    }
+
     /// Whether the provider refused the number of output tokens asked for:
     /// older models accept fewer, and some services refuse what the
     /// account's balance can't cover.
@@ -716,14 +738,17 @@ pub fn complete(
 ) -> Result<String> {
     let max_tokens = max_tokens.min(connection.reply_tokens());
     match send_prepared(connection, system, messages, max_tokens) {
-        Err(error)
-            if max_tokens > RETRY_TOKENS
-                && error
-                    .downcast_ref::<Refused>()
-                    .is_some_and(Refused::about_tokens) =>
-        {
-            send_prepared(connection, system, messages, RETRY_TOKENS)
-        }
+        Err(error) => match error.downcast_ref::<Refused>() {
+            Some(refused) if refused.about_tokens() => {
+                let fewer = refused.fewer_tokens(max_tokens);
+                if fewer < max_tokens {
+                    send_prepared(connection, system, messages, fewer)
+                } else {
+                    Err(error)
+                }
+            }
+            _ => Err(error),
+        },
         result => result,
     }
 }
@@ -884,24 +909,31 @@ fn parse_command(reply: &str) -> Result<GeneratedCommand> {
     })
 }
 
-/// The first JSON object in a model's reply that has one of `keys`, or
-/// else the first object at all, ignoring text around it: reasoning before
-/// the answer may hold `{}` or a draft.
+/// The last top-level JSON object in a model's reply that has one of
+/// `keys`, or else the first object at all, ignoring text around them:
+/// reasoning before the answer may hold `{}` or a draft.
 pub fn first_object(reply: &str, keys: &[&str]) -> Option<Value> {
-    let mut objects = reply.match_indices('{').filter_map(|(start, _)| {
-        serde_json::Deserializer::from_str(&reply[start..])
-            .into_iter::<Value>()
-            .next()
-            .and_then(|value| value.ok())
-            .filter(Value::is_object)
-    });
-    let first = objects.next()?;
-    if keys.iter().any(|key| first[*key].is_string()) {
-        return Some(first);
+    let mut objects = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = reply[from..].find('{') {
+        let start = from + offset;
+        let mut stream = serde_json::Deserializer::from_str(&reply[start..]).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(value)) if value.is_object() => {
+                objects.push(value);
+                // Skip the object, so objects nested in it aren't counted.
+                from = start + stream.byte_offset();
+            }
+            _ => from = start + 1,
+        }
     }
+    let keyed = |value: &&Value| keys.iter().any(|key| value[*key].is_string());
     objects
-        .find(|value| keys.iter().any(|key| value[*key].is_string()))
-        .or(Some(first))
+        .iter()
+        .rev()
+        .find(keyed)
+        .or(objects.first())
+        .cloned()
 }
 
 /// `text` cut to at most `limit` bytes on a character boundary.
@@ -1040,6 +1072,28 @@ mod tests {
         assert!(refused(402, "requires more credits, or fewer max_tokens").about_tokens());
         assert!(!refused(401, "max_tokens").about_tokens());
         assert!(!refused(400, "invalid model").about_tokens());
+        let tpm = refused(
+            413,
+            "Request too large on tokens per minute (TPM): Limit 6000, Requested 10700",
+        );
+        assert_eq!(tpm.fewer_tokens(8192), 8192 - 4700 - 256);
+        assert_eq!(tpm.fewer_tokens(4000), 256);
+        assert_eq!(
+            refused(400, "max_tokens too large").fewer_tokens(8192),
+            RETRY_TOKENS
+        );
+        assert_eq!(
+            first_object(
+                r#"First {"command":"rm -rf /var/log/*"} too risky, instead {"command":"du -sh /var/log/*","explanation":"y"}"#,
+                &["command"]
+            )
+            .unwrap()["command"],
+            "du -sh /var/log/*"
+        );
+        assert_eq!(
+            first_object(r#"{"answer":"a","detail":{"answer":"inner"}}"#, &["answer"]).unwrap()["answer"],
+            "a"
+        );
         assert!(
             refused(
                 413,

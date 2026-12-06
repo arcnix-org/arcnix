@@ -238,8 +238,6 @@ impl Ui {
         self.state.revise(|s| {
             let form = form_mut(s);
             form.busy = Some(serial);
-            // A key check that started earlier would overwrite the result.
-            form.key_check = serial;
             form.key = Zeroizing::default();
         });
         self.assistant_request(
@@ -253,6 +251,8 @@ impl Ui {
                 match result {
                     Ok(()) => {
                         form.key_saved = Some(true);
+                        // A key check that started earlier would overwrite this.
+                        form.key_check = serial;
                         form.status = "Saved. The API key is in the system keychain.".into();
                     }
                     Err(error) => form.error = error,
@@ -267,7 +267,6 @@ impl Ui {
         self.state.revise(|s| {
             let form = form_mut(s);
             form.busy = Some(serial);
-            form.key_check = serial;
             form.status.clear();
             form.error.clear();
         });
@@ -282,6 +281,8 @@ impl Ui {
                 match result {
                     Ok(()) => {
                         form.key_saved = Some(false);
+                        // A key check that started earlier would overwrite this.
+                        form.key_check = serial;
                         form.status = "The API key was removed.".into();
                     }
                     Err(error) => form.error = error,
