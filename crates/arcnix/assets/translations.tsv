@@ -451,10 +451,8 @@ SSH 端口必须介于 1 和 65535 之间	SSH port must be between 1 and 65535.
 配置文件格式错误，原文件已保留	Invalid configuration file; the original has been preserved.
 配置内容无效	Invalid configuration.
 无法确定配置目录；请提供配置文件路径	Could not determine the configuration directory; specify a configuration file.
-初始远程目录	Initial remote directory
 服务器标识	Server ID
 分组标识	Group ID
-主机地址	Host address
 系统日志（journalctl）	Journal (journalctl)
 系统日志 /var/log/syslog	System log /var/log/syslog
 系统日志 /var/log/messages	System log /var/log/messages
@@ -701,7 +699,6 @@ Shell 命令	Shell command
 路径	Path
 权限预览	Permission preview
 未统计	Not calculated
-字节	bytes
 删除已停止：{message}	Deletion stopped: {message}
 文件任务仍在处理当前请求，请稍后重试。	A file task is finishing its current request. Please try again shortly.
 名称始终显示。设置会自动保存到当前服务器。	Name is always visible. Changes are saved automatically for this server.
@@ -1021,8 +1018,6 @@ Nginx 使用完整配置，重载指定服务并检查 HTTP 健康状态。恢�
 安装 curl、lsof、dnsutils、coreutils、iproute2、openssl 和 findutils，仅支持 Debian / Ubuntu APT。	Install curl, lsof, dnsutils, coreutils, iproute2, openssl and findutils. Debian / Ubuntu APT.
 磁盘空间	Filesystem space
 检查通过	Check passed
-警告	Warning
-严重	Critical
 信息	Information
 采样时间 {time} · {count} 项问题 · {unknown} 项无法判断	Sampled {time} · {count} findings · {unknown} inconclusive
 用量警告 ≥{warning}%，严重 ≥{critical}%	Usage warning ≥{warning}%, critical ≥{critical}%
@@ -1262,7 +1257,6 @@ PEM：{path} · {days} 天	PEM: {path} · {days} days
 恢复完整快照	Restore the complete snapshot
 完整快照	Complete snapshot
 选中路径	Selected paths
-安装 Python 3…	Install Python 3…
 浏览快照文件和选定恢复需要服务器具备 Python 3.8+。	Snapshot file browsing and selected restores require Python 3.8+ on the server.
 正在提交	Submitting
 正在提交表示服务器尚未确认接收，关闭客户端可能中断该次提交。	Submitting means the server has not acknowledged receipt. Closing Arcnix may interrupt that submission.
@@ -1576,7 +1570,6 @@ APT 降级或版本比较无效，请重新核对计划	APT downgrade or invalid
 请选择绝对 ZIP 文件路径	Choose an absolute ZIP file path
 下载已取消	Download cancelled
 ZIP 包含导出的数据、原始元数据文件及审计依据。传输期间会重新核对校验值和导出的停止状态；服务器副本保留。仅核验通过才发布最终文件，绝不覆盖已有文件。关闭此弹窗或离开页面会取消本地传输；中断后可重新下载，强制关闭客户端可能留下 .partial 文件。	The ZIP includes exported data, original metadata sidecars and audit evidence. Checksums and the stopped export are checked again during transfer. The server copy remains intact. A final file is published only after verification; existing files are never overwritten. Closing this dialog or leaving the page cancels the local transfer. Interrupted downloads can be started again; forced client closure may leave a .partial file.
-未记录移除	No removal recorded
 目录身份已核验	Directory identity verified
 目录身份未核验	Directory identity unverified
 稳定快照	Stable snapshot
@@ -1911,7 +1904,6 @@ TCP 监听	TCP listeners
 收起文件进度	Collapse file progress
 展开文件进度	Expand file progress
 正在传输	Transferring
-已跳过	Skipped
 {} 个文件 · 已处理 {}	{} files · {} processed
 没有需要传输的文件	No files to transfer
 等待扫描文件…	Waiting to scan files…
@@ -1925,7 +1917,6 @@ TCP 监听	TCP listeners
 终端操作	Terminal actions
 复制	Copy
 粘贴	Paste
-全选	Select all
 清空显示	Clear display
 新建终端标签	New terminal tab
 重命名标签	Rename tab
@@ -3669,7 +3660,6 @@ TTL（秒）	TTL (seconds)
 TTL（秒，可选）	TTL in seconds (optional)
 删除键	Delete key
 键已删除	Key deleted
-已保存	Saved
 启动 Redis	Start Redis
 停止 Redis	Stop Redis
 重启 Redis	Restart Redis
@@ -3859,8 +3849,6 @@ Fail2ban 报告的 jail 过多	Fail2ban reported too many jails
 站点地址	Site addresses
 请求转发到	Send requests to
 从此文件夹提供文件	Serve files from folder
-反向代理	Reverse proxy
-文件	Files
 没有 systemd 服务	no systemd service
 已过期	expired
 剩余 {} 天	{} days left
@@ -3926,13 +3914,11 @@ Compose 文件已被手动修改；请自行添加 Caddyfile 挂载	The Compose 
 刷新防火墙	Refresh the firewall
 未启用	Inactive
 已锁定	Locked
-无响应	Not answering
 拒绝并回复	Reject
 限速	Limit
 入站	Incoming
 出站	Outgoing
 规则	Rules
-管理员密码	Administrator password
 TCP	TCP
 UDP	UDP
 TCP 和 UDP	TCP and UDP
@@ -3957,9 +3943,6 @@ TCP 和 UDP	TCP and UDP
 未知	unknown
 注释（可选）	Comment (optional)
 还没有规则。	No rules yet.
-管理员密码无效	Invalid administrator password
-请输入管理员密码以继续。	Enter the administrator password to continue.
-管理员密码未被接受。	The administrator password was not accepted.
 此账户不允许通过 sudo 运行 {} 命令。	This account isn't allowed to run {} commands with sudo.
 IPv6 已开启	IPv6 on
 IPv6 已关闭	IPv6 off
@@ -4134,7 +4117,6 @@ Debian cron 会跳过此文件：文件名包含字母、数字、_ 和 - 以外
 正在读取…	Reading…
 没有其他用户设置 crontab。	No other user has a crontab.
 其他用户的 crontab 需要 root。此账户不是 root，服务器上也没有 sudo。	Other users' crontabs need root. This account isn't root and the server has no sudo.
-此账户不允许通过 sudo 运行 {} 命令。	This account isn't allowed to run {} commands with sudo.
 读取计划失败（退出码 {}）：{}	Could not read the schedule (exit {}): {}
 周一	Mon
 周二	Tue
@@ -4312,3 +4294,7 @@ Nice 值	Nice
 此进程已退出，在父进程回收它之前仍会显示在列表中。	This process has already exited. It stays listed until its parent process collects it.
 进程已退出；在父进程回收它之前仍会显示在列表中	The process has already exited; it stays listed until its parent process collects it
 列表可能已过时，请刷新。	The list may be out of date; refresh it.
+颁发给	Issued to
+颁发者	Issued by
+仍然继续	Continue anyway
+只有在信任此服务器且指纹与预期一致时才继续。阿牛桌面会在关闭前允许此站点使用这张证书；证书不同时会再次询问。	Continue only if you trust this server and the fingerprint is the one you expect. Arcnix allows this certificate for this site until it closes; a different certificate asks again.
