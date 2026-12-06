@@ -100,14 +100,26 @@ pub(crate) fn with_connection<T>(
     // A provider that works without a key still works when the keychain
     // can't be read; Settings shows the keychain error unless it's local.
     let optional = key_optional(settings);
+    let mut keychain = None;
     let key = match read_key(&settings.provider) {
         _ if settings.is_off() => Zeroizing::default(),
         Ok(key) => key,
-        // A local server needs no key, so a missing keychain doesn't matter.
-        Err(_) if optional => Zeroizing::default(),
+        Err(error) if optional => {
+            keychain = Some(error);
+            Zeroizing::default()
+        }
         Err(error) => return Err(error),
     };
-    work(&settings.connection(&key)?)
+    work(&settings.connection(&key)?).map_err(|error| {
+        // Without the key the provider refused: the keychain is the problem.
+        let refused = error
+            .downcast_ref::<ai::Refused>()
+            .is_some_and(|refused| matches!(refused.status, 401 | 403));
+        match keychain {
+            Some(keychain) if refused => keychain,
+            _ => error,
+        }
+    })
 }
 
 /// The language replies are written in.
@@ -218,12 +230,16 @@ impl Ui {
         });
         let key = Zeroizing::new(key.trim().to_owned());
         if key.is_empty() {
+            self.state
+                .revise(|s| form_mut(s).key = Zeroizing::default());
             return;
         }
         let serial = next_serial();
         self.state.revise(|s| {
             let form = form_mut(s);
             form.busy = Some(serial);
+            // A key check that started earlier would overwrite the result.
+            form.key_check = serial;
             form.key = Zeroizing::default();
         });
         self.assistant_request(
@@ -251,6 +267,7 @@ impl Ui {
         self.state.revise(|s| {
             let form = form_mut(s);
             form.busy = Some(serial);
+            form.key_check = serial;
             form.status.clear();
             form.error.clear();
         });
