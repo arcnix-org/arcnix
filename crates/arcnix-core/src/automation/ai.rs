@@ -296,13 +296,19 @@ impl AiSettings {
 
     /// A complete connection, or why the assistant can't be used yet.
     pub fn connection<'a>(&'a self, key: &'a str) -> Result<Connection<'a>> {
-        let preset = self.preset().context("Choose an AI provider in Settings")?;
-        let model = self.model();
+        let connection = self.model_list_connection(key)?;
         ensure!(
-            !model.is_empty(),
+            !connection.model.is_empty(),
             "Enter a model in Settings → AI assistant"
         );
-        check_model(preset.protocol, model)?;
+        check_model(connection.preset.protocol, connection.model)?;
+        Ok(connection)
+    }
+
+    /// Discover models before one has been chosen. Authentication and endpoint
+    /// checks still apply; only completion requests need a model name.
+    pub fn model_list_connection<'a>(&'a self, key: &'a str) -> Result<Connection<'a>> {
+        let preset = self.preset().context("Choose an AI provider in Settings")?;
         let endpoint = self.endpoint();
         check_endpoint(endpoint, !key.is_empty())?;
         ensure!(
@@ -312,7 +318,7 @@ impl AiSettings {
         Ok(Connection {
             preset,
             endpoint,
-            model,
+            model: self.model(),
             key,
         })
     }
@@ -1043,6 +1049,65 @@ mod tests {
             check_endpoint(preset.endpoint, true).unwrap_or_else(|e| panic!("{}: {e}", preset.id));
             assert!(!preset.model.is_empty(), "{}", preset.id);
         }
+    }
+
+    #[test]
+    fn model_discovery_needs_no_model_but_checks_authentication_and_endpoint() {
+        for provider in ["custom", "azure"] {
+            let settings = AiSettings {
+                endpoint: "https://llm.example/v1".into(),
+                ..settings(provider)
+            };
+            assert!(settings.model().is_empty());
+            assert!(settings.model_list_connection("key").is_ok());
+            assert!(settings.connection("key").is_err());
+            if provider == "azure" {
+                assert!(settings.model_list_connection("").is_err());
+            }
+            let insecure = AiSettings {
+                endpoint: "http://llm.example/v1".into(),
+                ..settings
+            };
+            assert!(insecure.model_list_connection("key").is_err());
+        }
+    }
+
+    #[test]
+    fn custom_model_discovery_works_over_http_before_selecting_a_model() -> Result<()> {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let settings = AiSettings {
+            endpoint: format!("http://{}/v1", listener.local_addr()?),
+            ..settings("custom")
+        };
+        let server = std::thread::spawn(move || -> std::io::Result<String> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                stream.read_exact(&mut byte)?;
+                request.push(byte[0]);
+            }
+            let body = r#"{"data":[{"id":"available-model"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+            Ok(String::from_utf8_lossy(&request).into_owned())
+        });
+        let models = list_models(&settings.model_list_connection("test-key")?)?;
+        assert_eq!(models, ["available-model"]);
+        let request = server.join().expect("model list server panicked")?;
+        assert!(request.starts_with("GET /v1/models HTTP/1.1\r\n"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-key\r\n")
+        );
+        Ok(())
     }
 
     #[test]
