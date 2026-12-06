@@ -3758,3 +3758,27 @@ button,
 .fail2ban-jail .nginx-site-row { padding: 6px 8px 6px 14px; }
 .fail2ban-jail .nginx-site-row>.nginx-site-name { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .nginx-badge.fail2ban-banned { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 50%, transparent); }
+.terminal-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
+.terminal-body > .terminal-surface { flex: 1; }
+.terminal-commands { display: flex; flex-direction: column; gap: 8px; width: 300px; min-width: 220px; max-width: 45%; padding: 10px; border-left: 1px solid var(--line); background: var(--surface); overflow: hidden; }
+.terminal-commands-tabs { display: flex; align-items: center; gap: 4px; flex: none; }
+.terminal-commands-tab { padding: 4px 10px !important; border-radius: 5px !important; color: var(--muted); }
+.terminal-commands-tab.selected { background: var(--accent-bg) !important; color: var(--text); font-weight: 600; }
+.terminal-commands-refresh { margin-inline-start: auto; }
+.terminal-commands-filter { width: 100% !important; flex: none; }
+.terminal-commands-status:empty, .terminal-commands-more:empty { display: none; }
+.terminal-commands-status, .terminal-commands-more, .terminal-commands-note { font-size: var(--font-small); flex: none; }
+.terminal-commands-list { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.terminal-commands-list:empty { display: none; }
+.terminal-command { display: flex; align-items: center; gap: 2px; padding-inline-end: 4px; border-bottom: 1px solid var(--line); }
+.terminal-command:last-child { border-bottom: 0; }
+.terminal-command-insert { flex: 1; min-width: 0; padding: 7px 8px !important; border-radius: 0 !important; text-align: start; justify-content: flex-start !important; }
+.terminal-command-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; width: 100%; }
+.terminal-command-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.terminal-command-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-command-badge { flex: none; padding: 0 6px; border-radius: 4px; background: var(--accent-bg); font-size: var(--font-small); }
+.terminal-command-line { font: var(--font-small)/1.5 'Cascadia Code', Consolas, monospace; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-command-run, .terminal-command-save { flex: none; opacity: 0; }
+.terminal-command:hover .terminal-command-run, .terminal-command:hover .terminal-command-save, .terminal-command:focus-within .terminal-command-run, .terminal-command:focus-within .terminal-command-save { opacity: 1; }
+.terminal-commands-toggle.active { background: var(--accent-bg) !important; }
+@media (max-width: 700px) { .terminal-commands { width: 220px; } }

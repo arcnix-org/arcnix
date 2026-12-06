@@ -4251,6 +4251,33 @@ systemd 无法启动定时器，因此没有保留任何内容：{}	systemd coul
 已改为启动默认 Shell。	Started the default shell instead.
 这台电脑上已找不到 Shell {id}。	The shell {id} is no longer available on this computer.
 命令提示符	Command Prompt
+快捷命令	Quick commands
+历史	History
+刷新历史	Refresh history
+搜索命令	Search commands
+正在读取 shell 历史…	Reading shell history…
+未找到此账户的 shell 历史。	No shell history was found for this account.
+在“脚本”中保存命令后会显示在这里。	Save commands in Scripts to list them here.
+显示 {} 条，共 {} 条。搜索以查找其他命令。	Showing {} of {}. Search to find others.
+bash 在 shell 退出时才保存历史，因此仍打开的 shell 中的命令可能不在其中。	bash saves history when a shell exits, so commands from open shells may be missing.
+管理员	Administrator
+请在“脚本”中设置参数值后再在这里使用。	Set its parameter values in Scripts to use it here.
+在终端中运行	Run in terminal
+保存为快捷命令	Save as quick command
+shell 历史响应无效	Invalid shell history response
+只能读取这台计算机自身 shell 的历史	Shell history is available for this computer's own shells
+Shell 历史超出限制	Shell history exceeded its limit
+此命令包含双花括号，“脚本”会将其视为参数，因此无法保存为快捷命令。	This command contains double braces, which Scripts reads as a parameter, so it can't be saved as a quick command.
+跨越多行，只能运行。	Spans several lines, so it can only be run.
+已保存命令是 sh 脚本。请打开 bash、zsh 或 fish 标签页以在此使用。	Saved commands are sh scripts. Open a bash, zsh or fish tab to use them here.
+从 Linux 和 macOS 服务器读取 shell 历史	Shell history is read from Linux and macOS servers
+无法读取 shell 历史：{}	Cannot read shell history: {}
+来自 shell 历史。快捷命令在 sh 中运行。	From shell history. Quick commands run in sh.
+终端可用后即可读取 shell 历史。	Shell history can be read once the terminal is available.
+按“刷新”读取 shell 历史。	Press Refresh to read the shell history.
+已保存命令是 sh 脚本。请打开 Git Bash 标签页以在此使用。	Saved commands are sh scripts. Open a Git Bash tab to use them here.
+太长，无法输入到终端；请在“脚本”中运行。	Too long to type into a terminal; run it from Scripts.
+太长，无法输入到终端；请将其保存为快捷命令，并在“脚本”中运行。	Too long to type into a terminal; save it as a quick command and run it from Scripts.
 进程详情	Process details
 进程操作	Process actions
 正在读取进程详情…	Reading process details…

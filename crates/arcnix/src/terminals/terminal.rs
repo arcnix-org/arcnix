@@ -24,7 +24,7 @@ pub(crate) fn windows_profiles(s: &State) -> Option<Vec<WindowsProfile>> {
     s.server_apps.applications.windows_profiles.clone()
 }
 
-fn windows_terminal(s: &State) -> bool {
+pub(crate) fn windows_terminal(s: &State) -> bool {
     (cfg!(windows) && s.local_desktop == Some(local_desktop::Target::Native))
         || s.server_apps.applications.windows_profiles.is_some()
 }
@@ -68,6 +68,8 @@ pub struct SessionState {
     clear: u64,
     paste: String,
     paste_revision: u64,
+    /// Press Enter after the paste: a quick command run from the panel.
+    submit: bool,
     selected: bool,
     input_ack: u64,
     copied: bool,
@@ -88,6 +90,7 @@ pub struct TerminalState {
     background: Vec<SessionState>,
     next_id: u64,
     pub(crate) menu: Option<terminal_menu::Context>,
+    pub(crate) commands: terminal_commands::Panel,
     pub(crate) rename_draft: String,
 }
 impl std::ops::Deref for TerminalState {
@@ -337,6 +340,7 @@ struct Metadata<'a> {
     clear: u64,
     paste: &'a str,
     paste_revision: u64,
+    submit: bool,
     input_ack: u64,
     sessions: Vec<u64>,
     command: &'a Option<UiCommand>,
@@ -707,9 +711,14 @@ impl Ui {
         }
     }
     fn stage_terminal_paste(&self, text: String) {
+        self.stage_terminal_input(text, false);
+    }
+    /// Type `text` into the active terminal, and press Enter when `submit`.
+    pub(crate) fn stage_terminal_input(&self, text: String, submit: bool) {
         self.state.revise(|s| {
             s.terminal.paste_revision += 1;
             s.terminal.paste = text;
+            s.terminal.submit = submit;
         });
     }
     fn terminal_paste(&self, id: u64) {
@@ -830,6 +839,7 @@ impl Ui {
 }
 pub(crate) fn disconnected(ui: &Ui) {
     ui.state.revise(|s| {
+        terminal_commands::reset(s);
         s.terminal = TerminalState::default();
         if matches!(s.dialog, Some(Dialog::TerminalRename { .. })) {
             s.dialog = None;
@@ -1037,6 +1047,7 @@ fn handle_input(ui: &Ui, json: String) {
         Input::Pasted { id, revision } if id == current => ui.state.revise(|s| {
             if s.terminal.paste_revision == revision {
                 s.terminal.paste.clear();
+                s.terminal.submit = false;
             }
         }),
         _ => {}
@@ -1102,6 +1113,14 @@ fn tabs(ui: Ui, window: u32) -> impl Widget {
                 }),
         ))
 }
+/// The explicit shell of the active tab, if it has one.
+pub(crate) fn tab_shell(s: &State) -> Option<&str> {
+    s.terminal
+        .shell
+        .as_deref()
+        .filter(|_| !s.terminal.fell_back)
+}
+
 /// The shell a local tab runs, by its display name.
 fn shell_label(s: &State, window: u32) -> String {
     s.terminal
@@ -1150,6 +1169,7 @@ pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
             .unwrap_or(Status::Idle)
     };
     let reconnect = ui.clone();
+    let ui_commands = ui.clone();
     row().class("terminal-controls").fill((
         tabs(ui, window),
         text()
@@ -1185,6 +1205,19 @@ pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
                     .on_press(move || reconnect.terminal_start(100, 30))
             },
         ),
+        {
+            let commands = ui_commands.clone();
+            icon_action("Commands", Icon::List)
+                .class(state.map(|s| {
+                    if s.terminal.commands.open {
+                        "icon-button terminal-commands-toggle active"
+                    } else {
+                        "icon-button terminal-commands-toggle"
+                    }
+                    .to_owned()
+                }))
+                .on_press(move || commands.toggle_terminal_commands())
+        },
         sapid::button()
             .class("icon-button terminal-overflow")
             .name(i18n::bind("Terminal actions"))
@@ -1301,6 +1334,7 @@ fn page(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let bridge = ui.clone();
     let menu_ui = ui.clone();
+    let panel_ui = ui.clone();
     col()
         .class(state.map(|s| {
             if s.local_wsl_selected()
@@ -1349,6 +1383,7 @@ fn page(ui: Ui, window: u32) -> impl Widget {
                     clear: s.terminal.clear,
                     paste: &s.terminal.paste,
                     paste_revision: s.terminal.paste_revision,
+                    submit: s.terminal.submit,
                     input_ack: s.terminal.input_ack,
                     sessions: s.terminal.ids(),
                     command: &s.terminal.command,
@@ -1356,14 +1391,19 @@ fn page(ui: Ui, window: u32) -> impl Widget {
                 .unwrap_or_default()
             })),
             packets(state, window),
-            view()
-                .class("terminal-surface")
-                .name(i18n::bind(state.map(|_state| {
-                    #[cfg(windows)]
-                    if _state.local_wsl_selected() {
-                        return "WSL 终端".to_owned();
-                    }
-                    "交互式 SSH 终端".to_owned()
-                }))),
+            row().class("terminal-body").fill((
+                view()
+                    .class("terminal-surface")
+                    .name(i18n::bind(state.map(|_state| {
+                        #[cfg(windows)]
+                        if _state.local_wsl_selected() {
+                            return "WSL 终端".to_owned();
+                        }
+                        "交互式 SSH 终端".to_owned()
+                    }))),
+                when(state.map(|s| s.terminal.commands.open), move || {
+                    terminal_commands::panel_widget(panel_ui.clone())
+                }),
+            )),
         ))
 }
