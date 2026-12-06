@@ -312,15 +312,19 @@ fn decode(bytes: &[u8], format: Format) -> String {
 /// The history of this computer's account: the shell files in `home`, and on
 /// Windows PSReadLine's PowerShell history.
 pub fn read_local(home: &std::path::Path) -> Result<Vec<String>> {
+    let data = std::env::var_os("APPDATA").map(std::path::PathBuf::from);
+    read_local_files(home, data.as_deref())
+}
+
+fn read_local_files(home: &std::path::Path, data: Option<&std::path::Path>) -> Result<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut files: Vec<_> = FILES
         .iter()
         .map(|(path, format)| (home.join(path), *format))
         .collect();
-    if let Some(data) = std::env::var_os("APPDATA") {
+    if let Some(data) = data {
         files.push((
-            std::path::PathBuf::from(data)
-                .join(r"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"),
+            data.join(r"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"),
             Format::PowerShell,
         ));
     }
@@ -518,7 +522,7 @@ mod tests {
                 .write(true)
                 .open(home.join(".bash_history"))?
                 .set_modified(old)?;
-            let commands = read_local(&home)?;
+            let commands = read_local_files(&home, None)?;
             assert_eq!(commands.first().map(String::as_str), Some("zsh one"));
             assert!(commands.iter().any(|c| c == "last command"));
             assert!(commands.iter().all(|c| !c.starts_with('x')));
