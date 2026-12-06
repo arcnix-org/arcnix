@@ -4,6 +4,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arcnix_core::ai::{self, AiSettings, PRESETS};
+#[cfg(windows)]
+use keyring_core as keyring;
 use zeroize::Zeroizing;
 
 use crate::*;
