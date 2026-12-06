@@ -8,11 +8,16 @@ use crate::*;
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
     pending: Option<u64>,
+    /// The pending read started before a process was ended.
+    stale: bool,
     snapshot: Option<Arc<[Process]>>,
     filter: String,
     filtered: Option<Arc<[usize]>>,
-    error: String,
+    pub(crate) error: String,
     port_details: bool,
+    /// What the last action in the list did, such as ending a process.
+    pub(crate) notice: String,
+    pub(crate) details: process_details_ui::View,
 }
 
 pub(crate) fn port_details_visible(s: &State) -> bool {
@@ -45,6 +50,26 @@ pub(crate) fn enter(ui: &Ui) {
 }
 
 fn refresh(ui: &Ui) {
+    ui.state.revise(|s| s.server_apps.processes.notice.clear());
+    refresh_processes(ui);
+    ui.ports_refresh_as_user();
+}
+
+/// Read the list again after the details dialog ended a process.
+pub(crate) fn refresh_after_signal(ui: &Ui) {
+    ui.state.revise(|s| {
+        let hidden = monitor_ui::active(s) != Some(monitor_ui::Section::Processes);
+        let view = &mut s.server_apps.processes;
+        if view.pending.is_some() {
+            // A list read before the signal may still show the process.
+            view.stale = true;
+        } else if hidden {
+            // Not on the list now: reload it when Processes opens again.
+            view.snapshot = None;
+            view.filtered = None;
+            view.error.clear();
+        }
+    });
     refresh_processes(ui);
     ui.ports_refresh_as_user();
 }
@@ -70,9 +95,14 @@ pub(crate) fn event(
     {
         return Some(result);
     }
-    ui.state.revise(|s| {
+    let again = ui.state.revise(|s| {
         let view = &mut s.server_apps.processes;
         view.pending = None;
+        if std::mem::take(&mut view.stale) {
+            // Read before a process was ended: keep the rows on screen and
+            // read again.
+            return true;
+        }
         match result {
             Ok(Reply::Processes(rows)) => {
                 view.snapshot = Some(rows.into());
@@ -81,7 +111,32 @@ pub(crate) fn event(
             Ok(_) => view.error = "Invalid process inventory response".into(),
             Err(error) => view.error = error,
         }
+        false
     });
+    if again {
+        if ui.state.with(ready) {
+            refresh_processes(ui);
+        } else {
+            ui.state.revise(|s| {
+                let hidden = monitor_ui::active(s) != Some(monitor_ui::Section::Processes);
+                let view = &mut s.server_apps.processes;
+                if hidden {
+                    // Read again when Processes opens.
+                    view.snapshot = None;
+                    view.filtered = None;
+                    view.error.clear();
+                } else {
+                    // Shown but busy (a system task): keep the rows.
+                    let stale = i18n::translate("The list may be out of date; refresh it.");
+                    view.notice = if view.notice.is_empty() {
+                        stale
+                    } else {
+                        format!("{} {stale}", i18n::translate(&view.notice))
+                    };
+                }
+            });
+        }
+    }
     None
 }
 
@@ -161,6 +216,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
 fn inventory(ui: Ui) -> impl Widget {
     let state = ui.state;
     let details = ui.clone();
+    let rows = ui.clone();
     col().class("monitor-process-inventory").fill((
         row().class("monitor-process-toolbar").fill((
             input()
@@ -197,6 +253,7 @@ fn inventory(ui: Ui) -> impl Widget {
         when(
             state.map(|s| {
                 !status(s).is_empty()
+                    || !s.server_apps.processes.notice.is_empty()
                     || !resource_ports_ui::process_port_status(s).is_empty()
                     || !s.server_apps.processes.error.is_empty()
             }),
@@ -205,6 +262,11 @@ fn inventory(ui: Ui) -> impl Widget {
                     text()
                         .class("subtle monitor-process-status")
                         .content(i18n::bind(state.map(|s| status(s).to_owned()))),
+                    text()
+                        .class("subtle monitor-process-status")
+                        .content(i18n::bind(
+                            state.map(|s| s.server_apps.processes.notice.clone()),
+                        )),
                     text()
                         .class("subtle monitor-process-status")
                         .content(i18n::bind(
@@ -239,8 +301,11 @@ fn inventory(ui: Ui) -> impl Widget {
                         text()
                             .class("monitor-process-port-heading")
                             .content(i18n::bind("Listening ports")),
+                        text()
+                            .class("monitor-process-action-heading")
+                            .content(i18n::bind("Process actions")),
                     )),
-                process_list(state),
+                process_list(rows.clone()),
             ))
         }),
         when(
@@ -256,8 +321,9 @@ fn inventory(ui: Ui) -> impl Widget {
     ))
 }
 
-fn process_list(state: Cage<State>) -> impl Widget {
+fn process_list(ui: Ui) -> impl Widget {
     use glory::style::{Length, Style};
+    let state = ui.state;
 
     glory::ui::widget(move |scope| {
         let offset = scope.cage(0.0_f64);
@@ -303,7 +369,7 @@ fn process_list(state: Cage<State>) -> impl Widget {
                 if let Event::Resize { viewport, .. } = event {
                     height.revise(|value| *value = viewport.height);
                     row_height
-                        .revise(|value| *value = if viewport.width <= 510.0 { 56.0 } else { 35.0 });
+                        .revise(|value| *value = if viewport.width <= 510.0 { 66.0 } else { 35.0 });
                 }
             })
             .fill((
@@ -312,9 +378,12 @@ fn process_list(state: Cage<State>) -> impl Widget {
                     scope.bond(move || window.with(|(rows, ..)| rows.clone().collect::<Vec<_>>())),
                 )
                 .key(|index| *index)
-                .children(move |item| {
-                    process_row(state, item.value.get())
-                        .style(row_height.map(|step| Style::new().height(Length::Px(*step))))
+                .children({
+                    let ui = ui.clone();
+                    move |item| {
+                        process_row(ui.clone(), item.value.get())
+                            .style(row_height.map(|step| Style::new().height(Length::Px(*step))))
+                    }
                 }),
                 spacer(true),
             ))
@@ -322,7 +391,8 @@ fn process_list(state: Cage<State>) -> impl Widget {
     })
 }
 
-fn process_row(state: Cage<State>, index: usize) -> glory::ui::View {
+fn process_row(ui: Ui, index: usize) -> glory::ui::View {
+    let state = ui.state;
     let cell = move |format: fn(&State, &Process) -> String| {
         state
             .map(move |s| {
@@ -362,5 +432,25 @@ fn process_row(state: Cage<State>, index: usize) -> glory::ui::View {
                 .content(cell(|s, p| {
                     resource_ports_ui::process_ports(s, p).to_owned()
                 })),
+            icon_action("Process details", Icon::Info)
+                .class("monitor-process-details")
+                .enabled(state.map(|s| {
+                    s.connected
+                        && !s.system_task_running
+                        && s.dialog.is_none()
+                        && monitor_ui::has_linux_details(s)
+                        && process_details_ui::idle_for_new(s)
+                }))
+                .on_press(move || {
+                    let process = ui.state.with(|s| {
+                        s.server_apps
+                            .processes
+                            .process(index)
+                            .map(|p| (p.pid, p.program.clone()))
+                    });
+                    if let Some((pid, program)) = process {
+                        process_details_ui::show(&ui, pid, program);
+                    }
+                }),
         ))
 }

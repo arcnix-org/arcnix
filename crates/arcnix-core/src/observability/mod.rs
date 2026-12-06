@@ -8,6 +8,7 @@ pub mod metrics;
 mod native_logs;
 mod native_services;
 pub mod network;
+pub mod process_actions;
 pub mod processes;
 mod remote_metrics;
 pub mod resource_ports;
