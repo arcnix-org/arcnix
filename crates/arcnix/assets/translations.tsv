@@ -4350,3 +4350,4 @@ Ollama（本机）	Ollama (local)
 解释	Explain
 接口地址会重定向到其他地址（HTTP {}）；请在设置中输入最终地址	The endpoint redirects to another address (HTTP {}); enter the final address in Settings
 此命令是为另一个终端标签页生成的。	This command was written for another terminal tab.
+回复中包含多个答案，请一次只请求一个步骤	The reply holds several answers; ask for one step at a time

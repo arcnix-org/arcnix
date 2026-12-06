@@ -886,7 +886,7 @@ pub fn generate_command(
 }
 
 fn parse_command(reply: &str) -> Result<GeneratedCommand> {
-    let value = first_object(reply, &["command"])
+    let value = first_object(reply, &["command"])?
         .context("The assistant's reply wasn't in the expected format; try again")?;
     let command = value["command"]
         .as_str()
@@ -915,43 +915,63 @@ fn parse_command(reply: &str) -> Result<GeneratedCommand> {
     })
 }
 
+/// An answer found in a JSON value.
+enum Found<'a> {
+    One(&'a Value),
+    /// More than one answer, as in a list of steps.
+    Several,
+}
+
+/// The object with one of `keys` in `value`: the value itself, or one
+/// nested in a wrapper such as `{"response": {...}}` or `[{...}]`. A list
+/// with more than one is several answers, not the first of them.
+fn find_answer<'a>(value: &'a Value, keys: &[&str]) -> Option<Found<'a>> {
+    match value {
+        Value::Object(_) if keys.iter().any(|key| value[*key].is_string()) => {
+            Some(Found::One(value))
+        }
+        Value::Object(map) => map.values().find_map(|child| find_answer(child, keys)),
+        Value::Array(items) => {
+            let mut found = items.iter().filter_map(|item| find_answer(item, keys));
+            match (found.next(), found.next()) {
+                (Some(_), Some(_)) | (Some(Found::Several), None) => Some(Found::Several),
+                (one, _) => one,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The answer object in a model's reply, ignoring text around it: the
-/// first top-level JSON object with one of `keys`, so `{}` in reasoning
-/// before it doesn't count and an alternative after it doesn't replace it;
-/// else one nested in a wrapper such as `{"response": {...}}`; else the
-/// first object.
-pub fn first_object(reply: &str, keys: &[&str]) -> Option<Value> {
-    let mut objects = Vec::new();
+/// first top-level JSON value holding an object with one of `keys`, so
+/// `{}` in reasoning before it doesn't count and an alternative after it
+/// doesn't replace it; else the first object, for the caller to report.
+/// A reply with several answers, such as a list of steps, is refused.
+pub fn first_object(reply: &str, keys: &[&str]) -> Result<Option<Value>> {
+    let mut values = Vec::new();
     let mut from = 0;
-    while let Some(offset) = reply[from..].find('{') {
+    while let Some(offset) = reply[from..].find(['{', '[']) {
         let start = from + offset;
         let mut stream = serde_json::Deserializer::from_str(&reply[start..]).into_iter::<Value>();
         match stream.next() {
-            Some(Ok(value)) if value.is_object() => {
-                objects.push(value);
-                // Skip the object; its nested objects are searched below.
+            Some(Ok(value)) if value.is_object() || value.is_array() => {
+                values.push(value);
+                // Skip the value: what it holds isn't top-level.
                 from = start + stream.byte_offset();
             }
             _ => from = start + 1,
         }
     }
-    let keyed = |value: &Value| keys.iter().any(|key| value[*key].is_string());
-    fn nested<'a>(value: &'a Value, keyed: &dyn Fn(&Value) -> bool) -> Option<&'a Value> {
-        // Objects only: a list of commands isn't one answer.
-        value.as_object()?.values().find_map(|child| {
-            if child.is_object() && keyed(child) {
-                Some(child)
-            } else {
-                nested(child, keyed)
+    for value in &values {
+        match find_answer(value, keys) {
+            Some(Found::One(answer)) => return Ok(Some(answer.clone())),
+            Some(Found::Several) => {
+                bail!("The reply holds several answers; ask for one step at a time")
             }
-        })
+            None => {}
+        }
     }
-    objects
-        .iter()
-        .find(|value| keyed(value))
-        .or_else(|| objects.iter().find_map(|value| nested(value, &keyed)))
-        .or(objects.first())
-        .cloned()
+    Ok(values.into_iter().find(Value::is_object))
 }
 
 /// `text` cut to at most `limit` bytes on a character boundary.
@@ -1105,22 +1125,43 @@ mod tests {
                 r#"{"command":"du -sh /var/log/*","explanation":"y"} To free space: {"command":"rm -rf /var/log/*"}"#,
                 &["command"]
             )
+            .unwrap()
             .unwrap()["command"],
             "du -sh /var/log/*"
         );
-        assert!(
+        let several = |reply: &str| first_object(reply, &["command"]).is_err();
+        assert!(several(
+            r#"{"commands":[{"command":"apt install nginx"},{"command":"systemctl start nginx"}]}"#
+        ));
+        assert!(several(
+            r#"```json
+[{"command":"apt install nginx","explanation":"x"},{"command":"systemctl start nginx"}]
+```"#
+        ));
+        assert_eq!(
             first_object(
-                r#"{"commands":[{"command":"apt install nginx"},{"command":"systemctl start nginx"}]}"#,
+                r#"{"result":[{"command":"df -h","explanation":"Shows disk usage"}]}"#,
                 &["command"]
             )
-            .unwrap()["command"]
-            .is_null()
+            .unwrap()
+            .unwrap()["command"],
+            "df -h"
+        );
+        assert_eq!(
+            first_object(
+                r#"[ERROR] use {"command":"ls","explanation":"x"}"#,
+                &["command"]
+            )
+            .unwrap()
+            .unwrap()["command"],
+            "ls"
         );
         assert_eq!(
             first_object(
                 r#"{"response":{"command":"ls -la","explanation":"x"}}"#,
                 &["command"]
             )
+            .unwrap()
             .unwrap()["command"],
             "ls -la"
         );
@@ -1138,7 +1179,9 @@ mod tests {
             RETRY_TOKENS
         );
         assert_eq!(
-            first_object(r#"{"answer":"a","detail":{"answer":"inner"}}"#, &["answer"]).unwrap()["answer"],
+            first_object(r#"{"answer":"a","detail":{"answer":"inner"}}"#, &["answer"])
+                .unwrap()
+                .unwrap()["answer"],
             "a"
         );
         assert!(
@@ -1153,6 +1196,7 @@ mod tests {
                 r#"Use find . -exec rm {} \; then {"command":"find /var -size +1G","explanation":"x"}"#,
                 &["command"]
             )
+            .unwrap()
             .unwrap()["command"],
             "find /var -size +1G"
         );
@@ -1168,6 +1212,7 @@ mod tests {
                 r#"{"command":"ls","explanation":"x"} Replace {file} first."#,
                 &["command"]
             )
+            .unwrap()
             .unwrap()["command"],
             "ls"
         );
