@@ -34,7 +34,8 @@ fn enabled(s: &State, context: &Context, action: &str) -> bool {
         "paste" => !context.tab && status == Some(terminal::Status::Running),
         "select_all" | "clear" => !context.tab && context.id > 0 && status.is_some(),
         "explain" => {
-            !context.tab
+            !terminal_assistant::busy(s)
+                && !context.tab
                 && status.is_some()
                 && !context.too_large
                 && !context.selection.trim().is_empty()

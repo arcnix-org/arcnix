@@ -17,7 +17,7 @@ pub(crate) struct Bar {
     command: Option<GeneratedCommand>,
     /// The terminal tab the command was written for: its OS and shell went
     /// into the prompt, so it is only typed there.
-    session: u64,
+    session: String,
     /// An explanation and a short form of the text it explains.
     explanation: Option<(String, String)>,
     error: String,
@@ -99,7 +99,12 @@ fn insertable(s: &State) -> Option<&str> {
     bar.command
         .as_ref()
         .map(|command| command.command.as_str())
-        .filter(|command| writable(s) && s.terminal.id == bar.session && typeable(command))
+        .filter(|command| writable(s) && terminal::tab_key(s) == bar.session && typeable(command))
+}
+
+/// Whether a request is on its way.
+pub(crate) fn busy(s: &State) -> bool {
+    bar(s).busy.is_some()
 }
 
 fn short(text: &str) -> String {
@@ -152,7 +157,7 @@ impl Ui {
         };
         let serial = assistant_ui::next_serial();
         self.state.revise(|s| {
-            let session = s.terminal.id;
+            let session = terminal::tab_key(s).to_owned();
             let bar = bar_mut(s);
             bar.busy = Some(serial);
             bar.command = None;
@@ -302,7 +307,7 @@ fn command_widget(ui: Ui) -> impl Widget {
                     Some(c) if !typeable(&c.command) => {
                         "This command spans several lines, so it can only be copied."
                     }
-                    Some(_) if s.terminal.id != bar.session => {
+                    Some(_) if terminal::tab_key(s) != bar.session => {
                         "This command was written for another terminal tab."
                     }
                     _ => "Check the command before you press Enter.",

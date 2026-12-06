@@ -144,7 +144,13 @@ impl Ui {
 
     /// Learn whether a key is saved for the chosen provider.
     pub(crate) fn check_ai_key(&self) {
-        let provider = self.state.with(|s| s.config.settings.ai.provider.clone());
+        let (provider, optional) = self.state.with(|s| {
+            let ai = &s.config.settings.ai;
+            (
+                ai.provider.clone(),
+                ai.preset().is_none_or(|preset| preset.key_optional),
+            )
+        });
         if provider.is_empty() {
             return;
         }
@@ -159,6 +165,8 @@ impl Ui {
                 }
                 match result {
                     Ok(saved) => form.key_saved = Some(saved),
+                    // A provider without a key doesn't need the keychain.
+                    Err(_) if optional => form.key_saved = Some(false),
                     Err(error) => form.error = error,
                 }
             },
@@ -270,7 +278,7 @@ impl Ui {
                         connection,
                         "Reply with the single word OK.",
                         &[ai::Message::user("Are you there?")],
-                        256,
+                        ai::REPLY_TOKENS,
                     )
                 })
             },
@@ -510,7 +518,7 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
                             sapid::button()
                                 .class("button")
                                 .label(i18n::bind("Remove API key"))
-                                .enabled(state.map(move |s| !busy(s)))
+                                .enabled(state.map(move |s| writable.get() && !busy(s)))
                                 .on_press(move || remove.remove_ai_key())
                         }),
                     )),

@@ -61,7 +61,11 @@ impl Ui {
             self.observability_enter();
             self.terminal_enter();
         }
-        if page == Page::Settings {
+        if page == Page::Settings
+            && self
+                .state
+                .with(|s| s.settings_section == SettingsSection::Assistant)
+        {
             self.check_ai_key();
         }
     }

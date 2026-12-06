@@ -134,7 +134,7 @@ pub const PRESETS: &[Preset] = &[
         Protocol::OpenAi,
         Auth::Bearer,
         "https://api.moonshot.cn/v1",
-        "moonshot-v1-8k",
+        "moonshot-v1-32k",
     ),
     preset(
         "zhipu",
@@ -320,7 +320,8 @@ fn check_model(protocol: Protocol, model: &str) -> Result<()> {
 
 /// HTTPS, except a local server, so a key is never sent in plain text.
 fn check_endpoint(endpoint: &str, with_key: bool) -> Result<Url> {
-    let url = Url::parse(endpoint).context("Enter the provider's endpoint URL in Settings")?;
+    let url = Url::parse(endpoint)
+        .map_err(|_| anyhow::anyhow!("Enter the provider's endpoint URL in Settings"))?;
     ensure!(
         url.username().is_empty()
             && url.password().is_none()
@@ -344,6 +345,24 @@ fn check_endpoint(endpoint: &str, with_key: bool) -> Result<Url> {
         "Enter your Azure OpenAI endpoint in Settings"
     );
     Ok(url)
+}
+
+impl Connection<'_> {
+    /// The most output tokens this model is asked for. Small-context models
+    /// and services that cap the parameter reject larger values.
+    pub fn reply_tokens(&self) -> u32 {
+        let small = self
+            .model
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part.eq_ignore_ascii_case("8k"));
+        if small {
+            2048
+        } else if matches!(self.preset.id, "zhipu" | "openrouter") {
+            4095
+        } else {
+            REPLY_TOKENS
+        }
+    }
 }
 
 /// Everything needed to send a request.
@@ -570,7 +589,8 @@ fn read_json(response: reqwest::blocking::Response) -> Result<Value> {
     if !status.is_success() {
         return Err(status_error(status.as_u16(), &text));
     }
-    serde_json::from_str(&text).context("The provider's reply isn't valid JSON")
+    serde_json::from_str(&text)
+        .map_err(|_| anyhow::anyhow!("The provider's reply isn't valid JSON"))
 }
 
 fn send(request: reqwest::blocking::RequestBuilder) -> Result<Value> {
@@ -593,7 +613,12 @@ pub fn complete(
     messages: &[Message],
     max_tokens: u32,
 ) -> Result<String> {
-    let prepared = prepare(connection, system, messages, max_tokens);
+    let prepared = prepare(
+        connection,
+        system,
+        messages,
+        max_tokens.min(connection.reply_tokens()),
+    );
     let mut request = client(Duration::from_secs(120))?.post(&prepared.url);
     for (name, value) in &prepared.headers {
         request = request.header(*name, value);
@@ -710,13 +735,8 @@ pub fn generate_command(
 }
 
 fn parse_command(reply: &str) -> Result<GeneratedCommand> {
-    let start = reply.find('{');
-    let end = reply.rfind('}');
-    let value: Value = match (start, end) {
-        (Some(start), Some(end)) if start < end => serde_json::from_str(&reply[start..=end])
-            .context("The assistant's reply wasn't in the expected format; try again")?,
-        _ => bail!("The assistant's reply wasn't in the expected format; try again"),
-    };
+    let value = first_object(reply)
+        .context("The assistant's reply wasn't in the expected format; try again")?;
     let command = value["command"]
         .as_str()
         .unwrap_or_default()
@@ -741,6 +761,17 @@ fn parse_command(reply: &str) -> Result<GeneratedCommand> {
     Ok(GeneratedCommand {
         command,
         explanation,
+    })
+}
+
+/// The first JSON object in a model's reply, ignoring text around it.
+pub fn first_object(reply: &str) -> Option<Value> {
+    reply.match_indices('{').find_map(|(start, _)| {
+        serde_json::Deserializer::from_str(&reply[start..])
+            .into_iter::<Value>()
+            .next()
+            .and_then(|value| value.ok())
+            .filter(Value::is_object)
     })
 }
 
@@ -844,6 +875,20 @@ mod tests {
                 .is_err()
         );
         assert!(check_endpoint("https://llm.example/v1#prod", true).is_err());
+        let tokens = |provider: &str, model: &str| {
+            let settings = AiSettings {
+                model: model.into(),
+                ..settings(provider)
+            };
+            settings.connection("k").unwrap().reply_tokens()
+        };
+        assert_eq!(tokens("moonshot", "moonshot-v1-8k"), 2048);
+        assert_eq!(tokens("moonshot", "moonshot-v1-128k"), REPLY_TOKENS);
+        assert_eq!(tokens("zhipu", "glm-4-flash"), 4095);
+        assert_eq!(
+            first_object(r#"{"command":"ls","explanation":"x"} Replace {file} first."#).unwrap()["command"],
+            "ls"
+        );
     }
 
     #[test]

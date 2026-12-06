@@ -1107,6 +1107,11 @@ fn tabs(ui: Ui, window: u32) -> impl Widget {
                 }),
         ))
 }
+/// The active tab's identity, kept when it reconnects.
+pub(crate) fn tab_key(s: &State) -> &str {
+    &s.terminal.persistent_id
+}
+
 /// The explicit shell of the active tab, if it has one.
 pub(crate) fn tab_shell(s: &State) -> Option<&str> {
     s.terminal
