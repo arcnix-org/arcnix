@@ -383,9 +383,13 @@ fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String
         .filter(|s| s.active == "active" && s.sub.eq_ignore_ascii_case("running"))
         .collect();
     // A crash loop sits at activating/auto-restart.
+    // Windows keeps the real state in `sub` (Start Pending, Paused, ...).
     let changing: Vec<_> = list
         .iter()
-        .filter(|s| !["active", "inactive", "failed"].contains(&s.active.as_str()))
+        .filter(|s| match os {
+            HostOs::Windows => !matches!(s.sub.as_str(), "Running" | "Stopped"),
+            _ => !["active", "inactive", "failed"].contains(&s.active.as_str()),
+        })
         .collect();
     let (stopped_title, failed_note) = match os {
         HostOs::Windows => (
@@ -668,9 +672,11 @@ mod tests {
             &[
                 service("Spooler", "inactive", "Stopped", "enabled"),
                 service("W32Time", "active", "Running", "enabled"),
+                service("Spooler2", "inactive", "Stop Pending", "enabled"),
             ],
             HostOs::Windows,
         );
+        assert!(windows.contains("Starting, restarting or stopping: 1\nSpooler2"));
         assert!(
             windows.contains("doesn't report failed services") && !windows.contains("Failed (")
         );
