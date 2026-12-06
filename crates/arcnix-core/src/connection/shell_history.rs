@@ -379,12 +379,13 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("history");
         let command = "if false; then\n  printf unexpected\nfi";
+        // Initialize the timestamp prefix explicitly for non-interactive Bash 3.2.
         let output = std::process::Command::new("bash")
             .args([
                 "--noprofile",
                 "--norc",
                 "-c",
-                "HISTFILE=$1; HISTTIMEFORMAT='%s '; history -s \"$2\"; history -w",
+                "HISTFILE=$1; HISTTIMEFORMAT='%s '; histchars='!^#'; history -s \"$2\"; history -w",
                 "arcnix-history",
             ])
             .arg(&path)
