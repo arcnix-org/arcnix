@@ -32,7 +32,7 @@ fn bar_mut(s: &mut State) -> &mut Bar {
 }
 
 /// The operating system commands run on, for the prompt.
-pub(crate) fn system(s: &State) -> &'static str {
+fn system(s: &State) -> &'static str {
     if s.local_wsl_selected() {
         return "Linux (WSL)";
     }

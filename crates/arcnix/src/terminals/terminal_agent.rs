@@ -340,6 +340,18 @@ pub(crate) fn event(
             );
         }
     });
+    // A tool that failed because the connection dropped needs no reply.
+    if !ui.state.with(same_server) {
+        ui.state.revise(|s| {
+            let error = if s.connected {
+                "The server changed; ask again."
+            } else {
+                "The connection was lost; ask again."
+            };
+            agent_mut(s).error = error.into();
+        });
+        return None;
+    }
     ui.agent_think();
     None
 }

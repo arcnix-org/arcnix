@@ -96,7 +96,7 @@ fn prompt(system: &str, language: &str) -> String {
     } else if system == "macOS" {
         (
             "com.openssh.sshd",
-            "unified log entries from the last hour (errors only: since boot); \"unit\" must be \"\"",
+            "unified log entries from the last hour; \"unit\" must be \"\"",
             "a sh script",
             "launchctl kickstart -k system/com.openssh.sshd",
         )
@@ -354,46 +354,62 @@ fn processes(remote: &RemoteSession) -> Result<String> {
 }
 
 fn services(remote: &RemoteSession) -> Result<String> {
-    Ok(summarize_services(&remote.list_services()?))
+    Ok(summarize_services(
+        &remote.list_services()?,
+        remote.host_os()?,
+    ))
 }
 
+const GROUP_LIMIT: usize = 80;
+
 /// Failed, stopped and running services. The listers differ: systemd marks
-/// failures, launchd leaves a non-zero exit status, and Windows reports
-/// "Running" and "Stopped".
-fn summarize_services(list: &[crate::operations::Service]) -> String {
+/// failures and enabled units that aren't running, launchd leaves a
+/// non-zero exit status, and Windows reports only "Running" and "Stopped".
+fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String {
     let failed: Vec<_> = list
         .iter()
         .filter(|s| s.active == "failed" || s.sub.parse::<i64>().is_ok_and(|status| status != 0))
         .collect();
     let stopped: Vec<_> = list
         .iter()
-        .filter(|s| s.sub == "Stopped" && s.startup == "enabled")
+        .filter(|s| match os {
+            HostOs::Windows => s.sub == "Stopped" && s.startup == "enabled",
+            HostOs::MacOs => false,
+            _ => s.active == "inactive" && s.startup == "enabled",
+        })
         .collect();
     let running: Vec<_> = list
         .iter()
         .filter(|s| s.active == "active" && s.sub.eq_ignore_ascii_case("running"))
         .collect();
-    let mut out = format!(
-        "{} services: {} failed, {} stopped although set to start automatically, {} running.\n",
-        list.len(),
-        failed.len(),
-        stopped.len(),
-        running.len()
-    );
-    for (title, group) in [
-        ("Failed (exit status or state)", &failed),
-        ("Stopped although set to start automatically", &stopped),
-        ("Running", &running),
-    ] {
-        if group.is_empty() {
-            continue;
-        }
-        out.push_str(&format!("{title}:\n"));
-        for service in group.iter().take(150) {
+    let (stopped_title, failed_note) = match os {
+        HostOs::Windows => (
+            "Stopped although set to start automatically (some start later or on demand)",
+            " Windows doesn't report failed services here: check stopped services and the logs.",
+        ),
+        _ => (
+            "Inactive although enabled (one-shot units are inactive once they finish)",
+            "",
+        ),
+    };
+    let mut out = format!("{} services.{failed_note}\n", list.len());
+    let mut groups = vec![("Running", &running)];
+    if os != HostOs::MacOs {
+        groups.insert(0, (stopped_title, &stopped));
+    }
+    if os != HostOs::Windows {
+        groups.insert(0, ("Failed (state or exit status)", &failed));
+    }
+    for (title, group) in groups {
+        out.push_str(&format!("{title}: {}\n", group.len()));
+        for service in group.iter().take(GROUP_LIMIT) {
             out.push_str(&format!(
                 "{}\t{}/{}\t{}\n",
                 service.unit, service.active, service.sub, service.description
             ));
+        }
+        if group.len() > GROUP_LIMIT {
+            out.push_str(&format!("... and {} more\n", group.len() - GROUP_LIMIT));
         }
     }
     out
@@ -442,8 +458,9 @@ fn logs(remote: &RemoteSession, unit: &str, lines: usize, errors_only: bool) -> 
     // The unified log is large: read the default level of the last hour,
     // never info and debug messages since boot.
     let (priority, period) = match (os, errors_only) {
-        (_, true) => (Some(3), JournalPeriod::Boot),
+        (HostOs::MacOs, true) => (Some(3), JournalPeriod::RecentHour),
         (HostOs::MacOs, false) => (Some(5), JournalPeriod::RecentHour),
+        (_, true) => (Some(3), JournalPeriod::Boot),
         (_, false) => (None, JournalPeriod::Boot),
     };
     let snapshot = remote.read_system_logs(&LogQuery {
@@ -585,23 +602,41 @@ mod tests {
                 description: String::new(),
                 startup: startup.into(),
             };
-        let summary = summarize_services(&[
-            service("nginx.service", "failed", "failed", "enabled"),
-            service("sshd.service", "active", "running", "enabled"),
-            service("com.example.job", "inactive", "78", "default"),
-            service("com.example.idle", "inactive", "0", "default"),
-            service("Spooler", "inactive", "Stopped", "enabled"),
-            service("W32Time", "active", "Running", "enabled"),
-        ]);
-        assert!(summary.starts_with(
-            "6 services: 2 failed, 1 stopped although set to start automatically, 2 running."
-        ));
-        assert!(
-            summary.contains("com.example.job")
-                && summary.contains("Spooler")
-                && summary.contains("W32Time")
+        let linux = summarize_services(
+            &[
+                service("nginx.service", "failed", "failed", "enabled"),
+                service("sshd.service", "active", "running", "enabled"),
+                service("redis.service", "inactive", "dead", "enabled"),
+            ],
+            HostOs::Linux,
         );
-        assert!(!summary.contains("com.example.idle"));
+        assert!(linux.contains("Failed (state or exit status): 1\nnginx.service"));
+        assert!(linux.contains("Inactive although enabled"));
+        assert!(linux.contains("redis.service") && linux.contains("Running: 1\nsshd.service"));
+        let mac = summarize_services(
+            &[
+                service("com.example.job", "inactive", "78", "default"),
+                service("com.example.idle", "inactive", "0", "default"),
+            ],
+            HostOs::MacOs,
+        );
+        assert!(mac.contains("Failed (state or exit status): 1\ncom.example.job"));
+        assert!(!mac.contains("com.example.idle") && !mac.contains("Inactive"));
+        let windows = summarize_services(
+            &[
+                service("Spooler", "inactive", "Stopped", "enabled"),
+                service("W32Time", "active", "Running", "enabled"),
+            ],
+            HostOs::Windows,
+        );
+        assert!(
+            windows.contains("doesn't report failed services") && !windows.contains("Failed (")
+        );
+        assert!(windows.contains("Spooler") && windows.contains("Running: 1\nW32Time"));
+        let many: Vec<_> = (0..100)
+            .map(|n| service(&format!("s{n}.service"), "active", "running", "enabled"))
+            .collect();
+        assert!(summarize_services(&many, HostOs::Linux).contains("... and 20 more"));
     }
 
     #[test]
