@@ -178,7 +178,7 @@ fn unit(value: &Value) -> Result<String> {
 
 fn parse_step(reply: &str) -> Result<Step> {
     let invalid = "The assistant's reply wasn't in the expected format; try again";
-    let value = ai::first_object(reply, &["tool", "answer"]).context(invalid)?;
+    let value = ai::first_object(reply, &["tool", "answer"])?.context(invalid)?;
     if value["answer"].is_string() {
         let answer = text(&value, "answer", 8000);
         ensure!(!answer.is_empty(), invalid);
@@ -360,7 +360,7 @@ fn services(remote: &RemoteSession) -> Result<String> {
     ))
 }
 
-const GROUP_LIMIT: usize = 80;
+const GROUP_LIMIT: usize = 40;
 
 /// Failed, stopped and running services. The listers differ: systemd marks
 /// failures and enabled units that aren't running, launchd leaves a
@@ -382,6 +382,11 @@ fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String
         .iter()
         .filter(|s| s.active == "active" && s.sub.eq_ignore_ascii_case("running"))
         .collect();
+    // A crash loop sits at activating/auto-restart.
+    let changing: Vec<_> = list
+        .iter()
+        .filter(|s| !["active", "inactive", "failed"].contains(&s.active.as_str()))
+        .collect();
     let (stopped_title, failed_note) = match os {
         HostOs::Windows => (
             "Stopped although set to start automatically (some start later or on demand)",
@@ -393,7 +398,10 @@ fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String
         ),
     };
     let mut out = format!("{} services.{failed_note}\n", list.len());
-    let mut groups = vec![("Running", &running)];
+    let mut groups = vec![
+        ("Starting, restarting or stopping", &changing),
+        ("Running", &running),
+    ];
     if os != HostOs::MacOs {
         groups.insert(0, (stopped_title, &stopped));
     }
@@ -403,9 +411,10 @@ fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String
     for (title, group) in groups {
         out.push_str(&format!("{title}: {}\n", group.len()));
         for service in group.iter().take(GROUP_LIMIT) {
+            let description: String = service.description.chars().take(60).collect();
             out.push_str(&format!(
-                "{}\t{}/{}\t{}\n",
-                service.unit, service.active, service.sub, service.description
+                "{}\t{}/{}\t{description}\n",
+                service.unit, service.active, service.sub
             ));
         }
         if group.len() > GROUP_LIMIT {
@@ -487,15 +496,48 @@ fn logs(remote: &RemoteSession, unit: &str, lines: usize, errors_only: bool) -> 
     if snapshot.entries.is_empty() {
         out.push_str(&format!("No matching log lines {period}.\n"));
     }
-    for entry in &snapshot.entries {
+    let lines: Vec<String> = snapshot
+        .entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} {} {}\n",
+                entry.timestamp.as_deref().unwrap_or("-"),
+                entry.unit.as_deref().unwrap_or("-"),
+                entry.message
+            )
+        })
+        .collect();
+    out.push_str(&newest(
+        &lines,
+        RESULT_LIMIT.saturating_sub(512 + out.len()),
+    ));
+    Ok(out)
+}
+
+/// The last of `lines` that fit in `budget` bytes, oldest first, saying
+/// how many older ones were left out: the newest log lines matter most.
+fn newest(lines: &[String], budget: usize) -> String {
+    let mut used = 0;
+    let kept = lines
+        .iter()
+        .rev()
+        .take_while(|line| {
+            used += line.len();
+            used <= budget
+        })
+        .count();
+    let mut out = String::new();
+    if kept < lines.len() {
         out.push_str(&format!(
-            "{} {} {}\n",
-            entry.timestamp.as_deref().unwrap_or("-"),
-            entry.unit.as_deref().unwrap_or("-"),
-            entry.message
+            "({} older lines left out to fit.)\n",
+            lines.len() - kept
         ));
     }
-    Ok(out)
+    for line in &lines[lines.len() - kept..] {
+        out.push_str(line);
+    }
+    out
 }
 
 /// The system name the prompt uses for a host.
@@ -636,7 +678,22 @@ mod tests {
         let many: Vec<_> = (0..100)
             .map(|n| service(&format!("s{n}.service"), "active", "running", "enabled"))
             .collect();
-        assert!(summarize_services(&many, HostOs::Linux).contains("... and 20 more"));
+        assert!(summarize_services(&many, HostOs::Linux).contains("... and 60 more"));
+        let looping = summarize_services(
+            &[service(
+                "nginx.service",
+                "activating",
+                "auto-restart",
+                "enabled",
+            )],
+            HostOs::Linux,
+        );
+        assert!(looping.contains("Starting, restarting or stopping: 1\nnginx.service"));
+        let lines: Vec<String> = (0..10).map(|n| format!("line {n}\n")).collect();
+        let kept = newest(&lines, 21);
+        assert!(kept.starts_with("(7 older lines left out to fit.)\n"));
+        assert!(kept.ends_with("line 7\nline 8\nline 9\n"));
+        assert_eq!(newest(&lines, 1000).lines().count(), 10);
     }
 
     #[test]

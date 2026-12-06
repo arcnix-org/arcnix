@@ -340,7 +340,8 @@ pub(crate) fn event(
             );
         }
     });
-    // A tool that failed because the connection dropped needs no reply.
+    // A result that arrives after the server changed needs no reply. (A lost
+    // connection resets the terminal, and the conversation with it.)
     if !ui.state.with(same_server) {
         ui.state.revise(|s| {
             let error = if s.connected {
