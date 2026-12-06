@@ -4251,6 +4251,88 @@ systemd 无法启动定时器，因此没有保留任何内容：{}	systemd coul
 已改为启动默认 Shell。	Started the default shell instead.
 这台电脑上已找不到 Shell {id}。	The shell {id} is no longer available on this computer.
 命令提示符	Command Prompt
+AI 助手	AI assistant
+在终端中描述任务即可获得命令，或请它解释选中的文本。只有你在助手中输入的内容或选择解释的文本会发送给服务商，并附带服务器的操作系统和 shell 名称。在你提问之前不会发送任何内容。	Describe a task in the terminal to get a command, or ask for an explanation of selected text. Only what you type in the assistant or choose to explain is sent to the provider, with the server's operating system and shell names. Nothing is sent until you ask.
+服务商	Provider
+模型	Model
+接口地址	Endpoint
+API 密钥	API key
+测试连接	Test connection
+列出模型	List models
+删除 API 密钥	Remove API key
+保存更改后即可测试。	Save your changes to test them.
+已保存在系统钥匙串中；输入新密钥可替换	Saved in the system keychain; type to replace it
+此服务商可不填	Optional for this provider
+保存在系统钥匙串中	Stored in the system keychain
+已保存。API 密钥保存在系统钥匙串中。	Saved. The API key is in the system keychain.
+已删除 API 密钥。	The API key was removed.
+服务商已响应，助手可以使用了。	The provider answered. The assistant is ready.
+正在读取模型…	Reading models…
+服务商没有列出任何模型。	The provider didn't list any models.
+系统钥匙串不可用：{}	The system keychain isn't available: {}
+系统钥匙串不可用	The system keychain isn't available
+无法从系统钥匙串读取 API 密钥：{}	Cannot read the API key from the system keychain: {}
+无法将 API 密钥保存到系统钥匙串：{}	Cannot save the API key in the system keychain: {}
+无法从系统钥匙串删除 API 密钥：{}	Cannot remove the API key from the system keychain: {}
+未知的 AI 服务商	Unknown AI provider
+请输入不超过 128 个字符的模型名称	Enter a model name of up to 128 characters
+请输入不超过 512 个字符的接口地址	Enter an endpoint of up to 512 characters
+请在设置中选择 AI 服务商	Choose an AI provider in Settings
+请在“设置 → AI 助手”中输入模型	Enter a model in Settings → AI assistant
+请在“设置 → AI 助手”中输入 API 密钥	Enter an API key in Settings → AI assistant
+模型名称只能包含字母、数字和 - . _ : @ /	The model name may contain letters, digits and - . _ : @ /
+请输入 Gemini 模型名称，例如 gemini-2.5-flash	Enter a Gemini model name such as gemini-2.5-flash
+请在设置中输入服务商的接口地址	Enter the provider's endpoint URL in Settings
+接口地址不能包含用户名、密码、查询参数或片段	The endpoint can't contain a user name, password, query or fragment
+请使用 HTTPS 接口地址，以免以明文发送 API 密钥	Use an HTTPS endpoint, so the API key isn't sent in plain text
+请输入 HTTP 或 HTTPS 接口地址	Enter an HTTP or HTTPS endpoint
+请在设置中输入你的 Azure OpenAI 接口地址	Enter your Azure OpenAI endpoint in Settings
+服务商没有返回文本	The provider returned no text
+服务商没有返回文本（{}）	The provider returned no text ({})
+服务商的回复不是有效的 JSON	The provider's reply isn't valid JSON
+服务商响应超时	The provider took too long to answer
+无法连接服务商：{}	Can't reach the provider: {}
+向服务商发送请求失败：{}	The request to the provider failed: {}
+请描述你想做什么	Describe what you want to do
+请用不超过 2048 个字符描述任务	Describe the task in up to 2048 characters
+助手的回复格式不符合预期，请重试	The assistant's reply wasn't in the expected format; try again
+助手没有给出命令，请换一种方式描述任务	The assistant didn't suggest a command; try describing the task differently
+请选择要解释的文本	Select some text to explain
+插入	Insert
+此命令跨越多行，只能复制。	This command spans several lines, so it can only be copied.
+按回车前请先检查命令。	Check the command before you press Enter.
+描述你想做什么，例如“查找 /var 中超过 1 GB 的文件”	Describe what you want to do, such as “find files over 1 GB in /var”
+正在思考…	Thinking…
+提问	Ask
+关闭 AI 助手	Close AI assistant
+选择 AI 服务商并输入其 API 密钥即可使用助手。	Choose an AI provider and enter its API key to use the assistant.
+打开设置	Open settings
+正在等待服务商…	Waiting for the provider…
+用 AI 解释	Explain with AI
+无法复制命令：{}	Cannot copy the command: {}
+Ollama（本机）	Ollama (local)
+自定义（OpenAI 兼容）	Custom (OpenAI-compatible)
+通义千问（DashScope）	Qwen (DashScope)
+月之暗面（Kimi）	Moonshot (Kimi)
+智谱 GLM	Zhipu GLM
+服务商拒绝了 API 密钥（HTTP {}）	The provider rejected the API key (HTTP {})
+服务商拒绝了 API 密钥（HTTP {}）：{}	The provider rejected the API key (HTTP {}): {}
+服务商不认识此模型或接口地址（HTTP {}）	The provider doesn't know this model or endpoint (HTTP {})
+服务商不认识此模型或接口地址（HTTP {}）：{}	The provider doesn't know this model or endpoint (HTTP {}): {}
+服务商响应超时（HTTP {}）	The provider took too long to answer (HTTP {})
+服务商响应超时（HTTP {}）：{}	The provider took too long to answer (HTTP {}): {}
+请求对此模型来说太大（HTTP {}）	The request is too large for this model (HTTP {})
+请求对此模型来说太大（HTTP {}）：{}	The request is too large for this model (HTTP {}): {}
+服务商正在限制请求频率，或账户额度已用完（HTTP {}）	The provider is rate limiting requests, or the account is out of quota (HTTP {})
+服务商正在限制请求频率，或账户额度已用完（HTTP {}）：{}	The provider is rate limiting requests, or the account is out of quota (HTTP {}): {}
+服务商暂时不可用（HTTP {}）	The provider is unavailable (HTTP {})
+服务商暂时不可用（HTTP {}）：{}	The provider is unavailable (HTTP {}): {}
+服务商拒绝了请求（HTTP {}）	The provider refused the request (HTTP {})
+服务商拒绝了请求（HTTP {}）：{}	The provider refused the request (HTTP {}): {}
+解释	Explain
+接口地址会重定向到其他地址（HTTP {}）；请在设置中输入最终地址	The endpoint redirects to another address (HTTP {}); enter the final address in Settings
+此命令是为另一个终端标签页生成的。	This command was written for another terminal tab.
+回复中包含多个答案，请一次只请求一个步骤	The reply holds several answers; ask for one step at a time
 快捷命令	Quick commands
 历史	History
 刷新历史	Refresh history

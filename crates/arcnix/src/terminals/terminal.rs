@@ -711,6 +711,713 @@ impl Ui {
             self.terminal_ui_command(id, "focus");
         }
     }
+    pub(crate) fn stage_terminal_paste(&self, text: String) {
+        self.stage_terminal_input(text, false);
+    }
+    /// Type `text` into the active terminal, and press Enter when `submit`.
+    pub(crate) fn stage_terminal_input(&self, text: String, submit: bool) {
+        self.state.revise(|s| {
+            s.terminal.paste_revision += 1;
+            s.terminal.paste = text;
+            s.terminal.submit = submit;
+        });
+    }
+    fn terminal_paste(&self, id: u64) {
+        if !self
+            .state
+            .with(|s| s.terminal.id == id && s.terminal.status == Status::Running)
+        {
+            return;
+        }
+        match clipboard::read(256 * 1024) {
+            Ok(text) => self.stage_terminal_paste(text),
+            Err(error) => self.error(format!("Cannot paste into terminal: {error:#}")),
+        }
+    }
+    fn terminal_clear(&self, id: u64) {
+        self.state.revise(|s| {
+            if let Some(session) = s.terminal.session_mut(id) {
+                session.clear += 1;
+            }
+        });
+    }
+    fn terminal_begin_name(&self, id: u64) {
+        let draft = self.state.with(|s| {
+            s.terminal
+                .tabs(s.terminal.groups.current)
+                .iter()
+                .find(|tab| tab.id == id)
+                .map(tab_label)
+        });
+        if let Some(draft) = draft {
+            self.state.revise(|s| s.terminal.rename_draft = draft);
+            self.open_dialog(Dialog::TerminalRename { id });
+        }
+    }
+    pub(crate) fn terminal_save_name(&self, id: u64) {
+        if !self.state.with(|s| {
+            s.dialog == Some(Dialog::TerminalRename { id }) && session_status(s, id).is_some()
+        }) {
+            return;
+        }
+        let name = self
+            .state
+            .with(|s| s.terminal.rename_draft.trim().to_owned());
+        if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+            self.state.revise(|s| {
+                s.dialog_error = "Enter a tab name (1–80 characters, no control characters)".into()
+            });
+            return;
+        }
+        self.state.revise(|s| {
+            if let Some(session) = s.terminal.session_mut(id) {
+                session.name = Some(name);
+            }
+        });
+        self.close_dialog();
+        self.remember_desktop_layout();
+    }
+    pub(crate) fn terminal_dismiss_menu(&self) {
+        self.state.revise(|s| s.terminal.menu = None);
+    }
+    pub(crate) fn terminal_menu_action(&self, identity: &str, action: &str) {
+        let context = self.state.revise(|s| {
+            let menu = s.terminal.menu.as_ref()?;
+            if menu.identity != identity
+                || menu.epoch != s.epoch
+                || !navigation::workspace_visible(s)
+                || s.workspace_page.base() != WorkspacePage::Terminal
+                || s.dialog.is_some()
+            {
+                return None;
+            }
+            if menu.id != 0 && session_status(s, menu.id).is_none() {
+                return None;
+            }
+            s.terminal.menu.take()
+        });
+        let Some(context) = context else {
+            return;
+        };
+        match action {
+            "copy" if !context.selection.is_empty() || context.too_large => {
+                if context.too_large || context.selection.len() > 65_536 {
+                    self.error("Terminal selection is too large to copy (64 KiB maximum)");
+                } else if let Err(error) = clipboard::copy(&context.selection) {
+                    self.error(format!("Cannot copy terminal selection: {error:#}"));
+                } else {
+                    self.state.revise(|s| {
+                        if let Some(session) = s.terminal.session_mut(context.id) {
+                            session.copied = true;
+                        }
+                    });
+                }
+            }
+            "paste" => self.terminal_paste(context.id),
+            "select_all" => self.terminal_ui_command(context.id, "select_all"),
+            "clear" => self.terminal_clear(context.id),
+            "new_tab" => self.terminal_new_tab(context.id),
+            shell if shell.starts_with(terminal_menu::SHELL_ACTION) => {
+                let id = &shell[terminal_menu::SHELL_ACTION.len()..];
+                if self
+                    .state
+                    .with(|s| s.local_shells.iter().any(|shell| shell.id == id))
+                {
+                    // Like New terminal tab, start in the source tab's folder.
+                    let directory = self.state.with(|s| {
+                        s.terminal
+                            .session(context.id)
+                            .and_then(|session| session.directory.clone())
+                    });
+                    self.terminal_open_in(directory, false, Some(id.to_owned()));
+                }
+            }
+            "explain" if !context.too_large && !context.selection.trim().is_empty() => {
+                self.explain_terminal_text(context.selection, false)
+            }
+            "rename" => self.terminal_begin_name(context.id),
+            "close" if context.id > 0 => self.terminal_close_tab(context.id),
+            _ => {}
+        }
+    }
+}
+pub(crate) fn disconnected(ui: &Ui) {
+    ui.state.revise(|s| {
+        terminal_commands::reset(s);
+        s.terminal = TerminalState::default();
+        if matches!(s.dialog, Some(Dialog::TerminalRename { .. })) {
+            s.dialog = None;
+        }
+    });
+    ui.send(Action::Terminal(TerminalAction::Detach));
+}
+pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
+    let mut notice = None;
+    let forgot_shell = ui.state.revise(|s| {
+        let id = match &event {
+            TerminalEvent::Started { id }
+            | TerminalEvent::Output { id, .. }
+            | TerminalEvent::Exited { id, .. }
+            | TerminalEvent::Failed { id, .. }
+            | TerminalEvent::Notice { id, .. } => *id,
+        };
+        let Some(session) = s.terminal.session_mut(id) else {
+            s.code.terminals.receive(id, event);
+            return false;
+        };
+        match event {
+            TerminalEvent::Started { .. } if session.status == Status::Starting => {
+                session.status = Status::Running;
+                if !session.paste.is_empty() {
+                    session.paste_revision += 1;
+                }
+            }
+            TerminalEvent::Output { bytes, .. } => {
+                session.sequence += 1;
+                session.packets.push_back(Packet {
+                    id: session.sequence,
+                    data: STANDARD.encode(&bytes),
+                    bytes: bytes.len(),
+                });
+            }
+            TerminalEvent::Exited { code, .. } => {
+                session.status = Status::Exited;
+                session.exit_code = code;
+            }
+            TerminalEvent::Failed { message, .. } => {
+                session.status = Status::Failed;
+                session.error = message;
+            }
+            TerminalEvent::Notice {
+                message, forget, ..
+            } => {
+                // Shown in the notice bar, not as terminal text: the shell's
+                // first screen (ConPTY clears it on Windows) would erase it.
+                notice = Some(format!(
+                    "{} {}",
+                    i18n::translate(&message),
+                    i18n::translate("Started the default shell instead.")
+                ));
+                // A shell whose file is gone is forgotten, so new tabs and the
+                // next restore start the default shell without this notice.
+                if forget {
+                    session.shell = None;
+                }
+                session.fell_back = true;
+                return forget;
+            }
+            _ => {}
+        }
+        false
+    });
+    if let Some(notice) = notice {
+        ui.error(notice);
+    }
+    if forgot_shell {
+        ui.remember_desktop_layout();
+    }
+}
+
+fn consume(ui: &Ui, id: u64, packet: u64) {
+    let bytes = ui.state.revise(|s| {
+        let Some(session) = s.terminal.session_mut(id) else {
+            return 0;
+        };
+        let mut bytes = 0;
+        while session.packets.front().is_some_and(|p| p.id <= packet) {
+            bytes += session.packets.pop_front().unwrap().bytes;
+        }
+        bytes
+    });
+    if bytes != 0 {
+        ui.send(Action::Terminal(TerminalAction::Consumed { id, bytes }));
+    }
+}
+
+fn handle_input(ui: &Ui, json: String) {
+    if json.len() > 400_000 || !ui.state.with(State::terminal_available) {
+        return;
+    }
+    let Ok(envelope) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return;
+    };
+    let token = envelope["token"].as_u64().unwrap_or(0);
+    if !ui.state.with(|s| {
+        envelope["epoch"].as_u64() == Some(s.epoch)
+            && envelope["session"].as_u64() == Some(s.terminal.id)
+            && token > s.terminal.input_ack
+    }) {
+        return;
+    }
+    let Ok(event) = serde_json::from_value::<Input>(envelope) else {
+        return;
+    };
+    let (current, running) = ui
+        .state
+        .with(|s| (s.terminal.id, s.terminal.status == Status::Running));
+    // A control action may switch or close the active tab. Acknowledge the
+    // originating session before that change so it cannot replay on return.
+    ui.state.revise(|s| {
+        if let Some(session) = s.terminal.session_mut(current) {
+            session.input_ack = token;
+        }
+    });
+    match event {
+        Input::Context {
+            id,
+            selection,
+            tab,
+            too_large,
+        } => ui.state.revise(|s| {
+            if visible(s) && s.dialog.is_none() && (id == 0 || session_status(s, id).is_some()) {
+                s.terminal.menu = Some(terminal_menu::Context {
+                    epoch: s.epoch,
+                    id,
+                    selection,
+                    tab,
+                    too_large,
+                    identity: new_id(),
+                });
+            }
+        }),
+        Input::Shortcut { id, action }
+            if id == current && ui.state.with(|s| visible(s) && s.dialog.is_none()) =>
+        {
+            match action.as_str() {
+                "new_tab" => ui.terminal_new_tab(id),
+                "close_tab" if id > 0 => ui.terminal_close_tab(id),
+                "next_tab" => ui.terminal_cycle(1),
+                "previous_tab" => ui.terminal_cycle(-1),
+                "select_all" => ui.terminal_ui_command(id, "select_all"),
+                "clear" => ui.terminal_clear(id),
+                "assistant" => ui.toggle_terminal_assistant(),
+                _ => {}
+            }
+        }
+        Input::CommandDone { id, revision } if id == current => ui.state.revise(|s| {
+            if s.terminal
+                .command
+                .as_ref()
+                .is_some_and(|command| command.revision == revision)
+            {
+                s.terminal.command = None;
+            }
+        }),
+        Input::Ready { columns, rows } => {
+            if ui.state.with(|s| s.terminal.status == Status::Idle) {
+                ui.terminal_start(columns, rows);
+            } else if running {
+                ui.send(Action::Terminal(TerminalAction::Resize {
+                    id: current,
+                    columns: columns.clamp(2, 500),
+                    rows: rows.clamp(1, 300),
+                }));
+            }
+        }
+        Input::Data { id, data } if id == current && running && data.len() <= 16_384 => {
+            ui.send(Action::Terminal(TerminalAction::Input {
+                id,
+                bytes: data.into_bytes(),
+            }));
+        }
+        Input::Binary { id, data } if id == current && running && data.len() <= 16_384 => {
+            if let Ok(bytes) = STANDARD.decode(data) {
+                ui.send(Action::Terminal(TerminalAction::Input { id, bytes }));
+            }
+        }
+        Input::Resize { id, columns, rows } if id == current && running => {
+            ui.send(Action::Terminal(TerminalAction::Resize {
+                id,
+                columns: columns.clamp(2, 500),
+                rows: rows.clamp(1, 300),
+            }));
+        }
+        Input::Consumed { id, packet } if id == current => {
+            consume(ui, id, packet);
+        }
+        Input::Selection { id, selected } if id == current => ui.state.revise(|s| {
+            s.terminal.selected = selected;
+            s.terminal.copied = false;
+        }),
+        Input::Copy { id, text } if id == current && text.len() <= 65_536 => {
+            match clipboard::copy(&text) {
+                Ok(()) => ui.state.revise(|s| s.terminal.copied = true),
+                Err(error) => ui.error(format!("Cannot copy terminal selection: {error:#}")),
+            }
+        }
+        Input::Copy { id, .. } if id == current => {
+            ui.error("Terminal selection is too large to copy (64 KiB maximum)")
+        }
+        Input::Paste { id } if id == current && running => ui.terminal_paste(id),
+        Input::Pasted { id, revision } if id == current => ui.state.revise(|s| {
+            if s.terminal.paste_revision == revision {
+                s.terminal.paste.clear();
+                s.terminal.submit = false;
+            }
+        }),
+        _ => {}
+    }
+}
+pub(crate) fn tab_limit_message() -> String {
+    i18n::translate("Terminal tab limit reached ({limit}). Close a tab to open another.")
+        .replace("{limit}", &terminal_worker::SESSION_LIMIT.to_string())
+}
+
+fn tabs(ui: Ui, window: u32) -> impl Widget {
+    let state = ui.state;
+    let new_tab = ui.clone();
+    row()
+        .class(state.map(|s| {
+            if s.terminal_available() {
+                "terminal-tabs"
+            } else {
+                "hidden"
+            }
+            .to_owned()
+        }))
+        .fill((
+            row().class("terminal-tab-list window-tab-strip").fill(
+                each(state.map(move |s| s.terminal.tabs(window)))
+                    .key(|tab| tab.id)
+                    .children(move |item| {
+                        let tab = item.value;
+                        let select = ui.clone();
+                        let close = ui.clone();
+                        row().class("terminal-tab-item window-tab-item").fill((
+                            text()
+                                .class("terminal-tab-id window-tab-id")
+                                .content(tab.map(|tab| tab.id.to_string())),
+                            sapid::button()
+                                .pressed(state.map(move |s| {
+                                    s.terminal.groups.selected(window) == Some(tab.get().id)
+                                }))
+                                .class(state.map(move |s| {
+                                    if s.terminal.groups.selected(window) == Some(tab.get().id) {
+                                        "terminal-tab window-tab-select active"
+                                    } else {
+                                        "terminal-tab window-tab-select"
+                                    }
+                                    .to_owned()
+                                }))
+                                .name(tab.map(tab_label))
+                                .label(tab.map(tab_label))
+                                .on_press(move || select.terminal_switch(tab.get().id)),
+                            close_action("关闭终端标签")
+                                .class("icon-button terminal-tab-close")
+                                .on_press(move || close.terminal_close_tab(tab.get().id)),
+                        ))
+                    }),
+            ),
+            server_desktop::tab_overflow(),
+            icon_action("新建终端标签", Icon::Plus)
+                .class("icon-button terminal-new-tab")
+                .enabled(state.map(State::terminal_available))
+                .on_press(move || {
+                    let id = new_tab.state.with(|s| s.terminal.id);
+                    new_tab.terminal_new_tab(id);
+                }),
+        ))
+}
+/// The active tab and the shell it runs: a suggestion is typed only into
+/// the tab and shell it was written for, even across a reconnect.
+pub(crate) fn tab_key(s: &State) -> String {
+    format!(
+        "{}\n{}",
+        s.terminal.persistent_id,
+        tab_shell(s).unwrap_or_default()
+    )
+}
+
+/// The explicit shell of the active tab, if it has one.
+pub(crate) fn tab_shell(s: &State) -> Option<&str> {
+    s.terminal
+        .shell
+        .as_deref()
+        .filter(|_| !s.terminal.fell_back)
+}
+
+/// The shell a local tab runs, by its display name.
+fn shell_label(s: &State, window: u32) -> String {
+    s.terminal
+        .groups
+        .selected(window)
+        .and_then(|id| s.terminal.session(id))
+        .filter(|session| !session.fell_back)
+        .and_then(|session| session.shell.as_deref())
+        .and_then(|id| {
+            if windows_terminal(s) {
+                return WindowsProfile::from_id(id).map(|profile| profile.name().to_owned());
+            }
+            if s.local_desktop != Some(local_desktop::Target::Native) {
+                return None;
+            }
+            s.local_shells
+                .iter()
+                .find(|shell| shell.id == id)
+                .map(|shell| shell.name.clone())
+                // A path the list hides as a duplicate of another entry.
+                .or_else(|| {
+                    std::path::Path::new(id)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|_| id.starts_with('/'))
+                        .map(str::to_owned)
+                })
+        })
+        .unwrap_or_else(|| {
+            if s.local_desktop.is_some() {
+                "本机终端"
+            } else {
+                "交互式 SSH"
+            }
+            .to_owned()
+        })
+}
+
+pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
+    let state = ui.state;
+    let status = move |s: &State| {
+        s.terminal
+            .groups
+            .selected(window)
+            .and_then(|id| session_status(s, id))
+            .unwrap_or(Status::Idle)
+    };
+    let reconnect = ui.clone();
+    let assistant = ui.clone();
+    let ui_commands = ui.clone();
+    row().class("terminal-controls").fill((
+        tabs(ui, window),
+        text()
+            .class(state.map(move |s| {
+                if status(s) == Status::Running {
+                    "terminal-status running"
+                } else {
+                    "terminal-status"
+                }
+                .to_owned()
+            }))
+            .content(i18n::bind(state.map(move |s| {
+                match status(s) {
+                    #[cfg(windows)]
+                    Status::Running if s.local_wsl_selected() => "WSL",
+                    Status::Running => return shell_label(s, window),
+                    Status::Starting => "正在启动终端…",
+                    Status::Exited => "终端已关闭",
+                    Status::Failed => "终端连接失败",
+                    Status::Idle => "尚未启动",
+                }
+                .to_owned()
+            }))),
+        when(
+            state.map(move |s| status(s) != Status::Running),
+            move || {
+                let reconnect = reconnect.clone();
+                icon_action("Reconnect terminal", Icon::Refresh)
+                    .class("icon-button terminal-restart")
+                    .enabled(
+                        state.map(move |s| s.terminal_available() && status(s) != Status::Starting),
+                    )
+                    .on_press(move || reconnect.terminal_start(100, 30))
+            },
+        ),
+        icon_action("AI assistant", Icon::Assistant)
+            .class(state.map(|s| {
+                if s.terminal.assistant.open {
+                    "icon-button terminal-assistant-toggle active"
+                } else {
+                    "icon-button terminal-assistant-toggle"
+                }
+                .to_owned()
+            }))
+            .on_press(move || assistant.toggle_terminal_assistant()),
+        {
+            let commands = ui_commands.clone();
+            icon_action("Commands", Icon::List)
+                .class(state.map(|s| {
+                    if s.terminal.commands.open {
+                        "icon-button terminal-commands-toggle active"
+                    } else {
+                        "icon-button terminal-commands-toggle"
+                    }
+                    .to_owned()
+                }))
+                .on_press(move || commands.toggle_terminal_commands())
+        },
+        sapid::button()
+            .class("icon-button terminal-overflow")
+            .name(i18n::bind("Terminal actions"))
+            .fill(icons::glyph(Icon::More)),
+    ))
+}
+fn packets(state: Cage<State>, window: u32) -> impl Widget {
+    col().class("terminal-packets").fill(
+        each(state.map(move |s| {
+            s.terminal
+                .groups
+                .selected(window)
+                .and_then(|id| s.terminal.session(id))
+                .map(|session| session.packets.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        }))
+        .key(|p| p.id)
+        .children(|item| {
+            text().class("terminal-packet").content(
+                item.value
+                    .map(|packet| serde_json::to_string(packet).unwrap_or_default()),
+            )
+        }),
+    )
+}
+
+pub(crate) fn window_page(ui: Ui, window: u32) -> impl Widget {
+    let state = ui.state;
+    let live = ui.clone();
+    when(state.map(State::terminal_preview), move || preview(state)).otherwise(move || {
+        let live = live.clone();
+        let ui = ui.clone();
+        when(
+            state.map(move |s| s.terminal.groups.current == window),
+            move || page(live.clone(), window),
+        )
+        .otherwise(move || {
+            let ui = ui.clone();
+            col().class("terminal-module terminal-parked").fill((
+                text()
+                    .class("hidden terminal-parked-key")
+                    .content(state.map(move |s| {
+                        format!(
+                            "{}:{}",
+                            s.epoch,
+                            s.terminal.groups.selected(window).unwrap_or_default()
+                        )
+                    })),
+                packets(state, window),
+                input()
+                    .class("terminal-output-ack hidden")
+                    .on(value_changed, move |event| {
+                        if let Event::ValueChanged { value, .. } = event
+                            && value.len() <= 128
+                            && let Ok((epoch, id, packet)) =
+                                serde_json::from_str::<(u64, u64, u64)>(&value)
+                            && state.with(|s| {
+                                s.epoch == epoch && s.terminal.groups.selected(window) == Some(id)
+                            })
+                        {
+                            consume(&ui, id, packet);
+                        }
+                    }),
+                view().class("terminal-parked-surface"),
+            ))
+        })
+    })
+}
+
+fn preview(state: Cage<State>) -> impl Widget {
+    col()
+        .class(state.map(|s| {
+            let prefs = server_apps_ui::current(s).app_settings.terminal;
+            let scheme = if prefs.theme.is_dark(s.system_dark) {
+                "theme-dark"
+            } else {
+                "theme-light"
+            };
+            let palette = if prefs.palette == TerminalPalette::Solarized {
+                " terminal-preview-solarized"
+            } else {
+                ""
+            };
+            format!("terminal-module terminal-preview {scheme}{palette}")
+        }))
+        .style(state.map(|s| {
+            let prefs = server_apps_ui::current(s).app_settings.terminal;
+            use glory::style::{Family, Style};
+            let families = prefs.font_family.css().split(',').filter_map(|family| {
+                let family = family.trim().trim_matches('"');
+                match family {
+                    "ui-monospace" | "monospace" => None,
+                    named => Some(Family::Named(named.to_owned())),
+                }
+            });
+            Style {
+                font_size: Some(f64::from(prefs.font_size)),
+                ..Style::new().font_family(families.chain([Family::Mono]))
+            }
+        }))
+        .fill((
+            text().class("terminal-preview-message").content(i18n::bind(
+                "Read-only terminal preview. Open the read-write desktop to run commands.",
+            )),
+            text().content(if cfg!(windows) {
+                r"PS C:\Demo>"
+            } else {
+                "demo@localhost:~$"
+            }),
+        ))
+}
+
+fn page(ui: Ui, window: u32) -> impl Widget {
+    let state = ui.state;
+    let bridge = ui.clone();
+    let menu_ui = ui.clone();
+    let assistant = ui.clone();
+    let panel_ui = ui.clone();
+    col()
+        .class(state.map(|s| {
+            if s.local_wsl_selected()
+                || server_desktop::visible(s)
+                    && s.workbench
+                        .window_visible(window_tabs::current(s, WorkspacePage::Terminal))
+            {
+                "terminal-module"
+            } else {
+                "terminal-module hidden"
+            }
+            .to_owned()
+        }))
+        .fill((
+            terminal_menu::menu(menu_ui),
+            text()
+                .class(state.map(|s| {
+                    if s.terminal.error.is_empty() {
+                        "hidden"
+                    } else {
+                        "terminal-error"
+                    }
+                    .to_owned()
+                }))
+                .content(state.map(|s| s.terminal.error.clone())),
+            input()
+                .class("terminal-input-bridge")
+                .value("")
+                .on(value_changed, move |event| {
+                    if let Event::ValueChanged { value, .. } = event {
+                        handle_input(&bridge, value);
+                    }
+                }),
+            text().class("terminal-state").content(state.map(|s| {
+                let prefs = &server_apps_ui::current(s).app_settings;
+                serde_json::to_string(&Metadata {
+                    dark: prefs.terminal.theme.is_dark(s.system_dark),
+                    palette: prefs.terminal.palette,
+                    font_family: prefs.terminal.font_family.css(),
+                    font_size: prefs.terminal.font_size,
+                    cursor_style: prefs.terminal.cursor_style,
+                    cursor_blink: prefs.terminal.cursor_blink,
+                    epoch: s.epoch,
+                    id: s.terminal.id,
+                    status: s.terminal.status,
+                    clear: s.terminal.clear,
+                    paste: &s.terminal.paste,
+                    paste_revision: s.terminal.paste_revision,
+                    submit: s.terminal.submit,
+                    input_ack: s.terminal.input_ack,
+                    sessions: s.terminal.ids(),
+                    command: &s.terminal.command,
+                })
+                .unwrap_or_default()
+            })),
+            packets(state, window),
             row().class("terminal-body").fill((
                 view()
                     .class("terminal-surface")
@@ -725,3 +1432,8 @@ impl Ui {
                     terminal_commands::panel_widget(panel_ui.clone())
                 }),
             )),
+            when(state.map(|s| s.terminal.assistant.open), move || {
+                terminal_assistant::bar_widget(assistant.clone())
+            }),
+        ))
+}
