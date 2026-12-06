@@ -35,6 +35,10 @@ pub(crate) struct Agent {
     transcript: Vec<Message>,
     entries: Vec<Entry>,
     calls: usize,
+    /// Whether the model was told it has no calls left.
+    final_asked: bool,
+    /// Whether a task was proposed; only one is shown.
+    proposed: bool,
     /// The tool being run, with its serial.
     tool: Option<Tool>,
     pending: Option<Pending>,
@@ -79,11 +83,21 @@ pub(crate) fn reset(s: &mut State) {
 
 /// Stop waiting but keep what was found so far.
 pub(crate) fn stop(s: &mut State) {
-    let agent = agent_mut(s);
-    if agent.pending.take().is_some() {
-        agent.tool = None;
-        agent.error = "Stopped.".into();
+    if agent(s).pending.is_some() {
+        halt(agent_mut(s), "Stopped.");
     }
+}
+
+/// End the conversation with `error`; a step still reading shows it too.
+fn halt(agent: &mut Agent, error: &str) {
+    agent.pending = None;
+    agent.tool = None;
+    if let Some(Entry::Call { result, .. }) = agent.entries.last_mut()
+        && result.is_none()
+    {
+        *result = Some(Err(error.to_owned()));
+    }
+    agent.error = error.to_owned();
 }
 
 enum Next {
@@ -166,17 +180,22 @@ impl Ui {
                 role: arcnix_core::ai::Role::Assistant,
                 text: reply,
             });
+            const UNFINISHED: &str =
+                "The assistant didn't finish within its tool calls; ask a narrower question.";
+            // Proposals and invalid replies count too, so nothing loops.
+            if agent.calls >= ai_agent::MAX_CALLS + 2 && !matches!(step, Step::Answer(_)) {
+                agent.error = UNFINISHED.into();
+                return Next::Nothing;
+            }
+            let spent = agent.calls >= ai_agent::MAX_CALLS;
             match step {
                 Step::Answer(answer) => {
                     agent.entries.push(Entry::Answer(answer));
                     Next::Nothing
                 }
-                Step::Call { .. } if agent.calls >= ai_agent::MAX_CALLS => {
-                    if agent.transcript.last() == Some(&ai_agent::last_call_message()) {
-                        agent.error = "The assistant didn't finish within its tool calls; ask a narrower question.".into();
-                        return Next::Nothing;
-                    }
-                    agent.transcript.push(ai_agent::last_call_message());
+                Step::Invalid(reason) => {
+                    agent.calls += 1;
+                    agent.transcript.push(ai_agent::invalid_message(&reason));
                     Next::Think
                 }
                 Step::Call {
@@ -184,8 +203,23 @@ impl Ui {
                     ..
                 } => {
                     agent.calls += 1;
-                    agent.entries.push(Entry::Proposal(proposal));
-                    agent.transcript.push(ai_agent::proposed_message());
+                    // Only the first proposal is shown, even after the last call.
+                    if agent.proposed {
+                        agent.transcript.push(ai_agent::proposed_already_message());
+                    } else {
+                        agent.proposed = true;
+                        agent.entries.push(Entry::Proposal(proposal));
+                        agent.transcript.push(ai_agent::proposed_message());
+                    }
+                    Next::Think
+                }
+                Step::Call { .. } if spent => {
+                    if agent.final_asked {
+                        agent.error = UNFINISHED.into();
+                        return Next::Nothing;
+                    }
+                    agent.final_asked = true;
+                    agent.transcript.push(ai_agent::last_call_message());
                     Next::Think
                 }
                 Step::Call { note, tool } => {
@@ -209,9 +243,8 @@ impl Ui {
     fn agent_run(&self, tool: Tool) {
         // The conversation is about one server; stop if another is connected.
         if !self.state.with(same_server) {
-            self.state.revise(|s| {
-                agent_mut(s).error = "The server changed; ask again.".into();
-            });
+            self.state
+                .revise(|s| halt(agent_mut(s), "The server changed; ask again."));
             return;
         }
         let serial = self.send(Action::ServerApps(AppAction::AgentTool(tool.clone())));

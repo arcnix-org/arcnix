@@ -757,6 +757,8 @@ impl Ui {
                 session
             });
             observability::metrics_leave(s);
+            // A parked session gets no replies: stop its investigation.
+            crate::terminals::terminal_agent::stop(s);
             s.terminal.menu = None;
             s.file_context = None;
             s.file_menu = None;
