@@ -16,6 +16,11 @@ use crate::*;
 /// Rows shown at once; search narrows a longer list.
 const SHOWN: usize = 200;
 
+/// The longest text typed as one line. A shell without a line editor, such
+/// as dash, reads lines through the terminal driver, which keeps at most
+/// 4095 bytes of a line on Linux and drops the rest.
+const TYPE_LIMIT: usize = 4000;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Tab {
     #[default]
@@ -49,6 +54,23 @@ pub(crate) struct Item {
     administrator: bool,
     /// Spans lines: typing it could run the first lines, so it can only be run.
     multiline: bool,
+    /// Too long to type as one line; it runs from Scripts instead.
+    too_long: bool,
+}
+
+impl Item {
+    fn new(key: String, name: String, command: Option<String>, preview: String) -> Self {
+        let too_long = command.as_ref().is_some_and(|c| c.len() > TYPE_LIMIT);
+        Self {
+            key,
+            name,
+            multiline: command.as_ref().is_some_and(|c| c.trim().contains('\n')),
+            command: command.filter(|_| !too_long),
+            preview,
+            administrator: false,
+            too_long,
+        }
+    }
 }
 
 fn panel(s: &State) -> &Panel {
@@ -177,12 +199,13 @@ fn items(s: &State) -> Vec<Item> {
             })
             .take(SHOWN)
             .map(|snippet| Item {
-                key: snippet.id.clone(),
-                name: snippet.name.clone(),
-                command: insertable(snippet, root),
-                preview: preview(&snippet.command),
                 administrator: snippet.administrator,
-                multiline: false,
+                ..Item::new(
+                    snippet.id.clone(),
+                    snippet.name.clone(),
+                    insertable(snippet, root),
+                    preview(&snippet.command),
+                )
             })
             .collect(),
         Tab::History => view
@@ -192,13 +215,13 @@ fn items(s: &State) -> Vec<Item> {
             .iter()
             .filter(|command| matches(&view.filter, &[command]))
             .take(SHOWN)
-            .map(|command| Item {
-                key: command.clone(),
-                name: String::new(),
-                command: Some(command.clone()).filter(|command| typeable(command)),
-                preview: preview(command),
-                administrator: false,
-                multiline: command.trim().contains('\n'),
+            .map(|command| {
+                Item::new(
+                    command.clone(),
+                    String::new(),
+                    Some(command.clone()).filter(|command| typeable(command)),
+                    preview(command),
+                )
             })
             .collect(),
     }
@@ -388,9 +411,17 @@ fn row_widget(ui: Ui, item: Cage<Item>) -> impl Widget {
                     text()
                         .class("terminal-command-line")
                         .content(item.map(|item| item.preview.clone())),
-                    when(item.map(|item| item.command.is_none()), || {
+                    when(
+                        item.map(|item| item.command.is_none() && !item.too_long),
+                        || {
+                            text().class("subtle").content(i18n::bind(
+                                "Set its parameter values in Scripts to use it here.",
+                            ))
+                        },
+                    ),
+                    when(item.map(|item| item.too_long), || {
                         text().class("subtle").content(i18n::bind(
-                            "Set its parameter values in Scripts to use it here.",
+                            "Too long to type into a terminal; run it from Scripts.",
                         ))
                     }),
                     when(item.map(|item| item.multiline), || {
@@ -462,13 +493,13 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     let view = panel(s);
                     match view.tab {
                         Tab::History if view.reading.is_some() => "Reading shell history…".into(),
+                        Tab::History if !view.error.is_empty() => view.error.clone(),
                         Tab::History if view.history.is_none() && !s.terminal_available() => {
                             "Shell history can be read once the terminal is available.".into()
                         }
                         Tab::History if view.history.is_none() => {
                             "Press Refresh to read the shell history.".into()
                         }
-                        Tab::History if !view.error.is_empty() => view.error.clone(),
                         Tab::History if view.history.as_ref().is_some_and(|h| h.is_empty()) => {
                             "No shell history was found for this account.".into()
                         }
@@ -585,6 +616,24 @@ mod tests {
         );
         // A placeholder without a value can't be typed.
         assert_eq!(insertable(&snippet("ping {{host}}"), false), None);
+    }
+
+    #[test]
+    fn long_commands_are_left_to_scripts() {
+        let long = Item::new(
+            "k".into(),
+            String::new(),
+            Some("x".repeat(5000)),
+            String::new(),
+        );
+        assert!(long.too_long && long.command.is_none());
+        let short = Item::new(
+            "k".into(),
+            String::new(),
+            Some("a\nb".into()),
+            String::new(),
+        );
+        assert!(!short.too_long && short.multiline && short.command.is_some());
     }
 
     #[test]
