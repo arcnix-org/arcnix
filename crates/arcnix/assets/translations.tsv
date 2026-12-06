@@ -4374,3 +4374,4 @@ Ollama（本机）	Ollama (local)
 提议的脚本超过 8 KiB	The proposed script is longer than 8 KiB
 提议的任务由用户审核，不会直接运行	A proposed task is reviewed by the person, not run
 此任务是为另一台服务器提议的。	This task was proposed for another server.
+连接已断开，请重新提问。	The connection was lost; ask again.

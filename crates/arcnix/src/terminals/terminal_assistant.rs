@@ -221,6 +221,7 @@ impl Ui {
             }
             bar.explanation = None;
             bar.error.clear();
+            terminal_agent::reset(s);
         });
         self.assistant_request(
             move || {

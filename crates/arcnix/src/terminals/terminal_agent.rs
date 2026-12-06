@@ -26,6 +26,8 @@ enum Entry {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
+    /// Asking the server which system it runs.
+    System(u64),
     Model(u64),
     Tool(u64),
 }
@@ -43,8 +45,9 @@ pub(crate) struct Agent {
     tool: Option<Tool>,
     pending: Option<Pending>,
     error: String,
-    /// The server the conversation is about.
+    /// The server the conversation is about, and the system it runs.
     server: Option<String>,
+    system: String,
 }
 
 fn agent(s: &State) -> &Agent {
@@ -88,16 +91,17 @@ pub(crate) fn stop(s: &mut State) {
     }
 }
 
-/// End the conversation with `error`; a step still reading shows it too.
+/// End the conversation with `error`, shown on the step still reading if
+/// there is one.
 fn halt(agent: &mut Agent, error: &str) {
     agent.pending = None;
     agent.tool = None;
-    if let Some(Entry::Call { result, .. }) = agent.entries.last_mut()
-        && result.is_none()
-    {
-        *result = Some(Err(error.to_owned()));
+    match agent.entries.last_mut() {
+        Some(Entry::Call { result, .. }) if result.is_none() => {
+            *result = Some(Err(error.to_owned()));
+        }
+        _ => agent.error = error.to_owned(),
     }
-    agent.error = error.to_owned();
 }
 
 enum Next {
@@ -131,7 +135,10 @@ impl Ui {
                 ..Agent::default()
             };
         });
-        self.agent_think();
+        // The prompt describes the server's own system and its tools.
+        let serial = self.send(Action::ServerApps(AppAction::AgentSystem));
+        self.state
+            .revise(|s| agent_mut(s).pending = Some(Pending::System(serial)));
     }
 
     fn agent_think(&self) {
@@ -139,7 +146,7 @@ impl Ui {
             (
                 s.config.settings.ai.clone(),
                 agent(s).transcript.clone(),
-                terminal_assistant::system(s).to_owned(),
+                agent(s).system.clone(),
                 assistant_ui::reply_language(s).to_owned(),
             )
         });
@@ -243,8 +250,14 @@ impl Ui {
     fn agent_run(&self, tool: Tool) {
         // The conversation is about one server; stop if another is connected.
         if !self.state.with(same_server) {
-            self.state
-                .revise(|s| halt(agent_mut(s), "The server changed; ask again."));
+            self.state.revise(|s| {
+                let error = if s.connected {
+                    "The server changed; ask again."
+                } else {
+                    "The connection was lost; ask again."
+                };
+                halt(agent_mut(s), error);
+            });
             return;
         }
         let serial = self.send(Action::ServerApps(AppAction::AgentTool(tool.clone())));
@@ -277,13 +290,34 @@ pub(crate) fn event(
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    let ours = ui
-        .state
-        .with(|s| agent(s).pending == Some(Pending::Tool(serial)));
-    if !ours {
+    let pending = ui.state.with(|s| agent(s).pending);
+    if pending == Some(Pending::System(serial)) {
+        let failed = ui.state.revise(|s| {
+            let agent = agent_mut(s);
+            match result {
+                Ok(Reply::AgentSystem(os)) => {
+                    agent.system = ai_agent::system_name(os).to_owned();
+                    false
+                }
+                Ok(_) => {
+                    halt(agent, "Invalid tool response");
+                    true
+                }
+                Err(error) => {
+                    halt(agent, &error);
+                    true
+                }
+            }
+        });
+        if !failed {
+            ui.agent_think();
+        }
+        return None;
+    }
+    if pending != Some(Pending::Tool(serial)) {
         // A result for a conversation that was closed or replaced.
         return match result {
-            Ok(Reply::AgentTool(_)) => None,
+            Ok(Reply::AgentTool(_) | Reply::AgentSystem(_)) => None,
             other => Some(other),
         };
     }

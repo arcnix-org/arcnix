@@ -96,7 +96,7 @@ fn prompt(system: &str, language: &str) -> String {
     } else if system == "macOS" {
         (
             "com.openssh.sshd",
-            "recent unified log entries; \"unit\" must be \"\"",
+            "unified log entries from the last hour (errors only: since boot); \"unit\" must be \"\"",
             "a sh script",
             "launchctl kickstart -k system/com.openssh.sshd",
         )
@@ -114,7 +114,8 @@ fn prompt(system: &str, language: &str) -> String {
          - {{\"tool\": \"processes\"}}: the 30 processes using the most CPU and memory.\n\
          - {{\"tool\": \"services\"}}: failed and running services.\n\
          - {{\"tool\": \"service_status\", \"unit\": \"{unit}\"}}: one service's state \
-         properties (state, result, main process, start and exit times); it has no log lines.\n\
+         properties (state, result, main process, start and exit times); it has no log lines \
+         and takes services only, not sockets or timers.\n\
          - {{\"tool\": \"disks\"}}: mounted filesystems and their free space.\n\
          - {{\"tool\": \"logs\", \"unit\": \"\", \"lines\": 50, \"errors_only\": false}}: \
          {logs}; at most {MAX_LOG_LINES} lines.\n\
@@ -353,19 +354,37 @@ fn processes(remote: &RemoteSession) -> Result<String> {
 }
 
 fn services(remote: &RemoteSession) -> Result<String> {
-    let list = remote.list_services()?;
-    let failed: Vec<_> = list.iter().filter(|s| s.active == "failed").collect();
+    Ok(summarize_services(&remote.list_services()?))
+}
+
+/// Failed, stopped and running services. The listers differ: systemd marks
+/// failures, launchd leaves a non-zero exit status, and Windows reports
+/// "Running" and "Stopped".
+fn summarize_services(list: &[crate::operations::Service]) -> String {
+    let failed: Vec<_> = list
+        .iter()
+        .filter(|s| s.active == "failed" || s.sub.parse::<i64>().is_ok_and(|status| status != 0))
+        .collect();
+    let stopped: Vec<_> = list
+        .iter()
+        .filter(|s| s.sub == "Stopped" && s.startup == "enabled")
+        .collect();
     let running: Vec<_> = list
         .iter()
-        .filter(|s| s.active == "active" && s.sub == "running")
+        .filter(|s| s.active == "active" && s.sub.eq_ignore_ascii_case("running"))
         .collect();
     let mut out = format!(
-        "{} services: {} failed, {} running.\n",
+        "{} services: {} failed, {} stopped although set to start automatically, {} running.\n",
         list.len(),
         failed.len(),
+        stopped.len(),
         running.len()
     );
-    for (title, group) in [("Failed", &failed), ("Running", &running)] {
+    for (title, group) in [
+        ("Failed (exit status or state)", &failed),
+        ("Stopped although set to start automatically", &stopped),
+        ("Running", &running),
+    ] {
         if group.is_empty() {
             continue;
         }
@@ -377,7 +396,7 @@ fn services(remote: &RemoteSession) -> Result<String> {
             ));
         }
     }
-    Ok(out)
+    out
 }
 
 fn disks(remote: &RemoteSession) -> Result<String> {
@@ -420,13 +439,25 @@ fn logs(remote: &RemoteSession, unit: &str, lines: usize, errors_only: bool) -> 
     } else {
         String::new()
     };
+    // The unified log is large: read the default level of the last hour,
+    // never info and debug messages since boot.
+    let (priority, period) = match (os, errors_only) {
+        (_, true) => (Some(3), JournalPeriod::Boot),
+        (HostOs::MacOs, false) => (Some(5), JournalPeriod::RecentHour),
+        (_, false) => (None, JournalPeriod::Boot),
+    };
     let snapshot = remote.read_system_logs(&LogQuery {
         source,
         unit,
-        priority: errors_only.then_some(3),
-        period: JournalPeriod::Boot,
+        priority,
+        period,
         limit: lines.clamp(1, MAX_LOG_LINES),
     })?;
+    let period = if period == JournalPeriod::Boot {
+        "since the last boot"
+    } else {
+        "in the last hour"
+    };
     let mut out = String::new();
     if dropped {
         out.push_str(
@@ -437,7 +468,7 @@ fn logs(remote: &RemoteSession, unit: &str, lines: usize, errors_only: bool) -> 
         out.push_str(&format!("Note: {warning}\n"));
     }
     if snapshot.entries.is_empty() {
-        out.push_str("No matching log lines since the last boot.\n");
+        out.push_str(&format!("No matching log lines {period}.\n"));
     }
     for entry in &snapshot.entries {
         out.push_str(&format!(
@@ -448,6 +479,16 @@ fn logs(remote: &RemoteSession, unit: &str, lines: usize, errors_only: bool) -> 
         ));
     }
     Ok(out)
+}
+
+/// The system name the prompt uses for a host.
+pub fn system_name(os: HostOs) -> &'static str {
+    match os {
+        HostOs::MacOs => "macOS",
+        HostOs::Windows => "Windows",
+        HostOs::Linux => "Linux",
+        HostOs::Unknown => "an unknown Unix-like system",
+    }
 }
 
 /// Run a read-only tool on the server. Proposals are handled by the
@@ -531,6 +572,36 @@ mod tests {
         assert!(parse_step(r#"{"tool":"service_status","unit":""}"#).is_err());
         assert!(parse_step(r#"{"tool":"propose_task","script":""}"#).is_err());
         assert!(parse_step(r#"{"answer":""}"#).is_err());
+    }
+
+    #[test]
+    fn services_are_summarized_for_every_system() {
+        let service =
+            |unit: &str, active: &str, sub: &str, startup: &str| crate::operations::Service {
+                unit: unit.into(),
+                load: "loaded".into(),
+                active: active.into(),
+                sub: sub.into(),
+                description: String::new(),
+                startup: startup.into(),
+            };
+        let summary = summarize_services(&[
+            service("nginx.service", "failed", "failed", "enabled"),
+            service("sshd.service", "active", "running", "enabled"),
+            service("com.example.job", "inactive", "78", "default"),
+            service("com.example.idle", "inactive", "0", "default"),
+            service("Spooler", "inactive", "Stopped", "enabled"),
+            service("W32Time", "active", "Running", "enabled"),
+        ]);
+        assert!(summary.starts_with(
+            "6 services: 2 failed, 1 stopped although set to start automatically, 2 running."
+        ));
+        assert!(
+            summary.contains("com.example.job")
+                && summary.contains("Spooler")
+                && summary.contains("W32Time")
+        );
+        assert!(!summary.contains("com.example.idle"));
     }
 
     #[test]
