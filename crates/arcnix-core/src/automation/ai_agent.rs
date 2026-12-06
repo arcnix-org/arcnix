@@ -391,7 +391,7 @@ fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String
     let changing: Vec<_> = list
         .iter()
         .filter(|s| match os {
-            HostOs::Windows => matches!(s.sub.as_str(), "Start Pending" | "Stop Pending"),
+            HostOs::Windows => s.sub.ends_with(" Pending"),
             _ => !["active", "inactive", "failed"].contains(&s.active.as_str()),
         })
         .collect();
@@ -406,10 +406,17 @@ fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String
         ),
     };
     let mut out = format!("{} services.{failed_note}\n", list.len());
+    let paused: Vec<_> = list
+        .iter()
+        .filter(|s| os == HostOs::Windows && matches!(s.sub.as_str(), "Paused" | "Unknown"))
+        .collect();
     let mut groups = vec![
         ("Starting, restarting or stopping", &changing),
         ("Running", &running),
     ];
+    if os == HostOs::Windows {
+        groups.push(("Paused or in an unknown state", &paused));
+    }
     if os != HostOs::MacOs {
         groups.insert(0, (stopped_title, &stopped));
     }
@@ -683,7 +690,7 @@ mod tests {
         );
         assert!(windows.contains("Starting, restarting or stopping: 1\nMSSQL$SQLEXPRESS\t"));
         assert!(windows.contains("(some start later or on demand): 1\nSpooler\t"));
-        assert!(!windows.contains("Fax"));
+        assert!(windows.contains("Paused or in an unknown state: 1\nFax\t"));
         assert_eq!(
             parse_step(r#"{"tool":"service_status","unit":"MSSQL$SQLEXPRESS"}"#).unwrap(),
             Step::Call {
