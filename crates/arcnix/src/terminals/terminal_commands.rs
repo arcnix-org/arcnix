@@ -47,7 +47,7 @@ pub(crate) struct Item {
     /// A saved command's name; empty for history.
     name: String,
     /// What is typed into the terminal, or `None` when a saved command needs
-    /// parameter values first.
+    /// parameter values first or the text is too long to type.
     command: Option<String>,
     /// The text shown for the command.
     preview: String,
@@ -419,10 +419,15 @@ fn row_widget(ui: Ui, item: Cage<Item>) -> impl Widget {
                             ))
                         },
                     ),
-                    when(item.map(|item| item.too_long), || {
-                        text().class("subtle").content(i18n::bind(
-                            "Too long to type into a terminal; run it from Scripts.",
-                        ))
+                    when(item.map(|item| item.too_long), move || {
+                        text().class("subtle").content(i18n::bind(item.map(|item| {
+                            if item.name.is_empty() {
+                                "Too long to type into a terminal; save it as a quick command and run it from Scripts."
+                            } else {
+                                "Too long to type into a terminal; run it from Scripts."
+                            }
+                            .to_owned()
+                        })))
                     }),
                     when(item.map(|item| item.multiline), || {
                         text()
@@ -448,11 +453,9 @@ fn row_widget(ui: Ui, item: Cage<Item>) -> impl Widget {
             let save = save.clone();
             icon_action("Save as quick command", Icon::Star)
                 .class("icon-button terminal-command-save")
-                .on_press(move || {
-                    if let Some(command) = item.get().command {
-                        save.save_history_command(&command);
-                    }
-                })
+                // A History row's key is its whole command, kept even when it
+                // is too long to type, so it can still be saved to Scripts.
+                .on_press(move || save.save_history_command(&item.get().key))
         }),
     ))
 }

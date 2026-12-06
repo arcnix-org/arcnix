@@ -4295,3 +4295,4 @@ Shell 历史超出限制	Shell history exceeded its limit
 按“刷新”读取 shell 历史。	Press Refresh to read the shell history.
 已保存命令是 sh 脚本。请打开 Git Bash 标签页以在此使用。	Saved commands are sh scripts. Open a Git Bash tab to use them here.
 太长，无法输入到终端；请在“脚本”中运行。	Too long to type into a terminal; run it from Scripts.
+太长，无法输入到终端；请将其保存为快捷命令，并在“脚本”中运行。	Too long to type into a terminal; save it as a quick command and run it from Scripts.
