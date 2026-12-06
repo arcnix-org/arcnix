@@ -5,11 +5,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::task::Waker;
 
 use anyhow::{Context, Result};
+use arcnix_core::browser::{CertificateException, CertificateProblem};
 use glory::wry::shell::NativeWindow;
+use gtk::gio::prelude::TlsCertificateExt;
 use gtk::gio::{IOErrorEnum, TlsError};
 use gtk::prelude::*;
 use tao::platform::unix::WindowExtUnix;
-use webkit2gtk::{LoadEvent, SettingsExt, WebResourceExt, WebViewExt};
+use webkit2gtk::{LoadEvent, SettingsExt, WebContextExt, WebResourceExt, WebViewExt};
 use wry::{
     ProxyConfig, ProxyEndpoint, WebContext, WebView, WebViewBuilder, WebViewBuilderExtUnix,
     WebViewExtUnix,
@@ -19,10 +21,57 @@ use crate::browser_downloads::{FinishedDownload, PendingDownloads};
 use crate::web_browser::{self, Command, Proxy, Viewport};
 use crate::*;
 
+/// Give WebKit an allowed certificate, if a page has refused it in this
+/// context. Returns whether it was applied.
+fn allow(
+    pages: &BTreeMap<u64, Page>,
+    applied: &mut Vec<CertificateException>,
+    exception: &CertificateException,
+) -> bool {
+    let Some((problem, pem)) = pages
+        .values()
+        .filter_map(|page| page.refused.as_ref())
+        .find(|(problem, _)| problem.exception() == *exception)
+    else {
+        return false;
+    };
+    let Ok(certificate) = gtk::gio::TlsCertificate::from_pem(pem) else {
+        return false;
+    };
+    let Some(context) = pages
+        .values()
+        .next()
+        .and_then(|page| WebViewExt::context(&page.web.webview()))
+    else {
+        return false;
+    };
+    context.allow_tls_certificate_for_host(&certificate, &problem.host);
+    if problem.host.contains(':') {
+        // An IPv6 address: allow the form with brackets too, as WebKit may
+        // compare against the URL's host as written.
+        context.allow_tls_certificate_for_host(&certificate, &format!("[{}]", problem.host));
+    }
+    applied.push(exception.clone());
+    true
+}
+
 struct Page {
     web: WebView,
     attempt: Option<(u64, String)>,
     certificate_error: bool,
+    /// The certificate WebKit last refused for this page, kept so Continue
+    /// anyway can allow that exact certificate.
+    /// The PEM text rebuilds the certificate, which cannot cross threads.
+    refused: Option<(CertificateProblem, String)>,
+}
+
+struct Refused {
+    uri: String,
+    der: Vec<u8>,
+    /// Rebuilds the certificate, which cannot cross threads.
+    pem: String,
+    subject: String,
+    issuer: String,
 }
 
 enum Event {
@@ -31,7 +80,8 @@ enum Event {
     Started,
     Finished,
     Failed(String, gtk::glib::Error),
-    Certificate,
+    /// A refused certificate.
+    Certificate(Refused),
     ResourceFailed(String),
     DownloadStarted {
         download: u64,
@@ -70,6 +120,9 @@ pub(crate) struct Host {
     pages: BTreeMap<u64, Page>,
     html: BTreeMap<u64, (u64, WebView)>,
     container: Option<gtk::Fixed>,
+    /// Exceptions given to the current WebKit context, which forgets them
+    /// when it is replaced.
+    applied: Vec<CertificateException>,
 }
 
 impl Host {
@@ -87,6 +140,7 @@ impl Host {
             pages: BTreeMap::new(),
             html: BTreeMap::new(),
             container: None,
+            applied: Vec::new(),
         }
     }
     pub fn set_wake(&mut self, wake: Waker) {
@@ -197,11 +251,23 @@ impl Host {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
             self.context = Some(WebContext::new(Some(directory)));
+            self.applied.clear();
             self.session = Some(session.clone());
         }
         let Some(wake) = &self.wake else {
             return Ok(());
         };
+        // Before any queued load, so a page reloaded with Continue anyway is allowed.
+        let pending: Vec<CertificateException> = self.ui.state.with(|s| {
+            web_browser::certificate_exceptions(s)
+                .iter()
+                .filter(|exception| !self.applied.contains(exception))
+                .cloned()
+                .collect()
+        });
+        for exception in pending {
+            allow(&self.pages, &mut self.applied, &exception);
+        }
         let commands = self
             .ui
             .state
@@ -232,6 +298,7 @@ impl Host {
                         web,
                         attempt: None,
                         certificate_error: false,
+                        refused: None,
                     },
                 );
             }
@@ -296,6 +363,42 @@ impl Host {
             }
             return;
         }
+        let refused = match &event {
+            Event::Certificate(refused) => CertificateProblem::new(
+                &refused.uri,
+                &refused.der,
+                &refused.subject,
+                &refused.issuer,
+            ),
+            _ => None,
+        };
+        if let (Event::Certificate(Refused { uri, pem, .. }), Some(problem)) = (&event, &refused) {
+            if let Some(page) = self.pages.get_mut(&id) {
+                page.refused = Some((problem.clone(), pem.clone()));
+            }
+            // Allowed earlier in this run, but this WebKit context is new (a
+            // reconnect): allow it again and reload instead of asking.
+            let exception = problem.exception();
+            if !self.applied.contains(&exception)
+                && self
+                    .ui
+                    .state
+                    .with(|s| web_browser::certificate_exceptions(s).contains(&exception))
+                && allow(&self.pages, &mut self.applied, &exception)
+                && let Some(page) = self.pages.get_mut(&id)
+            {
+                // A certificate error happened: never fall back to plain HTTP.
+                page.attempt = None;
+                self.ui.state.revise(|s| {
+                    if let Some(tab) = s.web_browser.tab_mut(id) {
+                        tab.http_fallback = None;
+                    }
+                });
+                if page.web.load_url(uri).is_ok() {
+                    return;
+                }
+            }
+        }
         let Some(page) = self.pages.get_mut(&id) else {
             return;
         };
@@ -319,6 +422,7 @@ impl Host {
                     tab.clear_diagnostic();
                     tab.loading = true;
                     tab.error = None;
+                    tab.certificate = None;
                 }
             }
             Event::Finished => {
@@ -336,13 +440,14 @@ impl Host {
                     tab.resources_blocked = true;
                 }
             }
-            Event::Certificate => {
+            Event::Certificate(..) => {
                 page.certificate_error = true;
                 page.attempt = None;
                 if let Some(tab) = s.web_browser.tab_mut(id) {
                     tab.http_fallback = None;
                     tab.loading = false;
                     tab.error = Some(web_browser::CERTIFICATE_ERROR.into());
+                    tab.certificate = refused;
                 }
             }
             Event::Failed(url, error) => {
@@ -571,8 +676,29 @@ fn page_view(
         failure.send(Event::Failed(uri.into(), error.clone()));
         true
     });
-    native.connect_load_failed_with_tls_errors(move |_, _, _, _| {
-        events.send(Event::Certificate);
+    native.connect_load_failed_with_tls_errors(move |_, uri, certificate, _| {
+        let der = certificate
+            .certificate()
+            .map(|der| der.to_vec())
+            .unwrap_or_default();
+        let pem = certificate
+            .certificate_pem()
+            .map(String::from)
+            .unwrap_or_default();
+        // GLib 2.70+ names the subject and issuer.
+        let name = |property: &str| {
+            certificate
+                .find_property(property)
+                .and_then(|_| certificate.property::<Option<String>>(property))
+                .unwrap_or_default()
+        };
+        events.send(Event::Certificate(Refused {
+            uri: uri.to_owned(),
+            der,
+            pem,
+            subject: name("subject-name"),
+            issuer: name("issuer-name"),
+        }));
         true
     });
     Ok(web)

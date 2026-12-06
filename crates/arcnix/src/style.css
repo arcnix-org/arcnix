@@ -2113,18 +2113,28 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 .monitor-process-viewport .monitor-process-row > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .monitor-process-row {
   --process-columns: minmax(0, .75fr) minmax(0, 2.6fr) minmax(0, .75fr) minmax(0, .7fr) minmax(0, 1fr);
-  display: grid !important; grid-template-columns: var(--process-columns) minmax(0, 1.7fr);
+  display: grid !important; grid-template-columns: var(--process-columns) minmax(0, 1.7fr) 32px;
   flex: none; align-items: center; gap: 8px; min-height: 34px; min-width: 0; padding: 6px 10px;
   border-bottom: 1px solid var(--line); font-size: var(--font-label); font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
 }
 .monitor-process-row > :nth-child(4), .monitor-process-row > :nth-child(5) { text-align: end; }
 .monitor-process-ports, .monitor-process-port-heading { padding-inline-start: 8px; }
 .monitor-process-ports:empty::before { content: '—'; color: var(--muted); }
+.monitor-process-action-heading { overflow: hidden; text-overflow: clip; font-size: 0; }
+.monitor-process-details { justify-self: center; }
+.process-details { min-width: min(520px, 80vw); }
+.process-details-title { font-weight: 600; overflow-wrap: anywhere; }
+.process-details-error:empty, .process-details-outcome:empty { display: none; }
+.process-details-facts { display: flex; flex-direction: column; gap: 6px; }
+.process-details-fact { display: grid !important; grid-template-columns: minmax(96px, 30%) minmax(0, 1fr); gap: 8px; overflow-wrap: anywhere; }
+.process-details-command { max-height: 8em; overflow: auto; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; font: var(--font-code)/1.6 'Cascadia Code', Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.process-details-tools { display: flex; flex-wrap: wrap; gap: 8px; }
 .monitor-process-header { overflow: hidden; scrollbar-gutter: stable; background: var(--raised); color: var(--muted); font-size: var(--font-small); }
 @container monitor-processes (max-width: 510px) {
   .monitor-process-row { grid-template-columns: var(--process-columns); gap: 3px 8px; }
-  .monitor-process-port-heading, .monitor-process-ports:empty { display: none; }
-  .monitor-process-ports { grid-column: 2 / -1; padding-inline-start: 0; color: var(--muted); font-size: var(--font-small); }
+  .monitor-process-port-heading, .monitor-process-action-heading, .monitor-process-ports:empty { display: none; }
+  .monitor-process-ports { grid-column: 2 / -1; grid-row: 2; padding-inline-start: 0; color: var(--muted); font-size: var(--font-small); }
+  .monitor-process-details { grid-column: 1; grid-row: 2; justify-self: start; }
 }
 .monitor-services .service-row { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1.15fr); }
 .monitor-services .service-state { overflow-wrap: anywhere; }
@@ -2937,6 +2947,9 @@ html[data-files-downloading] .files-download-drop {
 .browser-error { white-space: pre-wrap; overflow-wrap: anywhere; }
 .browser-error-panel .choice-list { justify-content: center; }
 .browser-diagnostic:empty { display: none; }
+.browser-certificate { display: flex; flex-direction: column; align-items: stretch; gap: 8px; width: 100%; text-align: start; }
+.browser-certificate-facts { padding: 8px 10px; border: 1px solid var(--line); border-radius: 5px; font: var(--font-code)/1.6 'Cascadia Code', Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.browser-certificate > .row, .browser-certificate > div:last-child { justify-content: center; }
 .browser-resource-warning { flex: none; display: flex; flex-direction: column; padding: 4px 10px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .browser-resource-warning-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
 .browser-download-bar { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 3px 8px 3px 10px; border-bottom: 1px solid var(--line); background: var(--surface); font-size: var(--font-label); }

@@ -37,8 +37,8 @@ pub use maintenance::{
 };
 pub use model::*;
 pub use observability::{
-    disks, gpu, host_capabilities, metric_history, metrics, network, processes, resource_ports,
-    system_logs,
+    disks, gpu, host_capabilities, metric_history, metrics, network, process_actions, processes,
+    resource_ports, system_logs,
 };
 pub use software::{
     caddy, caddy_config, compose_apps, container_app, docker, docker_daemon, docker_pull,
