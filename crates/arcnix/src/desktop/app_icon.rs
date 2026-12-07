@@ -362,29 +362,33 @@ impl NativeLifecycle for DesktopWindow {
         use windows::core::PCWSTR;
 
         // LR_SHARED gives the module ownership of these resource-backed handles.
-        unsafe {
-            let instance = GetModuleHandleW(None)
-                .map_err(|error| glory::wry::shell::ShellError(error.to_string()))?;
-            for (kind, width, height) in [
-                (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
-                (ICON_BIG, SM_CXICON, SM_CYICON),
-            ] {
-                let icon = LoadImageW(
-                    Some(HINSTANCE(instance.0)),
-                    PCWSTR(std::ptr::without_provenance(1)),
-                    IMAGE_ICON,
-                    GetSystemMetrics(width),
-                    GetSystemMetrics(height),
-                    LR_SHARED,
-                )
-                .map_err(|error| glory::wry::shell::ShellError(error.to_string()))?;
-                SendMessageW(
-                    HWND(window.hwnd() as *mut _),
-                    WM_SETICON,
-                    Some(WPARAM(kind as usize)),
-                    Some(LPARAM(icon.0 as isize)),
-                );
+        let icon_result = (|| -> windows::core::Result<()> {
+            unsafe {
+                let instance = GetModuleHandleW(None)?;
+                for (kind, width, height) in [
+                    (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
+                    (ICON_BIG, SM_CXICON, SM_CYICON),
+                ] {
+                    let icon = LoadImageW(
+                        Some(HINSTANCE(instance.0)),
+                        PCWSTR(std::ptr::without_provenance(1)),
+                        IMAGE_ICON,
+                        GetSystemMetrics(width),
+                        GetSystemMetrics(height),
+                        LR_SHARED,
+                    )?;
+                    SendMessageW(
+                        HWND(window.hwnd() as *mut _),
+                        WM_SETICON,
+                        Some(WPARAM(kind as usize)),
+                        Some(LPARAM(icon.0 as isize)),
+                    );
+                }
+                Ok(())
             }
+        })();
+        if let Err(error) = icon_result {
+            self.ui.log(format!("Windows window icon setup: {error}"));
         }
         Ok(())
     }
