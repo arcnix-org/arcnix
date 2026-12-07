@@ -743,7 +743,8 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
 
 /// Offers the crash reports from earlier runs until the user opens the
 /// report or dismisses the notice; either marks them as seen and hides it.
-/// A report that fails to open stays offered.
+/// A report that fails to open stays offered, and one that is gone gives way
+/// to the newest that remains.
 fn crash_notice(ui: Ui) -> impl Widget {
     let state = ui.state;
     let acknowledge = {
@@ -759,6 +760,7 @@ fn crash_notice(ui: Ui) -> impl Widget {
         }
     };
     let dismiss = acknowledge.clone();
+    let refresh = ui.clone();
     row().class("notice crash-report").fill((
         text().class("notice-text").content(i18n::bind(
             "Arcnix 上次运行时发生内部错误，错误报告已保存在本机。报告可能包含服务器地址和文件路径，分享前请先查看。",
@@ -771,8 +773,13 @@ fn crash_notice(ui: Ui) -> impl Widget {
             match client_logs::open_existing(&path) {
                 Ok(true) => acknowledge(),
                 Ok(false) => {
-                    acknowledge();
-                    state.revise(|s| s.notice = "错误报告已不存在。".into());
+                    // Offer the newest report still there, if any; the
+                    // missing one was neither opened nor dismissed.
+                    let next = crash_reports::pending(refresh.store.path());
+                    state.revise(|s| {
+                        s.settings.crash_report = next;
+                        s.notice = "错误报告已不存在。".into();
+                    });
                 }
                 Err(e) => state.revise(|s| s.notice = format!("无法打开错误报告：{e:#}")),
             }

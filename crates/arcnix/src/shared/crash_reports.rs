@@ -13,6 +13,7 @@ const PREFIX: &str = "crash-";
 const SUFFIX: &str = ".txt";
 /// An empty `<report>.seen` file marks a report the user opened or dismissed.
 const SEEN_SUFFIX: &str = ".seen";
+/// `.<report>.tmp` holds a report until it is completely written.
 const TEMPORARY_SUFFIX: &str = ".tmp";
 /// Temporary files older than this are left by a write that never finished.
 const TEMPORARY_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -20,8 +21,15 @@ const TEMPORARY_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 const RETAINED: usize = 10;
 /// Reports not yet acknowledged are kept up to this many.
 const UNSEEN_LIMIT: usize = 50;
-/// Reports written by one run, so a panic that repeats can't fill the disk.
+/// Reports from other threads written by one run, so a panic that repeats
+/// can't fill the disk. A panic on the main thread is always recorded.
 const PER_RUN: u32 = 5;
+/// What Rust reports when a panic reaches code that can't unwind, such as a
+/// native callback, just before aborting. The earlier report has the cause.
+const FOLLOW_UPS: [&str; 2] = [
+    "panic in a function that cannot unwind",
+    "panic in a destructor during cleanup",
+];
 
 /// The reports to offer at this start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,23 +47,45 @@ pub(crate) fn directory(config_path: &Path) -> PathBuf {
         .join(DIRECTORY)
 }
 
+/// The folder itself, not a link or junction to somewhere else.
+fn owned_directory(directory: &Path) -> bool {
+    fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Sets this run's report names apart from every other run's, including runs
+/// on other computers that share a portable configuration.
+fn run_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // RandomState is seeded randomly for each process.
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    format!("{:016x}", hasher.finish())
+}
+
 /// Record every panic, then run the previous hook, which prints to standard
 /// error as before. Reports are written whatever the log settings: they stay
-/// on this computer, readable only by this account, and are only shared by
-/// the user.
+/// on this computer and are only shared by the user.
 pub(crate) fn install(config_path: &Path) {
-    static WRITTEN: AtomicU32 = AtomicU32::new(0);
+    static PANICS: AtomicU32 = AtomicU32::new(0);
     let directory = directory(config_path);
+    let run = run_id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let sequence = WRITTEN.fetch_add(1, Ordering::Relaxed);
-        if sequence < PER_RUN {
-            let _ = write(
-                &directory,
-                &report(info),
-                time::OffsetDateTime::now_utc(),
-                sequence,
-            );
+        let sequence = PANICS.fetch_add(1, Ordering::Relaxed);
+        let main = std::thread::current().name() == Some("main");
+        let follow_up = sequence > 0
+            && info
+                .payload_as_str()
+                .is_some_and(|m| FOLLOW_UPS.contains(&m));
+        if !follow_up && (main || sequence < PER_RUN) {
+            let now = time::OffsetDateTime::now_utc();
+            let _ = write(&directory, &report(info), now, &run, sequence);
         }
         previous(info);
     }));
@@ -98,7 +128,12 @@ fn create_directory(directory: &Path) -> std::io::Result<()> {
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(directory)
+    builder.create(directory)?;
+    if owned_directory(directory) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("The crash report folder is a link"))
+    }
 }
 
 /// A new file only this account can read on Unix. `create_new` also refuses
@@ -113,36 +148,21 @@ fn create_private(path: &Path) -> std::io::Result<fs::File> {
     options.open(path)
 }
 
-/// `.<report>-<process>-<n>.tmp`: where a report is written before its rename.
-fn temporary_name(report: &str, process: u32, sequence: u32) -> String {
-    format!(".{report}-{process}-{sequence}{TEMPORARY_SUFFIX}")
+fn temporary_name(report: &str) -> String {
+    format!(".{report}{TEMPORARY_SUFFIX}")
 }
 
 fn is_temporary_name(name: &str) -> bool {
-    let Some(stem) = name
-        .strip_prefix('.')
+    name.strip_prefix('.')
         .and_then(|name| name.strip_suffix(TEMPORARY_SUFFIX))
-    else {
-        return false;
-    };
-    let mut parts = stem.rsplitn(3, '-');
-    let (Some(sequence), Some(process), Some(report)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    digits(sequence, 1, 10) && digits(process, 1, 10) && is_report_name(report)
+        .is_some_and(is_report_name)
 }
 
 /// Write the report to a temporary file, then rename it, so a report name
 /// only ever holds a complete report.
 fn publish(directory: &Path, name: &str, contents: &str) -> std::io::Result<PathBuf> {
-    static TEMPORARY: AtomicU32 = AtomicU32::new(0);
     let path = directory.join(name);
-    let temporary = directory.join(temporary_name(
-        name,
-        std::process::id(),
-        TEMPORARY.fetch_add(1, Ordering::Relaxed),
-    ));
+    let temporary = directory.join(temporary_name(name));
     let written = create_private(&temporary).and_then(|mut file| {
         file.write_all(contents.as_bytes())?;
         file.sync_all()
@@ -158,27 +178,24 @@ fn write(
     directory: &Path,
     report: &str,
     now: time::OffsetDateTime,
+    run: &str,
     sequence: u32,
 ) -> std::io::Result<PathBuf> {
     create_directory(directory)?;
     let name = format!(
-        "{PREFIX}{:04}{:02}{:02}-{:02}{:02}{:02}-{}-{sequence}{SUFFIX}",
+        "{PREFIX}{:04}{:02}{:02}-{:02}{:02}{:02}-{run}-{sequence}{SUFFIX}",
         now.year(),
         u8::from(now.month()),
         now.day(),
         now.hour(),
         now.minute(),
         now.second(),
-        std::process::id(),
     );
     publish(directory, &name, report)
 }
 
-fn digits(part: &str, min: usize, max: usize) -> bool {
-    (min..=max).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Only names this module writes: crash-YYYYMMDD-HHMMSS-<process>-<n>.txt.
+/// Only names this module writes: crash-YYYYMMDD-HHMMSS-<run>-<n>.txt, where
+/// <run> is 16 lowercase hexadecimal digits.
 fn is_report_name(name: &str) -> bool {
     let Some(stem) = name
         .strip_prefix(PREFIX)
@@ -186,16 +203,25 @@ fn is_report_name(name: &str) -> bool {
     else {
         return false;
     };
+    let digits = |part: &str, min: usize, max: usize| {
+        (min..=max).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    let run = |part: &str| {
+        part.len() == 16 && part.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
     matches!(
         stem.split('-').collect::<Vec<_>>().as_slice(),
-        [date, time, process, sequence]
-            if digits(date, 8, 8) && digits(time, 6, 6) && digits(process, 1, 10) && digits(sequence, 1, 10)
+        [date, time, id, sequence]
+            if digits(date, 8, 8) && digits(time, 6, 6) && run(id) && digits(sequence, 1, 10)
     )
 }
 
 /// The regular files in the folder, by name. A link is not followed or
 /// counted: the entry's own type is used.
 fn files(directory: &Path) -> Vec<(String, fs::DirEntry)> {
+    if !owned_directory(directory) {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
     };
@@ -208,6 +234,14 @@ fn files(directory: &Path) -> Vec<(String, fs::DirEntry)> {
 
 fn seen_name(report: &str) -> String {
     format!("{report}{SEEN_SUFFIX}")
+}
+
+/// Remove a file; a file already gone counts as removed.
+fn remove(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// The reports not yet acknowledged, with the newest to open. Also removes
@@ -232,7 +266,7 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
             && is_report_name(report)
             && !names.contains(report)
         {
-            let _ = fs::remove_file(entry.path());
+            remove(&entry.path());
         } else if is_temporary_name(name)
             && entry
                 .metadata()
@@ -240,7 +274,7 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
                 .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > TEMPORARY_AGE))
         {
             // A younger one may be a report another instance is writing.
-            let _ = fs::remove_file(entry.path());
+            remove(&entry.path());
         }
     }
     // The names start with the UTC time; it only picks which report to
@@ -250,8 +284,11 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
     let excess = seen.len().saturating_sub(RETAINED);
     let excess_unseen = unseen.len().saturating_sub(UNSEEN_LIMIT);
     for name in seen[..excess].iter().chain(&unseen[..excess_unseen]) {
-        let _ = fs::remove_file(directory.join(name));
-        let _ = fs::remove_file(directory.join(seen_name(name)));
+        // A report that can't be removed keeps its marker, so it isn't
+        // offered again as new.
+        if remove(&directory.join(name)) {
+            remove(&directory.join(seen_name(name)));
+        }
     }
     unseen.drain(..excess_unseen);
     let newest = unseen.last()?;
@@ -266,6 +303,9 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
 /// share the folder never overwrite each other's acknowledgements.
 pub(crate) fn acknowledge(config_path: &Path, pending: &Pending) -> std::io::Result<()> {
     let directory = directory(config_path);
+    if !owned_directory(&directory) {
+        return Err(std::io::Error::other("The crash report folder is a link"));
+    }
     let mut result = Ok(());
     for name in &pending.names {
         let marker = directory.join(seen_name(name));
@@ -292,6 +332,8 @@ pub(crate) fn acknowledge(config_path: &Path, pending: &Pending) -> std::io::Res
 mod tests {
     use super::*;
 
+    const RUN: &str = "0123456789abcdef";
+
     fn sandbox() -> std::io::Result<(PathBuf, PathBuf, PathBuf)> {
         let root = std::env::temp_dir().join(format!("arcnix-crashes-{}", arcnix_core::new_id()));
         fs::create_dir(&root)?;
@@ -306,18 +348,41 @@ mod tests {
             .expect("a valid time")
     }
 
+    fn name(path: &Path) -> &str {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+    }
+
     #[test]
-    fn report_names_are_exact() {
-        assert!(is_report_name("crash-20261207-081342-70646-0.txt"));
+    fn names_are_exact() {
+        assert!(is_report_name(
+            "crash-20261207-081342-0123456789abcdef-0.txt"
+        ));
+        assert!(is_report_name(&format!(
+            "crash-20261207-081342-{}-0.txt",
+            run_id()
+        )));
         for name in [
             "crash-kernel.txt",
-            "crash-20261207-081342-70646.txt",
-            "crash-2026127-081342-1-0.txt",
-            "crash-20261207-081342-1-0.txt.tmp",
-            "crash-20261207-081342-1-x.txt",
-            "crash-20261207-081342-1-0-1.txt",
+            "crash-20261207-081342-0123456789abcdef.txt",
+            "crash-2026127-081342-0123456789abcdef-0.txt",
+            "crash-20261207-081342-70646-0.txt",
+            "crash-20261207-081342-0123456789ABCDEF-0.txt",
+            "crash-20261207-081342-0123456789abcdef-x.txt",
+            "crash-20261207-081342-0123456789abcdef-0-1.txt",
         ] {
             assert!(!is_report_name(name), "{name}");
+        }
+        assert!(is_temporary_name(
+            ".crash-20261207-081342-0123456789abcdef-0.txt.tmp"
+        ));
+        for name in [
+            ".notes.tmp",
+            ".crash-kernel.txt.tmp",
+            "crash-20261207-081342-0123456789abcdef-0.txt.tmp",
+        ] {
+            assert!(!is_temporary_name(name), "{name}");
         }
     }
 
@@ -326,7 +391,7 @@ mod tests {
         let (root, config, directory) = sandbox()?;
         assert_eq!(pending(&config), None);
 
-        let first = write(&directory, "first", at(1), 0)?;
+        let first = write(&directory, "first", at(1), RUN, 0)?;
         assert_eq!(fs::read_to_string(&first)?, "first");
         let offered = pending(&config).expect("a new report is offered");
         assert_eq!(offered.path, first);
@@ -336,7 +401,7 @@ mod tests {
         assert_eq!(pending(&config), None);
 
         // A later report is offered even when its clock reads earlier.
-        let earlier = write(&directory, "earlier", at(0), 0)?;
+        let earlier = write(&directory, "earlier", at(0), RUN, 1)?;
         assert_eq!(pending(&config).map(|p| p.path), Some(earlier));
         fs::remove_dir_all(root)
     }
@@ -345,18 +410,18 @@ mod tests {
     fn retention_keeps_unacknowledged_reports_and_other_files() -> std::io::Result<()> {
         let (root, config, directory) = sandbox()?;
         for minute in 0..RETAINED as u8 + 3 {
-            write(&directory, "seen", at(minute), 0)?;
+            write(&directory, "seen", at(minute), RUN, 0)?;
         }
         acknowledge(&config, &pending(&config).expect("reports"))?;
-        let unseen = write(&directory, "unseen", at(0), 1)?;
+        let unseen = write(&directory, "unseen", at(0), RUN, 1)?;
         let report_count = || {
             files(&directory)
                 .iter()
                 .filter(|(name, _)| is_report_name(name))
                 .count()
         };
-        let stale = temporary_name("crash-20260101-000000-1-0.txt", 1, 0);
-        let fresh = temporary_name("crash-20260101-000000-2-0.txt", 2, 0);
+        let stale = temporary_name("crash-20260101-000000-1111111111111111-0.txt");
+        let fresh = temporary_name("crash-20260101-000000-2222222222222222-0.txt");
         for name in [&stale, &fresh] {
             fs::write(directory.join(name), "partial")?;
         }
@@ -368,15 +433,13 @@ mod tests {
             "crash-kernel.txt",
             "crash-kernel.txt.seen",
             ".notes.tmp",
-            ".crash-kernel.txt-1-0.tmp",
+            ".crash-kernel.txt.tmp",
         ];
         for name in others {
             fs::write(directory.join(name), "kept")?;
         }
-        fs::write(
-            directory.join(seen_name("crash-20260101-000000-9-0.txt")),
-            "",
-        )?;
+        let orphan = seen_name("crash-20260101-000000-9999999999999999-0.txt");
+        fs::write(directory.join(&orphan), "")?;
 
         let offered = pending(&config).expect("the new report");
         assert_eq!(offered.path, unseen);
@@ -389,6 +452,7 @@ mod tests {
         for name in others {
             assert!(directory.join(name).is_file(), "{name}");
         }
+        assert!(!directory.join(&orphan).exists());
         assert!(!directory.join(&stale).exists());
         assert!(
             directory.join(&fresh).is_file(),
@@ -397,39 +461,39 @@ mod tests {
         fs::remove_dir_all(root)
     }
 
+    #[cfg(unix)]
     #[test]
-    fn temporary_names_are_exact() {
-        assert!(is_temporary_name(&temporary_name(
-            "crash-20261207-081342-70646-0.txt",
-            70646,
-            3
-        )));
-        for name in [
-            ".notes.tmp",
-            ".crash-kernel.txt-1-0.tmp",
-            ".crash-20261207-081342-1-0.txt-1.tmp",
-        ] {
-            assert!(!is_temporary_name(name), "{name}");
+    fn a_report_that_cannot_be_removed_keeps_its_marker() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, config, directory) = sandbox()?;
+        for minute in 0..RETAINED as u8 + 1 {
+            write(&directory, "seen", at(minute), RUN, 0)?;
         }
+        acknowledge(&config, &pending(&config).expect("reports"))?;
+        let oldest = format!("crash-20260101-000000-{RUN}-0.txt");
+        // A read-only folder: nothing in it can be removed.
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o500))?;
+        let offered = pending(&config);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(offered, None, "the old report is not offered as new");
+        assert!(directory.join(&oldest).is_file());
+        assert!(directory.join(seen_name(&oldest)).is_file());
+        fs::remove_dir_all(root)
     }
 
     #[cfg(unix)]
     #[test]
-    fn reports_are_private_and_links_are_replaced() -> std::io::Result<()> {
+    fn reports_are_private_and_links_are_not_followed() -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let (root, config, directory) = sandbox()?;
-        let report = write(&directory, "private", at(0), 0)?;
+        let report = write(&directory, "private", at(0), RUN, 0)?;
         assert_eq!(fs::metadata(&report)?.permissions().mode() & 0o777, 0o600);
         assert_eq!(
             fs::metadata(&directory)?.permissions().mode() & 0o777,
             0o700
         );
 
-        let name = report
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        let marker = directory.join(seen_name(name));
+        let marker = directory.join(seen_name(name(&report)));
         let target = root.join("elsewhere");
         fs::write(&target, "untouched")?;
         std::os::unix::fs::symlink(&target, &marker)?;
@@ -439,6 +503,24 @@ mod tests {
         assert!(fs::symlink_metadata(&marker)?.is_file());
         assert_eq!(fs::metadata(&marker)?.permissions().mode() & 0o777, 0o600);
         assert_eq!(pending(&config), None);
+
+        // A crashes folder that links elsewhere is neither read nor written.
+        let outside = root.join("outside");
+        fs::create_dir(&outside)?;
+        for minute in 0..RETAINED as u8 + 2 {
+            write(&outside, "outside", at(minute), RUN, 0)?;
+        }
+        let other = root.join("other");
+        fs::create_dir(&other)?;
+        let linked_config = other.join("config.json");
+        std::os::unix::fs::symlink(&outside, directory_of(&linked_config))?;
+        assert_eq!(pending(&linked_config), None);
+        assert!(write(&directory_of(&linked_config), "x", at(0), RUN, 1).is_err());
+        assert_eq!(fs::read_dir(&outside)?.count(), RETAINED + 2);
         fs::remove_dir_all(root)
+    }
+
+    fn directory_of(config: &Path) -> PathBuf {
+        directory(config)
     }
 }
