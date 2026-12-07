@@ -40,6 +40,7 @@ pub(crate) struct Pending {
     names: Vec<String>,
 }
 
+/// Shared by every configuration in the same folder, like `logs/`.
 pub(crate) fn directory(config_path: &Path) -> PathBuf {
     config_path
         .parent()
@@ -77,16 +78,27 @@ pub(crate) fn install(config_path: &Path) {
     let run = run_id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        thread_local! {
+            /// Whether this thread's last panic was recorded.
+            static SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
         let sequence = PANICS.fetch_add(1, Ordering::Relaxed);
         let main = std::thread::current().name() == Some("main");
-        let follow_up = sequence > 0
-            && info
-                .payload_as_str()
-                .is_some_and(|m| FOLLOW_UPS.contains(&m));
-        if !follow_up && (main || sequence < PER_RUN) {
+        let follow_up = info
+            .payload_as_str()
+            .is_some_and(|message| FOLLOW_UPS.contains(&message));
+        // A follow-up precedes an abort: it is recorded when the panic that
+        // caused it was not, so the run that closed Arcnix always has one.
+        let save = if follow_up {
+            !SAVED.get()
+        } else {
+            main || sequence < PER_RUN
+        };
+        let saved = save && {
             let now = time::OffsetDateTime::now_utc();
-            let _ = write(&directory, &report(info), now, &run, sequence);
-        }
+            write(&directory, &report(info), now, &run, sequence).is_ok()
+        };
+        SAVED.set(saved || (follow_up && SAVED.get()));
         previous(info);
     }));
 }
@@ -183,18 +195,19 @@ fn write(
 ) -> std::io::Result<PathBuf> {
     create_directory(directory)?;
     let name = format!(
-        "{PREFIX}{:04}{:02}{:02}-{:02}{:02}{:02}-{run}-{sequence}{SUFFIX}",
+        "{PREFIX}{:04}{:02}{:02}-{:02}{:02}{:02}{:03}-{run}-{sequence}{SUFFIX}",
         now.year(),
         u8::from(now.month()),
         now.day(),
         now.hour(),
         now.minute(),
         now.second(),
+        now.millisecond(),
     );
     publish(directory, &name, report)
 }
 
-/// Only names this module writes: crash-YYYYMMDD-HHMMSS-<run>-<n>.txt, where
+/// Only names this module writes: crash-YYYYMMDD-HHMMSSmmm-<run>-<n>.txt, where
 /// <run> is 16 lowercase hexadecimal digits.
 fn is_report_name(name: &str) -> bool {
     let Some(stem) = name
@@ -212,7 +225,7 @@ fn is_report_name(name: &str) -> bool {
     matches!(
         stem.split('-').collect::<Vec<_>>().as_slice(),
         [date, time, id, sequence]
-            if digits(date, 8, 8) && digits(time, 6, 6) && run(id) && digits(sequence, 1, 10)
+            if digits(date, 8, 8) && digits(time, 9, 9) && run(id) && digits(sequence, 1, 10)
     )
 }
 
@@ -230,6 +243,23 @@ fn files(directory: &Path) -> Vec<(String, fs::DirEntry)> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry)))
         .collect()
+}
+
+/// Oldest first: by UTC time to the millisecond, then by the run's sequence
+/// as a number, so `10` comes after `4`.
+fn sort_key(name: &str) -> (&str, &str, u32, &str) {
+    let mut parts = name
+        .strip_prefix(PREFIX)
+        .and_then(|name| name.strip_suffix(SUFFIX))
+        .unwrap_or_default()
+        .split('-');
+    let (date, time, run) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
+    let sequence = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    (date, time, sequence, run)
 }
 
 fn seen_name(report: &str) -> String {
@@ -279,8 +309,8 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
     }
     // The names start with the UTC time; it only picks which report to
     // open, not whether one is offered.
-    seen.sort();
-    unseen.sort();
+    seen.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    unseen.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
     let excess = seen.len().saturating_sub(RETAINED);
     let excess_unseen = unseen.len().saturating_sub(UNSEEN_LIMIT);
     for name in seen[..excess].iter().chain(&unseen[..excess_unseen]) {
@@ -296,6 +326,13 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
         path: directory.join(newest),
         names: unseen,
     })
+}
+
+/// Whether the offered report can still be opened: a regular file in the
+/// crashes folder, which is still not a link or junction.
+pub(crate) fn openable(pending: &Pending) -> bool {
+    pending.path.parent().is_some_and(owned_directory)
+        && fs::symlink_metadata(&pending.path).is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Record that the user opened or dismissed the notice for these reports:
@@ -357,33 +394,58 @@ mod tests {
     #[test]
     fn names_are_exact() {
         assert!(is_report_name(
-            "crash-20261207-081342-0123456789abcdef-0.txt"
+            "crash-20261207-081342000-0123456789abcdef-0.txt"
         ));
         assert!(is_report_name(&format!(
-            "crash-20261207-081342-{}-0.txt",
+            "crash-20261207-081342000-{}-0.txt",
             run_id()
         )));
         for name in [
             "crash-kernel.txt",
-            "crash-20261207-081342-0123456789abcdef.txt",
-            "crash-2026127-081342-0123456789abcdef-0.txt",
-            "crash-20261207-081342-70646-0.txt",
-            "crash-20261207-081342-0123456789ABCDEF-0.txt",
-            "crash-20261207-081342-0123456789abcdef-x.txt",
-            "crash-20261207-081342-0123456789abcdef-0-1.txt",
+            "crash-20261207-081342000-0123456789abcdef.txt",
+            "crash-2026127-081342000-0123456789abcdef-0.txt",
+            "crash-20261207-081342000-70646-0.txt",
+            "crash-20261207-081342-0123456789abcdef-0.txt",
+            "crash-20261207-081342000-0123456789ABCDEF-0.txt",
+            "crash-20261207-081342000-0123456789abcdef-x.txt",
+            "crash-20261207-081342000-0123456789abcdef-0-1.txt",
         ] {
             assert!(!is_report_name(name), "{name}");
         }
         assert!(is_temporary_name(
-            ".crash-20261207-081342-0123456789abcdef-0.txt.tmp"
+            ".crash-20261207-081342000-0123456789abcdef-0.txt.tmp"
         ));
         for name in [
             ".notes.tmp",
             ".crash-kernel.txt.tmp",
-            "crash-20261207-081342-0123456789abcdef-0.txt.tmp",
+            "crash-20261207-081342000-0123456789abcdef-0.txt.tmp",
         ] {
             assert!(!is_temporary_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn newest_is_by_time_then_sequence() -> std::io::Result<()> {
+        let (root, config, directory) = sandbox()?;
+        for sequence in [4, 10, 9] {
+            write(&directory, "same second", at(0), RUN, sequence)?;
+        }
+        let offered = pending(&config).expect("reports");
+        assert!(name(&offered.path).ends_with("-10.txt"));
+        let later = at(0) + time::Duration::milliseconds(1);
+        let newest = write(
+            &directory,
+            "a millisecond later",
+            later,
+            "ffffffffffffffff",
+            0,
+        )?;
+        assert_eq!(pending(&config).map(|p| p.path), Some(newest.clone()));
+        assert!(openable(&pending(&config).expect("reports")));
+        fs::remove_file(&newest)?;
+        let pending = pending(&config).expect("the rest");
+        assert!(name(&pending.path).ends_with("-10.txt"));
+        fs::remove_dir_all(root)
     }
 
     #[test]
@@ -420,8 +482,8 @@ mod tests {
                 .filter(|(name, _)| is_report_name(name))
                 .count()
         };
-        let stale = temporary_name("crash-20260101-000000-1111111111111111-0.txt");
-        let fresh = temporary_name("crash-20260101-000000-2222222222222222-0.txt");
+        let stale = temporary_name("crash-20260101-000000000-1111111111111111-0.txt");
+        let fresh = temporary_name("crash-20260101-000000000-2222222222222222-0.txt");
         for name in [&stale, &fresh] {
             fs::write(directory.join(name), "partial")?;
         }
@@ -438,7 +500,7 @@ mod tests {
         for name in others {
             fs::write(directory.join(name), "kept")?;
         }
-        let orphan = seen_name("crash-20260101-000000-9999999999999999-0.txt");
+        let orphan = seen_name("crash-20260101-000000000-9999999999999999-0.txt");
         fs::write(directory.join(&orphan), "")?;
 
         let offered = pending(&config).expect("the new report");
@@ -470,9 +532,14 @@ mod tests {
             write(&directory, "seen", at(minute), RUN, 0)?;
         }
         acknowledge(&config, &pending(&config).expect("reports"))?;
-        let oldest = format!("crash-20260101-000000-{RUN}-0.txt");
-        // A read-only folder: nothing in it can be removed.
+        let oldest = format!("crash-20260101-000000000-{RUN}-0.txt");
+        // A read-only folder: nothing in it can be removed, unless this
+        // account can override permissions, as root can.
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o500))?;
+        if fs::write(directory.join("probe"), "").is_ok() {
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+            return fs::remove_dir_all(root);
+        }
         let offered = pending(&config);
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         assert_eq!(offered, None, "the old report is not offered as new");
