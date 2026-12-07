@@ -65,8 +65,9 @@
             return;
         }
         const popup = button.closest('.editor-menu-popup');
-        const input = button.closest('.app-editor').querySelector('.editor-sheet textarea:enabled');
-        button.closest('.editor-menubar').querySelector(popupSelector)?.hidePopover();
+        const editor = button.closest('.app-editor, .remote-editor-modal');
+        const input = editor?.querySelector('.editor-sheet textarea:enabled');
+        button.closest('.editor-menubar')?.querySelector(popupSelector)?.hidePopover();
         const command = [...button.classList].find(name => name.startsWith('editor-edit-'))?.slice('editor-edit-'.length);
         if (!input || !command) return;
         input.focus();
@@ -80,9 +81,12 @@
                 } catch {
                     if (input.isConnected && document.activeElement === input) {
                         const shortcut = /Mac/.test(navigator.platform) ? '⌘V' : 'Ctrl+V';
-                        input.setCustomValidity(popup.querySelector('.editor-paste-help').textContent + ' (' + shortcut + ')');
-                        input.reportValidity();
-                        input.addEventListener('input', () => input.setCustomValidity(''), {once: true});
+                        const help = popup?.querySelector('.editor-paste-help')?.textContent;
+                        if (help) {
+                            input.setCustomValidity(help + ' (' + shortcut + ')');
+                            input.reportValidity();
+                            input.addEventListener('input', () => input.setCustomValidity(''), {once: true});
+                        }
                     }
                 }
             }

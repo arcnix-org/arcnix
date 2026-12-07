@@ -218,6 +218,72 @@ enum Message {
     #[cfg(not(windows))]
     FileDrop(Vec<std::path::PathBuf>, (i32, i32)),
 }
+const IPC_TURN_BUDGET: usize = 64;
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+const BATCH_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const HOST_STALL_THRESHOLD: Duration = Duration::from_secs(1);
+
+/// Account for host-side modal loops (native file dialogs, Win32 move/resize),
+/// OS sleep/Modern Standby clock jumps, and minimized/hidden window WebView
+/// occlusion throttling before charging elapsed wall time to the WebView.
+fn update_deadline_for_host_state(
+    deadline: &mut Option<Instant>,
+    now: Instant,
+    last_turn: &mut Instant,
+    ready: bool,
+    window_throttled: bool,
+) {
+    let gap = now.saturating_duration_since(*last_turn);
+    *last_turn = now;
+    let Some(until) = deadline else {
+        return;
+    };
+    if gap >= HOST_STALL_THRESHOLD {
+        *until += gap;
+    }
+    if ready && window_throttled {
+        let resume_until = now + BATCH_ACK_TIMEOUT;
+        if *until < resume_until {
+            *until = resume_until;
+        }
+    }
+}
+
+fn drain_inbox_turn(
+    inbox: &crate::host_inbox::Receiver,
+    renderer: &crate::Renderer,
+    ready: &mut bool,
+    deadline: &mut Option<Instant>,
+) -> Result<(usize, bool), ShellError> {
+    let mut processed = 0;
+    for _ in 0..IPC_TURN_BUDGET {
+        match inbox.pop() {
+            Ok(Some(message)) => {
+                let accepted = renderer.receive(&message)?;
+                *ready |= renderer.0.borrow().transport.ready;
+                if *ready && !renderer.in_flight() {
+                    *deadline = None;
+                } else if accepted && deadline.is_some() {
+                    *deadline = Some(
+                        Instant::now()
+                            + if *ready {
+                                BATCH_ACK_TIMEOUT
+                            } else {
+                                STARTUP_TIMEOUT
+                            },
+                    );
+                }
+                processed += 1;
+            }
+            Ok(None) => break,
+            Err(_) if processed > 0 => break,
+            Err(error) => return Err(ShellError(error.to_string())),
+        }
+    }
+    let has_pending = inbox.resignal();
+    Ok((processed, has_pending))
+}
+
 pub struct Shell {
     event_loop: EventLoop<Message>,
 }
@@ -379,7 +445,8 @@ impl Shell {
         let mut result = Ok(());
         let mut ready = false;
         let mut exiting = false;
-        let mut deadline = Some(Instant::now() + Duration::from_secs(15));
+        let mut last_turn = Instant::now();
+        let mut deadline = Some(last_turn + STARTUP_TIMEOUT);
         self.event_loop.run_return(|event,target,flow| {
             if exiting {*flow=ControlFlow::Exit;return;}
             *flow=deadline.map_or(ControlFlow::Wait,ControlFlow::WaitUntil);
@@ -405,19 +472,17 @@ impl Shell {
             let turn=(||->Result<bool,ShellError>{
                 if matches!(event,Event::UserEvent(Message::Wake)) {inbox.acknowledge();}
                 if !matches!(event,Event::MainEventsCleared|Event::UserEvent(_)|Event::NewEvents(_)) {return Ok(false);}
-                if let Some(message)=inbox.pop().map_err(|error|ShellError(error.to_string()))? {
-                    app.renderer.receive(&message)?;
-                    ready |= app.renderer.0.borrow().transport.ready;
-                    if ready && !app.renderer.in_flight() {deadline=None;}
-                }
-                inbox.resignal();
-                if deadline.is_some_and(|deadline|Instant::now()>=deadline) {return Err(ShellError("Wry document/acknowledgement timed out".into()));}
+                let now = Instant::now();
+                let window_throttled = window.is_minimized() || !window.is_visible();
+                update_deadline_for_host_state(&mut deadline, now, &mut last_turn, ready, window_throttled);
+                let (_, has_pending) = drain_inbox_turn(&inbox, &app.renderer, &mut ready, &mut deadline)?;
+                if !has_pending && deadline.is_some_and(|deadline|Instant::now()>=deadline) {return Err(ShellError("Wry document/acknowledgement timed out".into()));}
                 if let Some(host)=&mut browser_host {host.poll(target);}
                 if native.as_mut().is_some_and(|host|match host.poll(&window) {Ok(quit)=>quit,Err(error)=>{result=Err(error);true}}) {return Ok(true);}
                 app.observe(&waker)?;
                 if let Some(script)=app.renderer.take_script()? {
                     webview.evaluate_script(&script).map_err(|e|ShellError(e.to_string()))?;
-                    deadline=Some(Instant::now()+Duration::from_secs(15));
+                    deadline=Some(Instant::now()+BATCH_ACK_TIMEOUT);
                 }
                 finished(&app)
             })();
@@ -434,5 +499,109 @@ impl Shell {
         drop(webview);
         drop(window);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glory_render::Render;
+
+    #[test]
+    fn host_stalls_minimized_windows_and_queued_acks_do_not_false_timeout() {
+        let start = Instant::now();
+        let mut last_turn = start;
+        let mut deadline = Some(start + BATCH_ACK_TIMEOUT);
+
+        let after_modal = start + Duration::from_secs(45);
+        update_deadline_for_host_state(&mut deadline, after_modal, &mut last_turn, true, false);
+        assert!(deadline.unwrap() > after_modal);
+
+        let while_minimized = after_modal + Duration::from_millis(500);
+        deadline = Some(while_minimized + Duration::from_secs(1));
+        update_deadline_for_host_state(&mut deadline, while_minimized, &mut last_turn, true, true);
+        assert_eq!(deadline, Some(while_minimized + BATCH_ACK_TIMEOUT));
+
+        let (sender, receiver) = crate::host_inbox::channel(|| {});
+        let runtime = glory_render::RuntimeId::new();
+        let mut ids = glory_render::NodeIds::new(runtime);
+        let root = ids.allocate();
+        let mut renderer = crate::Renderer::new(runtime);
+        renderer
+            .apply(&[
+                glory_render::Mutation::Create {
+                    id: root,
+                    node: Box::new(glory_render::Descriptor::new(glory_render::Props::View)),
+                },
+                glory_render::Mutation::Place {
+                    id: root,
+                    parent: None,
+                    before: None,
+                },
+            ])
+            .unwrap();
+        renderer
+            .listen(root, glory_render::EventKind::Scroll, true)
+            .unwrap();
+        let session = renderer.session();
+        let node = format!(
+            "{}.{}.{}",
+            root.runtime().value(),
+            root.slot(),
+            root.generation()
+        );
+        sender
+            .post(
+                serde_json::json!({"v": crate::protocol::VERSION, "session": session, "type": "ready"})
+                    .to_string(),
+            )
+            .unwrap();
+        let mut ready = false;
+        let mut ack_deadline = Some(Instant::now() + STARTUP_TIMEOUT);
+        drain_inbox_turn(&receiver, &renderer, &mut ready, &mut ack_deadline).unwrap();
+        assert!(ready && ack_deadline.is_none());
+
+        let script = renderer.take_script().unwrap().unwrap();
+        assert!(renderer.in_flight() && script.contains("__gloryWryReceive"));
+        ack_deadline = Some(Instant::now() - Duration::from_secs(1));
+        for step in 1..=70 {
+            sender
+                .post(
+                    serde_json::json!({
+                        "v": crate::protocol::VERSION,
+                        "session": session,
+                        "type": "event",
+                        "node": node,
+                        "event": {
+                            "kind": "scroll",
+                            "x": 0.0,
+                            "y": step as f64,
+                            "viewport_width": 200.0,
+                            "viewport_height": 100.0
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        }
+        sender
+            .post(
+                serde_json::json!({"v": crate::protocol::VERSION, "session": session, "type": "ack", "sequence": "1"})
+                    .to_string(),
+            )
+            .unwrap();
+
+        let (first_turn, has_pending) =
+            drain_inbox_turn(&receiver, &renderer, &mut ready, &mut ack_deadline).unwrap();
+        assert_eq!(first_turn, IPC_TURN_BUDGET);
+        assert!(has_pending);
+        assert!(ack_deadline.unwrap() > Instant::now());
+
+        let (second_turn, has_pending) =
+            drain_inbox_turn(&receiver, &renderer, &mut ready, &mut ack_deadline).unwrap();
+        assert_eq!(second_turn, 7);
+        assert!(!has_pending);
+        assert!(!renderer.in_flight());
+        assert!(ack_deadline.is_none());
     }
 }
