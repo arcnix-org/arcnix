@@ -10,7 +10,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
@@ -20,13 +22,17 @@ use arcnix_core::store::ConfigStore;
 const MAX_CRASH_REPORTS: usize = 10;
 const REPORT_PREFIX: &str = "crash-";
 const REPORT_SUFFIX: &str = ".txt";
+#[cfg(any(windows, test))]
 const SUMMARY_CHAR_LIMIT: usize = 400;
 
 struct CrashReporter {
     main_thread: ThreadId,
     directory: Mutex<PathBuf>,
+    #[cfg(windows)]
     dialog_enabled: bool,
+    #[cfg(windows)]
     dialog_shown: AtomicBool,
+    #[cfg(windows)]
     language: AtomicU8,
     sequence: AtomicU32,
 }
@@ -51,6 +57,7 @@ impl ReportKind {
 /// Install the process-wide crash reporter and panic hook before spawning threads.
 pub(crate) fn install(arguments: &[String]) {
     let initial_dir = initial_crash_directory(arguments);
+    #[cfg(windows)]
     let dialog_enabled = dialog_enabled_for(
         arguments,
         std::env::var("ARCNIX_FORCE_CRASH_DIALOG").ok().as_deref(),
@@ -63,8 +70,11 @@ pub(crate) fn install(arguments: &[String]) {
     let _ = REPORTER.set(CrashReporter {
         main_thread: std::thread::current().id(),
         directory: Mutex::new(initial_dir),
+        #[cfg(windows)]
         dialog_enabled,
+        #[cfg(windows)]
         dialog_shown: AtomicBool::new(false),
+        #[cfg(windows)]
         language: AtomicU8::new(encode_language(default_language())),
         sequence: AtomicU32::new(0),
     });
@@ -87,6 +97,9 @@ pub(crate) fn set_config_path(config_path: &Path) {
 
 /// Align crash popup localization with the loaded user preference.
 pub(crate) fn set_language(language: Language) {
+    #[cfg(not(windows))]
+    let _ = language;
+    #[cfg(windows)]
     if let Some(reporter) = REPORTER.get() {
         reporter
             .language
@@ -325,6 +338,7 @@ fn fallback_crash_directory() -> PathBuf {
     std::env::temp_dir().join("arcnix-crashes")
 }
 
+#[cfg(any(windows, test))]
 fn dialog_enabled_for(
     arguments: &[String],
     force_env: Option<&str>,
@@ -379,6 +393,7 @@ fn format_error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
+#[cfg(windows)]
 fn encode_language(language: Language) -> u8 {
     match language {
         Language::English => 0,
@@ -386,7 +401,7 @@ fn encode_language(language: Language) -> u8 {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn decode_language(code: u8) -> Language {
     match code {
         1 => Language::SimplifiedChinese,
@@ -394,17 +409,15 @@ fn decode_language(code: u8) -> Language {
     }
 }
 
+#[cfg(windows)]
 fn default_language() -> Language {
-    #[cfg(windows)]
+    let mut name = [0u16; 85];
+    let len = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut name) };
+    if len > 1
+        && let Ok(locale) = String::from_utf16(&name[..len as usize - 1])
+        && locale.to_ascii_lowercase().starts_with("zh")
     {
-        let mut name = [0u16; 85];
-        let len = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut name) };
-        if len > 1
-            && let Ok(locale) = String::from_utf16(&name[..len as usize - 1])
-            && locale.to_ascii_lowercase().starts_with("zh")
-        {
-            return Language::SimplifiedChinese;
-        }
+        return Language::SimplifiedChinese;
     }
     Language::English
 }
