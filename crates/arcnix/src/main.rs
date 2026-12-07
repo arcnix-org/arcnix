@@ -2643,7 +2643,34 @@ const APP_CSS: &str = concat!(
 #[cfg(not(windows))]
 const APP_CSS: &str = include_str!("style.css");
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+#[derive(Debug)]
+struct UsageError(&'static str);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+fn main() -> std::process::ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    crash_report::install(&arguments);
+    match try_main(arguments) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            if error.downcast_ref::<UsageError>().is_some() {
+                eprintln!("{error}");
+            } else {
+                crash_report::report_fatal_error(error.as_ref());
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     {
         // WebView2 owns the native color popup. Keep its color controls but
@@ -2665,10 +2692,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         // SAFETY: This runs before this process starts any other threads.
         unsafe { std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1") };
     }
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.first().is_some_and(|arg| arg == "--apply-update") {
         if arguments.len() != 2 {
-            return Err("--apply-update requires one prepared plan".into());
+            return Err(UsageError("--apply-update requires one prepared plan").into());
         }
         update_install::apply(Path::new(&arguments[1]))?;
         return Ok(());
@@ -2684,19 +2710,20 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         match argument.as_str() {
             "--config" if config_path.is_none() => {
                 config_path = Some(PathBuf::from(
-                    args.next().ok_or("--config requires a path")?,
+                    args.next().ok_or(UsageError("--config requires a path"))?,
                 ))
             }
             "--update-health" if health_marker.is_none() => {
                 health_marker = Some(PathBuf::from(
-                    args.next().ok_or("--update-health requires a path")?,
+                    args.next()
+                        .ok_or(UsageError("--update-health requires a path"))?,
                 ))
             }
             "--help" => {
                 println!("Arcnix desktop\nUsage: arcnix [--config <path>] [--version]");
                 return Ok(());
             }
-            _ => return Err("Usage: arcnix [--config <path>] [--version]".into()),
+            _ => return Err(UsageError("Usage: arcnix [--config <path>] [--version]").into()),
         }
     }
     let store = Rc::new(if let Some(path) = config_path {
@@ -2704,6 +2731,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     } else {
         ConfigStore::migrate_default_location()?
     });
+    crash_report::set_config_path(store.path());
     if let Some(path) = &health_marker {
         let root = std::fs::canonicalize(
             store
@@ -2729,6 +2757,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         diagnostic,
         writable,
     } = store.load_for_startup();
+    crash_report::set_language(config.settings.language);
     if health_marker.is_some() && !writable {
         return Err("Updated application could not load the saved configuration".into());
     }
