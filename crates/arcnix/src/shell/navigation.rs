@@ -758,6 +758,7 @@ fn crash_notice(ui: Ui) -> impl Widget {
                 .map(|e| format!("无法记录已查看的错误报告，下次启动时会再次提示：{e:#}"));
             state.revise(|s| {
                 s.settings.crash_report = None;
+                s.settings.crash_report_error.clear();
                 if let Some(failure) = &failure {
                     s.notice = failure.clone();
                 }
@@ -770,8 +771,15 @@ fn crash_notice(ui: Ui) -> impl Widget {
     let dismiss = acknowledge.clone();
     let refresh = ui.clone();
     row().class("notice crash-report").fill((
-        text().class("notice-text").content(i18n::bind(
-            "Arcnix 上次运行时发生内部错误，错误报告已保存在本机。报告可能包含服务器地址和文件路径，分享前请先查看。",
+        col().class("notice-text").fill((
+            text().content(i18n::bind(
+                "Arcnix 上次运行时发生内部错误，错误报告已保存在本机。报告可能包含服务器地址和文件路径，分享前请先查看。",
+            )),
+            when(state.map(|s| !s.settings.crash_report_error.is_empty()), move || {
+                text()
+                    .class("crash-report-error")
+                    .content(i18n::bind(state.map(|s| s.settings.crash_report_error.clone())))
+            }),
         )),
         btn("打开错误报告", move || {
             let Some(pending) = state.with(|s| s.settings.crash_report.clone()) else {
@@ -794,11 +802,18 @@ fn crash_notice(ui: Ui) -> impl Widget {
                     // missing one was neither opened nor dismissed.
                     let next = crash_reports::pending(refresh.store.path());
                     state.revise(|s| {
+                        if next.is_some() {
+                            s.settings.crash_report_error = "错误报告已不存在，已改为提示最新的其他报告。".into();
+                        } else {
+                            s.settings.crash_report_error.clear();
+                            s.notice = "错误报告已不存在。".into();
+                        }
                         s.settings.crash_report = next;
-                        s.notice = "错误报告已不存在。".into();
                     });
                 }
-                Err(e) => state.revise(|s| s.notice = format!("无法打开错误报告：{e:#}")),
+                Err(e) => state.revise(|s| {
+                    s.settings.crash_report_error = format!("无法打开错误报告：{e:#}");
+                }),
             }
         }),
         close_action("忽略提示").on_press(dismiss),

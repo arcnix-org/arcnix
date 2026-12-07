@@ -330,8 +330,8 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
 
 /// Whether the offered report can still be opened: a regular file in the
 /// crashes folder, which is still not a link or junction. A report that is
-/// gone gives `false`; any other failure, such as a denied access, is an
-/// error, so the report stays offered.
+/// gone gives `false`; any other failure, such as a report this account
+/// can't read, is an error, so the report stays offered.
 pub(crate) fn openable(pending: &Pending) -> std::io::Result<bool> {
     let regular = |path: &Path, directory: bool| match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(if directory {
@@ -345,7 +345,15 @@ pub(crate) fn openable(pending: &Pending) -> std::io::Result<bool> {
     let Some(directory) = pending.path.parent() else {
         return Ok(false);
     };
-    Ok(regular(directory, true)? && regular(&pending.path, false)?)
+    if !(regular(directory, true)? && regular(&pending.path, false)?) {
+        return Ok(false);
+    }
+    // Readable, so a viewer that starts can show it before it counts as seen.
+    match fs::File::open(&pending.path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Record that the user opened or dismissed the notice for these reports:
@@ -367,8 +375,10 @@ pub(crate) fn acknowledge(config_path: &Path, pending: &Pending) -> std::io::Res
                 return Ok(());
             }
             // Not a marker this module wrote, such as a link: replace the
-            // entry itself, never what it points to.
-            fs::remove_file(&marker)?;
+            // entry itself, never what it points to. `remove_dir` takes a
+            // Windows directory link or junction, or an empty directory,
+            // and never removes contents.
+            fs::remove_file(&marker).or_else(|_| fs::remove_dir(&marker))?;
             create_private(&marker).map(drop)
         });
         if let Err(error) = created {
@@ -584,6 +594,21 @@ mod tests {
         assert_eq!(fs::read_to_string(&target)?, "untouched");
         assert!(fs::symlink_metadata(&marker)?.is_file());
         assert_eq!(fs::metadata(&marker)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(pending(&config), None);
+
+        // A report this account can't read stays offered (root can read it).
+        let unreadable = write(&directory, "unreadable", at(1), RUN, 1)?;
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
+        let offered = pending(&config).expect("the unreadable report");
+        if fs::File::open(&unreadable).is_err() {
+            assert!(openable(&offered).is_err());
+        }
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600))?;
+        assert!(openable(&offered)?);
+        // An empty directory in a marker's place is replaced too.
+        fs::create_dir(directory.join(seen_name(name(&unreadable))))?;
+        acknowledge(&config, &offered)?;
+        assert!(fs::symlink_metadata(directory.join(seen_name(name(&unreadable))))?.is_file());
         assert_eq!(pending(&config), None);
 
         // A crashes folder that links elsewhere is neither read nor written.

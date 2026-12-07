@@ -218,6 +218,8 @@ pub(crate) struct SettingsState {
     pub config_diagnostic: Option<String>,
     /// Crash reports from earlier runs, offered until opened or dismissed.
     pub crash_report: Option<crate::crash_reports::Pending>,
+    /// Why the offered report didn't open, shown in its notice.
+    pub crash_report_error: String,
     pub configuration_backup: crate::configuration_backup_ui::BackupState,
     pub error: String,
     pub log_error: String,
