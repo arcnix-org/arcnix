@@ -328,11 +328,13 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
     })
 }
 
-/// Whether the offered report can still be opened: a regular file in the
-/// crashes folder, which is still not a link or junction. A report that is
-/// gone gives `false`; any other failure, such as a report this account
-/// can't read, is an error, so the report stays offered.
-pub(crate) fn openable(pending: &Pending) -> std::io::Result<bool> {
+/// The path to open the offered report by, if it can still be opened: a
+/// regular file in the crashes folder, which is still not a link or
+/// junction, whose contents can be read. The path is resolved by the file
+/// system, so a viewer that cleans up `..` by itself opens this same file.
+/// A report that is gone gives `None`; any other failure, such as a report
+/// this account can't read, is an error, so the report stays offered.
+pub(crate) fn openable(pending: &Pending) -> std::io::Result<Option<PathBuf>> {
     let regular = |path: &Path, directory: bool| match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(if directory {
             metadata.is_dir()
@@ -343,15 +345,21 @@ pub(crate) fn openable(pending: &Pending) -> std::io::Result<bool> {
         Err(error) => Err(error),
     };
     let Some(directory) = pending.path.parent() else {
-        return Ok(false);
+        return Ok(None);
     };
     if !(regular(directory, true)? && regular(&pending.path, false)?) {
-        return Ok(false);
+        return Ok(None);
     }
-    // Readable, so a viewer that starts can show it before it counts as seen.
-    match fs::File::open(&pending.path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+    // Readable, so a viewer that starts can show it before it counts as
+    // seen. Reading, not only opening: a synced file may fetch its contents
+    // on the first read, and that can fail.
+    let read = fs::File::open(&pending.path).and_then(|mut file| {
+        let mut start = [0; 4096];
+        std::io::Read::read(&mut file, &mut start)
+    });
+    match read.and_then(|_| fs::canonicalize(&pending.path)) {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -464,10 +472,13 @@ mod tests {
             0,
         )?;
         assert_eq!(pending(&config).map(|p| p.path), Some(newest.clone()));
-        assert!(openable(&pending(&config).expect("reports"))?);
+        assert_eq!(
+            openable(&pending(&config).expect("reports"))?,
+            Some(fs::canonicalize(&newest)?)
+        );
         let offered = pending(&config).expect("reports");
         fs::remove_file(&newest)?;
-        assert!(!openable(&offered)?);
+        assert_eq!(openable(&offered)?, None);
         let pending = pending(&config).expect("the rest");
         assert!(name(&pending.path).ends_with("-10.txt"));
         fs::remove_dir_all(root)
@@ -604,7 +615,7 @@ mod tests {
             assert!(openable(&offered).is_err());
         }
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600))?;
-        assert!(openable(&offered)?);
+        assert!(openable(&offered)?.is_some());
         // An empty directory in a marker's place is replaced too.
         fs::create_dir(directory.join(seen_name(name(&unreadable))))?;
         acknowledge(&config, &offered)?;

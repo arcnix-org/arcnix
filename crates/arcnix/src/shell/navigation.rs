@@ -788,12 +788,9 @@ fn crash_notice(ui: Ui) -> impl Widget {
             // Checked again: the folder could have been replaced by a link.
             let opened = crash_reports::openable(&pending)
                 .map_err(anyhow::Error::from)
-                .and_then(|openable| {
-                    if openable {
-                        client_logs::open_existing(&pending.path)
-                    } else {
-                        Ok(false)
-                    }
+                .and_then(|path| match path {
+                    Some(path) => client_logs::open_existing(&path),
+                    None => Ok(false),
                 });
             match opened {
                 Ok(true) => acknowledge(),
