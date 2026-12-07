@@ -4433,3 +4433,6 @@ Nice 值	Nice
 仍然继续	Continue anyway
 只有在信任此服务器且指纹与预期一致时才继续。阿牛桌面会在关闭前允许此站点使用这张证书；证书不同时会再次询问。	Continue only if you trust this server and the fingerprint is the one you expect. Arcnix allows this certificate for this site until it closes; a different certificate asks again.
 调查会向你选择的 AI 服务商发送所显示的服务器结果，包括最近的日志。	Investigate sends the displayed server results, including recent logs, to your selected AI provider.
+Arcnix 上次运行时发生内部错误，错误报告已保存在本机。报告可能包含服务器地址和文件路径，分享前请先查看。	Arcnix hit an internal error the last time it ran and saved an error report on this computer. The report may include server addresses and file paths, so review it before sharing.
+打开错误报告	Open error report
+无法打开错误报告：{e:#}	Could not open the error report: {e:#}

@@ -623,6 +623,24 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                             ))
                         },
                     ),
+                    when(state.map(|s| s.settings.crash_report.is_some()), move || {
+                        row().class("notice crash-report").fill((
+                            text().class("notice-text").content(i18n::bind(
+                                "Arcnix 上次运行时发生内部错误，错误报告已保存在本机。报告可能包含服务器地址和文件路径，分享前请先查看。",
+                            )),
+                            btn("打开错误报告", move || {
+                                let Some(path) = state.with(|s| s.settings.crash_report.clone())
+                                else {
+                                    return;
+                                };
+                                if let Err(e) = client_logs::open_existing(&path) {
+                                    state.revise(|s| s.notice = format!("无法打开错误报告：{e:#}"));
+                                }
+                            }),
+                            close_action("忽略提示")
+                                .on_press(move || state.revise(|s| s.settings.crash_report = None)),
+                        ))
+                    }),
                     row()
                         .class(state.map(|s| {
                             if s.notice.is_empty() {
