@@ -753,10 +753,18 @@ fn crash_notice(ui: Ui) -> impl Widget {
             let Some(pending) = state.with(|s| s.settings.crash_report.clone()) else {
                 return;
             };
-            if let Err(e) = crash_reports::acknowledge(ui.store.path(), &pending) {
-                ui.log(format!("无法记录已查看的错误报告：{e:#}"));
+            let failure = crash_reports::acknowledge(ui.store.path(), &pending)
+                .err()
+                .map(|e| format!("无法记录已查看的错误报告，下次启动时会再次提示：{e:#}"));
+            state.revise(|s| {
+                s.settings.crash_report = None;
+                if let Some(failure) = &failure {
+                    s.notice = failure.clone();
+                }
+            });
+            if let Some(failure) = failure {
+                ui.log(failure);
             }
-            state.revise(|s| s.settings.crash_report = None);
         }
     };
     let dismiss = acknowledge.clone();
@@ -770,11 +778,15 @@ fn crash_notice(ui: Ui) -> impl Widget {
                 return;
             };
             // Checked again: the folder could have been replaced by a link.
-            let opened = if crash_reports::openable(&pending) {
-                client_logs::open_existing(&pending.path)
-            } else {
-                Ok(false)
-            };
+            let opened = crash_reports::openable(&pending)
+                .map_err(anyhow::Error::from)
+                .and_then(|openable| {
+                    if openable {
+                        client_logs::open_existing(&pending.path)
+                    } else {
+                        Ok(false)
+                    }
+                });
             match opened {
                 Ok(true) => acknowledge(),
                 Ok(false) => {

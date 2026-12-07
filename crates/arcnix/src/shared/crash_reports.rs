@@ -329,10 +329,23 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
 }
 
 /// Whether the offered report can still be opened: a regular file in the
-/// crashes folder, which is still not a link or junction.
-pub(crate) fn openable(pending: &Pending) -> bool {
-    pending.path.parent().is_some_and(owned_directory)
-        && fs::symlink_metadata(&pending.path).is_ok_and(|metadata| metadata.is_file())
+/// crashes folder, which is still not a link or junction. A report that is
+/// gone gives `false`; any other failure, such as a denied access, is an
+/// error, so the report stays offered.
+pub(crate) fn openable(pending: &Pending) -> std::io::Result<bool> {
+    let regular = |path: &Path, directory: bool| match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(if directory {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    let Some(directory) = pending.path.parent() else {
+        return Ok(false);
+    };
+    Ok(regular(directory, true)? && regular(&pending.path, false)?)
 }
 
 /// Record that the user opened or dismissed the notice for these reports:
@@ -441,8 +454,10 @@ mod tests {
             0,
         )?;
         assert_eq!(pending(&config).map(|p| p.path), Some(newest.clone()));
-        assert!(openable(&pending(&config).expect("reports")));
+        assert!(openable(&pending(&config).expect("reports"))?);
+        let offered = pending(&config).expect("reports");
         fs::remove_file(&newest)?;
+        assert!(!openable(&offered)?);
         let pending = pending(&config).expect("the rest");
         assert!(name(&pending.path).ends_with("-10.txt"));
         fs::remove_dir_all(root)

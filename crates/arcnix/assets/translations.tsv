@@ -4437,4 +4437,4 @@ Arcnix 上次运行时发生内部错误，错误报告已保存在本机。报�
 打开错误报告	Open error report
 无法打开错误报告：{e:#}	Could not open the error report: {e:#}
 错误报告已不存在。	The error report no longer exists.
-无法记录已查看的错误报告：{e:#}	Could not record that the error reports were seen: {e:#}
+无法记录已查看的错误报告，下次启动时会再次提示：{e:#}	Could not record that the error reports were seen, so they will be offered again at the next start: {e:#}
