@@ -741,22 +741,21 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
         ))
 }
 
-/// Offers the crash reports from earlier runs until the user opens or
-/// dismisses the notice; only then are they marked as seen.
+/// Offers the crash reports from earlier runs until the user opens the
+/// report or dismisses the notice; either marks them as seen and hides it.
+/// A report that fails to open stays offered.
 fn crash_notice(ui: Ui) -> impl Widget {
     let state = ui.state;
     let acknowledge = {
         let ui = ui.clone();
-        move |close: bool| {
+        move || {
             let Some(pending) = state.with(|s| s.settings.crash_report.clone()) else {
                 return;
             };
             if let Err(e) = crash_reports::acknowledge(ui.store.path(), &pending) {
                 ui.log(format!("无法记录已查看的错误报告：{e:#}"));
             }
-            if close {
-                state.revise(|s| s.settings.crash_report = None);
-            }
+            state.revise(|s| s.settings.crash_report = None);
         }
     };
     let dismiss = acknowledge.clone();
@@ -770,14 +769,14 @@ fn crash_notice(ui: Ui) -> impl Widget {
                 return;
             };
             match client_logs::open_existing(&path) {
-                Ok(true) => acknowledge(false),
+                Ok(true) => acknowledge(),
                 Ok(false) => {
-                    acknowledge(true);
+                    acknowledge();
                     state.revise(|s| s.notice = "错误报告已不存在。".into());
                 }
                 Err(e) => state.revise(|s| s.notice = format!("无法打开错误报告：{e:#}")),
             }
         }),
-        close_action("忽略提示").on_press(move || dismiss(true)),
+        close_action("忽略提示").on_press(dismiss),
     ))
 }
