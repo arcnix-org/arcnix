@@ -330,8 +330,12 @@ pub(crate) fn pending(config_path: &Path) -> Option<Pending> {
 
 /// The path to open the offered report by, if it can still be opened: a
 /// regular file in the crashes folder, which is still not a link or
-/// junction, whose contents can be read. The path is resolved by the file
-/// system, so a viewer that cleans up `..` by itself opens this same file.
+/// junction, whose contents can be read. On Unix the path is resolved by the
+/// file system, where `link/..` leads through the link, so a viewer that
+/// removes `..` by itself, as GIO does, opens this same file. Windows
+/// resolves `..` by the text alone, for this check and for the shell alike,
+/// and the path is kept as it is: a resolved `\\?\` path can be refused by
+/// the shell or the viewer.
 /// A report that is gone gives `None`; any other failure, such as a report
 /// this account can't read, is an error, so the report stays offered.
 pub(crate) fn openable(pending: &Pending) -> std::io::Result<Option<PathBuf>> {
@@ -350,14 +354,16 @@ pub(crate) fn openable(pending: &Pending) -> std::io::Result<Option<PathBuf>> {
     if !(regular(directory, true)? && regular(&pending.path, false)?) {
         return Ok(None);
     }
-    // Readable, so a viewer that starts can show it before it counts as
-    // seen. Reading, not only opening: a synced file may fetch its contents
-    // on the first read, and that can fail.
-    let read = fs::File::open(&pending.path).and_then(|mut file| {
-        let mut start = [0; 4096];
-        std::io::Read::read(&mut file, &mut start)
-    });
-    match read.and_then(|_| fs::canonicalize(&pending.path)) {
+    // Readable to the end, so a viewer that starts can show it before it
+    // counts as seen. Reading, not only opening: a synced file may fetch its
+    // contents as they are read, and that can fail.
+    let read = fs::File::open(&pending.path)
+        .and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()));
+    #[cfg(unix)]
+    let resolved = read.and_then(|_| fs::canonicalize(&pending.path));
+    #[cfg(not(unix))]
+    let resolved = read.map(|_| pending.path.clone());
+    match resolved {
         Ok(path) => Ok(Some(path)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -472,9 +478,13 @@ mod tests {
             0,
         )?;
         assert_eq!(pending(&config).map(|p| p.path), Some(newest.clone()));
+        #[cfg(unix)]
+        let expected = fs::canonicalize(&newest)?;
+        #[cfg(not(unix))]
+        let expected = newest.clone();
         assert_eq!(
             openable(&pending(&config).expect("reports"))?,
-            Some(fs::canonicalize(&newest)?)
+            Some(expected)
         );
         let offered = pending(&config).expect("reports");
         fs::remove_file(&newest)?;
