@@ -2746,7 +2746,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     i18n::init(scope, config.settings.language);
     let mut initial = State::new(config, local_display(&path), String::new());
     initial.settings.config_diagnostic = diagnostic;
-    initial.settings.crash_report = crash_reports::take_unseen(store.path());
+    initial.settings.crash_report = crash_reports::pending(store.path());
     let state = scope.cage(initial);
     i18n::desktop::init(scope, state);
     let (batch_events, batch_rx) = async_channel::bounded(128);

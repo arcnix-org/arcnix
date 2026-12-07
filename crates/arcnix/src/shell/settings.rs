@@ -216,8 +216,8 @@ pub(crate) fn restore_desktop_defaults(
 #[derive(Clone, Default)]
 pub(crate) struct SettingsState {
     pub config_diagnostic: Option<String>,
-    /// A crash report from an earlier run, offered once after starting.
-    pub crash_report: Option<std::path::PathBuf>,
+    /// Crash reports from earlier runs, offered until opened or dismissed.
+    pub crash_report: Option<crate::crash_reports::Pending>,
     pub configuration_backup: crate::configuration_backup_ui::BackupState,
     pub error: String,
     pub log_error: String,

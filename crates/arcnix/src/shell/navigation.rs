@@ -623,23 +623,9 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                             ))
                         },
                     ),
-                    when(state.map(|s| s.settings.crash_report.is_some()), move || {
-                        row().class("notice crash-report").fill((
-                            text().class("notice-text").content(i18n::bind(
-                                "Arcnix 上次运行时发生内部错误，错误报告已保存在本机。报告可能包含服务器地址和文件路径，分享前请先查看。",
-                            )),
-                            btn("打开错误报告", move || {
-                                let Some(path) = state.with(|s| s.settings.crash_report.clone())
-                                else {
-                                    return;
-                                };
-                                if let Err(e) = client_logs::open_existing(&path) {
-                                    state.revise(|s| s.notice = format!("无法打开错误报告：{e:#}"));
-                                }
-                            }),
-                            close_action("忽略提示")
-                                .on_press(move || state.revise(|s| s.settings.crash_report = None)),
-                        ))
+                    when(state.map(|s| s.settings.crash_report.is_some()), {
+                        let ui = ui.clone();
+                        move || crash_notice(ui.clone())
                     }),
                     row()
                         .class(state.map(|s| {
@@ -753,4 +739,45 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                 transfer_progress,
             )),
         ))
+}
+
+/// Offers the crash reports from earlier runs until the user opens or
+/// dismisses the notice; only then are they marked as seen.
+fn crash_notice(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let acknowledge = {
+        let ui = ui.clone();
+        move |close: bool| {
+            let Some(pending) = state.with(|s| s.settings.crash_report.clone()) else {
+                return;
+            };
+            if let Err(e) = crash_reports::acknowledge(ui.store.path(), &pending) {
+                ui.log(format!("无法记录已查看的错误报告：{e:#}"));
+            }
+            if close {
+                state.revise(|s| s.settings.crash_report = None);
+            }
+        }
+    };
+    let dismiss = acknowledge.clone();
+    row().class("notice crash-report").fill((
+        text().class("notice-text").content(i18n::bind(
+            "Arcnix 上次运行时发生内部错误，错误报告已保存在本机。报告可能包含服务器地址和文件路径，分享前请先查看。",
+        )),
+        btn("打开错误报告", move || {
+            let Some(path) = state.with(|s| s.settings.crash_report.as_ref().map(|p| p.path.clone()))
+            else {
+                return;
+            };
+            match client_logs::open_existing(&path) {
+                Ok(true) => acknowledge(false),
+                Ok(false) => {
+                    acknowledge(true);
+                    state.revise(|s| s.notice = "错误报告已不存在。".into());
+                }
+                Err(e) => state.revise(|s| s.notice = format!("无法打开错误报告：{e:#}")),
+            }
+        }),
+        close_action("忽略提示").on_press(move || dismiss(true)),
+    ))
 }

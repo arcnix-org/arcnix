@@ -4436,3 +4436,5 @@ Nice 值	Nice
 Arcnix 上次运行时发生内部错误，错误报告已保存在本机。报告可能包含服务器地址和文件路径，分享前请先查看。	Arcnix hit an internal error the last time it ran and saved an error report on this computer. The report may include server addresses and file paths, so review it before sharing.
 打开错误报告	Open error report
 无法打开错误报告：{e:#}	Could not open the error report: {e:#}
+错误报告已不存在。	The error report no longer exists.
+无法记录已查看的错误报告：{e:#}	Could not record that the error reports were seen: {e:#}
