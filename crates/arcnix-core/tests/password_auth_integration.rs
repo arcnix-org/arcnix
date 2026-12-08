@@ -1,8 +1,10 @@
 //! Requires the loopback-only tools/sftp_fixture.py server.
-use std::{fs, net::SocketAddr};
+use std::fs;
+use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
-use arcnix_core::{AuthMethod, ServerProfile, remote::PendingConnection};
+use arcnix_core::remote::PendingConnection;
+use arcnix_core::{AuthMethod, ServerProfile};
 
 #[test]
 #[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
