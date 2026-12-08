@@ -22,6 +22,9 @@ with tempfile.TemporaryDirectory(prefix='arcnix-macos-sync-') as folder:
     # accidental invocation of GNU-only commands after the compatibility layer.
     (tools / 'uname').write_text('#!/bin/sh\nprintf "Darwin\\n"\n')
     (tools / 'uname').chmod(0o700)
+    # BSD wc pads counts with spaces, unlike GNU wc when reading from stdin.
+    (tools / 'wc').write_text('#!/bin/sh\nprintf "%8s\\n" "$(/usr/bin/wc "$@")"\n')
+    (tools / 'wc').chmod(0o700)
     for name in ('flock', 'sha256sum', 'mv', 'ln', 'dd', 'sync', 'head'):
         path = tools / name
         path.write_text(f'#!/bin/sh\necho "Unexpected external {name}" >&2\nexit 99\n')

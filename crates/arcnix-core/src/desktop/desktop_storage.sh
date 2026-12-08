@@ -55,6 +55,9 @@ emit_snapshot() {
         regular "$path" || return 1
         if [ -f "$path" ]; then
             size=$(wc -c < "$path") || return 1
+            # BSD wc pads its count; the wire format and revision hash require
+            # the same canonical decimal length as the Rust encoder.
+            size=$((size))
             [ "$size" -le "$remaining" ] || return 1
             remaining=$((remaining - size))
             printf '%s\n' "$size" || return 1
