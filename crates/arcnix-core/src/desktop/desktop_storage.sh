@@ -151,8 +151,12 @@ prepare_commit() {
 }
 
 stage_file() {
-    dd if="$stage/payload" of="$stage/$1" iflag=skip_bytes,count_bytes \
-        bs=65536 skip="$2" count="$3" status=none
+    if command -v arcnix_copy_slice >/dev/null 2>&1; then
+        arcnix_copy_slice "$stage/payload" "$stage/$1" "$2" "$3"
+    else
+        dd if="$stage/payload" of="$stage/$1" iflag=skip_bytes,count_bytes \
+            bs=65536 skip="$2" count="$3" status=none
+    fi
     sync -- "$stage/$1"
 }
 
