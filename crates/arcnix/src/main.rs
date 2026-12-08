@@ -364,6 +364,9 @@ define_state! {
         connected_servers_only: bool = false,
         editor: ServerProfile = ServerProfile::default(),
         server_editor_original: Option<ServerProfile> = None,
+        server_editor_secret: zeroize::Zeroizing<String> = Default::default(),
+        server_editor_remember: bool = ssh_credentials::SUPPORTED,
+        server_login_drafts: HashMap<String, ssh_credentials::Draft> = HashMap::new(),
         server_tags: String = String::new(),
         server_editor_tab: u8 = 0,
         host_menu: Option<String> = None,
@@ -876,6 +879,11 @@ impl Ui {
         self.state.revise(|s| show_dialog(s, dialog));
     }
     fn close_dialog(&self) {
+        self.state.revise(|s| {
+            if s.dialog == Some(Dialog::Server) {
+                s.server_editor_secret.clear();
+            }
+        });
         if self.state.with(|s| matches!(&s.dialog, Some(Dialog::DesktopTask(id)) if s.scripts.active.as_ref() == Some(id) && !s.scripts.submitted)) {
             self.stop_script_queue();
         }
@@ -1353,6 +1361,24 @@ impl Ui {
         if self.file_task_blocks_dialog() {
             return;
         }
+        let draft = self.state.revise(|s| {
+            if s.connected || s.connecting {
+                return None;
+            }
+            let profile = selected_profile(s)?.clone();
+            s.server_login_drafts
+                .remove(&profile.id)
+                .filter(|draft| draft.matches(&profile))
+        });
+        if let Some(draft) = draft {
+            self.state.revise(|s| {
+                s.secret = draft.secret.to_string();
+                s.remember_ssh_credential = draft.remember;
+                dismiss_menus(s);
+            });
+            self.connect(true, false);
+            return;
+        }
         let try_saved = self.state.with(|s| {
             ssh_credentials::SUPPORTED
                 && !s.connected
@@ -1653,6 +1679,15 @@ impl Ui {
         self.send(Action::Authenticate { login, fingerprint });
     }
     fn forget_changed_credentials(&self, replacement: &AppConfig) {
+        self.state.revise(|s| {
+            s.server_login_drafts.retain(|_, draft| {
+                replacement.servers.iter().any(|profile| {
+                    draft.matches(profile)
+                        && s.config.trusted_fingerprint(&profile.host, profile.port)
+                            == replacement.trusted_fingerprint(&profile.host, profile.port)
+                })
+            });
+        });
         if !ssh_credentials::SUPPORTED {
             return;
         }
@@ -2029,6 +2064,9 @@ fn dismiss_menus(s: &mut State) {
 }
 /// Shows `dialog` in place of any open menu. Callers check [`file_task_busy`].
 fn show_dialog(s: &mut State, dialog: Dialog) {
+    if s.dialog == Some(Dialog::Server) && dialog != Dialog::Server {
+        s.server_editor_secret.clear();
+    }
     if !matches!(dialog, Dialog::TransferProgress(_)) {
         s.suspend_transfer_progress();
     }
@@ -2056,6 +2094,8 @@ fn show_dialog(s: &mut State, dialog: Dialog) {
     }
     if dialog == Dialog::Server {
         s.server_editor_tab = 0;
+        s.server_editor_secret.clear();
+        s.server_editor_remember = ssh_credentials::SUPPORTED;
     }
     s.dialog = Some(dialog);
     s.dialog_error.clear();
@@ -2620,10 +2660,16 @@ fn app(ui: Ui) -> impl Widget {
                         text().class("hint").content(i18n::bind(
                             "确认指纹后再继续认证。可选择仅本次信任，或保存供下次连接校验。",
                         )),
+                        when(state.map(|s| s.remember_ssh_credential), || {
+                            text().class("hint").content(i18n::bind(
+                                "To remember this credential, verify the fingerprint and choose Trust and save.",
+                            ))
+                        }),
                     )),
                     (
                         btn("取消", move || reject.disconnect()),
-                        btn("仅本次信任", move || once.authenticate(false)),
+                        btn("仅本次信任", move || once.authenticate(false))
+                            .enabled(state.map(|s| !s.remember_ssh_credential)),
                         sapid::button()
                             .class("button primary")
                             .label(i18n::bind("信任并保存"))

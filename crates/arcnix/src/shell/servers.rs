@@ -717,7 +717,10 @@ fn server_rows(ui: Ui, group: Option<String>) -> impl Widget {
                                                         true,
                                                     ));
                                                 }
-                                                state.revise(|s| s.host_menu = None);
+                                                state.revise(|s| {
+                                                    s.server_login_drafts.remove(&value.get().id);
+                                                    s.host_menu = None;
+                                                });
                                             })
                                             .class("menu-item")
                                         },
@@ -755,6 +758,75 @@ fn persist(ui: &Ui, config: &AppConfig) -> anyhow::Result<()> {
         "当前配置读取失败，不能覆盖。请修复配置后重启。"
     );
     ui.store.save(config)
+}
+
+fn save_editor_credential(ui: &Ui, profile: &ServerProfile) {
+    let forget = ui.state.with(|s| {
+        (!s.server_editor_remember)
+            .then(|| ssh_credentials::Key::for_profile(&s.config, profile))
+            .flatten()
+    });
+    if let Some(key) = forget {
+        ui.send(Action::ForgetCredentials(vec![key], false));
+    }
+    let draft = ui.state.revise(|s| {
+        let secret = std::mem::take(&mut s.server_editor_secret);
+        if profile.direct_wsl().is_some() {
+            return None;
+        }
+        let remember = s.server_editor_remember && ssh_credentials::SUPPORTED;
+        if let Some(draft) = s.server_login_drafts.get_mut(&profile.id)
+            && draft.matches(profile)
+        {
+            draft.remember = remember;
+        }
+        if secret.is_empty() {
+            return None;
+        }
+        let draft = ssh_credentials::Draft {
+            profile: profile.clone(),
+            secret,
+            remember,
+        };
+        s.server_login_drafts
+            .insert(profile.id.clone(), draft.clone());
+        Some(draft)
+    });
+    if let Some(draft) = draft
+        && draft.remember
+        && let Some(key) = ui
+            .state
+            .with(|s| ssh_credentials::Key::for_profile(&s.config, profile))
+    {
+        ui.send(Action::SaveCredential(key, draft.secret));
+    }
+}
+
+fn editor_credential(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    col().class("form-stack server-auth-settings").fill((
+        col().class("field").fill((
+            text().class("field-label").content(i18n::bind(state.map(|s| {
+                if s.editor.auth == AuthMethod::Password { "密码" } else { "私钥口令（未加密可留空）" }.to_owned()
+            }))),
+            input().name(i18n::bind(state.map(|s| {
+                if s.editor.auth == AuthMethod::Password { "密码" } else { "私钥口令（未加密可留空）" }.to_owned()
+            }))).purpose(Purpose::Password)
+                .value(state.map(|s| s.server_editor_secret.to_string()))
+                .on(value_changed, move |event| {
+                    if let Event::ValueChanged { value, .. } = event {
+                        state.revise(|s| s.server_editor_secret = zeroize::Zeroizing::new(value));
+                    }
+                }),
+        )),
+        when(state.map(|_| ssh_credentials::SUPPORTED), move || {
+            sapid::checkbox().class("preference-check")
+                .label(i18n::bind("Remember on this computer"))
+                .checked(state.map(|s| s.server_editor_remember))
+                .on_checked_change(move |checked| state.revise(|s| s.server_editor_remember = checked))
+        }),
+        text().class("subtle").content(i18n::bind("Leave blank to keep the existing credential. A new value is used on the next connection. Remembered credentials use the system credential store; new hosts require saving their SSH fingerprint first.")),
+    ))
 }
 
 fn server_dialog(ui: Ui) -> impl Widget {
@@ -859,13 +931,21 @@ fn server_dialog(ui: Ui) -> impl Widget {
                             ],
                             |s| s.editor.auth.clone(),
                             |_| true,
-                            |ui, auth| ui.state.revise(|s| s.editor.auth = auth),
+                            |ui, auth| {
+                                ui.state.revise(|s| {
+                                    if s.editor.auth != auth {
+                                        s.server_editor_secret.clear();
+                                        s.editor.auth = auth;
+                                    }
+                                })
+                            },
                         ),
                     )),
                     when(state.map(|s| s.editor.auth == AuthMethod::PrivateKey), {
                         let ui = ui.clone();
                         move || file_picker::field(ui.clone())
                     }),
+                    editor_credential(ui.clone()),
                 )),
             col().class("field").fill((
                 text().class("field-label").content(i18n::bind("分组")),
@@ -913,7 +993,7 @@ fn server_dialog(ui: Ui) -> impl Widget {
                     if _state.editor.direct_wsl().is_some() {
                         return "本机直连使用发行版的默认 Linux 账号。".to_owned();
                     }
-                    "密码与私钥口令将在连接时输入。".to_owned()
+                    String::new()
                 }))),
         ));
     let body = fragment((
@@ -977,6 +1057,7 @@ fn server_dialog(ui: Ui) -> impl Widget {
                 match result {
                     Ok((config, profile, labels_only)) => {
                         save.forget_changed_credentials(&config);
+                        save_editor_credential(&save, &profile);
                         let same = save
                             .state
                             .with(|s| s.selected.as_ref() == Some(&profile.id));

@@ -134,6 +134,7 @@ pub enum Action {
         fingerprint: String,
     },
     ForgetCredentials(Vec<crate::ssh_credentials::Key>, bool),
+    SaveCredential(crate::ssh_credentials::Key, zeroize::Zeroizing<String>),
     Disconnect,
     Local(PathBuf),
     RestoreLocal(Vec<PathBuf>),
@@ -1604,6 +1605,14 @@ pub(crate) fn start_with_limiter(
                 _ => None,
             };
             let action = match action {
+                Action::SaveCredential(key, secret) => {
+                    if key.save(&secret).is_err() {
+                        send(Update::CredentialNotice(
+                            "Could not save the SSH credential to the system credential store. It will be used for the next connection in this session only.",
+                        ));
+                    }
+                    continue;
+                }
                 Action::ForgetCredentials(keys, report_success) => {
                     if saved_login
                         .as_ref()

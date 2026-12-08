@@ -2566,6 +2566,9 @@ SSH 阻止了部分网页资源	SSH blocked some page resources
 没有符合条件的容器	No matching containers
 此版本未提供 Windows 便携 ZIP 包	This release does not include the Windows portable ZIP
 在这台电脑上记住	Remember on this computer
+留空保留现有凭据；新值用于下次连接。记住的凭据存入系统凭据库；首次连接须先保存 SSH 主机指纹。	Leave blank to keep the existing credential. A new value is used on the next connection. Remembered credentials use the system credential store; new hosts require saving their SSH fingerprint first.
+若要记住凭据，请核对指纹后选择“信任并保存”。	To remember this credential, verify the fingerprint and choose Trust and save.
+无法将 SSH 凭据存入系统凭据库；仅在本次应用会话的下次连接中使用。	Could not save the SSH credential to the system credential store. It will be used for the next connection in this session only.
 凭据将保存在系统凭据库中。请先保存 SSH 主机指纹。	Remembering uses the system credential store and requires a saved SSH host fingerprint.
 忘记已保存的 SSH 凭据	Forget saved SSH credential
 保存 SSH 主机指纹后，才能在这台电脑上记住凭据。	Save the SSH host fingerprint to remember the credential on this computer.
