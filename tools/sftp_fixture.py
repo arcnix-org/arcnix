@@ -506,12 +506,42 @@ class Authentication(paramiko.ServerInterface):
         self.username = username
         self.audit_auth(username, "password")
         self.sftp_enabled = username not in ("arcnix-nosftp", "arcnix-windows")
+        if username.startswith("arcnix-interactive"):
+            return paramiko.AUTH_FAILED
         if username == "arcnix-word":
             return paramiko.AUTH_SUCCESSFUL if password == "passed" else paramiko.AUTH_FAILED
         return paramiko.AUTH_SUCCESSFUL if username in ("arcnix", "arcnix-nosftp", "arcnix-no-terminal", "arcnix-nosystemd", "arcnix-windows") and password == "arcnix-test" else paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
+        if username == "arcnix-interactive-fallback":
+            return "password,keyboard-interactive"
+        if username.startswith("arcnix-interactive"):
+            return "keyboard-interactive"
         return "password,publickey"
+
+    def check_auth_interactive(self, username, submethods):
+        self.username = username
+        self.audit_auth(username, "keyboard-interactive")
+        if not username.startswith("arcnix-interactive"):
+            return paramiko.AUTH_FAILED
+        prompts = [("Password:", username == "arcnix-interactive-echo")]
+        if username == "arcnix-interactive-multi":
+            prompts.append(("Verification code:", False))
+        self.interactive_round = 0
+        return paramiko.InteractiveQuery("", "", *prompts)
+
+    def check_auth_interactive_response(self, responses):
+        self.interactive_round += 1
+        if self.username in ("arcnix-interactive-echo", "arcnix-interactive-multi"):
+            # Audit only whether secrets were withheld, never the responses.
+            self.audit_auth(self.username, "withheld" if not any(responses) else "disclosed")
+            return paramiko.AUTH_FAILED
+        if self.username == "arcnix-interactive-repeat":
+            if self.interactive_round == 1:
+                return paramiko.InteractiveQuery("", "", ("Password again:", False))
+            self.audit_auth(self.username, "withheld" if not any(responses) else "disclosed")
+            return paramiko.AUTH_FAILED
+        return paramiko.AUTH_SUCCESSFUL if responses == ["arcnix-test"] else paramiko.AUTH_FAILED
 
     def check_auth_publickey(self, username, key):
         self.username = username
