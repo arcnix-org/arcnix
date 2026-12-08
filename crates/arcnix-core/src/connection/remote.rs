@@ -28,6 +28,8 @@ mod file_actions;
 mod file_admin;
 #[path = "remote_file_pager.rs"]
 mod file_pager;
+#[path = "remote_password_auth.rs"]
+mod password_auth;
 #[path = "remote_recycle.rs"]
 mod recycle;
 #[path = "remote_relay.rs"]
@@ -699,10 +701,9 @@ impl PendingConnection {
             "SSH username is required"
         );
         match self.profile.auth {
-            AuthMethod::Password => self
-                .session
-                .userauth_password(&self.profile.username, secret)
-                .context("SSH password authentication failed")?,
+            AuthMethod::Password => {
+                password_auth::authenticate(&self.session, &self.profile.username, secret)?;
+            }
             AuthMethod::PrivateKey => {
                 let key = self
                     .profile
