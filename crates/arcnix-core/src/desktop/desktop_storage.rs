@@ -470,7 +470,9 @@ fn shell_command(limit: usize, operation: &str, action: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let storage = include_str!("desktop_storage.sh");
-    let script = format!("limit={limit}\ndomains='{paths}'\n{storage}\n{action}");
+    let compatibility = include_str!("macos_sync.sh");
+    let script =
+        format!("set -eu\n{compatibility}\nlimit={limit}\ndomains='{paths}'\n{storage}\n{action}");
     // The storage script needs sh's EXIT trap lifetime. Keep stdin for the upload.
     format!(
         "# arcnix:desktop:domains:{operation}\nexec /bin/sh -c {}",

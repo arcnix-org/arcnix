@@ -130,6 +130,7 @@ fi"#,
         Ok(format!(
             r#"# arcnix:sync:{operation}
 set -eu
+{compatibility}
 umask 077
 case "${{HOME:-}}" in /*) ;; *) exit 1;; esac
 dir="$HOME"
@@ -150,7 +151,8 @@ child .arcnix
 target="$dir/{file}"
 regular "$target"
 {action}
-"#
+"#,
+            compatibility = include_str!("macos_sync.sh")
         ))
     }
 
@@ -620,6 +622,38 @@ mod tests {
     use super::*;
     use crate::Theme;
     use crate::browser::Bookmark;
+
+    #[test]
+    #[ignore = "exports real commands for tools/macos_sync_smoke.py; set ARCNIX_SYNC_FIXTURE"]
+    fn export_macos_sync_fixture() -> Result<()> {
+        let initial = DesktopPreferences::default();
+        let changed = DesktopPreferences {
+            theme: Theme::Dark,
+            ..initial.clone()
+        };
+        let bytes = encode_desktop(&initial)?;
+        let updated = encode_desktop(&changed)?;
+        let snapshot = Snapshot(Some(bytes.clone()));
+        let (file_command, file_input) = prepare_desktop_commit(&snapshot, &initial, &changed)?;
+        let legacy = serde_json::to_vec(&initial)?;
+        let cookies = b"encrypted\0cookie\xfffixture";
+        let cookie_doc = Document::Cookies("0123456789abcdef0123456789abcdef");
+        let fixture = serde_json::json!({
+            "read": Document::Desktop.read_command()?,
+            "initial": {"command": Document::Desktop.commit_command(&Snapshot(None).revision(), &bytes)?, "input": bytes},
+            "update": {"command": Document::Desktop.commit_command(&snapshot.revision(), &updated)?, "input": updated},
+            "file": {"command": file_command, "input": file_input},
+            "legacy": {"command": Document::Desktop.commit_command(&Snapshot(Some(legacy.clone())).revision(), &bytes)?, "input": bytes},
+            "legacy_bytes": legacy,
+            "cookie_read": cookie_doc.read_command()?,
+            "cookie": {"command": cookie_doc.commit_command(&Snapshot(None).revision(), cookies)?, "input": cookies.to_vec()},
+        });
+        fs::write(
+            std::env::var_os("ARCNIX_SYNC_FIXTURE").context("Set ARCNIX_SYNC_FIXTURE")?,
+            serde_json::to_vec(&fixture)?,
+        )?;
+        Ok(())
+    }
 
     fn bookmark(name: &str) -> Bookmark {
         Bookmark {

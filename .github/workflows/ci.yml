@@ -221,6 +221,12 @@ jobs:
           targets: x86_64-apple-darwin
       - uses: ./.github/actions/cargo-cache
       - run: cargo test --workspace --locked --target "$TARGET"
+      - name: Test desktop sync with native macOS utilities
+        env:
+          ARCNIX_SYNC_FIXTURE: ${{ runner.temp }}/macos-sync-fixture.json
+        run: |
+          cargo test --locked -p arcnix-core --target "$TARGET" export_macos_sync_fixture --lib -- --ignored
+          python3 tools/macos_sync_smoke.py "$ARCNIX_SYNC_FIXTURE"
       - run: cargo build --release --locked --target "$TARGET" -p arcnix --bin arcnix
       - name: Package and verify the Intel disk image
         run: |

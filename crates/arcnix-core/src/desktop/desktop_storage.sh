@@ -55,6 +55,9 @@ emit_snapshot() {
         regular "$path" || return 1
         if [ -f "$path" ]; then
             size=$(wc -c < "$path") || return 1
+            # BSD wc pads its count; the wire format and revision hash require
+            # the same canonical decimal length as the Rust encoder.
+            size=$((size))
             [ "$size" -le "$remaining" ] || return 1
             remaining=$((remaining - size))
             printf '%s\n' "$size" || return 1
@@ -151,8 +154,12 @@ prepare_commit() {
 }
 
 stage_file() {
-    dd if="$stage/payload" of="$stage/$1" iflag=skip_bytes,count_bytes \
-        bs=65536 skip="$2" count="$3" status=none
+    if command -v arcnix_copy_slice >/dev/null 2>&1; then
+        arcnix_copy_slice "$stage/payload" "$stage/$1" "$2" "$3"
+    else
+        dd if="$stage/payload" of="$stage/$1" iflag=skip_bytes,count_bytes \
+            bs=65536 skip="$2" count="$3" status=none
+    fi
     sync -- "$stage/$1"
 }
 
