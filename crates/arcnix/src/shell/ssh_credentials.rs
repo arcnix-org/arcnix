@@ -13,6 +13,19 @@ pub const SUPPORTED: bool = cfg!(any(
 #[derive(PartialEq, Eq, Hash)]
 pub struct Key(String);
 
+#[derive(Clone)]
+pub struct Draft {
+    pub profile: ServerProfile,
+    pub secret: Zeroizing<String>,
+    pub remember: bool,
+}
+
+impl Draft {
+    pub fn matches(&self, profile: &ServerProfile) -> bool {
+        Key::new(&self.profile, "") == Key::new(profile, "")
+    }
+}
+
 impl Key {
     pub fn new(profile: &ServerProfile, fingerprint: &str) -> Self {
         let mut hasher = Sha256::new();
@@ -158,6 +171,41 @@ pub fn rejected(error: &anyhow::Error, method: &AuthMethod) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_credentials_follow_login_identity_and_ignore_metadata() {
+        let profile = ServerProfile::default();
+        let draft = Draft {
+            profile: profile.clone(),
+            secret: Zeroizing::new("test-secret".into()),
+            remember: false,
+        };
+        let mut renamed = profile.clone();
+        renamed.name = "renamed".into();
+        renamed.tags = vec!["production".into()];
+        assert!(draft.matches(&renamed));
+        for changed in [
+            ServerProfile {
+                username: "another-user".into(),
+                ..profile.clone()
+            },
+            ServerProfile {
+                host: "another-host".into(),
+                ..profile.clone()
+            },
+            ServerProfile {
+                port: 2222,
+                ..profile.clone()
+            },
+            ServerProfile {
+                auth: AuthMethod::PrivateKey,
+                private_key: Some("key".into()),
+                ..profile
+            },
+        ] {
+            assert!(!draft.matches(&changed));
+        }
+    }
 
     #[test]
     fn saved_credentials_are_bound_to_the_login_and_host_key() {
