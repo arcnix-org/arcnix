@@ -156,6 +156,31 @@
 .pane-menu .menu-item{min-height:30px!important;padding:6px 9px!important;font-size:var(--font-label)!important}
 .modal-card.office-save-dialog,
 .modal-card.file-delete-dialog { width: 460px; }
+
+.modal-backdrop:has(> .ssh-import-dialog) {
+  --modal-edge: clamp(12px, 2.1vw, 24px);
+  --modal-max-width: 100%;
+  --modal-max-height: 100%;
+  padding: var(--modal-edge);
+}
+.modal-card.ssh-import-dialog { width: 1040px; }
+.ssh-import-dialog > .modal-footer { flex-wrap: wrap; }
+.ssh-import { display: flex; flex: 0 1 auto; flex-direction: column; min-height: 0; gap: 8px; }
+.ssh-import > :not(.ssh-import-list) { flex: none; }
+.ssh-import-intro { overflow-x: auto; white-space: nowrap; }
+.ssh-import-path { font-family: Consolas, monospace; overflow-wrap: anywhere; }
+.ssh-import-toolbar, .ssh-import-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ssh-import-actions { margin-left: auto; }
+.ssh-import-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.ssh-import-list:not(:empty) { border: 1px solid var(--line); border-radius: 6px; }
+.ssh-import-list::-webkit-scrollbar { width: 10px; }
+.ssh-import-row { display: flex; flex: none; align-items: center; gap: 12px; padding: 5px 10px 8px; }
+.ssh-import-row + .ssh-import-row { border-top: 1px solid var(--line); }
+.ssh-import-server { display: flex; flex: 1; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.ssh-import-endpoint { margin-left: 24px; overflow-x: auto; white-space: nowrap; }
+.ssh-import-existing { flex: none; border-radius: 4px; padding: 2px 6px; background: var(--raised); color: var(--muted); font-size: var(--font-small); }
+.ssh-import-alternate { background: var(--accent-bg); color: var(--text); }
+.ssh-import-warnings { display: flex; flex-direction: column; gap: 4px; max-height: min(136px, 22vh); overflow-y: auto; overflow-wrap: anywhere; }
 .office-save-dialog .office-save-path { overflow-wrap: anywhere; }
 .file-delete-dialog .modal-body { padding-block: 16px; }
 .file-delete-review, .file-delete-labels, .file-delete-list { display: flex; flex-direction: column; min-width: 0; }

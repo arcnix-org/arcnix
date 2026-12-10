@@ -220,6 +220,8 @@ impl Theme {
 pub struct AppSettings {
     pub language: Language,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_ssh_import_prompt_seen: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub debug_mode: bool,
     #[serde(default)]
     pub theme: Theme,
@@ -273,6 +275,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: Language::English,
+            default_ssh_import_prompt_seen: false,
             debug_mode: false,
             theme: Theme::System,
             show_hidden_files: true,

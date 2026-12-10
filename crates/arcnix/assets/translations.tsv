@@ -76,6 +76,31 @@ SSH 连接已断开：{message}	SSH connection lost: {message}
 错误：{message}	Error: {message}
 连接失败：{message}	Connection failed: {message}
 SSH 配置导入：{warning}	SSH import: {warning}
+以下 OpenSSH 选项会被跳过（{options}）。	Arcnix skips these OpenSSH options ({options}).
+第 {number} 行包含 {key}：无法可靠还原其条件或外部配置，已跳过整个文件的站点导入	Line {number} uses {key}. Arcnix skipped this file because it cannot resolve the external configuration or conditions.
+站点 {alias} 使用不支持的 {key}，已跳过；不会绕过代理直接连接	Skipped {alias} because it uses unsupported option {key}. Arcnix will not bypass a configured proxy.
+站点 {alias} 匹配多个 IdentityFile，仅导入第一个；可在服务器配置中修改	{alias} has multiple IdentityFile entries. Arcnix imports the first one. You can change it in the server settings.
+站点 {alias} 未导入：{error}	Skipped {alias}: {error}
+没有找到可导入的明确 Host 别名（通配符本身不会生成服务器）	No explicit Host entries to import. Wildcard patterns apply settings to hosts but do not create servers.
+无法打开 SSH 配置文件: {error}	Could not open the SSH configuration file: {error}
+找不到 SSH 配置文件。	SSH configuration file not found.
+SSH 配置文件不能超过 1 MiB	The SSH configuration file must be 1 MiB or smaller.
+SSH 配置必须是 UTF-8 文本	The SSH configuration file must be UTF-8 text.
+SSH 配置第 {number} 行格式错误: {error}	Invalid SSH configuration on line {number}: {error}
+SSH 配置第 {number} 行缺少选项值	Missing option value on line {number} of the SSH configuration.
+Host 模式过多或过长	The SSH configuration has too many Host patterns or a pattern is too long.
+SSH 配置最多导入 {MAX_ALIASES} 个明确站点	Arcnix can import up to {MAX_ALIASES} explicit SSH hosts at a time.
+SSH 配置选项数量超过 {MAX_DIRECTIVES}	The SSH configuration contains more than {MAX_DIRECTIVES} options.
+SSH 配置模式匹配规则过于复杂	The SSH configuration has too many host matching rules.
+第 {} 行的 {key} 需要单个值；含空格路径请使用引号	Line {} requires a single value for {key}. Quote paths that contain spaces.
+未指定 User，且无法确定本机用户名	The entry has no User value and the local username could not be determined.
+不支持动态主机名或用户名	Arcnix requires a fixed hostname and username.
+不展开环境变量或执行命令	Environment variable expansion and command execution are unsupported.
+无法确定用户主目录	Could not determine the user’s home directory.
+用户主目录不是 Unicode	The user’s home directory path is not valid Unicode.
+不支持此配置中的百分号替换标记	This SSH option uses an unsupported percent token.
+不支持其他用户的主目录替换	Arcnix cannot expand paths relative to another user’s home directory.
+引号未闭合	Unclosed quote.
 配置读取失败，禁止覆盖	Configuration could not be read; saving is disabled.
 导入完成：新增 {imported} 台，跳过 {skipped} 台重复站点；{warning_count} 条提示	Imported {imported} servers; skipped {skipped} duplicates; {warning_count} notices.
 导入失败：{e:#}	Import failed: {e:#}
@@ -166,6 +191,15 @@ CPU 使用率	CPU usage
 添加第一台服务器	Add your first server
 新建分组	New group
 导入 SSH 配置	Import SSH configuration
+导入默认 SSH 配置	Import default SSH configuration
+发现本机 SSH 服务器配置。要导入哪些服务器？	Found local SSH configuration. Which servers would you like to import?
+选择要导入的服务器。	Select the servers to import.
+正在读取 SSH 配置…	Reading SSH configuration…
+排除同地址条目	Exclude same-address entries
+未找到可导入的服务器。	No importable servers found.
+完全重复	Exact match
+同地址	Same address
+导入所选服务器	Import selected servers
 SSH / SFTP · 凭据不写入配置	SSH / SFTP · Credentials are not stored
 当前配置读取失败，不能覆盖。请修复配置后重启。	The configuration could not be read. Repair it and restart before saving changes.
 名称	Name

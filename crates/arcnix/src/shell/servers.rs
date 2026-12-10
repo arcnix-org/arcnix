@@ -220,6 +220,7 @@ fn root_menu(ui: Ui) -> impl Widget {
     let add = ui.clone();
     let group = ui.clone();
     let import = ui.clone();
+    let default_import = ui.clone();
     let terminal = ui.clone();
     let expand = ui.clone();
     let collapse = ui.clone();
@@ -234,6 +235,11 @@ fn root_menu(ui: Ui) -> impl Widget {
             import.open_dialog(Dialog::Import)
         })
         .class("menu-item"),
+        btn("导入默认 SSH 配置", move || {
+            open_default_ssh_import(&default_import)
+        })
+        .class("menu-item")
+        .enabled(ui.writable),
         btn("New local terminal", move || {
             terminal.state.revise(|s| s.group_menu = None);
             navigation::open_local_terminal_dialog(&terminal);
@@ -1156,6 +1162,241 @@ fn group_dialog(ui: Ui) -> impl Widget {
     )
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SshImportRow {
+    profile: ServerProfile,
+    existing: bool,
+    identical: bool,
+}
+
+impl SshImportRow {
+    fn can_import(&self, exclude_same_address: bool) -> bool {
+        !(self.identical || exclude_same_address && self.existing)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DefaultSshImport {
+    path: PathBuf,
+    startup: bool,
+    rows: Vec<SshImportRow>,
+    ignored_options_warning: Option<String>,
+    warnings: Vec<String>,
+    exclude_same_address: bool,
+    selected: HashSet<String>,
+}
+
+impl DefaultSshImport {
+    fn new(path: PathBuf, startup: bool) -> Self {
+        Self {
+            path,
+            startup,
+            rows: Vec::new(),
+            ignored_options_warning: None,
+            warnings: Vec::new(),
+            exclude_same_address: true,
+            selected: HashSet::new(),
+        }
+    }
+
+    fn load(&mut self, config: &AppConfig, report: arcnix_core::ssh_config::ImportReport) {
+        self.ignored_options_warning = report.ignored_options_warning;
+        self.warnings = report.warnings;
+        self.rows = report
+            .servers
+            .into_iter()
+            .map(|profile| {
+                let existing = config
+                    .servers
+                    .iter()
+                    .any(|saved| same_ssh_host(&saved.host, &profile.host));
+                let identical = config
+                    .servers
+                    .iter()
+                    .any(|saved| same_ssh_identity(saved, &profile));
+                SshImportRow {
+                    profile,
+                    existing,
+                    identical,
+                }
+            })
+            .collect();
+    }
+
+    fn set_exclude_same_address(&mut self, exclude: bool) {
+        self.exclude_same_address = exclude;
+        if exclude {
+            for row in self
+                .rows
+                .iter()
+                .filter(|row| row.existing && !row.identical)
+            {
+                self.selected.remove(&row.profile.id);
+            }
+        }
+    }
+
+    fn select_importable(&mut self) {
+        self.selected = self
+            .rows
+            .iter()
+            .filter(|row| row.can_import(self.exclude_same_address))
+            .map(|row| row.profile.id.clone())
+            .collect();
+    }
+}
+
+fn should_offer_default_ssh_import(state: &State) -> bool {
+    state.config.servers.is_empty() && !state.config.settings.default_ssh_import_prompt_seen
+}
+
+pub(crate) fn detect_default_ssh_import(ui: &Ui) {
+    if !ui.writable.get() || !ui.state.with(should_offer_default_ssh_import) {
+        return;
+    }
+    let Some(path) = arcnix_core::ssh_config::default_user_config_path().filter(|p| p.is_file())
+    else {
+        return;
+    };
+    let serial = ui.send(Action::ImportSshConfig(path.clone()));
+    ui.state
+        .revise(|s| s.startup_ssh_import = Some((serial, path)));
+}
+
+fn open_default_ssh_import(ui: &Ui) {
+    if ui.file_task_blocks_dialog() || ui.state.with(|s| s.import_pending.is_some()) {
+        return;
+    }
+    let Some(path) = arcnix_core::ssh_config::default_user_config_path() else {
+        ui.error("无法确定用户主目录");
+        return;
+    };
+    let serial = ui.send(Action::ImportSshConfig(path.clone()));
+    ui.state.revise(|s| {
+        s.startup_ssh_import = None;
+        s.import_pending = Some(serial);
+        s.default_ssh_import = Some(DefaultSshImport::new(path, false));
+        show_dialog(s, Dialog::DefaultSshImport);
+    });
+}
+
+pub(crate) fn dismiss_default_ssh_import(ui: &Ui) {
+    let startup = ui.state.revise(|s| {
+        if s.dialog != Some(Dialog::DefaultSshImport)
+            || s.import_pending.is_some()
+            || s.file_pending.is_some()
+        {
+            return false;
+        }
+        s.default_ssh_import
+            .take()
+            .is_some_and(|preview| preview.startup)
+    });
+    if startup {
+        let mut config = ui.state.with(|s| s.config.clone());
+        config.settings.default_ssh_import_prompt_seen = true;
+        match persist(ui, &config) {
+            Ok(()) => ui.state.revise(|s| s.config = config),
+            Err(error) => ui.error(format!("保存配置失败：{error:#}")),
+        }
+    }
+}
+
+pub(crate) fn ssh_import_failed(ui: &Ui, serial: u64, message: &str) -> bool {
+    let handled = ui.state.revise(|s| {
+        if s.import_pending == Some(serial) {
+            s.import_pending = None;
+            s.dialog_error = message.to_owned();
+        } else if s
+            .startup_ssh_import
+            .as_ref()
+            .is_some_and(|(id, _)| *id == serial)
+        {
+            s.startup_ssh_import = None;
+        } else {
+            return false;
+        }
+        true
+    });
+    if handled {
+        ui.log(format!("操作失败：{message}"));
+    }
+    handled
+}
+
+pub(crate) fn ssh_import_ready(
+    ui: &Ui,
+    serial: u64,
+    report: arcnix_core::ssh_config::ImportReport,
+) {
+    for warning in report.warnings() {
+        ui.log(format!("SSH 配置导入：{warning}"));
+    }
+    let manual_file_import = ui
+        .state
+        .with(|s| s.import_pending == Some(serial) && s.dialog == Some(Dialog::Import));
+    if manual_file_import {
+        ui.state.revise(|s| s.import_pending = None);
+        let warnings: Vec<_> = report.warnings().cloned().collect();
+        commit_ssh_import(ui, report.servers, &warnings, false);
+        return;
+    }
+    ui.state.revise(|s| {
+        if s.import_pending == Some(serial) {
+            s.import_pending = None;
+            if let Some(preview) = &mut s.default_ssh_import {
+                preview.load(&s.config, report);
+            }
+        } else if s
+            .startup_ssh_import
+            .as_ref()
+            .is_some_and(|(id, _)| *id == serial)
+        {
+            let (_, path) = s.startup_ssh_import.take().unwrap();
+            if s.dialog.is_none()
+                && should_offer_default_ssh_import(s)
+                && !report.servers.is_empty()
+            {
+                let mut preview = DefaultSshImport::new(path, true);
+                preview.load(&s.config, report);
+                s.default_ssh_import = Some(preview);
+                show_dialog(s, Dialog::DefaultSshImport);
+            }
+        }
+    });
+}
+
+fn commit_ssh_import(ui: &Ui, profiles: Vec<ServerProfile>, warnings: &[String], startup: bool) {
+    let result = ui.state.with(|s| {
+        let (mut config, imported, skipped) = import_profiles(&s.config, profiles)?;
+        config.settings.default_ssh_import_prompt_seen |= startup;
+        persist(ui, &config)?;
+        Ok::<_, anyhow::Error>((config, imported, skipped))
+    });
+    match result {
+        Ok((config, imported, skipped)) => {
+            let warning_count = warnings.len();
+            let summary = format!(
+                "导入完成：新增 {imported} 台，跳过 {skipped} 台重复站点；{warning_count} 条提示"
+            );
+            ui.state.revise(|s| {
+                s.config = config;
+                s.default_ssh_import = None;
+                s.notice = warnings
+                    .first()
+                    .map_or_else(String::new, |first| format!("{summary}\n{first}"));
+            });
+            ui.close_dialog();
+            ui.log(summary);
+        }
+        Err(error) => {
+            let message = format!("导入失败：{error:#}");
+            ui.state.revise(|s| s.dialog_error = message.clone());
+            ui.log(message);
+        }
+    }
+}
+
 fn import_dialog(ui: Ui) -> impl Widget {
     let state = ui.state;
     let submit = ui.clone();
@@ -1203,6 +1444,253 @@ fn import_dialog(ui: Ui) -> impl Widget {
                         s.dialog_error.clear();
                     });
                 }),
+        ),
+    )
+}
+
+fn default_ssh_import_dialog(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let submit = ui.clone();
+    let rows = state
+        .map(|s| {
+            s.default_ssh_import
+                .as_ref()
+                .map_or_else(Vec::new, |preview| preview.rows.clone())
+        })
+        .with_partial_eq();
+    let has_selectable = state.map(|s| {
+        s.default_ssh_import.as_ref().is_some_and(|p| {
+            p.rows
+                .iter()
+                .any(|row| row.can_import(p.exclude_same_address))
+        })
+    });
+    let visible_empty = ui.scope.bond(move || rows.with(Vec::is_empty));
+    let has_selected = state.map(|s| {
+        s.default_ssh_import
+            .as_ref()
+            .is_some_and(|p| !p.selected.is_empty())
+    });
+    modal(
+        ui.clone(),
+        "导入默认 SSH 配置",
+        col().class("ssh-import").fill((
+            text()
+                .class("dialog-description ssh-import-intro")
+                .content(state.map(|s| {
+                    let language = s.config.settings.language;
+                    let intro = if s
+                        .default_ssh_import
+                        .as_ref()
+                        .is_some_and(|preview| preview.startup)
+                    {
+                        "发现本机 SSH 服务器配置。要导入哪些服务器？"
+                    } else {
+                        "选择要导入的服务器。"
+                    };
+                    let mut intro = i18n::translate_for(intro, language);
+                    if let Some(warning) = s
+                        .default_ssh_import
+                        .as_ref()
+                        .and_then(|preview| preview.ignored_options_warning.as_deref())
+                    {
+                        intro.push(' ');
+                        intro.push_str(&i18n::translate_for(warning, language));
+                    }
+                    intro
+                })),
+            text()
+                .class("ssh-import-path subtle")
+                .content(state.map(|s| {
+                    s.default_ssh_import
+                        .as_ref()
+                        .map_or_else(String::new, |p| p.path.display().to_string())
+                })),
+            when(state.map(|s| s.import_pending.is_some()), || {
+                text()
+                    .class("subtle")
+                    .content(i18n::bind("正在读取 SSH 配置…"))
+            }),
+            when(
+                state.map(|s| {
+                    s.import_pending.is_none()
+                        && (s.dialog_error.is_empty()
+                            || s.default_ssh_import
+                                .as_ref()
+                                .is_some_and(|p| !p.rows.is_empty()))
+                }),
+                move || {
+                    fragment((
+                        row().class("ssh-import-toolbar").fill((
+                            when(
+                                state.map(|s| {
+                                    s.default_ssh_import.as_ref().is_some_and(|p| {
+                                        p.rows.iter().any(|row| row.existing && !row.identical)
+                                    })
+                                }),
+                                move || {
+                                    sapid::checkbox()
+                                        .class("preference-check")
+                                        .label(i18n::bind("排除同地址条目"))
+                                        .checked(state.map(|s| {
+                                            s.default_ssh_import
+                                                .as_ref()
+                                                .is_some_and(|p| p.exclude_same_address)
+                                        }))
+                                        .on_checked_change(move |checked| {
+                                            state.revise(|s| {
+                                                if let Some(preview) = &mut s.default_ssh_import {
+                                                    preview.set_exclude_same_address(checked);
+                                                }
+                                            })
+                                        })
+                                },
+                            ),
+                            row().class("ssh-import-actions").fill((
+                                btn("全选", move || {
+                                    state.revise(|s| {
+                                        if let Some(preview) = &mut s.default_ssh_import {
+                                            preview.select_importable();
+                                        }
+                                    })
+                                })
+                                .class("button quiet")
+                                .enabled(has_selectable),
+                                btn("清空选择", move || {
+                                    state.revise(|s| {
+                                        if let Some(preview) = &mut s.default_ssh_import {
+                                            preview.selected.clear();
+                                        }
+                                    })
+                                })
+                                .class("button quiet")
+                                .enabled(has_selected),
+                            )),
+                        )),
+                        when(visible_empty, move || {
+                            text()
+                                .class("subtle")
+                                .content(i18n::bind("未找到可导入的服务器。"))
+                        }),
+                        col().class("ssh-import-list").fill(
+                            each(rows)
+                                .key(|row| row.profile.id.clone())
+                                .children(move |item| {
+                                    let value = item.value;
+                                    row().class("ssh-import-row").fill((
+                                        col().class("ssh-import-server").fill((
+                                            sapid::checkbox()
+                                                .class("preference-check")
+                                                .label(value.map(|row| row.profile.name.clone()))
+                                                .enabled(state.map(move |s| {
+                                                    s.default_ssh_import.as_ref().is_some_and(|p| {
+                                                        value
+                                                            .get()
+                                                            .can_import(p.exclude_same_address)
+                                                    })
+                                                }))
+                                                .checked(state.map(move |s| {
+                                                    s.default_ssh_import.as_ref().is_some_and(|p| {
+                                                        p.selected.contains(&value.get().profile.id)
+                                                    })
+                                                }))
+                                                .on_checked_change(move |checked| {
+                                                    state.revise(|s| {
+                                                        if let Some(preview) =
+                                                            &mut s.default_ssh_import
+                                                        {
+                                                            let id = value.get().profile.id;
+                                                            if checked {
+                                                                preview.selected.insert(id);
+                                                            } else {
+                                                                preview.selected.remove(&id);
+                                                            }
+                                                        }
+                                                    })
+                                                }),
+                                            text().class("subtle ssh-import-endpoint").content(
+                                                value.map(|row| {
+                                                    let p = &row.profile;
+                                                    if p.host.contains(':')
+                                                        && !p.host.starts_with('[')
+                                                    {
+                                                        format!(
+                                                            "{}@[{}]:{}",
+                                                            p.username, p.host, p.port
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{}@{}:{}",
+                                                            p.username, p.host, p.port
+                                                        )
+                                                    }
+                                                }),
+                                            ),
+                                        )),
+                                        when(value.map(|row| row.existing), move || {
+                                            text()
+                                                .class(value.map(|row| {
+                                                    if row.identical {
+                                                        "ssh-import-existing"
+                                                    } else {
+                                                        "ssh-import-existing ssh-import-alternate"
+                                                    }
+                                                    .to_owned()
+                                                }))
+                                                .content(i18n::bind(value.map(|row| {
+                                                    if row.identical {
+                                                        "完全重复"
+                                                    } else {
+                                                        "同地址"
+                                                    }
+                                                    .to_owned()
+                                                })))
+                                        }),
+                                    ))
+                                }),
+                        ),
+                        col().class("ssh-import-warnings subtle").fill(
+                            each(state.map(|s| {
+                                s.default_ssh_import
+                                    .as_ref()
+                                    .map_or_else(Vec::new, |p| p.warnings.clone())
+                            }))
+                            .key(|warning| warning.clone())
+                            .children(|item| text().content(i18n::bind(item.value))),
+                        ),
+                    ))
+                },
+            ),
+        )),
+        (
+            cancel(ui),
+            btn("导入所选服务器", move || {
+                if let Some((profiles, warnings, startup)) = submit.state.with(|s| {
+                    let preview = s.default_ssh_import.as_ref()?;
+                    let profiles: Vec<_> = preview
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            row.can_import(preview.exclude_same_address)
+                                && preview.selected.contains(&row.profile.id)
+                        })
+                        .map(|row| row.profile.clone())
+                        .collect();
+                    (!profiles.is_empty()).then(|| {
+                        let warnings = preview
+                            .ignored_options_warning
+                            .iter()
+                            .chain(&preview.warnings)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        (profiles, warnings, preview.startup)
+                    })
+                }) {
+                    commit_ssh_import(&submit, profiles, &warnings, startup);
+                }
+            })
+            .class("button primary")
+            .enabled(has_selected),
         ),
     )
 }
@@ -1618,6 +2106,10 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
         when(state.map(|s| s.dialog == Some(Dialog::Import)), {
             let ui = ui.clone();
             move || import_dialog(ui.clone())
+        }),
+        when(state.map(|s| s.dialog == Some(Dialog::DefaultSshImport)), {
+            let ui = ui.clone();
+            move || default_ssh_import_dialog(ui.clone())
         }),
         when(state.map(|s| s.dialog == Some(Dialog::Connect)), {
             let ui = ui.clone();
