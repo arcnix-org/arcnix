@@ -147,6 +147,19 @@ formatting settings. Compilation, Clippy and tests use **Rust 1.100.0**.
 Arcnix distributes new versions through GitHub Releases. Both workspace crates
 set `publish = false` in their Cargo manifests.
 
+## Website release sync
+
+After `github-release` publishes a stable (non-prerelease) tag, `.github/workflows/release.yml`
+sends a `repository_dispatch` event (`event_type: arcnix-release`) to `arcnix-org/website`
+when the `WEBSITE_DISPATCH_TOKEN` repository secret is configured (a fine-grained token with
+**Contents: Read and write** on `arcnix-org/website`). The website workflow verifies the
+published assets, updates `src/data/release.json`, scaffolds bilingual release notes, validates
+the static build, and opens a pull request for review.
+
+If `WEBSITE_DISPATCH_TOKEN` is not configured, the release job still succeeds and emits a notice;
+`arcnix-org/website` also runs a daily scheduled sync workflow that detects new stable releases
+automatically without requiring cross-repo secrets.
+
 ## Release Notes
 
 - After a `v*` tag matching the workspace version is pushed, the release workflow runs native tests, builds, and packaging on five platforms. Normal CI builds and verifies the DMG on an Intel Mac, and test artifacts are kept for seven days.

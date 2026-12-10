@@ -149,3 +149,21 @@ jobs:
             if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
             gh release create "$tag" "${assets[@]}" "${flags[@]}"
           fi
+      - name: Notify website release sync
+        env:
+          GH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            echo "Skipping website release sync for prerelease $RELEASE_TAG."
+            exit 0
+          fi
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::notice::WEBSITE_DISPATCH_TOKEN is not configured; arcnix-org/website will pick up $RELEASE_TAG on its scheduled sync."
+            exit 0
+          fi
+          gh api repos/arcnix-org/website/dispatches \
+            -f event_type=arcnix-release \
+            -f "client_payload[tag]=$RELEASE_TAG" \
+            -f "client_payload[version]=${RELEASE_TAG#v}"
