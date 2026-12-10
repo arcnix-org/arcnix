@@ -149,19 +149,33 @@ jobs:
             if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
             gh release create "$tag" "${assets[@]}" "${flags[@]}"
           fi
+
+  website-sync:
+    name: Trigger website release sync
+    if: github.repository == 'arcnix-org/arcnix' && !contains(github.ref_name, '-')
+    needs: github-release
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Create website dispatch token
+        if: vars.WEBSITE_SYNC_APP_CLIENT_ID != ''
+        id: website-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.WEBSITE_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WEBSITE_SYNC_APP_PRIVATE_KEY }}
+          owner: arcnix-org
+          repositories: website
+          permission-contents: write
       - name: Notify website release sync
         env:
-          GH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ steps.website-token.outputs.token || secrets.WEBSITE_DISPATCH_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ "$RELEASE_TAG" == *-* ]]; then
-            echo "Skipping website release sync for prerelease $RELEASE_TAG."
-            exit 0
-          fi
           if [[ -z "${GH_TOKEN:-}" ]]; then
-            echo "::notice::WEBSITE_DISPATCH_TOKEN is not configured; arcnix-org/website will pick up $RELEASE_TAG on its scheduled sync."
-            exit 0
+            echo "::error::The website dispatch credential is missing. Configure the release sync GitHub App."
+            exit 1
           fi
           gh api repos/arcnix-org/website/dispatches \
             -f event_type=arcnix-release \
