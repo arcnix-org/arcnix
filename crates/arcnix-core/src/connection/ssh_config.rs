@@ -1,7 +1,8 @@
 //! Conservative, non-executing import of OpenSSH client configuration.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,17 +17,34 @@ const MAX_DIRECTIVES: usize = 8192;
 #[derive(Debug, Default)]
 pub struct ImportReport {
     pub servers: Vec<ServerProfile>,
+    pub ignored_options_warning: Option<String>,
     pub warnings: Vec<String>,
+}
+
+impl ImportReport {
+    pub fn warnings(&self) -> impl Iterator<Item = &String> {
+        self.ignored_options_warning.iter().chain(&self.warnings)
+    }
+}
+
+pub fn default_user_config_path() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join(".ssh").join("config"))
 }
 
 pub fn import_file(path: &Path) -> Result<ImportReport> {
     let mut bytes = Vec::new();
-    File::open(path)
-        .context("无法打开 SSH 配置文件")?
-        .take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    let file = File::open(path).map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            anyhow::anyhow!("找不到 SSH 配置文件。")
+        } else {
+            anyhow::Error::from(error).context("无法打开 SSH 配置文件")
+        }
+    })?;
+    file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= MAX_BYTES, "SSH 配置文件不能超过 1 MiB");
-    parse_config(std::str::from_utf8(&bytes).context("SSH 配置必须是 UTF-8 文本")?)
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!("SSH 配置必须是 UTF-8 文本"))?;
+    parse_config(text)
 }
 
 struct Directive {
@@ -44,7 +62,7 @@ pub fn parse_config(text: &str) -> Result<ImportReport> {
     let mut seen = HashSet::new();
     let mut directives = Vec::new();
     let mut unsupported_global = false;
-    let mut ignored = HashSet::new();
+    let mut ignored = BTreeMap::new();
     let mut pattern_work = 0usize;
     for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let number = index + 1;
@@ -54,14 +72,15 @@ pub fn parse_config(text: &str) -> Result<ImportReport> {
             continue;
         }
         let first = words.remove(0);
-        let key = if let Some((key, value)) = first.split_once('=') {
+        let source_key = if let Some((key, value)) = first.split_once('=') {
             if !value.is_empty() {
                 words.insert(0, value.to_owned());
             }
-            key.to_ascii_lowercase()
+            key
         } else {
-            first.to_ascii_lowercase()
+            first.as_str()
         };
+        let key = source_key.to_ascii_lowercase();
         if !first.contains('=') && words.first().is_some_and(|v| v.starts_with('=')) {
             let value = words.remove(0);
             if value.len() > 1 {
@@ -115,7 +134,9 @@ pub fn parse_config(text: &str) -> Result<ImportReport> {
                     | "include"
                     | "match"
             ) {
-                ignored.insert(key.clone());
+                ignored
+                    .entry(key.clone())
+                    .or_insert_with(|| source_key.to_owned());
             }
             directives.push(Directive {
                 patterns: patterns.clone(),
@@ -128,13 +149,9 @@ pub fn parse_config(text: &str) -> Result<ImportReport> {
     if unsupported_global {
         return Ok(report);
     }
-    let mut ignored: Vec<_> = ignored.into_iter().collect();
-    ignored.sort();
     if !ignored.is_empty() {
-        report.warnings.push(format!(
-            "以下选项不导入，连接使用 Arcnix 的设置：{}",
-            ignored.join(", ")
-        ));
+        let options = ignored.into_values().collect::<Vec<_>>().join(", ");
+        report.ignored_options_warning = Some(format!("以下 OpenSSH 选项会被跳过（{options}）。"));
     }
     for alias in aliases {
         let mut values: HashMap<&str, &Directive> = HashMap::new();
@@ -180,7 +197,7 @@ pub fn parse_config(text: &str) -> Result<ImportReport> {
                 .push(format!("站点 {alias} 未导入：{error:#}")),
         }
     }
-    if report.servers.is_empty() && report.warnings.is_empty() {
+    if report.servers.is_empty() && report.warnings().next().is_none() {
         report
             .warnings
             .push("没有找到可导入的明确 Host 别名（通配符本身不会生成服务器）".into());
@@ -198,7 +215,7 @@ fn build_profile(alias: &str, values: &HashMap<&str, &Directive>) -> Result<Serv
             "第 {} 行的 {key} 需要单个值；含空格路径请使用引号",
             d.line
         );
-        Ok(Some(d.values[0].as_str()))
+        Ok(Some(d.values[0].as_str()).filter(|value| !value.trim().is_empty()))
     };
     let mut profile = ServerProfile {
         name: alias.into(),
@@ -210,11 +227,24 @@ fn build_profile(alias: &str, values: &HashMap<&str, &Directive>) -> Result<Serv
     }
     profile.username = value("user")?
         .map(str::to_owned)
-        .or_else(|| std::env::var("USERNAME").ok())
-        .or_else(|| std::env::var("USER").ok())
+        .or_else(|| {
+            let keys = if cfg!(windows) {
+                ["USERNAME", "USER"]
+            } else {
+                ["USER", "LOGNAME"]
+            };
+            keys.into_iter().find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .filter(|user| !user.trim().is_empty())
+            })
+        })
         .context("未指定 User，且无法确定本机用户名")?;
     if let Some(port) = value("port")? {
-        profile.port = port.parse().context("Port 应为 1–65535 的数字")?;
+        profile.port = port
+            .parse::<NonZeroU16>()
+            .map_err(|_| anyhow::anyhow!("SSH 端口必须介于 1 和 65535 之间"))?
+            .get();
     }
     if let Some(identity) = value("identityfile")?.filter(|v| !v.eq_ignore_ascii_case("none")) {
         let identity = expand_tokens(
@@ -251,9 +281,8 @@ fn expand_tokens(value: &str, alias: &str, host: &str, user: &str, port: u16) ->
             Some('r') if !user.is_empty() => result.push_str(user),
             Some('p') => result.push_str(&port.to_string()),
             Some('d') => result.push_str(
-                directories::BaseDirs::new()
+                std::env::home_dir()
                     .context("无法确定用户主目录")?
-                    .home_dir()
                     .to_str()
                     .context("用户主目录不是 Unicode")?,
             ),
@@ -265,8 +294,8 @@ fn expand_tokens(value: &str, alias: &str, host: &str, user: &str, port: u16) ->
 
 fn expand_home(value: &str) -> Result<PathBuf> {
     if value == "~" || value.starts_with("~/") || value.starts_with("~\\") {
-        let home = directories::BaseDirs::new().context("无法确定用户主目录")?;
-        return Ok(home.home_dir().join(value.get(2..).unwrap_or("")));
+        let home = std::env::home_dir().context("无法确定用户主目录")?;
+        return Ok(home.join(value.get(2..).unwrap_or("")));
     }
     ensure!(!value.starts_with('~'), "不支持其他用户的主目录替换");
     Ok(PathBuf::from(value))
@@ -360,6 +389,18 @@ fn tokenize(line: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_hostname_and_port_use_the_alias_and_default_port() -> Result<()> {
+        let report = parse_config("Host demo\n HostName \"\"\n User deploy\n Port \"\"\n")?;
+        let profile = &report.servers[0];
+        assert_eq!(profile.name, "demo");
+        assert_eq!(profile.host, "demo");
+        assert_eq!(profile.port, 22);
+        assert_eq!(profile.initial_remote_path, ".");
+        Ok(())
+    }
+
     #[test]
     fn first_value_and_pattern_defaults_match_openssh_order() -> Result<()> {
         let r = parse_config(
@@ -435,10 +476,10 @@ mod tests {
         let profile = &r.servers[0];
         assert_eq!(profile.port, 2222);
         assert_eq!(profile.username, "deploy");
-        let home = directories::BaseDirs::new().context("home missing")?;
+        let home = std::env::home_dir().context("home missing")?;
         assert_eq!(
             profile.private_key,
-            Some(home.home_dir().join(".ssh/token-deploy-2222"))
+            Some(home.join(".ssh/token-deploy-2222"))
         );
         assert!(r.warnings.iter().any(|w| w.contains("多个 IdentityFile")));
         Ok(())

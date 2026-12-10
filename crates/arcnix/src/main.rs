@@ -132,6 +132,7 @@ enum Dialog {
         id: Option<String>,
     },
     Import,
+    DefaultSshImport,
     Connect,
     FileProperties,
     FileColumns {
@@ -373,6 +374,8 @@ define_state! {
         group_menu: Option<String> = None,
         updates: updates_ui::UpdateState = Default::default(),
         import_pending: Option<u64> = None,
+        startup_ssh_import: Option<(u64, PathBuf)> = None,
+        default_ssh_import: Option<servers::DefaultSshImport> = None,
         group_name: String = String::new(),
         port: String = "22".into(),
         request_serial: u64 = 0,
@@ -879,6 +882,7 @@ impl Ui {
         self.state.revise(|s| show_dialog(s, dialog));
     }
     fn close_dialog(&self) {
+        servers::dismiss_default_ssh_import(self);
         self.state.revise(|s| {
             if s.dialog == Some(Dialog::Server) {
                 s.server_editor_secret.clear();
@@ -1100,6 +1104,18 @@ impl Ui {
         worker_id: u64,
         response: worker::Response,
     ) {
+        match response.update {
+            Update::Imported(report) => {
+                servers::ssh_import_ready(self, response.serial, report);
+                return;
+            }
+            Update::Error(ref message)
+                if servers::ssh_import_failed(self, response.serial, message) =>
+            {
+                return;
+            }
+            _ => {}
+        }
         if let Update::OfficeSync {
             server: identity,
             path,
@@ -1275,8 +1291,8 @@ impl Ui {
             Update::TextFile(reply)=>text_editor::event(events,response.serial,reply),
             Update::Error(message)=>{
                 if file_browser::mutation_failed(events,response.serial,&message) {return;}
-                let pending=state.with(|s|s.file_pending==Some(response.serial)||(!s.background&&s.import_pending==Some(response.serial)));
-                if pending {state.revise(|s|{if s.file_pending==Some(response.serial){s.file_pending=None;};if s.import_pending==Some(response.serial){s.import_pending=None;}s.dialog_error=message.clone();});events.log(format!("操作失败：{message}"));}
+                let pending=state.with(|s|s.file_pending==Some(response.serial));
+                if pending {state.revise(|s|{s.file_pending=None;s.dialog_error=message.clone();});events.log(format!("操作失败：{message}"));}
                 else {events.error(format!("错误：{message}"));}
             },
             Update::ConnectionError(message)=>events.connection_failed(Some(&format!("连接失败：{message}")),false),
@@ -1290,19 +1306,7 @@ impl Ui {
             Update::SystemLogs(result)=>observability::logs_event(events,response.serial,result),
             Update::PackageEnvironment(result)=>software::event(events,response.serial,software::Event::Environment(result)),
             Update::PackageList(result)=>software::event(events,response.serial,software::Event::Packages(result)),
-            Update::Imported(report)=>{
-                let warning_count=report.warnings.len();
-                for warning in &report.warnings {events.log(format!("SSH 配置导入：{warning}"));}
-                let result=state.with(|s|{let (config,imported,skipped)=import_profiles(&s.config,report.servers)?;anyhow::ensure!(events.writable.get(),"配置读取失败，禁止覆盖");events.store.save(&config)?;Ok::<_,anyhow::Error>((config,imported,skipped))});
-                state.revise(|s|s.import_pending=None);
-                match result {
-                    Ok((config,imported,skipped))=>{
-                        let summary=format!("导入完成：新增 {imported} 台，跳过 {skipped} 台重复站点；{warning_count} 条提示");
-                        state.revise(|s|{s.config=config;s.dialog=None;s.dialog_error.clear();s.notice=if warning_count==0{String::new()}else{format!("{summary}。{}",report.warnings[0])};});events.log(summary);
-                    },
-                    Err(e)=>{state.revise(|s|s.dialog_error=format!("导入失败：{e:#}"));events.log(format!("导入失败：{e:#}"));}
-                }
-            }
+            Update::Imported(_) => unreachable!("SSH imports are routed independently of sessions"),
         }
     }
     fn retry(&self, include: impl Fn(&TransferJob) -> bool) {
@@ -1977,6 +1981,28 @@ fn rename_action(
         ))
     }
 }
+fn same_ssh_host(left: &str, right: &str) -> bool {
+    use std::net::IpAddr;
+    fn normalize(host: &str) -> &str {
+        let host = host.trim().trim_end_matches('.');
+        host.strip_prefix('[')
+            .and_then(|ip| ip.strip_suffix(']'))
+            .unwrap_or(host)
+    }
+    let left = normalize(left);
+    let right = normalize(right);
+    left.eq_ignore_ascii_case(right)
+        || matches!((left.parse::<IpAddr>(), right.parse::<IpAddr>()), (Ok(a), Ok(b)) if a == b)
+}
+
+fn same_ssh_identity(left: &ServerProfile, right: &ServerProfile) -> bool {
+    same_ssh_host(&left.host, &right.host)
+        && left.port == right.port
+        && left.username == right.username
+        && left.auth == right.auth
+        && left.private_key == right.private_key
+}
+
 fn import_profiles(
     existing: &AppConfig,
     profiles: Vec<ServerProfile>,
@@ -1985,13 +2011,11 @@ fn import_profiles(
     let mut imported = 0;
     let mut skipped = 0;
     for mut profile in profiles {
-        if config.servers.iter().any(|p| {
-            p.host.eq_ignore_ascii_case(&profile.host)
-                && p.port == profile.port
-                && p.username == profile.username
-                && p.auth == profile.auth
-                && p.private_key == profile.private_key
-        }) {
+        if config
+            .servers
+            .iter()
+            .any(|p| same_ssh_identity(p, &profile))
+        {
             skipped += 1;
             continue;
         }
@@ -2343,6 +2367,7 @@ fn modal_with_header(
                                     | Dialog::ConfigurationRestore,
                                 ) => "modal-card settings-surface",
                                 Some(Dialog::DeleteFiles { .. }) => "modal-card file-delete-dialog",
+                                Some(Dialog::DefaultSshImport) => "modal-card ssh-import-dialog",
                                 Some(Dialog::OpenDesktopFile(_)) => "modal-card file-picker-dialog",
                                 Some(Dialog::ConfirmOfficeSave(_)) => "modal-card office-save-dialog",
                                 Some(Dialog::TextEditor) => "modal-card remote-editor-modal",
@@ -2910,6 +2935,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
     #[cfg(target_os = "macos")]
     macos_menu::install();
     let dropped = files_transfer::listen(&ui)?;
+    servers::detect_default_ssh_import(&ui);
     shell.run(
         window,
         Config {

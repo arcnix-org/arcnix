@@ -275,6 +275,13 @@ fn translate_inner(value: &str, language: Language, depth: u8) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn ssh_import_warning_preserves_option_names_in_both_languages() {
+        let zh = "以下 OpenSSH 选项会被跳过（IdentitiesOnly, ServerAliveInterval）。";
+        let en = "Arcnix skips these OpenSSH options (IdentitiesOnly, ServerAliveInterval).";
+        assert_eq!(translate_for(zh, Language::English), en);
+        assert_eq!(translate_for(en, Language::SimplifiedChinese), zh);
+    }
+    #[test]
     fn docker_cleanup_totals_are_translated() {
         assert_eq!(
             translate_for("Total reclaimed space: 1.91MB", Language::SimplifiedChinese),
