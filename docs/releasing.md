@@ -149,16 +149,19 @@ set `publish = false` in their Cargo manifests.
 
 ## Website release sync
 
-After `github-release` publishes a stable (non-prerelease) tag, `.github/workflows/release.yml`
-sends a `repository_dispatch` event (`event_type: arcnix-release`) to `arcnix-org/website`
-when the `WEBSITE_DISPATCH_TOKEN` repository secret is configured (a fine-grained token with
-**Contents: Read and write** on `arcnix-org/website`). The website workflow verifies the
-published assets, updates `src/data/release.json`, scaffolds bilingual release notes, validates
-the static build, and opens a pull request for review.
+After publishing a stable release, the separate `website-sync` job sends an
+`arcnix-release` repository dispatch to `arcnix-org/website`. The website checks
+the release assets, builds the site, and opens a PR for human review and merge.
 
-If `WEBSITE_DISPATCH_TOKEN` is not configured, the release job still succeeds and emits a notice;
-`arcnix-org/website` also runs a daily scheduled sync workflow that detects new stable releases
-automatically without requiring cross-repo secrets.
+Install a private GitHub App on `arcnix-org/website` only, with repository
+**Contents** and **Pull requests** set to read and write. In both repositories,
+set the Actions variable `WEBSITE_SYNC_APP_CLIENT_ID` and the Actions secret
+`WEBSITE_SYNC_APP_PRIVATE_KEY`. The release job requests a token scoped to
+website contents. For the dispatch job, an existing `WEBSITE_DISPATCH_TOKEN`
+with website contents write permission is also supported.
+
+A dispatch failure can be retried without rebuilding or uploading the release.
+The website also checks for new stable releases on a daily schedule.
 
 ## Release Notes
 
