@@ -2936,7 +2936,9 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
     macos_menu::install();
     let dropped = files_transfer::listen(&ui)?;
     #[cfg(windows)]
-    let drag_export = file_drag_export::listen(&ui)?;
+    let drag_webview = Rc::new(std::cell::RefCell::new(None));
+    #[cfg(windows)]
+    let drag_host = drag_webview.clone();
     servers::detect_default_ssh_import(&ui);
     shell.run(
         window,
@@ -2946,11 +2948,15 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             #[cfg(windows)]
             webview_created: Some(Box::new(move |view| {
                 files_transfer::windows_drop(view, dropped)?;
-                file_drag_export::install(view, drag_export)
+                file_drag_export::install(view, &drag_webview)
             })),
             #[cfg(not(windows))]
             file_drop: Some(Box::new(move |view, paths, point| files_transfer::webkit_drop(view, paths, point, &dropped))),
-            native: Some(Box::new(app_icon::DesktopWindow::new(ui.clone()))),
+            native: Some(Box::new(app_icon::DesktopWindow::new(
+                ui.clone(),
+                #[cfg(windows)]
+                drag_host,
+            ))),
             assets: arcnix_core::desktop_theme::BUNDLED_WALLPAPERS.iter()
             .map(|(name, bytes)| {
                 (

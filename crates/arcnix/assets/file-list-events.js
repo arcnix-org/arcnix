@@ -88,16 +88,11 @@
     function clearDropTarget() {
         document.querySelectorAll('[data-file-drop-target]').forEach(pane => pane.removeAttribute('data-file-drop-target'));
     }
-    function clearFileDrag(event) {
+    function clearFileDrag() {
         clearFavoriteIndicator();
         clearFileTarget();
         if (favoriteDrag?.gesturePane) {
-            // In-app drops clear the gesture before dragend. Explorer may request
-            // the promised file just after WebView2 delivers dragend.
-            send(favoriteDrag.gesturePane, 'drag_end', null, {}, {
-                drag_id: favoriteDrag.id,
-                export_dropped: event?.dataTransfer?.dropEffect === 'copy',
-            });
+            send(favoriteDrag.gesturePane, 'drag_end', null, {}, {drag_id: favoriteDrag.id});
         }
         favoriteDrag = null;
         delete document.documentElement.dataset.filesDownloading;
@@ -105,6 +100,16 @@
         document.querySelectorAll('[data-file-drag-source]').forEach(pane => pane.removeAttribute('data-file-drag-source'));
         clearDropTarget();
         fileDrag = null;
+    }
+    window.arcnixEndNativeFileDrag = id => {
+        if (favoriteDrag?.id === id) clearFileDrag();
+    };
+    function nativeMouseDrag() {
+        try {
+            return globalThis.chrome?.webview?.hostObjects.sync.arcnixDrag.leftButton === true;
+        } catch {
+            return false;
+        }
     }
     function clearFileTarget() {
         fileTarget?.removeAttribute('data-files-item-target');
@@ -222,19 +227,19 @@
             const snapshot = JSON.parse(origin.querySelector('.files-favorites-state').textContent);
             const windowId = Number(window.querySelector('.files-window-id').textContent);
             const sourceDirectory = window.querySelector('.files-drop-directory').textContent;
-            let export_token;
-            if (pane && row.classList.contains('file-exportable') && globalThis.chrome?.webview) {
-                export_token = crypto.randomUUID();
-                const name = path.split('/').at(-1);
-                const url = location.origin + '/__glory/arcnix-drag/' + export_token;
-                event.dataTransfer.setData('DownloadURL', 'application/octet-stream:' + name + ':' + url);
-            }
-            const gesturePane = export_token ? pane : downloadPane;
-            favoriteDrag = {panel:origin, window, windowId, ...snapshot, sourceDirectory, path, id: ++sequence, fromFavorites: !!source?.fromFavorites, downloadPane, sourcePane, gesturePane};
+            const native = !!(pane && row.classList.contains('file-exportable')
+                && (!row.classList.contains('row-selected') || !pane.querySelector('.row-selected:not(.file-exportable)'))
+                && nativeMouseDrag());
+            const gesturePane = native ? pane : downloadPane;
+            favoriteDrag = {panel:origin, window, windowId, ...snapshot, sourceDirectory, path, id: ++sequence, fromFavorites: !!source?.fromFavorites, downloadPane, sourcePane, gesturePane, native};
             if (downloadPane) {
                 document.documentElement.dataset.filesDownloading = 'true';
             }
-            if (gesturePane) send(gesturePane, 'drag_start', row, {}, {drag_id: favoriteDrag.id, export_token});
+            if (gesturePane) send(gesturePane, 'drag_start', row, {}, {drag_id: favoriteDrag.id, export: native});
+            if (native) {
+                event.preventDefault();
+                return;
+            }
             event.dataTransfer.effectAllowed = favoriteDrag.fromFavorites ? 'move' : 'all';
             event.dataTransfer.setData(favoriteDragType, String(favoriteDrag.id));
             fileGhost(event, row);
@@ -304,7 +309,9 @@
             event.preventDefault(); event.stopImmediatePropagation();
             const target = favoriteTarget(event);
             const transfer = !target && itemTarget(event);
-            const matches = event.dataTransfer?.getData(favoriteDragType) === String(favoriteDrag.id);
+            const matches = favoriteDrag.native
+                ? event.dataTransfer?.getData('text/plain') === 'arcnix-file-drag:' + favoriteDrag.id
+                : event.dataTransfer?.getData(favoriteDragType) === String(favoriteDrag.id);
             if (target && matches && favoriteDrag.sourcePane) {
                 const bridge = target.zone.closest('.files-window-content')?.querySelector('.files-item-drop-input');
                 sendItemDrop(bridge, true, {kind:'favorite', anchor:target.anchor, after:target.after});
