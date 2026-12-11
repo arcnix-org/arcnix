@@ -99,8 +99,9 @@ pub enum Action {
         active: Arc<AtomicBool>,
     },
     #[cfg(windows)]
-    ExportDraggedFile {
-        path: String,
+    ExportDraggedFiles {
+        files: Vec<FileEntry>,
+        start: async_channel::Receiver<()>,
         reply: async_channel::Sender<anyhow::Result<tempfile::TempDir>>,
     },
     #[cfg(any(windows, target_os = "linux"))]
@@ -1020,13 +1021,21 @@ pub(crate) fn start_with_limiter(
                     })
             };
             #[cfg(windows)]
-            if let Action::ExportDraggedFile { path, reply } = action {
+            if let Action::ExportDraggedFiles {
+                files,
+                start,
+                reply,
+            } = action
+            {
                 if let Some((profile, (fingerprint, secret))) = connection() {
                     let profile = profile.clone();
                     let fingerprint = fingerprint.clone();
                     let secret = secret.clone();
                     let generation = generation.clone();
                     thread::spawn(move || {
+                        if start.recv_blocking().is_err() {
+                            return;
+                        }
                         let result = (|| {
                             let current = || generation.load(Ordering::Acquire) == epoch;
                             anyhow::ensure!(current(), "SSH session changed");
@@ -1036,15 +1045,22 @@ pub(crate) fn start_with_limiter(
                             anyhow::ensure!(current(), "SSH session changed");
                             let staging = tempfile::tempdir()?;
                             let cancel = AtomicBool::new(false);
-                            session.download(
-                                &path,
-                                &staging.path().join("payload"),
-                                &cancel,
-                                |_, _| {
-                                    cancel
-                                        .store(!current() || reply.is_closed(), Ordering::Relaxed);
-                                },
-                            )?;
+                            for (index, file) in files.iter().enumerate() {
+                                anyhow::ensure!(current(), "SSH session changed");
+                                let parent = staging.path().join(index.to_string());
+                                std::fs::create_dir(&parent)?;
+                                session.download(
+                                    &file.path,
+                                    &parent.join(&file.name),
+                                    &cancel,
+                                    |_, _| {
+                                        cancel.store(
+                                            !current() || reply.is_closed(),
+                                            Ordering::Relaxed,
+                                        );
+                                    },
+                                )?;
+                            }
                             anyhow::ensure!(current(), "SSH session changed");
                             Ok(staging)
                         })();

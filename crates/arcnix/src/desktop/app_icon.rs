@@ -19,6 +19,8 @@ use crate::{Ui, WorkspacePage, code_native, pgadmin_native};
 
 pub(crate) struct DesktopWindow {
     ui: Ui,
+    #[cfg(windows)]
+    drag_webview: crate::file_drag_export::Host,
     #[cfg(not(target_os = "macos"))]
     fullscreen: bool,
     #[cfg(target_os = "macos")]
@@ -41,8 +43,10 @@ pub(crate) struct DesktopWindow {
 }
 
 impl DesktopWindow {
-    pub(crate) fn new(ui: Ui) -> Self {
+    pub(crate) fn new(ui: Ui, #[cfg(windows)] drag_webview: crate::file_drag_export::Host) -> Self {
         Self {
+            #[cfg(windows)]
+            drag_webview,
             #[cfg(windows)]
             video: crate::mpv_native::Host::new(ui.clone()),
             ui,
@@ -165,6 +169,8 @@ impl Drop for NativeFullscreenExit {
 
 impl NativeLifecycle for DesktopWindow {
     fn poll(&mut self, window: &NativeWindow) -> Result<bool, ShellError> {
+        #[cfg(windows)]
+        crate::file_drag_export::poll(window, &self.ui, &self.drag_webview);
         #[cfg(target_os = "macos")]
         if !self.icon_installed {
             // The event loop applies the macOS activation policy before the first poll.

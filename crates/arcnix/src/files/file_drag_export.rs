@@ -1,250 +1,315 @@
-//! Serve a file promised by a Windows Files drag to the main WebView's download manager.
-use std::ffi::c_void;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::sync::Mutex;
+//! Windows Explorer drag source for a snapshot of the selected remote files.
+use std::cell::{Cell, RefCell};
+use std::os::windows::ffi::OsStrExt;
+use std::rc::Rc;
 
-use anyhow::Result;
-use glory::wry::shell::ShellError;
-use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2WebResourceRequestedEventArgs,
+use glory::wry::shell::{NativeWindow, NativeWindowExtWindows, ShellError};
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+use windows::Win32::Foundation::{
+    DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
+    DV_E_FORMATETC, E_FAIL, E_NOTIMPL, GlobalFree, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, S_OK,
 };
-use webview2_com::{CoTaskMemPWSTR, WebResourceRequestedEventHandler};
-use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, S_FALSE, S_OK, STG_E_READFAULT};
 use windows::Win32::System::Com::{
-    IAgileObject, IAgileObject_Impl, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE,
-    STATFLAG, STATSTG, STGC, STGM_READ, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR,
-    STREAM_SEEK_END, STREAM_SEEK_SET,
+    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IBindCtx, IDataObject, IDataObject_Impl,
+    IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows::core::{HRESULT, HSTRING, PWSTR, Ref, implement, w};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::{
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE,
+    DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize,
+};
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Shell::{
+    DROPFILES, IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetCursorPos, WindowFromPoint,
+};
+use windows::core::{BOOL, HRESULT, HSTRING, Ref, implement};
 use wry::WebViewExtWindows;
 
 use crate::{Action, Ui, file_browser};
 
-// The reserved path receives a synchronous 404 from Wry. Our handler can
-// replace it for a valid drag without asking Wry to buffer the response body.
-const PREFIX: &str = "http://glory.localhost/__glory/arcnix-drag/";
+mod input;
 
-pub(super) fn valid_token(token: &str) -> bool {
-    token.len() == 36
-        && token.bytes().enumerate().all(|(i, byte)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
+pub(crate) type Host = Rc<RefCell<Option<ICoreWebView2>>>;
+
+pub(crate) fn install(view: &wry::WebView, slot: &Host) -> Result<(), ShellError> {
+    let view = view.webview();
+    input::install(&view).map_err(|error| ShellError(error.to_string()))?;
+    *slot.borrow_mut() = Some(view);
+    Ok(())
 }
 
-pub(crate) struct Request {
-    token: String,
-    args: ICoreWebView2WebResourceRequestedEventArgs,
-    environment: ICoreWebView2Environment,
-    deferral: ICoreWebView2Deferral,
-}
-
-impl Drop for Request {
-    fn drop(&mut self) {
-        let _ = unsafe { self.deferral.Complete() };
-    }
-}
-
-impl Request {
-    fn respond(&self, staging: tempfile::TempDir) -> Result<()> {
-        let file = File::open(staging.path().join("payload"))?;
-        let length = file.metadata()?.len();
-        let stream: IStream = StagedFile {
-            file: Mutex::new(file),
-            length,
-            _staging: staging,
+pub(crate) fn poll(window: &NativeWindow, ui: &Ui, host: &Host) {
+    let Some((id, files)) = file_browser::claim_export(ui) else {
+        return;
+    };
+    // HTML dragstart has been canceled. A remote debugger may synthesize
+    // dragstart without actually holding the OS mouse button.
+    if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
+        let names = files.iter().map(|f| f.name.clone()).collect();
+        let (start, go) = async_channel::bounded(1);
+        let (reply, result) = async_channel::bounded(1);
+        ui.send(Action::ExportDraggedFiles {
+            files,
+            start: go,
+            reply,
+        });
+        let external = Rc::new(Cell::new(false));
+        let stage = Rc::new(RefCell::new(Stage {
+            start,
+            result,
+            directory: None,
+            error: None,
+        }));
+        let data: IDataObject = DragData {
+            id,
+            names,
+            external: external.clone(),
+            stage: stage.clone(),
+            async_mode: Cell::new(true),
+            active: Cell::new(false),
         }
         .into();
-        let headers = HSTRING::from(format!(
-            "Content-Type: application/octet-stream\r\nContent-Disposition: attachment\r\n\
-             Content-Length: {length}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff"
-        ));
+        let source: IDropSource = DragSource {
+            window: HWND(window.hwnd() as _),
+            external,
+        }
+        .into();
+        let mut effect = DROPEFFECT::default();
         unsafe {
-            let response =
-                self.environment
-                    .CreateWebResourceResponse(&stream, 200, w!("OK"), &headers)?;
-            self.args.SetResponse(&response)?;
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn install(
-    view: &wry::WebView,
-    requests: async_channel::Sender<Request>,
-) -> Result<(), ShellError> {
-    let environment = view.environment();
-    let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| unsafe {
-        let Some(args) = args else { return Ok(()) };
-        let request = args.Request()?;
-        let mut uri = PWSTR::null();
-        request.Uri(&mut uri)?;
-        let uri = CoTaskMemPWSTR::from(uri).to_string();
-        let Some(token) = uri.strip_prefix(PREFIX).filter(|token| valid_token(token)) else {
-            return Ok(());
-        };
-        let mut method = PWSTR::null();
-        request.Method(&mut method)?;
-        if CoTaskMemPWSTR::from(method).to_string() == "GET" {
-            let deferral = args.GetDeferral()?;
-            let _ = requests.try_send(Request {
-                token: token.to_owned(),
-                args,
-                environment: environment.clone(),
-                deferral,
-            });
-        }
-        Ok(())
-    }));
-    let mut token = 0;
-    unsafe {
-        view.webview()
-            .add_WebResourceRequested(&handler, &mut token)
-    }
-    .map_err(|error| ShellError(error.to_string()))
-}
-
-pub(crate) fn listen(ui: &Ui) -> glory::ui::Result<async_channel::Sender<Request>> {
-    let (tx, rx) = async_channel::bounded::<Request>(1);
-    let ui = ui.clone();
-    let scope = ui.scope.clone();
-    scope.spawn(async move {
-        while let Ok(request) = rx.recv().await {
-            let Some(file) = file_browser::claim_export(&ui, &request.token) else {
-                continue;
-            };
-            let epoch = ui.state.with(|s| s.epoch);
-            let (reply, result) = async_channel::bounded(1);
-            ui.send(Action::ExportDraggedFile {
-                path: file.path,
-                reply,
-            });
-            let result = result.recv().await;
-            if ui.state.with(|s| s.epoch) == epoch {
-                let staged = result
-                    .map_err(anyhow::Error::from)
-                    .and_then(|staged| staged)
-                    .and_then(|staged| request.respond(staged));
-                if let Err(error) = staged {
-                    ui.error(format!("无法下载拖出的文件：{error:#}"));
+            match OleInitialize(None) {
+                Ok(()) => {
+                    let result = DoDragDrop(
+                        &data,
+                        &source,
+                        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
+                        &mut effect,
+                    );
+                    OleUninitialize();
+                    if let Err(error) = result.ok() {
+                        ui.error(error.to_string());
+                    }
                 }
+                Err(error) => ui.error(error.to_string()),
             }
         }
-    })?;
-    Ok(tx)
-}
-
-/// WebView2 can read this stream on a background thread. The file is fully
-/// staged before the response is offered and is deleted when the stream closes.
-#[implement(IStream, IAgileObject)]
-struct StagedFile {
-    file: Mutex<File>,
-    length: u64,
-    _staging: tempfile::TempDir,
-}
-
-impl IAgileObject_Impl for StagedFile_Impl {}
-
-impl ISequentialStream_Impl for StagedFile_Impl {
-    fn Read(&self, buffer: *mut c_void, size: u32, bytes_read: *mut u32) -> HRESULT {
-        let read = if size == 0 {
-            0
-        } else {
-            if buffer.is_null() {
-                return E_INVALIDARG;
-            }
-            // COM callers can supply uninitialized storage. Read needs an
-            // initialized slice, even for a file implementation.
-            let out = unsafe {
-                let buffer = buffer.cast::<u8>();
-                buffer.write_bytes(0, size as usize);
-                std::slice::from_raw_parts_mut(buffer, size as usize)
-            };
-            match self.file.lock().unwrap().read(out) {
-                Ok(read) => read as u32,
-                Err(_) => return STG_E_READFAULT,
-            }
-        };
-        if !bytes_read.is_null() {
-            unsafe { bytes_read.write(read) };
+        if let Some(error) = stage.borrow_mut().error.take() {
+            ui.error(error);
         }
-        if read == size { S_OK } else { S_FALSE }
     }
-
-    fn Write(&self, _: *const c_void, _: u32, _: *mut u32) -> HRESULT {
-        E_NOTIMPL
+    if let Some(view) = host.borrow().as_ref() {
+        let script = HSTRING::from(format!(
+            "setTimeout(() => window.arcnixEndNativeFileDrag({id}), 0)"
+        ));
+        let _ = unsafe { view.ExecuteScript(&script, None) };
     }
 }
 
-impl IStream_Impl for StagedFile_Impl {
-    fn Seek(
-        &self,
-        offset: i64,
-        origin: STREAM_SEEK,
-        position: *mut u64,
-    ) -> windows::core::Result<()> {
-        let seek = match origin {
-            STREAM_SEEK_SET if offset >= 0 => SeekFrom::Start(offset as u64),
-            STREAM_SEEK_CUR => SeekFrom::Current(offset),
-            STREAM_SEEK_END => SeekFrom::End(offset),
-            _ => return Err(E_INVALIDARG.into()),
-        };
-        let offset = self
-            .file
-            .lock()
-            .unwrap()
-            .seek(seek)
-            .map_err(|_| STG_E_READFAULT)?;
-        if !position.is_null() {
-            unsafe { position.write(offset) };
+struct Stage {
+    start: async_channel::Sender<()>,
+    result: async_channel::Receiver<anyhow::Result<tempfile::TempDir>>,
+    directory: Option<tempfile::TempDir>,
+    error: Option<String>,
+}
+
+#[implement(IDropSource)]
+struct DragSource {
+    window: HWND,
+    external: Rc<Cell<bool>>,
+}
+
+impl IDropSource_Impl for DragSource_Impl {
+    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if escape.as_bool() {
+            return DRAGDROP_S_CANCEL;
         }
+        if keys.contains(MK_LBUTTON) {
+            return S_OK;
+        }
+        let mut point = POINT::default();
+        let external = unsafe {
+            GetCursorPos(&mut point).is_ok()
+                && GetAncestor(WindowFromPoint(point), GA_ROOT) != self.window
+        };
+        self.external.set(external);
+        DRAGDROP_S_DROP
+    }
+
+    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+#[implement(IDataObject, IDataObjectAsyncCapability)]
+struct DragData {
+    id: u64,
+    names: Vec<String>,
+    external: Rc<Cell<bool>>,
+    stage: Rc<RefCell<Stage>>,
+    async_mode: Cell<bool>,
+    active: Cell<bool>,
+}
+
+impl IDataObjectAsyncCapability_Impl for DragData_Impl {
+    fn SetAsyncMode(&self, enabled: BOOL) -> windows::core::Result<()> {
+        self.async_mode.set(enabled.as_bool());
         Ok(())
     }
 
-    fn Stat(&self, stat: *mut STATSTG, _: &STATFLAG) -> windows::core::Result<()> {
-        if stat.is_null() {
-            return Err(E_INVALIDARG.into());
+    fn GetAsyncMode(&self) -> windows::core::Result<BOOL> {
+        Ok(self.async_mode.get().into())
+    }
+
+    fn StartOperation(&self, _: Ref<IBindCtx>) -> windows::core::Result<()> {
+        self.active.set(true);
+        Ok(())
+    }
+
+    fn InOperation(&self) -> windows::core::Result<BOOL> {
+        Ok(self.active.get().into())
+    }
+
+    fn EndOperation(&self, _: HRESULT, _: Ref<IBindCtx>, _: u32) -> windows::core::Result<()> {
+        self.active.set(false);
+        Ok(())
+    }
+}
+
+fn format(id: u16) -> FORMATETC {
+    FORMATETC {
+        cfFormat: id,
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+        ..Default::default()
+    }
+}
+
+fn medium(initial: Option<DROPFILES>, words: &[u16]) -> windows::core::Result<STGMEDIUM> {
+    let offset = initial.as_ref().map_or(0, |_| size_of::<DROPFILES>());
+    unsafe {
+        let global = GlobalAlloc(GMEM_MOVEABLE, offset + size_of_val(words))?;
+        let address = GlobalLock(global).cast::<u8>();
+        if address.is_null() {
+            let _ = GlobalFree(Some(global));
+            return Err(E_FAIL.into());
         }
-        unsafe {
-            stat.write(STATSTG {
-                r#type: STGTY_STREAM.0 as u32,
-                cbSize: self.length,
-                grfMode: STGM_READ,
+        if let Some(header) = initial {
+            address.cast::<DROPFILES>().write(header);
+        }
+        std::ptr::copy_nonoverlapping(words.as_ptr(), address.add(offset).cast(), words.len());
+        let _ = GlobalUnlock(global);
+        Ok(STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: global },
+            ..Default::default()
+        })
+    }
+}
+
+impl IDataObject_Impl for DragData_Impl {
+    fn GetData(&self, request: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+        self.QueryGetData(request).ok()?;
+        if unsafe { (*request).cfFormat } == CF_UNICODETEXT.0 {
+            // Lets the original WebView recognize an in-app drop of its own drag.
+            let text = format!("arcnix-file-drag:{}", self.id);
+            let words = text.encode_utf16().chain([0]).collect::<Vec<_>>();
+            return medium(None, &words);
+        }
+        if !self.external.get() {
+            return Err(DV_E_FORMATETC.into());
+        }
+        let mut stage = self.stage.borrow_mut();
+        if stage.directory.is_none() {
+            if stage.start.try_send(()).is_err() {
+                return Err(E_FAIL.into());
+            }
+            match stage.result.recv_blocking() {
+                Ok(Ok(directory)) => stage.directory = Some(directory),
+                Ok(Err(error)) => {
+                    stage.error = Some(format!("无法下载拖出的文件：{error:#}"));
+                    return Err(E_FAIL.into());
+                }
+                Err(_) => return Err(E_FAIL.into()),
+            }
+        }
+        let directory = stage.directory.as_ref().expect("staged drag files");
+        let words = self
+            .names
+            .iter()
+            .enumerate()
+            .flat_map(|(index, name)| {
+                directory
+                    .path()
+                    .join(index.to_string())
+                    .join(name)
+                    .as_os_str()
+                    .encode_wide()
+                    .chain([0])
+                    .collect::<Vec<_>>()
+            })
+            .chain([0])
+            .collect::<Vec<_>>();
+        medium(
+            Some(DROPFILES {
+                pFiles: size_of::<DROPFILES>() as u32,
+                fWide: true.into(),
                 ..Default::default()
-            });
-        }
-        Ok(())
+            }),
+            &words,
+        )
     }
 
-    fn SetSize(&self, _: u64) -> windows::core::Result<()> {
+    fn QueryGetData(&self, request: *const FORMATETC) -> HRESULT {
+        if let Some(request) = unsafe { request.as_ref() }
+            && [CF_HDROP.0, CF_UNICODETEXT.0].contains(&request.cfFormat)
+            && request.tymed & TYMED_HGLOBAL.0 as u32 != 0
+            && request.dwAspect == DVASPECT_CONTENT.0
+        {
+            return S_OK;
+        }
+        DV_E_FORMATETC
+    }
+
+    fn EnumFormatEtc(&self, direction: u32) -> windows::core::Result<IEnumFORMATETC> {
+        if direction != DATADIR_GET.0 as u32 {
+            return Err(E_NOTIMPL.into());
+        }
+        unsafe { SHCreateStdEnumFmtEtc(&[format(CF_HDROP.0), format(CF_UNICODETEXT.0)]) }
+    }
+
+    fn GetDataHere(&self, _: *const FORMATETC, _: *mut STGMEDIUM) -> windows::core::Result<()> {
         Err(E_NOTIMPL.into())
     }
-    fn CopyTo(
+    fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, output: *mut FORMATETC) -> HRESULT {
+        if let Some(output) = unsafe { output.as_mut() } {
+            *output = FORMATETC::default();
+        }
+        DATA_S_SAMEFORMATETC
+    }
+    fn SetData(
         &self,
-        _: Ref<IStream>,
-        _: u64,
-        _: *mut u64,
-        _: *mut u64,
+        _: *const FORMATETC,
+        _: *const STGMEDIUM,
+        _: BOOL,
     ) -> windows::core::Result<()> {
         Err(E_NOTIMPL.into())
     }
-    fn Commit(&self, _: &STGC) -> windows::core::Result<()> {
-        Err(E_NOTIMPL.into())
+    fn DAdvise(
+        &self,
+        _: *const FORMATETC,
+        _: u32,
+        _: Ref<IAdviseSink>,
+    ) -> windows::core::Result<u32> {
+        Err(OLE_E_ADVISENOTSUPPORTED.into())
     }
-    fn Revert(&self) -> windows::core::Result<()> {
-        Err(E_NOTIMPL.into())
+    fn DUnadvise(&self, _: u32) -> windows::core::Result<()> {
+        Err(OLE_E_ADVISENOTSUPPORTED.into())
     }
-    fn LockRegion(&self, _: u64, _: u64, _: &LOCKTYPE) -> windows::core::Result<()> {
-        Err(E_NOTIMPL.into())
-    }
-    fn UnlockRegion(&self, _: u64, _: u64, _: u32) -> windows::core::Result<()> {
-        Err(E_NOTIMPL.into())
-    }
-    fn Clone(&self) -> windows::core::Result<IStream> {
-        Err(E_NOTIMPL.into())
+    fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+        Err(OLE_E_ADVISENOTSUPPORTED.into())
     }
 }

@@ -1,6 +1,4 @@
 use std::path::Component;
-#[cfg(windows)]
-use std::time::{Duration, Instant};
 
 use glory::style::{Edges, Style};
 use serde::Deserialize;
@@ -251,14 +249,7 @@ struct FileDrag {
     remote_request: u64,
     entries: Vec<FileEntry>,
     #[cfg(windows)]
-    export: Option<DragExport>,
-}
-
-#[cfg(windows)]
-#[derive(Clone)]
-struct DragExport {
-    token: String,
-    released: Option<Instant>,
+    export: bool,
 }
 
 impl FileDrag {
@@ -613,15 +604,13 @@ fn begin_drag(ui: &Ui, remote: bool, event: Gesture) {
     let id = event.drag_id;
     let target = event.path.as_str();
     #[cfg(windows)]
-    let export_token = event
-        .export_token
-        .filter(|token| file_drag_export::valid_token(token));
+    let exporting = event.export;
     ui.state.revise(|s| s.file_browser.drag = None);
     if id == 0
         || !ui.state.with(|s| {
             let ready = drag_ready(s);
             #[cfg(windows)]
-            let ready = ready || (remote && export_token.is_some() && export_ready(s));
+            let ready = ready || (remote && exporting && export_ready(s));
             ready
                 && s.selected.is_some()
                 && entries(s, remote)
@@ -657,13 +646,12 @@ fn begin_drag(ui: &Ui, remote: bool, event: Gesture) {
             local_request: s.local_request,
             remote_request: s.remote_request,
             #[cfg(windows)]
-            export: export_token
-                .filter(|_| {
-                    remote
-                        && export_ready(s)
-                        && matches!(entries.as_slice(), [file] if file.path == target && exportable(file))
-                })
-                .map(|token| DragExport { token, released: None }),
+            export: exporting
+                && remote
+                && export_ready(s)
+                && !entries.is_empty()
+                && entries.iter().all(exportable)
+                && entries.iter().any(|file| file.path == target),
             entries,
         });
     });
@@ -684,20 +672,20 @@ fn export_ready(s: &State) -> bool {
 }
 
 #[cfg(windows)]
-pub(super) fn claim_export(ui: &Ui, token: &str) -> Option<FileEntry> {
+pub(super) fn claim_export(ui: &Ui) -> Option<(u64, Vec<FileEntry>)> {
+    let ready = ui.state.with(|s| {
+        s.file_browser
+            .drag
+            .as_ref()
+            .is_some_and(|source| source.export && source.same_remote_listing(s) && export_ready(s))
+    });
+    if !ready {
+        return None;
+    }
     ui.state.revise(|s| {
-        let source = s.file_browser.drag.as_ref()?;
-        let export = source.export.as_ref()?;
-        if export.token != token
-            || export
-                .released
-                .is_some_and(|time| time.elapsed() > Duration::from_secs(15))
-            || !source.same_remote_listing(s)
-            || !export_ready(s)
-        {
-            return None;
-        }
-        s.file_browser.drag.take()?.entries.into_iter().next()
+        let source = s.file_browser.drag.as_mut()?;
+        source.export = false;
+        Some((source.id, source.entries.clone()))
     })
 }
 
@@ -789,10 +777,7 @@ struct Gesture {
     drag_id: u64,
     #[cfg(windows)]
     #[serde(default)]
-    export_token: Option<String>,
-    #[cfg(windows)]
-    #[serde(default)]
-    export_dropped: bool,
+    export: bool,
     #[serde(default)]
     name: Option<String>,
 }
@@ -1177,17 +1162,6 @@ fn gesture(ui: &Ui, remote: bool, value: String) {
                 .as_ref()
                 .is_some_and(|source| source.id == event.drag_id)
             {
-                #[cfg(windows)]
-                if event.export_dropped
-                    && let Some(export) = s
-                        .file_browser
-                        .drag
-                        .as_mut()
-                        .and_then(|source| source.export.as_mut())
-                {
-                    export.released = Some(Instant::now());
-                    return;
-                }
                 s.file_browser.drag = None;
             }
         }),
@@ -1368,12 +1342,7 @@ pub(crate) fn listing(ui: Ui, remote: bool, files: bool) -> impl Widget {
                                     }
                                 }
                                 #[cfg(windows)]
-                                if remote
-                                    && export_ready(s)
-                                    && exportable(&entry.entry)
-                                    && (!selected.contains(&entry.entry.path)
-                                        || selected.len() == 1)
-                                {
+                                if remote && export_ready(s) && exportable(&entry.entry) {
                                     class.push_str(" file-exportable");
                                 }
                                 class
