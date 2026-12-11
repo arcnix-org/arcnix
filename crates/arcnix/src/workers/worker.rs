@@ -98,6 +98,11 @@ pub enum Action {
         prefer_content: bool,
         active: Arc<AtomicBool>,
     },
+    #[cfg(windows)]
+    ExportDraggedFile {
+        path: String,
+        reply: async_channel::Sender<anyhow::Result<tempfile::TempDir>>,
+    },
     #[cfg(any(windows, target_os = "linux"))]
     ReadHtml(String),
     CodeFile(crate::code_workbench::FileRequest),
@@ -1014,6 +1019,42 @@ pub(crate) fn start_with_limiter(
                             && epoch == generation.load(Ordering::Acquire)
                     })
             };
+            #[cfg(windows)]
+            if let Action::ExportDraggedFile { path, reply } = action {
+                if let Some((profile, (fingerprint, secret))) = connection() {
+                    let profile = profile.clone();
+                    let fingerprint = fingerprint.clone();
+                    let secret = secret.clone();
+                    let generation = generation.clone();
+                    thread::spawn(move || {
+                        let result = (|| {
+                            let current = || generation.load(Ordering::Acquire) == epoch;
+                            anyhow::ensure!(current(), "SSH session changed");
+                            let session =
+                                PendingConnection::open_for_known_host(&profile, &fingerprint)?
+                                    .authenticate(&secret, &fingerprint)?;
+                            anyhow::ensure!(current(), "SSH session changed");
+                            let staging = tempfile::tempdir()?;
+                            let cancel = AtomicBool::new(false);
+                            session.download(
+                                &path,
+                                &staging.path().join("payload"),
+                                &cancel,
+                                |_, _| {
+                                    cancel
+                                        .store(!current() || reply.is_closed(), Ordering::Relaxed);
+                                },
+                            )?;
+                            anyhow::ensure!(current(), "SSH session changed");
+                            Ok(staging)
+                        })();
+                        let _ = reply.try_send(result);
+                    });
+                } else {
+                    let _ = reply.try_send(Err(anyhow::anyhow!("SSH session changed")));
+                }
+                continue;
+            }
             if let Action::PlayVideo {
                 path,
                 prefer_content,

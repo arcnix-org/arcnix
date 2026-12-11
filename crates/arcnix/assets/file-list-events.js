@@ -88,10 +88,17 @@
     function clearDropTarget() {
         document.querySelectorAll('[data-file-drop-target]').forEach(pane => pane.removeAttribute('data-file-drop-target'));
     }
-    function clearFileDrag() {
+    function clearFileDrag(event) {
         clearFavoriteIndicator();
         clearFileTarget();
-        if (favoriteDrag?.downloadPane) send(favoriteDrag.downloadPane, 'drag_end', null, {}, {drag_id: favoriteDrag.id});
+        if (favoriteDrag?.gesturePane) {
+            // In-app drops clear the gesture before dragend. Explorer may request
+            // the promised file just after WebView2 delivers dragend.
+            send(favoriteDrag.gesturePane, 'drag_end', null, {}, {
+                drag_id: favoriteDrag.id,
+                export_dropped: event?.dataTransfer?.dropEffect === 'copy',
+            });
+        }
         favoriteDrag = null;
         delete document.documentElement.dataset.filesDownloading;
         if (fileDrag) send(fileDrag.pane, 'drag_end', null, {}, {drag_id:fileDrag.id});
@@ -215,11 +222,19 @@
             const snapshot = JSON.parse(origin.querySelector('.files-favorites-state').textContent);
             const windowId = Number(window.querySelector('.files-window-id').textContent);
             const sourceDirectory = window.querySelector('.files-drop-directory').textContent;
-            favoriteDrag = {panel:origin, window, windowId, ...snapshot, sourceDirectory, path, id: ++sequence, fromFavorites: !!source?.fromFavorites, downloadPane, sourcePane};
+            let export_token;
+            if (pane && row.classList.contains('file-exportable') && globalThis.chrome?.webview) {
+                export_token = crypto.randomUUID();
+                const name = path.split('/').at(-1);
+                const url = location.origin + '/__glory/arcnix-drag/' + export_token;
+                event.dataTransfer.setData('DownloadURL', 'application/octet-stream:' + name + ':' + url);
+            }
+            const gesturePane = export_token ? pane : downloadPane;
+            favoriteDrag = {panel:origin, window, windowId, ...snapshot, sourceDirectory, path, id: ++sequence, fromFavorites: !!source?.fromFavorites, downloadPane, sourcePane, gesturePane};
             if (downloadPane) {
                 document.documentElement.dataset.filesDownloading = 'true';
-                send(downloadPane, 'drag_start', row, {}, {drag_id: favoriteDrag.id});
             }
+            if (gesturePane) send(gesturePane, 'drag_start', row, {}, {drag_id: favoriteDrag.id, export_token});
             event.dataTransfer.effectAllowed = favoriteDrag.fromFavorites ? 'move' : 'all';
             event.dataTransfer.setData(favoriteDragType, String(favoriteDrag.id));
             fileGhost(event, row);
