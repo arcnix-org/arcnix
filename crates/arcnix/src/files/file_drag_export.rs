@@ -286,7 +286,7 @@ impl IDataObject_Impl for DragData_Impl {
     }
     fn GetCanonicalFormatEtc(&self, _: *const FORMATETC, output: *mut FORMATETC) -> HRESULT {
         if let Some(output) = unsafe { output.as_mut() } {
-            output.ptd = std::ptr::null_mut();
+            *output = FORMATETC::default();
         }
         DATA_S_SAMEFORMATETC
     }
