@@ -1,4 +1,6 @@
 use std::path::Component;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use glory::style::{Edges, Style};
 use serde::Deserialize;
@@ -248,6 +250,31 @@ struct FileDrag {
     local_request: u64,
     remote_request: u64,
     entries: Vec<FileEntry>,
+    #[cfg(windows)]
+    export: Option<DragExport>,
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct DragExport {
+    token: String,
+    released: Option<Instant>,
+}
+
+impl FileDrag {
+    fn same_remote_listing(&self, s: &State) -> bool {
+        self.epoch == s.epoch
+            && Some(&self.server) == s.selected.as_ref()
+            && self.remote_path == s.remote_path
+            && self.remote_request == s.remote_request
+    }
+
+    fn current(&self, s: &State) -> bool {
+        self.same_remote_listing(s)
+            && self.local_path == s.local_path
+            && self.local_request == s.local_request
+            && drag_ready(s)
+    }
 }
 impl BrowserState {
     pub(crate) fn reset_session(&mut self) {
@@ -582,11 +609,20 @@ fn drag_ready(s: &State) -> bool {
         )
 }
 
-fn begin_drag(ui: &Ui, remote: bool, target: &str, id: u64) {
+fn begin_drag(ui: &Ui, remote: bool, event: Gesture) {
+    let id = event.drag_id;
+    let target = event.path.as_str();
+    #[cfg(windows)]
+    let export_token = event
+        .export_token
+        .filter(|token| file_drag_export::valid_token(token));
     ui.state.revise(|s| s.file_browser.drag = None);
     if id == 0
         || !ui.state.with(|s| {
-            drag_ready(s)
+            let ready = drag_ready(s);
+            #[cfg(windows)]
+            let ready = ready || (remote && export_token.is_some() && export_ready(s));
+            ready
                 && s.selected.is_some()
                 && entries(s, remote)
                     .iter()
@@ -610,6 +646,7 @@ fn begin_drag(ui: &Ui, remote: bool, target: &str, id: u64) {
     ui.state.revise(|s| {
         s.file_menu = None;
         s.file_context = None;
+        let entries = selected_entries(s, remote);
         s.file_browser.drag = Some(FileDrag {
             id,
             remote,
@@ -619,9 +656,49 @@ fn begin_drag(ui: &Ui, remote: bool, target: &str, id: u64) {
             remote_path: s.remote_path.clone(),
             local_request: s.local_request,
             remote_request: s.remote_request,
-            entries: selected_entries(s, remote),
+            #[cfg(windows)]
+            export: export_token
+                .filter(|_| {
+                    remote
+                        && export_ready(s)
+                        && matches!(entries.as_slice(), [file] if file.path == target && exportable(file))
+                })
+                .map(|token| DragExport { token, released: None }),
+            entries,
         });
     });
+}
+
+#[cfg(windows)]
+fn exportable(file: &FileEntry) -> bool {
+    !file.is_dir && !file.is_symlink && safe_local_name(&file.name)
+}
+
+#[cfg(windows)]
+fn export_ready(s: &State) -> bool {
+    s.local_desktop.is_none()
+        && s.dialog.is_none()
+        && server_desktop::visible(s)
+        && s.workspace_page.is_files()
+        && workspace::ready(s, true)
+}
+
+#[cfg(windows)]
+pub(super) fn claim_export(ui: &Ui, token: &str) -> Option<FileEntry> {
+    ui.state.revise(|s| {
+        let source = s.file_browser.drag.as_ref()?;
+        let export = source.export.as_ref()?;
+        if export.token != token
+            || export
+                .released
+                .is_some_and(|time| time.elapsed() > Duration::from_secs(15))
+            || !source.same_remote_listing(s)
+            || !export_ready(s)
+        {
+            return None;
+        }
+        s.file_browser.drag.take()?.entries.into_iter().next()
+    })
 }
 
 fn take_transfer_drag(ui: &Ui, remote: bool, id: u64) -> Option<FileDrag> {
@@ -629,16 +706,7 @@ fn take_transfer_drag(ui: &Ui, remote: bool, id: u64) -> Option<FileDrag> {
         let source = s.file_browser.drag.take()?;
         // Bind the gesture to both listings and the SSH session. A refresh,
         // navigation or reconnect during a drag must never retarget a transfer.
-        (source.id == id
-            && source.remote != remote
-            && source.epoch == s.epoch
-            && Some(&source.server) == s.selected.as_ref()
-            && source.local_path == s.local_path
-            && source.remote_path == s.remote_path
-            && source.local_request == s.local_request
-            && source.remote_request == s.remote_request
-            && drag_ready(s))
-        .then_some(source)
+        (source.id == id && source.remote != remote && source.current(s)).then_some(source)
     })
 }
 
@@ -719,6 +787,12 @@ struct Gesture {
     range: bool,
     #[serde(default)]
     drag_id: u64,
+    #[cfg(windows)]
+    #[serde(default)]
+    export_token: Option<String>,
+    #[cfg(windows)]
+    #[serde(default)]
+    export_dropped: bool,
     #[serde(default)]
     name: Option<String>,
 }
@@ -1096,13 +1170,24 @@ fn gesture(ui: &Ui, remote: bool, value: String) {
         return;
     };
     match event.kind {
-        GestureKind::DragStart => begin_drag(ui, remote, &event.path, event.drag_id),
+        GestureKind::DragStart => begin_drag(ui, remote, event),
         GestureKind::DragEnd => ui.state.revise(|s| {
             if s.file_browser
                 .drag
                 .as_ref()
                 .is_some_and(|source| source.id == event.drag_id)
             {
+                #[cfg(windows)]
+                if event.export_dropped
+                    && let Some(export) = s
+                        .file_browser
+                        .drag
+                        .as_mut()
+                        .and_then(|source| source.export.as_mut())
+                {
+                    export.released = Some(Instant::now());
+                    return;
+                }
                 s.file_browser.drag = None;
             }
         }),
@@ -1281,6 +1366,15 @@ pub(crate) fn listing(ui: Ui, remote: bool, files: bool) -> impl Widget {
                                     if entry.entry.is_dir {
                                         class.push_str(" files-directory-row");
                                     }
+                                }
+                                #[cfg(windows)]
+                                if remote
+                                    && export_ready(s)
+                                    && exportable(&entry.entry)
+                                    && (!selected.contains(&entry.entry.path)
+                                        || selected.len() == 1)
+                                {
+                                    class.push_str(" file-exportable");
                                 }
                                 class
                             }))

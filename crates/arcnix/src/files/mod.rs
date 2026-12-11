@@ -4,6 +4,8 @@ pub(crate) mod file_actions;
 pub(crate) mod file_browser;
 pub(crate) mod file_columns;
 pub(crate) mod file_context;
+#[cfg(windows)]
+pub(crate) mod file_drag_export;
 pub(crate) mod file_elevation;
 pub(crate) mod file_open;
 pub(crate) mod file_picker;
