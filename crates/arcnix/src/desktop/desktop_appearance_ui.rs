@@ -109,10 +109,7 @@ fn accent_color(s: &State) -> Rgb {
 }
 
 fn accent_swatch(Rgb([red, green, blue]): Rgb) -> glory::style::Style {
-    glory::style::Style {
-        background: Some(glory::style::Color(red, green, blue, 255)),
-        ..Default::default()
-    }
+    glory::style::Style::new().background(glory::style::Color(red, green, blue, 255))
 }
 
 const PRESET_ACCENTS: [Rgb; 36] = [

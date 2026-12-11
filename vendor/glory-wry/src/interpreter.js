@@ -2,7 +2,7 @@ function gloryWry(config, factories) {
   "use strict";
   const {createLayers, createKeyboard, createFiles, createPlots, createMotion, createRichEditor} = factories;
   if (window !== window.top) return;
-  const entries = new Map(), owners = new WeakMap();
+  const entries = new Map(), owners = new WeakMap(), displayOwners = new WeakMap(), declarations = new Map(), planDeclarations = new Map();
   const mediaEntries = new Set();
   const encoder = new TextEncoder();
   // UTF-8 uses between one and three bytes per UTF-16 code unit.
@@ -41,7 +41,7 @@ function gloryWry(config, factories) {
       e.dirty=false; editing.add(e);
     } else if(value.kind==="rich_edit") {
       editing.add(e);
-    } else if(editing.size && ["rich_command","activate","commit","keyboard","key_binding","tags","form_submit","form_reset","focus"].includes(value.kind)) {
+    } else if(editing.size && ["rich_command","activate","display_click","commit","keyboard","key_binding","tags","form_submit","form_reset","focus"].includes(value.kind)) {
       const bytes=encoder.encode(JSON.stringify(value)).length;
       if(deferred.length>=128 || deferredBytes+bytes>config.maxDeferredBytes) throw Error("pending input action budget");
       deferredBytes+=bytes; deferred.push({e,value,bytes}); return;
@@ -90,6 +90,10 @@ function gloryWry(config, factories) {
   };
   const origin = node => {
     for (let n=node;n && n!==root;n=n.parentNode) { const e=owners.get(n); if(e) return e; }
+    return null;
+  };
+  const displayOrigin = node => {
+    for (let n=node;n && n!==root;n=n.parentNode) { const e=displayOwners.get(n); if(e) return e; }
     return null;
   };
   const rich=createRichEditor({main,event,origin,alive});
@@ -231,6 +235,48 @@ function gloryWry(config, factories) {
     if(!shape.pieces.length) {
       e.start=document.createComment("glory-group"); e.end=document.createComment("/glory-group");
       park.append(e.start,e.end);
+      if (shape.display) {
+        if (shape.display.kind === "outlet") {
+          e.displayOutlet = { owner: shape.display.owner, slot: shape.display.slot };
+        } else if (shape.display.kind === "root") {
+          const declId = shape.display.declaration;
+          let definition = declarations.get(declId);
+          if (shape.display.wire !== null && shape.display.wire !== undefined) {
+            const [roots, slots] = JSON.parse(shape.display.wire);
+            definition = { roots, slots, references: 0 };
+            declarations.set(declId, definition);
+          }
+          if (!definition) throw Error("missing display declaration");
+          definition.references++;
+          const buildNode = raw => {
+            if (raw[0] === 0) return document.createTextNode(canonical(raw[1]));
+            if (raw[0] === 2) return document.createComment("gly:slot");
+            const el = document.createElement(raw[1]);
+            displayOwners.set(el, e);
+            for (const [name, value] of raw[2]) el.setAttribute(name, canonical(value));
+            for (const child of raw[3]) el.appendChild(buildNode(child));
+            return el;
+          };
+          const roots = definition.roots.map(buildNode);
+          const targets = definition.slots.map(([path]) => {
+            let node = roots[path[0]];
+            for (let j = 1; j < path.length; j++) node = node.childNodes[path[j]];
+            if (!node) throw Error("display target shape");
+            return node;
+          });
+          shape.display.values.forEach((value, slot) => {
+            const def = definition.slots[slot], target = targets[slot];
+            if (def[1] === 0) target.nodeValue = value;
+            else if (def[1] === 1) target.setAttribute(def[2], value);
+            else if (def[1] === 2) target.setAttribute("data-gly-dclick", String(slot));
+            else if (def[1] === 5) target.classList.toggle(def[2], Boolean(value));
+          });
+          for (const node of roots) park.insertBefore(node, e.end);
+          e.display = { declaration: declId, definition, targets };
+        } else {
+          throw Error("unknown display kind");
+        }
+      }
     } else { e.start=park.firstChild; e.end=park.lastChild; }
     entries.set(e.id,e);
     if(shape.options) selectOptions(control(e),shape.options);
@@ -246,6 +292,25 @@ function gloryWry(config, factories) {
       element.addEventListener("load",()=>status(true)); element.addEventListener("error",()=>status(false));
     }
   }
+  function createPlan(command) {
+    if (command.retire) for (const oldId of command.retire) planDeclarations.delete(oldId);
+    let shapes = command.shapes, parents = command.parents;
+    if (command.declaration !== null && command.declaration !== undefined) {
+      if (shapes) planDeclarations.set(command.declaration, { shapes, parents });
+      const cached = planDeclarations.get(command.declaration);
+      if (!cached) throw Error("missing plan declaration");
+      shapes = cached.shapes;
+      parents = cached.parents;
+    }
+    if (!shapes || !parents || shapes.length !== command.ids.length || parents.length !== command.ids.length)
+      throw Error("invalid plan declaration");
+    for (let i = 0; i < command.ids.length; i++) {
+      create({ id: command.ids[i], shape: shapes[i] });
+      const parentIdx = parents[i];
+      if (parentIdx !== null && parentIdx !== undefined)
+        place({ id: command.ids[i], parent: command.ids[parentIdx], before: null });
+    }
+  }
   function extract(e) {
     const fragment=document.createDocumentFragment();
     let current=e.start;
@@ -254,21 +319,42 @@ function gloryWry(config, factories) {
   }
   function place(command) {
     const e=get(command.id), parent=command.parent ? get(command.parent) : null;
-    const container=parent ? (parent.children ? parent.parts.get(parent.children) : parent.end.parentNode) : root;
-    const before=command.before ? get(command.before).start : (parent && !parent.children ? parent.end : null);
-    if(e.start===e.end && e.start.isConnected && container.isConnected && container.moveBefore)
-      container.moveBefore(e.start,before);
-    else {
-      const focused=document.activeElement;
-      const focusEntry=origin(focused);
-      const selection=focused && typeof focused.selectionStart==="number" ? [focused.selectionStart,focused.selectionEnd,focused.selectionDirection] : null;
-      let contained=false;
-      for(let n=e.start;n;n=n.nextSibling) { if(n===focused || n.contains?.(focused)) contained=true; if(n===e.end) break; }
-      container.insertBefore(extract(e),before);
-      if(contained && focusEntry && focused.isConnected && document.activeElement!==focused) {
-        focused.focus({preventScroll:true});
-        if(selection) focused.setSelectionRange(...selection);
+    let container, before;
+    if (e.displayOutlet) {
+      if (!parent || parent.id !== e.displayOutlet.owner || !parent.display) throw Error("display outlet owner");
+      const slot = e.displayOutlet.slot, def = parent.display.definition.slots[slot], marker = parent.display.targets[slot];
+      if (!marker || (def[1] !== 3 && def[1] !== 4)) throw Error("display outlet target");
+      container = def[1] === 3 ? marker : marker.parentNode;
+      before = command.before ? get(command.before).start : (def[1] === 4 ? marker : null);
+    } else {
+      container = parent ? (parent.children ? parent.parts.get(parent.children) : parent.end.parentNode) : root;
+      before = command.before ? get(command.before).start : (parent && !parent.children ? parent.end : null);
+    }
+    const connected = e.start.isConnected;
+    const focused = connected ? document.activeElement : null;
+    const focusEntry = focused && (origin(focused) || displayOrigin(focused));
+    const selection = focused && typeof focused.selectionStart === "number"
+      ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection]
+      : null;
+    const contained = Boolean(focusEntry && contains(e, focused));
+    const canMove = connected && container.isConnected && typeof container.moveBefore === "function";
+    if (e.start === e.end) {
+      let moved = false;
+      if (canMove) { try { container.moveBefore(e.start, before); moved = true; } catch (_) {} }
+      if (!moved) container.insertBefore(e.start, before);
+    } else if (canMove) {
+      const nodes = [];
+      for (let n = e.start; n; n = n.nextSibling) { nodes.push(n); if (n === e.end) break; }
+      for (const node of nodes) {
+        if (node === before) continue;
+        try { container.moveBefore(node, before); } catch (_) { container.insertBefore(node, before); }
       }
+    } else {
+      container.insertBefore(extract(e), before);
+    }
+    if (contained && focused.isConnected && document.activeElement !== focused) {
+      focused.focus({preventScroll:true});
+      if (selection) focused.setSelectionRange(...selection);
     }
     e.parent=command.parent;
     for(const child of mediaEntries) if(child.mediaSuspended && alive(child) && contains(e,child.start)) {installMedia(child);child.mediaSuspended=false;}
@@ -330,6 +416,7 @@ function gloryWry(config, factories) {
     } else {player.src=value.path;main(e).appendChild(player);e.localMedia=player;}
   }
   function suspend(e) {
+    cancelPointerMove(p => contains(e, p.start));
     for(const child of mediaEntries) if(child.localMedia && contains(e,child.localMedia)) {stopMedia(child,true);child.mediaSuspended=true;}
     const focused=origin(document.activeElement);
     if(focused && contains(e,document.activeElement)) {
@@ -342,6 +429,8 @@ function gloryWry(config, factories) {
         event(focused,{kind:"composition",active:false});
       }
       control(focused).blur();
+    } else if(displayOrigin(document.activeElement) && contains(e,document.activeElement)) {
+      document.activeElement.blur?.();
     }
     e.park.appendChild(extract(e));
   }
@@ -418,6 +507,7 @@ function gloryWry(config, factories) {
     if(command.op==="file_result") return files.accept(command.batch,command.accepted);
     if(command.op==="input_done") return inputDone(command);
     if(command.op==="create") return create(command);
+    if(command.op==="create_plan") return createPlan(command);
     if(command.op==="query") return query(command);
     if(command.op==="action") return action(command);
     if(command.op==="place") return place(command);
@@ -430,6 +520,18 @@ function gloryWry(config, factories) {
         e.mediaConfig=command.value;e.mediaPosition=0;e.mediaSuspended=false;
         if(command.value) mediaEntries.add(e); else mediaEntries.delete(e);
         if(alive(e)) installMedia(e);else e.mediaSuspended=!!command.value;
+        break;
+      }
+      case "display": {
+        if (!e.display) throw Error("display target");
+        for (const [slot, value] of command.values) {
+          const def = e.display.definition.slots[slot], target = e.display.targets[slot];
+          if (!def || !target) throw Error("display slot");
+          if (def[1] === 0) target.nodeValue = value;
+          else if (def[1] === 1) target.setAttribute(def[2], value);
+          else if (def[1] === 5) target.classList.toggle(def[2], Boolean(value));
+          else throw Error("display patch kind");
+        }
         break;
       }
       case "patch":
@@ -446,7 +548,11 @@ function gloryWry(config, factories) {
         }
         break;
       case "listen": {
-        if(command.enabled) e.interests.add(command.kind); else e.interests.delete(command.kind);
+        if(command.enabled) e.interests.add(command.kind); else {
+          e.interests.delete(command.kind);
+          if(command.kind==="Pointer" || command.kind==="PointerWithin")
+            cancelPointerMove(p => !(observed(p,"PointerWithin") || observed(p,"Pointer")));
+        }
         const element=main(e);
         if(command.kind==="Resize") { if(command.enabled) {observer.observe(element,{box:"border-box"});resize(e);} else observer.unobserve(element); }
         if(command.kind==="Scroll" && command.enabled) scroll(e);
@@ -459,13 +565,14 @@ function gloryWry(config, factories) {
         extract(e);
         for(const id of command.subtree) {
           const old=entries.get(id);
-          if(old) { layers.track(main(old),false); files.clear(old); if(drag?.e===old)finishDrag("cancel",drag.x,drag.y); stopMedia(old); if(main(old)) observer.unobserve(main(old)); entries.delete(id); mediaEntries.delete(old); editing.delete(old); old.proposal=null; old.dirty=false; old.park.replaceChildren(); }
+          if(old) { if(pendingPointerMove===old) cancelPointerMove(); layers.track(main(old),false); files.clear(old); if(drag?.e===old)finishDrag("cancel",drag.x,drag.y); stopMedia(old); if(main(old)) observer.unobserve(main(old)); if(old.display && --old.display.definition.references===0) declarations.delete(old.display.declaration); entries.delete(id); mediaEntries.delete(old); editing.delete(old); old.proposal=null; old.dirty=false; old.park.replaceChildren(); }
         }
         break;
       default: throw Error("unknown operation");
     }
   }
-  Object.defineProperty(window,"__gloryWryReceive",{value:batch=> {
+  let dispatchedSequence = 0n, pendingBatches = 0, batchChain = Promise.resolve();
+  function applyBatch(batch) {
     if(stopped) return;
     try {
       if(batch.v!==config.v || batch.session!==config.session || BigInt(batch.sequence)!==sequence+1n) throw Error("batch identity/order");
@@ -476,6 +583,37 @@ function gloryWry(config, factories) {
       flushActions();
       post({type:"ack",sequence:batch.sequence});
     } catch(error) {fault(error);}
+  }
+  Object.defineProperty(window,"__gloryWryReceive",{value:batch=>{
+    if(stopped) return;
+    let seq;
+    try {
+      if(!batch || batch.v!==config.v || batch.session!==config.session) throw Error("batch identity/order");
+      seq=BigInt(batch.sequence);
+      if(seq!==dispatchedSequence+1n || pendingBatches>=(config.maxPipelineBatches||8)) throw Error("batch identity/order");
+    } catch(error) {fault(error);return;}
+    dispatchedSequence=seq;
+    if(pendingBatches===0) { applyBatch(batch); return; }
+    pendingBatches+=1;
+    batchChain=batchChain.then(()=>{pendingBatches-=1;applyBatch(batch);}).catch(fault);
+  }});
+  Object.defineProperty(window,"__gloryWryPull",{value:(session,seqStr)=> {
+    if(stopped) return;
+    let seq;
+    try {
+      seq=BigInt(seqStr);
+      if(session!==config.session || seq!==dispatchedSequence+1n || pendingBatches>=(config.maxPipelineBatches||8)) throw Error("batch pull identity/order");
+    } catch(error) {fault(error);return;}
+    dispatchedSequence=seq;
+    pendingBatches+=1;
+    const fetched=fetch(`/__glory/batch?session=${encodeURIComponent(session)}&seq=${encodeURIComponent(seqStr)}`,{cache:"no-store"})
+      .then(response=>{if(!response.ok) throw Error("batch pull HTTP "+response.status); return response.json();})
+      .then(batch=>({batch}),error=>({error}));
+    batchChain=batchChain.then(()=>fetched).then(result=>{
+      pendingBatches-=1;
+      if(stopped) return;
+      if(result.error) fault(result.error); else applyBatch(result.batch);
+    });
   }});
   // Pointer capture is host-owned. Only finite semantic observations leave the
   // interpreter; applications decide what a completed drag means.
@@ -533,11 +671,35 @@ function gloryWry(config, factories) {
     }
   }
 
+  function flushDragMove() {
+    if (!drag) return;
+    if (drag.moveFrame) {
+      cancelAnimationFrame(drag.moveFrame);
+      drag.moveFrame = 0;
+    }
+    if (!drag.started || !drag.movePending) return;
+    if (dragBlocked(drag.e)) {
+      finishDrag("cancel", drag.x, drag.y);
+      return;
+    }
+    drag.movePending = false;
+    if (entries.get(drag.e.id) === drag.e) {
+      event(drag.e, {kind:"drag",phase:"move",x:drag.x,y:drag.y});
+    }
+  }
   function finishDrag(phase,x,y) {
     const previous=drag;drag=null;
+    if (previous?.moveFrame) {
+      cancelAnimationFrame(previous.moveFrame);
+      previous.moveFrame = 0;
+    }
     if (!previous?.started) return;
     previous.preview?.remove();
     if (entries.get(previous.e.id) === previous.e) {
+      if (phase === "drop" && previous.movePending && !dragBlocked(previous.e)) {
+        previous.movePending = false;
+        event(previous.e, {kind:"drag",phase:"move",x:previous.x,y:previous.y});
+      }
       const targeted = phase === "drop" && previous.threshold;
       const target = targeted ? hitDragTarget(x, y) : previous.e;
       if (!target) event(previous.e, {kind:"drag",phase:"cancel",x,y});
@@ -563,7 +725,7 @@ function gloryWry(config, factories) {
         horizontal=element.scrollLeft!==old;changed||=horizontal;
       }
     }
-    if(changed)event(drag.e,{kind:"drag",phase:"move",x:drag.x,y:drag.y});
+    if(changed){drag.movePending=false;event(drag.e,{kind:"drag",phase:"move",x:drag.x,y:drag.y});}
     requestAnimationFrame(() => dragScroll(session));
   }
   function startDrag(raw, session) {
@@ -580,13 +742,16 @@ function gloryWry(config, factories) {
 
   function receiveDrag(raw) {
     if (raw.type === "pointerdown") {
+      flushDragMove();
+      flushPointerMove();
+      plots.flush();
       if (raw.button !== 0 || !raw.isPrimary || keyboard.pointer(raw)) return;
       // WebKit on macOS does not focus buttons on a mouse press. Give enabled
       // tab stops actual focus before the editor loses it, so focus-within forms
       // can distinguish Cancel/Add from an outside click. Programmatic-only
       // controls retain their explicit non-pointer focus policy.
       const button=raw.target.closest?.("button");
-      const owner=button && origin(button);
+      const owner=button && (origin(button) || displayOrigin(button));
       if(!raw.defaultPrevented && owner && alive(owner)
           && !button.disabled && button.tabIndex>=0 && button.getAttribute("aria-disabled")!=="true") {
         // Cancel WebKit's subsequent default mouse focus clearing. Click still
@@ -606,7 +771,8 @@ function gloryWry(config, factories) {
       const threshold = thresholdCapture(capture);
       if (!threshold && raw.target.closest?.("button,a")) return;
       drag = {e:entry,element,pointer:raw.pointerId,x:raw.clientX,y:raw.clientY,
-              threshold,focus:range || capture==="press-focus",showPreview:capture==="threshold-preview",started:false};
+              threshold,focus:range || capture==="press-focus",showPreview:capture==="threshold-preview",
+              started:false,moveFrame:0,movePending:false};
       if (!threshold) startDrag(raw,drag);
       return;
     }
@@ -619,8 +785,19 @@ function gloryWry(config, factories) {
     if (raw.type === "pointermove") {
       if (!drag.started && (Math.hypot(x-drag.x,y-drag.y) < 6 || !startDrag(raw,drag))) return;
       raw.preventDefault();
-      drag.x=x; drag.y=y;
-      event(drag.e,{kind:"drag",phase:"move",x,y});
+      drag.x=x; drag.y=y; drag.movePending=true;
+      placeDragPreview(drag);
+      if (!drag.moveFrame) {
+        const session = drag;
+        session.moveFrame = requestAnimationFrame(() => {
+          session.moveFrame = 0;
+          if (drag === session && session.started && session.movePending) {
+            if (dragBlocked(session.e)) { finishDrag("cancel", session.x, session.y); return; }
+            session.movePending = false;
+            event(session.e,{kind:"drag",phase:"move",x:session.x,y:session.y});
+          }
+        });
+      }
     } else if (raw.type === "pointerup") {
       if (drag.started) {
         raw.preventDefault();
@@ -648,16 +825,75 @@ function gloryWry(config, factories) {
     return true;
   }
 
+  let pointerFrame = 0, pendingPointerMove = null;
+  function cancelPointerMove(predicate) {
+    if (pendingPointerMove && (!predicate || predicate(pendingPointerMove))) {
+      pendingPointerMove = null;
+      if (pointerFrame) {
+        cancelAnimationFrame(pointerFrame);
+        pointerFrame = 0;
+      }
+    }
+  }
+  function flushPointerMove() {
+    if (pointerFrame) {
+      cancelAnimationFrame(pointerFrame);
+      pointerFrame = 0;
+    }
+    const entry = pendingPointerMove;
+    pendingPointerMove = null;
+    if (entry && entries.get(entry.id) === entry && alive(entry) &&
+        (observed(entry, "PointerWithin") || observed(entry, "Pointer"))) {
+      event(entry, {kind:"pointer", phase:"move", related:null});
+    }
+  }
   function receivePointer(raw) {
     if (raw.pointerType !== "mouse" && raw.pointerType !== "pen") return;
+    if (raw.type !== "pointermove") flushPointerMove();
     const entry = origin(raw.target);
     if (!entry || !alive(entry) || !(observed(entry, "PointerWithin") || observed(entry, "Pointer"))) return;
-    const phase = {pointerover:"enter", pointerout:"leave", pointermove:"move"}[raw.type];
-    const related = phase === "move" ? null : origin(raw.relatedTarget);
+    if (raw.type === "pointermove") {
+      if (pendingPointerMove && pendingPointerMove !== entry) flushPointerMove();
+      pendingPointerMove = entry;
+      if (!pointerFrame) {
+        pointerFrame = requestAnimationFrame(() => {
+          pointerFrame = 0;
+          flushPointerMove();
+        });
+      }
+      return;
+    }
+    const phase = {pointerover:"enter", pointerout:"leave"}[raw.type];
+    const related = origin(raw.relatedTarget);
     if (related !== entry) event(entry, {kind:"pointer", phase, related:related?.id});
   }
   function receive(domEvent) {
+    if (domEvent.type !== "scroll") {
+      flushDragMove();
+      flushPointerMove();
+      plots.flush();
+    }
     const e=origin(domEvent.target);
+    if (domEvent.type === "click" && !suppressClick) {
+      const rawEl = domEvent.target instanceof Element ? domEvent.target : domEvent.target?.parentElement;
+      const modified = domEvent.button !== 0 || domEvent.ctrlKey || domEvent.metaKey || domEvent.shiftKey || domEvent.altKey;
+      let outermost = null;
+      if (rawEl && root.contains(rawEl)) for (let cur = rawEl; cur && cur !== root; cur = cur.parentElement) {
+        if (!cur.hasAttribute("data-gly-dclick")) continue;
+        const displayOwner = displayOwners.get(cur), slot = Number(cur.getAttribute("data-gly-dclick"));
+        if (displayOwner?.display && Number.isInteger(slot) && displayOwner.display.targets[slot] === cur &&
+            alive(displayOwner) && !cur.closest("[inert],[data-gly-hidden],[aria-disabled=true]")) {
+          outermost = cur;
+          if (cur.localName === "a" && cur.hasAttribute("href")) {
+            if (modified) continue;
+            domEvent.preventDefault();
+          }
+          if (!cur.hasAttribute("disabled") && displayOwner.interests.has("DisplayClick"))
+            event(displayOwner, { kind: "display_click", slot });
+        }
+      }
+      if (outermost && (!e || !outermost.contains(main(e)))) return;
+    }
     if(!e || !alive(e)) return;
     if(rich.receive(e,domEvent)) return;
     const input=control(e), element=main(e);
@@ -676,7 +912,7 @@ function gloryWry(config, factories) {
         return;
       }
       case "contextmenu": receiveContext(domEvent,false);break;
-      case "click":
+      case "click": {
         if(suppressClick){suppressClick=false;domEvent.preventDefault();domEvent.stopPropagation();return;}
         if(disabled || input.readOnly && e.edit==="Check") {domEvent.preventDefault();return;}
         if(e.edit==="Check" && domEvent.target!==input && keyboard.menuSearchPointer(domEvent.target)) {
@@ -691,6 +927,7 @@ function gloryWry(config, factories) {
         }
         if(e.prevent || element.tagName==="A") domEvent.preventDefault();
         if(observed(e,"Activate")) event(e,{kind:"activate"});break;
+      }
       case "beforeinput":
         if(e.edit==="Text" && input.tagName==="TEXTAREA" && !disabled && !input.readOnly && !e.composing && e.interests.has("RichCommand") && ["historyUndo","historyRedo"].includes(domEvent.inputType)) {
           domEvent.preventDefault();event(e,{kind:"rich_command",command:domEvent.inputType==="historyUndo"?"undo":"redo",revision:e.revision,selection:{start:input.selectionStart,end:input.selectionEnd,direction:input.selectionDirection}});return;

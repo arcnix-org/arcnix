@@ -115,7 +115,7 @@ fn create(renderer: &mut Renderer, id: NodeId, props: Props) -> Receipt {
         .apply(&[
             Mutation::Create {
                 id,
-                node: Box::new(Descriptor::new(props)),
+                node: std::rc::Rc::new(Descriptor::new(props)),
             },
             Mutation::Place {
                 id,
@@ -332,7 +332,7 @@ fn native_multi_select_transports_keys_and_validates_changes() {
         id,
         Props::Select(SelectProps {
             multiple: true,
-            entries: Rc::new(vec![SelectEntry::Group(SelectGroup {
+            entries: std::sync::Arc::new(vec![SelectEntry::Group(SelectGroup {
                 label: "Group".into(),
                 disabled: false,
                 options: vec![option("a", false), option("b", false), option("c", true)],
@@ -380,10 +380,10 @@ fn preflight_and_direct_apply_reject_unsupported_metadata_with_accepted_prefix()
     let mut renderer = Renderer::new(runtime);
     static TEMPLATE: glory_html::view::Template =
         glory_html::view::Template::new(&[glory_html::view::div(&[], &[])]);
-    let mut unsupported = Descriptor::new(Props::Group);
+    let mut unsupported = Descriptor::new(Props::View);
     unsupported
         .options
-        .insert(glory_html::display::Placement::Root(
+        .insert_local(glory_html::display::Placement::Root(
             glory_html::display::Frame::new(&TEMPLATE).unwrap(),
         ));
     assert!(renderer.preflight(unsupported.view(), None).is_err());
@@ -392,11 +392,11 @@ fn preflight_and_direct_apply_reject_unsupported_metadata_with_accepted_prefix()
             .apply(&[
                 Mutation::Create {
                     id,
-                    node: Box::new(Descriptor::new(Props::View))
+                    node: std::rc::Rc::new(Descriptor::new(Props::View))
                 },
                 Mutation::Create {
                     id: bad,
-                    node: Box::new(unsupported)
+                    node: std::rc::Rc::new(unsupported)
                 }
             ])
             .is_err()
@@ -430,7 +430,7 @@ fn menu_search_maps_its_declared_editor_and_owner() {
     renderer
         .apply(&[Mutation::Create {
             id,
-            node: Box::new(editor),
+            node: std::rc::Rc::new(editor),
         }])
         .unwrap();
     ready(&renderer);
@@ -460,7 +460,7 @@ fn presence_accepts_only_the_current_terminal_revision_while_hidden() {
         .apply(&[
             Mutation::Create {
                 id,
-                node: Box::new(descriptor),
+                node: std::rc::Rc::new(descriptor),
             },
             Mutation::Place {
                 id,
@@ -499,7 +499,7 @@ fn captured_drag_is_supported_and_rejects_nonfinite_coordinates_and_unknown_phas
         .apply(&[
             Mutation::Create {
                 id,
-                node: Box::new(descriptor),
+                node: std::rc::Rc::new(descriptor),
             },
             Mutation::Place {
                 id,
@@ -606,7 +606,7 @@ fn hit_tested_drop_preserves_the_threshold_source() {
         .apply(&[
             Mutation::Create {
                 id: source,
-                node: Box::new(descriptor),
+                node: std::rc::Rc::new(descriptor),
             },
             Mutation::Place {
                 id: source,
@@ -615,7 +615,7 @@ fn hit_tested_drop_preserves_the_threshold_source() {
             },
             Mutation::Create {
                 id: target,
-                node: Box::new(Descriptor::new(Props::View)),
+                node: std::rc::Rc::new(Descriptor::new(Props::View)),
             },
             Mutation::Place {
                 id: target,
@@ -772,7 +772,7 @@ fn clipboard_opt_in_revision_and_original_receipts_refuse_stale_duplicate_and_re
                 } else {
                     Mutation::Create {
                         id,
-                        node: Box::new(descriptor),
+                        node: std::rc::Rc::new(descriptor),
                     }
                 },
                 Mutation::Place {
@@ -938,4 +938,416 @@ fn rich_snapshot_checks_links_text_budget_and_utf16_boundaries() {
     let mut large = snapshot(Value::Null, 0);
     large["blocks"][0]["runs"][0]["text"] = json!("x".repeat(MAX_RICH_TEXT_BYTES + 1));
     assert!(decode(large).is_err());
+}
+
+#[test]
+fn sparse_display_templates_share_declarations_patch_slots_and_dispatch_clicks() {
+    use glory_html::display::{Frame, Placement};
+    use glory_html::view::{
+        Click, Field, Outlet, Template, button, div, field, on_click, outlet, toggle_class,
+    };
+
+    const TEXT: Field = Field::new("text");
+    const HOT: Field = Field::new("hot");
+    const FIRE: Click = Click::new("fire");
+    const CHILD: Outlet = Outlet::new("child");
+    static TEMPLATE: Template = Template::new(&[div(
+        &[toggle_class("hot", HOT)],
+        &[field(TEXT), button(&[on_click(FIRE)], &[]), outlet(CHILD)],
+    )]);
+
+    let runtime = RuntimeId::new();
+    let mut ids = NodeIds::new(runtime);
+    let first = ids.allocate();
+    let second = ids.allocate();
+    let child_outlet = ids.allocate();
+    let orphan_outlet = ids.allocate();
+    let mut renderer = Renderer::new(runtime);
+
+    let frame_a = Frame::new(&TEMPLATE).unwrap();
+    let hot_slot = frame_a.slot("hot").unwrap().0;
+    let text_slot = frame_a.slot("text").unwrap().0;
+    let fire_slot = frame_a.slot("fire").unwrap().0;
+    let child_slot = frame_a.slot("child").unwrap().0;
+    frame_a.text(text_slot, "hello".into()).unwrap();
+    frame_a.flag(hot_slot, true).unwrap();
+
+    let frame_b = Frame::new(&TEMPLATE).unwrap();
+    frame_b.text(text_slot, "world".into()).unwrap();
+
+    // Creating an outlet before its root owner is rejected cleanly without mutating mapper.
+    let mut bad_outlet = Descriptor::new(Props::Group);
+    bad_outlet.options.insert_local(Placement::Outlet {
+        frame: frame_a.clone(),
+        slot: child_slot,
+    });
+    assert!(
+        renderer
+            .apply(&[Mutation::Create {
+                id: orphan_outlet,
+                node: std::rc::Rc::new(bad_outlet),
+            }])
+            .is_err()
+    );
+
+    let make_root = |frame: Rc<Frame>| {
+        let mut root = Descriptor::new(Props::Group);
+        root.options.insert_local(Placement::Root(frame));
+        root.options.insert(DisplayEvents(vec![fire_slot]));
+        root
+    };
+    let mut outlet_desc = Descriptor::new(Props::Group);
+    outlet_desc.options.insert_local(Placement::Outlet {
+        frame: frame_a.clone(),
+        slot: child_slot,
+    });
+
+    renderer
+        .apply(&[
+            Mutation::Create {
+                id: first,
+                node: std::rc::Rc::new(make_root(frame_a.clone())),
+            },
+            Mutation::Place {
+                id: first,
+                parent: None,
+                before: None,
+            },
+            Mutation::Create {
+                id: second,
+                node: std::rc::Rc::new(make_root(frame_b)),
+            },
+            Mutation::Create {
+                id: child_outlet,
+                node: std::rc::Rc::new(outlet_desc),
+            },
+            Mutation::Place {
+                id: child_outlet,
+                parent: Some(first),
+                before: None,
+            },
+        ])
+        .unwrap();
+    renderer
+        .listen(first, EventKind::DisplayClick, true)
+        .unwrap();
+
+    // Placing an outlet inside a different template root is rejected cleanly.
+    assert!(
+        renderer
+            .apply(&[Mutation::Place {
+                id: child_outlet,
+                parent: Some(second),
+                before: None,
+            }])
+            .is_err()
+    );
+
+    ready(&renderer);
+    let initial = batch(&renderer);
+    let commands = initial["commands"].as_array().unwrap();
+    assert!(commands[0]["shape"]["display"]["wire"].is_string());
+    assert!(
+        commands[2]["shape"]["display"]["wire"].is_null(),
+        "second instance of the same Template must reuse the declaration id without resending wire"
+    );
+    assert_eq!(
+        commands[0]["shape"]["display"]["declaration"],
+        commands[2]["shape"]["display"]["declaration"]
+    );
+    assert_eq!(commands[3]["shape"]["display"]["kind"], "outlet");
+    assert_eq!(
+        commands[3]["shape"]["display"]["owner"],
+        protocol::id(first)
+    );
+    ack(&renderer, &initial);
+
+    // Mutating Frame slots queues one "display" batch on flush_display.
+    frame_a.text(text_slot, "updated".into()).unwrap();
+    frame_a.flag(hot_slot, false).unwrap();
+    renderer.flush_display().unwrap();
+    let patch_batch = batch(&renderer);
+    let display_cmd = &patch_batch["commands"][0];
+    assert_eq!(display_cmd["op"], "display");
+    assert_eq!(display_cmd["id"], protocol::id(first));
+    assert_eq!(
+        display_cmd["values"],
+        json!([[hot_slot, false], [text_slot, "updated"]])
+    );
+    ack(&renderer, &patch_batch);
+
+    // Incoming display_click validates slot against DisplayEvents and queues Event::DisplayClick.
+    assert!(
+        renderer
+            .receive(&message(
+                &renderer,
+                json!({"type":"event","node":protocol::id(first),"event":{"kind":"display_click","slot":fire_slot}}),
+            ))
+            .unwrap()
+    );
+    assert!(
+        renderer
+            .receive(&message(
+                &renderer,
+                json!({"type":"event","node":protocol::id(first),"event":{"kind":"display_click","slot":9}}),
+            ))
+            .is_err()
+    );
+    let mut inputs = Vec::new();
+    renderer.drain(&mut inputs);
+    assert_eq!(
+        inputs,
+        vec![Input::Event {
+            node: first,
+            event: Event::DisplayClick(fire_slot),
+        }]
+    );
+
+    // Disposing both instances releases the cached declaration entry.
+    renderer
+        .apply(&[
+            Mutation::Dispose { id: first },
+            Mutation::Dispose { id: second },
+        ])
+        .unwrap();
+    assert!(renderer.0.borrow().display.declarations.is_empty());
+}
+
+#[test]
+fn explicit_plans_deduplicate_wire_shapes_and_retire_dropped_declarations() {
+    let runtime = RuntimeId::new();
+    let mut renderer = Renderer::new(runtime);
+    let mut ids = NodeIds::new(runtime);
+
+    let plan_a = Plan::new(vec![
+        PlanNode {
+            parent: None,
+            descriptor: Descriptor::new(Props::View),
+        },
+        PlanNode {
+            parent: Some(0),
+            descriptor: Descriptor::new(Props::Text(TextProps {
+                content: "Row label".into(),
+                ..Default::default()
+            })),
+        },
+        PlanNode {
+            parent: Some(0),
+            descriptor: Descriptor::new(Props::Button(ButtonProps::default())),
+        },
+    ])
+    .unwrap();
+
+    let row1 = vec![ids.allocate(), ids.allocate(), ids.allocate()];
+    let row2 = vec![ids.allocate(), ids.allocate(), ids.allocate()];
+    renderer
+        .apply(&[
+            Mutation::CreatePlan {
+                plan: plan_a.clone(),
+                ids: row1.clone(),
+            },
+            Mutation::Place {
+                id: row1[0],
+                parent: None,
+                before: None,
+            },
+            Mutation::CreatePlan {
+                plan: plan_a.clone(),
+                ids: row2.clone(),
+            },
+            Mutation::Place {
+                id: row2[0],
+                parent: None,
+                before: None,
+            },
+        ])
+        .unwrap();
+    renderer.listen(row1[2], EventKind::Activate, true).unwrap();
+
+    ready(&renderer);
+    let first_batch = batch(&renderer);
+    let cmds = first_batch["commands"].as_array().unwrap();
+    assert_eq!(cmds[0]["op"], "create_plan");
+    let decl_a = cmds[0]["declaration"].as_str().unwrap().to_owned();
+    assert!(cmds[0]["shapes"].is_array());
+    assert_eq!(cmds[0]["parents"], json!([null, 0, 0]));
+    assert_eq!(cmds[2]["op"], "create_plan");
+    assert_eq!(cmds[2]["declaration"], decl_a);
+    assert!(
+        cmds[2].get("shapes").is_none(),
+        "second instance of the same Plan must omit shapes on the wire"
+    );
+    assert!(cmds[2].get("parents").is_none());
+    ack(&renderer, &first_batch);
+
+    // Events on Plan-instantiated controls route normally.
+    assert!(
+        renderer
+            .receive(&message(
+                &renderer,
+                json!({"type":"event","node":protocol::id(row1[2]),"event":{"kind":"activate"}}),
+            ))
+            .unwrap()
+    );
+    let mut inputs = Vec::new();
+    renderer.drain(&mut inputs);
+    assert_eq!(
+        inputs,
+        vec![Input::Event {
+            node: row1[2],
+            event: Event::Activate,
+        }]
+    );
+
+    // Disposing instances and dropping plan_a causes the next CreatePlan to sweep & retire decl_a.
+    renderer
+        .apply(&[
+            Mutation::Dispose { id: row1[0] },
+            Mutation::Dispose { id: row2[0] },
+        ])
+        .unwrap();
+    drop(plan_a);
+
+    let plan_b = Plan::new(vec![PlanNode {
+        parent: None,
+        descriptor: Descriptor::new(Props::View),
+    }])
+    .unwrap();
+    renderer
+        .apply(&[Mutation::CreatePlan {
+            plan: plan_b,
+            ids: vec![ids.allocate()],
+        }])
+        .unwrap();
+
+    let second_batch = batch(&renderer);
+    let next_cmds = second_batch["commands"].as_array().unwrap();
+    let create_b = next_cmds
+        .iter()
+        .find(|cmd| cmd["op"] == "create_plan")
+        .unwrap();
+    assert_eq!(create_b["retire"], json!([decl_a]));
+    assert_eq!(renderer.0.borrow().plans.declarations.len(), 1);
+}
+
+#[test]
+fn large_batches_stage_single_use_pull_payloads_and_protect_session_and_sequence() {
+    let runtime = RuntimeId::new();
+    let mut renderer = Renderer::new(runtime);
+    let mut ids = NodeIds::new(runtime);
+    let node = ids.allocate();
+    let large_text = "x".repeat(DEFAULT_PULL_THRESHOLD_BYTES);
+    renderer
+        .apply(&[
+            Mutation::Create {
+                id: node,
+                node: std::rc::Rc::new(Descriptor::new(Props::Text(TextProps {
+                    content: large_text.clone(),
+                    ..Default::default()
+                }))),
+            },
+            Mutation::Place {
+                id: node,
+                parent: None,
+                before: None,
+            },
+        ])
+        .unwrap();
+
+    ready(&renderer);
+    let session = renderer.session();
+    let outbound = renderer
+        .take_outbound(DEFAULT_PULL_THRESHOLD_BYTES)
+        .unwrap()
+        .expect("staged batch");
+    let Outbound::Pull {
+        script,
+        session: staged_session,
+        sequence,
+        payload,
+    } = outbound
+    else {
+        panic!("expected Pull transport for batch exceeding DEFAULT_PULL_THRESHOLD_BYTES");
+    };
+    assert_eq!(staged_session, session);
+    assert_eq!(sequence, 1);
+    assert!(script.starts_with("window.__gloryWryPull("));
+    assert!(script.len() < 128);
+    assert!(renderer.in_flight());
+
+    let slot = BatchSlot::new();
+    slot.store(staged_session, sequence, payload.clone());
+
+    // Malformed queries, wrong session (403) and wrong sequence (409) do not consume the batch.
+    assert_eq!(slot.take_for_query(None), Err(400));
+    assert_eq!(
+        slot.take_for_query(Some("session=bad/slash&seq=1")),
+        Err(400)
+    );
+    assert_eq!(
+        slot.take_for_query(Some("session=wrong.99&seq=1")),
+        Err(403)
+    );
+    assert_eq!(
+        slot.take_for_query(Some(&format!("session={session}&seq=2"))),
+        Err(409)
+    );
+
+    // Matching session + sequence moves the payload out once; replay returns 404.
+    let pulled = slot
+        .take_for_query(Some(&format!("seq=1&session={session}")))
+        .unwrap();
+    assert_eq!(pulled, payload);
+    assert_eq!(
+        slot.take_for_query(Some(&format!("session={session}&seq=1"))),
+        Err(404)
+    );
+
+    let parsed: Value = serde_json::from_slice(&pulled).unwrap();
+    assert_eq!(parsed["session"], session);
+    assert_eq!(parsed["sequence"], "1");
+    ack(&renderer, &parsed);
+    assert!(!renderer.in_flight());
+
+    // Subsequent small patch stays on the zero-RTT Inline path.
+    renderer
+        .apply(&[Mutation::Patch {
+            id: node,
+            patch: Patch::Text(Change::Set("tiny".into())),
+        }])
+        .unwrap();
+    let small = renderer
+        .take_outbound(DEFAULT_PULL_THRESHOLD_BYTES)
+        .unwrap()
+        .expect("inline batch");
+    assert!(matches!(small, Outbound::Inline(s) if s.starts_with("window.__gloryWryReceive(")));
+}
+
+#[cfg(all(
+    feature = "shell",
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+#[test]
+fn shell_reserves_internal_glory_protocol_namespace_from_user_assets() {
+    let mut config = crate::shell::Config::default();
+    config.assets.insert(
+        crate::BATCH_PULL_PATH.into(),
+        crate::shell::Asset {
+            mime: "application/json".into(),
+            bytes: br#"{}"#.to_vec(),
+        },
+    );
+    assert!(config.assets.contains_key(crate::BATCH_PULL_PATH));
+    // Verify via a second reserved sub-path too.
+    let mut bad = crate::shell::Config::default();
+    bad.assets.insert(
+        "/__glory/custom".into(),
+        crate::shell::Asset {
+            mime: "text/plain".into(),
+            bytes: Vec::new(),
+        },
+    );
+    // `Config::document` is exercised through `shell` internal test helper below.
+    assert!(bad.validate_for_test().is_err());
+    assert!(config.validate_for_test().is_err());
 }

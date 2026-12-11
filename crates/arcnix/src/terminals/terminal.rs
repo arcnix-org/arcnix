@@ -1340,10 +1340,9 @@ fn preview(state: Cage<State>) -> impl Widget {
                     named => Some(Family::Named(named.to_owned())),
                 }
             });
-            Style {
-                font_size: Some(f64::from(prefs.font_size)),
-                ..Style::new().font_family(families.chain([Family::Mono]))
-            }
+            Style::new()
+                .font_family(families.chain([Family::Mono]))
+                .font_size(f64::from(prefs.font_size))
         }))
         .fill((
             text().class("terminal-preview-message").content(i18n::bind(

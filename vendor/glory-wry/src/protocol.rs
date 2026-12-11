@@ -1,4 +1,5 @@
 //! Document-local wire format. Core/HTML types deliberately remain unserialized.
+use glory_html::display::Value as DisplayValue;
 use glory_html::{Edit, Kind, Op, Property, Shape};
 use glory_render::{Error, NodeId};
 use serde::Deserialize;
@@ -20,15 +21,22 @@ pub fn id(node: NodeId) -> String {
         node.generation()
     )
 }
-fn property(value: Property) -> Result<Value, Error> {
+fn property(value: &Property) -> Result<Value, Error> {
     Ok(match value {
         Property::Text(text) => json!(text),
         Property::Bool(value) => json!(value),
         Property::SelectedKeys(keys) => json!(keys),
-        Property::RichDocument(value) => super::rich::document(&value),
+        Property::RichDocument(value) => super::rich::document(value),
     })
 }
-fn shape(shape: Shape) -> Result<Value, Error> {
+pub(super) fn display_value(value: DisplayValue) -> Value {
+    match value {
+        DisplayValue::Text(text) => json!(text),
+        DisplayValue::Flag(flag) => json!(flag),
+        DisplayValue::None => Value::Null,
+    }
+}
+pub(super) fn shape(shape: &Shape, display: Option<Value>) -> Result<Value, Error> {
     fn option(value: &glory_render::SelectOption) -> Value {
         json!({"key":value.key.as_str(),"label":value.label,"value":value.value,"disabled":value.disabled})
     }
@@ -49,9 +57,9 @@ fn shape(shape: Shape) -> Result<Value, Error> {
     });
     let pieces = shape
         .pieces
-        .into_iter()
+        .iter()
         .map(|piece| {
-            let kind = match piece.kind {
+            let kind = match &piece.kind {
                 Kind::Text(text) => json!({"text":text}),
                 Kind::Element {
                     tag,
@@ -59,8 +67,8 @@ fn shape(shape: Shape) -> Result<Value, Error> {
                     properties,
                 } => {
                     let properties = properties
-                        .into_iter()
-                        .map(|(k, v)| Ok((k.to_owned(), property(v)?)))
+                        .iter()
+                        .map(|(k, v)| Ok(((*k).to_owned(), property(v)?)))
                         .collect::<Result<serde_json::Map<_, _>, Error>>()?;
                     json!({"tag":tag,"attributes":attributes,"properties":properties})
                 }
@@ -74,20 +82,23 @@ fn shape(shape: Shape) -> Result<Value, Error> {
     if let Some(options) = options {
         value["options"] = options;
     }
+    if let Some(display) = display {
+        value["display"] = display;
+    }
     Ok(value)
 }
-pub fn op(op: Op) -> Result<Value, Error> {
+pub fn op(op: Op, display: Option<Value>) -> Result<Value, Error> {
     Ok(match op {
         Op::Create {
             id: node,
             shape: value,
             ..
-        } => json!({"op":"create","id":id(node),"shape":shape(value)?}),
+        } => json!({"op":"create","id":id(node),"shape":shape(&value, display)?}),
         Op::Patch { id: node, edits } => {
             let edits = edits.into_iter().map(|edit| Ok(match edit {
                 Edit::Revision(revision) => json!({"kind":"revision","value":revision.to_string()}),
                 Edit::Attribute { part, name, value } => json!({"kind":"attribute","part":part.name(),"name":name,"value":value}),
-                Edit::Property { part, name, value } => json!({"kind":"property","part":part.name(),"name":name,"value":property(value)?}),
+                Edit::Property { part, name, value } => json!({"kind":"property","part":part.name(),"name":name,"value":property(&value)?}),
                 Edit::Text { part, value } => json!({"kind":"text","part":part.name(),"value":value}),
             })).collect::<Result<Vec<_>,Error>>()?;
             json!({"op":"patch","id":id(node),"edits":edits})
@@ -200,6 +211,9 @@ pub enum WireEvent {
         outcome: String,
     },
     Activate,
+    DisplayClick {
+        slot: u16,
+    },
     Drag {
         phase: String,
         x: f64,

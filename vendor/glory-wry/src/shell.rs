@@ -2,24 +2,22 @@
 use crate::Renderer;
 mod assets;
 pub mod browser;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::task::Waker;
+use std::time::{Duration, Instant};
+
 pub use assets::{AssetProvider, AssetSource, MAX_RANGE_BYTES};
 use glory_core::executor::Executor;
 use glory_ui::{App, Widget};
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    rc::Rc,
-    sync::Arc,
-    task::Waker,
-    time::{Duration, Instant},
-};
-use tao::{
-    event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoop, EventLoopBuilder},
-    platform::run_return::EventLoopExtRunReturn,
-    window::WindowBuilder,
-};
-use wry::{WebViewBuilder, http::Response};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
+use tao::platform::run_return::EventLoopExtRunReturn;
+use tao::window::WindowBuilder;
+use wry::WebViewBuilder;
+use wry::http::Response;
 
 #[derive(Debug)]
 pub struct ShellError(pub String);
@@ -66,13 +64,10 @@ pub trait NativeLifecycle {
     }
     fn closed(&mut self, _window: &NativeWindow) {}
 }
+pub use tao::dpi::{LogicalSize, PhysicalPosition};
 #[cfg(target_os = "windows")]
 pub use tao::platform::windows::WindowExtWindows as NativeWindowExtWindows;
-pub use tao::window::Window as NativeWindow;
-pub use tao::{
-    dpi::{LogicalSize, PhysicalPosition},
-    window::Fullscreen,
-};
+pub use tao::window::{Fullscreen, Window as NativeWindow};
 pub struct Config {
     /// Install platform integrations on the main application WebView.
     /// String messages prefixed with `glory:native:` are reserved for these integrations.
@@ -118,6 +113,10 @@ impl Default for Config {
     }
 }
 impl Config {
+    #[cfg(test)]
+    pub(crate) fn validate_for_test(&self) -> Result<(), ShellError> {
+        self.document().map(|_| ())
+    }
     fn document(&self) -> Result<String, ShellError> {
         if !self.width.is_finite()
             || !self.height.is_finite()
@@ -132,6 +131,7 @@ impl Config {
                 || path.contains(['?', '#', '\\'])
                 || path.split('/').any(|p| p == ".." || p == ".")
                 || path == "/index.html"
+                || path.starts_with("/__glory/")
             {
                 return Err(ShellError("invalid Wry asset path".into()));
             }
@@ -259,11 +259,14 @@ fn drain_inbox_turn(
     for _ in 0..IPC_TURN_BUDGET {
         match inbox.pop() {
             Ok(Some(message)) => {
+                let flights_before = renderer.in_flight_batches();
                 let accepted = renderer.receive(&message)?;
                 *ready |= renderer.0.borrow().transport.ready;
                 if *ready && !renderer.in_flight() {
                     *deadline = None;
-                } else if accepted && deadline.is_some() {
+                } else if (*ready && renderer.in_flight_batches() < flights_before)
+                    || (accepted && deadline.is_some())
+                {
                     *deadline = Some(
                         Instant::now()
                             + if *ready {
@@ -343,10 +346,16 @@ impl Shell {
         } else {
             ""
         };
-        let policy = format!(
-            "default-src 'none'; script-src 'none'; style-src 'unsafe-inline' glory: http://glory.localhost; img-src glory: http://glory.localhost data:{preview_policy}; font-src glory: http://glory.localhost; base-uri 'none'; frame-src 'none'; form-action 'none'{media_policy}"
-        );
-        let asset_pool = config.asset_provider.map(assets::Pool::new).transpose()?;
+        let policy: Arc<str> = format!(
+            "default-src 'none'; script-src 'none'; connect-src 'self' glory: http://glory.localhost; style-src 'unsafe-inline' glory: http://glory.localhost; img-src glory: http://glory.localhost data:{preview_policy}; font-src glory: http://glory.localhost; base-uri 'none'; frame-src 'none'; form-action 'none'{media_policy}"
+        )
+        .into();
+        let batch_slot = crate::BatchSlot::new();
+        let protocol_batches = batch_slot.clone();
+        let asset_pool = config
+            .asset_provider
+            .map(|provider| assets::Pool::new(provider, policy.clone()))
+            .transpose()?;
         let mut context = config
             .webview_data_directory
             .map(|dir| wry::WebContext::new(Some(dir)));
@@ -359,11 +368,37 @@ impl Shell {
         let builder = builder
             .with_asynchronous_custom_protocol("glory".into(), move |_, request, responder| {
                 let path = request.uri().path();
+                if path == crate::BATCH_PULL_PATH {
+                    let allowed_host = request
+                        .uri()
+                        .host()
+                        .is_none_or(|host| host == "localhost" || host == "glory.localhost");
+                    let (status, mime, body) = if request.method() != "GET" || !allowed_host {
+                        (403, "text/plain", Vec::new())
+                    } else {
+                        match protocol_batches.take_for_query(request.uri().query()) {
+                            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
+                            Err(code) => (code, "text/plain", Vec::new()),
+                        }
+                    };
+                    responder.respond(
+                        Response::builder()
+                            .status(status)
+                            .header("Content-Type", mime)
+                            .header("Cache-Control", "no-store")
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Content-Security-Policy", &*policy)
+                            .body(Cow::Owned(body))
+                            .expect("validated batch response headers"),
+                    );
+                    return;
+                }
                 if request
                     .uri()
                     .host()
                     .is_none_or(|host| host == "localhost" || host == "glory.localhost")
                     && path != "/index.html"
+                    && !path.starts_with("/__glory/")
                     && !assets.contains_key(path)
                     && let Some(pool) = &asset_pool
                 {
@@ -389,7 +424,7 @@ impl Shell {
                         .status(status)
                         .header("Content-Type", mime)
                         .header("X-Content-Type-Options", "nosniff")
-                        .header("Content-Security-Policy", policy.as_str())
+                        .header("Content-Security-Policy", &*policy)
                         .body(Cow::Owned(body))
                         .expect("validated static response headers"),
                 );
@@ -442,6 +477,7 @@ impl Shell {
         if let Some(host) = &mut native {
             host.opened(&window, &waker)?;
         }
+        app.renderer.use_shell_pipeline_default()?;
         let mut result = Ok(());
         let mut ready = false;
         let mut exiting = false;
@@ -480,7 +516,14 @@ impl Shell {
                 if let Some(host)=&mut browser_host {host.poll(target);}
                 if native.as_mut().is_some_and(|host|match host.poll(&window) {Ok(quit)=>quit,Err(error)=>{result=Err(error);true}}) {return Ok(true);}
                 app.observe(&waker)?;
-                if let Some(script)=app.renderer.take_script()? {
+                while let Some(outbound)=app.renderer.take_outbound(crate::DEFAULT_PULL_THRESHOLD_BYTES)? {
+                    let script=match outbound {
+                        crate::Outbound::Inline(script)=>script,
+                        crate::Outbound::Pull {script,session,sequence,payload}=>{
+                            batch_slot.store(session,sequence,payload);
+                            script
+                        }
+                    };
                     webview.evaluate_script(&script).map_err(|e|ShellError(e.to_string()))?;
                     deadline=Some(Instant::now()+BATCH_ACK_TIMEOUT);
                 }
@@ -490,6 +533,7 @@ impl Shell {
             if !matches!(*flow,ControlFlow::Exit) {*flow=deadline.map_or(ControlFlow::Wait,ControlFlow::WaitUntil);}
         });
         inbox.close();
+        batch_slot.clear();
         if let Some(host) = &mut native {
             host.closed(&window);
         }
@@ -504,8 +548,115 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use glory_render::Render;
+
+    use super::*;
+
+    #[test]
+    fn turn_drains_bounded_ipc_batch_enabling_event_coalescing_and_resignals_remainder() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let (sender, receiver) = crate::host_inbox::channel(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let runtime = glory_render::RuntimeId::new();
+        let mut ids = glory_render::NodeIds::new(runtime);
+        let root = ids.allocate();
+        let mut renderer = crate::Renderer::new(runtime);
+        renderer
+            .apply(&[
+                glory_render::Mutation::Create {
+                    id: root,
+                    node: std::rc::Rc::new(glory_render::Descriptor::new(
+                        glory_render::Props::View,
+                    )),
+                },
+                glory_render::Mutation::Place {
+                    id: root,
+                    parent: None,
+                    before: None,
+                },
+            ])
+            .unwrap();
+        renderer
+            .listen(root, glory_render::EventKind::Scroll, true)
+            .unwrap();
+        let session = renderer.session();
+        let node = format!(
+            "{}.{}.{}",
+            root.runtime().value(),
+            root.slot(),
+            root.generation()
+        );
+
+        sender
+            .post(
+                serde_json::json!({"v": crate::protocol::VERSION, "session": session, "type": "ready"})
+                    .to_string(),
+            )
+            .unwrap();
+        for step in 1..=70 {
+            sender
+                .post(
+                    serde_json::json!({
+                        "v": crate::protocol::VERSION,
+                        "session": session,
+                        "type": "event",
+                        "node": node,
+                        "event": {
+                            "kind": "scroll",
+                            "x": 0.0,
+                            "y": step as f64,
+                            "viewport_width": 200.0,
+                            "viewport_height": 100.0
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        receiver.acknowledge();
+        let mut ready = false;
+        let mut deadline = Some(Instant::now() + STARTUP_TIMEOUT);
+        let (drained, has_pending) =
+            drain_inbox_turn(&receiver, &renderer, &mut ready, &mut deadline).unwrap();
+        assert_eq!(drained, IPC_TURN_BUDGET);
+        assert!(has_pending);
+        assert!(ready && deadline.is_none());
+        // Remaining 7 messages must trigger a single coalesced wake for the next turn.
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        let mut inputs = Vec::new();
+        renderer.drain(&mut inputs);
+        assert_eq!(
+            inputs.len(),
+            1,
+            "63 scroll inputs in one turn coalesce to 1"
+        );
+
+        assert!(
+            sender
+                .post("x".repeat(crate::protocol::MAX_IPC_BYTES + 1))
+                .is_err()
+        );
+        receiver.acknowledge();
+        let (rest, has_fault_pending) =
+            drain_inbox_turn(&receiver, &renderer, &mut ready, &mut deadline).unwrap();
+        assert_eq!(rest, 7);
+        assert!(has_fault_pending);
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+
+        inputs.clear();
+        renderer.drain(&mut inputs);
+        assert_eq!(inputs.len(), 1, "accepted prefix is observed before fault");
+
+        receiver.acknowledge();
+        assert!(drain_inbox_turn(&receiver, &renderer, &mut ready, &mut deadline).is_err());
+    }
 
     #[test]
     fn host_stalls_minimized_windows_and_queued_acks_do_not_false_timeout() {
@@ -513,15 +664,29 @@ mod tests {
         let mut last_turn = start;
         let mut deadline = Some(start + BATCH_ACK_TIMEOUT);
 
+        // A 45-second native modal dialog or OS sleep jump extends the deadline
+        // instead of charging the blocked host loop against the WebView.
         let after_modal = start + Duration::from_secs(45);
         update_deadline_for_host_state(&mut deadline, after_modal, &mut last_turn, true, false);
         assert!(deadline.unwrap() > after_modal);
 
+        // While minimized/hidden (WebView2 EcoQoS / occlusion suspension),
+        // background updates keep a fresh post-restore acknowledgement window.
         let while_minimized = after_modal + Duration::from_millis(500);
         deadline = Some(while_minimized + Duration::from_secs(1));
         update_deadline_for_host_state(&mut deadline, while_minimized, &mut last_turn, true, true);
         assert_eq!(deadline, Some(while_minimized + BATCH_ACK_TIMEOUT));
 
+        // Once visible and polling normally without IPC progress, the deadline expires.
+        let after_hang = while_minimized + BATCH_ACK_TIMEOUT;
+        for step in 1..=60 {
+            let tick = while_minimized + Duration::from_millis(500 * step);
+            update_deadline_for_host_state(&mut deadline, tick, &mut last_turn, true, false);
+        }
+        assert!(after_hang >= deadline.unwrap());
+
+        // An Ack queued behind > IPC_TURN_BUDGET input events keeps has_pending=true
+        // and refreshes the deadline until the Ack is drained on the next turn.
         let (sender, receiver) = crate::host_inbox::channel(|| {});
         let runtime = glory_render::RuntimeId::new();
         let mut ids = glory_render::NodeIds::new(runtime);
@@ -531,7 +696,9 @@ mod tests {
             .apply(&[
                 glory_render::Mutation::Create {
                     id: root,
-                    node: Box::new(glory_render::Descriptor::new(glory_render::Props::View)),
+                    node: std::rc::Rc::new(glory_render::Descriptor::new(
+                        glory_render::Props::View,
+                    )),
                 },
                 glory_render::Mutation::Place {
                     id: root,
@@ -563,7 +730,9 @@ mod tests {
 
         let script = renderer.take_script().unwrap().unwrap();
         assert!(renderer.in_flight() && script.contains("__gloryWryReceive"));
-        ack_deadline = Some(Instant::now() - Duration::from_secs(1));
+        // Simulate an already-expired deadline when a burst of 70 scroll events + Ack arrives.
+        let expired = Instant::now() - Duration::from_secs(1);
+        ack_deadline = Some(expired);
         for step in 1..=70 {
             sender
                 .post(

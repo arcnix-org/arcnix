@@ -250,11 +250,12 @@ impl Pen {
                 classes.push("ansi-bg-inverse");
             }
         }
-        let mut style = Style::new();
+        let mut inline_foreground = None;
+        let mut inline_background = None;
         let mut names = Vec::new();
         for (color, prefix, slot) in [
-            (foreground, "ansi-fg-", &mut style.color),
-            (background, "ansi-bg-", &mut style.background),
+            (foreground, "ansi-fg-", &mut inline_foreground),
+            (background, "ansi-bg-", &mut inline_background),
         ] {
             match color {
                 TermColor::Default => {}
@@ -262,6 +263,13 @@ impl Pen {
                 TermColor::Indexed(n) => *slot = Some(palette(n)),
                 TermColor::Rgb(r, g, b) => *slot = Some(Color(r, g, b, 255)),
             }
+        }
+        let mut style = Style::new();
+        if let Some(color) = inline_foreground {
+            style = style.color(color);
+        }
+        if let Some(color) = inline_background {
+            style = style.background(color);
         }
         for (on, class) in [
             (self.bold, "ansi-bold"),
@@ -473,8 +481,8 @@ mod tests {
         };
         let (class, style) = pen.presentation();
         assert_eq!(class, "ansi");
-        assert_eq!(style.color, Some(Color(255, 0, 0, 255)));
-        assert_eq!(style.background, Some(Color(1, 2, 3, 255)));
+        assert_eq!(style.get_color(), Some(Color(255, 0, 0, 255)));
+        assert_eq!(style.get_background(), Some(Color(1, 2, 3, 255)));
         assert_eq!(palette(16), Color(0, 0, 0, 255));
         assert_eq!(palette(231), Color(255, 255, 255, 255));
         assert_eq!(palette(244), Color(128, 128, 128, 255));
