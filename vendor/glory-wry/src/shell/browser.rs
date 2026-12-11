@@ -1,18 +1,16 @@
 //! Explicit HTTP(S) reader windows, isolated from the trusted UI WebView.
 //! No IPC, application protocols, bootstrap or application credentials are
 //! installed in page windows. Native callbacks enqueue bounded observations.
-use super::{Message, ShellError};
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex},
-    task::Waker,
-};
-use tao::{
-    event::WindowEvent,
-    event_loop::EventLoopWindowTarget,
-    window::{Window, WindowBuilder, WindowId},
-};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::task::Waker;
+
+use tao::event::WindowEvent;
+use tao::event_loop::EventLoopWindowTarget;
+use tao::window::{Window, WindowBuilder, WindowId};
 use wry::{WebView, WebViewBuilder};
+
+use super::{Message, ShellError};
 const LIMIT: usize = 16;
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -63,7 +61,12 @@ pub fn valid_url(value: &str) -> bool {
         && !value.chars().any(char::is_control)
         && url::Url::parse(value).is_ok_and(|url| {
             matches!(url.scheme(), "http" | "https")
-                && url.host_str().is_some()
+                && url.host_str().is_some_and(|host| {
+                    !host.eq_ignore_ascii_case("glory.localhost")
+                        && !host
+                            .get(host.len().saturating_sub(".glory.localhost".len())..)
+                            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".glory.localhost"))
+                })
                 && url.username().is_empty()
                 && url.password().is_none()
         })
@@ -428,6 +431,9 @@ mod tests {
         for value in [
             "file:///private/a",
             "glory://localhost/index.html",
+            "http://glory.localhost/index.html",
+            "HTTP://GLORY.LOCALHOST/media",
+            "https://sub.glory.localhost/path",
             "javascript:bad()",
             "https://user:secret@example.org",
         ] {

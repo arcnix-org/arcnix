@@ -75,7 +75,7 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 调试构建可在具有图形会话、Node.js 22+ 和 Paramiko 的 Ubuntu 上运行 `python tools/ubuntu_browser_smoke.py --exe target/debug/arcnix`。脚本使用独立配置与回环 SSH/HTTP/TLS fixture，验证桌面图标、连接保持、远端名称与资源、证书错误、标签页、遮挡和服务器 cookie 隔离；有效 HTTPS 使用 `example.com`。默认验证 X11 与 Wayland，也可用 `--backend x11` 或 `--backend wayland` 指定当前可用的显示后端。结果保存在 `artifacts/ubuntu-issues/runtime`。
 
-界面和状态逻辑由 Rust 编写，Glory Wry 使用系统 WebView 作为桌面渲染宿主；无需 Web 服务器或远程 Agent。当前使用 Glory `0.10.0`（含工作区补丁 `vendor/glory-wry`）、Sapid `0.10.0` 与 Kartis `0.10.0`，不依赖本机上的其他源码仓库。
+界面和状态逻辑由 Rust 编写，Glory Wry 使用系统 WebView 作为桌面渲染宿主；无需 Web 服务器或远程 Agent。当前使用 Glory `0.11.0`（含工作区补丁 `vendor/glory-wry`）、Sapid `0.11.0` 与 Kartis `0.11.0`，不依赖本机上的其他源码仓库。
 
 ## 使用
 

@@ -10,11 +10,7 @@ const HANDLE: f64 = 10.0;
 const MIN_PANE: f64 = 260.0;
 
 fn slot_style(ratio: f64) -> Style {
-    Style {
-        grow: Some(ratio),
-        shrink: Some(1.0),
-        ..Style::new().width(Length::Px(0.0))
-    }
+    Style::new().width(Length::Px(0.0)).grow(ratio).shrink(1.0)
 }
 
 fn bounded_ratio(ratio: f64, width: f64) -> f64 {

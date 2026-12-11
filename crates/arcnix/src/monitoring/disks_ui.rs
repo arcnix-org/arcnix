@@ -434,10 +434,7 @@ fn partition_ui(ui: Ui, part: Cage<(usize, Partition)>) -> impl Widget {
 }
 
 fn swatch(color: Color) -> Style {
-    Style {
-        background: Some(color),
-        ..Default::default()
-    }
+    Style::new().background(color)
 }
 
 fn disk_ui(ui: Ui, card: Cage<DiskCard>) -> impl Widget {

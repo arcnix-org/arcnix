@@ -73,8 +73,9 @@ in the actual system WebView.
 | Native lifecycle | Optional `Config::native` on the window thread; application-owned tray/close/shutdown integration, absent by default |
 | Platform | Wry system WebView and Tao event loop on Windows/macOS/Linux; Linux uses Tao's GTK container for X11/Wayland |
 
-Sparse display/XML templates still return `Unsupported` during preflight and
-direct application. The HTML mapper retains its remount requirement
+Sparse HTML display templates deduplicate static markup across instances while
+routing slot updates and `DisplayClick` events; arbitrary XML templates return
+`Unsupported`. The HTML mapper retains its remount requirement
 for physical tag changes.
 
 `Renderer::set_author_css` updates the trusted application CSS layer (up to 1 MiB)
@@ -98,7 +99,12 @@ established by this adapter's tests.
 
 `Renderer` can be used without `shell`. A custom host installs
 `initialization_script()`, forwards IPC to `receive()`, sends `take_script()`
-through its WebView and pumps the native App on its own event loop. Callbacks
+(or `take_outbound(threshold)` paired with `BatchSlot`) through its WebView
+and pumps the native App on its own event loop. In the stock `Shell`, batches
+below `DEFAULT_PULL_THRESHOLD_BYTES` (16 KiB) evaluate inline via
+`window.__gloryWryReceive(...)`, while larger batches stage raw UTF-8 JSON in
+a single-use `BatchSlot` fetched over `/__glory/batch` so the WebView JS parser
+never compiles multi-megabyte JSON literals as script source. Callbacks
 enqueue only; business code runs during App observation. One document session
 and monotonically ordered/acknowledged batches prevent stale windows from
 addressing another consumer. Node addresses include runtime, slot and generation;
@@ -120,8 +126,14 @@ is terminal: the shell processes the accepted FIFO prefix and then fails,
 rather than discarding acknowledgements or terminal input and continuing.
 Closing the inbox releases its bodies and refuses late callbacks. WebView's
 allocation of an incoming callback body remains outside this inbox budget.
-Only one batch is in flight. The stock shell fails on document startup or batch
-acknowledgement timeout after 15 seconds. These are transfer/admission limits,
+At most `MAX_PIPELINE_BATCHES` (`8`) outbound command batches may be in flight
+concurrently, sharing the 8 MiB total pending-command
+byte budget across queued and unacknowledged batches. `Shell` defaults to
+`DEFAULT_PIPELINE_BATCHES = 4`, and standalone `Renderer` callers default to `1`.
+Both honor explicit depths from `1..=8` set via `Renderer::set_outbound_pipeline`.
+The stock shell fails on document startup timeout after 60 seconds
+or batch acknowledgement timeout after 30 seconds without IPC progress, while discounting host modal-loop/sleep gaps
+and minimized/hidden window occlusion suspension. These are transfer/admission limits,
 not limits on WebView or OS allocation. The shell serves a local document with
 CSP and blocks navigation; bootstrap scripts are explicit trusted application
 code, not IPC commands.

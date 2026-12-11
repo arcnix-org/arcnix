@@ -10,6 +10,8 @@ mod local_media;
 mod protocol;
 mod rich;
 pub use local_media::{LocalMedia, MediaKind};
+#[cfg(test)]
+mod pipeline_tests;
 #[cfg(all(
     feature = "shell",
     any(target_os = "macos", target_os = "windows", target_os = "linux")
@@ -18,19 +20,136 @@ pub mod shell;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use glory_html::{Mapper, Op, Sink};
-use glory_render::{
-    memory::{Memory, Subtree},
-    *,
-};
+use glory_render::memory::{Memory, Subtree};
+use glory_render::*;
 use protocol::{Payload, WireEvent};
 use serde_json::{Value, json};
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-    sync::atomic::{AtomicU64, Ordering},
-};
+
+/// Internal custom-protocol endpoint serving staged large JSON command batches.
+pub const BATCH_PULL_PATH: &str = "/__glory/batch";
+/// Default UTF-8 byte threshold at or above which `Shell` pulls outbound JSON
+/// batches over the local custom protocol instead of embedding JSON in JS source.
+pub const DEFAULT_PULL_THRESHOLD_BYTES: usize = 16 * 1024;
+/// Default number of unacknowledged outbound command batches `Shell` allows in flight.
+pub const DEFAULT_PIPELINE_BATCHES: usize = 4;
+/// Hard ceiling on unacknowledged outbound command batches in flight per document.
+pub const MAX_PIPELINE_BATCHES: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outbound {
+    /// Small batch evaluated directly via `window.__gloryWryReceive(...)`.
+    Inline(String),
+    /// Large batch staged as raw UTF-8 JSON bytes for one-shot custom-protocol pull,
+    /// accompanied by a tiny `window.__gloryWryPull(session, sequence)` trigger script.
+    Pull {
+        script: String,
+        session: String,
+        sequence: u64,
+        payload: Vec<u8>,
+    },
+}
+
+struct StagedBatch {
+    session: String,
+    sequence: String,
+    payload: Vec<u8>,
+}
+
+/// Bounded staging queue for pipelined in-flight outbound JSON pull batches.
+#[derive(Clone, Default)]
+pub struct BatchSlot(Arc<Mutex<VecDeque<StagedBatch>>>);
+
+fn parse_batch_query(query: Option<&str>) -> Option<(&str, &str)> {
+    let query = query?;
+    if query.len() > 512 {
+        return None;
+    }
+    let mut session = None;
+    let mut seq = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if value.is_empty() || value.len() > 128 {
+            return None;
+        }
+        match key {
+            "session"
+                if session.is_none()
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) =>
+            {
+                session = Some(value);
+            }
+            "seq" if seq.is_none() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                seq = Some(value);
+            }
+            _ => return None,
+        }
+    }
+    Some((session?, seq?))
+}
+
+impl BatchSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn store(&self, session: String, sequence: u64, payload: Vec<u8>) {
+        let mut guard = self.0.lock().expect("Wry batch slot");
+        if guard
+            .front()
+            .is_some_and(|staged| staged.session != session)
+        {
+            guard.clear();
+        }
+        let sequence_str = sequence.to_string();
+        if let Some(existing) = guard
+            .iter_mut()
+            .find(|staged| staged.sequence == sequence_str)
+        {
+            existing.payload = payload;
+            return;
+        }
+        if guard.len() >= MAX_PIPELINE_BATCHES {
+            guard.pop_front();
+        }
+        guard.push_back(StagedBatch {
+            session,
+            sequence: sequence_str,
+            payload,
+        });
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().expect("Wry batch slot").clear();
+    }
+
+    /// Atomically consume the staged UTF-8 JSON batch matching `session` and `seq`.
+    /// Mismatched sessions (`403`) or sequences (`409`) preserve staged batches.
+    pub fn take_for_query(&self, query: Option<&str>) -> Result<Vec<u8>, u16> {
+        let Some((session, seq)) = parse_batch_query(query) else {
+            return Err(400);
+        };
+        let mut guard = self.0.lock().expect("Wry batch slot");
+        let Some(first) = guard.front() else {
+            return Err(404);
+        };
+        if first.session != session {
+            return Err(403);
+        }
+        let Some(pos) = guard.iter().position(|staged| staged.sequence == seq) else {
+            return Err(409);
+        };
+        Ok(guard.remove(pos).expect("verified staged batch").payload)
+    }
+}
 
 /// The interpreter is shared by the native shell and browser transport tests.
 pub const INTERPRETER: &str = concat!(
@@ -68,13 +187,19 @@ struct Transport {
     session: String,
     commands: Vec<String>,
     bytes: usize,
+    in_flight_bytes: usize,
     ready: bool,
     sequence: u64,
-    flight: Option<u64>,
+    flights: VecDeque<(u64, usize)>,
+    max_pipeline: Option<usize>,
     fault: Option<Error>,
     closed: bool,
 }
 impl Transport {
+    fn pipeline_depth(&self) -> usize {
+        self.max_pipeline.unwrap_or(1)
+    }
+
     fn check(&self) -> Result<(), Error> {
         if self.closed {
             return Err(Error::Backend("Wry document closed".into()));
@@ -88,7 +213,7 @@ impl Transport {
         self.check()?;
         let text = command.to_string();
         let bytes = self.bytes.saturating_add(text.len() + 1);
-        if bytes > protocol::MAX_PENDING_BYTES {
+        if self.in_flight_bytes.saturating_add(bytes) > protocol::MAX_PENDING_BYTES {
             let error = Error::Backend("Wry pending command budget exceeded".into());
             self.fault = Some(error.clone());
             return Err(error);
@@ -98,6 +223,33 @@ impl Transport {
         Ok(())
     }
 }
+struct DisplayDeclaration {
+    id: u64,
+    references: usize,
+}
+const MAX_CACHED_PLANS: usize = 64;
+const MAX_CACHED_PLAN_NODES: usize = 4096;
+const MAX_CACHED_PLAN_BYTES: usize = 1024 * 1024;
+
+struct PlanDeclaration {
+    id: u64,
+    source: WeakPlan,
+    weight: (usize, usize),
+}
+#[derive(Default)]
+struct PlanState {
+    declarations: HashMap<usize, PlanDeclaration>,
+    next_declaration: u64,
+}
+
+#[derive(Default)]
+struct DisplayState {
+    queue: Rc<glory_html::display::Queue>,
+    frames: NodeMap<Rc<glory_html::display::Frame>>,
+    owners: HashMap<*const glory_html::display::Frame, NodeId>,
+    declarations: HashMap<usize, DisplayDeclaration>,
+    next_declaration: u64,
+}
 struct State {
     files: Option<FileDocumentId>,
     local_media: bool,
@@ -105,6 +257,8 @@ struct State {
     mapper: Mapper,
     transport: Transport,
     nodes: NodeMap<Live>,
+    display: DisplayState,
+    plans: PlanState,
     pending: BTreeMap<QueryToken, Pending>,
     inputs: Vec<Input>,
     input_bytes: usize,
@@ -113,34 +267,243 @@ struct State {
 struct Output<'a> {
     transport: &'a mut Transport,
     nodes: &'a mut NodeMap<Live>,
+    display: &'a mut DisplayState,
+    plans: &'a mut PlanState,
     pending: &'a mut BTreeMap<QueryToken, Pending>,
     inputs: &'a mut Vec<Input>,
 }
 impl Sink for Output<'_> {
     fn apply(&mut self, op: Op) -> Result<(), Error> {
-        match &op {
-            Op::Create { id, .. } => {
-                self.nodes.insert(*id, Live::default());
+        let mut root_frame: Option<(NodeId, Rc<glory_html::display::Frame>, usize, Option<u64>)> =
+            None;
+        let display = if let Op::Create { id, shape, .. } = &op {
+            match &shape.display {
+                Some(glory_html::display::Placement::Root(frame)) => {
+                    let key = frame.compiled() as *const _ as usize;
+                    let (decl_id, wire, assigned) =
+                        if let Some(existing) = self.display.declarations.get(&key) {
+                            (existing.id, None, None)
+                        } else {
+                            let next = self
+                                .display
+                                .next_declaration
+                                .checked_add(1)
+                                .ok_or(Error::InvalidProps("Wry display declaration budget"))?;
+                            (next, Some(frame.compiled().wire.as_str()), Some(next))
+                        };
+                    let values = (0..frame.compiled().slots.len())
+                        .map(|slot| frame.value(slot as u16).map(protocol::display_value))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    root_frame = Some((*id, frame.clone(), key, assigned));
+                    Some(json!({
+                        "kind": "root",
+                        "declaration": decl_id.to_string(),
+                        "wire": wire,
+                        "values": values,
+                    }))
+                }
+                Some(glory_html::display::Placement::Outlet { frame, slot }) => {
+                    let owner = *self
+                        .display
+                        .owners
+                        .get(&Rc::as_ptr(frame))
+                        .ok_or(Error::InvalidPlacement("missing Wry template owner"))?;
+                    Some(json!({
+                        "kind": "outlet",
+                        "owner": protocol::id(owner),
+                        "slot": slot,
+                    }))
+                }
+                None => None,
             }
-            Op::Dispose { subtree, .. } => {
-                for &id in subtree {
-                    if let Some(live) = self.nodes.remove(&id) {
-                        for token in live.queries {
-                            if let Some(pending) = self.pending.remove(&token) {
-                                self.inputs.push(Input::Response {
-                                    token,
-                                    applied: pending.applied,
-                                    result: Err(Error::NodeGone(id)),
-                                });
-                            }
+        } else {
+            None
+        };
+        let created = if let Op::Create { id, .. } = &op {
+            Some(*id)
+        } else {
+            None
+        };
+        let disposed = if let Op::Dispose { subtree, .. } = &op {
+            Some(subtree.clone())
+        } else {
+            None
+        };
+        let command = protocol::op(op, display)?;
+        self.transport.push(command)?;
+        if let Some(id) = created {
+            self.nodes.insert(id, Live::default());
+        }
+        if let Some((id, frame, key, assigned)) = root_frame {
+            if let Some(decl_id) = assigned {
+                self.display.next_declaration = decl_id;
+                self.display.declarations.insert(
+                    key,
+                    DisplayDeclaration {
+                        id: decl_id,
+                        references: 1,
+                    },
+                );
+            } else if let Some(existing) = self.display.declarations.get_mut(&key) {
+                existing.references += 1;
+            }
+            self.display.owners.insert(Rc::as_ptr(&frame), id);
+            frame.bind(&self.display.queue, id);
+            self.display.frames.insert(id, frame);
+        }
+        if let Some(subtree) = disposed {
+            for &id in &subtree {
+                if let Some(frame) = self.display.frames.remove(&id) {
+                    self.display.owners.remove(&Rc::as_ptr(&frame));
+                    let key = frame.compiled() as *const _ as usize;
+                    if let Some(decl) = self.display.declarations.get_mut(&key) {
+                        decl.references = decl.references.saturating_sub(1);
+                        if decl.references == 0 {
+                            self.display.declarations.remove(&key);
+                        }
+                    }
+                }
+                if let Some(live) = self.nodes.remove(&id) {
+                    for token in live.queries {
+                        if let Some(pending) = self.pending.remove(&token) {
+                            self.inputs.push(Input::Response {
+                                token,
+                                applied: pending.applied,
+                                result: Err(Error::NodeGone(id)),
+                            });
                         }
                     }
                 }
             }
-            _ => {}
         }
-        let command = protocol::op(op)?;
+        Ok(())
+    }
+
+    fn create_plan(
+        &mut self,
+        plan: &Plan,
+        ids: &[NodeId],
+        keys: &[u64],
+        shape: &glory_html::PlanShape,
+    ) -> Result<(), Error> {
+        shape.validate_instance(plan, ids, keys)?;
+        if shape.shapes.iter().any(|s| s.display.is_some()) {
+            for (index, node) in shape.shapes.iter().enumerate() {
+                self.apply(Op::Create {
+                    id: ids[index],
+                    key: keys[index],
+                    shape: node.clone(),
+                })?;
+                if let Some(parent) = shape.parents[index] {
+                    self.apply(Op::Place {
+                        id: ids[index],
+                        parent: Some(ids[parent]),
+                        before: None,
+                    })?;
+                }
+            }
+            return Ok(());
+        }
+        let mut seen = BTreeSet::new();
+        for (index, (id, node_shape)) in ids.iter().zip(&shape.shapes).enumerate() {
+            if self.nodes.get(id).is_some() || !seen.insert(*id) {
+                return Err(Error::DuplicateNode(*id));
+            }
+            if !node_shape.pieces.is_empty() {
+                node_shape.root_part()?;
+            }
+            if let Some(parent) = shape.parents[index] {
+                let parent_shape = &shape.shapes[parent];
+                if !parent_shape.pieces.is_empty() && parent_shape.children.is_none() {
+                    return Err(Error::InvalidProps("node has no HTML child slot"));
+                }
+            }
+        }
+        let mut dead: Vec<(usize, u64)> = self
+            .plans
+            .declarations
+            .iter()
+            .filter_map(|(&key, decl)| decl.source.upgrade().is_none().then_some((key, decl.id)))
+            .collect();
+        dead.sort_unstable_by_key(|&(_, id)| id);
+        let key = plan.identity();
+        let hit = self
+            .plans
+            .declarations
+            .get(&key)
+            .filter(|decl| decl.source.upgrade().is_some_and(|p| p.same(plan)))
+            .map(|decl| decl.id);
+        let (decl_id, wire_shapes, insert_new) = if let Some(existing_id) = hit {
+            (Some(existing_id), None, None)
+        } else {
+            let shapes = shape
+                .shapes
+                .iter()
+                .map(|node| protocol::shape(node, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut surviving_len = 0usize;
+            let mut surviving_nodes = 0usize;
+            let mut surviving_bytes = 0usize;
+            for decl in self.plans.declarations.values() {
+                if decl.source.upgrade().is_some() {
+                    surviving_len += 1;
+                    surviving_nodes += decl.weight.0;
+                    surviving_bytes += decl.weight.1;
+                }
+            }
+            let (w_nodes, w_bytes) = shape.weight();
+            if surviving_len < MAX_CACHED_PLANS
+                && surviving_nodes.saturating_add(w_nodes) <= MAX_CACHED_PLAN_NODES
+                && surviving_bytes.saturating_add(w_bytes) <= MAX_CACHED_PLAN_BYTES
+            {
+                let next = self
+                    .plans
+                    .next_declaration
+                    .checked_add(1)
+                    .ok_or(Error::InvalidProps("Wry plan declaration budget"))?;
+                (
+                    Some(next),
+                    Some(shapes),
+                    Some((
+                        key,
+                        PlanDeclaration {
+                            id: next,
+                            source: plan.downgrade(),
+                            weight: (w_nodes, w_bytes),
+                        },
+                    )),
+                )
+            } else {
+                (None, Some(shapes), None)
+            }
+        };
+        let mut command = json!({
+            "op": "create_plan",
+            "declaration": decl_id.map(|n| n.to_string()),
+            "ids": ids.iter().copied().map(protocol::id).collect::<Vec<_>>(),
+        });
+        if let Some(shapes) = wire_shapes {
+            command["shapes"] = Value::Array(shapes);
+            command["parents"] = json!(shape.parents);
+        }
+        if !dead.is_empty() {
+            command["retire"] = json!(
+                dead.iter()
+                    .map(|&(_, id)| id.to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
         self.transport.push(command)?;
+        for (dead_key, _) in dead {
+            self.plans.declarations.remove(&dead_key);
+        }
+        if let Some((insert_key, decl)) = insert_new {
+            self.plans.next_declaration = decl.id;
+            self.plans.declarations.insert(insert_key, decl);
+        }
+        for &id in ids {
+            self.nodes.insert(id, Live::default());
+        }
         Ok(())
     }
 }
@@ -163,21 +526,25 @@ impl Renderer {
                 session: format!("{}.{}", runtime.value(), document),
                 commands: Vec::new(),
                 bytes: 0,
+                in_flight_bytes: 0,
                 ready: false,
                 sequence: 0,
-                flight: None,
+                flights: VecDeque::new(),
+                max_pipeline: None,
                 fault: None,
                 closed: false,
             },
             nodes: NodeMap::default(),
+            display: DisplayState::default(),
+            plans: PlanState::default(),
             pending: BTreeMap::new(),
             inputs: Vec::new(),
             input_bytes: 0,
             edit_receipts: BTreeMap::new(),
         })))
     }
-    /// Explicit write-only clipboard opt-in, before shell initialization. The platform may still refuse a
-    /// request; completion carries the actual outcome and original revision.
+    /// Explicit write-only clipboard opt-in, before shell initialization. The platform may still
+    /// refuse a request; completion carries the actual outcome and original revision.
     pub fn enable_text_clipboard(&self) {
         self.0.borrow_mut().text_clipboard = true;
     }
@@ -197,15 +564,64 @@ impl Renderer {
     pub fn initialization_script(&self) -> String {
         format!(
             "({INTERPRETER})({});",
-            json!({"v":protocol::VERSION,"session":self.session(),"maxIpcBytes":protocol::MAX_IPC_BYTES,"keyBindings":keys::profiles(),"maxDeferredBytes":protocol::MAX_PENDING_BYTES,"textClipboard":self.0.borrow().text_clipboard,"files":self.0.borrow().files.is_some()})
+            json!({"v":protocol::VERSION,"session":self.session(),"maxIpcBytes":protocol::MAX_IPC_BYTES,"maxPipelineBatches":MAX_PIPELINE_BATCHES,"keyBindings":keys::profiles(),"maxDeferredBytes":protocol::MAX_PENDING_BYTES,"textClipboard":self.0.borrow().text_clipboard,"files":self.0.borrow().files.is_some()})
         )
     }
-    /// Take at most one ordered batch; the WebView must acknowledge it before
-    /// another is sent. Acknowledgement means DOM execution, never presentation.
-    pub fn take_script(&self) -> Result<Option<String>, Error> {
+    /// Configure the maximum number of unacknowledged outbound command batches
+    /// (`1..=MAX_PIPELINE_BATCHES`) allowed in flight concurrently.
+    pub fn set_outbound_pipeline(&self, max_batches: usize) -> Result<(), Error> {
+        if !(1..=MAX_PIPELINE_BATCHES).contains(&max_batches) {
+            return Err(Error::InvalidProps(
+                "Wry outbound pipeline depth must be within 1..=8",
+            ));
+        }
         let mut state = self.0.borrow_mut();
         state.transport.check()?;
-        if !state.transport.ready || state.transport.flight.is_some() {
+        state.transport.max_pipeline = Some(max_batches);
+        Ok(())
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "shell",
+            any(target_os = "macos", target_os = "windows", target_os = "linux")
+        )
+    ))]
+    fn use_shell_pipeline_default(&self) -> Result<(), Error> {
+        let mut state = self.0.borrow_mut();
+        state.transport.check()?;
+        state
+            .transport
+            .max_pipeline
+            .get_or_insert(DEFAULT_PIPELINE_BATCHES);
+        Ok(())
+    }
+
+    pub fn outbound_pipeline(&self) -> usize {
+        self.0.borrow().transport.pipeline_depth()
+    }
+    pub fn in_flight_batches(&self) -> usize {
+        self.0.borrow().transport.flights.len()
+    }
+    /// Take at most one ordered batch within the configured outbound pipeline window.
+    /// Acknowledgement means DOM execution, never presentation.
+    pub fn take_script(&self) -> Result<Option<String>, Error> {
+        Ok(match self.take_outbound(usize::MAX)? {
+            Some(Outbound::Inline(script)) => Some(script),
+            Some(Outbound::Pull { .. }) => unreachable!("usize::MAX disables pull staging"),
+            None => None,
+        })
+    }
+
+    /// Take at most one ordered batch within the configured pipeline window, switching
+    /// to raw UTF-8 JSON pull staging whenever the serialized batch reaches `pull_threshold_bytes`.
+    pub fn take_outbound(&self, pull_threshold_bytes: usize) -> Result<Option<Outbound>, Error> {
+        let mut state = self.0.borrow_mut();
+        state.transport.check()?;
+        if !state.transport.ready
+            || state.transport.flights.len() >= state.transport.pipeline_depth()
+        {
             return Ok(None);
         }
         // After App has consumed the proposal and committed bindings, acknowledge
@@ -246,19 +662,39 @@ impl Renderer {
             .sequence
             .checked_add(1)
             .ok_or(Error::InvalidProps("Wry batch sequence exhausted"))?;
-        transport.flight = Some(transport.sequence);
         let commands = std::mem::take(&mut transport.commands).join(",");
-        transport.bytes = 0;
-        Ok(Some(format!(
-            "window.__gloryWryReceive({{\"v\":{},\"session\":{},\"sequence\":{},\"commands\":[{}]}});",
+        let flight_bytes = std::mem::replace(&mut transport.bytes, 0);
+        transport.in_flight_bytes = transport.in_flight_bytes.saturating_add(flight_bytes);
+        transport
+            .flights
+            .push_back((transport.sequence, flight_bytes));
+        let sequence_str = transport.sequence.to_string();
+        let batch_json = format!(
+            "{{\"v\":{},\"session\":{},\"sequence\":{},\"commands\":[{}]}}",
             protocol::VERSION,
             json!(transport.session),
-            json!(transport.sequence.to_string()),
+            json!(sequence_str),
             commands
-        )))
+        );
+        if batch_json.len() >= pull_threshold_bytes {
+            Ok(Some(Outbound::Pull {
+                script: format!(
+                    "window.__gloryWryPull({},{});",
+                    json!(transport.session),
+                    json!(sequence_str),
+                ),
+                session: transport.session.clone(),
+                sequence: transport.sequence,
+                payload: batch_json.into_bytes(),
+            }))
+        } else {
+            Ok(Some(Outbound::Inline(format!(
+                "window.__gloryWryReceive({batch_json});"
+            ))))
+        }
     }
     pub fn in_flight(&self) -> bool {
-        self.0.borrow().transport.flight.is_some()
+        !self.0.borrow().transport.flights.is_empty()
     }
     pub fn close(&self) {
         let mut state = self.0.borrow_mut();
@@ -266,7 +702,12 @@ impl Renderer {
         state.transport.commands.clear();
         state.edit_receipts.clear();
         state.transport.bytes = 0;
-        state.transport.flight = None;
+        state.transport.in_flight_bytes = 0;
+        state.transport.flights.clear();
+        let _ = state.display.queue.take();
+        state.display.frames = NodeMap::default();
+        state.display.owners.clear();
+        state.display.declarations.clear();
         let pending = std::mem::take(&mut state.pending);
         for (token, pending) in pending {
             if let Some(live) = state.nodes.get_mut(&pending.query.node()) {
@@ -314,10 +755,15 @@ impl Renderer {
             }
             Payload::Ack { sequence } => {
                 let sequence = protocol::integer(&sequence)?;
-                if state.transport.flight != Some(sequence) {
+                let Some((expected, bytes)) = state.transport.flights.pop_front() else {
+                    return Err(Error::InvalidResponse("Wry batch acknowledgement"));
+                };
+                if expected != sequence {
+                    state.transport.flights.push_front((expected, bytes));
                     return Err(Error::InvalidResponse("Wry batch acknowledgement"));
                 }
-                state.transport.flight = None;
+                state.transport.in_flight_bytes =
+                    state.transport.in_flight_bytes.saturating_sub(bytes);
             }
             Payload::LayerBounds {
                 node,
@@ -585,12 +1031,20 @@ impl Renderer {
 // Refuse host behavior that has not been implemented, before staged UI changes.
 fn preflight(node: DescriptorView<'_>, patch: Option<&Patch>) -> Result<(), Error> {
     glory_html::preflight(node, patch)?;
-    if node
-        .options
-        .get::<glory_html::display::Placement>()
-        .is_some()
-    {
-        return Err(Error::Unsupported("Wry sparse display templates"));
+    if let Some(placement) = node.options.get::<glory_html::display::Placement>() {
+        if !matches!(node.props, Props::Group) {
+            return Err(Error::InvalidProps("display placement requires a Group"));
+        }
+        if let glory_html::display::Placement::Outlet { frame, slot } = placement
+            && !frame.compiled().slots.get(*slot as usize).is_some_and(|s| {
+                matches!(
+                    s.kind,
+                    glory_html::template::Kind::Children | glory_html::template::Kind::Range
+                )
+            })
+        {
+            return Err(Error::InvalidPlacement("display outlet kind"));
+        }
     }
     Ok(())
 }
@@ -598,6 +1052,7 @@ fn supported_event(kind: EventKind) -> bool {
     matches!(
         kind,
         EventKind::Activate
+            | EventKind::DisplayClick
             | EventKind::Submit
             | EventKind::Reset
             | EventKind::ValueChanged
@@ -647,6 +1102,28 @@ fn supported_event(kind: EventKind) -> bool {
     )
 }
 impl Render for Renderer {
+    fn flush_display(&mut self) -> Result<(), Error> {
+        let mut state = self.0.borrow_mut();
+        state.transport.check()?;
+        for id in state.display.queue.take() {
+            let Some(frame) = state.display.frames.get(&id).cloned() else {
+                continue;
+            };
+            let changes = frame.take_changes();
+            if !changes.is_empty() {
+                let values: Vec<_> = changes
+                    .into_iter()
+                    .map(|(slot, value)| json!([slot, protocol::display_value(value)]))
+                    .collect();
+                state.transport.push(json!({
+                    "op": "display",
+                    "id": protocol::id(id),
+                    "values": values,
+                }))?;
+            }
+        }
+        Ok(())
+    }
     fn preflight(&self, node: DescriptorView<'_>, patch: Option<&Patch>) -> Result<(), Error> {
         preflight(node, patch)
     }
@@ -701,61 +1178,138 @@ impl Render for Renderer {
         }
         Ok(())
     }
-    fn apply(&mut self, mutations: &[Mutation]) -> Result<Receipt, Error> {
+    fn apply(&mut self, mutations: &[Mutation]) -> Result<Receipt, glory_render::ApplyError> {
         let mut state = self.0.borrow_mut();
-        state.transport.check()?;
-        for mutation in mutations {
-            match mutation {
-                Mutation::Create { node, .. } => preflight(node.view(), None)?,
-                Mutation::CreatePlan { plan, .. } => {
-                    for node in plan.nodes() {
-                        preflight(node.descriptor.view(), None)?;
+        if let Err(error) = state.transport.check() {
+            return Err(glory_render::ApplyError::new(
+                error,
+                state.mapper.receipt(),
+                0,
+            ));
+        }
+        for (index, mutation) in mutations.iter().enumerate() {
+            let step = (|| -> Result<(), Error> {
+                match mutation {
+                    Mutation::Create { node, .. } => {
+                        preflight(node.view(), None)?;
+                        if let Some(glory_html::display::Placement::Outlet { frame, slot }) =
+                            node.view().options.get::<glory_html::display::Placement>()
+                        {
+                            if !state.display.owners.contains_key(&Rc::as_ptr(frame)) {
+                                return Err(Error::InvalidPlacement("missing Wry template owner"));
+                            }
+                            if !frame.compiled().slots.get(*slot as usize).is_some_and(|s| {
+                                matches!(
+                                    s.kind,
+                                    glory_html::template::Kind::Children
+                                        | glory_html::template::Kind::Range
+                                )
+                            }) {
+                                return Err(Error::InvalidPlacement("display outlet kind"));
+                            }
+                        }
                     }
+                    Mutation::CreatePlan { plan, .. } => {
+                        for node in plan.nodes() {
+                            preflight(node.descriptor.view(), None)?;
+                            if let Some(glory_html::display::Placement::Outlet { frame, slot }) =
+                                node.descriptor
+                                    .view()
+                                    .options
+                                    .get::<glory_html::display::Placement>()
+                            {
+                                if !state.display.owners.contains_key(&Rc::as_ptr(frame)) {
+                                    return Err(Error::InvalidPlacement(
+                                        "missing Wry template owner",
+                                    ));
+                                }
+                                if !frame.compiled().slots.get(*slot as usize).is_some_and(|s| {
+                                    matches!(
+                                        s.kind,
+                                        glory_html::template::Kind::Children
+                                            | glory_html::template::Kind::Range
+                                    )
+                                }) {
+                                    return Err(Error::InvalidPlacement("display outlet kind"));
+                                }
+                            }
+                        }
+                    }
+                    Mutation::Patch { id, patch } => preflight(
+                        state.mapper.tree().node(*id)?.descriptor.view(),
+                        Some(patch),
+                    )?,
+                    Mutation::Place { id, parent, .. } | Mutation::Resume { id, parent, .. } => {
+                        if let Some(glory_html::display::Placement::Outlet { frame, .. }) = state
+                            .mapper
+                            .tree()
+                            .node(*id)?
+                            .descriptor
+                            .view()
+                            .options
+                            .get::<glory_html::display::Placement>()
+                            && parent.is_none_or(|p| {
+                                state.display.owners.get(&Rc::as_ptr(frame)) != Some(&p)
+                            })
+                        {
+                            return Err(Error::InvalidPlacement(
+                                "display outlet must be placed inside its template root",
+                            ));
+                        }
+                    }
+                    _ => {}
                 }
-                Mutation::Patch { id, patch } => preflight(
-                    state.mapper.tree().node(*id)?.descriptor.view(),
-                    Some(patch),
-                )?,
-                _ => {}
-            }
-            let State {
-                mapper,
-                transport,
-                nodes,
-                pending,
-                inputs,
-                ..
-            } = &mut *state;
-            mapper.apply(
-                std::slice::from_ref(mutation),
-                &mut Output {
+                let State {
+                    mapper,
                     transport,
                     nodes,
+                    display,
+                    plans,
                     pending,
                     inputs,
-                },
-            )?;
-            let changed: &[NodeId] = match mutation {
-                Mutation::Create { id, .. } | Mutation::Patch { id, .. } => {
-                    std::slice::from_ref(id)
+                    ..
+                } = &mut *state;
+                mapper.apply(
+                    std::slice::from_ref(mutation),
+                    &mut Output {
+                        transport,
+                        nodes,
+                        display,
+                        plans,
+                        pending,
+                        inputs,
+                    },
+                )?;
+                let changed: &[NodeId] = match mutation {
+                    Mutation::Create { id, .. } | Mutation::Patch { id, .. } => {
+                        std::slice::from_ref(id)
+                    }
+                    Mutation::CreatePlan { ids, .. } => ids,
+                    _ => &[],
+                };
+                for &id in changed {
+                    let revision = state
+                        .mapper
+                        .tree()
+                        .node(id)?
+                        .descriptor
+                        .view()
+                        .semantics
+                        .as_ref()
+                        .and_then(|s| s.clipboard.as_ref())
+                        .map(|s| s.revision);
+                    if let Some(revision) = revision {
+                        state.transport.push(json!({"op":"clipboard_source","id":protocol::id(id),"revision":revision.to_string()}))?;
+                    }
                 }
-                Mutation::CreatePlan { ids, .. } => ids,
-                _ => &[],
-            };
-            for &id in changed {
-                let revision = state
-                    .mapper
-                    .tree()
-                    .node(id)?
-                    .descriptor
-                    .view()
-                    .semantics
-                    .as_ref()
-                    .and_then(|s| s.clipboard.as_ref())
-                    .map(|s| s.revision);
-                if let Some(revision) = revision {
-                    state.transport.push(json!({"op":"clipboard_source","id":protocol::id(id),"revision":revision.to_string()}))?;
-                }
+                Ok(())
+            })();
+            if let Err(error) = step {
+                return Err(glory_render::ApplyError::new(
+                    error,
+                    state.mapper.receipt(),
+                    index,
+                ));
             }
         }
         Ok(state.mapper.receipt())
@@ -977,6 +1531,7 @@ impl WireEvent {
                 },
             },
             Self::Activate => Event::Activate,
+            Self::DisplayClick { slot } => Event::DisplayClick(slot),
             Self::FormSubmit { submitter } => Event::Submit {
                 submitter: submitter.map(|_| drag_source),
             },

@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.99"
 name = "glory-wry"
-version = "0.10.0"
+version = "0.11.0"
 authors = ["Chris Young <chris@veco.id>"]
 build = false
 autolib = false
