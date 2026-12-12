@@ -254,13 +254,7 @@ pub(crate) fn frozen_command(
     ))
 }
 pub fn source() -> String {
-    format!(
-        "{}\n{}\n{}",
-        include_str!("../automation/configuration_records.py"),
-        include_str!("../automation/record_maintenance.py"),
-        include_str!("../automation/record_cleanup.py")
-    )
-    .replace("\r\n", "\n")
+    crate::maintenance::programs::Program::Cleanup.source()
 }
 
 #[cfg(test)]

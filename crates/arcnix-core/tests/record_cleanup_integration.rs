@@ -525,8 +525,8 @@ for n,name in enumerate({configs}):
         );
         let source = format!(
             "{}\n{}\n{}",
-            include_str!("../src/automation/configuration_records.py"),
-            include_str!("../src/automation/record_maintenance.py"),
+            include_str!("../src/maintenance/configuration_records.py"),
+            include_str!("../src/maintenance/record_maintenance.py"),
             include_str!("../src/maintenance/cleanup_records.py")
         );
         let deadline = format!(

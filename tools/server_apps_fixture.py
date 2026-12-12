@@ -626,8 +626,9 @@ def windows_task_reply(server, channel):
             lines = [header, row(task, tasks[task]), data]
         elif op == "list":
             offset = int(re.search(r"(?m)^\$offset=(\d+)$", script)[1])
-            selected = list(tasks.items())[offset:offset + 100]
-            lines = [header] + [row(key, val) for key, val in selected] + [f"END\t{int(len(tasks) > offset + 100)}"]
+            page_size = int(re.search(r"(?m)^\$pageSize=(\d+)$", script)[1])
+            selected = list(tasks.items())[offset:offset + page_size]
+            lines = [header] + [row(key, val) for key, val in selected] + [f"END\t{int(len(tasks) > offset + page_size)}"]
         else:
             raise ValueError("Unexpected fixture task command")
     channel.sendall(("\r\n".join(lines) + "\r\n").encode())

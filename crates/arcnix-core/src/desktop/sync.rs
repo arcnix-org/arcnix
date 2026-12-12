@@ -346,7 +346,7 @@ pub fn read_local_desktop(path: &Path) -> Result<DesktopPreferences> {
     parse_preferences(std::str::from_utf8(&bytes)?)
 }
 
-pub(crate) fn lock_local_desktop(path: &Path) -> Result<File> {
+fn lock_local_desktop(path: &Path) -> Result<File> {
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true);
     #[cfg(unix)]

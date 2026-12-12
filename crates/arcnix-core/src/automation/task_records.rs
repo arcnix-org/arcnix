@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::remote_tasks::{quote, validate_id};
 
 pub const PAGE_SIZE: usize = 100;
+const MAX_OFFSET: u32 = 1_000_000;
+
+pub(super) fn valid_offset(offset: u32) -> bool {
+    offset <= MAX_OFFSET && offset.is_multiple_of(PAGE_SIZE as u32)
+}
 const METADATA_LIMIT: usize = 8192;
 const SCRIPT: &str = include_str!("task_records.sh");
 
@@ -257,6 +262,19 @@ pub struct Page {
     pub more: bool,
     pub records: Vec<Record>,
 }
+
+impl Page {
+    pub fn previous_offset(&self) -> Option<u32> {
+        self.offset.checked_sub(PAGE_SIZE as u32)
+    }
+
+    pub fn next_offset(&self) -> Option<u32> {
+        self.offset
+            .checked_add(PAGE_SIZE as u32)
+            .filter(|&offset| self.more && valid_offset(offset))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Detail {
     pub root: String,
@@ -285,12 +303,9 @@ pub fn detail_command(home: &str, root: &str, id: &str) -> Result<String> {
 }
 fn command(home: &str, action: &str, offset: u32, id: &str, root: &str) -> Result<String> {
     path(home)?;
-    ensure!(
-        offset <= 1_000_000 && offset.is_multiple_of(PAGE_SIZE as u32),
-        "Invalid record page"
-    );
+    ensure!(valid_offset(offset), "Invalid record page");
     Ok(format!(
-        "# arcnix:task-records:{action}\nexec timeout -k 2 25 /bin/sh -c {} arcnix {} {} {offset} {} {}",
+        "# arcnix:task-records:{action}\nexec timeout -k 2 25 /bin/sh -c {} arcnix {} {} {offset} {} {} {PAGE_SIZE}",
         quote(
             &SCRIPT
                 .replace("# ARCNIX_TASK_EXIT_READER", include_str!("task_exit.sh"))
@@ -418,7 +433,7 @@ pub fn parse_page(text: &str, expected_offset: u32) -> Result<Page> {
     let mut lines = text.lines();
     let (sampled, root, offset) = header(lines.next().unwrap_or_default(), "ARCNIX_RECORDS_V1")?;
     ensure!(
-        offset == Some(expected_offset),
+        valid_offset(expected_offset) && offset == Some(expected_offset),
         "Server task page does not match the request"
     );
     let mut records = Vec::new();
@@ -444,7 +459,7 @@ pub fn parse_page(text: &str, expected_offset: u32) -> Result<Page> {
     ensure!(
         footer.len() == 3
             && footer[1].parse::<usize>()? == records.len()
-            && matches!(footer[2], "0" | "1")
+            && (footer[2] == "0" || (footer[2] == "1" && records.len() == PAGE_SIZE))
             && lines.next().is_none(),
         "Invalid server task page footer"
     );
@@ -506,7 +521,7 @@ mod tests {
             "ARCNIX_RECORDS_V1\t1700000000\t0\t{}\n",
             STANDARD.encode("/home/user/.local/state/arcnix/tasks")
         );
-        for n in 0..100 {
+        for n in 0..PAGE_SIZE {
             metadata.id = format!("large-job-{n:03}");
             text.push_str(&format!(
                 "R\t{}\t1700000000\t0\tinactive\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tinactive\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t{}\t3\t{}\n",
@@ -515,14 +530,35 @@ mod tests {
                 STANDARD.encode(serde_json::to_vec(&metadata)?)
             ));
         }
-        text.push_str("ARCNIX_RECORDS_END_V1\t100\t0\n");
+        text.push_str(&format!("ARCNIX_RECORDS_END_V1\t{PAGE_SIZE}\t1\n"));
         assert!(text.len() > 1024 * 1024 && text.len() < 2 * 1024 * 1024);
         let page = parse_page(&text, 0)?;
-        assert_eq!(page.records.len(), 100);
+        assert_eq!(page.records.len(), PAGE_SIZE);
+        assert_eq!(page.previous_offset(), None);
+        assert_eq!(page.next_offset(), Some(PAGE_SIZE as u32));
         assert!(page.records.iter().all(|r| r.exit_code == Some(0)
             && !r.invalid_metadata
             && r.metadata.as_ref().is_some_and(|m| m.diagnostic.is_some())));
         assert!(parse_page(&"x".repeat(2 * 1024 * 1024 + 1), 0).is_err());
+        Ok(())
+    }
+    #[test]
+    fn page_navigation_stays_within_request_bounds() -> Result<()> {
+        let step = PAGE_SIZE as u32;
+        let mut page = Page {
+            sampled: 0,
+            root: "/tmp".into(),
+            offset: MAX_OFFSET - step,
+            more: true,
+            records: Vec::new(),
+        };
+        assert_eq!(page.next_offset(), Some(MAX_OFFSET));
+        page.offset = MAX_OFFSET;
+        assert_eq!(page.previous_offset(), Some(MAX_OFFSET - step));
+        assert_eq!(page.next_offset(), None);
+        assert!(list_command("/home/user", MAX_OFFSET)?.ends_with(&format!(" {PAGE_SIZE}")));
+        assert!(list_command("/home/user", MAX_OFFSET + step).is_err());
+        assert!(list_command("/home/user", 1).is_err());
         Ok(())
     }
     #[test]
@@ -537,7 +573,10 @@ mod tests {
             row(&line.replace("active", "failed"))?.label(),
             "Result unknown"
         );
-        assert!(parse_page(&text, 100).is_err());
+        assert_eq!(page.next_offset(), None);
+        assert!(parse_page(&text, PAGE_SIZE as u32).is_err());
+        assert!(parse_page(&text.replace("_END_V1\t1\t0", "_END_V1\t1\t1"), 0).is_err());
+        assert!(parse_page(&text.replace("\t123\t0\t", "\t123\t1\t"), 1).is_err());
         assert!(parse_page(&text.replace("ARCNIX_RECORDS_END_V1\t1\t0\n", ""), 0).is_err());
         assert!(parse_page(&text.replace(line, &format!("{line}\n{line}")), 0).is_err());
         let detail = format!(

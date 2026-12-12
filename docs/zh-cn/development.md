@@ -140,9 +140,9 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 默认配置存放在当前用户应用配置目录，可通过 `--config` 指定独立文件。配置保存站点、分组、主机指纹、私钥路径、上次本地目录，以及按服务器隔离的分栏比例和明确记忆的冲突规则，不保存密码、私钥口令或 sudo 密码。修改站点的地址、端口或用户名会清除原冲突规则。配置损坏时保留原文件并禁止覆盖。删除分组后，原有站点回到未分组。
 
-Windows 默认配置路径为 `%APPDATA%\Arcnix\config.json`，本地数据保存在 `%LOCALAPPDATA%\Arcnix`，播放器运行时缓存位于 `%LOCALAPPDATA%\Arcnix\cache\media`，均只使用产品目录，不再嵌套组织目录。macOS 使用 `~/Library/Application Support/Arcnix`，Linux 继续使用 XDG 下的 `arcnix` 目录。启动时优先读取新目录里的 `config.json`，完整保留仍存在的旧配置目录。仅在新配置缺失时迁移旧目录中的配置及相关数据，最后迁移配置文件。配置格式保持版本 1，通过 `arcnix --config <path>` 指定的配置路径不会迁移。
+Windows 默认配置路径为 `%APPDATA%\Arcnix\config.json`，本地数据保存在 `%LOCALAPPDATA%\Arcnix`，播放器运行时缓存位于 `%LOCALAPPDATA%\Arcnix\cache\media`，均只使用产品目录，不再嵌套组织目录。macOS 使用 `~/Library/Application Support/Arcnix`，Linux 继续使用 XDG 下的 `arcnix` 目录。启动时只读取当前路径的 v1 配置。可以用 `arcnix --config <path>` 显式指定文件。应用不再自动搬移旧配置和媒体缓存，也不再导入旧的本地演示桌面。
 
-Windows 主窗口的 WebView2 配置位于 `%LOCALAPPDATA%\Arcnix\WebView2\shell`。编辑器、Office、pgAdmin 和 HTML 预览使用各自的子目录。SSH 浏览器按连接身份隔离数据，首次打开时迁移该连接在当前配置旁原有的浏览器数据。`--config` 启动的实例按配置文件路径使用独立的 WebView2 目录。
+Windows 主窗口的 WebView2 配置位于 `%LOCALAPPDATA%\Arcnix\WebView2\shell`。编辑器、Office、pgAdmin 和 HTML 预览使用各自的子目录。SSH 浏览器按连接身份隔离数据，不会导入旧的浏览器配置。`--config` 启动的实例按配置文件路径使用独立的 WebView2 目录。
 
 ## 远程文本编辑
 
@@ -218,7 +218,7 @@ Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Sh
 
 ## pgAdmin
 
-Windows 将 pgAdmin 安装在 `%LOCALAPPDATA%\Arcnix\apps\pgadmin\<版本>`。指定便携配置文件时，安装目录为配置文件旁的 `apps/pgadmin/<版本>`。升级后首次检查 pgAdmin 时，阿牛桌面会将旧的 `components/pgadmin` 目录连同已保存的连接和数据库设置一起迁移。
+Windows 将 pgAdmin 安装在 `%LOCALAPPDATA%\Arcnix\apps\pgadmin\<版本>`。指定便携配置文件时，安装目录为配置文件旁的 `apps/pgadmin/<版本>`。旧的 `components/pgadmin` 目录保留在原处，其中的连接和数据库设置不会自动导入。
 
 macOS 和 Windows 的 pgAdmin 窗口运行 pgAdmin 的桌面模式后端。后端随阿牛桌面管理的组件下载：便携 Python 加上官方 pgAdmin 发布包，由 [arcnix-org/pgadmin4](https://github.com/arcnix-org/pgadmin4) 的 `arcnix-build` 分支构建并发布。`crates/arcnix-core/src/software/pgadmin.rs` 固定当前版本组件的 URL、大小和 SHA-256，升级成功后删除旧版本。每台服务器的每个数据库使用独立的数据目录。后端只监听本机回环地址，要求每次启动生成的密钥，经固定目标的 SSH 转发连接 PostgreSQL。窗口内的 WebView 只能加载该后端，复用 Code 窗口的裁切层。下载先写入该窗口的临时目录，完成后由系统保存对话框（macOS 为附在窗口上的面板）选择位置，再在后台线程移动过去；窗口关闭时尚未询问的下载移到「下载」。保存的数据库密码由 pgAdmin 加密，密钥由阿牛桌面生成并存放在系统钥匙串（`org.arcnix.pgadmin`），启动时交给后端；pgAdmin 自己的钥匙串存储保持关闭，因为它的桌面模式探测超时会在运行中改用另一把密钥。密钥变化（例如钥匙串条目被删除）时启动器清除已保存的密码，pgAdmin 会重新询问；本次读不到钥匙串时不改动已保存的密码。更换数据库用户时清除为原用户保存的密码。
 

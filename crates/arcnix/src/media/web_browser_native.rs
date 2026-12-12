@@ -787,19 +787,6 @@ impl Host {
                     .context
                     .as_mut()
                     .context("Browser profile is not ready")?;
-                let directory = context
-                    .data_directory()
-                    .context("Browser profile is missing")?;
-                let key = directory
-                    .file_name()
-                    .context("Browser profile key is missing")?;
-                let previous = self
-                    .ui
-                    .store
-                    .path()
-                    .with_file_name("browser-data")
-                    .join(key);
-                arcnix_core::paths::prepare_webview_profile(&previous, directory)?;
                 let view = child(window, context, environment, port, events.clone())?;
                 if !self.cookies_restored {
                     if let Some(profile) = &self.cookie_profile

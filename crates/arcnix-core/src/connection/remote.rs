@@ -53,7 +53,34 @@ const STREAM_TAIL_LIMIT: usize = 256 * 1024;
 pub struct DirectoryListing {
     pub path: String,
     pub entries: Vec<FileEntry>,
-    pub skipped_non_utf8: usize,
+    pub skipped_unsupported: usize,
+}
+
+// Read the wire name before any client-OS path conversion. Browsing may
+// report skipped names, but recursive operations must fail on incomplete trees.
+fn next_child(directory: &mut ssh2::File) -> Result<Option<(Vec<u8>, ssh2::FileStat)>> {
+    loop {
+        let (name, stat) = match directory.readdir_bytes() {
+            Ok(entry) => entry,
+            Err(error) if error.code() == ErrorCode::Session(-16) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if name == b"." || name == b".." {
+            continue;
+        }
+        ensure!(
+            !name.is_empty() && !name.contains(&b'/') && !name.contains(&0),
+            "Invalid remote filename"
+        );
+        return Ok(Some((name, stat)));
+    }
+}
+
+fn addressable_name(bytes: Vec<u8>) -> Option<String> {
+    // On Windows ssh2 translates a backslash into a directory separator.
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|name| !name.contains('\\'))
 }
 
 struct DeleteFiles<'a>(&'a Sftp);
@@ -107,22 +134,13 @@ impl crate::deletion::FileSystem for DeleteFiles<'_> {
         let mut directory = self.0.opendir(path)?;
         loop {
             check()?;
-            let (child, stat) = match directory.readdir() {
-                Ok(entry) => entry,
-                Err(error) if error.code() == ErrorCode::Session(-16) => break,
-                Err(error) => return Err(error).context("Cannot list directory for deletion"),
+            let Some((child, stat)) =
+                next_child(&mut directory).context("Cannot list directory for deletion")?
+            else {
+                break;
             };
-            // Inspect the raw protocol name first: Path::file_name returns None
-            // for "." and "..", which real SFTP servers include in READDIR.
-            let name = path_string(&child)?;
-            if name == "." || name == ".." {
-                continue;
-            }
-            ensure!(
-                !name.contains(['/', '\\', '\0']) && !name.is_empty(),
-                "Invalid remote child name {name:?} in {}",
-                path.display()
-            );
+            let name = addressable_name(child)
+                .with_context(|| format!("Unsupported remote child name in {}", path.display()))?;
             entries.push((path.join(name), deletion_stamp(stat)));
             ensure!(
                 entries.len() < TREE_ENTRY_LIMIT,
@@ -1876,8 +1894,8 @@ impl RemoteSession {
     pub fn list_dir(&self, path: &str) -> Result<(String, Vec<FileEntry>)> {
         let listing = self.browse_dir(path)?;
         ensure!(
-            listing.skipped_non_utf8 == 0,
-            "目录中有非 UTF-8 文件名，无法完整读取目录：{}",
+            listing.skipped_unsupported == 0,
+            "目录中有非 UTF-8 文件名或含反斜杠的名称，无法完整读取目录：{}",
             listing.path
         );
         Ok((listing.path, listing.entries))
@@ -1894,30 +1912,20 @@ impl RemoteSession {
             .context("远程目录的实际路径不是 UTF-8，请打开 / 或其他 UTF-8 路径")?;
         validate_path(&canonical)?;
         let mut entries = Vec::new();
-        let mut skipped_non_utf8 = 0;
+        let mut skipped_unsupported = 0;
         let mut directory = self
             .sftp()?
             .opendir(Path::new(&canonical))
             .context("Cannot open remote directory")?;
-        loop {
-            let (filename, stat) = match directory.readdir_bytes() {
-                Ok(entry) => entry,
-                Err(error) if error.code() == ErrorCode::Session(-16) => break,
-                Err(error) => return Err(error).context("Cannot list remote directory"),
-            };
-            if filename == b"." || filename == b".." {
-                continue;
-            }
+        while let Some((filename, stat)) =
+            next_child(&mut directory).context("Cannot list remote directory")?
+        {
             ensure!(
-                !filename.is_empty() && !filename.contains(&b'/') && !filename.contains(&0),
-                "Invalid remote filename"
-            );
-            ensure!(
-                entries.len() + skipped_non_utf8 < TREE_ENTRY_LIMIT,
+                entries.len() + skipped_unsupported < TREE_ENTRY_LIMIT,
                 "目录超过 {TREE_ENTRY_LIMIT} 个项目"
             );
-            let Ok(name) = String::from_utf8(filename) else {
-                skipped_non_utf8 += 1;
+            let Some(name) = addressable_name(filename) else {
+                skipped_unsupported += 1;
                 continue;
             };
             let path = format!("{}/{name}", canonical.trim_end_matches('/'));
@@ -1944,7 +1952,7 @@ impl RemoteSession {
         Ok(DirectoryListing {
             path: canonical,
             entries,
-            skipped_non_utf8,
+            skipped_unsupported,
         })
     }
     pub fn create_file(&self, path: &str) -> Result<()> {
@@ -3363,6 +3371,16 @@ mod tests {
         );
         assert_eq!(host_key_family("ssh-dss"), "ssh-dss");
     }
+    #[test]
+    fn unaddressable_wire_names_do_not_alias_valid_entries() {
+        assert!(addressable_name(b"bad-\xff".to_vec()).is_none());
+        assert!(addressable_name(br"folder\file".to_vec()).is_none());
+        assert_eq!(
+            addressable_name("bad-�".as_bytes().to_vec()).as_deref(),
+            Some("bad-�")
+        );
+    }
+
     #[test]
     fn tree_download_names_cannot_escape_or_alias_windows_files() {
         for name in ["..", ".", "a/b", "a\\b", "D:escape", "file:stream", ""] {

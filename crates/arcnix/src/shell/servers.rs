@@ -1162,28 +1162,15 @@ fn group_dialog(ui: Ui) -> impl Widget {
     )
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct SshImportRow {
-    profile: ServerProfile,
-    existing: bool,
-    identical: bool,
-}
-
-impl SshImportRow {
-    fn can_import(&self, exclude_same_address: bool) -> bool {
-        !(self.identical || exclude_same_address && self.existing)
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct DefaultSshImport {
     path: PathBuf,
     startup: bool,
-    rows: Vec<SshImportRow>,
+    rows: Vec<ssh_config::ImportRow>,
     ignored_options_warning: Option<String>,
     warnings: Vec<String>,
     exclude_same_address: bool,
-    selected: HashSet<String>,
+    selected: HashMap<usize, String>,
 }
 
 impl DefaultSshImport {
@@ -1195,54 +1182,45 @@ impl DefaultSshImport {
             ignored_options_warning: None,
             warnings: Vec::new(),
             exclude_same_address: true,
-            selected: HashSet::new(),
+            selected: HashMap::new(),
         }
     }
 
     fn load(&mut self, config: &AppConfig, report: arcnix_core::ssh_config::ImportReport) {
         self.ignored_options_warning = report.ignored_options_warning;
         self.warnings = report.warnings;
-        self.rows = report
-            .servers
-            .into_iter()
-            .map(|profile| {
-                let existing = config
-                    .servers
-                    .iter()
-                    .any(|saved| same_ssh_host(&saved.host, &profile.host));
-                let identical = config
-                    .servers
-                    .iter()
-                    .any(|saved| same_ssh_identity(saved, &profile));
-                SshImportRow {
-                    profile,
-                    existing,
-                    identical,
-                }
-            })
-            .collect();
+        self.rows = ssh_config::import_rows(config, report.servers);
+        self.selected.clear();
+    }
+
+    fn is_selected(&self, row: &ssh_config::ImportRow) -> bool {
+        self.selected.get(&row.first_alias) == Some(&row.profile.id)
+    }
+
+    fn select(&mut self, row: &ssh_config::ImportRow, checked: bool) {
+        if checked && row.can_import(self.exclude_same_address) {
+            self.selected
+                .insert(row.first_alias, row.profile.id.clone());
+        } else if self.is_selected(row) {
+            self.selected.remove(&row.first_alias);
+        }
     }
 
     fn set_exclude_same_address(&mut self, exclude: bool) {
         self.exclude_same_address = exclude;
-        if exclude {
-            for row in self
-                .rows
-                .iter()
-                .filter(|row| row.existing && !row.identical)
-            {
-                self.selected.remove(&row.profile.id);
-            }
-        }
+        self.selected
+            .retain(|&index, _| self.rows[index].can_import(exclude));
     }
 
     fn select_importable(&mut self) {
-        self.selected = self
-            .rows
-            .iter()
-            .filter(|row| row.can_import(self.exclude_same_address))
-            .map(|row| row.profile.id.clone())
-            .collect();
+        self.selected.clear();
+        for row in &self.rows {
+            if row.can_import(self.exclude_same_address) {
+                self.selected
+                    .entry(row.first_alias)
+                    .or_insert_with(|| row.profile.id.clone());
+            }
+        }
     }
 }
 
@@ -1338,7 +1316,7 @@ pub(crate) fn ssh_import_ready(
     if manual_file_import {
         ui.state.revise(|s| s.import_pending = None);
         let warnings: Vec<_> = report.warnings().cloned().collect();
-        commit_ssh_import(ui, report.servers, &warnings, false);
+        commit_ssh_import(ui, report.servers, &warnings, ImportSource::File);
         return;
     }
     ui.state.revise(|s| {
@@ -1366,10 +1344,34 @@ pub(crate) fn ssh_import_ready(
     });
 }
 
-fn commit_ssh_import(ui: &Ui, profiles: Vec<ServerProfile>, warnings: &[String], startup: bool) {
+enum ImportSource {
+    File,
+    Preview {
+        startup: bool,
+        exclude_same_address: bool,
+    },
+}
+
+fn commit_ssh_import(
+    ui: &Ui,
+    profiles: Vec<ServerProfile>,
+    warnings: &[String],
+    source: ImportSource,
+) {
     let result = ui.state.with(|s| {
-        let (mut config, imported, skipped) = import_profiles(&s.config, profiles)?;
-        config.settings.default_ssh_import_prompt_seen |= startup;
+        let exclude = matches!(
+            source,
+            ImportSource::Preview {
+                exclude_same_address: true,
+                ..
+            }
+        );
+        let (mut config, imported, skipped) =
+            ssh_config::import_profiles(&s.config, profiles, exclude)?;
+        if let ImportSource::Preview { startup, .. } = source {
+            anyhow::ensure!(skipped == 0, "服务器列表已更改，请重新打开导入预览。");
+            config.settings.default_ssh_import_prompt_seen |= startup;
+        }
         persist(ui, &config)?;
         Ok::<_, anyhow::Error>((config, imported, skipped))
     });
@@ -1591,7 +1593,7 @@ fn default_ssh_import_dialog(ui: Ui) -> impl Widget {
                                                 }))
                                                 .checked(state.map(move |s| {
                                                     s.default_ssh_import.as_ref().is_some_and(|p| {
-                                                        p.selected.contains(&value.get().profile.id)
+                                                        p.is_selected(&value.get())
                                                     })
                                                 }))
                                                 .on_checked_change(move |checked| {
@@ -1599,12 +1601,7 @@ fn default_ssh_import_dialog(ui: Ui) -> impl Widget {
                                                         if let Some(preview) =
                                                             &mut s.default_ssh_import
                                                         {
-                                                            let id = value.get().profile.id;
-                                                            if checked {
-                                                                preview.selected.insert(id);
-                                                            } else {
-                                                                preview.selected.remove(&id);
-                                                            }
+                                                            preview.select(&value.get(), checked);
                                                         }
                                                     })
                                                 }),
@@ -1627,25 +1624,34 @@ fn default_ssh_import_dialog(ui: Ui) -> impl Widget {
                                                 }),
                                             ),
                                         )),
-                                        when(value.map(|row| row.existing), move || {
-                                            text()
-                                                .class(value.map(|row| {
-                                                    if row.identical {
+                                        when(
+                                            value.map(|row| row.existing || row.multiple_aliases),
+                                            move || {
+                                                text()
+                                                    .class(value.map(|row| {
+                                                        if row.identical {
                                                         "ssh-import-existing"
                                                     } else {
                                                         "ssh-import-existing ssh-import-alternate"
                                                     }
                                                     .to_owned()
-                                                }))
-                                                .content(i18n::bind(value.map(|row| {
-                                                    if row.identical {
-                                                        "完全重复"
-                                                    } else {
-                                                        "同地址"
-                                                    }
-                                                    .to_owned()
-                                                })))
-                                        }),
+                                                    }))
+                                                    .content(i18n::bind(value.map(|row| {
+                                                        if row.identical {
+                                                            "完全重复"
+                                                        } else if row.multiple_aliases
+                                                            && row.existing
+                                                        {
+                                                            "同地址，别名择一"
+                                                        } else if row.multiple_aliases {
+                                                            "别名择一"
+                                                        } else {
+                                                            "同地址"
+                                                        }
+                                                        .to_owned()
+                                                    })))
+                                            },
+                                        ),
                                     ))
                                 }),
                         ),
@@ -1665,14 +1671,13 @@ fn default_ssh_import_dialog(ui: Ui) -> impl Widget {
         (
             cancel(ui),
             btn("导入所选服务器", move || {
-                if let Some((profiles, warnings, startup)) = submit.state.with(|s| {
+                if let Some((profiles, warnings, source)) = submit.state.with(|s| {
                     let preview = s.default_ssh_import.as_ref()?;
                     let profiles: Vec<_> = preview
                         .rows
                         .iter()
                         .filter(|row| {
-                            row.can_import(preview.exclude_same_address)
-                                && preview.selected.contains(&row.profile.id)
+                            row.can_import(preview.exclude_same_address) && preview.is_selected(row)
                         })
                         .map(|row| row.profile.clone())
                         .collect();
@@ -1683,10 +1688,17 @@ fn default_ssh_import_dialog(ui: Ui) -> impl Widget {
                             .chain(&preview.warnings)
                             .cloned()
                             .collect::<Vec<_>>();
-                        (profiles, warnings, preview.startup)
+                        (
+                            profiles,
+                            warnings,
+                            ImportSource::Preview {
+                                startup: preview.startup,
+                                exclude_same_address: preview.exclude_same_address,
+                            },
+                        )
                     })
                 }) {
-                    commit_ssh_import(&submit, profiles, &warnings, startup);
+                    commit_ssh_import(&submit, profiles, &warnings, source);
                 }
             })
             .class("button primary")
@@ -2134,4 +2146,37 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
             move || delete_dialog(ui.clone(), DeleteKind::GroupAndServers),
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_selects_one_alias_per_login_and_honors_the_address_filter() {
+        let mut preview = DefaultSshImport::new(PathBuf::new(), false);
+        let report = ssh_config::parse_config(
+            "Host one two\n HostName example.org\n User alice\nHost third\n HostName other.org\n User alice\n",
+        ).unwrap();
+        let mut config = AppConfig::default();
+        let mut saved = report.servers[0].clone();
+        saved.id = new_id();
+        saved.username = "bob".into();
+        config.servers.push(saved);
+        preview.load(&config, report);
+        preview.select_importable();
+        assert_eq!(preview.selected.len(), 1);
+        assert!(preview.is_selected(&preview.rows[2]));
+        preview.set_exclude_same_address(false);
+        preview.select_importable();
+        assert_eq!(preview.selected.len(), 2);
+        assert!(preview.is_selected(&preview.rows[0]));
+        let second = preview.rows[1].clone();
+        preview.select(&second, true);
+        assert!(!preview.is_selected(&preview.rows[0]));
+        assert!(preview.is_selected(&second));
+        preview.set_exclude_same_address(true);
+        assert_eq!(preview.selected.len(), 1);
+        assert!(preview.is_selected(&preview.rows[2]));
+    }
 }

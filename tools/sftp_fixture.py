@@ -993,14 +993,14 @@ class Authentication(paramiko.ServerInterface):
                 with (self.fixture_root/'storage-context-audit.jsonl').open('a',encoding='utf-8') as audit:audit.write(json.dumps(dict(uid=uid,time=time.monotonic()))+'\n')
                 channel.sendall(f'{uid}\n/home/arcnix'.encode());channel.send_exit_status(0)
             elif text.startswith('# arcnix:task-records:'):
-                args=shlex.split(text.split('\n',1)[1]);home,action,offset,identifier,expected_root=args[-5:];offset=int(offset)
+                args=shlex.split(text.split('\n',1)[1]);home,action,offset,identifier,expected_root,page_size=args[-6:];offset=int(offset);page_size=int(page_size)
                 root='/home/arcnix/.local/state/arcnix/tasks'
                 if (self.fixture_root/'records-root-changed').exists():root='/home/arcnix/changed-tasks'
                 root64=base64.b64encode(root.encode()).decode();rows=self.records_for_browser()
                 if action=='list':
-                    page=rows[offset:offset+100]
+                    page=rows[offset:offset+page_size]
                     output=f'ARCNIX_RECORDS_V1\t{int(time.time())}\t{offset}\t{root64}\n'+''.join(self.record_line(row) for row in page)
-                    if not (self.fixture_root/'records-truncated').exists():output+=f'ARCNIX_RECORDS_END_V1\t{len(page)}\t{int(len(rows)>offset+100)}\n'
+                    if not (self.fixture_root/'records-truncated').exists():output+=f'ARCNIX_RECORDS_END_V1\t{len(page)}\t{int(len(rows)>offset+page_size)}\n'
                 else:
                     record=next((row for row in rows if row['id']==identifier),None)
                     if record is None:channel.send_exit_status(1);channel.close();return
@@ -1607,7 +1607,7 @@ class Files(paramiko.SFTPServerInterface):
                 item.filename = name
                 rows.append(item)
             if path.startswith("/__fixture_non_utf8_names__-"):
-                for name in (b"bad-\xff", b"bad-\xfe"):
+                for name in (b"bad-\xff", b"bad-\xfe", br"bad\name"):
                     item = self.attributes(self.path(path))
                     item.filename = name
                     rows.append(item)

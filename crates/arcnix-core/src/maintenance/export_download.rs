@@ -233,13 +233,7 @@ fn execution(
     sudo: bool,
     password: bool,
 ) -> Result<crate::packages::Execution> {
-    let source = format!(
-        "{}\n{}\n{}",
-        include_str!("../automation/configuration_records.py"),
-        include_str!("../automation/record_maintenance.py"),
-        include_str!("export_download.py")
-    )
-    .replace("\r\n", "\n");
+    let source = crate::maintenance::programs::Program::Export.source();
     let bootstrap = format!(
         "import base64,sys,zlib\nns={{'__name__':'arcnix_export_download'}}\nexec(compile(zlib.decompress(base64.b64decode('{}')),'<arcnix-export-download>','exec'),ns)\ntry:ns['export_download_main'](sys.argv[1],sys.argv[2])\nexcept BaseException as error:\n print('Cannot download residual export: '+str(error),file=sys.stderr);sys.exit(2)",
         record_maintenance::compressed(source.as_bytes())?

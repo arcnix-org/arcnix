@@ -34,6 +34,7 @@ enum Pending {
 
 #[derive(Clone, Default)]
 pub(crate) struct Agent {
+    investigation: ai_agent::Investigation,
     transcript: Vec<Message>,
     entries: Vec<Entry>,
     calls: usize,
@@ -48,6 +49,24 @@ pub(crate) struct Agent {
     /// The server the conversation is about, and the system it runs.
     server: Option<String>,
     system: String,
+}
+
+// Switching desktops stops investigation, so only one model step can be
+// active. Allow one successor while the cancelled request unwinds.
+type ModelJob = Box<dyn FnOnce() + Send>;
+
+fn model_worker() -> &'static std::sync::mpsc::SyncSender<ModelJob> {
+    static JOBS: std::sync::OnceLock<std::sync::mpsc::SyncSender<ModelJob>> =
+        std::sync::OnceLock::new();
+    JOBS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ModelJob>(1);
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    })
 }
 
 fn agent(s: &State) -> &Agent {
@@ -81,6 +100,7 @@ fn same_server(s: &State) -> bool {
 
 /// Stop and forget the conversation; a reply still on its way is dropped.
 pub(crate) fn reset(s: &mut State) {
+    agent(s).investigation.cancel();
     *agent_mut(s) = Agent::default();
 }
 
@@ -94,6 +114,7 @@ pub(crate) fn stop(s: &mut State) {
 /// End the conversation with `error`, shown on the step still reading if
 /// there is one.
 fn halt(agent: &mut Agent, error: &str) {
+    agent.investigation.cancel();
     agent.pending = None;
     agent.tool = None;
     match agent.entries.last_mut() {
@@ -136,37 +157,52 @@ impl Ui {
             };
         });
         // The prompt describes the server's own system and its tools.
-        let serial = self.send(Action::ServerApps(AppAction::AgentSystem));
+        let ticket = self.state.with(|s| agent(s).investigation.ticket());
+        let serial = self.send(Action::ServerApps(AppAction::AgentSystem(ticket)));
         self.state
             .revise(|s| agent_mut(s).pending = Some(Pending::System(serial)));
     }
 
     fn agent_think(&self) {
-        let (settings, transcript, system, language) = self.state.with(|s| {
+        let (settings, transcript, system, language, ticket) = self.state.with(|s| {
             (
                 s.config.settings.ai.clone(),
                 agent(s).transcript.clone(),
                 agent(s).system.clone(),
                 assistant_ui::reply_language(s).to_owned(),
+                agent(s).investigation.ticket(),
             )
         });
         let serial = assistant_ui::next_serial();
         self.state
             .revise(|s| agent_mut(s).pending = Some(Pending::Model(serial)));
         let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let result = assistant_ui::with_connection(&settings, |connection| {
-                ai_agent::next_step(connection, &transcript, &system, &language)
-            })
-            .map_err(|e| format!("{e:#}"));
+        let job = Box::new(move || {
+            let result = ticket
+                .check()
+                .and_then(|()| {
+                    assistant_ui::with_connection(&settings, |connection| {
+                        ai_agent::next_step(connection, &transcript, &system, &language, &ticket)
+                    })
+                })
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send_blocking(result);
         });
+        if model_worker().try_send(job).is_err() {
+            self.agent_reply(serial, Err("The assistant is busy. Try again.".into()));
+            return;
+        }
         let ui = self.clone();
-        let _ = self.scope.spawn(async move {
-            if let Ok(result) = rx.recv().await {
+        if self
+            .scope
+            .spawn(async move {
+                let result = rx.recv().await.unwrap_or_else(|_| Err("Stopped.".into()));
                 ui.agent_reply(serial, result);
-            }
-        });
+            })
+            .is_err()
+        {
+            self.state.revise(|s| halt(agent_mut(s), "Stopped."));
+        }
     }
 
     fn agent_reply(&self, serial: u64, result: std::result::Result<(String, Step), String>) {
@@ -260,7 +296,11 @@ impl Ui {
             });
             return;
         }
-        let serial = self.send(Action::ServerApps(AppAction::AgentTool(tool.clone())));
+        let ticket = self.state.with(|s| agent(s).investigation.ticket());
+        let serial = self.send(Action::ServerApps(AppAction::AgentTool(
+            tool.clone(),
+            ticket,
+        )));
         self.state.revise(|s| {
             let agent = agent_mut(s);
             agent.pending = Some(Pending::Tool(serial));
@@ -317,7 +357,7 @@ pub(crate) fn event(
     if pending != Some(Pending::Tool(serial)) {
         // A result for a conversation that was closed or replaced.
         return match result {
-            Ok(Reply::AgentTool(_) | Reply::AgentSystem(_)) => None,
+            Ok(Reply::AgentTool(_) | Reply::AgentSystem(_) | Reply::AgentStopped) => None,
             other => Some(other),
         };
     }
@@ -513,4 +553,50 @@ pub(crate) fn conversation(ui: Ui) -> impl Widget {
                 .content(i18n::bind(state.map(|s| agent(s).error.clone())))
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_invalidates_the_current_investigation() {
+        let mut agent = Agent {
+            pending: Some(Pending::Model(42)),
+            ..Agent::default()
+        };
+        let ticket = agent.investigation.ticket();
+        halt(&mut agent, "Stopped.");
+        assert!(ticket.cancelled());
+        assert!(agent.pending.is_none());
+    }
+
+    #[test]
+    fn model_worker_bounds_outstanding_steps() {
+        use std::sync::mpsc::{TrySendError, channel};
+        use std::time::Duration;
+
+        let (started, active) = channel();
+        let (release, wait) = channel();
+        let worker = model_worker();
+        worker
+            .try_send(Box::new(move || {
+                let _ = started.send(());
+                let _ = wait.recv();
+            }))
+            .unwrap();
+        active.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, finished) = channel();
+        worker
+            .try_send(Box::new(move || {
+                let _ = done.send(());
+            }))
+            .unwrap();
+        assert!(matches!(
+            worker.try_send(Box::new(|| {})),
+            Err(TrySendError::Full(_))
+        ));
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 }

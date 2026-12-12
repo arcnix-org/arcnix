@@ -99,14 +99,7 @@ pub fn execution(
         Action::Preview(ids) => ("preview", 0, ids.clone()),
     };
     let payload = serde_json::json!({"scope":request.scope,"policy":request.policy,"action":action,"offset":offset,"ids":ids});
-    let source = format!(
-        "{}\n{}\n{}\n{}",
-        include_str!("../automation/configuration_records.py"),
-        include_str!("../automation/record_maintenance.py"),
-        include_str!("cleanup_records.py"),
-        include_str!("audit_storage.py")
-    )
-    .replace("\r\n", "\n");
+    let source = crate::maintenance::programs::Program::Audit.source();
     let bootstrap = format!(
         "import base64,json,sys,zlib\nns={{'__name__':'arcnix_audit_storage'}}\nexec(compile(zlib.decompress(base64.b64decode('{}')),'<arcnix-audit-storage>','exec'),ns)\ntry:ns['audit_storage_main'](json.loads(zlib.decompress(base64.b64decode(sys.argv[1]))))\nexcept BaseException as error:\n print('Cannot inspect audit storage: '+str(error),file=sys.stderr);sys.exit(2)",
         record_maintenance::compressed(source.as_bytes())?

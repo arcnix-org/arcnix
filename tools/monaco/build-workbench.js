@@ -2,7 +2,7 @@ import { build } from 'esbuild';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -75,8 +75,20 @@ const packed = Object.fromEntries(
     .sort(([a], [b]) => a.localeCompare(b, 'en'))
     .map(([k, v]) => [k, v.toString('base64')]),
 );
-await mkdir(vendor, { recursive: true });
-await writeFile(
-  path.join(vendor, 'workbench.gz'),
-  gzipSync(JSON.stringify(packed), { level: 9 }),
-);
+const archive = path.join(vendor, 'workbench.gz');
+if (process.argv.includes('--check')) {
+  // Compare decoded entries so gzip settings and object order don't matter.
+  const previous = JSON.parse(gunzipSync(await readFile(archive)));
+  const names = new Set([...Object.keys(previous), ...Object.keys(packed)]);
+  const changed = [...names].filter((name) => previous[name] !== packed[name]);
+  if (changed.length) {
+    throw new Error(
+      'Stale embedded workbench resources: ' + changed.sort().join(', ') +
+        '. Run npm run build in tools/monaco and commit workbench.gz.',
+    );
+  }
+  console.log('Verified ' + names.size + ' embedded workbench resources.');
+} else {
+  await mkdir(vendor, { recursive: true });
+  await writeFile(archive, gzipSync(JSON.stringify(packed), { level: 9 }));
+}

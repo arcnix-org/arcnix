@@ -125,12 +125,7 @@ pub fn command(account: &Account, request: &Request) -> Result<String> {
         Action::Preview(ids) => ("preview", 0, ids.clone()),
     };
     let payload = serde_json::json!({"scope":request.scope,"account":account,"policy":request.policy,"root":request.root,"action":action,"offset":offset,"ids":ids});
-    let source = format!(
-        "{}\n{}",
-        include_str!("../automation/configuration_records.py"),
-        include_str!("../automation/record_maintenance.py")
-    )
-    .replace("\r\n", "\n");
+    let source = crate::maintenance::programs::Program::Maintenance.source();
     let bootstrap = format!(
         "import base64,json,sys,zlib\nns={{'__name__':'arcnix_record_storage'}}\nexec(compile(zlib.decompress(base64.b64decode('{}')),'<arcnix-record-storage>','exec'),ns)\ntry:ns['maintenance_main'](json.loads(zlib.decompress(base64.b64decode(sys.argv[1]))))\nexcept BaseException as error:\n print('Cannot inspect record storage: '+str(error),file=sys.stderr)\n sys.exit(2)",
         compressed(source.as_bytes())?

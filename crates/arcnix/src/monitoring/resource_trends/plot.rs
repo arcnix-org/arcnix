@@ -38,9 +38,9 @@ enum PlotMark {
     },
 }
 
-fn series(name: &str, samples: &[Sample], value: impl Fn(&Sample) -> Option<f64>) -> Series {
+fn series(name: &str, samples: &[&Sample], value: impl Fn(&Sample) -> Option<f64>) -> Series {
     let mut data = Vec::with_capacity(samples.len());
-    for sample in samples {
+    for &sample in samples {
         if sample.break_before && !data.is_empty() {
             data.push(Point::gap(sample.at));
         }
@@ -52,7 +52,7 @@ fn series(name: &str, samples: &[Sample], value: impl Fn(&Sample) -> Option<f64>
     Series::new(name, data)
 }
 
-pub(super) fn layout(kind: Section, samples: &[Sample], domain: [f64; 2]) -> kartis::Result<Plot> {
+pub(super) fn layout(kind: Section, samples: &[&Sample], domain: [f64; 2]) -> kartis::Result<Plot> {
     let series = match kind {
         Section::Cpu => vec![series("cpu", samples, |p| p.cpu)],
         Section::Memory => vec![series("memory", samples, |p| p.memory)],
@@ -72,7 +72,7 @@ pub(super) fn layout(kind: Section, samples: &[Sample], domain: [f64; 2]) -> kar
 }
 
 pub(super) fn gpu_layout(
-    samples: &[Sample],
+    samples: &[&Sample],
     domain: [f64; 2],
     id: &str,
     key: &str,
@@ -86,7 +86,7 @@ pub(super) fn gpu_layout(
 
 fn layout_series(
     series: Vec<Series>,
-    samples: &[Sample],
+    samples: &[&Sample],
     domain: [f64; 2],
     fixed_max: Option<f64>,
     area: bool,
@@ -204,7 +204,7 @@ mod tests {
         let mut samples = [sample(0.), sample(0.), sample(1.)];
         samples[1].memory = Some(75.);
         samples[2].break_before = true;
-        let plot = layout(Section::Memory, &samples, [0., 1.]).unwrap();
+        let plot = layout(Section::Memory, &samples.each_ref(), [0., 1.]).unwrap();
         assert!(
             plot.marks
                 .iter()
@@ -220,7 +220,8 @@ mod tests {
     #[test]
     fn full_window_keeps_both_network_series_across_path_chunks() {
         let samples: Vec<_> = (0..MAX_POINTS).map(|i| sample(i as f64 / 2.)).collect();
-        let plot = layout(Section::Network, &samples, [0., samples.last().unwrap().at]).unwrap();
+        let refs: Vec<_> = samples.iter().collect();
+        let plot = layout(Section::Network, &refs, [0., samples.last().unwrap().at]).unwrap();
         assert!(plot.maximum >= 2048.);
         for name in ["receive", "transmit"] {
             assert!(

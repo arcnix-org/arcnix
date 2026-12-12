@@ -982,7 +982,7 @@ pub(crate) fn start_with_limiter(
                 }
                 continue;
             }
-            let action = if let Some(desktop) = &local_desktop {
+            let action = if let Some(desktop) = &mut local_desktop {
                 if epoch != active_epoch || epoch != generation.load(Ordering::Acquire) {
                     continue;
                 }
@@ -1979,16 +1979,13 @@ pub(crate) fn start_with_limiter(
                                 )?;
                             }
                             Action::CodeFile(request) => {
-                                let result = request.execute(
-                                    crate::code_workbench::Files::Remote(remote),
-                                    || {
-                                        anyhow::ensure!(
-                                            generation.load(Ordering::Acquire) == epoch,
-                                            "Connection changed"
-                                        );
-                                        Ok(())
-                                    },
-                                );
+                                let result = request.execute(remote, || {
+                                    anyhow::ensure!(
+                                        generation.load(Ordering::Acquire) == epoch,
+                                        "Connection changed"
+                                    );
+                                    Ok(())
+                                });
                                 file_completed = true;
                                 match result {
                                     Ok(value) => send(Update::CodeFile(Ok(value))),
@@ -2010,7 +2007,7 @@ pub(crate) fn start_with_limiter(
                                 send(Update::Remote(
                                     listing.path,
                                     listing.entries,
-                                    listing.skipped_non_utf8,
+                                    listing.skipped_unsupported,
                                 ));
                             }
                             Action::Children { remote: true, path } => {

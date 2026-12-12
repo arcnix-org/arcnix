@@ -80,41 +80,7 @@ pub fn local_package() -> Option<PathBuf> {
 /// Arcnix-managed storage, separate from any pgAdmin the user installed.
 /// Portable configurations and test runs keep it beside their configuration.
 pub fn base(store: &ConfigStore) -> Result<PathBuf> {
-    let root = store.local_data_root()?;
-    if store.path() != ConfigStore::default_location()?.path() {
-        return app_directory(&root, &root);
-    }
-    // On macOS the configuration migration also moves components into this root.
-    app_directory(&root, &root)?;
-    // The organization directory is consulted only to import older installations.
-    let legacy = crate::paths::legacy_project()?;
-    app_directory(&root, legacy.data_local_dir())
-}
-
-fn app_directory(root: &Path, legacy_root: &Path) -> Result<PathBuf> {
-    let apps = root.join("apps");
-    let target = apps.join("pgadmin");
-    let legacy = legacy_root.join("components").join("pgadmin");
-    if !target.try_exists()? && legacy.try_exists()? {
-        ensure!(
-            !backend_running(&legacy)?,
-            "Close the running pgAdmin session to move its app folder."
-        );
-        fs::create_dir_all(apps)?;
-        if let Err(error) = fs::rename(&legacy, &target) {
-            // Another Arcnix process may have completed the same move.
-            if legacy.try_exists()? || !target.is_dir() {
-                return Err(error).with_context(|| {
-                    format!(
-                        "Cannot move pgAdmin from {} to {}",
-                        legacy.display(),
-                        target.display()
-                    )
-                });
-            }
-        }
-    }
-    Ok(target)
+    Ok(store.local_data_root()?.join("apps").join("pgadmin"))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -803,33 +769,18 @@ mod tests {
     }
 
     #[test]
-    fn moves_the_previous_installation_and_server_data_together() {
+    fn resolving_the_app_directory_leaves_previous_databases_in_place() {
         let directory = Temporary::new();
-        let root = &directory.0;
-        let old_root = root.join("old-project/data");
-        let legacy = old_root.join("components/pgadmin");
-        let data = legacy.join("servers/server/database");
+        let store = ConfigStore::at(directory.0.join("config.json"));
+        let data = directory
+            .0
+            .join("components/pgadmin/servers/server/database");
         fs::create_dir_all(&data).unwrap();
-        fs::write(data.join("pgadmin4.db"), b"saved database").unwrap();
-        let manifest = manifest(VERSION);
-        let mut entries = vec![(MANIFEST, manifest.as_str())];
-        entries.extend(FILES);
-        let archive = package(root, &entries).unwrap();
-        install_local(&legacy, &archive, || Ok(())).unwrap();
-
-        let held = lock(&data, &|| false).unwrap();
-        assert!(app_directory(root, &old_root).is_err());
-        assert!(installed(&legacy).is_some());
-        drop(held);
-        let target = app_directory(root, &old_root).unwrap();
-        assert_eq!(target, root.join("apps/pgadmin"));
-        assert!(installed(&target).is_some());
-        assert_eq!(
-            fs::read(target.join("servers/server/database/pgadmin4.db")).unwrap(),
-            b"saved database"
-        );
-        assert!(!legacy.exists());
-        assert_eq!(app_directory(root, &old_root).unwrap(), target);
+        let database = data.join("pgadmin4.db");
+        fs::write(&database, b"saved database").unwrap();
+        assert_eq!(base(&store).unwrap(), directory.0.join("apps/pgadmin"));
+        assert!(!directory.0.join("apps").exists());
+        assert_eq!(fs::read(database).unwrap(), b"saved database");
     }
 
     #[test]

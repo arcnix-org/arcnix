@@ -66,8 +66,8 @@ SSH 认证成功	SSH authentication succeeded.
 服务器未启用 SFTP；SSH 系统软件管理仍可使用。	SFTP is unavailable; SSH software management remains available.
 连接已断开	Disconnected.
 读取目录失败：{message}	Could not read directory: {message}
-已跳过 {count} 个名称不是 UTF-8 的项目，目录：{path}	Skipped {count} entries with non-UTF-8 names in {path}
-目录中有非 UTF-8 文件名，无法完整读取目录：{path}	Cannot read the entire directory because it contains non-UTF-8 names: {path}
+已跳过 {count} 个非 UTF-8 或名称含反斜杠的项目，目录：{path}	Skipped {count} entries with non-UTF-8 names or backslashes in {path}
+目录中有非 UTF-8 文件名或含反斜杠的名称，无法完整读取目录：{path}	Cannot read the entire directory because it contains non-UTF-8 names or backslashes: {path}
 远程目录的实际路径不是 UTF-8，请打开 / 或其他 UTF-8 路径	The resolved directory path is not UTF-8. Open / or another UTF-8 path.
 SSH 连接已断开：{message}	SSH connection lost: {message}
 传输结果：写入 {} 个文件，跳过 {} 个文件	Transfer result: wrote {} files; skipped {} files.
@@ -198,6 +198,9 @@ CPU 使用率	CPU usage
 排除同地址条目	Exclude same-address entries
 未找到可导入的服务器。	No importable servers found.
 完全重复	Exact match
+同地址，别名择一	Same address, choose one alias
+别名择一	Choose one alias
+服务器列表已更改，请重新打开导入预览。	The server list changed. Reopen the import preview.
 同地址	Same address
 导入所选服务器	Import selected servers
 SSH / SFTP · 凭据不写入配置	SSH / SFTP · Credentials are not stored
@@ -4327,6 +4330,7 @@ API 密钥	API key
 服务商没有返回文本	The provider returned no text
 服务商没有返回文本（{}）	The provider returned no text ({})
 服务商的回复不是有效的 JSON	The provider's reply isn't valid JSON
+服务商的回复过大	The provider's reply is too large
 服务商响应超时	The provider took too long to answer
 无法连接服务商：{}	Can't reach the provider: {}
 向服务商发送请求失败：{}	The request to the provider failed: {}
@@ -4372,6 +4376,7 @@ Ollama（本机）	Ollama (local)
 调查	Investigate
 调查此服务器	Investigate this server
 正在调查…	Investigating…
+助手正忙，请重试。	The assistant is busy. Try again.
 无输出。	No output.
 审核任务…	Review task…
 在任务对话框中启动前不会运行任何内容。	Nothing runs until you start it in the task dialog.
