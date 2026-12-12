@@ -79,7 +79,10 @@ impl Ui {
         self.read_desktop_time_zone();
         #[cfg(windows)]
         browser_cookies::tick(self);
-        if let Some(path) = self.desktop_sync_path() {
+        if let Some(path) = self
+            .state
+            .with(|s| desktop_sync_path(&self.store, s.sync_scope.as_deref()))
+        {
             match sync::load_desktop_pending(&path) {
                 Ok(pending) => self.state.revise(|s| s.server_apps.pending = pending),
                 Err(error) => self.state.revise(|s| {
@@ -157,32 +160,12 @@ impl Ui {
             self.queue_desktop_preferences(prefs);
         }
     }
-    fn desktop_sync_path(&self) -> Option<PathBuf> {
-        self.state.with(|s| {
-            s.sync_scope.as_ref().map(|scope| {
-                self.store
-                    .path()
-                    .with_file_name("sync-outbox")
-                    .join(scope)
-                    .join("desktop.json")
-            })
-        })
-    }
     fn persist_desktop_sync(
         &self,
         pending: Option<&Pending<DesktopPreferences>>,
     ) -> anyhow::Result<()> {
-        let path = self
-            .desktop_sync_path()
-            .ok_or_else(|| anyhow::anyhow!("Missing SSH sync identity"))?;
-        if let Some(pending) = pending {
-            sync::save_desktop_pending(&path, pending)
-        } else {
-            match std::fs::remove_file(path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-                _ => Ok(()),
-            }
-        }
+        self.state
+            .with(|s| persist_desktop_sync(&self.store, s.sync_scope.as_deref(), pending))
     }
     pub(crate) fn tick_desktop_sync(&self) {
         let update = self.state.with(|s| {
@@ -212,76 +195,26 @@ impl Ui {
         }
     }
     fn send_desktop_sync(&self) {
-        let pending = self.state.with(|s| {
-            let desktop = &s.server_apps;
-            if preferences_ready(s)
-                && desktop.preferences_pending.is_none()
-                && desktop.save_pending.is_none()
-                && desktop.conflict.is_none()
-            {
-                desktop.pending.clone()
-            } else {
-                None
-            }
-        });
-        if let Some(pending) = pending {
-            let desired = pending.desired.clone();
-            let mut journal = pending.clone();
-            if journal.attempted.is_none() {
-                journal.attempted = Some(desired.clone());
-                if let Err(error) = self.persist_desktop_sync(Some(&journal)) {
-                    self.state
-                        .revise(|s| s.server_apps.preferences_error = error.to_string());
-                    return;
-                }
-            }
-            let serial = self.send(Action::ServerApps(AppAction::WritePreferences(Box::new(
-                pending,
-            ))));
-            self.state.revise(|s| {
-                s.server_apps.save_pending = Some(serial);
-                s.server_apps.save_started = Some(Instant::now());
-                s.server_apps.writing = Some(desired);
-                s.server_apps.pending = Some(journal);
-            });
-        }
-    }
-    pub(crate) fn queue_desktop_preferences(&self, prefs: DesktopPreferences) {
-        if !self.state.with(preferences_ready) {
-            return;
-        }
-        let pending = self.state.with(|s| {
-            let desktop = &s.server_apps;
-            let base = desktop.pending.as_ref().map_or_else(
-                || desktop.preferences.clone(),
-                |pending| pending.base.clone(),
-            );
-            let attempted = desktop.writing.clone().or_else(|| {
-                desktop
-                    .pending
-                    .as_ref()
-                    .and_then(|pending| pending.attempted.clone())
-            });
-            Pending {
-                base,
-                desired: prefs,
-                attempted,
-            }
-        });
-        self.stage_desktop_sync(pending);
-    }
-    fn stage_desktop_sync(&self, pending: Pending<DesktopPreferences>) {
-        if let Err(error) = self.persist_desktop_sync(Some(&pending)) {
+        let request = self
+            .state
+            .revise(|s| s.session_mut().prepare_desktop_sync(&self.store));
+        if let Some(action) = request {
+            let result = self.submit_worker(action).map_err(|(_, error)| error);
             self.state
-                .revise(|s| s.server_apps.preferences_error = error.to_string());
-            return;
+                .revise(|s| s.server_apps.desktop_submitted(result));
+            if let Err(message) = result {
+                self.log(message);
+            }
         }
-        self.state.revise(|s| {
-            s.server_apps.pending = Some(pending);
-            s.server_apps.preferences_error.clear();
-            s.server_apps.sync_after = None;
-        });
-        self.send_desktop_sync();
+    }
+
+    pub(crate) fn queue_desktop_preferences(&self, prefs: DesktopPreferences) {
+        if self
+            .state
+            .revise(|s| s.session_mut().stage_preferences(&self.store, prefs))
+        {
+            self.send_desktop_sync();
+        }
     }
     fn resolve_desktop_sync(&self, keep_local: bool) {
         let input = self.state.with(|s| {
@@ -319,19 +252,174 @@ impl Ui {
         }
     }
     pub(crate) fn remember_desktop_layout(&self) {
-        let prefs = self.state.with(|s| {
-            let mut prefs = desired(s);
-            if !s.terminal_preview() {
-                prefs.terminal = terminal::layout(s);
-            }
-            prefs.windows = s.workbench.windows.clone();
-            prefs
-        });
-        if self.state.with(|s| desired(s) != prefs) {
-            self.queue_desktop_preferences(prefs);
+        if self
+            .state
+            .revise(|s| s.session_mut().stage_layout(&self.store))
+        {
+            self.send_desktop_sync();
         }
     }
 }
+
+fn desktop_sync_path(store: &ConfigStore, scope: Option<&str>) -> Option<PathBuf> {
+    Some(
+        store
+            .path()
+            .with_file_name("sync-outbox")
+            .join(scope?)
+            .join("desktop.json"),
+    )
+}
+
+fn persist_desktop_sync(
+    store: &ConfigStore,
+    scope: Option<&str>,
+    pending: Option<&Pending<DesktopPreferences>>,
+) -> anyhow::Result<()> {
+    let path = desktop_sync_path(store, scope)
+        .ok_or_else(|| anyhow::anyhow!("Missing SSH sync identity"))?;
+    if let Some(pending) = pending {
+        sync::save_desktop_pending(&path, pending)
+    } else {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl DesktopState {
+    fn ready(&self, connected: bool) -> bool {
+        connected && self.preferences_loaded && !self.journal_error
+    }
+
+    fn current(&self) -> &DesktopPreferences {
+        self.pending
+            .as_ref()
+            .map_or(&self.preferences, |pending| &pending.desired)
+    }
+
+    fn desktop_submitted(&mut self, result: std::result::Result<u64, &'static str>) {
+        match result {
+            Ok(serial) => {
+                self.save_pending = Some(serial);
+                self.save_started = Some(Instant::now());
+                self.writing = self.pending.as_ref().map(|pending| pending.desired.clone());
+            }
+            Err(error) => {
+                // No acknowledgement will arrive. Keep the journal available
+                // for the next sync tick or reconnect instead of wedging the slot.
+                self.preferences_error = error.into();
+                self.sync_after = Some(Instant::now() + Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+impl SessionMut<'_> {
+    fn stage_layout(&mut self, store: &ConfigStore) -> bool {
+        let mut prefs = self.server_apps.current().clone();
+        if *self.local_desktop != Some(local_desktop::Target::ReadOnlyHost) {
+            prefs.terminal = terminal::layout(self);
+        }
+        prefs.windows = self.workbench.windows.clone();
+        self.server_apps.current() != &prefs && self.stage_preferences(store, prefs)
+    }
+
+    fn stage_preferences(&mut self, store: &ConfigStore, desired: DesktopPreferences) -> bool {
+        let desktop = &mut *self.server_apps;
+        if !desktop.ready(*self.connected) {
+            return false;
+        }
+        let base = desktop.pending.as_ref().map_or_else(
+            || desktop.preferences.clone(),
+            |pending| pending.base.clone(),
+        );
+        let attempted = desktop.writing.clone().or_else(|| {
+            desktop
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.attempted.clone())
+        });
+        let pending = Pending {
+            base,
+            desired,
+            attempted,
+        };
+        if let Err(error) = persist_desktop_sync(store, self.sync_scope.as_deref(), Some(&pending))
+        {
+            desktop.preferences_error = error.to_string();
+            return false;
+        }
+        desktop.pending = Some(pending);
+        desktop.preferences_error.clear();
+        desktop.sync_after = None;
+        true
+    }
+
+    fn prepare_desktop_sync(&mut self, store: &ConfigStore) -> Option<Action> {
+        let desktop = &mut *self.server_apps;
+        if !desktop.ready(*self.connected)
+            || desktop.preferences_pending.is_some()
+            || desktop.save_pending.is_some()
+            || desktop.conflict.is_some()
+        {
+            return None;
+        }
+        let pending = desktop.pending.as_mut()?;
+        let request = pending.clone();
+        if pending.attempted.is_none() {
+            pending.attempted = Some(pending.desired.clone());
+            if let Err(error) =
+                persist_desktop_sync(store, self.sync_scope.as_deref(), Some(pending))
+            {
+                pending.attempted = None;
+                desktop.preferences_error = error.to_string();
+                return None;
+            }
+        }
+        Some(Action::ServerApps(AppAction::WritePreferences(Box::new(
+            request,
+        ))))
+    }
+}
+
+impl State {
+    pub(crate) fn remember_parked_layout(
+        &mut self,
+        server: &Option<String>,
+        store: &ConfigStore,
+    ) -> Option<String> {
+        let session = self.parked.get_mut(server)?;
+        let mut fields = session.session_mut();
+        if !fields.stage_layout(store) {
+            return None;
+        }
+        let action = fields.prepare_desktop_sync(store)?;
+        let serial = self.reserve_request();
+        let session = self.parked.get_mut(server)?;
+        let result = session
+            .worker
+            .as_ref()
+            .ok_or("后台任务已停止")
+            .and_then(|(_, tx)| {
+                tx.send(Request {
+                    epoch: session.epoch,
+                    serial,
+                    action,
+                })
+                .map(|()| serial)
+                .map_err(|error| match error {
+                    TrySendError::Full(message) | TrySendError::Disconnected(message) => message,
+                })
+            });
+        session.server_apps.desktop_submitted(result);
+        result
+            .err()
+            .map(|error| prepare_log(error, &session.secret))
+    }
+}
+
 pub(crate) fn desired(s: &State) -> DesktopPreferences {
     current(s).clone()
 }
@@ -352,14 +440,10 @@ pub(crate) fn settings_save_status(s: &State) -> String {
     }
 }
 pub(crate) fn current(s: &State) -> &DesktopPreferences {
-    s.server_apps
-        .pending
-        .as_ref()
-        .map(|pending| &pending.desired)
-        .unwrap_or(&s.server_apps.preferences)
+    s.server_apps.current()
 }
 pub(crate) fn preferences_ready(s: &State) -> bool {
-    s.connected && s.server_apps.preferences_loaded && !s.server_apps.journal_error
+    s.server_apps.ready(s.connected)
 }
 pub(crate) fn resource_interval(s: &State) -> u64 {
     s.server_apps
@@ -843,4 +927,112 @@ fn desktop_settings(ui: Ui) -> impl Widget {
         desktop_customization_ui::icon_settings(ui.clone()),
         files_ui::cleanup_settings(ui),
     ))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use arcnix_core::desktop::server_apps::{TerminalLayout, TerminalTab};
+
+    use super::*;
+
+    #[test]
+    fn missing_shell_journals_and_dispatches_only_the_owning_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let key = Some("A".to_owned());
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        state.selected = key.clone();
+        state.connected = true;
+        state.epoch = 7;
+        state.sync_scope = Some("scope-a".into());
+        state.server_apps.preferences_loaded = true;
+        let layout = TerminalLayout {
+            tabs: vec![TerminalTab {
+                id: "tab-a".into(),
+                name: None,
+                directory: None,
+                shell: Some("missing".into()),
+            }],
+            active: "tab-a".into(),
+            maximized: false,
+        };
+        terminal::restore(&mut state, &layout);
+        state.server_apps.preferences.terminal = layout;
+        let (a, a_rx) = worker::request_channel();
+        let (b, b_rx) = worker::request_channel();
+        state.worker = Some((1, a));
+        let mut other = ServerSession::new(String::new());
+        other.selected = Some("B".into());
+        other.sync_scope = Some("scope-b".into());
+        other.worker = Some((2, b));
+        state.swap_session(&mut other);
+        state.parked.insert(key.clone(), other);
+        state.request_serial = 2;
+        let (_, forget) = terminal::update(
+            &mut state.parked.get_mut(&key).unwrap().session_mut(),
+            terminal_worker::Event::Notice {
+                id: 1,
+                message: "missing".into(),
+                forget: true,
+            },
+        )
+        .unwrap();
+        assert!(forget);
+        assert!(state.remember_parked_layout(&key, &store).is_none());
+        let (request, _) = a_rx.try_recv().unwrap();
+        assert_eq!((request.epoch, request.serial), (7, 3));
+        let Action::ServerApps(AppAction::WritePreferences(sent)) = request.action else {
+            panic!("expected a layout write")
+        };
+        assert_eq!(sent.base.terminal.tabs[0].shell.as_deref(), Some("missing"));
+        assert!(sent.desired.terminal.tabs[0].shell.is_none());
+        assert!(sent.attempted.is_none());
+        let path = desktop_sync_path(&store, Some("scope-a")).unwrap();
+        let journal = sync::load_desktop_pending(&path).unwrap().unwrap();
+        assert_eq!(journal.attempted.as_ref(), Some(&sent.desired));
+        assert_eq!(state.parked[&key].server_apps.save_pending, Some(3));
+        assert!(!desktop_sync_path(&store, Some("scope-b")).unwrap().exists());
+        assert_eq!(state.selected.as_deref(), Some("B"));
+        assert!(state.server_apps.pending.is_none() && b_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn parked_journal_failure_stays_local_and_rejected_writes_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("A".to_owned());
+        let mut session = ServerSession::new(String::new());
+        session.selected = key.clone();
+        session.connected = true;
+        session.server_apps.preferences_loaded = true;
+        session.server_apps.preferences.terminal.maximized = true;
+        session.worker = Some((1, worker::request_channel().0));
+        state.parked.insert(key.clone(), session);
+        state.remember_parked_layout(&key, &store);
+        let desktop = &state.parked[&key].server_apps;
+        assert!(!desktop.preferences_error.is_empty() && desktop.pending.is_none());
+        assert_eq!(state.request_serial, 0);
+        state.parked.get_mut(&key).unwrap().sync_scope = Some("scope-a".into());
+        assert!(state.remember_parked_layout(&key, &store).is_some());
+        assert!(state.server_apps.preferences_error.is_empty());
+        let mut session = state.parked.remove(&key).unwrap();
+        assert!(session.server_apps.save_pending.is_none());
+        assert!(session.server_apps.sync_after.is_some());
+        assert!(!session.server_apps.preferences_error.is_empty());
+        let journal =
+            sync::load_desktop_pending(&desktop_sync_path(&store, Some("scope-a")).unwrap())
+                .unwrap()
+                .unwrap();
+        assert_eq!(session.server_apps.pending.as_ref(), Some(&journal));
+        state.swap_session(&mut session);
+        let Some(Action::ServerApps(AppAction::WritePreferences(retry))) =
+            state.session_mut().prepare_desktop_sync(&store)
+        else {
+            panic!("expected a retry")
+        };
+        assert_eq!(*retry, journal);
+        state.server_apps.desktop_submitted(Ok(6));
+        assert!(state.session_mut().prepare_desktop_sync(&store).is_none());
+    }
 }
