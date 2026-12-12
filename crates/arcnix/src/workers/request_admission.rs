@@ -1,0 +1,196 @@
+//! A read keeps its slot from UI submission through the router and the
+//! destination worker. Moving work to the second queue cannot replenish slots.
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+
+use super::worker::{Action, Request};
+
+const MAX_LISTINGS_PER_SIDE: usize = 16;
+const MAX_MONITOR_READS: usize = 8;
+const DIRECTORY_FULL: &str = "Directory queue is full. Try again after a read finishes.";
+const MONITOR_FULL: &str = "Monitoring queue is full. Try refreshing again shortly.";
+
+#[derive(Clone)]
+pub(crate) struct RequestSender {
+    sender: mpsc::Sender<Queued>,
+    local: Arc<AtomicUsize>,
+    remote: Arc<AtomicUsize>,
+    monitor: Arc<AtomicUsize>,
+}
+
+type Queued = (Request, Option<ReadSlot>);
+
+pub(crate) struct ReadSlot(Arc<AtomicUsize>);
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn request_channel() -> (RequestSender, mpsc::Receiver<Queued>) {
+    let (sender, rx) = mpsc::channel();
+    (
+        RequestSender {
+            sender,
+            local: Arc::default(),
+            remote: Arc::default(),
+            monitor: Arc::default(),
+        },
+        rx,
+    )
+}
+
+impl RequestSender {
+    pub(crate) fn send(&self, request: Request) -> Result<(), mpsc::TrySendError<&'static str>> {
+        use crate::server_apps_worker::Action as App;
+        // Count reads across screens, including requests whose dialog has
+        // already closed. Disconnect, signals and cancellation remain available.
+        let budget = match request.action {
+            Action::Local(_) | Action::RestoreLocal(_) | Action::Children { remote: false, .. } => {
+                Some((&self.local, MAX_LISTINGS_PER_SIDE, DIRECTORY_FULL))
+            }
+            Action::Remote(_) | Action::Children { remote: true, .. } => {
+                Some((&self.remote, MAX_LISTINGS_PER_SIDE, DIRECTORY_FULL))
+            }
+            Action::MetricsSample(_)
+            | Action::LogsDiscover
+            | Action::LogsRead(_)
+            | Action::PortsRead { .. }
+            | Action::ServerApps(
+                App::Disks | App::NetworkSettings | App::Processes | App::ProcessDetails(_),
+            ) => Some((&self.monitor, MAX_MONITOR_READS, MONITOR_FULL)),
+            _ => None,
+        };
+        let slot = if let Some((counter, limit, message)) = budget {
+            counter
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    (used < limit).then_some(used + 1)
+                })
+                .map_err(|_| mpsc::TrySendError::Full(message))?;
+            Some(ReadSlot(counter.clone()))
+        } else {
+            None
+        };
+        self.sender
+            .send((request, slot))
+            .map_err(|_| mpsc::TrySendError::Disconnected("后台任务已停止"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::TrySendError::{Disconnected, Full};
+
+    use super::*;
+
+    fn request(action: Action) -> Request {
+        Request {
+            epoch: 1,
+            serial: 1,
+            action,
+        }
+    }
+
+    #[test]
+    fn paused_directory_worker_bounds_both_queues_and_leaves_control_available() {
+        let (tx, router) = request_channel();
+        let (forward, paused) = mpsc::channel();
+        let refresh = || request(Action::Remote("/".into()));
+        for _ in 0..MAX_LISTINGS_PER_SIDE {
+            tx.send(refresh()).unwrap();
+            forward.send(router.try_recv().unwrap()).unwrap();
+        }
+        let other = tx.clone();
+        for _ in 0..1000 {
+            assert_eq!(other.send(refresh()), Err(Full(DIRECTORY_FULL)));
+        }
+        assert_eq!(
+            other.send(request(Action::Children {
+                remote: true,
+                path: "/".into()
+            })),
+            Err(Full(DIRECTORY_FULL))
+        );
+        assert!(router.try_recv().is_err());
+        for _ in 0..MAX_LISTINGS_PER_SIDE {
+            tx.send(request(Action::Local(".".into()))).unwrap();
+        }
+        assert_eq!(
+            tx.send(request(Action::RestoreLocal(vec![]))),
+            Err(Full(DIRECTORY_FULL))
+        );
+        tx.send(request(Action::Disconnect)).unwrap();
+        let actions: Vec<_> = router.try_iter().collect();
+        assert_eq!(actions.len(), MAX_LISTINGS_PER_SIDE + 1);
+        assert!(matches!(
+            actions.last().unwrap().0.action,
+            Action::Disconnect
+        ));
+
+        let running = paused.try_recv().unwrap();
+        assert_eq!(other.send(refresh()), Err(Full(DIRECTORY_FULL)));
+        drop(running);
+        other.send(refresh()).unwrap();
+        assert_eq!(tx.send(refresh()), Err(Full(DIRECTORY_FULL)));
+    }
+
+    #[test]
+    fn abandoned_monitor_reads_share_capacity_without_blocking_control_or_directory_reads() {
+        use crate::server_apps_worker::Action as App;
+        let (tx, router) = request_channel();
+        let refresh = || request(Action::ServerApps(App::ProcessDetails(123)));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tx.send(request(Action::PortsRead {
+            administrator: false,
+            sudo: Default::default(),
+            cancel: cancel.clone(),
+        }))
+        .unwrap();
+        for _ in 1..MAX_MONITOR_READS {
+            tx.send(refresh()).unwrap();
+        }
+        let mut paused: Vec<_> = router.try_iter().collect();
+        let other = tx.clone();
+        for _ in 0..1000 {
+            assert_eq!(other.send(refresh()), Err(Full(MONITOR_FULL)));
+        }
+        for action in [
+            Action::MetricsSample(false),
+            Action::LogsDiscover,
+            Action::LogsRead(Default::default()),
+            Action::ServerApps(App::NetworkSettings),
+            Action::ServerApps(App::Processes),
+            Action::ServerApps(App::Disks),
+            Action::PortsRead {
+                administrator: false,
+                sudo: Default::default(),
+                cancel: Default::default(),
+            },
+        ] {
+            assert_eq!(tx.send(request(action)), Err(Full(MONITOR_FULL)));
+        }
+        cancel.store(true, Ordering::Release);
+        assert!(
+            matches!(&paused[0].0.action, Action::PortsRead { cancel, .. } if cancel.load(Ordering::Acquire))
+        );
+        tx.send(request(Action::Remote("/".into()))).unwrap();
+        tx.send(request(Action::Disconnect)).unwrap();
+        assert_eq!(router.try_iter().count(), 2);
+        paused.pop();
+        other.send(refresh()).unwrap();
+        assert_eq!(tx.send(refresh()), Err(Full(MONITOR_FULL)));
+    }
+
+    #[test]
+    fn stopped_router_releases_every_rejected_listing() {
+        let (tx, router) = request_channel();
+        drop(router);
+        for _ in 0..=MAX_LISTINGS_PER_SIDE {
+            assert_eq!(
+                tx.send(request(Action::Local(".".into()))),
+                Err(Disconnected("后台任务已停止"))
+            );
+        }
+    }
+}

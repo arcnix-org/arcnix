@@ -41,10 +41,13 @@ fn refresh(ui: &Ui) {
     if !ui.state.with(ready) {
         return;
     }
-    let serial = ui.send(Action::ServerApps(AppAction::NetworkSettings));
+    let result = ui.submit_worker(Action::ServerApps(AppAction::NetworkSettings));
     ui.state.revise(|s| {
-        s.server_apps.network.pending = Some(serial);
-        s.server_apps.network.error.clear();
+        super::track_read(
+            result,
+            &mut s.server_apps.network.pending,
+            &mut s.server_apps.network.error,
+        );
     });
 }
 

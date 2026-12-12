@@ -1201,11 +1201,7 @@ impl Ui {
         })
         .map(|()| serial)
         .map_err(|err| match err {
-            TrySendError::Full(()) => (
-                serial,
-                "Directory queue is full. Try again after a read finishes.",
-            ),
-            TrySendError::Disconnected(()) => (serial, "后台任务已停止"),
+            TrySendError::Full(message) | TrySendError::Disconnected(message) => (serial, message),
         })
     }
 

@@ -121,11 +121,10 @@ fn read(ui: &Ui) {
         .state
         .with(|s| (idle(s) && view(s).reading.is_none()).then(|| view(s).pid));
     if let Some(pid) = pid {
-        let serial = ui.send(Action::ServerApps(AppAction::ProcessDetails(pid)));
+        let result = ui.submit_worker(Action::ServerApps(AppAction::ProcessDetails(pid)));
         ui.state.revise(|s| {
             let view = view_mut(s);
-            view.reading = Some(serial);
-            view.error.clear();
+            super::track_read(result, &mut view.reading, &mut view.error);
         });
     }
 }

@@ -40,6 +40,14 @@ pub(crate) struct LogsState {
     updated: String,
 }
 impl LogsState {
+    fn track(&mut self, result: Result<u64, (u64, &'static str)>, discover: bool) {
+        super::track_read(result, &mut self.pending, &mut self.error);
+        self.discovering = discover && result.is_ok();
+        if result.is_err() {
+            self.completed = Some(Instant::now());
+        }
+    }
+
     pub(crate) fn select_service(&mut self, unit: String) {
         *self = Self {
             capabilities: self.capabilities.take(),
@@ -75,24 +83,25 @@ impl Ui {
         {
             return;
         }
-        let serial = self.send(Action::MetricsSample(
+        let result = self.submit_worker(Action::MetricsSample(
             self.state
                 .with(|s| s.metrics.section == monitor_ui::Section::Gpu),
         ));
         self.state.revise(|s| {
-            s.metrics.pending = Some(serial);
-            s.metrics.error.clear();
+            super::track_read(result, &mut s.metrics.pending, &mut s.metrics.error);
+            if result.is_err() {
+                s.metrics.completed = Some(Instant::now());
+                metrics_leave(s);
+            }
         });
     }
     pub(crate) fn logs_discover(&self) {
         if !self.state.with(log_ready) {
             return;
         }
-        let serial = self.send(Action::LogsDiscover);
+        let result = self.submit_worker(Action::LogsDiscover);
         self.state.revise(|s| {
-            s.system_logs.pending = Some(serial);
-            s.system_logs.discovering = true;
-            s.system_logs.error.clear();
+            s.system_logs.track(result, true);
         });
     }
     pub(crate) fn logs_refresh(&self) {
@@ -100,11 +109,9 @@ impl Ui {
             return;
         }
         let query = self.state.with(|s| s.system_logs.query.clone());
-        let serial = self.send(Action::LogsRead(query));
+        let result = self.submit_worker(Action::LogsRead(query));
         self.state.revise(|s| {
-            s.system_logs.pending = Some(serial);
-            s.system_logs.discovering = false;
-            s.system_logs.error.clear();
+            s.system_logs.track(result, false);
         });
     }
     pub(crate) fn observability_enter(&self) {
@@ -671,6 +678,18 @@ mod tests {
     use arcnix_core::observability::system_logs::LogEntry;
 
     use super::*;
+
+    #[test]
+    fn rejected_auto_refresh_waits_for_the_next_interval() {
+        let mut logs = LogsState::default();
+        logs.track(Err((1, "busy")), true);
+        assert!(!logs.discovering);
+        assert!(logs.pending.is_none());
+        assert!(!due(logs.completed, 5));
+        logs.track(Ok(2), true);
+        assert!(logs.discovering);
+        assert_eq!(logs.pending, Some(2));
+    }
 
     fn snapshot(messages: &[(&str, &str)]) -> LogSnapshot {
         LogSnapshot {
