@@ -240,10 +240,10 @@ class Desktop:
         menu = self.page.locator('.desktop-context-menu')
         menu.get_by_role('button', name='Show desktop', exact=True).or_(
             menu.get_by_role('button', name='Restore windows', exact=True)).click()
-    def code(self):
+    def code(self, *, poll_ms=100):
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            self.page.wait_for_timeout(100)
+            self.page.wait_for_timeout(poll_ms)
             for context in self.browser.contexts:
                 for page in context.pages:
                     if page.url.startswith('http://arcnixcode.localhost/'):

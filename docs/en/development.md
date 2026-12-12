@@ -395,6 +395,20 @@ The Windows comprehensive and dedicated scripts each start their own independent
 
 The comprehensive script has been adapted to the current navigation: when nothing is selected / not connected, standalone modules are not accessed, and after connecting it enters from the Servers workspace; installation is reviewed uniformly and submits a server task, and the disconnect and switch buttons remain available. Site and split-pane state is verified against fixed test identities, independent of row numbers after grouping or the order of the configuration list. Each run writes to its own `artifacts/ui-smoke/run-<time>/`, and on failure the page and screenshot are captured before the WebView is closed; `latest-files.json` and `latest-packages.json` point to the most recently passed run of the corresponding mode. The dedicated scripts keep their own artifacts directories. At the end only its own processes are closed; for UI primitive conventions see [docs/en/ui-design.md](ui-design.md).
 
+### Windows Code Editor measurements
+
+Use an interactive Windows desktop and the Playwright and Paramiko dependencies above. Run the same command on each build with matching packaging settings, hardware and WebView2 version.
+
+```powershell
+python tools/editor_metrics.py --binary .\dist\arcnix.exe --package .\dist\setup.exe --runs 3
+```
+
+Supply your own executable and installer paths. Omitting `--binary` selects the workspace debug executable via Cargo metadata. Omitting `--package` leaves package size null. Supplied files are hashed and measured on disk, and only the application is launched.
+
+Each run uses a fresh host, WebView2 profile and loopback SFTP server. Timing covers a remote Python file double-click through the first visible inserted marker in Monaco. The edit is discarded, then the same file is reopened in the same host. OS caches remain intact. Per-run measurements and medians are reported under `artifacts/editor-metrics`, or choose a new JSON file via `--output`.
+
+Only the Arcnix host PID is measured. WebView2 subprocesses are excluded. `sampled_peak_bytes` uses the current working set every 10 ms around each open and can miss short spikes. `process_peak_bytes` is the cumulative [Windows peak working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters) at the end of that phase, including earlier activity.
+
 ## File tasks and properties
 
 The gear settings of the Files window save the default view, icon size (24–96 px), sorting, and displayed columns. "Show hidden files" is a global switch, and Ctrl+H toggles the same setting. When hidden items are shown, their icons use 60% opacity. The toolbar view button, the "…" menu, column headers, and Ctrl+scroll modify the current folder. The folder's configuration is used when entering the directory again, opening it in another tab, or after a restart; items without separate settings continue to inherit the defaults. "Use default view" clears the current folder's override. The name column is always shown, and the size, type, modified time, and permissions columns are optional. Local directories are saved by path, and remote directories by server and path. The server split-pane preference in legacy configurations serves as a compatibility fallback for the default columns.
