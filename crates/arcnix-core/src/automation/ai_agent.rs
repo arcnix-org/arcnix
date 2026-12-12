@@ -5,6 +5,9 @@
 //!
 //! Tools are called through a JSON reply format rather than each provider's
 //! own tool-calling API, so every provider and model works the same way.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
 
@@ -22,6 +25,36 @@ pub const MAX_CALLS: usize = 8;
 pub const RESULT_LIMIT: usize = 12 * 1024;
 const MAX_LOG_LINES: usize = 200;
 const SCRIPT_LIMIT: usize = 8192;
+
+/// The conversation owns this lifetime. Queued SSH and model work hold
+/// only weak tickets, so replacing the entire terminal cancels them too.
+#[derive(Clone, Default)]
+pub struct Investigation(Arc<AtomicBool>);
+
+impl Investigation {
+    pub fn ticket(&self) -> Ticket {
+        Ticket(Arc::downgrade(&self.0))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+pub struct Ticket(Weak<AtomicBool>);
+
+impl Ticket {
+    pub fn cancelled(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_none_or(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.cancelled(), "Stopped.");
+        Ok(())
+    }
+}
 
 /// A script the agent asks the person to review and run.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,19 +167,22 @@ fn prompt(system: &str, language: &str) -> String {
 
 /// The next step for the conversation in `transcript`, which starts with
 /// the person's question and alternates replies and tool results. Returns
-/// the raw reply too, to keep in the transcript.
+/// the raw reply too, to keep in the transcript. The caller's cancellation
+/// check runs before sending, during provider I/O and before a token retry.
 pub fn next_step(
     connection: &Connection,
     transcript: &[Message],
     system: &str,
     language: &str,
+    ticket: &Ticket,
 ) -> Result<(String, Step)> {
     ensure!(!transcript.is_empty(), "Ask a question about this server");
-    let reply = ai::complete(
+    let reply = ai::complete_checked(
         connection,
         &prompt(system, language),
         transcript,
         ai::REPLY_TOKENS,
+        &|| ticket.check(),
     )?;
     let step = parse_step(&reply).unwrap_or_else(|error| Step::Invalid(format!("{error:#}")));
     Ok((reply, step))
@@ -592,6 +628,23 @@ pub fn run(remote: &RemoteSession, tool: &Tool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_work_is_cancelled_by_stop_or_terminal_replacement() {
+        let first = Investigation::default();
+        let ticket = first.ticket();
+        assert!(ticket.check().is_ok());
+        let snapshot = first.clone();
+        first.cancel();
+        assert!(ticket.check().is_err());
+        assert!(snapshot.ticket().cancelled());
+
+        let second = Investigation::default();
+        let ticket = second.ticket();
+        assert!(!ticket.cancelled());
+        drop(second);
+        assert!(ticket.cancelled());
+    }
 
     #[test]
     fn steps_parse_tools_answers_and_proposals() {

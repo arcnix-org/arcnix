@@ -4330,6 +4330,7 @@ API 密钥	API key
 服务商没有返回文本	The provider returned no text
 服务商没有返回文本（{}）	The provider returned no text ({})
 服务商的回复不是有效的 JSON	The provider's reply isn't valid JSON
+服务商的回复过大	The provider's reply is too large
 服务商响应超时	The provider took too long to answer
 无法连接服务商：{}	Can't reach the provider: {}
 向服务商发送请求失败：{}	The request to the provider failed: {}
@@ -4375,6 +4376,7 @@ Ollama（本机）	Ollama (local)
 调查	Investigate
 调查此服务器	Investigate this server
 正在调查…	Investigating…
+助手正忙，请重试。	The assistant is busy. Try again.
 无输出。	No output.
 审核任务…	Review task…
 在任务对话框中启动前不会运行任何内容。	Nothing runs until you start it in the task dialog.

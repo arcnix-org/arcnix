@@ -1,10 +1,9 @@
-//! AI providers for the assistant: presets, settings and one blocking client
+//! AI providers for the assistant: presets, settings and one HTTP client
 //! for the Anthropic Messages, OpenAI Chat Completions and Gemini APIs.
 //!
 //! Requests go straight from this computer to the chosen provider. API keys
 //! are passed in by the caller (the app keeps them in the system keychain) and
 //! never stored here.
-use std::io::Read;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +13,7 @@ use serde_json::{Value, json};
 
 /// The Messages API version Arcnix is written against.
 const ANTHROPIC_VERSION: &str = "2026-10-21";
-const RESPONSE_LIMIT: u64 = 4 * 1024 * 1024;
+const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const MODEL_LIMIT: usize = 128;
 const ENDPOINT_LIMIT: usize = 512;
 /// Selected text sent to Explain at most.
@@ -701,8 +700,8 @@ fn status_error(status: u16, body: &str) -> anyhow::Error {
     .into()
 }
 
-fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
+fn client(timeout: Duration) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(concat!("Arcnix/", env!("CARGO_PKG_VERSION")))
         // A redirect would carry the key header to another address, maybe
@@ -711,10 +710,16 @@ fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
         .build()?)
 }
 
-fn read_json(response: reqwest::blocking::Response) -> Result<Value> {
+async fn read_json(mut response: reqwest::Response) -> Result<Value> {
     let status = response.status();
     let mut body = Vec::new();
-    response.take(RESPONSE_LIMIT).read_to_end(&mut body)?;
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= RESPONSE_LIMIT - body.len(),
+            "The provider's reply is too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
     let text = String::from_utf8_lossy(&body);
     ensure!(
         !status.is_redirection(),
@@ -728,8 +733,8 @@ fn read_json(response: reqwest::blocking::Response) -> Result<Value> {
         .map_err(|_| anyhow::anyhow!("The provider's reply isn't valid JSON"))
 }
 
-fn send(request: reqwest::blocking::RequestBuilder) -> Result<Value> {
-    let response = request.send().map_err(|error| {
+async fn send(request: reqwest::RequestBuilder) -> Result<Value> {
+    let response = request.send().await.map_err(|error| {
         if error.is_timeout() {
             anyhow::anyhow!("The provider took too long to answer")
         } else if error.is_connect() {
@@ -738,7 +743,33 @@ fn send(request: reqwest::blocking::RequestBuilder) -> Result<Value> {
             anyhow::anyhow!("The request to the provider failed: {error}")
         }
     })?;
-    read_json(response)
+    read_json(response).await
+}
+
+// Provider work runs on a background thread. Keep a single HTTP future alive
+// across cancellation checks, including while waiting for headers or body data.
+fn wait_for_provider<T>(
+    request: impl Future<Output = Result<T>>,
+    check: &impl Fn() -> Result<()>,
+) -> Result<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let mut request = std::pin::pin!(request);
+        loop {
+            check()?;
+            if let Ok(result) =
+                tokio::time::timeout(Duration::from_millis(100), request.as_mut()).await
+            {
+                check()?;
+                return result;
+            }
+        }
+    });
+    // A blocking OS resolver may outlive the HTTP future.
+    runtime.shutdown_background();
+    result
 }
 
 /// Send `messages` and return the reply text.
@@ -748,13 +779,25 @@ pub fn complete(
     messages: &[Message],
     max_tokens: u32,
 ) -> Result<String> {
+    complete_checked(connection, system, messages, max_tokens, &|| Ok(()))
+}
+
+pub(super) fn complete_checked(
+    connection: &Connection,
+    system: &str,
+    messages: &[Message],
+    max_tokens: u32,
+    check: &impl Fn() -> Result<()>,
+) -> Result<String> {
     let max_tokens = max_tokens.min(connection.reply_tokens());
-    match send_prepared(connection, system, messages, max_tokens) {
+    let attempt =
+        |tokens| wait_for_provider(send_prepared(connection, system, messages, tokens), check);
+    match attempt(max_tokens) {
         Err(error) => match error.downcast_ref::<Refused>() {
             Some(refused) if refused.about_tokens() => {
                 let fewer = refused.fewer_tokens(max_tokens);
                 if fewer < max_tokens {
-                    send_prepared(connection, system, messages, fewer)
+                    attempt(fewer)
                 } else {
                     Err(error)
                 }
@@ -769,8 +812,8 @@ pub fn complete(
 /// 4095 or 4096 that older models accept.
 const RETRY_TOKENS: u32 = 4095;
 
-fn send_prepared(
-    connection: &Connection,
+async fn send_prepared(
+    connection: &Connection<'_>,
     system: &str,
     messages: &[Message],
     max_tokens: u32,
@@ -784,12 +827,17 @@ fn send_prepared(
         request
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&prepared.body)?),
-    )?;
+    )
+    .await?;
     reply_text(connection.preset.protocol, &reply)
 }
 
 /// The models the provider offers, sorted.
 pub fn list_models(connection: &Connection) -> Result<Vec<String>> {
+    wait_for_provider(fetch_models(connection), &|| Ok(()))
+}
+
+async fn fetch_models(connection: &Connection<'_>) -> Result<Vec<String>> {
     let url = match connection.preset.protocol {
         Protocol::Anthropic => join(connection.endpoint, "v1/models?limit=1000"),
         Protocol::OpenAi => join(connection.endpoint, "models"),
@@ -799,7 +847,7 @@ pub fn list_models(connection: &Connection) -> Result<Vec<String>> {
     for (name, value) in auth_headers(connection) {
         request = request.header(name, value);
     }
-    Ok(model_ids(connection.preset.protocol, &send(request)?))
+    Ok(model_ids(connection.preset.protocol, &send(request).await?))
 }
 
 fn model_ids(protocol: Protocol, reply: &Value) -> Vec<String> {
@@ -1037,6 +1085,69 @@ mod tests {
             provider: provider.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cancelled_provider_work_never_polls_the_request() {
+        let request = async { panic!("a cancelled request reached the provider") };
+        let error = wait_for_provider::<()>(request, &|| bail!("Stopped.")).unwrap_err();
+        assert_eq!(error.to_string(), "Stopped.");
+    }
+
+    #[test]
+    fn stop_interrupts_a_stalled_provider_body() -> Result<()> {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let settings = AiSettings {
+            endpoint: format!("http://{}/v1", listener.local_addr()?),
+            model: "fixture".into(),
+            ..settings("custom")
+        };
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || -> Result<()> {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let mut reader = BufReader::new(&socket);
+            let mut length = None;
+            for line in reader.by_ref().lines() {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(bytes) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(bytes.trim().parse::<usize>()?);
+                }
+            }
+            reader.read_exact(&mut vec![0; length.context("missing content length")?])?;
+            // The remaining bytes will never arrive. Stop must close the
+            // connection without waiting for the provider's two-minute timeout.
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 256\r\n\r\n{")?;
+            tx.send(())?;
+            match socket.read(&mut [0]) {
+                Ok(0) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+                other => bail!("Expected the client to close the connection, got {other:?}"),
+            }
+        });
+        let start = Instant::now();
+        let error = complete_checked(
+            &settings.connection("")?,
+            "test",
+            &[Message::user("test")],
+            REPLY_TOKENS,
+            &|| {
+                ensure!(start.elapsed() < Duration::from_secs(10), "test timed out");
+                ensure!(rx.try_recv().is_err(), "Stopped.");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Stopped.");
+        server.join().expect("provider fixture panicked")
     }
 
     #[test]
