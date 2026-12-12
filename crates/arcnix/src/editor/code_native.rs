@@ -15,6 +15,7 @@ use wry::{WebView, WebViewBuilder};
 
 use crate::*;
 
+const IPC_LIMIT: usize = 7 * 1024 * 1024;
 #[cfg(windows)]
 const ORIGIN: &str = "http://arcnixcode.localhost";
 #[cfg(not(windows))]
@@ -229,6 +230,8 @@ impl Host {
                 "terminalAvailable": s.terminal_available(),
                 "terminalLabel": if s.local_desktop.is_none() {"SSH"} else if cfg!(windows) {"PowerShell"} else {"Terminal"},
                 "windowsHost": cfg!(windows) && s.local_desktop.is_some(),
+                "ipcLimit": IPC_LIMIT,
+                "textLimit": arcnix_core::text_files::LIMIT,
                 "pageBytes": arcnix_core::text_files::PAGE_BYTES,
                 "zh": desktop_system_settings::language(s) == arcnix_core::Language::SimplifiedChinese,
                 "dark": server_apps_ui::desktop_dark(s),
@@ -272,7 +275,7 @@ impl Host {
                     .to_string()
                     .strip_prefix(ORIGIN)
                     .is_some_and(|path| path.is_empty() || path.starts_with('/'))
-                    && request.body().len() < 7 * 1024 * 1024
+                    && request.body().len() < IPC_LIMIT
                     && tx.send((serial, request.into_body())).is_ok()
                 {
                     wake.wake_by_ref();
@@ -354,6 +357,14 @@ impl Host {
             let Ok(msg) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
+            let invalid = |id: u64| {
+                self.ui.state.revise(|s| {
+                    s.code
+                        .replies
+                        .push(json!({"id":id,"error":"Invalid editor request"}));
+                });
+            };
+            let request_id = msg["id"].as_u64();
             match msg["op"].as_str() {
                 Some("ready") => {
                     self.ready = true;
@@ -415,11 +426,15 @@ impl Host {
                         serde_json::from_value(msg["snapshot"].clone()),
                     ) {
                         code_workbench::attach_page(&self.ui, id, path.into(), snapshot, None);
+                    } else if let Some(id) = request_id {
+                        invalid(id);
                     }
                 }
                 Some("openText") => {
                     if let (Some(id), Some(path)) = (msg["id"].as_u64(), msg["path"].as_str()) {
                         code_workbench::read(&self.ui, id, path.to_owned(), None);
+                    } else if let Some(id) = request_id {
+                        invalid(id);
                     }
                 }
                 Some("write") => {
@@ -427,6 +442,8 @@ impl Host {
                         && let Ok(write) = serde_json::from_value(msg)
                     {
                         code_workbench::save(&self.ui, id, Arc::new(write), None);
+                    } else if let Some(id) = request_id {
+                        invalid(id);
                     }
                 }
                 Some("focus") => {
@@ -459,6 +476,8 @@ impl Host {
                                     .insert(serial, code_workbench::Pending::File(id));
                             }
                         });
+                    } else if let Some(id) = request_id {
+                        invalid(id);
                     }
                 }
             }
