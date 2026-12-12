@@ -1939,25 +1939,22 @@ impl RemoteSession {
         }
     }
     pub fn read_bounded_file(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        crate::connection::file_capabilities::BoundedFileReader::read_file_bytes(self, path, limit)
+    }
+    pub(super) fn open_bounded_file(&self, path: &str, limit: usize) -> Result<(ssh2::File, u64)> {
         validate_path(path)?;
         let path = Path::new(path);
         let stat = self.sftp()?.lstat(path)?;
         ensure!(stat.is_file(), "Choose a regular file");
+        let size = stat.size.context("Missing file size")?;
         ensure!(
-            stat.size.is_some_and(|size| size <= limit as u64),
+            size <= limit as u64,
             "File exceeds {} MiB",
             limit / (1024 * 1024)
         );
         let mut file = self.sftp()?.open(path)?;
         ensure!(file.stat()?.is_file(), "Choose a regular file");
-        let mut bytes = Vec::new();
-        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= limit,
-            "File exceeds {} MiB",
-            limit / (1024 * 1024)
-        );
-        Ok(bytes)
+        Ok((file, size))
     }
     pub fn file_metadata(&self, path: &str) -> Result<crate::files::permissions::Metadata> {
         validate_path(path)?;

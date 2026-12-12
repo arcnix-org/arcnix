@@ -69,6 +69,9 @@ fn render<'a>(
 }
 
 fn serve(bytes: Vec<u8>, commands: async_channel::Receiver<Command>, publish: &impl Fn(Reply)) {
+    if commands.is_closed() {
+        return;
+    }
     let data = PdfData::from(bytes);
     let mut password = Zeroizing::new(String::new());
     let pdf = loop {
@@ -96,12 +99,17 @@ fn serve(bytes: Vec<u8>, commands: async_channel::Receiver<Command>, publish: &i
     publish(Reply::Opened(pages.len()));
     let cache = RenderCache::new();
     while let Ok(Command::Page(number)) = commands.recv_blocking() {
+        if commands.is_closed() {
+            break;
+        }
         let result = number
             .checked_sub(1)
             .and_then(|i| pages.get(i))
             .ok_or_else(|| anyhow::anyhow!("Invalid PDF page number."))
             .and_then(|p| render(p, &cache));
-        publish(Reply::Page(result.map_err(|e| format!("{e:#}"))));
+        if !commands.is_closed() {
+            publish(Reply::Page(result.map_err(|e| format!("{e:#}"))));
+        }
     }
 }
 
@@ -213,9 +221,15 @@ pub(crate) fn open(ui: &Ui, path: &str) {
         );
         return;
     }
-    ui.open_desktop_app(WorkspacePage::PdfReader);
     let (tx, rx) = async_channel::bounded(1);
-    let serial = ui.send(Action::OpenPdf(path.into(), rx));
+    let serial = match ui.submit_worker(Action::OpenPdf(path.into(), rx)) {
+        Ok(serial) => serial,
+        Err((_, message)) => {
+            ui.error(message);
+            return;
+        }
+    };
+    ui.open_desktop_app(WorkspacePage::PdfReader);
     ui.state.revise(|s| {
         s.pdf.insert(
             serial,
@@ -495,4 +509,58 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                 }),
         )),
     ))
+}
+
+#[test]
+fn pdf_reports_rendered_page_bytes_and_skips_abandoned_documents() {
+    use std::fmt::Write;
+
+    // A small valid PDF with one solid rectangle, independent of desktop fonts.
+    let content = "0.1 0.4 0.5 rg 0 380 360 100 re f\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 480] /Resources << >> /Contents 4 0 R >>"
+            .to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}endstream",
+            content.len()
+        ),
+    ];
+    let mut pdf = String::from("%PDF-1.4\n");
+    let mut xref = String::from("xref\n0 5\n0000000000 65535 f \n");
+    for (index, object) in objects.iter().enumerate() {
+        writeln!(xref, "{:010} 00000 n ", pdf.len()).unwrap();
+        writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
+    }
+    let offset = pdf.len();
+    write!(
+        pdf,
+        "{xref}trailer\n<< /Root 1 0 R /Size 5 >>\nstartxref\n{offset}\n%%EOF\n"
+    )
+    .unwrap();
+
+    let (commands, rx) = async_channel::bounded(1);
+    let returned = std::cell::Cell::new(0);
+    serve(pdf.as_bytes().to_vec(), rx, &|reply| match reply {
+        Reply::Opened(1) => commands.try_send(Command::Page(1)).unwrap(),
+        Reply::Page(Ok(page)) => {
+            assert!(page.source.starts_with("data:image/png;base64,"));
+            returned.set(page.source.len());
+            commands.close();
+        }
+        _ => panic!("expected a single rendered page"),
+    });
+    assert!(returned.get() > 0);
+    eprintln!(
+        "PDF input {} bytes, rendered PNG data URL {} bytes",
+        pdf.len(),
+        returned.get()
+    );
+
+    let (tx, abandoned) = async_channel::bounded(1);
+    drop(tx);
+    serve(pdf.into_bytes(), abandoned, &|_| {
+        panic!("closed tab received a reply")
+    });
 }
