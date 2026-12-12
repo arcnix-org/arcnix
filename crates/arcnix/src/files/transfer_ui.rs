@@ -55,9 +55,9 @@ pub(crate) fn show(
             .jobs
             .iter()
             .any(|job| job.id == job_id && job.status == TransferStatus::Running)
-            || s.cancels
+            || s.transfer_attempts
                 .get(&job_id)
-                .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+                .is_some_and(|attempt| attempt.cancel.load(Ordering::Relaxed))
         {
             Some(ConflictAction::Cancel)
         } else {

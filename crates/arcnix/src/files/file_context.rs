@@ -295,7 +295,7 @@ pub(crate) fn can_change_files(s: &State, remote: bool) -> bool {
         && (!remote || (s.connected && s.sftp_available && !s.system_task_running))
         && s.file_pending.is_none()
         && !s.trash[remote as usize].busy()
-        && s.cancels.is_empty()
+        && s.transfer_attempts.is_empty()
         && !s
             .jobs
             .iter()

@@ -27,7 +27,7 @@ pub(crate) fn keepalive(ui: &Ui) {
             || s.keepalive_pending
             || s.system_task_running
             || s.file_pending.is_some()
-            || !s.cancels.is_empty()
+            || !s.transfer_attempts.is_empty()
             || s.keepalive_at.elapsed().as_secs() < u64::from(seconds)
         {
             return false;

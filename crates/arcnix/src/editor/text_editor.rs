@@ -202,7 +202,7 @@ pub(crate) fn available(s: &State) -> bool {
         && s.sftp_available
         && (s.file_pending.is_none() || (server_desktop::visible(s) && desktop_busy(s)))
         && !s.system_task_running
-        && s.cancels.is_empty()
+        && s.transfer_attempts.is_empty()
         && s.dialog.is_none()
 }
 pub(crate) fn open(ui: &Ui, path: &str) {

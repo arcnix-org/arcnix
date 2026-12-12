@@ -219,6 +219,36 @@ impl WorkspacePage {
     }
 }
 
+#[derive(Clone, Default)]
+struct TransferAttempt {
+    cancel: Arc<AtomicBool>,
+    discard: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+}
+
+impl TransferAttempt {
+    fn stop(&self, discard: bool) {
+        if discard {
+            self.discard.store(true, Ordering::Relaxed);
+        }
+        // Publish the discard decision with cancellation.
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn retries_get_independent_transfer_controls() {
+    let previous = TransferAttempt::default();
+    let worker = previous.clone();
+    previous.stop(true);
+    assert!(worker.cancel.load(Ordering::Acquire));
+    assert!(worker.discard.load(Ordering::Relaxed));
+    let retry = TransferAttempt::default();
+    assert!(!retry.cancel.load(Ordering::Acquire));
+    retry.stop(false);
+    assert!(!retry.discard.load(Ordering::Relaxed));
+}
+
 // Keep the active workspace fields directly on State so existing bindings
 // can borrow them together. The same list defines what moves with a server.
 macro_rules! define_state {
@@ -325,7 +355,7 @@ define_state! {
         file_browser: file_browser::BrowserState = Default::default(),
         terminal: terminal::TerminalState = Default::default(),
         name: String = String::new(),
-        cancels: HashMap<String, Arc<AtomicBool>> = HashMap::new(),
+        transfer_attempts: HashMap<String, TransferAttempt> = HashMap::new(),
         desktop_uploads: HashSet<String> = Default::default(),
         workspace_page: WorkspacePage = WorkspacePage::Desktop,
         workbench: server_desktop::Workbench = Default::default(),
@@ -382,9 +412,7 @@ define_state! {
         queue_filter: u8 = 0,
         import_path: String = String::new(),
         jobs: Vec<TransferJob> = vec![],
-        transfer_pauses: HashMap<String, Arc<AtomicBool>> = HashMap::new(),
-        // Set with a job's cancel when the user cancels it: discard partials.
-        transfer_discards: HashMap<String, Arc<AtomicBool>> = HashMap::new(),
+        queued_pauses: HashSet<String> = HashSet::new(),
         inflight_transfers: HashSet<String> = HashSet::new(),
         logs: String = String::new(),
         navigation: navigation::Page = Default::default(),
@@ -524,18 +552,18 @@ impl State {
             && !scripts_ui::busy(self)
             && self.scripts.refreshing.is_empty()
             && self.inflight_transfers.is_empty()
-            && self.cancels.is_empty()
+            && self.transfer_attempts.is_empty()
             && !self
                 .jobs
                 .iter()
                 .any(|j| matches!(j.status, TransferStatus::Queued | TransferStatus::Running))
     }
 
-    fn transfer_cancel(&self, id: &str) -> Option<&Arc<AtomicBool>> {
-        self.cancels.get(id).or_else(|| {
+    fn transfer_attempt(&self, id: &str) -> Option<&TransferAttempt> {
+        self.transfer_attempts.get(id).or_else(|| {
             self.parked
                 .values()
-                .find_map(|session| session.cancels.get(id))
+                .find_map(|session| session.transfer_attempts.get(id))
         })
     }
 
@@ -866,7 +894,7 @@ impl Ui {
                         || session.keepalive_pending
                         || session.system_task_running
                         || session.file_pending.is_some()
-                        || !session.cancels.is_empty()
+                        || !session.transfer_attempts.is_empty()
                     {
                         return None;
                     }
@@ -1305,13 +1333,11 @@ impl Ui {
                 state.revise(|s|{
                     s.transfer_now=std::time::Instant::now();
                     if let Some(m)=s.transfer_meters.get_mut(&id){m.finish(s.transfer_now);}
-                    s.transfer_pauses.remove(&id);
-                    s.transfer_discards.remove(&id);
-                    let cancelled=s.cancels.remove(&id).is_some_and(|c|c.load(Ordering::Relaxed));
+                    let cancelled=s.transfer_attempts.remove(&id).is_some_and(|c|c.cancel.load(Ordering::Relaxed));
                     if let Some(job)=s.jobs.iter_mut().find(|j|j.id==id){job.status=finished_status(result,cancelled);let status=job.status.clone();if status == TransferStatus::Completed { s.desktop_uploads.remove(&id); }transfer_details::finish(s,&id,&status);}
                 });
                 if desktop_drop { events.refresh_desktop_items(true); }
-                if state.with(|s|s.cancels.is_empty()) {events.refresh(false);if state.with(|s|s.connected){events.refresh(true);}}
+                if state.with(|s|s.transfer_attempts.is_empty()) {events.refresh(false);if state.with(|s|s.connected){events.refresh(true);}}
             }
             Update::Created{remote,name,directory}=>{
                 events.log(match (remote,directory) {
@@ -1363,7 +1389,7 @@ impl Ui {
             return;
         }
         self.state.revise(|s| {
-            let active = s.cancels.keys().cloned().collect();
+            let active = s.transfer_attempts.keys().cloned().collect();
             let previous: Vec<_> = s.jobs.iter().map(|job| job.id.clone()).collect();
             browser::retry(&mut s.jobs, &active, s.selected.as_deref(), include);
             let changes: Vec<_> = previous
@@ -1475,7 +1501,7 @@ impl Ui {
             self.close_web_browser();
             self.state.revise(|s| {
                 s.advance_epoch();
-                s.cancels.clear();
+                s.transfer_attempts.clear();
                 s.connected = false;
                 s.connecting = true;
                 s.connect_prompt_skipped = !prompted;
@@ -1570,7 +1596,7 @@ impl Ui {
             }
             s.advance_epoch();
             s.terminal = Default::default();
-            s.cancels.clear();
+            s.transfer_attempts.clear();
             s.connected = false;
             s.sftp_available = false;
             s.sync_scope = None;
@@ -1629,13 +1655,8 @@ impl Ui {
         self.state.revise(|s| {
             s.transfer_now = std::time::Instant::now();
 
-            for (id, cancel) in &s.cancels {
-                if discard && let Some(flag) = s.transfer_discards.get(id) {
-                    flag.store(true, Ordering::Relaxed);
-                }
-                // Release: a worker acquiring `cancel` also sees `discard`.
-                cancel.store(true, Ordering::Release);
-                s.transfer_pauses.remove(id);
+            for (id, attempt) in &s.transfer_attempts {
+                attempt.stop(discard);
                 if let Some(meter) = s.transfer_meters.get_mut(id) {
                     meter.finish(s.transfer_now);
                 }
@@ -1657,7 +1678,7 @@ impl Ui {
                 .map(|job| job.id.clone())
                 .collect();
             for id in cancelled {
-                s.transfer_pauses.remove(&id);
+                s.queued_pauses.remove(&id);
                 transfer_details::finish(s, &id, &TransferStatus::Cancelled);
             }
             s.transfer_conflict = None;
@@ -1957,7 +1978,7 @@ impl Ui {
             {
                 return next;
             }
-            while s.cancels.len() < usize::from(limit) {
+            while s.transfer_attempts.len() < usize::from(limit) {
                 let index = s.jobs.iter().position(|job| {
                     job.status == TransferStatus::Queued
                         && !workspace::transfer_paused(s, &job.id)
@@ -1978,12 +1999,9 @@ impl Ui {
                     job.id.clone(),
                     transfer_progress::Meter::new(s.transfer_now),
                 );
-                let cancel = Arc::new(AtomicBool::new(false));
-                s.cancels.insert(job.id.clone(), cancel.clone());
-                let discard = Arc::new(AtomicBool::new(false));
-                s.transfer_discards.insert(job.id.clone(), discard.clone());
-                let paused = s.transfer_pauses.entry(job.id.clone()).or_default().clone();
-                next.push((job.clone(), cancel, discard, paused));
+                let attempt = TransferAttempt::default();
+                s.transfer_attempts.insert(job.id.clone(), attempt.clone());
+                next.push((job.clone(), attempt.cancel, attempt.discard, attempt.paused));
             }
             next
         });

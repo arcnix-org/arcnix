@@ -139,7 +139,7 @@ fn editable(s: &State) -> bool {
         && !s.system_task_running
         && s.file_pending.is_none()
         && s.deletion.is_none()
-        && s.cancels.is_empty()
+        && s.transfer_attempts.is_empty()
         && s.properties.as_ref().is_some_and(|p| {
             p.remote
                 && p.epoch == s.epoch
