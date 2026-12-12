@@ -1,6 +1,5 @@
 """Measure Code Editor in an isolated Windows desktop with loopback SFTP."""
 import argparse
-import ctypes
 import hashlib
 import json
 import platform
@@ -9,46 +8,37 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 
 INTERVAL_MS = 10
 SOURCE = b"arcnix_probe = 1\n"
 
 
-@contextmanager
 def working_set(pid):
-    """Return current and process-lifetime peak bytes for one owned process."""
-    from ctypes import wintypes
+    """Sample descendants of this isolated host only, never unrelated browsers."""
+    import psutil
 
-    class Counters(ctypes.Structure):
-        _fields_ = [
-            ("cb", wintypes.DWORD), ("faults", wintypes.DWORD),
-            ("peak", ctypes.c_size_t), ("current", ctypes.c_size_t),
-            ("quota_and_pagefile", ctypes.c_size_t * 6),
-        ]
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    memory = kernel.K32GetProcessMemoryInfo
-    memory.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
-    memory.restype = wintypes.BOOL
-    handle = kernel.OpenProcess(0x0400 | 0x0010, False, pid)  # QUERY_INFORMATION | VM_READ
-    if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
+    host = psutil.Process(pid)
 
     def read():
-        counters = Counters(cb=ctypes.sizeof(Counters))
-        if not memory(handle, ctypes.byref(counters), counters.cb):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return counters.current, counters.peak
+        webview = tree = count = missed = 0
+        for child in host.children(recursive=True):
+            try:
+                is_webview = child.name().lower() == "msedgewebview2.exe"
+                size = child.memory_info().rss
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                missed += 1
+                continue
+            tree += size
+            if is_webview:
+                webview += size
+                count += 1
+        info = host.memory_info()
+        return info.rss, info.peak_wset, webview, tree + info.rss, count, missed
 
-    try:
-        yield read
-    finally:
-        kernel.CloseHandle(handle)
+    return read
 
 
 def measure(read, open_editor):
@@ -72,7 +62,11 @@ def measure(read, open_editor):
     return editor, {
         "ready_ms": round(elapsed / 1_000_000, 3),
         "baseline_bytes": samples[0][0],
-        "sampled_peak_bytes": max(current for current, _ in samples),
+        "sampled_peak_bytes": max(row[0] for row in samples),
+        "webview_peak_bytes": max(row[2] for row in samples),
+        "tree_peak_bytes": max(row[3] for row in samples),
+        "webview_count": max(row[4] for row in samples),
+        "inaccessible_samples": sum(row[5] > 0 for row in samples),
         "process_peak_bytes": samples[-1][1],
         "samples": len(samples),
     }
@@ -113,15 +107,17 @@ def run(out, binary):
         with Desktop(out / "app", config, binary=binary) as app:
             app.connect()
             result = {"pid": app.process.pid, "webview": app.browser.version}
-            with working_set(app.process.pid) as read:
-                for phase in ("first", "reopen"):
-                    app.workspace("Transfer files")
-                    row = app.file(probe.name)
-                    row.wait_for()
-                    code, result[phase] = measure(read, lambda: open_file(app, row))
-                    close_editor(app, code)
-                    if probe.read_bytes() != SOURCE:
-                        raise RuntimeError("The input file changed during the benchmark")
+            read = working_set(app.process.pid)
+            for phase in ("first", "reopen"):
+                app.workspace("Transfer files")
+                row = app.file(probe.name)
+                row.wait_for()
+                code, result[phase] = measure(read, lambda: open_file(app, row))
+                close_editor(app, code)
+                if not result[phase]["webview_count"] or result[phase]["inaccessible_samples"]:
+                    raise RuntimeError(f"Incomplete process tree measurement during {phase}")
+                if probe.read_bytes() != SOURCE:
+                    raise RuntimeError("The input file changed during the benchmark")
             return result
 
 
@@ -134,7 +130,8 @@ def artifact(path):
 
 def medians(runs):
     return {phase: {key: statistics.median(row[phase][key] for row in runs)
-                    for key in ("ready_ms", "baseline_bytes", "sampled_peak_bytes", "process_peak_bytes")}
+                    for key in ("ready_ms", "baseline_bytes", "sampled_peak_bytes", "process_peak_bytes",
+                                "webview_peak_bytes", "tree_peak_bytes")}
             for phase in ("first", "reopen")}
 
 
@@ -142,9 +139,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="Arcnix executable (default: workspace debug build)")
     parser.add_argument("--package", type=Path, help="Optional final installer or portable archive to measure")
+    parser.add_argument("--compare-binary", type=Path, help="Alternate each run with this second build")
+    parser.add_argument("--compare-package", type=Path, help="Package for the second build")
     parser.add_argument("--runs", type=int, default=3, help="Fresh desktop sessions, each with two opens")
     parser.add_argument("--output", type=Path, help="New JSON report path (default: inside the run directory)")
     args = parser.parse_args()
+    if args.compare_package and not args.compare_binary:
+        parser.error("--compare-package requires --compare-binary")
     if args.runs < 1:
         parser.error("--runs must be positive")
     if sys.platform != "win32":
@@ -160,17 +161,29 @@ def main():
     report = {
         "system": platform.platform(), "python": platform.python_version(),
         "binary": artifact(binary), "package": artifact(args.package) if args.package else None,
-        "artifacts": str(out), "sample_interval_ms": INTERVAL_MS,
-        "scope": "Arcnix host PID only, excluding WebView2 children. Process peak is cumulative since launch.",
+        "artifacts": str(out), "sampling_pause_ms": INTERVAL_MS,
+        "scope": "Working sets of the host, its WebView2 descendants and the whole tree. Shared pages may count multiple times. Process peak is cumulative for the host.",
         "timing": "Remote file double-click through visible inserted text. Reopen uses the same host.",
     }
-    runs = [run(out / f"run-{index + 1}", binary) for index in range(args.runs)]
-    report.update(runs=runs, medians=medians(runs))
+    builds = [(binary, report)]
+    if args.compare_binary:
+        other = args.compare_binary.resolve()
+        report["comparison"] = {
+            "binary": artifact(other),
+            "package": artifact(args.compare_package) if args.compare_package else None,
+        }
+        builds.append((other, report["comparison"]))
+    for index in range(args.runs):
+        for number, (path, result) in enumerate(builds, start=1):
+            sample = run(out / f"run-{index + 1}-build-{number}", path)
+            result.setdefault("runs", []).append(sample)
+    for _, result in builds:
+        result["medians"] = medians(result["runs"])
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
-    print(json.dumps({"report": str(output.resolve()), "medians": report["medians"]}))
+    print(json.dumps({"report": str(output.resolve()), "medians": [r["medians"] for _, r in builds]}))
 
 
 if __name__ == "__main__":

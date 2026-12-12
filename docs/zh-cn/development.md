@@ -400,6 +400,7 @@ Windows 综合与专项脚本均自行启动独立 SSH fixture、配置和 WebVi
 在可交互的 Windows 桌面使用上述 Playwright 和 Paramiko 依赖。对比两个构建时保持打包参数、硬件和 WebView2 版本一致。
 
 ```powershell
+python -m pip install --target artifacts/python psutil==7.2.2
 python tools/editor_metrics.py --binary .\dist\arcnix.exe --package .\dist\setup.exe --runs 3
 ```
 
@@ -407,7 +408,7 @@ python tools/editor_metrics.py --binary .\dist\arcnix.exe --package .\dist\setup
 
 每轮新建桌面进程、WebView2 用户目录和回环 SFTP 服务。从双击远端 Python 文件开始计时，直到 Monaco 显示实际输入的标记。丢弃编辑并关闭编辑器后，在同一进程重新打开该文件。系统缓存保持原状。每轮数据和中位数保存在 `artifacts/editor-metrics`，也可用 `--output` 指定新的 JSON 文件。
 
-只统计 Arcnix 主进程，排除 WebView2 子进程。`sampled_peak_bytes` 在每次打开期间每 10 毫秒采集一次工作集，可能漏掉短暂尖峰。`process_peak_bytes` 是该阶段结束时 [Windows 记录的工作集峰值](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters)，包含进程启动以来的所有阶段。
+主进程字段保持原含义。每次采样分别汇总该进程下 WebView2 子进程及整棵进程树的当前工作集，再取各自峰值。共享页可能重复计数。未观测到 WebView2 或存在访问错误时本轮无效。追加 --compare-binary 与 --compare-package 指定第二组文件，每轮依次运行两个构建。 `sampled_peak_bytes` 在打开期间采集主进程工作集，每次采样后等待 10 毫秒，可能漏掉短暂尖峰。`process_peak_bytes` 是该阶段结束时 [Windows 记录的工作集峰值](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters)，包含进程启动以来的所有阶段。
 
 ## 文件任务与属性
 
