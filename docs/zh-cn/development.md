@@ -285,8 +285,8 @@ cargo test --workspace --locked -- --include-ignored
 
 Windows 宿主机演示使用 `python tools/local_desktop_smoke.py` 验证只读和读写模式、PowerShell、编辑器、播放器和偏好目录。本机终端只启动 `local_shells::discover` 找到的 Shell（Windows 上为标准位置的 Windows PowerShell、PowerShell 7、命令提示符和 Git Bash；其他系统为 `$SHELL` 和 `/etc/shells` 中可执行的条目）。标签页只保存 Shell 标识，不保存程序路径；已保存的 Shell 不存在时改用默认 Shell，并在标签页中提示。单元测试用模拟位置覆盖发现逻辑；`local_terminal` 测试在 macOS 和 Linux 上通过真实 PTY 启动所选 Shell 并验证回退。已有 WSL 配置的直连回归测试使用 `python tools/wsl_direct_smoke.py --distribution Ubuntu`，覆盖旧配置、真实 PTY、目录和文本预览。SSH 模式的回归测试入口为 `python tools/wsl_smoke.py --help`。使用独立测试发行版及其默认账号的未加密测试私钥、SSH 端口和已核对的主机指纹。脚本检查已保存 WSL 配置的编辑、SFTP、重开客户端后连接、空闲后的交互终端，以及错误端口上的另一台 SSH 服务器被拒绝。
 
-功能规划见 [docs/v0.1-plan.md](v0.1-plan.md)。
-改进记录见 [CHANGELOG.md](CHANGELOG.md)，OpenSSH 导入边界见 [docs/ssh-config-import.md](ssh-config-import.md)。
+功能规划见 [docs/zh-cn/v0.1-plan.md](v0.1-plan.md)。
+改进记录见 [CHANGELOG.md](../../CHANGELOG.md)，OpenSSH 导入边界见 [docs/zh-cn/ssh-config-import.md](ssh-config-import.md)。
 
 ## 目录
 
@@ -393,7 +393,7 @@ python tools/file_options_smoke.py
 
 Windows 综合与专项脚本均自行启动独立 SSH fixture、配置和 WebView，直接连接本机调试接口，不下载浏览器，不使用默认配置或真实服务器，也不执行真实 apt。`ui_smoke.py` 的基础模式检查文件、键盘、站点和重启布局；`--packages` 还覆盖资源、日志、服务器托管的软件任务、SFTP 冲突及 SFTP 不可用时的能力隔离。旧标志名继续兼容，但无需手工准备 `artifacts/fixture.json`。`--legacy-host-key` 核对原 RSA 信任记录在新协商下保持，`--isolated-crypto-runtime` 仅为桌面子进程限制 PATH 到 Windows 系统目录。
 
-综合脚本已适配当前导航：未选择／未连接时不访问单机模块，连接后从 Servers 工作区进入；安装统一审核并提交服务器任务，断开和切换按钮保持可用。站点与分栏状态按固定测试身份核对，不依赖分组后的行号或配置列表顺序。每轮写入独立的 `artifacts/ui-smoke/run-<time>/`，失败时先捕获页面与截图再关闭 WebView；`latest-files.json` 和 `latest-packages.json` 分别指向最近通过的对应模式。专项继续保留各自 artifacts 目录。结束时只关闭自己的进程；界面原语约定见 [docs/ui-design.md](ui-design.md)。
+综合脚本已适配当前导航：未选择／未连接时不访问单机模块，连接后从 Servers 工作区进入；安装统一审核并提交服务器任务，断开和切换按钮保持可用。站点与分栏状态按固定测试身份核对，不依赖分组后的行号或配置列表顺序。每轮写入独立的 `artifacts/ui-smoke/run-<time>/`，失败时先捕获页面与截图再关闭 WebView；`latest-files.json` 和 `latest-packages.json` 分别指向最近通过的对应模式。专项继续保留各自 artifacts 目录。结束时只关闭自己的进程；界面原语约定见 [docs/zh-cn/ui-design.md](ui-design.md)。
 
 ## 文件任务与属性
 
