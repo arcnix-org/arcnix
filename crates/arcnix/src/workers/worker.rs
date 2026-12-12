@@ -6,8 +6,8 @@ use std::thread;
 use anyhow::Context;
 use arcnix_core::file_capabilities::{
     BoundedFileReader, ClientFiles, DirectoryReader, DocumentDestinationWriter, DocumentReader,
-    DocumentWriter, EntryKind, FileDeleter, FileEntryCreator, FilePermissionWriter, FileRenamer,
-    FileTreeOperator, ReviewedDocument, ReviewedFileOperations, ReviewedPageOpener,
+    DocumentWriter, EntryKind, FileDeleter, FileEntryCreator, FileErrorKind, FilePermissionWriter,
+    FileRenamer, FileTreeOperator, ReviewedDocument, ReviewedFileOperations, ReviewedPageOpener,
     SeekableFileReader, TextPage, TextPageReader, TrashAccess,
 };
 use arcnix_core::host_capabilities::{PortController, PortInventoryReader, SystemLogReader};
@@ -40,6 +40,7 @@ pub enum Login {
 }
 
 pub struct FileFailure {
+    pub kind: FileErrorKind,
     pub message: String,
     pub permission_denied: bool,
     pub text_retry: Option<remote::AdminTextRetry>,
@@ -66,8 +67,13 @@ impl FileFailure {
         }
     }
 
-    pub(super) fn ordinary(message: String) -> Self {
+    pub(super) fn from_error(error: &anyhow::Error) -> Self {
+        Self::new(FileErrorKind::classify(error), format!("{error:#}"))
+    }
+
+    pub(crate) fn new(kind: FileErrorKind, message: String) -> Self {
         Self {
+            kind,
             message,
             permission_denied: false,
             text_retry: None,
@@ -245,37 +251,41 @@ pub struct Request {
 }
 impl Action {
     // Capture the completion channel before dispatch consumes the action.
-    fn file_failure(&self) -> Option<fn(String) -> Update> {
+    fn file_failure(&self) -> Option<fn(FileFailure) -> Update> {
         Some(match self {
-            Self::OpenPdf(..) => |message| Update::Pdf(crate::pdf_reader::Reply::Failed(message)),
-            Self::Trash { .. } => |message| Update::Trash {
+            Self::OpenPdf(..) => {
+                |failure| Update::Pdf(crate::pdf_reader::Reply::Failed(failure.message))
+            }
+            Self::Trash { .. } => |failure| Update::Trash {
                 remote: true,
-                result: Err(message),
+                result: Err(failure.message),
             },
-            Self::Delete { .. } => |message| Update::Deleted {
+            Self::Delete { .. } => |failure| Update::Deleted {
                 remote: true,
-                result: Err(FileFailure::ordinary(message)),
+                result: Err(failure),
             },
             Self::ChangePermissionsAsAdmin(retry, ..) if retry.preview => {
-                |message| Update::PermissionsPreview(Err(message))
+                |failure| Update::PermissionsPreview(Err(failure.message))
             }
             Self::ChangePermissions { preview: true, .. } => {
-                |message| Update::PermissionsPreview(Err(message))
+                |failure| Update::PermissionsPreview(Err(failure.message))
             }
             Self::Permissions { .. }
             | Self::ChangePermissions { preview: false, .. }
-            | Self::ChangePermissionsAsAdmin(..) => |message| Update::Permissions(Err(message)),
-            Self::FileMetadata(_) => |message| Update::FileMetadata(Err(message)),
+            | Self::ChangePermissionsAsAdmin(..) => {
+                |failure| Update::Permissions(Err(failure.message))
+            }
+            Self::FileMetadata(_) => |failure| Update::FileMetadata(Err(failure.message)),
             Self::CodeFile(_) | Self::AttachCodePage { .. } => {
-                |message| Update::CodeFile(Err(message))
+                |failure| Update::CodeFile(Err(failure))
             }
             Self::TextRead { .. } | Self::TextSave { .. } | Self::TextSaveAs { .. } => {
-                |message| Update::TextFile(Err(FileFailure::ordinary(message)))
+                |failure| Update::TextFile(Err(failure))
             }
             Self::ManageRemoteFiles(..) | Self::ManageFilesAsAdmin(..) => {
-                |message| Update::ManagedRemoteFiles(Err(message))
+                |failure| Update::ManagedRemoteFiles(Err(failure.message))
             }
-            Self::ResolveFileAlias(_) => |message| Update::FileAlias(Err(message)),
+            Self::ResolveFileAlias(_) => |failure| Update::FileAlias(Err(failure.message)),
             _ => return None,
         })
     }
@@ -343,7 +353,7 @@ pub enum Update {
     Video(Result<Arc<crate::video_player::Source>, String>),
     #[cfg(any(windows, target_os = "linux"))]
     Html(Result<String, String>),
-    CodeFile(Result<serde_json::Value, String>),
+    CodeFile(Result<serde_json::Value, FileFailure>),
     TextFile(Result<arcnix_core::text_files::Document, FileFailure>),
     #[cfg(any(windows, target_os = "linux"))]
     BrowserProxy(Result<(u16, String), String>),
@@ -364,7 +374,7 @@ pub enum Update {
     Connected(bool, String),
     Disconnected,
     Local(PathBuf, Vec<FileEntry>),
-    Remote(String, Vec<FileEntry>, usize),
+    Remote(remote::DirectoryListing),
     Created {
         remote: bool,
         directory: bool,
@@ -373,7 +383,7 @@ pub enum Update {
     Children {
         remote: bool,
         parent: String,
-        result: Result<Vec<FileEntry>, String>,
+        result: Result<remote::DirectoryListing, String>,
     },
     Progress(String, u64, u64, u64),
     TransferPlan(String, Arc<arcnix_core::transfer::TransferPlan>),
@@ -476,6 +486,7 @@ fn publish_text_result<T>(
         Err(reason) => (None, format!("{reason:#}")),
     };
     send(Err(FileFailure {
+        kind: FileErrorKind::PermissionDenied,
         permission_denied: true,
         message,
         text_retry,
@@ -493,11 +504,10 @@ fn publish_elevatable_result<T>(
         Err(error) => {
             let lost = arcnix_core::transport_error::is_connection_error(&error);
             send(Err(FileFailure {
-                message: format!("{error:#}"),
-                text_retry: None,
                 permission_denied: allow_elevation
                     && !lost
                     && remote::file_permission_denied(&error),
+                ..FileFailure::from_error(&error)
             }));
             if lost {
                 return Err(error);
@@ -671,7 +681,11 @@ pub(crate) fn start_with_limiter(
                     remote: false,
                     parent: path.clone(),
                     result: local::list_dir(Path::new(&path))
-                        .map(|(_, entries)| entries)
+                        .map(|(path, entries)| remote::DirectoryListing {
+                            path: path.to_string_lossy().into_owned(),
+                            entries,
+                            skipped_unsupported: 0,
+                        })
                         .map_err(|e| format!("{e:#}")),
                 }),
                 Action::CreateEntry {
@@ -737,7 +751,7 @@ pub(crate) fn start_with_limiter(
                             },
                             &mut deletion_progress(local_events.clone(), epoch, serial),
                         )
-                        .map_err(|e| FileFailure::ordinary(format!("{e:#}"))),
+                        .map_err(|e| FileFailure::from_error(&e)),
                 }),
                 #[cfg(windows)]
                 Action::WslFiles(name, op) => Ok(Update::WslFiles(
@@ -2012,7 +2026,9 @@ pub(crate) fn start_with_limiter(
                                 match result {
                                     Ok(value) => send(Update::CodeFile(Ok(value))),
                                     Err(error) => {
-                                        send(Update::CodeFile(Err(format!("{error:#}"))));
+                                        send(Update::CodeFile(Err(FileFailure::from_error(
+                                            &error,
+                                        ))));
                                         if arcnix_core::transport_error::is_connection_error(&error)
                                         {
                                             return Err(error);
@@ -2025,16 +2041,10 @@ pub(crate) fn start_with_limiter(
                                 send(Update::Alive);
                             }
                             Action::Remote(path) => {
-                                let listing = remote.browse_dir(&path)?;
-                                send(Update::Remote(
-                                    listing.path,
-                                    listing.entries,
-                                    listing.skipped_unsupported,
-                                ));
+                                send(Update::Remote(remote.list_entries(&path)?));
                             }
                             Action::Children { remote: true, path } => {
-                                let result = remote.list_entries(&path).map(|(_, entries)| entries);
-                                match result {
+                                match remote.list_entries(&path) {
                                     Ok(entries) => send(Update::Children {
                                         remote: true,
                                         parent: path,
@@ -2307,7 +2317,11 @@ pub(crate) fn start_with_limiter(
                 if let Some(failure) = file_failure
                     && !file_completed
                 {
-                    send(failure(format!("{error:#}")));
+                    let mut detail = FileFailure::from_error(&error);
+                    if !had_session || epoch != active_epoch {
+                        detail.kind = FileErrorKind::Disconnected;
+                    }
+                    send(failure(detail));
                 }
                 if had_session && arcnix_core::transport_error::is_connection_error(&error) {
                     session = None;
@@ -2681,7 +2695,11 @@ mod tests {
         assert!(matches!(receive(&rx)?.update, Update::Connected(true, _)));
         send(77, Action::Remote("/".into()))?;
         match receive(&rx)?.update {
-            Update::Remote(path, entries, 0) => {
+            Update::Remote(remote::DirectoryListing {
+                path,
+                entries,
+                skipped_unsupported: 0,
+            }) => {
                 assert_eq!(path, "/");
                 assert!(entries.iter().any(|entry| entry.name == "中文 空格.txt"));
             }

@@ -91,7 +91,7 @@ fn reviewed_capabilities_keep_read_write_and_page_authorization_scoped() -> Resu
     let directory = "/home/arcnix/review-fixture";
     let copy = session.prepare_managed_retry(FileAction::Copy(None), vec![path.into()])?;
     session.apply_reviewed_file_action(&copy, "arcnix-test", &check)?;
-    let (_, entries) = session.list_entries(directory)?;
+    let entries = session.list_entries(directory)?.entries;
     let copied = entries
         .iter()
         .find(|entry| entry.name == "notes copy.txt")

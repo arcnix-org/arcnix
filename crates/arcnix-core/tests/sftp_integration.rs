@@ -442,7 +442,9 @@ fn non_utf8_names_allow_partial_browsing_but_require_complete_tree_listings() ->
     // A lossy decoder would give both fixture entries this same real file's name.
     let valid = format!("{path}/bad-�");
     session.create_file(&valid)?;
-    let listing = session.browse_dir(&path)?;
+    use arcnix_core::file_capabilities::DirectoryReader;
+    let listing = session.list_entries(&path)?;
+    assert!(session.list_dir(&path).is_err());
     assert_eq!(listing.path, path);
     assert_eq!(listing.skipped_unsupported, 3);
     assert_eq!(listing.entries.len(), 1);

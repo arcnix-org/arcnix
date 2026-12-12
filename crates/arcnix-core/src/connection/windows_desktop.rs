@@ -260,7 +260,9 @@ pub fn write(path: &str, base: Option<&Version>, bytes: &[u8]) -> Result<Documen
             .open(&target)?;
         ensure!(
             document(path, &mut f)?.version == *base,
-            "File changed since it was opened. Reload before saving"
+            crate::file_capabilities::VersionConflict(
+                "File changed since it was opened. Reload before saving"
+            )
         );
         Some(f)
     } else {

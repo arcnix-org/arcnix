@@ -984,7 +984,9 @@ impl RemoteSession {
         let current = self.read_text(&document.path, &check)?;
         ensure!(
             current.version == document.version,
-            "Remote file changed since it was opened. Reload before saving; the file was not overwritten."
+            crate::file_capabilities::VersionConflict(
+                "Remote file changed since it was opened. Reload before saving; the file was not overwritten."
+            )
         );
         self.publish_text(&document.path, &bytes, Some(&document.version), check)
     }
@@ -1101,7 +1103,7 @@ impl RemoteSession {
             if let Some(version) = existing {
                 let latest = self.read_text(path, &check)?;
                 ensure!(&latest.version == version,
-                    "Remote file changed during upload. Reload before saving; the file was not overwritten.");
+                    crate::file_capabilities::VersionConflict("Remote file changed during upload. Reload before saving; the file was not overwritten."));
             }
             Ok(())
         })?;

@@ -56,11 +56,23 @@ pub(crate) fn reset(s: &mut State) {
                 "You do not have permission to read this file.",
                 i18n::workspace_language(s),
             );
-            code_workbench::reply(s, serial, Err(message));
+            code_workbench::reply(
+                s,
+                serial,
+                Err(crate::worker::FileFailure::new(
+                    arcnix_core::file_capabilities::FileErrorKind::PermissionDenied,
+                    message,
+                )),
+            );
         }
-        Some(Retry::CodeSave(serial, _)) => {
-            code_workbench::reply(s, serial, Err(i18n::translate("Canceled")))
-        }
+        Some(Retry::CodeSave(serial, _)) => code_workbench::reply(
+            s,
+            serial,
+            Err(crate::worker::FileFailure::new(
+                arcnix_core::file_capabilities::FileErrorKind::Unknown,
+                i18n::translate("Canceled"),
+            )),
+        ),
         _ => {}
     }
     if s.dialog == Some(Dialog::FileElevation) {

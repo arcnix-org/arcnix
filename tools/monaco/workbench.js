@@ -35,6 +35,8 @@ import {
 import {
   createFileSystemProviderError,
   FileSystemProviderErrorCode,
+  FileOperationError,
+  FileOperationResult,
   FileSystemProviderCapabilities,
 } from '@codingame/monaco-vscode-api/vscode/vs/platform/files/common/files';
 import {
@@ -86,9 +88,15 @@ const resource = (path) => URI.from({ scheme: 'sftp', path });
 const send = (message) => window.ipc.postMessage(JSON.stringify(message));
 const { request, reply, close: closeRequests } = createRequests(
   (raw) => window.ipc.postMessage(raw),
-  (error) => /not found|no such file|SFTP\(2\)/i.test(error)
-    ? createFileSystemProviderError(error, FileSystemProviderErrorCode.FileNotFound)
-    : new Error(error),
+  (message, kind) => {
+    if (kind === 'conflict')
+      return new FileOperationError(message, FileOperationResult.FILE_MODIFIED_SINCE);
+    const code = kind === 'notFound' ? FileSystemProviderErrorCode.FileNotFound
+      : kind === 'permissionDenied' ? FileSystemProviderErrorCode.NoPermissions
+      : kind === 'disconnected' ? FileSystemProviderErrorCode.Unavailable
+      : FileSystemProviderErrorCode.Unknown;
+    return Object.assign(createFileSystemProviderError(message, code), { kind });
+  },
   window.arcnixWorkspace,
 );
 window.arcnixReply = reply;
@@ -108,7 +116,10 @@ class RemoteFiles extends EmptyFileSystemProvider {
     return stat;
   }
   async readdir(uri) {
-    const entries = await request('list', uri.path);
+    const { entries, skipped } = await request('list', uri.path);
+    if (skipped) (await getService(INotificationService)).warn(zh
+      ? '已跳过 ' + skipped + ' 个名称不受支持的项目，目录：' + uri.path
+      : 'Skipped ' + skipped + ' unsupported names in ' + uri.path);
     return entries.map(([name, type, snapshot]) => {
       this.remember(URI.joinPath(uri, name).path, snapshot);
       return [name, type];
