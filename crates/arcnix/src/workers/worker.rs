@@ -245,6 +245,42 @@ pub struct Request {
 }
 #[cfg(test)]
 impl Action {
+    // Capture the completion channel before dispatch consumes the action.
+    fn file_failure(&self) -> Option<fn(String) -> Update> {
+        Some(match self {
+            Self::OpenPdf(..) => |message| Update::Pdf(crate::pdf_reader::Reply::Failed(message)),
+            Self::Trash { .. } => |message| Update::Trash {
+                remote: true,
+                result: Err(message),
+            },
+            Self::Delete { .. } => |message| Update::Deleted {
+                remote: true,
+                result: Err(FileFailure::ordinary(message)),
+            },
+            Self::ChangePermissionsAsAdmin(retry, ..) if retry.preview => {
+                |message| Update::PermissionsPreview(Err(message))
+            }
+            Self::ChangePermissions { preview: true, .. } => {
+                |message| Update::PermissionsPreview(Err(message))
+            }
+            Self::Permissions { .. }
+            | Self::ChangePermissions { preview: false, .. }
+            | Self::ChangePermissionsAsAdmin(..) => |message| Update::Permissions(Err(message)),
+            Self::FileMetadata(_) => |message| Update::FileMetadata(Err(message)),
+            Self::CodeFile(_) | Self::AttachCodePage { .. } => {
+                |message| Update::CodeFile(Err(message))
+            }
+            Self::TextRead { .. } | Self::TextSave { .. } | Self::TextSaveAs { .. } => {
+                |message| Update::TextFile(Err(FileFailure::ordinary(message)))
+            }
+            Self::ManageRemoteFiles(..) | Self::ManageFilesAsAdmin(..) => {
+                |message| Update::ManagedRemoteFiles(Err(message))
+            }
+            Self::ResolveFileAlias(_) => |message| Update::FileAlias(Err(message)),
+            _ => return None,
+        })
+    }
+
     fn transfer(job: TransferJob, cancel: Arc<AtomicBool>) -> Self {
         Self::TransferInteractive {
             job,
@@ -1638,24 +1674,7 @@ pub(crate) fn start_with_limiter(
                 continue;
             }
             let browsing = matches!(action, Action::Remote(_));
-            let file_kind = match &action {
-                Action::OpenPdf(..) => Some(8),
-                Action::Trash { .. } => Some(4),
-                Action::Delete { .. } => Some(0),
-                Action::ChangePermissionsAsAdmin(retry, ..) if retry.preview => Some(9),
-                Action::Permissions { .. }
-                | Action::ChangePermissions { preview: false, .. }
-                | Action::ChangePermissionsAsAdmin(..) => Some(1),
-                Action::ChangePermissions { preview: true, .. } => Some(9),
-                Action::FileMetadata(_) => Some(2),
-                Action::CodeFile(_) | Action::AttachCodePage { .. } => Some(3),
-                Action::TextRead { .. } | Action::TextSave { .. } | Action::TextSaveAs { .. } => {
-                    Some(7)
-                }
-                Action::ManageRemoteFiles(..) | Action::ManageFilesAsAdmin(..) => Some(5),
-                Action::ResolveFileAlias(_) => Some(6),
-                _ => None,
-            };
+            let file_failure = action.file_failure();
             let mut file_completed = false;
             let child_path = match &action {
                 Action::Children { remote: true, path } => Some(path.clone()),
@@ -2285,41 +2304,18 @@ pub(crate) fn start_with_limiter(
                 Ok(())
             })();
             if let Err(error) = result {
-                if let Some(kind) = file_kind {
-                    if !file_completed {
-                        let message = format!("{error:#}");
-                        send(match kind {
-                            0 => Update::Deleted {
-                                remote: true,
-                                result: Err(FileFailure::ordinary(message)),
-                            },
-                            1 => Update::Permissions(Err(message)),
-                            9 => Update::PermissionsPreview(Err(message)),
-                            3 => Update::CodeFile(Err(message)),
-                            4 => Update::Trash {
-                                remote: true,
-                                result: Err(message),
-                            },
-                            5 => Update::ManagedRemoteFiles(Err(message)),
-                            6 => Update::FileAlias(Err(message)),
-                            7 => Update::TextFile(Err(FileFailure::ordinary(message))),
-                            8 => Update::Pdf(crate::pdf_reader::Reply::Failed(message)),
-                            _ => Update::FileMetadata(Err(message)),
-                        });
-                    }
-                    if had_session && arcnix_core::transport_error::is_connection_error(&error) {
-                        session = None;
-                        pending = None;
-                        transfers.release();
-                        send(Update::ConnectionLost(format!("{error:#}")));
-                    }
-                    continue;
+                if let Some(failure) = file_failure
+                    && !file_completed
+                {
+                    send(failure(format!("{error:#}")));
                 }
                 if had_session && arcnix_core::transport_error::is_connection_error(&error) {
                     session = None;
                     pending = None;
                     transfers.release();
                     send(Update::ConnectionLost(format!("{error:#}")));
+                } else if file_failure.is_some() {
+                    continue;
                 } else if let Some(parent) = child_path {
                     send(Update::Children {
                         remote: true,
@@ -2481,10 +2477,15 @@ mod tests {
             let response = receive(&rx)?;
             assert_eq!(response.serial, serial);
             assert!(matches!(
-                response.update,
-                Update::Deleted { result: Err(_), .. }
-                    | Update::Permissions(Err(_))
-                    | Update::FileMetadata(Err(_))
+                (serial, response.update),
+                (
+                    1,
+                    Update::Deleted {
+                        remote: true,
+                        result: Err(_)
+                    }
+                ) | (2, Update::Permissions(Err(_)))
+                    | (3, Update::FileMetadata(Err(_)))
             ));
         }
         tx.send(Request {
