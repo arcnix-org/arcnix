@@ -23,6 +23,8 @@ mode, and packages the binary, READMEs and licenses. All five builds must succee
 before the downloads and `SHA256SUMS` are attached to a GitHub Release. Tags containing
 a prerelease suffix produce a prerelease.
 
+构建矩阵、打包和发布共用 `tools/release_targets.py` 的目标表。发布端生成 `release-manifest.json`，第 1 版格式记录版本、提交、构建目标、包类型、文件名、字节数与 SHA-256 摘要。`SHA256SUMS` 同时覆盖所有安装包和清单。
+
 The workflow stages downloads in a draft, verifies the size and SHA-256 digest
 of every package and the checksum file, then publishes the release. A retry can
 fill missing files in a draft if all existing files match. If a draft contains

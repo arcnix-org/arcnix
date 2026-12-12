@@ -3,7 +3,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+
+from release_targets import TARGETS
+
+MANIFEST = "release-manifest.json"
 
 
 def gh(*args):
@@ -11,14 +16,25 @@ def gh(*args):
 
 
 def packages(tag):
-    return {
-        f"arcnix-{tag}-windows-amd64-setup.exe": f"Windows x64 installer ({tag})",
-        f"arcnix-{tag}-windows-amd64.zip": f"Windows x64 portable ZIP ({tag})",
-        f"arcnix-{tag}-macos-arm64.dmg": f"macOS Apple Silicon disk image ({tag})",
-        f"arcnix-{tag}-macos-amd64.dmg": f"macOS Intel disk image ({tag})",
-        f"arcnix-{tag}-linux-amd64.tar.gz": "",
-        f"arcnix-{tag}-linux-arm64.tar.gz": "",
-    }
+    result = {}
+    for target in TARGETS:
+        for kind in target.kinds:
+            name = target.filename(tag, kind)
+            if name in result:
+                raise SystemExit(f"Duplicate package name: {name}")
+            result[name] = (target, kind)
+    return result
+
+
+def label(target, kind, tag):
+    if kind == "installer":
+        return f"Windows x64 installer ({tag})"
+    if kind == "portable":
+        return f"Windows x64 portable ZIP ({tag})"
+    if kind == "disk-image":
+        chip = "Apple Silicon" if target.platform == "macos-arm64" else "Intel"
+        return f"macOS {chip} disk image ({tag})"
+    return ""
 
 
 def fingerprint(path):
@@ -54,14 +70,34 @@ def missing_assets(release, tag, expected):
     return missing
 
 
-def publish(repo, tag, directory):
-    labels = packages(tag)
-    expected = {name: fingerprint(directory / name) for name in labels}
+def release_files(tag, commit, directory):
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise SystemExit("Expected the full release commit SHA")
+    builds = packages(tag)
+    labels = {name: label(target, kind, tag) for name, (target, kind) in builds.items()}
+    expected = {name: fingerprint(directory / name) for name in builds}
+    manifest = {
+        "schema": 1, "version": tag.removeprefix("v"), "commit": commit,
+        "packages": [
+            dict(name=name, platform=target.platform, target=target.target, kind=kind,
+                 size=expected[name][0], sha256=expected[name][1])
+            for name, (target, kind) in builds.items()
+        ],
+    }
+    path = directory / MANIFEST
+    path.write_bytes((json.dumps(manifest, indent=2) + "\n").encode())
+    expected[MANIFEST] = fingerprint(path)
+    labels[MANIFEST] = ""
     sums = directory / "SHA256SUMS"
     sums.write_bytes("".join(f"{digest}  {name}\n" for name, (_, digest) in expected.items()).encode())
     expected[sums.name] = fingerprint(sums)
     labels[sums.name] = ""
 
+    return labels, expected
+
+
+def publish(repo, tag, directory, commit):
+    labels, expected = release_files(tag, commit, directory)
     release = find_release(repo, tag)
     if release is None:
         flags = ["--prerelease"] if "-" in tag else []
@@ -93,4 +129,4 @@ def publish(repo, tag, directory):
 
 
 if __name__ == "__main__":
-    publish(os.environ["GH_REPO"], os.environ["GITHUB_REF_NAME"], Path("dist"))
+    publish(os.environ["GH_REPO"], os.environ["GITHUB_REF_NAME"], Path("dist"), os.environ["GITHUB_SHA"])
