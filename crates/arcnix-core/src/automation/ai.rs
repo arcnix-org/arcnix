@@ -813,7 +813,7 @@ pub(super) fn complete_checked(
 const RETRY_TOKENS: u32 = 4095;
 
 async fn send_prepared(
-    connection: &Connection,
+    connection: &Connection<'_>,
     system: &str,
     messages: &[Message],
     max_tokens: u32,
@@ -837,7 +837,7 @@ pub fn list_models(connection: &Connection) -> Result<Vec<String>> {
     wait_for_provider(fetch_models(connection), &|| Ok(()))
 }
 
-async fn fetch_models(connection: &Connection) -> Result<Vec<String>> {
+async fn fetch_models(connection: &Connection<'_>) -> Result<Vec<String>> {
     let url = match connection.preset.protocol {
         Protocol::Anthropic => join(connection.endpoint, "v1/models?limit=1000"),
         Protocol::OpenAi => join(connection.endpoint, "models"),
