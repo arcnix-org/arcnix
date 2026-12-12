@@ -42,6 +42,13 @@ pub(crate) struct RuntimeTunnel {
 }
 
 impl RuntimeTunnel {
+    // A cloned UI snapshot can keep the guard alive after explicit cleanup.
+    fn stop(&self) {
+        if let Some(guard) = &self.guard {
+            guard.stop.store(true, Ordering::Release);
+        }
+    }
+
     fn is_active(&self) -> bool {
         matches!(
             self.phase,
@@ -160,18 +167,23 @@ pub(crate) struct PortForwardState {
     pub error: String,
 }
 
-pub(crate) fn reset(s: &mut State) {
-    s.port_forwards.tunnels.clear();
-    s.port_forwards.form = None;
-    s.port_forwards.deleting = None;
-    s.port_forwards.notice.clear();
-    s.port_forwards.error.clear();
-    if matches!(
-        s.dialog,
-        Some(Dialog::PortForwardRule | Dialog::PortForwardDelete)
-    ) {
-        s.dialog = None;
-        s.dialog_error.clear();
+impl PortForwardState {
+    fn stop(&mut self, id: &str) {
+        if let Some(tunnel) = self.tunnels.remove(id) {
+            tunnel.stop();
+        }
+    }
+
+    fn stop_all(&mut self) {
+        for tunnel in self.tunnels.values() {
+            tunnel.stop();
+        }
+        self.tunnels.clear();
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.stop_all();
+        *self = Self::default();
     }
 }
 
@@ -304,7 +316,7 @@ impl Ui {
 
     pub(crate) fn stop_port_forward(&self, rule_id: &str) {
         self.state.revise(|s| {
-            s.port_forwards.tunnels.remove(rule_id);
+            s.port_forwards.stop(rule_id);
         });
     }
 
@@ -319,7 +331,7 @@ impl Ui {
 
     fn stop_all_port_forwards(&self) {
         self.state.revise(|s| {
-            s.port_forwards.tunnels.clear();
+            s.port_forwards.stop_all();
         });
     }
 
@@ -1080,7 +1092,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guard_drop_signals_tunnel_stop_and_stale_serials_are_ignored() {
+    fn connection_reset_stops_tunnels_even_while_a_snapshot_keeps_the_guard_alive() {
         let stop = Arc::new(AtomicBool::new(false));
         let guard = Arc::new(TunnelGuard { stop: stop.clone() });
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
@@ -1095,8 +1107,12 @@ mod tests {
         );
         assert!(has_active_tunnels(&state));
         assert!(!stop.load(Ordering::Acquire));
-        reset(&mut state);
+        let snapshot = state.port_forwards.clone();
+        state.dialog = Some(Dialog::TextEditor);
+        state.reset_connection_apps();
         assert!(stop.load(Ordering::Acquire));
         assert!(!has_active_tunnels(&state));
+        assert!(matches!(state.dialog, Some(Dialog::TextEditor)));
+        assert!(snapshot.tunnels.contains_key("r1"));
     }
 }

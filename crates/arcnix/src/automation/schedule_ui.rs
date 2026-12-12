@@ -93,10 +93,16 @@ pub(crate) struct ScheduleState {
     calendar_pending: Option<(u64, String)>,
 }
 
+impl ScheduleState {
+    pub(crate) fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.change_cancel.store(true, Ordering::Release);
+        *self = Self::default();
+    }
+}
+
 pub(crate) fn reset(s: &mut State) {
-    s.schedule.cancel.store(true, Ordering::Release);
-    s.schedule.change_cancel.store(true, Ordering::Release);
-    s.schedule = Default::default();
+    s.schedule.reset();
     if s.dialog == Some(Dialog::ScheduleChange) {
         s.dialog = None;
         s.dialog_error.clear();
@@ -1927,6 +1933,18 @@ mod tests {
     use arcnix_core::automation::scheduled_jobs::{Run, Stamp};
 
     use super::*;
+
+    #[test]
+    fn connection_reset_cancels_scheduler_reads_and_writes_before_replacement() {
+        let mut session = ServerSession::new(String::new());
+        let read = session.schedule.cancel.clone();
+        let change = session.schedule.change_cancel.clone();
+        session.schedule.reset();
+        assert!(read.load(Ordering::Acquire));
+        assert!(change.load(Ordering::Acquire));
+        assert!(!session.schedule.cancel.load(Ordering::Acquire));
+        assert!(!session.schedule.change_cancel.load(Ordering::Acquire));
+    }
 
     #[test]
     fn describes_timer_runs() {

@@ -56,9 +56,15 @@ pub(crate) struct Fail2banState {
     confirmation: Option<Confirmation>,
 }
 
+impl Fail2banState {
+    pub(crate) fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        *self = Self::default();
+    }
+}
+
 pub(crate) fn reset(s: &mut State) {
-    s.fail2ban.cancel.store(true, Ordering::Release);
-    s.fail2ban = Default::default();
+    s.fail2ban.reset();
     if s.dialog == Some(Dialog::Fail2banChange) {
         s.dialog = None;
         s.dialog_error.clear();

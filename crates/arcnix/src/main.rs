@@ -481,6 +481,37 @@ impl State {
         }
     }
 
+    // Common to reconnect, explicit disconnect and connection loss. Each
+    // caller keeps its own editor, transfer and terminal cleanup policy.
+    fn reset_connection_apps(&mut self) {
+        self.server_apps.processes.details.cancel();
+        self.server_apps = Default::default();
+        self.ports.reset();
+        self.docker = Default::default();
+        self.redis = Default::default();
+        fail2ban_ui::reset(self);
+        caddy_ui::reset(self);
+        firewall_ui::reset(self);
+        schedule_ui::reset(self);
+        self.port_forwards.reset();
+        self.pgadmin.reset();
+        self.disks = Default::default();
+        self.compose = Default::default();
+        self.install = Default::default();
+        if matches!(
+            self.dialog,
+            Some(
+                Dialog::ProcessDetails
+                    | Dialog::TerminatePortProcess
+                    | Dialog::PortForwardRule
+                    | Dialog::PortForwardDelete
+            )
+        ) {
+            self.dialog = None;
+            self.dialog_error.clear();
+        }
+    }
+
     fn advance_epoch(&mut self) {
         self.suspended_transfer_progress = None;
         if matches!(self.dialog, Some(Dialog::TransferProgress(_))) {
@@ -1348,7 +1379,37 @@ impl Ui {
                 });
                 events.player.close(events);
                 #[cfg(any(windows, target_os = "linux"))]
-                events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);process_details_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();fail2ban_ui::reset(s);schedule_ui::reset(s);firewall_ui::reset(s);port_forwarding_ui::reset(s);caddy_ui::reset(s);pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
+                events.close_web_browser();
+                operations::connection_lost(events);
+                terminal::disconnected(events);
+                software::on_connection_lost(events, &message);
+                state.revise(|s| {
+                    s.metrics = Default::default();
+                    s.system_logs = Default::default();
+                    s.session_rules.clear();
+                    s.queue_rules.clear();
+                    s.connected = false;
+                    s.trash[1] = Default::default();
+                    s.file_browser.reset(true);
+                    s.code = Default::default();
+                    s.sync_scope = None;
+                    s.reset_connection_apps();
+                    s.workbench.fullscreen = false;
+                    s.connecting = false;
+                    s.remote_ready = false;
+                    s.remote.clear();
+                    s.remote_selection.clear();
+                    s.remote_request = 0;
+                    s.fingerprint = None;
+                    // Running transfers retain their sessions and pending conflict replies.
+                    for job in &mut s.jobs {
+                        if Some(&job.server_id) == s.selected.as_ref() && job.status == TransferStatus::Queued {
+                            job.status = TransferStatus::Cancelled;
+                        }
+                    }
+                });
+                events.log(format!("SSH 连接已断开：{message}"));
+            },
             Update::TransferConflict(id,info,reply)=>transfer_ui::show(events,id,info,reply),
             Update::TransferPlan(id,plan)=>state.revise(|s|transfer_details::plan(s,&id,&plan)),
             Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
@@ -1524,23 +1585,9 @@ impl Ui {
                 }
                 .unwrap_or_else(|| profile.initial_remote_path.clone());
                 s.software = Default::default();
-                // Before server_apps is replaced: it cancels the dialog's work.
-                process_details_ui::reset(s);
-                s.server_apps = Default::default();
-                s.docker = Default::default();
-                s.redis = Default::default();
-                fail2ban_ui::reset(s);
-                caddy_ui::reset(s);
-                firewall_ui::reset(s);
-                schedule_ui::reset(s);
-                port_forwarding_ui::reset(s);
-                pgadmin_ui::reset(s);
-                s.disks = Default::default();
-                s.compose = Default::default();
-                s.install = Default::default();
+                s.reset_connection_apps();
                 s.operations = Default::default();
                 s.metrics = Default::default();
-                resource_ports_ui::reset(s);
                 s.system_logs = Default::default();
             });
             let known = self.state.with(|s| {
@@ -1616,20 +1663,7 @@ impl Ui {
             s.file_browser.reset_session();
             s.trash[1] = Default::default();
             s.software = Default::default();
-            // Before server_apps is replaced: it cancels the dialog's work.
-            process_details_ui::reset(s);
-            s.server_apps = Default::default();
-            s.docker = Default::default();
-            s.redis = Default::default();
-            fail2ban_ui::reset(s);
-            caddy_ui::reset(s);
-            firewall_ui::reset(s);
-            schedule_ui::reset(s);
-            port_forwarding_ui::reset(s);
-            pgadmin_ui::reset(s);
-            s.disks = Default::default();
-            s.compose = Default::default();
-            s.install = Default::default();
+            s.reset_connection_apps();
             s.code = Default::default();
             s.images = Default::default();
             s.pdf = Default::default();
@@ -1638,7 +1672,6 @@ impl Ui {
             text_editor::disconnect(s);
             s.operations = Default::default();
             s.metrics = Default::default();
-            resource_ports_ui::reset(s);
             s.system_logs = Default::default();
             s.session_rules.clear();
             s.queue_rules.clear();
