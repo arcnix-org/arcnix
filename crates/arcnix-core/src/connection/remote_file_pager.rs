@@ -1,5 +1,5 @@
-//! One read-only file descriptor per authorized large-file pane. Its SSH
-//! channel owns the remote reader and closing the pane releases it.
+//! An editor session owns its search cursor and the channels for authorized
+//! large-file panes. Each request borrows the worker’s current transport.
 use std::io::{Seek, SeekFrom};
 
 use super::file_admin::{PROMPT, admin_failure};
@@ -73,8 +73,138 @@ fn verify(current: TextSnapshot, expected: TextSnapshot) -> Result<()> {
     Ok(())
 }
 
-impl RemoteSession {
-    pub fn open_admin_page(
+/// Owned by the workbench, independent of the SSH transport.
+#[derive(Default)]
+pub struct EditorSession {
+    connection: Option<String>,
+    search_reader: Option<SearchReader>,
+    admin_pages: std::collections::HashMap<u64, Reader>,
+}
+
+impl EditorSession {
+    /// A worker can reconnect to the same host. Never reuse a descriptor
+    /// across authenticated connections, even when path and cursor match.
+    pub fn bind<'a>(&'a mut self, remote: &'a RemoteSession) -> RemoteEditor<'a> {
+        let connection = remote.connection_id();
+        if self.connection.as_deref() != Some(connection) {
+            *self = Self {
+                connection: Some(connection.to_owned()),
+                ..Self::default()
+            };
+        }
+        RemoteEditor {
+            remote,
+            editor: self,
+        }
+    }
+}
+
+pub struct RemoteEditor<'a> {
+    remote: &'a RemoteSession,
+    editor: &'a mut EditorSession,
+}
+
+struct SearchReader {
+    cursor: u64,
+    path: String,
+    snapshot: crate::text_files::TextSnapshot,
+    next: u64,
+    overlap: Vec<u8>,
+    file: ssh2::File,
+}
+
+impl RemoteEditor<'_> {
+    pub fn remote(&self) -> &RemoteSession {
+        self.remote
+    }
+
+    /// Number of open search descriptors and authorized page channels.
+    pub fn open_reader_count(&self) -> usize {
+        self.editor.admin_pages.len() + usize::from(self.editor.search_reader.is_some())
+    }
+
+    pub(crate) fn close_editor_readers(&mut self) {
+        *self.editor = EditorSession::default();
+    }
+
+    pub(crate) fn read_text_range(
+        &mut self,
+        path: &str,
+        offset: u64,
+        snapshot: crate::text_files::TextSnapshot,
+        cursor: Option<u64>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<crate::text_files::TextRange> {
+        use crate::deletion::FileSystem;
+        use crate::text_files::PAGE_BYTES;
+        ensure!(
+            offset <= snapshot.size && offset.is_multiple_of(PAGE_BYTES),
+            "Invalid page offset"
+        );
+        let next = offset.saturating_add(PAGE_BYTES).min(snapshot.size);
+        let start = offset.saturating_sub(3);
+        let end = next.saturating_add(1).min(snapshot.size);
+        let verify = |stat: ssh2::FileStat| -> Result<()> {
+            // Search the original extent of a growing log. A shorter file or an
+            // in-place change with a new timestamp invalidates that snapshot.
+            ensure!(
+                stat.is_file()
+                    && stat.size.is_some_and(|len| len > snapshot.size
+                        || (len == snapshot.size && stat.mtime == snapshot.modified)),
+                "Remote file changed. Run the search again."
+            );
+            Ok(())
+        };
+        let cached = cursor.and_then(|id| {
+            self.editor.search_reader.take_if(|r| {
+                r.cursor == id && r.path == path && r.snapshot == snapshot && r.next == offset
+            })
+        });
+        let (mut file, mut bytes) = if let Some(reader) = cached {
+            (reader.file, reader.overlap)
+        } else {
+            let sftp = self.remote.sftp()?;
+            let normalized = DeleteFiles(sftp).normalize(path)?;
+            ensure!(
+                sftp.realpath(&normalized)? == normalized,
+                "Linked paths cannot be searched"
+            );
+            verify(sftp.lstat(&normalized)?)?;
+            let mut file = sftp.open(&normalized)?;
+            verify(file.stat()?)?;
+            file.seek(SeekFrom::Start(start))?;
+            (file, Vec::new())
+        };
+        let buffered = bytes.len();
+        bytes.resize((end - start) as usize, 0);
+        for part in bytes[buffered..].chunks_mut(32768) {
+            check()?;
+            file.read_exact(part)?;
+        }
+        verify(file.stat()?)?;
+        let range = crate::text_files::decode_page(&bytes, start, offset, next)?;
+        if let Some(cursor) = cursor
+            && range.next < snapshot.size
+        {
+            self.editor.search_reader = Some(SearchReader {
+                cursor,
+                path: path.to_owned(),
+                snapshot,
+                next,
+                overlap: bytes[(next - 3 - start) as usize..].to_vec(),
+                file,
+            });
+        }
+        Ok(range)
+    }
+
+    pub(crate) fn close_search_reader(&mut self, cursor: Option<u64>) {
+        self.editor
+            .search_reader
+            .take_if(|reader| cursor.is_none_or(|id| reader.cursor == id));
+    }
+
+    pub(crate) fn open_admin_page(
         &mut self,
         handle: u64,
         retry: &AdminTextRetry,
@@ -104,7 +234,7 @@ impl RemoteSession {
     }
 
     fn start_page_reader(&self, path: &str, password: &str) -> Result<ssh2::Channel> {
-        let mut channel = self.session.channel_session()?;
+        let mut channel = self.remote.session.channel_session()?;
         channel.exec(&format!(
             "export LC_ALL=C; exec /usr/bin/sudo -k -S -p '{PROMPT}' -- {}",
             command(path)
@@ -116,10 +246,10 @@ impl RemoteSession {
         let mut buffer = [0u8; 4096];
         let deadline = Instant::now() + Duration::from_secs(45);
         let _restore = BlockingRestore {
-            session: &self.session,
-            blocking: self.session.is_blocking(),
+            session: &self.remote.session,
+            blocking: self.remote.session.is_blocking(),
         };
-        self.session.set_blocking(false);
+        self.remote.session.set_blocking(false);
         loop {
             stream_deadline(deadline)?;
             for (stream, output) in [(0, &mut stdout), (1, &mut stderr)] {
@@ -173,7 +303,7 @@ impl RemoteSession {
             .context("File viewer closed")
     }
 
-    pub fn admin_text_range(
+    pub(crate) fn admin_text_range(
         &mut self,
         handle: u64,
         path: &str,
@@ -193,7 +323,7 @@ impl RemoteSession {
         decode_page(&bytes, start, offset, next)
     }
 
-    pub fn poll_admin_page(
+    pub(crate) fn poll_admin_page(
         &mut self,
         handle: u64,
         path: &str,
@@ -211,7 +341,7 @@ impl RemoteSession {
         sample_tail(reader, current, previous, stamp)
     }
 
-    pub fn close_admin_pages(&mut self, handle: Option<u64>) {
+    pub(crate) fn close_admin_pages(&mut self, handle: Option<u64>) {
         if let Some(id) = handle {
             self.editor.admin_pages.remove(&id);
         } else {

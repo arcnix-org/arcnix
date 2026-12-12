@@ -42,6 +42,7 @@ pub use file_admin::{
     AdminTextRetry, ManagedFileRetry, PermissionsRetry, SudoPasswordRequired,
     file_permission_denied,
 };
+pub use file_pager::{EditorSession, RemoteEditor};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -294,15 +295,6 @@ pub struct RemoteSession {
     sftp: Option<Sftp>,
     pub(super) host_os: std::sync::OnceLock<crate::host::HostOs>,
     connection_id: std::sync::OnceLock<String>,
-    editor: EditorReaders,
-}
-
-/// Editor resources have a shorter lifetime than the SSH transport.
-/// Replace the entire set on editor teardown, including future reader types.
-#[derive(Default)]
-struct EditorReaders {
-    search_reader: Option<SearchReader>,
-    admin_pages: std::collections::HashMap<u64, file_pager::Reader>,
 }
 
 /// The server presented a different key than the one trusted for its address.
@@ -439,15 +431,6 @@ fn kexinit_host_key_algorithms(payload: &[u8]) -> Result<Vec<String>> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect())
-}
-
-struct SearchReader {
-    cursor: u64,
-    path: String,
-    snapshot: crate::text_files::TextSnapshot,
-    next: u64,
-    overlap: Vec<u8>,
-    file: ssh2::File,
 }
 
 impl PendingConnection {
@@ -703,7 +686,6 @@ impl PendingConnection {
             sftp,
             host_os: Default::default(),
             connection_id: Default::default(),
-            editor: EditorReaders::default(),
         })
     }
 
@@ -771,10 +753,6 @@ impl PendingConnection {
 }
 
 impl RemoteSession {
-    pub fn close_editor_readers(&mut self) {
-        self.editor = EditorReaders::default();
-    }
-
     pub(crate) fn connection_id(&self) -> &str {
         self.connection_id.get_or_init(new_id)
     }
@@ -838,85 +816,6 @@ impl RemoteSession {
             "Remote file changed. Reopen the file."
         );
         Ok(result)
-    }
-
-    pub fn read_text_range(
-        &mut self,
-        path: &str,
-        offset: u64,
-        snapshot: crate::text_files::TextSnapshot,
-        cursor: Option<u64>,
-        check: impl Fn() -> Result<()>,
-    ) -> Result<crate::text_files::TextRange> {
-        use std::io::{Seek, SeekFrom};
-
-        use crate::deletion::FileSystem;
-        use crate::text_files::PAGE_BYTES;
-        ensure!(
-            offset <= snapshot.size && offset.is_multiple_of(PAGE_BYTES),
-            "Invalid page offset"
-        );
-        let next = offset.saturating_add(PAGE_BYTES).min(snapshot.size);
-        let start = offset.saturating_sub(3);
-        let end = next.saturating_add(1).min(snapshot.size);
-        let verify = |stat: ssh2::FileStat| -> Result<()> {
-            // Search the original extent of a growing log. A shorter file or an
-            // in-place change with a new timestamp invalidates that snapshot.
-            ensure!(
-                stat.is_file()
-                    && stat.size.is_some_and(|len| len > snapshot.size
-                        || (len == snapshot.size && stat.mtime == snapshot.modified)),
-                "Remote file changed. Run the search again."
-            );
-            Ok(())
-        };
-        let cached = cursor.and_then(|id| {
-            self.editor.search_reader.take_if(|r| {
-                r.cursor == id && r.path == path && r.snapshot == snapshot && r.next == offset
-            })
-        });
-        let (mut file, mut bytes) = if let Some(reader) = cached {
-            (reader.file, reader.overlap)
-        } else {
-            let sftp = self.sftp()?;
-            let normalized = DeleteFiles(sftp).normalize(path)?;
-            ensure!(
-                sftp.realpath(&normalized)? == normalized,
-                "Linked paths cannot be searched"
-            );
-            verify(sftp.lstat(&normalized)?)?;
-            let mut file = sftp.open(&normalized)?;
-            verify(file.stat()?)?;
-            file.seek(SeekFrom::Start(start))?;
-            (file, Vec::new())
-        };
-        let buffered = bytes.len();
-        bytes.resize((end - start) as usize, 0);
-        for part in bytes[buffered..].chunks_mut(32768) {
-            check()?;
-            file.read_exact(part)?;
-        }
-        verify(file.stat()?)?;
-        let range = crate::text_files::decode_page(&bytes, start, offset, next)?;
-        if let Some(cursor) = cursor
-            && range.next < snapshot.size
-        {
-            self.editor.search_reader = Some(SearchReader {
-                cursor,
-                path: path.to_owned(),
-                snapshot,
-                next,
-                overlap: bytes[(next - 3 - start) as usize..].to_vec(),
-                file,
-            });
-        }
-        Ok(range)
-    }
-
-    pub fn close_search_reader(&mut self, cursor: Option<u64>) {
-        self.editor
-            .search_reader
-            .take_if(|reader| cursor.is_none_or(|id| reader.cursor == id));
     }
 
     fn text_path(&self, path: &str) -> Result<PathBuf> {
@@ -1188,7 +1087,6 @@ impl RemoteSession {
         Ok(())
     }
     fn into_ssh_session(self) -> Session {
-        drop(self.editor);
         drop(self.sftp);
         self.session
     }
