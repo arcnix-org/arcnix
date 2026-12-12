@@ -57,9 +57,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            build-essential pkg-config perl libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev zsh fish
+            build-essential pkg-config perl libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev zsh fish python3-paramiko
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Check partial and complete SFTP directory listings on loopback
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          ready="$RUNNER_TEMP/sftp-ready.json"
+          /usr/bin/python3 tools/sftp_fixture.py --ready "$ready" &
+          fixture=$!
+          trap 'kill "$fixture" 2>/dev/null || true; wait "$fixture" || true' EXIT
+          for _ in {1..150}; do
+            kill -0 "$fixture"
+            if jq -e '.address' "$ready" >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          address=$(jq -er '.address' "$ready")
+          scenario=non_utf8_names_allow_partial_browsing_but_require_complete_tree_listings
+          ARCNIX_TEST_SSH_ADDR="$address" cargo test --locked -p arcnix-core --test sftp_integration \
+            -- --ignored --exact "$scenario" --color never --format pretty | tee "$RUNNER_TEMP/sftp.log"
+          # libtest also exits successfully when the exact filter matches no tests.
+          grep -Fx "test $scenario ... ok" "$RUNNER_TEMP/sftp.log"
       - name: Test process actions through a fish login shell
         run: cargo test --locked -p arcnix-core process_actions --lib
         env:
