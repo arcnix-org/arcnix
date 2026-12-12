@@ -20,7 +20,7 @@ use arcnix_core::remote::{EditorSession, PendingConnection, RemoteSession};
 use arcnix_core::software_capabilities::PackageInventoryReader;
 use arcnix_core::{local, *};
 
-pub(crate) use super::directory_admission::{RequestSender, request_channel};
+pub(crate) use super::request_admission::{RequestSender, request_channel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictScope {

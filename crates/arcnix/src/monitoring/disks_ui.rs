@@ -36,10 +36,9 @@ impl Ui {
         if !self.state.with(ready) {
             return;
         }
-        let serial = self.send(Action::ServerApps(server_apps_worker::Action::Disks));
+        let result = self.submit_worker(Action::ServerApps(server_apps_worker::Action::Disks));
         self.state.revise(|s| {
-            s.disks.pending = Some(serial);
-            s.disks.error.clear();
+            super::track_read(result, &mut s.disks.pending, &mut s.disks.error);
         });
     }
 }

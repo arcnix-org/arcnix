@@ -124,12 +124,13 @@ impl Ui {
             ))
         });
         if let Some((administrator, sudo, cancel)) = request {
-            let serial = self.send(Action::PortsRead {
+            let result = self.submit_worker(Action::PortsRead {
                 administrator,
                 sudo,
                 cancel,
             });
-            self.state.revise(|s| s.ports.pending = Some(serial));
+            self.state
+                .revise(|s| super::track_read(result, &mut s.ports.pending, &mut s.ports.error));
         }
     }
 

@@ -76,10 +76,13 @@ pub(crate) fn refresh_after_signal(ui: &Ui) {
 
 fn refresh_processes(ui: &Ui) {
     if ui.state.with(ready) {
-        let serial = ui.send(Action::ServerApps(AppAction::Processes));
+        let result = ui.submit_worker(Action::ServerApps(AppAction::Processes));
         ui.state.revise(|s| {
-            s.server_apps.processes.pending = Some(serial);
-            s.server_apps.processes.error.clear();
+            super::track_read(
+                result,
+                &mut s.server_apps.processes.pending,
+                &mut s.server_apps.processes.error,
+            );
         });
     }
 }
