@@ -399,6 +399,21 @@ Windows 综合与专项脚本均自行启动独立 SSH fixture、配置和 WebVi
 
 综合脚本已适配当前导航：未选择／未连接时不访问单机模块，连接后从 Servers 工作区进入；安装统一审核并提交服务器任务，断开和切换按钮保持可用。站点与分栏状态按固定测试身份核对，不依赖分组后的行号或配置列表顺序。每轮写入独立的 `artifacts/ui-smoke/run-<time>/`，失败时先捕获页面与截图再关闭 WebView；`latest-files.json` 和 `latest-packages.json` 分别指向最近通过的对应模式。专项继续保留各自 artifacts 目录。结束时只关闭自己的进程；界面原语约定见 [docs/zh-cn/ui-design.md](ui-design.md)。
 
+### Windows PDF 阅读器实测
+
+在可交互的桌面上使用上文的 Playwright 和 Paramiko 环境。安装 PDF 生成依赖并指定待测构建。
+
+```powershell
+python -m pip install --target artifacts/python psutil==7.2.2 reportlab==4.4.10 pillow==12.1.1
+python tools/pdf_reader_metrics.py --binary .\dist\arcnix.exe --cycles 3 --observe-ms 10000
+```
+
+脚本生成 1080 × 840 点的单页 PDF，内含四套嵌入的 TrueType 字体子集和固定随机种子的 3840 × 2160 RGB 图。页面上的图片默认宽 720 点，可加 `--image-width-pt 1000` 用相同原图加大页面传输压力。超过 Wry 命令预算的构建可能会退出。比较结果前请检查 `artifacts/pdf-reader-metrics/<run>` 下的样本与程序哈希、完成轮次和 `app/crashes` 崩溃日志。
+
+每轮都在同一主进程通过回环 SFTP 打开远端文档。`results.json` 记录主进程、WebView2 和整个进程树在文件列表停留一秒后、图片解码并通过文字和图像像素检查后、阅读器窗口消失时及返回文件列表后的工作集。打开峰值沿用下文的编辑器采样口径。共享页可能重复计入，无法从工作集推算 PDF 渲染器独占的内存。
+
+关闭后的连续采样从返回文件列表开始，每次读数后等待 100 毫秒，时间相对窗口消失时刻计算。`peak_to_final_bytes` 为打开峰值减去末次读数，`final_minus_baseline_bytes` 为末次读数相对基线的变化。`recovery_ms` 记录工作集首次降至基线加打开增量的 10% 以内、且持续至采样结束的时间。没有正增量或最后连续达标的读数不足两次时为 null。
+
 ### Windows 代码编辑器实测
 
 在可交互的 Windows 桌面使用上述 Playwright 和 Paramiko 依赖。对比两个构建时保持打包参数、硬件和 WebView2 版本一致。

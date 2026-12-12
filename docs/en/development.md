@@ -399,6 +399,21 @@ The Windows comprehensive and dedicated scripts each start their own independent
 
 The comprehensive script has been adapted to the current navigation: when nothing is selected / not connected, standalone modules are not accessed, and after connecting it enters from the Servers workspace; installation is reviewed uniformly and submits a server task, and the disconnect and switch buttons remain available. Site and split-pane state is verified against fixed test identities, independent of row numbers after grouping or the order of the configuration list. Each run writes to its own `artifacts/ui-smoke/run-<time>/`, and on failure the page and screenshot are captured before the WebView is closed; `latest-files.json` and `latest-packages.json` point to the most recently passed run of the corresponding mode. The dedicated scripts keep their own artifacts directories. At the end only its own processes are closed; for UI primitive conventions see [docs/en/ui-design.md](ui-design.md).
 
+### Windows PDF Reader measurements
+
+Use an interactive desktop with Playwright and Paramiko as described above. Install the PDF generator and run against a specific build.
+
+```powershell
+python -m pip install --target artifacts/python psutil==7.2.2 reportlab==4.4.10 pillow==12.1.1
+python tools/pdf_reader_metrics.py --binary .\dist\arcnix.exe --cycles 3 --observe-ms 10000
+```
+
+The tool generates a 1080 × 840 pt page with four embedded TrueType subsets and a seeded 3840 × 2160 RGB image. The default image width is 720 pt. Add `--image-width-pt 1000` to stress the page transport with the same source pixels. This can terminate the isolated app on builds that exceed the Wry command budget. Check the fixture and binary hashes, completed cycles and any `app/crashes` logs under `artifacts/pdf-reader-metrics/<run>` before comparing runs.
+
+Each cycle opens the remote document over loopback SFTP in the same host. `results.json` records working sets for the host, WebView2 and entire process tree after one second in Files, after image decode and text/image pixel checks, immediately after the reader window disappears and during the return to Files. Opening peaks follow the editor sampling rules below. Shared pages may be counted multiple times. The samples measure working sets, not allocations owned by the PDF renderer.
+
+Post-close sampling starts on return to Files with a 100 ms pause between reads. Times are relative to the window disappearing. `peak_to_final_bytes` is the opening peak minus the last sample. `final_minus_baseline_bytes` shows the residual change. `recovery_ms` is the first sample at or below baseline plus 10% of the opening increase that stays there through the final reading. It is null without a positive increase or at least two consecutive qualifying readings at the end.
+
 ### Windows Code Editor measurements
 
 Use an interactive Windows desktop and the Playwright and Paramiko dependencies above. Run the same command on each build with matching packaging settings, hardware and WebView2 version.

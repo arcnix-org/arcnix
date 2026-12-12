@@ -277,8 +277,9 @@ jobs:
           components: clippy
       - uses: ./.github/actions/cargo-cache
       - uses: ./.github/actions/windows-build-tools
-      - run: python -m pip install --only-binary=psutil psutil==7.2.2
+      - run: python -m pip install --only-binary=psutil,pillow,reportlab psutil==7.2.2 reportlab==4.4.10 pillow==12.1.1
       - run: python -m unittest discover -s tools -p test_editor_metrics.py
+      - run: python -m unittest discover -s tools -p test_pdf_reader_metrics.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - name: Start the GUI from a read-only Program Files directory
