@@ -959,10 +959,14 @@ fn toggle_tree(ui: &Ui, remote: bool, target: &str, force: Option<bool>) {
             .then(|| target.to_owned())
     });
     if let Some(target) = request {
-        let serial = ui.send(Action::Children {
+        let Ok(serial) = ui.submit_directory(Action::Children {
             remote,
             path: target.clone(),
-        });
+        }) else {
+            ui.state
+                .revise(|s| s.file_browser.pane_mut(remote).expanded.remove(&target));
+            return;
+        };
         ui.state.revise(|s| {
             s.file_browser
                 .pane_mut(remote)

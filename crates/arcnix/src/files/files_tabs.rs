@@ -232,10 +232,12 @@ pub(crate) fn refresh_windows(ui: &Ui) {
             .collect::<std::collections::BTreeSet<_>>()
     });
     for path in directories {
-        let serial = ui.send(Action::Children {
+        let Ok(serial) = ui.submit_directory(Action::Children {
             remote: true,
             path: path.clone(),
-        });
+        }) else {
+            break;
+        };
         ui.state
             .revise(|s| s.workbench.files.refreshes.insert(serial, path));
     }

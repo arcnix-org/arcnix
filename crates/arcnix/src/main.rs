@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Sender, TrySendError};
 
 use arcnix_core::store::ConfigStore;
 use arcnix_core::*;
@@ -386,7 +386,7 @@ define_state! {
         transfer_conflicts: std::collections::VecDeque<transfer_ui::PendingConflict> = Default::default(),
         queue_rules: HashMap<(String, TransferDirection), arcnix_core::transfer::ConflictAction> = HashMap::new(),
         session_rules: HashMap<TransferDirection, arcnix_core::transfer::ConflictAction> = HashMap::new(),
-        worker: Option<(u64, Sender<Request>)> = None,
+        worker: Option<(u64, worker::RequestSender)> = None,
     }
     shared {
         config: AppConfig = config,
@@ -866,7 +866,9 @@ impl Ui {
             restore_paths
         });
         if let Some(paths) = restore_paths {
-            let serial = self.send(Action::RestoreLocal(paths));
+            let serial = self
+                .submit_directory(Action::RestoreLocal(paths))
+                .unwrap_or(0);
             self.state.revise(|s| s.local_request = serial);
         }
     }
@@ -1145,19 +1147,31 @@ impl Ui {
         });
     }
     fn send(&self, action: Action) -> u64 {
-        self.submit_worker(action).unwrap_or_else(|serial| {
-            self.log("后台任务已停止");
-            serial
+        self.submit_worker(action)
+            .unwrap_or_else(|(serial, message)| {
+                self.log(message);
+                serial
+            })
+    }
+
+    fn submit_directory(&self, action: Action) -> std::result::Result<u64, &'static str> {
+        self.submit_worker(action).map_err(|(_, message)| {
+            self.error(message);
+            message
         })
     }
 
     // The error carries the rejected serial for legacy fire-and-forget callers.
-    fn submit_worker(&self, action: Action) -> std::result::Result<u64, u64> {
+    fn submit_worker(&self, action: Action) -> std::result::Result<u64, (u64, &'static str)> {
         let serial = self.state.revise(State::reserve_request);
         self.send_reserved(serial, action)
     }
 
-    fn send_reserved(&self, serial: u64, action: Action) -> std::result::Result<u64, u64> {
+    fn send_reserved(
+        &self,
+        serial: u64,
+        action: Action,
+    ) -> std::result::Result<u64, (u64, &'static str)> {
         let (epoch, worker, server) = self
             .state
             .with(|s| (s.epoch, s.worker.clone(), s.selected.clone()));
@@ -1175,7 +1189,7 @@ impl Ui {
                 })
                 .is_err()
             {
-                return Err(serial);
+                return Err((serial, "后台任务已停止"));
             }
             self.state.revise(|s| s.worker = Some((serial, tx.clone())));
             tx
@@ -1186,7 +1200,13 @@ impl Ui {
             action,
         })
         .map(|()| serial)
-        .map_err(|_| serial)
+        .map_err(|err| match err {
+            TrySendError::Full(()) => (
+                serial,
+                "Directory queue is full. Try again after a read finishes.",
+            ),
+            TrySendError::Disconnected(()) => (serial, "后台任务已停止"),
+        })
     }
 
     fn route_worker_response(
@@ -1870,16 +1890,20 @@ impl Ui {
                 s.local_path.clone()
             }
         });
-        let serial = self.send(if remote {
+        let result = self.submit_directory(if remote {
             Action::Remote(path)
         } else {
             Action::Local(path.into())
         });
         self.state.revise(|s| {
+            // Invalidate older reads even if the new navigation was rejected.
             if remote {
-                s.remote_request = serial
+                s.remote_request = result.unwrap_or(0);
+                if result.is_err() {
+                    file_browser::remote_browse_failed(s);
+                }
             } else {
-                s.local_request = serial
+                s.local_request = result.unwrap_or(0);
             }
         });
     }

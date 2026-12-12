@@ -2342,7 +2342,7 @@ mod tests {
             servers: vec![profile],
             ..Default::default()
         };
-        let (tx, rx) = std::sync::mpsc::channel::<Request>();
+        let (tx, rx) = crate::worker::request_channel();
         let host_window = WindowApp::new();
         let renderer = glory::App::new(Memory::new);
         let scope = renderer.scope().clone();
@@ -2406,7 +2406,7 @@ mod tests {
 
         // Helper: drain every queued ServerApps action through real SSH session.
         let pump = || -> anyhow::Result<()> {
-            while let Ok(req) = rx.try_recv() {
+            while let Ok((req, _slot)) = rx.try_recv() {
                 if let Action::ServerApps(action) = req.action {
                     let res =
                         server_apps_worker::handle(&session, action).map_err(|e| format!("{e:#}"));
