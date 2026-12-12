@@ -5,6 +5,7 @@ use crate::connection::local_desktop::{Target, join};
 use crate::connection::remote::{DirectoryListing, RemoteSession};
 use crate::files::text_files::{Document, TextSnapshot};
 
+mod bounded;
 mod mutations;
 mod streams;
 pub use mutations::*;
@@ -91,7 +92,16 @@ pub trait DirectoryReader {
 
 pub trait BoundedFileReader {
     /// Read a regular file up to the caller's byte limit.
-    fn read_file_bytes(&self, path: &str, limit: usize) -> Result<Vec<u8>>;
+    fn read_file_bytes(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        self.read_file_while(path, limit, &|| true)
+    }
+
+    fn read_file_while(
+        &self,
+        path: &str,
+        limit: usize,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,14 +170,28 @@ impl DirectoryReader for RemoteSession {
 }
 
 impl BoundedFileReader for Target {
-    fn read_file_bytes(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
-        self.read_bounded_file(path, limit)
+    fn read_file_while(
+        &self,
+        path: &str,
+        limit: usize,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        ensure!(active(), "File read canceled");
+        let (file, snapshot) = self.open_binary(path)?;
+        Ok(bounded::read(file, snapshot.size, limit, active)?)
     }
 }
 
 impl BoundedFileReader for RemoteSession {
-    fn read_file_bytes(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
-        self.read_bounded_file(path, limit)
+    fn read_file_while(
+        &self,
+        path: &str,
+        limit: usize,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        ensure!(active(), "File read canceled");
+        let (file, size) = self.open_bounded_file(path, limit)?;
+        Ok(bounded::read(file, size, limit, active)?)
     }
 }
 

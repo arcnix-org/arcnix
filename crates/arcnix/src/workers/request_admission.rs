@@ -7,6 +7,10 @@ use super::worker::{Action, Request};
 
 const MAX_LISTINGS_PER_SIDE: usize = 16;
 const MAX_MONITOR_READS: usize = 8;
+// One worker reads files serially. Keep only a small burst of pending PDF
+// opens behind it, independently from directory navigation and monitoring.
+const MAX_PDF_OPENS: usize = 4;
+const PDF_FULL: &str = "Too many PDFs are loading. Try again after a file opens.";
 const DIRECTORY_FULL: &str = "Directory queue is full. Try again after a read finishes.";
 const MONITOR_FULL: &str = "Monitoring queue is full. Try refreshing again shortly.";
 
@@ -16,6 +20,7 @@ pub(crate) struct RequestSender {
     local: Arc<AtomicUsize>,
     remote: Arc<AtomicUsize>,
     monitor: Arc<AtomicUsize>,
+    pdf: Arc<AtomicUsize>,
 }
 
 type Queued = (Request, Option<ReadSlot>);
@@ -36,6 +41,7 @@ pub(crate) fn request_channel() -> (RequestSender, mpsc::Receiver<Queued>) {
             local: Arc::default(),
             remote: Arc::default(),
             monitor: Arc::default(),
+            pdf: Arc::default(),
         },
         rx,
     )
@@ -53,6 +59,7 @@ impl RequestSender {
             Action::Remote(_) | Action::Children { remote: true, .. } => {
                 Some((&self.remote, MAX_LISTINGS_PER_SIDE, DIRECTORY_FULL))
             }
+            Action::OpenPdf(..) => Some((&self.pdf, MAX_PDF_OPENS, PDF_FULL)),
             Action::MetricsSample(_)
             | Action::LogsDiscover
             | Action::LogsRead(_)
@@ -180,6 +187,38 @@ mod tests {
         paused.pop();
         other.send(refresh()).unwrap();
         assert_eq!(tx.send(refresh()), Err(Full(MONITOR_FULL)));
+    }
+
+    #[test]
+    fn paused_pdf_opens_preserve_control_and_release_on_completion() {
+        let (tx, router) = request_channel();
+        let (commands, rx) = async_channel::bounded(1);
+        let open = || request(Action::OpenPdf("/test.pdf".into(), rx.clone()));
+        let (forward, paused) = mpsc::channel();
+        let mut rejected = 0;
+        for _ in 0..1000 {
+            match tx.send(open()) {
+                Ok(()) => forward.send(router.try_recv().unwrap()).unwrap(),
+                Err(Full(PDF_FULL)) => rejected += 1,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        let mut pending: Vec<_> = paused.try_iter().collect();
+        eprintln!("PDF opens: {} queued, {rejected} rejected", pending.len());
+        assert_eq!(pending.len(), MAX_PDF_OPENS);
+        assert_eq!(rejected, 1000 - MAX_PDF_OPENS);
+        tx.send(request(Action::Disconnect)).unwrap();
+        tx.send(request(Action::Remote("/".into()))).unwrap();
+        assert_eq!(router.try_iter().count(), 2);
+        drop(commands);
+        assert!(
+            pending
+                .iter()
+                .all(|(r, _)| matches!(&r.action, Action::OpenPdf(_, rx) if rx.is_closed()))
+        );
+        pending.pop();
+        tx.send(open()).unwrap();
+        assert_eq!(tx.send(open()), Err(Full(PDF_FULL)));
     }
 
     #[test]

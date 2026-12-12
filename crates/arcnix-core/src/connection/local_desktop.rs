@@ -557,20 +557,7 @@ impl Target {
     }
 
     pub fn read_bounded_file(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
-        let (file, snapshot) = self.open_binary(path)?;
-        ensure!(
-            snapshot.size <= limit as u64,
-            "File exceeds {} MiB",
-            limit / (1024 * 1024)
-        );
-        let mut bytes = Vec::with_capacity(snapshot.size as usize);
-        file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= limit,
-            "File exceeds {} MiB",
-            limit / (1024 * 1024)
-        );
-        Ok(bytes)
+        crate::connection::file_capabilities::BoundedFileReader::read_file_bytes(self, path, limit)
     }
 
     /// Read from the selected account's filesystem and keep the open file across seeks.

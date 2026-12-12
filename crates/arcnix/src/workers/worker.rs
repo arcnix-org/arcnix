@@ -1069,10 +1069,16 @@ pub(crate) fn start_with_limiter(
                     continue;
                 }
                 if let Action::OpenPdf(path, commands) = action {
-                    match desktop
-                        .target
-                        .read_file_bytes(&path, crate::pdf_reader::LIMIT)
-                    {
+                    let active =
+                        || !commands.is_closed() && generation.load(Ordering::Acquire) == epoch;
+                    let result =
+                        desktop
+                            .target
+                            .read_file_while(&path, crate::pdf_reader::LIMIT, &active);
+                    if !active() {
+                        continue;
+                    }
+                    match result {
                         Ok(bytes) => {
                             crate::pdf_reader::start(bytes, commands, events.clone(), epoch, serial)
                         }
@@ -1931,8 +1937,20 @@ pub(crate) fn start_with_limiter(
                             .ok_or_else(|| anyhow::anyhow!("请先连接服务器"))?;
                         match action {
                             Action::OpenPdf(path, commands) => {
-                                let bytes =
-                                    remote.read_file_bytes(&path, crate::pdf_reader::LIMIT)?;
+                                let active = || {
+                                    !commands.is_closed()
+                                        && generation.load(Ordering::Acquire) == epoch
+                                };
+                                let result = remote.read_file_while(
+                                    &path,
+                                    crate::pdf_reader::LIMIT,
+                                    &active,
+                                );
+                                file_completed = !active();
+                                let bytes = result?;
+                                if file_completed {
+                                    return Ok(());
+                                }
                                 crate::pdf_reader::start(
                                     bytes,
                                     commands,
