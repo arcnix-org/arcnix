@@ -59,12 +59,7 @@ pub struct DirectoryListing {
 // Read the wire name before any client-OS path conversion. Browsing may
 // report skipped names, but recursive operations must fail on incomplete trees.
 fn next_child(directory: &mut ssh2::File) -> Result<Option<(Vec<u8>, ssh2::FileStat)>> {
-    loop {
-        let (name, stat) = match directory.readdir_bytes() {
-            Ok(entry) => entry,
-            Err(error) if error.code() == ErrorCode::Session(-16) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+    while let Some((name, stat)) = directory.readdir_bytes()? {
         if name == b"." || name == b".." {
             continue;
         }
@@ -74,6 +69,7 @@ fn next_child(directory: &mut ssh2::File) -> Result<Option<(Vec<u8>, ssh2::FileS
         );
         return Ok(Some((name, stat)));
     }
+    Ok(None)
 }
 
 fn addressable_name(bytes: Vec<u8>) -> Option<String> {

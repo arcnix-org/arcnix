@@ -233,14 +233,14 @@ impl Sftp {
         let mut ret = Vec::new();
         loop {
             match dir.readdir() {
-                Ok((filename, stat)) => {
+                Ok(Some((filename, stat))) => {
                     if &*filename == Path::new(".") || &*filename == Path::new("..") {
                         continue;
                     }
 
                     ret.push((dirname.as_ref().join(&filename), stat))
                 }
-                Err(ref e) if e.code() == ErrorCode::Session(raw::LIBSSH2_ERROR_FILE) => break,
+                Ok(None) => break,
                 Err(e) => {
                     if e.code() != ErrorCode::Session(raw::LIBSSH2_ERROR_EAGAIN) {
                         return Err(e);
@@ -590,24 +590,17 @@ impl File {
         }
     }
 
-    /// Reads a block of data from a handle and returns file entry information
-    /// for the next entry, if any.
-    ///
-    /// Note that this provides raw access to the `readdir` function from
-    /// libssh2. This will return an error when there are no more files to
-    /// read, and files such as `.` and `..` will be included in the return
-    /// values.
-    ///
-    /// Also note that the return paths will not be absolute paths, they are
-    /// the filenames of the files in this directory.
-    pub fn readdir(&mut self) -> Result<(PathBuf, FileStat), Error> {
-        let (bytes, stat) = self.readdir_bytes()?;
-        Ok((util::mkpath(&bytes)?, stat))
+    /// Read the next relative filename, including `.` and `..`, or `None` at EOF.
+    pub fn readdir(&mut self) -> Result<Option<(PathBuf, FileStat)>, Error> {
+        let Some((bytes, stat)) = self.readdir_bytes()? else {
+            return Ok(None);
+        };
+        Ok(Some((util::mkpath(&bytes)?, stat)))
     }
 
-    /// Read the next directory entry without interpreting the remote name
-    /// as a path on the client operating system.
-    pub fn readdir_bytes(&mut self) -> Result<(Vec<u8>, FileStat), Error> {
+    /// Read the next wire name without interpreting it as a client OS path.
+    /// Only a zero return from libssh2 means EOF. Read failures remain errors.
+    pub fn readdir_bytes(&mut self) -> Result<Option<(Vec<u8>, FileStat)>, Error> {
         let locked = self.lock()?;
 
         // libssh2 through 1.10.0 skips entries if the buffer
@@ -635,19 +628,15 @@ impl File {
                 break;
             }
         }
+        self.rc(&locked, rc)?;
         if rc == 0 {
-            Err(Error::new(
-                ErrorCode::Session(raw::LIBSSH2_ERROR_FILE),
-                "no more files",
-            ))
-        } else {
-            self.rc(&locked, rc).map(move |_| {
-                unsafe {
-                    buf.set_len(rc as usize);
-                }
-                (buf, FileStat::from_raw(&stat))
-            })
+            return Ok(None);
         }
+        // libssh2 wrote exactly rc bytes into the supplied buffer.
+        unsafe {
+            buf.set_len(rc as usize);
+        }
+        Ok(Some((buf, FileStat::from_raw(&stat))))
     }
 
     /// This function causes the remote server to synchronize the file data and
