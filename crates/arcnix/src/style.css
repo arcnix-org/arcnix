@@ -3038,8 +3038,9 @@ html[data-files-downloading] .files-download-drop {
 }
 .pdf-total { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
 .pdf-stage { display: block; flex: 1 1 0; min-height: 0; min-width: 0; overflow: auto; overscroll-behavior: contain; background: #303338; color: #e4e7e8; padding: 12px; }
-.pdf-sheet { margin: 0 auto; flex: none; }
-.pdf-sheet img { display: block; width: 100%; height: auto; background: white; box-shadow: 0 1px 6px #0005; }
+.pdf-sheet { display: block; margin: 0 auto; flex: none; background: white; box-shadow: 0 1px 6px #0005; }
+.pdf-strips { display: block; }
+.pdf-sheet img { display: block; width: 100%; height: auto; }
 .pdf-unlock { display: flex; gap: 6px; align-items: center; }
 .pdf-fit[aria-pressed=true], .pdf-width[aria-pressed=true] { color: var(--accent); }
 .desktop-window-layer:has(> .viewer-expanded) { inset: 0; }

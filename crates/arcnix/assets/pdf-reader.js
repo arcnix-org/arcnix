@@ -4,10 +4,8 @@
         let stage, sheet, documentId, savedZoom, mode = 'page', scale = 1;
         function layout() {
             if (!sheet || !stage.clientWidth || !stage.clientHeight) return;
-            const image = sheet.querySelector('img');
-            if (!image?.naturalWidth) return;
             const base = Number(sheet.querySelector('.pdf-page-width').textContent);
-            const height = base * image.naturalHeight / image.naturalWidth;
+            const height = Number(sheet.querySelector('.pdf-page-height').textContent);
             const style = getComputedStyle(stage);
             const widthSpace = stage.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
             const heightSpace = stage.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
@@ -40,7 +38,6 @@
             mode = nextZoom === 'page' || nextZoom === 'width' ? nextZoom : 'scale';
             if (mode === 'scale') scale = Number(nextZoom) / 100;
             if (!newDocument && !newSheet) { layout(); return; }
-            sheet?.querySelector('img')?.removeEventListener('load', layout);
             resize.disconnect();
             documentId = nextId;
             sheet = nextSheet;
@@ -48,7 +45,6 @@
             if (!stage) return;
             stage.scrollTop = stage.scrollLeft = 0;
             if (sheet) {
-                sheet.querySelector('img')?.addEventListener('load', layout);
                 resize.observe(stage);
                 layout();
             } else {
@@ -106,7 +102,6 @@
         }, {passive: false});
         return {sync, dispose() {
             resize.disconnect();
-            sheet?.querySelector('img')?.removeEventListener('load', layout);
             cancelAnimationFrame(frame);
         }};
     }

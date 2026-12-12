@@ -56,7 +56,7 @@ def rendered(app, filename):
     from desktop_fixture import expect
 
     app.file(filename).dblclick()
-    image = app.page.locator(".desktop-window.app-document.active .pdf-reader .pdf-sheet img")
+    image = app.page.locator(".desktop-window.app-document.active .pdf-reader .pdf-sheet img").first
     try:
         expect(image).to_have_attribute("alt", f"{filename} · 1", timeout=60000)
     except AssertionError:
@@ -69,16 +69,23 @@ def rendered(app, filename):
         raise
     # Decode before sampling. An empty page or missing raster must not count as ready.
     return image.evaluate("""async img => {
-        await img.decode();
+        const strips = [...img.closest('.pdf-sheet').querySelectorAll('img')];
+        await Promise.all(strips.map(strip => strip.decode()));
+        const height = strips.reduce((sum, strip) => sum + strip.naturalHeight, 0);
         const c = document.createElement('canvas');
         c.width = 270;
         c.height = 210;
         const ctx = c.getContext('2d');
-        ctx.drawImage(img, 0, 0, c.width, c.height);
+        let offset = 0;
+        for (const strip of strips) {
+            if (strip.naturalWidth !== img.naturalWidth) throw Error('Inconsistent PDF strip width');
+            ctx.drawImage(strip, 0, offset * c.height / height, c.width, strip.naturalHeight * c.height / height);
+            offset += strip.naturalHeight;
+        }
         const red = (y, h) => ctx.getImageData(0, y, c.width, h).data.filter((_, i) => i % 4 === 0);
         if (!red(0, 45).some(v => v < 160) || !red(70, 100).some(v => v < 180))
             throw Error('Missing rendered text or image');
-        return [img.naturalWidth, img.naturalHeight];
+        return [img.naturalWidth, height];
     }""")
 
 
@@ -112,6 +119,20 @@ def cycle(app, name, read, observe_ms):
         raise RuntimeError("Incomplete PDF reader opening measurement")
     after = snapshot(read)
     win = app.page.locator(".desktop-window.app-document.active")
+    zoom = win.locator(".pdf-zoom-input")
+    zoom.fill("400")
+    zoom.press("Enter")
+    app.page.wait_for_function("""() => {
+        const sheet = document.querySelector('.app-document.active .pdf-sheet');
+        return sheet && Math.abs(sheet.getBoundingClientRect().width -
+            Number(sheet.querySelector('.pdf-page-width').textContent) * 4) < 2;
+    }""", timeout=10000)
+    strips = win.locator(".pdf-sheet img").evaluate_all("""images => images.map((img, i) => {
+        const rect = img.getBoundingClientRect();
+        if (i && Math.abs(rect.top - images[i-1].getBoundingClientRect().bottom) > 0.5)
+            throw Error("Gap between zoomed PDF strips");
+        return [img.naturalWidth, img.naturalHeight];
+    })""")
     started = time.perf_counter_ns()
     win.locator(".window-close").click()
     app.page.locator(".desktop-window.app-document").wait_for(state="detached")
@@ -127,7 +148,7 @@ def cycle(app, name, read, observe_ms):
         if elapsed >= observe_ms:
             break
         app.page.wait_for_timeout(RECOVERY_INTERVAL_MS)
-    return dict(before=before, opening=opening, rendered_pixels=dimensions, rendered=after,
+    return dict(before=before, opening=opening, rendered_pixels=dimensions, rendered=after, zoom_400_strips=strips,
                 close_ms=round((closed - started) / 1_000_000, 3), closed=immediate,
                 after_close=samples, recovery=recovery(before, opening, samples))
 
