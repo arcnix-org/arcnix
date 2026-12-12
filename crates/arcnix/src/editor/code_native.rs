@@ -245,11 +245,11 @@ impl Host {
                 "terminalLabel": if s.local_desktop.is_none() {"SSH"} else if cfg!(windows) {"PowerShell"} else {"Terminal"},
                 "windowsHost": cfg!(windows) && s.local_desktop.is_some(),
                 "ipcLimit": IPC_LIMIT,
-                "textLimit": arcnix_core::text_files::LIMIT,
-                "pageBytes": arcnix_core::text_files::PAGE_BYTES,
-                "zh": desktop_system_settings::language(s) == arcnix_core::Language::SimplifiedChinese,
+                "textLimit": arcnix_core::files::text_files::LIMIT,
+                "pageBytes": arcnix_core::files::text_files::PAGE_BYTES,
+                "zh": desktop_system_settings::language(s) == arcnix_core::config::model::Language::SimplifiedChinese,
                 "dark": server_apps_ui::desktop_dark(s),
-                "saveShortcut": desktop_shortcuts_ui::keys(s).chords(arcnix_core::desktop_shortcuts::Action::CodeSave).collect::<Vec<_>>(),
+                "saveShortcut": desktop_shortcuts_ui::keys(s).chords(arcnix_core::desktop::desktop_shortcuts::Action::CodeSave).collect::<Vec<_>>(),
             })
         });
         let tx = self.tx.clone();
@@ -423,7 +423,7 @@ impl Host {
                         file_open::remember(
                             &self.ui,
                             path,
-                            arcnix_core::file_associations::FileApp::Code,
+                            arcnix_core::files::file_associations::FileApp::Code,
                         );
                     }
                 }
@@ -504,7 +504,7 @@ impl Host {
         if self.ready {
             let shortcut = self.ui.state.with(|s| {
                 desktop_shortcuts_ui::keys(s)
-                    .chords(arcnix_core::desktop_shortcuts::Action::CodeSave)
+                    .chords(arcnix_core::desktop::desktop_shortcuts::Action::CodeSave)
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             });

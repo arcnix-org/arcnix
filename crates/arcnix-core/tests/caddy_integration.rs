@@ -8,8 +8,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
-use arcnix_core::caddy::{self, Instance};
 use arcnix_core::maintenance::configurations::{self, Job, Preview};
+use arcnix_core::software::caddy::{self, Instance};
 
 fn sh(script: &str) -> Result<std::process::Output> {
     Ok(Command::new("sh").args(["-c", script]).output()?)
@@ -69,7 +69,7 @@ fn job(instance: &Instance, content: &str, health: &str, expected: &str) -> Resu
 
 /// Stages a job and runs its preview; Err carries the preview's failure.
 fn preview(job: &Job) -> Result<std::result::Result<(String, Preview), String>> {
-    let id = arcnix_core::new_id();
+    let id = arcnix_core::config::model::new_id();
     let staging = sh("mktemp -d")?;
     let staging = text(&staging.stdout).trim().to_owned();
     std::fs::write(format!("{staging}/runner.py"), configurations::runner())?;

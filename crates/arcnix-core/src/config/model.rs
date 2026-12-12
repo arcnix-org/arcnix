@@ -79,11 +79,11 @@ pub struct ServerProfile {
     #[serde(default)]
     pub file_columns: FileColumnSettings,
     #[serde(default)]
-    pub locations: crate::preferences::FileLocations,
+    pub locations: crate::config::preferences::FileLocations,
     #[serde(default)]
-    pub connection: Option<crate::preferences::ConnectionSettings>,
+    pub connection: Option<crate::config::preferences::ConnectionSettings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub port_forwards: Vec<crate::port_forwarding::PortForwardRule>,
+    pub port_forwards: Vec<crate::connection::port_forwarding::PortForwardRule>,
 }
 
 impl ServerProfile {
@@ -172,15 +172,15 @@ pub struct TrustedHost {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub script_favorites: Vec<crate::script_favorites::Favorite>,
+    pub script_favorites: Vec<crate::automation::script_favorites::Favorite>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub script_presets: Vec<crate::script_parameters::Preset>,
+    pub script_presets: Vec<crate::automation::script_parameters::Preset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backup_evidence: Vec<crate::maintenance::backup_evidence::Evidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backup_policies: Vec<crate::maintenance::backups::Policy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub snippets: Vec<crate::operations::Snippet>,
+    pub snippets: Vec<crate::automation::operations::Snippet>,
     pub groups: Vec<ServerGroup>,
     pub servers: Vec<ServerProfile>,
     pub trusted_hosts: Vec<TrustedHost>,
@@ -240,16 +240,16 @@ pub struct AppSettings {
     #[serde(default = "capture_desktop_shortcuts_default")]
     pub capture_desktop_shortcuts: bool,
     #[serde(default)]
-    pub shortcut_scheme: crate::desktop_shortcuts::Scheme,
+    pub shortcut_scheme: crate::desktop::desktop_shortcuts::Scheme,
     pub resource_interval_seconds: u64,
     #[serde(default)]
-    pub connection: crate::preferences::ConnectionSettings,
+    pub connection: crate::config::preferences::ConnectionSettings,
     #[serde(default)]
-    pub display: crate::preferences::DisplaySettings,
+    pub display: crate::config::preferences::DisplaySettings,
     #[serde(default)]
-    pub logging: crate::preferences::LogSettings,
+    pub logging: crate::config::preferences::LogSettings,
     #[serde(default)]
-    pub updates: crate::preferences::UpdateSettings,
+    pub updates: crate::config::preferences::UpdateSettings,
     #[serde(default)]
     pub upload_conflict: Option<ExistingFileAction>,
     #[serde(default)]
@@ -257,10 +257,13 @@ pub struct AppSettings {
     #[serde(default = "default_transfer_concurrency")]
     pub transfer_concurrency: u8,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub file_associations: crate::file_associations::Associations,
+    pub file_associations: crate::files::file_associations::Associations,
     /// The AI assistant's provider; its API key is in the system keychain.
-    #[serde(default, skip_serializing_if = "crate::ai::AiSettings::is_off")]
-    pub ai: crate::ai::AiSettings,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::automation::ai::AiSettings::is_off"
+    )]
+    pub ai: crate::automation::ai::AiSettings,
 }
 impl AppSettings {
     pub const RESOURCE_INTERVALS: [u64; 4] = [3, 5, 10, 30];
@@ -360,7 +363,7 @@ pub struct TransferJob {
     pub status: TransferStatus,
     /// Set for a server-to-server copy: an upload to `server_id` that reads
     /// from another connected server instead of the local disk.
-    pub relay: Option<crate::transfer::RelaySource>,
+    pub relay: Option<crate::files::transfer::RelaySource>,
 }
 
 #[derive(Debug, Clone, Default)]

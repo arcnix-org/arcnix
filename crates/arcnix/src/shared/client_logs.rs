@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::preferences::LogSettings;
+use arcnix_core::config::preferences::LogSettings;
 
 const LOG_FILE: &str = "arcnix.log";
 
@@ -166,7 +166,10 @@ mod tests {
     use super::*;
     #[test]
     fn rotates_only_owned_files_with_bounded_history() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("arcnix-logs-{}", arcnix_core::new_id()));
+        let root = std::env::temp_dir().join(format!(
+            "arcnix-logs-{}",
+            arcnix_core::config::model::new_id()
+        ));
         fs::create_dir(&root)?;
         let settings = LogSettings {
             max_size_mib: 1,

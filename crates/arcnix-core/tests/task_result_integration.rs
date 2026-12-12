@@ -8,8 +8,8 @@ fn interrupted_legacy_zero_does_not_become_success_after_manager_reset() -> anyh
     use std::time::{Duration, Instant};
 
     use anyhow::{Result, ensure};
-    use arcnix_core::remote_tasks as jobs;
-    use arcnix_core::tasks::Status;
+    use arcnix_core::automation::remote_tasks as jobs;
+    use arcnix_core::automation::tasks::Status;
     let distribution = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> Result<String> {
         let mut child = Command::new("wsl.exe")
@@ -34,7 +34,7 @@ fn interrupted_legacy_zero_does_not_become_success_after_manager_reset() -> anyh
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let id = arcnix_core::new_id();
+    let id = arcnix_core::config::model::new_id();
     let directory = format!("/tmp/arcnix-result-{id}");
     let unit = format!("arcnix-{id}.service");
     let description = format!("arcnix-result-fixture-{id}");
@@ -106,8 +106,8 @@ fn bound_receipts_agree_between_task_query_and_independent_server_records() -> a
     use std::time::{Duration, Instant};
 
     use anyhow::{Result, ensure};
-    use arcnix_core::tasks::Status;
-    use arcnix_core::{remote_tasks as jobs, task_records as records};
+    use arcnix_core::automation::tasks::Status;
+    use arcnix_core::automation::{remote_tasks as jobs, task_records as records};
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> Result<String> {
         let mut child = Command::new("wsl.exe")
@@ -129,7 +129,7 @@ fn bound_receipts_agree_between_task_query_and_independent_server_records() -> a
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let id = arcnix_core::new_id();
+    let id = arcnix_core::config::model::new_id();
     let home = format!("/tmp/arcnix-bound-{id}");
     let root = format!("{home}/.local/state/arcnix/tasks");
     let directory = format!("{root}/{id}");

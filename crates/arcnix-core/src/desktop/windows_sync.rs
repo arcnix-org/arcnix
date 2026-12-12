@@ -4,8 +4,8 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 
 use super::sync::Revision;
-use crate::host::powershell_command;
-use crate::remote::{CommandStream, RemoteSession};
+use crate::connection::host::powershell_command;
+use crate::connection::remote::{CommandStream, RemoteSession};
 
 const BOOTSTRAP: &str = r#"# ARCNIX_WINDOWS_DESKTOP_SYNC_V1
 $ErrorActionPreference='Stop'

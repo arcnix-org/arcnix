@@ -84,7 +84,7 @@ fn catalog_tile(ui: Ui, page: WorkspacePage, in_files: bool) -> impl Widget {
         return fragment(tile);
     }
     let app = server_desktop::app_id(page).expect("catalog app");
-    let dock = arcnix_core::desktop_customization::DockItem::App(app);
+    let dock = arcnix_core::desktop::desktop_customization::DockItem::App(app);
     let pin = ui.clone();
     let desktop = ui.clone();
     fragment(

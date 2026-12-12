@@ -1,5 +1,5 @@
 //! Shared file actions for pointer and keyboard context menus.
-use arcnix_core::desktop_shortcuts::{Action as Shortcut, Scheme};
+use arcnix_core::desktop::desktop_shortcuts::{Action as Shortcut, Scheme};
 
 use crate::*;
 
@@ -14,7 +14,7 @@ pub(crate) struct Deletion {
     epoch: u64,
     remote: bool,
     cancel: Arc<AtomicBool>,
-    progress: Option<arcnix_core::deletion::Progress>,
+    progress: Option<arcnix_core::files::deletion::Progress>,
     elevated: bool,
 }
 pub(crate) fn deletion_dialog(s: &State) -> bool {
@@ -36,7 +36,11 @@ pub(crate) fn dismiss_deletion(ui: &Ui) -> bool {
     ui.state.revise(|s| s.dialog = None);
     true
 }
-pub(crate) fn deletion_progress(ui: &Ui, serial: u64, progress: arcnix_core::deletion::Progress) {
+pub(crate) fn deletion_progress(
+    ui: &Ui,
+    serial: u64,
+    progress: arcnix_core::files::deletion::Progress,
+) {
     ui.state.revise(|s| {
         if let Some(task) = s.deletion.as_mut().filter(|t| t.serial == serial) {
             task.progress = Some(progress);
@@ -54,7 +58,7 @@ fn progress_text(s: &State) -> String {
         None if task.elevated => i18n::translate("Deleting as administrator…"),
         None => i18n::translate("正在准备删除…"),
         Some(p) => {
-            let status = if p.phase == arcnix_core::deletion::Phase::Scanning {
+            let status = if p.phase == arcnix_core::files::deletion::Phase::Scanning {
                 i18n::translate(&format!("正在扫描：已发现 {} 项", p.scanned))
             } else {
                 i18n::translate(&format!("正在删除：{} / {} 项", p.removed, p.total))
@@ -311,10 +315,10 @@ pub(crate) fn begin_delete(ui: &Ui, remote: bool) {
     let targets = ui.state.with(|s| targets(s, remote));
     ui.open_dialog(Dialog::DeleteFiles { remote, targets });
 }
-pub(crate) fn targets(s: &State, remote: bool) -> Vec<arcnix_core::deletion::Target> {
+pub(crate) fn targets(s: &State, remote: bool) -> Vec<arcnix_core::files::deletion::Target> {
     let files = file_browser::entries(s, remote);
     file_browser::selected_roots(&files, selection(s, remote), remote)
-        .map(arcnix_core::deletion::Target::from)
+        .map(arcnix_core::files::deletion::Target::from)
         .collect()
 }
 pub(crate) fn confirm_delete(ui: &Ui, sudo: Option<zeroize::Zeroizing<String>>) {

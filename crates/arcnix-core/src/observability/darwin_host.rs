@@ -5,9 +5,9 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use super::{disks, network, processes};
-use crate::host::checked_host_command as checked_command;
+use crate::connection::host::checked_host_command as checked_command;
+use crate::connection::remote::RemoteSession;
 use crate::observability::resource_ports::{ObservedPort, ObservedPorts};
-use crate::remote::RemoteSession;
 
 pub(crate) const DISKS: &str = r#"set -eu
 export LC_ALL=C

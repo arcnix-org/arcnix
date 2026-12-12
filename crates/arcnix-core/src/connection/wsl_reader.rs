@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::text_files::TextSnapshot;
+use crate::files::text_files::TextSnapshot;
 
 pub(super) struct Reader {
     child: Child,

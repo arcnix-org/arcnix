@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 
-use crate::host::HostOs;
-use crate::remote::{CommandStream, RemoteSession};
+use crate::connection::host::HostOs;
+use crate::connection::remote::{CommandStream, RemoteSession};
 
 /// Bytes read from the end of each history file.
 pub const TAIL_BYTES: usize = 256 * 1024;
@@ -192,7 +192,7 @@ pub fn read_remote(remote: &RemoteSession, cancel: &AtomicBool) -> Result<Vec<St
     // each is a marker line with its name and whether it was read whole,
     // then its tail. The marker carries a random part, so a history line
     // can't fake one.
-    let marker = marker(&crate::new_id());
+    let marker = marker(&crate::config::model::new_id());
     let mut stdout = Vec::new();
     let limit = FILES.len() * (TAIL_BYTES + 4096);
     let output = remote.exec_stream_checked(
@@ -471,7 +471,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_remote_script_prints_files_newest_first_under_sh() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("arcnix-history-sh-{}", crate::new_id()));
+        let home = std::env::temp_dir().join(format!(
+            "arcnix-history-sh-{}",
+            crate::config::model::new_id()
+        ));
         std::fs::create_dir_all(home.join(".local/share/fish"))?;
         let result = (|| -> Result<()> {
             std::fs::write(home.join(".bash_history"), "old bash\n")?;
@@ -510,7 +513,8 @@ mod tests {
 
     #[test]
     fn local_history_reads_only_the_tail_of_large_files() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("arcnix-history-{}", crate::new_id()));
+        let home =
+            std::env::temp_dir().join(format!("arcnix-history-{}", crate::config::model::new_id()));
         std::fs::create_dir_all(&home)?;
         let result = (|| -> Result<()> {
             let mut big = "x".repeat(TAIL_BYTES);

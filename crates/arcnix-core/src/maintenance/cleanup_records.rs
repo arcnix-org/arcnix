@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{operations, remote_tasks};
 use crate::maintenance::{audit_storage, record_cleanup, record_maintenance as storage};
-use crate::{operations, remote_tasks};
 
 #[derive(Clone)]
 pub enum Query {
@@ -19,7 +19,7 @@ pub fn execution(
     is_root: bool,
     sudo_available: bool,
     password: bool,
-) -> Result<crate::packages::Execution> {
+) -> Result<crate::software::packages::Execution> {
     let (action, argument) = match query {
         Query::List(offset) => {
             ensure!(

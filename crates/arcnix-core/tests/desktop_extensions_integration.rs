@@ -7,9 +7,10 @@ fn native_desktop_storage_bootstrap_and_persistent_terminal() -> anyhow::Result<
     use std::process::{Command, Stdio};
 
     use anyhow::{Result, ensure};
-    use arcnix_core::packages::PackageManager as M;
-    use arcnix_core::remote_tasks::quote as q;
-    use arcnix_core::{compose_apps, software_install, startup_services};
+    use arcnix_core::automation::remote_tasks::quote as q;
+    use arcnix_core::automation::startup_services;
+    use arcnix_core::software::packages::PackageManager as M;
+    use arcnix_core::software::{compose_apps, software_install};
     let distro = std::env::var("ARCNIX_TEST_SHELL_DISTRIBUTION")?;
     let run = |script: &str| -> Result<String> {
         let mut child = Command::new("wsl.exe")
@@ -44,7 +45,10 @@ fn native_desktop_storage_bootstrap_and_persistent_terminal() -> anyhow::Result<
             }),
         "Actual disks or filesystems were not returned"
     );
-    let root = format!("/tmp/arcnix-desktop-ext-{}", arcnix_core::new_id());
+    let root = format!(
+        "/tmp/arcnix-desktop-ext-{}",
+        arcnix_core::config::model::new_id()
+    );
     ensure!(
         root.starts_with("/tmp/arcnix-desktop-ext-"),
         "Invalid test root"
@@ -78,7 +82,7 @@ fn native_desktop_storage_bootstrap_and_persistent_terminal() -> anyhow::Result<
         "latest/stable",
         false,
     )?;
-    let session = arcnix_core::new_id();
+    let session = arcnix_core::config::model::new_id();
     let startup = startup_services::Definition {
         name: "native-worker".into(),
         user: "root".into(),
@@ -86,7 +90,7 @@ fn native_desktop_storage_bootstrap_and_persistent_terminal() -> anyhow::Result<
         continuous: false,
     }
     .template()?;
-    let request = serde_json::json!({"compose_install":definition.install()?.snippet.command,"compose_apply":compose_apps::action(&project,compose_apps::Action::Apply)?.snippet.command,"compose_remove":compose_apps::action(&project,compose_apps::Action::Remove)?.snippet.command,"startup":startup.snippet.command,"native":native,"snap":snap.snippet.command,"resume":arcnix_core::terminal::resume_command(&session,None)?,"session":format!("terminal-{session}")});
+    let request = serde_json::json!({"compose_install":definition.install()?.snippet.command,"compose_apply":compose_apps::action(&project,compose_apps::Action::Apply)?.snippet.command,"compose_remove":compose_apps::action(&project,compose_apps::Action::Remove)?.snippet.command,"startup":startup.snippet.command,"native":native,"snap":snap.snippet.command,"resume":arcnix_core::connection::terminal::resume_command(&session,None)?,"session":format!("terminal-{session}")});
     run(&format!(
         "umask 077\nmkdir -- {}\nprintf '%s' {} > {}/request.json\nprintf '%s' {} > {}/runner.py",
         q(&root),

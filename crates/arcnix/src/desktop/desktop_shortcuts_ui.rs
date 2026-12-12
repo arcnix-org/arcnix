@@ -1,4 +1,4 @@
-use arcnix_core::desktop_shortcuts::{
+use arcnix_core::desktop::desktop_shortcuts::{
     Action as Shortcut, GROUPS, Keymap, Preset, Profile, Scheme, Scope as ShortcutScope,
 };
 use serde::Deserialize;

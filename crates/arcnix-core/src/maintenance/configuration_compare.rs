@@ -23,7 +23,7 @@ impl Plan {
         root: bool,
         sudo: bool,
         password: bool,
-    ) -> Result<crate::packages::Execution> {
+    ) -> Result<crate::software::packages::Execution> {
         ensure!(
             self.version == 1,
             "Invalid configuration comparison request"
@@ -31,13 +31,13 @@ impl Plan {
         path_valid(&self.path)?;
         let script = format!(
             "# arcnix:configuration-compare:read\ncd /\nexec timeout --kill-after=2 15 python3 -I -c {} {}",
-            crate::remote_tasks::quote(
+            crate::automation::remote_tasks::quote(
                 &include_str!("configuration_compare.py").replace("\r\n", "\n")
             ),
-            crate::remote_tasks::quote(&STANDARD.encode(serde_json::to_vec(self)?))
+            crate::automation::remote_tasks::quote(&STANDARD.encode(serde_json::to_vec(self)?))
         );
-        crate::operations::shell_execution(
-            &crate::operations::Plan {
+        crate::automation::operations::shell_execution(
+            &crate::automation::operations::Plan {
                 label: "Read configuration snapshot".into(),
                 script,
                 administrator,

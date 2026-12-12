@@ -7,9 +7,9 @@ fn native_exports_restore_data_and_failures_never_create_snapshots() -> anyhow::
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    use arcnix_core::automation::{operations, remote_tasks as jobs};
     use arcnix_core::maintenance::backups::{Action, Job, Policy, parse_snapshots};
     use arcnix_core::maintenance::database_backups::{Connection, Database, Engine, Restore};
-    use arcnix_core::{operations, remote_tasks as jobs};
     let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(std::env::var(
         "ARCNIX_TEST_DATABASE_FIXTURE",
     )?)?)?;
@@ -67,7 +67,7 @@ fn native_exports_restore_data_and_failures_never_create_snapshots() -> anyhow::
         ..Default::default()
     };
     let execute_hosted = |job: &Job| -> anyhow::Result<()> {
-        let id = arcnix_core::new_id();
+        let id = arcnix_core::config::model::new_id();
         let dir = format!("{root}/job-{id}");
         run(&jobs::initialize_command(&dir)?)?;
         let command = job.command("one")?;
@@ -200,7 +200,7 @@ fn native_exports_restore_data_and_failures_never_create_snapshots() -> anyhow::
         auth_file: format!("{root}/mysql.cnf"),
     };
     let my_policy = Policy {
-        id: arcnix_core::new_id(),
+        id: arcnix_core::config::model::new_id(),
         name: "MySQL export".into(),
         database: Some(Database {
             engine: Engine::MySql,

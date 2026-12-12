@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result};
-use arcnix_core::private_keys::{KeyProtection, key_protection};
-use arcnix_core::remote::{HostKeyChanged, PendingConnection, RemoteSession};
-use arcnix_core::{AuthMethod, ServerProfile, new_id};
+use arcnix_core::config::model::{AuthMethod, ServerProfile, new_id};
+use arcnix_core::connection::private_keys::{KeyProtection, key_protection};
+use arcnix_core::connection::remote::{HostKeyChanged, PendingConnection, RemoteSession};
 
 fn fixture_profile(key: &str) -> Result<(ServerProfile, serde_json::Value)> {
     let fixture: serde_json::Value = serde_json::from_slice(&fs::read(

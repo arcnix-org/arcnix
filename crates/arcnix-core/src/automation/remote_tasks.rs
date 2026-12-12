@@ -1,7 +1,7 @@
 //! Server-owned jobs. systemd owns the process; status and logs survive the UI.
 use anyhow::{Result, ensure};
 
-use crate::remote::RemoteSession;
+use crate::connection::remote::RemoteSession;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -95,7 +95,7 @@ pub fn launch_with_access(
     } else {
         (String::new(), format!("/bin/sh -c {}", quote(command)))
     };
-    let suffix = crate::task_result::shell_suffix(id, directory);
+    let suffix = crate::automation::task_result::shell_suffix(id, directory);
     let runner = format!(
         "umask 022\narcnix_invocation=${{INVOCATION_ID-}}\ncase \"$arcnix_invocation\" in *[!0-9a-f]*|'') exit 125;; esac\ntest \"${{#arcnix_invocation}}\" = 32 || exit 125\n{payload}{suffix}"
     );
@@ -137,15 +137,15 @@ pub fn initialize_command(directory: &str) -> Result<String> {
 pub struct Observation {
     pub id: String,
     pub output: String,
-    before: crate::task_records::ServiceState,
-    service: crate::task_records::ServiceState,
+    before: crate::automation::task_records::ServiceState,
+    service: crate::automation::task_records::ServiceState,
     before_invocation: String,
     invocation: String,
     saved_exit: Option<i32>,
-    result_issue: Option<crate::task_result::Issue>,
+    result_issue: Option<crate::automation::task_result::Issue>,
 }
 impl Observation {
-    pub(super) fn from_native(detail: crate::task_records::Detail) -> Self {
+    pub(super) fn from_native(detail: crate::automation::task_records::Detail) -> Self {
         let record = detail.record;
         Self {
             id: record.id,
@@ -161,8 +161,8 @@ impl Observation {
     pub fn state_changed(&self) -> bool {
         self.before != self.service || self.before_invocation != self.invocation
     }
-    pub fn status(&self) -> crate::tasks::Status {
-        use crate::tasks::Status;
+    pub fn status(&self) -> crate::automation::tasks::Status {
+        use crate::automation::tasks::Status;
         let observed = self.service.status(self.saved_exit);
         if matches!(observed, Status::Running | Status::Stopping) {
             return observed;
@@ -176,7 +176,7 @@ impl Observation {
     pub fn confirmed_exit(&self) -> Option<i32> {
         matches!(
             self.status(),
-            crate::tasks::Status::Succeeded | crate::tasks::Status::Failed
+            crate::automation::tasks::Status::Succeeded | crate::automation::tasks::Status::Failed
         )
         .then_some(self.saved_exit)
         .flatten()
@@ -185,11 +185,12 @@ impl Observation {
         self.state_changed()
             || matches!(
                 self.status(),
-                crate::tasks::Status::Running | crate::tasks::Status::Stopping
+                crate::automation::tasks::Status::Running
+                    | crate::automation::tasks::Status::Stopping
             )
     }
     pub fn reason(&self) -> &'static str {
-        if self.status() != crate::tasks::Status::Unknown {
+        if self.status() != crate::automation::tasks::Status::Unknown {
             return "";
         }
         if self.state_changed() {
@@ -197,8 +198,8 @@ impl Observation {
         }
         if !matches!(
             self.service,
-            crate::task_records::ServiceState::Unavailable
-                | crate::task_records::ServiceState::Unknown
+            crate::automation::task_records::ServiceState::Unavailable
+                | crate::automation::task_records::ServiceState::Unknown
         ) && let Some(issue) = self.result_issue
         {
             return issue.reason();
@@ -245,7 +246,7 @@ pub fn query_command(id: &str, directory: &str) -> Result<String> {
     ))
 }
 pub fn parse_observation(text: &str) -> Result<Observation> {
-    use crate::task_records::ServiceState;
+    use crate::automation::task_records::ServiceState;
     ensure!(text.len() <= 64 * 1024, "Server task query is too large");
     let (header, output) = text
         .split_once("\nARCNIX_TASK_OUTPUT\n")
@@ -268,7 +269,7 @@ pub fn parse_observation(text: &str) -> Result<Observation> {
             "Invalid server task invocation identity"
         );
     }
-    let evidence = crate::task_result::parse(
+    let evidence = crate::automation::task_result::parse(
         fields[6],
         fields[1],
         if service == ServiceState::Missing {
@@ -293,7 +294,8 @@ pub fn parse_observation(text: &str) -> Result<Observation> {
 pub fn parse_query(text: &str) -> Result<(Option<i32>, String)> {
     let observation = parse_observation(text)?;
     ensure!(
-        observation.should_poll() || observation.status() != crate::tasks::Status::Unknown,
+        observation.should_poll()
+            || observation.status() != crate::automation::tasks::Status::Unknown,
         "{}",
         observation.reason()
     );
@@ -306,7 +308,7 @@ mod observation_tests {
     use base64::engine::general_purpose::STANDARD;
 
     use super::*;
-    use crate::tasks::Status;
+    use crate::automation::tasks::Status;
 
     fn frame(before: &str, after: &str, result: Option<&[u8]>) -> String {
         let result = result
@@ -338,7 +340,8 @@ mod observation_tests {
                 });
                 let value =
                     parse_observation(&frame(state, state, bytes.as_deref().map(str::as_bytes)))?;
-                let expected = crate::task_records::ServiceState::parse(state)?.status(code);
+                let expected =
+                    crate::automation::task_records::ServiceState::parse(state)?.status(code);
                 assert_eq!(value.status(), expected);
                 assert_eq!(value.output, "原始日志\nARCNIX_TASK_OUTPUT\n");
                 assert_eq!(
@@ -438,7 +441,7 @@ mod observation_tests {
             valid.replace("MAo=", "!!!!"),
             valid.replace(
                 "MAo=",
-                &STANDARD.encode("x".repeat(crate::task_result::LIMIT + 1)),
+                &STANDARD.encode("x".repeat(crate::automation::task_result::LIMIT + 1)),
             ),
             valid.replace("\nARCNIX_TASK_OUTPUT\n", "\n"),
             format!("{valid}{}", "x".repeat(64 * 1024)),

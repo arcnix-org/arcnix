@@ -1,7 +1,7 @@
 //! Offline Office imports and the local desktop reader.
 use std::result::Result;
 
-use arcnix_core::file_associations::{FileApp, extension, filename};
+use arcnix_core::files::file_associations::{FileApp, extension, filename};
 
 use crate::i18n::desktop as i18n;
 use crate::*;
@@ -104,7 +104,12 @@ fn load(ui: &Ui, path: &str, replace: Option<office_cache::Record>) {
     }
     let existing = ui.state.with(|s| s.office.find(path));
     if let Some((window, id)) = existing {
-        document_tabs::select(ui, arcnix_core::server_apps::DesktopApp::Office, window, id);
+        document_tabs::select(
+            ui,
+            arcnix_core::desktop::server_apps::DesktopApp::Office,
+            window,
+            id,
+        );
         if replace.is_none()
             && ui.state.with(|s| {
                 let doc = s.office.current();
@@ -413,7 +418,12 @@ pub(crate) fn can_close_tab(ui: &Ui, id: u64) -> bool {
             .is_some_and(|doc| doc.dirty || doc.is_saving())
     });
     if blocked && let Some(window) = ui.state.with(|s| s.office.groups.owner(id)) {
-        document_tabs::select(ui, arcnix_core::server_apps::DesktopApp::Office, window, id);
+        document_tabs::select(
+            ui,
+            arcnix_core::desktop::server_apps::DesktopApp::Office,
+            window,
+            id,
+        );
         ui.state.revise(|s| {
             s.office.current_mut().error =
                 "Finish editing or return to reading before leaving this document.".into()

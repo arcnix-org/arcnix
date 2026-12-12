@@ -5,8 +5,8 @@ use serde_json::Value;
 use super::system_logs::{
     JournalPeriod, LogCapabilities, LogEntry, LogQuery, LogSnapshot, LogSource, validate_query,
 };
-use crate::host::{checked_host_command as checked_command, powershell_json as json};
-use crate::remote::RemoteSession;
+use crate::connection::host::{checked_host_command as checked_command, powershell_json as json};
+use crate::connection::remote::RemoteSession;
 
 pub(super) fn discover_darwin(remote: &RemoteSession) -> Result<LogCapabilities> {
     checked_command(remote, "test -x /usr/bin/log", "Unified log")?;

@@ -1,7 +1,9 @@
 //! Local script-only bundles with separate editing, review and commit steps.
 use std::collections::BTreeSet;
 
-use arcnix_core::script_bundles::{self as bundles, Bundle, Collision, ImportPlan, Script};
+use arcnix_core::automation::script_bundles::{
+    self as bundles, Bundle, Collision, ImportPlan, Script,
+};
 
 use crate::*;
 
@@ -101,7 +103,7 @@ impl Ui {
             )?;
             let mut config = s.config.clone();
             config.snippets = plan.apply(&config.snippets)?;
-            arcnix_core::script_parameters::reconcile(&mut config);
+            arcnix_core::automation::script_parameters::reconcile(&mut config);
             ConfigStore::check(&config)?;
             Ok(plan)
         });
@@ -121,7 +123,7 @@ impl Ui {
                 .with(|s| (s.config.clone(), s.scripts.exchange.import.clone()));
             let plan = plan.ok_or_else(|| anyhow::anyhow!("Review script changes first"))?;
             config.snippets = plan.apply(&config.snippets)?;
-            arcnix_core::script_parameters::reconcile(&mut config);
+            arcnix_core::automation::script_parameters::reconcile(&mut config);
             self.persist_config(&config)?;
             Ok((config, plan.changes.len()))
         })();
@@ -237,7 +239,8 @@ pub(crate) fn toolbar(ui: Ui) -> impl Widget {
     ))
 }
 fn script_text(script: &Script) -> String {
-    let parameters = arcnix_core::scripts::parameters(&script.command).unwrap_or_default();
+    let parameters =
+        arcnix_core::automation::scripts::parameters(&script.command).unwrap_or_default();
     let definitions = if script.parameters.is_empty() {
         String::new()
     } else {
@@ -496,7 +499,10 @@ fn share_editor(ui: Ui, id: String) -> impl Widget {
     ))
 }
 
-pub(crate) fn parameter_draft(s: &State, id: &str) -> Option<arcnix_core::operations::Snippet> {
+pub(crate) fn parameter_draft(
+    s: &State,
+    id: &str,
+) -> Option<arcnix_core::automation::operations::Snippet> {
     let v = &s
         .scripts
         .exchange
@@ -504,7 +510,7 @@ pub(crate) fn parameter_draft(s: &State, id: &str) -> Option<arcnix_core::operat
         .iter()
         .find(|d| d.id == id)?
         .script;
-    Some(arcnix_core::operations::Snippet {
+    Some(arcnix_core::automation::operations::Snippet {
         id: id.into(),
         name: v.name.clone(),
         description: v.description.clone(),
@@ -516,7 +522,7 @@ pub(crate) fn parameter_draft(s: &State, id: &str) -> Option<arcnix_core::operat
 pub(crate) fn change_parameters(
     s: &mut State,
     id: &str,
-    f: impl FnOnce(&mut Vec<arcnix_core::script_parameters::Parameter>),
+    f: impl FnOnce(&mut Vec<arcnix_core::automation::script_parameters::Parameter>),
 ) {
     if let Some(d) = s.scripts.exchange.drafts.iter_mut().find(|d| d.id == id) {
         f(&mut d.script.parameters);

@@ -104,7 +104,10 @@ pub(crate) fn restore(ui: &Ui) -> Result<()> {
             .iter()
             .filter_map(|p| {
                 let key = s.config.trusted_fingerprint(&p.host, p.port)?;
-                Some((p.id.clone(), arcnix_core::browser::profile_key(p, key)))
+                Some((
+                    p.id.clone(),
+                    arcnix_core::desktop::browser::profile_key(p, key),
+                ))
             })
             .collect::<Vec<_>>()
     });

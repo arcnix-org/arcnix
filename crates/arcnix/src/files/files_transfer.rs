@@ -346,7 +346,7 @@ fn queue_relay(
             total_bytes: 0,
             transferred_bytes: 0,
             status: TransferStatus::Queued,
-            relay: Some(arcnix_core::transfer::RelaySource {
+            relay: Some(arcnix_core::files::transfer::RelaySource {
                 server_id: source.to_owned(),
                 path: path.clone(),
             }),
@@ -580,7 +580,7 @@ mod relay_tests {
         assert!(job.local_path.as_os_str().is_empty());
         assert_eq!(
             job.relay,
-            Some(arcnix_core::transfer::RelaySource {
+            Some(arcnix_core::files::transfer::RelaySource {
                 server_id: "a".into(),
                 path: "/srv/site".into(),
             })

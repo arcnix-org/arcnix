@@ -3,9 +3,9 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::operations::Snippet;
-use crate::remote_tasks::quote;
-use crate::scripts::Template;
+use crate::automation::operations::Snippet;
+use crate::automation::remote_tasks::quote;
+use crate::automation::scripts::Template;
 pub const SCRIPT_ID: &str = "builtin:configuration:v1";
 pub const ROOT: &str = "/var/lib/arcnix/configurations";
 pub const LIMIT: usize = 128 * 1024;
@@ -124,7 +124,7 @@ impl Spec {
         );
         match self.kind {
             Kind::Nginx | Kind::Caddy => {
-                crate::operations::validate_unit(&self.service)?;
+                crate::automation::operations::validate_unit(&self.service)?;
                 // Without an address, the health check is that the service
                 // is still running after the reload.
                 if self.health_url.is_empty() {
@@ -187,8 +187,8 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 pub fn runner() -> String {
-    let validator =
-        serde_json::to_string(&crate::caddy::host_validator()).expect("serialize validator source");
+    let validator = serde_json::to_string(&crate::software::caddy::host_validator())
+        .expect("serialize validator source");
     include_str!("config_publish.py")
         .replace("\r\n", "\n")
         .replace(
@@ -248,7 +248,7 @@ impl Job {
             record.restore_from.is_none(),
             "Choose an original publication record"
         );
-        crate::remote_tasks::validate_id(id)?;
+        crate::automation::remote_tasks::validate_id(id)?;
         record.spec.validate()?;
         Ok(Self {
             record: Record {
@@ -269,7 +269,7 @@ impl Job {
         Ok(bytes)
     }
     pub fn staging(home: &str, id: &str) -> Result<String> {
-        crate::remote_tasks::validate_id(id)?;
+        crate::automation::remote_tasks::validate_id(id)?;
         ensure!(
             home.starts_with('/') && !home.chars().any(char::is_control),
             "Invalid server home directory"
@@ -383,7 +383,7 @@ impl Job {
         )
     }
     pub fn preview_command(&self, staging: &str, id: &str) -> Result<String> {
-        crate::remote_tasks::validate_id(id)?;
+        crate::automation::remote_tasks::validate_id(id)?;
         let code = runner();
         let bootstrap = format!(
             "import hashlib,pathlib,sys; assert sys.version_info>=(3,8); p=pathlib.Path({}); b=p.open('rb').read(65537); assert hashlib.sha256(b).hexdigest()=={}; sys.argv=[str(p),'preview',{}, {}, {}]; exec(compile(b,str(p),'exec'),{{'__name__':'__main__','__file__':str(p),'_RUNNER_BYTES':b}})",
@@ -399,7 +399,7 @@ impl Job {
         ))
     }
     pub fn execute_command(&self, id: &str) -> Result<String> {
-        crate::remote_tasks::validate_id(id)?;
+        crate::automation::remote_tasks::validate_id(id)?;
         Ok(format!(
             "# arcnix:configurations:execute\nexec python3 -I {} execute {} - {}",
             quote(&format!("{ROOT}/{id}/runner.py")),

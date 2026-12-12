@@ -1,12 +1,12 @@
 //! Session-only file manifests and progress beneath a transfer queue item.
-use arcnix_core::transfer::{FileProgress, FileStatus, TransferPlan};
+use arcnix_core::files::transfer::{FileProgress, FileStatus, TransferPlan};
 
 use crate::*;
 
 #[derive(Clone, Default)]
 pub(crate) struct Details {
     pub batch: Option<String>,
-    pub summary: Option<arcnix_core::transfer::TransferSummary>,
+    pub summary: Option<arcnix_core::files::transfer::TransferSummary>,
     pub retries: u32,
     pub expanded: bool,
     pub is_directory: bool,

@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::installers::{Definition, Existing, Policy};
-use crate::remote_tasks::quote;
+use crate::automation::remote_tasks::quote;
+use crate::software::installers::{Definition, Existing, Policy};
 
 pub(crate) const STATUS: &str = include_str!("installation_status.sh");
 pub(crate) const GUARD: &str = include_str!("installation_guard.sh");
@@ -89,7 +89,7 @@ impl Transaction {
         );
         let mut seen = BTreeSet::new();
         for a in &self.actions {
-            crate::packages::validate_package(&a.package)?;
+            crate::software::packages::validate_package(&a.package)?;
             ensure!(
                 !a.package.contains(':')
                     && version(&a.version)
@@ -160,7 +160,7 @@ impl Transaction {
             let (name, rest) = rest
                 .split_once(' ')
                 .ok_or_else(|| anyhow::anyhow!("Incomplete APT action"))?;
-            crate::packages::validate_package(name)?;
+            crate::software::packages::validate_package(name)?;
             let rest = rest.trim_start();
             let (previous, rest) = if let Some(rest) = rest.strip_prefix('[') {
                 let (old, rest) = rest
@@ -231,16 +231,16 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn command(
         definition: &Definition,
-        environment: &crate::packages::SystemEnvironment,
+        environment: &crate::software::packages::SystemEnvironment,
     ) -> Result<String> {
         definition.validate()?;
-        crate::installers::applicability(environment)?;
+        crate::software::installers::applicability(environment)?;
         ensure!(
             definition.version == 2,
             "A new reviewed installation plan is required"
         );
-        let before = crate::installers::before_command(definition)?;
-        let apt = crate::installers::apt_command(definition, environment)?
+        let before = crate::software::installers::before_command(definition)?;
+        let apt = crate::software::installers::apt_command(definition, environment)?
             .replace("apt-get -y ", "apt-get --simulate ");
         Ok(format!(
             "# arcnix:installers:transaction\n{}",
@@ -266,7 +266,7 @@ impl Snapshot {
             .split_once("ARCNIX_APT_SIMULATION_V1\n")
             .ok_or_else(|| anyhow::anyhow!("Incomplete APT simulation"))?;
         let transaction = Transaction::parse(definition, status, simulation)?;
-        let before = crate::installers::parse_before(definition, before)?;
+        let before = crate::software::installers::parse_before(definition, before)?;
         for package in before.iter().filter(|p| !p.installed()) {
             let planned = transaction.actions.iter().any(|a| {
                 let appropriate = a.operation == Operation::Install

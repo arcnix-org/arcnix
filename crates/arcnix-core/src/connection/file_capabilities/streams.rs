@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
 
-use crate::local_desktop::{ReadSeek, Target};
-use crate::remote::{AdminTextRetry, RemoteSession};
-use crate::text_files::{TextRange, TextSnapshot};
+use crate::connection::local_desktop::{ReadSeek, Target};
+use crate::connection::remote::{AdminTextRetry, RemoteEditor, RemoteSession};
+use crate::files::text_files::{TextRange, TextSnapshot};
 
 pub trait SeekableFileReader {
     /// Size and bytes refer to the same open handle throughout playback.
@@ -88,7 +88,7 @@ impl TextPageReader for Target {
     }
 }
 
-impl TextPageReader for RemoteSession {
+impl TextPageReader for RemoteEditor<'_> {
     fn read_page(
         &mut self,
         page: TextPage<'_>,
@@ -112,7 +112,8 @@ impl TextPageReader for RemoteSession {
         if let Some(handle) = page.reviewed_handle {
             self.poll_admin_page(handle, page.path, page.snapshot, stamp)
         } else {
-            self.poll_text_tail(page.path, page.snapshot, stamp)
+            self.remote()
+                .poll_text_tail(page.path, page.snapshot, stamp)
         }
     }
 
@@ -129,7 +130,7 @@ impl TextPageReader for RemoteSession {
     }
 }
 
-impl ReviewedPageOpener for RemoteSession {
+impl ReviewedPageOpener for RemoteEditor<'_> {
     fn attach_reviewed_page(
         &mut self,
         page: TextPage<'_>,

@@ -2,9 +2,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::automation::remote_tasks::validate_id;
 use crate::maintenance::record_maintenance::Account;
 use crate::maintenance::{cleanup_records as records, configurations, record_cleanup};
-use crate::remote_tasks::validate_id;
 pub const ROOT: &str = "/var/lib/arcnix/record-recoveries";
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -114,16 +114,17 @@ impl Plan {
         Ok(review)
     }
     pub fn staging(account: &Account, id: &str) -> Result<String> {
-        crate::private_program::Purpose::Recovery.staging(account, id)
+        crate::connection::private_program::Purpose::Recovery.staging(account, id)
     }
     pub fn stage_input(&self) -> Result<Vec<u8>> {
-        crate::private_program::Purpose::Recovery.stage_input(&source(), &self.request()?)
+        crate::connection::private_program::Purpose::Recovery
+            .stage_input(&source(), &self.request()?)
     }
     pub fn stage_command(&self, account: &Account, id: &str) -> Result<String> {
-        crate::private_program::Purpose::Recovery.stage_command(account, id)
+        crate::connection::private_program::Purpose::Recovery.stage_command(account, id)
     }
     pub fn discard_staging_command(&self, account: &Account, id: &str) -> Result<String> {
-        crate::private_program::Purpose::Recovery.discard(account, id)
+        crate::connection::private_program::Purpose::Recovery.discard(account, id)
     }
     pub fn prepare_execution(
         &self,
@@ -132,8 +133,8 @@ impl Plan {
         is_root: bool,
         sudo_available: bool,
         password: bool,
-    ) -> Result<crate::packages::Execution> {
-        crate::private_program::Purpose::Recovery.prepare(
+    ) -> Result<crate::software::packages::Execution> {
+        crate::connection::private_program::Purpose::Recovery.prepare(
             account,
             id,
             &source(),
@@ -196,7 +197,7 @@ pub struct Job {
     pub targets: Vec<TargetPlan>,
 }
 impl Job {
-    pub fn template(&self) -> Result<crate::scripts::Template> {
+    pub fn template(&self) -> Result<crate::automation::scripts::Template> {
         ensure!(
             !self.targets.is_empty() && self.targets.len() <= 32,
             "Choose 1 to 32 inspected residual quarantines"
@@ -213,7 +214,7 @@ impl Job {
             digest.extend_from_slice(&target.plan.request()?);
             digest.extend_from_slice(target.id.as_bytes());
         }
-        let mut template=crate::scripts::Template::custom(crate::operations::Snippet{ parameters: vec![], id:"builtin:record-recovery".into(),name:if action==Action::Export{"Export residual files"}else{"Release exported residual copies"}.into(),description:"Server-owned residual recovery with a separate export and verified release.".into(),command:"Reauthenticate, inspect every residual file plan, then submit. Export preserves the quarantine. Release requires a completed copy and verifies its checksums before removing any source files.".into(),administrator:true});
+        let mut template=crate::automation::scripts::Template::custom(crate::automation::operations::Snippet{ parameters: vec![], id:"builtin:record-recovery".into(),name:if action==Action::Export{"Export residual files"}else{"Release exported residual copies"}.into(),description:"Server-owned residual recovery with a separate export and verified release.".into(),command:"Reauthenticate, inspect every residual file plan, then submit. Export preserves the quarantine. Release requires a completed copy and verifies its checksums before removing any source files.".into(),administrator:true});
         template.recovery = Some(self.clone());
         template.revision = configurations::hash(&digest)[..16].into();
         Ok(template)
@@ -221,7 +222,11 @@ impl Job {
     pub fn contains(&self, id: &str) -> bool {
         self.targets.iter().any(|t| t.id == id)
     }
-    pub fn target(&self, profile: &crate::ServerProfile, fingerprint: &str) -> Result<&Plan> {
+    pub fn target(
+        &self,
+        profile: &crate::config::model::ServerProfile,
+        fingerprint: &str,
+    ) -> Result<&Plan> {
         let target = self
             .targets
             .iter()
@@ -328,7 +333,7 @@ mod tests {
         let mut bad = valid;
         bad["destination"] = serde_json::json!("/etc");
         assert!(plan.parse_prepared(&bad.to_string(), "export-2").is_err());
-        let profile = crate::ServerProfile {
+        let profile = crate::config::model::ServerProfile {
             id: "server-a".into(),
             host: "localhost".into(),
             username: "another-admin".into(),

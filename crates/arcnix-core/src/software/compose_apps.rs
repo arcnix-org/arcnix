@@ -5,11 +5,11 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::automation::operations::Snippet;
+use crate::automation::remote_tasks::quote as q;
+use crate::automation::scripts::Template;
+use crate::connection::remote::RemoteSession;
 use crate::maintenance::configurations;
-use crate::operations::Snippet;
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote as q;
-use crate::scripts::Template;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,7 +82,7 @@ test ! -L "$arcnix_base"
 impl Definition {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "Unsupported Compose application version");
-        crate::startup_services::validate_name(&self.name)?;
+        crate::automation::startup_services::validate_name(&self.name)?;
         ensure!(
             !self.image.is_empty()
                 && self.image.len() <= 256
@@ -171,7 +171,7 @@ pub(crate) fn install_task(
     extra: &str,
     title: String,
 ) -> Result<Template> {
-    crate::startup_services::validate_name(name)?;
+    crate::automation::startup_services::validate_name(name)?;
     ensure!(
         matches!(manifest_file, "arcnix.json" | "arcnix-container.json"),
         "Invalid Compose manifest"
@@ -207,14 +207,14 @@ printf 'ARCNIX_COMPOSE_INSTALLED_V1\n'
 }
 type IpAddress = std::net::IpAddr;
 fn template(name: String, command: String) -> Result<Template> {
-    crate::operations::validate_command(&command)?;
+    crate::automation::operations::validate_command(&command)?;
     Ok(Template::custom(Snippet {parameters:vec![],id:"builtin:compose-application".into(),name,description:"Compose application in ~/.arcnix/apps; image pulls and deployment run on the server. Persistent volumes remain under Docker management.".into(),command,administrator:false}))
 }
 /// What a project was made from: an App Center template, or any image.
 #[derive(Clone, Debug)]
 pub enum Manifest {
     Template(Definition),
-    Container(crate::container_app::ContainerApp),
+    Container(crate::software::container_app::ContainerApp),
 }
 impl Manifest {
     pub fn name(&self) -> &str {
@@ -359,7 +359,7 @@ pub fn parse(text: &str) -> Result<Projects> {
                     if !fits || manifest.len() > 8192 {
                         continue;
                     }
-                    match crate::container_app::parse_manifest(&manifest) {
+                    match crate::software::container_app::parse_manifest(&manifest) {
                         Ok(Some(app)) if app.name == folder && !seen.contains(&app.name) => {
                             Manifest::Container(app)
                         }
@@ -394,7 +394,7 @@ pub fn parse(text: &str) -> Result<Projects> {
     Ok(result)
 }
 pub fn list(remote: &RemoteSession) -> Result<Projects> {
-    let out = crate::server_apps::execute(remote, &list_command(), 2 * 1024 * 1024)?;
+    let out = crate::desktop::server_apps::execute(remote, &list_command(), 2 * 1024 * 1024)?;
     ensure!(
         out.exit_code == 0,
         "Compose projects cannot be read: {}",
@@ -545,7 +545,7 @@ mod tests {
         assert!(install.contains(&STANDARD.encode(STARTER_CADDYFILE)));
         assert!(install.contains("chmod 644 \"$arcnix_dir/Caddyfile\""));
         // The starter file is a simple site the Caddy app's form can edit.
-        let starter = crate::caddy_config::structure(STARTER_CADDYFILE).unwrap();
+        let starter = crate::software::caddy_config::structure(STARTER_CADDYFILE).unwrap();
         assert!(starter.sites().next().unwrap().simple.is_some());
 
         let moved = caddy
@@ -600,7 +600,7 @@ mod tests {
         let b64 = |s: &str| STANDARD.encode(s);
         let template = serde_json::to_string(&Definition::default()).unwrap();
         let app = |name: &str| {
-            serde_json::to_string(&crate::container_app::ContainerApp {
+            serde_json::to_string(&crate::software::container_app::ContainerApp {
                 name: name.into(),
                 image: "redis:7".into(),
                 ..Default::default()

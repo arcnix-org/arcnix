@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use arcnix_core::file_capabilities::{
+use arcnix_core::config::model::{AuthMethod, ServerProfile, new_id};
+use arcnix_core::connection::file_capabilities::{
     DocumentDestinationWriter, DocumentReader, DocumentWriter, FileDeleter, FileRenamer,
     FileTransfers, FileTreeOperator, SeekableFileReader, TextPage, TextPageReader,
 };
-use arcnix_core::remote::{FileAction, PendingConnection, RemoteSession, TransferCancelled};
-use arcnix_core::{AuthMethod, ServerProfile, new_id};
+use arcnix_core::connection::remote::{
+    EditorSession, FileAction, PendingConnection, RemoteSession, TransferCancelled,
+};
 use sha2::{Digest, Sha256};
 
 fn profile() -> Result<ServerProfile> {
@@ -106,7 +108,7 @@ fn text_editor_preserves_format_permissions_and_refuses_changed_remote_content()
 #[ignore = "requires loopback SSH fixture"]
 fn text_editor_rejects_binary_and_connection_overrides_keep_ssh_operational() -> Result<()> {
     let mut profile = profile()?;
-    profile.connection = Some(arcnix_core::preferences::ConnectionSettings {
+    profile.connection = Some(arcnix_core::config::preferences::ConnectionSettings {
         timeout_seconds: 5,
         keepalive_seconds: 5,
     });
@@ -133,7 +135,7 @@ fn text_editor_rejects_binary_and_connection_overrides_keep_ssh_operational() ->
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn permissions_update_selected_entries_without_recursing_or_changing_content() -> Result<()> {
-    use arcnix_core::permissions::Target;
+    use arcnix_core::files::permissions::Target;
     let session = connect()?;
     let directory = format!("/permissions-{}", new_id());
     session.mkdir(&directory)?;
@@ -195,7 +197,7 @@ fn permissions_update_selected_entries_without_recursing_or_changing_content() -
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn permissions_report_denial_and_reject_traversal_before_writing() -> Result<()> {
-    use arcnix_core::permissions::Target;
+    use arcnix_core::files::permissions::Target;
     let session = connect()?;
     let directory = format!("/fixture-mode-denied-{}", new_id());
     session.mkdir(&directory)?;
@@ -237,7 +239,7 @@ fn permissions_report_denial_and_reject_traversal_before_writing() -> Result<()>
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn deletion_emits_scan_and_partial_progress_and_honors_cancel() -> Result<()> {
-    use arcnix_core::deletion::{Phase, Target};
+    use arcnix_core::files::deletion::{Phase, Target};
     let session = connect()?;
     let directory = format!("/delete-progress-{}", new_id());
     session.mkdir(&directory)?;
@@ -285,7 +287,7 @@ fn deletion_emits_scan_and_partial_progress_and_honors_cancel() -> Result<()> {
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn deletion_skips_dot_entries_and_preserves_sibling_directory() -> Result<()> {
-    use arcnix_core::deletion::Target;
+    use arcnix_core::files::deletion::Target;
     let session = connect()?;
     let directory = format!("/delete-dots-{}", new_id());
     let sibling = format!("{directory}-keep");
@@ -329,7 +331,7 @@ fn deletion_skips_dot_entries_and_preserves_sibling_directory() -> Result<()> {
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn deletion_recurses_deduplicates_and_rejects_stale_selection() -> Result<()> {
-    use arcnix_core::deletion::Target;
+    use arcnix_core::files::deletion::Target;
     let session = connect()?;
     let directory = format!("/delete-{}", new_id());
     session.mkdir(&directory)?;
@@ -374,7 +376,7 @@ fn deletion_recurses_deduplicates_and_rejects_stale_selection() -> Result<()> {
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn deletion_rejects_unsafe_paths_and_reports_permission_failure() -> Result<()> {
-    use arcnix_core::deletion::Target;
+    use arcnix_core::files::deletion::Target;
     let session = connect()?;
     for path in [
         "/",
@@ -442,7 +444,7 @@ fn non_utf8_names_allow_partial_browsing_but_require_complete_tree_listings() ->
     // A lossy decoder would give both fixture entries this same real file's name.
     let valid = format!("{path}/bad-�");
     session.create_file(&valid)?;
-    use arcnix_core::file_capabilities::DirectoryReader;
+    use arcnix_core::connection::file_capabilities::DirectoryReader;
     let listing = session.list_entries(&path)?;
     assert!(session.list_dir(&path).is_err());
     assert_eq!(listing.path, path);
@@ -537,9 +539,9 @@ fn roundtrip_unicode_listing_rename_and_no_overwrite() -> Result<()> {
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn file_capabilities_seek_page_and_cancel_without_replacing_the_destination() -> Result<()> {
-    use arcnix_core::text_files::{PAGE_BYTES, TextSnapshot};
+    use arcnix_core::files::text_files::{PAGE_BYTES, TextSnapshot};
 
-    let mut session = connect()?;
+    let session = connect()?;
     let path = format!("/pages-{}.txt", new_id());
     let mut bytes = vec![b'a'; PAGE_BYTES as usize - 1];
     bytes.extend_from_slice("\r\n下一行\r\n".as_bytes());
@@ -561,23 +563,50 @@ fn file_capabilities_seek_page_and_cancel_without_replacing_the_destination() ->
     assert_eq!(suffix, "下一行\r\n");
     drop(file);
 
-    let (initial, stamp) = session.sample_page_tail(page, None)?;
+    let mut editor = EditorSession::default();
+    let mut pages = editor.bind(&session);
+    let (initial, stamp) = pages.sample_page_tail(page, None)?;
     assert_eq!(initial, snapshot);
     assert_eq!(
-        session.sample_page_tail(page, Some(stamp))?,
+        pages.sample_page_tail(page, Some(stamp))?,
         (snapshot, stamp)
     );
-    let first = session.read_page(page, 0, Some(1), &|| Ok(()))?;
-    // Editor teardown releases the cached cursor without closing SSH.
-    session.close_editor();
-    session.keepalive()?;
-    let second = session.read_page(page, first.next, Some(1), &|| Ok(()))?;
+    let first = pages.read_page(page, 0, Some(1), &|| Ok(()))?;
+    // Check ownership directly. Some SFTP servers lock open files against rename.
+    assert_eq!(pages.open_reader_count(), 1);
+    pages.close_reviewed_page(Some(2));
+    pages.close_page_cursor(Some(2));
+    assert_eq!(pages.open_reader_count(), 1);
+    let second = pages.read_page(page, first.next, Some(1), &|| Ok(()))?;
     assert_eq!(second.text, "\n下一行\n");
     assert_eq!(second.next, snapshot.size);
-    session.close_page_cursor(Some(1));
+    assert_eq!(pages.open_reader_count(), 0);
+    for close_workbench in [false, true] {
+        let mut pages = editor.bind(&session);
+        pages.read_page(page, 0, Some(1), &|| Ok(()))?;
+        assert_eq!(pages.open_reader_count(), 1);
+        if close_workbench {
+            pages.close_editor();
+        } else {
+            pages.close_page_cursor(Some(1));
+        }
+        assert_eq!(pages.open_reader_count(), 0);
+        session.keepalive()?;
+        let reopened = pages.read_page(page, first.next, Some(1), &|| Ok(()))?;
+        assert_eq!(reopened.text, second.text);
+    }
+    let mut pages = editor.bind(&session);
+    pages.read_page(page, 0, Some(1), &|| Ok(()))?;
+    assert_eq!(pages.open_reader_count(), 1);
+    let reconnected = connect()?;
+    let mut pages = editor.bind(&reconnected);
+    assert_eq!(pages.open_reader_count(), 0);
+    let fresh = pages.read_page(page, first.next, Some(1), &|| Ok(()))?;
+    assert_eq!(fresh.text, second.text);
 
     assert!(
-        session
+        editor
+            .bind(&session)
             .read_page(page, 0, Some(1), &|| anyhow::bail!("Canceled"))
             .is_err()
     );
@@ -785,7 +814,7 @@ fn recursive_cancel_preserves_completed_files_without_partial_files() -> Result<
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn conflict_choices_overwrite_skip_and_cancel_both_directions() -> Result<()> {
-    use arcnix_core::transfer::ConflictAction;
+    use arcnix_core::files::transfer::ConflictAction;
     let remote = connect()?;
     let root = Temp::new()?;
     let source = root.join("source.txt");
@@ -867,7 +896,7 @@ fn conflict_choices_overwrite_skip_and_cancel_both_directions() -> Result<()> {
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn cancelled_overwrite_preserves_original_and_late_collision_prompts() -> Result<()> {
-    use arcnix_core::transfer::ConflictAction;
+    use arcnix_core::files::transfer::ConflictAction;
     let remote = connect()?;
     let root = Temp::new()?;
     let source = root.join("source");
@@ -927,7 +956,7 @@ fn cancelled_overwrite_preserves_original_and_late_collision_prompts() -> Result
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn recursive_merges_prompt_per_file_and_reject_type_conflicts() -> Result<()> {
-    use arcnix_core::transfer::ConflictAction;
+    use arcnix_core::files::transfer::ConflictAction;
     let remote = connect()?;
     let root = Temp::new()?;
     let source = root.join("tree");
@@ -989,7 +1018,7 @@ fn recursive_merges_prompt_per_file_and_reject_type_conflicts() -> Result<()> {
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn overwrite_fallback_quotes_paths_and_failure_preserves_destination() -> Result<()> {
-    use arcnix_core::transfer::ConflictAction;
+    use arcnix_core::files::transfer::ConflictAction;
     let remote = connect()?;
     let root = Temp::new()?;
     let cancel = AtomicBool::new(false);
@@ -1032,7 +1061,7 @@ fn overwrite_fallback_quotes_paths_and_failure_preserves_destination() -> Result
 #[test]
 #[ignore = "requires loopback SSH fixture with permission metadata"]
 fn overwrite_retains_remote_permissions_and_chmod_failure_preserves_original() -> Result<()> {
-    use arcnix_core::transfer::ConflictAction;
+    use arcnix_core::files::transfer::ConflictAction;
     let remote = connect()?;
     let root = Temp::new()?;
     let cancel = AtomicBool::new(false);
@@ -1103,7 +1132,7 @@ fn overwrite_retains_remote_permissions_and_chmod_failure_preserves_original() -
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn telemetry_separates_skipped_progress_from_payload_bytes_in_both_directions() -> Result<()> {
-    use arcnix_core::transfer::ConflictAction;
+    use arcnix_core::files::transfer::ConflictAction;
     let session = connect()?;
     let temp = Temp::new()?;
     let source = temp.join("source");
@@ -1172,8 +1201,8 @@ fn telemetry_separates_skipped_progress_from_payload_bytes_in_both_directions() 
 #[ignore = "requires loopback SSH fixture"]
 fn planned_transfers_dispatch_files_on_independent_sessions_and_keep_empty_directories()
 -> Result<()> {
-    use arcnix_core::TransferDirection;
-    use arcnix_core::transfer::ConflictAction;
+    use arcnix_core::config::model::TransferDirection;
+    use arcnix_core::files::transfer::ConflictAction;
     let session = connect()?;
     let temp = Temp::new()?;
     let source = temp.join("source");
@@ -1263,8 +1292,8 @@ fn planned_transfers_dispatch_files_on_independent_sessions_and_keep_empty_direc
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn planned_transfers_refuse_changed_sources_and_cancel_before_copy() -> Result<()> {
-    use arcnix_core::TransferDirection;
-    use arcnix_core::transfer::ConflictAction;
+    use arcnix_core::config::model::TransferDirection;
+    use arcnix_core::files::transfer::ConflictAction;
     let session = connect()?;
     let temp = Temp::new()?;
     let source = temp.join("source");
@@ -1331,8 +1360,8 @@ fn fixture_root() -> Result<PathBuf> {
 #[test]
 #[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
 fn trash_mount_read_failures_only_degrade_listing() -> Result<()> {
-    use arcnix_core::deletion::Target;
-    use arcnix_core::recycle::Operation;
+    use arcnix_core::files::deletion::Target;
+    use arcnix_core::files::recycle::Operation;
     let root = fixture_root()?;
     let session = connect()?;
     let table = root.join("proc/self/mountinfo");
@@ -1373,7 +1402,7 @@ fn trash_mount_read_failures_only_degrade_listing() -> Result<()> {
         fs::write(&marker, "disconnect")?;
         let error = session.recycle(&Operation::List, || Ok(())).unwrap_err();
         assert!(
-            arcnix_core::transport_error::is_connection_error(&error),
+            arcnix_core::connection::transport_error::is_connection_error(&error),
             "{error:#}"
         );
         Ok(())
@@ -1412,7 +1441,7 @@ fn pattern(size: usize, seed: usize) -> Vec<u8> {
 }
 
 struct Attempt {
-    result: Result<arcnix_core::transfer::TransferSummary>,
+    result: Result<arcnix_core::files::transfer::TransferSummary>,
     first_done: Option<u64>,
     sent: u64,
 }
@@ -1420,8 +1449,8 @@ struct Attempt {
 /// Copies one planned file, cancelling once `stop_at` bytes have been sent.
 fn attempt(
     session: &RemoteSession,
-    direction: arcnix_core::TransferDirection,
-    file: &arcnix_core::transfer::PlannedFile,
+    direction: arcnix_core::config::model::TransferDirection,
+    file: &arcnix_core::files::transfer::PlannedFile,
     stop_at: Option<u64>,
 ) -> Attempt {
     let cancel = AtomicBool::new(false);
@@ -1439,7 +1468,7 @@ fn attempt(
                 cancel.store(true, Ordering::Relaxed);
             }
         },
-        &mut |_| Ok(arcnix_core::transfer::ConflictAction::Overwrite),
+        &mut |_| Ok(arcnix_core::files::transfer::ConflictAction::Overwrite),
     );
     Attempt {
         result,
@@ -1451,7 +1480,7 @@ fn attempt(
 #[test]
 #[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
 fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
-    use arcnix_core::TransferDirection::Upload;
+    use arcnix_core::config::model::TransferDirection::Upload;
     const SIZE: usize = 12 * 1024 * 1024;
     const STOP: u64 = 5 * 1024 * 1024;
     let session = connect()?;
@@ -1570,7 +1599,7 @@ fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
                     .unwrap();
             }
         },
-        &mut |_| Ok(arcnix_core::transfer::ConflictAction::Overwrite),
+        &mut |_| Ok(arcnix_core::files::transfer::ConflictAction::Overwrite),
     );
     let error = failed.unwrap_err();
     assert!(!error.is::<TransferCancelled>(), "{error:#}");
@@ -1611,7 +1640,7 @@ fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
 #[test]
 #[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
 fn large_planned_downloads_resume_after_a_dropped_connection() -> Result<()> {
-    use arcnix_core::TransferDirection::Download;
+    use arcnix_core::config::model::TransferDirection::Download;
     const SIZE: usize = 12 * 1024 * 1024;
     let root = fixture_root()?;
     let temp = Temp::new()?;
@@ -1631,7 +1660,7 @@ fn large_planned_downloads_resume_after_a_dropped_connection() -> Result<()> {
     let dropped = attempt(&session, Download, &plan.files[0], None);
     let error = dropped.result.unwrap_err();
     assert!(
-        arcnix_core::transport_error::is_connection_error(&error),
+        arcnix_core::connection::transport_error::is_connection_error(&error),
         "{error:#}"
     );
     assert!(!marker.exists());
@@ -1791,7 +1820,7 @@ fn archives_are_created_and_extracted_on_the_server() -> Result<()> {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
         let error = result.unwrap_err();
         assert!(
-            arcnix_core::remote::file_permission_denied(&error),
+            arcnix_core::connection::remote::file_permission_denied(&error),
             "{error:#}"
         );
         // Reported by the helper itself, not through the SFTP fallback.
@@ -1894,7 +1923,7 @@ fn archives_are_created_and_extracted_on_the_server() -> Result<()> {
 fn permissions_change_recursively_on_the_server() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    use arcnix_core::permissions::{Change, Counts, ModeChange};
+    use arcnix_core::files::permissions::{Change, Counts, ModeChange};
     let session = connect()?;
     let fixture: serde_json::Value =
         serde_json::from_slice(&fs::read(std::env::var("ARCNIX_TEST_FIXTURE")?)?)?;
@@ -1906,7 +1935,7 @@ fn permissions_change_recursively_on_the_server() -> Result<()> {
     fs::create_dir_all(local.join("site/assets"))?;
     fs::write(local.join("site/index.html"), b"x")?;
     fs::write(local.join("site/assets/app.js"), b"x")?;
-    let target = arcnix_core::deletion::Target {
+    let target = arcnix_core::files::deletion::Target {
         path: format!("{folder}/site"),
         directory: true,
         symlink: false,
@@ -1960,7 +1989,7 @@ fn permissions_change_recursively_on_the_server() -> Result<()> {
             .change_permissions(std::slice::from_ref(&target), &chown, false, &check)
             .unwrap_err();
         assert!(
-            arcnix_core::remote::file_permission_denied(&error),
+            arcnix_core::connection::remote::file_permission_denied(&error),
             "{error:#}"
         );
     }
@@ -1981,7 +2010,7 @@ fn connect_as(id: &str) -> Result<RemoteSession> {
 fn relay_attempt(
     destination: &RemoteSession,
     source: &RemoteSession,
-    file: &arcnix_core::transfer::PlannedFile,
+    file: &arcnix_core::files::transfer::PlannedFile,
 ) -> Attempt {
     let mut first_done = None;
     let mut sent = 0;
@@ -1994,7 +2023,7 @@ fn relay_attempt(
             first_done.get_or_insert(done);
             sent = actual;
         },
-        |_| Ok(arcnix_core::transfer::ConflictAction::Overwrite),
+        |_| Ok(arcnix_core::files::transfer::ConflictAction::Overwrite),
     );
     Attempt {
         result,
@@ -2006,7 +2035,7 @@ fn relay_attempt(
 #[test]
 #[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
 fn relays_copy_folders_between_servers_and_resume_after_a_drop() -> Result<()> {
-    use arcnix_core::transfer::RelaySource;
+    use arcnix_core::files::transfer::RelaySource;
     const SIZE: usize = 12 * 1024 * 1024;
     let root = fixture_root()?;
     let source = connect()?;
@@ -2045,11 +2074,11 @@ fn relays_copy_folders_between_servers_and_resume_after_a_drop() -> Result<()> {
     assert!(
         destination
             .copy_planned_file(
-                arcnix_core::TransferDirection::Upload,
+                arcnix_core::config::model::TransferDirection::Upload,
                 small,
                 &AtomicBool::new(false),
                 &mut |_, _, _| {},
-                &mut |_| Ok(arcnix_core::transfer::ConflictAction::Overwrite),
+                &mut |_| Ok(arcnix_core::files::transfer::ConflictAction::Overwrite),
             )
             .is_err()
     );
@@ -2067,7 +2096,7 @@ fn relays_copy_folders_between_servers_and_resume_after_a_drop() -> Result<()> {
     let dropped = relay_attempt(&destination, &source, large);
     let error = dropped.result.unwrap_err();
     assert!(
-        arcnix_core::transport_error::is_connection_error(&error),
+        arcnix_core::connection::transport_error::is_connection_error(&error),
         "{error:#}"
     );
     assert!(!marker.exists());

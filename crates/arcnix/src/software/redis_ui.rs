@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use arcnix_core::redis::{
+use arcnix_core::software::redis::{
     self, Auth, AuthStatus, Control, Diagnostics, Instance, KeySummary, KeyValue, WriteMode,
     WriteOp,
 };
@@ -347,7 +347,7 @@ impl Ui {
                 .find(|t| s.selected.as_ref() == Some(&t.id))?;
             Some((
                 record.name.clone(),
-                target.status == arcnix_core::tasks::Status::Failed,
+                target.status == arcnix_core::automation::tasks::Status::Failed,
                 target.output.clone(),
             ))
         });
@@ -2316,18 +2316,18 @@ mod tests {
     #[test]
     #[ignore = "requires loopback SSH + Redis fixture"]
     fn live_ssh_ui_e2e_flow() -> anyhow::Result<()> {
-        use arcnix_core::remote::PendingConnection;
+        use arcnix_core::connection::remote::PendingConnection;
         use glory::render::memory::Memory;
 
         let addr: std::net::SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;
         anyhow::ensure!(addr.ip().is_loopback(), "loopback only");
-        let profile = arcnix_core::ServerProfile {
+        let profile = arcnix_core::config::model::ServerProfile {
             id: "redis-e2e".into(),
             name: "Redis E2E".into(),
             host: addr.ip().to_string(),
             port: addr.port(),
             username: "arcnix".into(),
-            auth: arcnix_core::AuthMethod::Password,
+            auth: arcnix_core::config::model::AuthMethod::Password,
             ..Default::default()
         };
         let pending = PendingConnection::open(&profile)?;

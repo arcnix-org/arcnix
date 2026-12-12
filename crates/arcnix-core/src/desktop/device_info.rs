@@ -1,8 +1,10 @@
 //! Hardware and OS details reported by the active desktop target.
 use anyhow::{Result, ensure};
 
-use crate::host::{HostOs, UnsupportedHostCapability, checked_host_command, powershell_command};
-use crate::remote::RemoteSession;
+use crate::connection::host::{
+    HostOs, UnsupportedHostCapability, checked_host_command, powershell_command,
+};
+use crate::connection::remote::RemoteSession;
 
 pub(crate) const UNIX: &str = include_str!("device_info.sh");
 pub(crate) const WINDOWS: &str = include_str!("device_info.ps1");
@@ -25,7 +27,7 @@ impl DeviceInfo {
         let command = match session.host_os()? {
             HostOs::Linux | HostOs::MacOs => format!(
                 "# arcnix:desktop:device-info\n/bin/sh -c {}",
-                crate::remote_tasks::quote(UNIX)
+                crate::automation::remote_tasks::quote(UNIX)
             ),
             HostOs::Windows => powershell_command(WINDOWS),
             os => {

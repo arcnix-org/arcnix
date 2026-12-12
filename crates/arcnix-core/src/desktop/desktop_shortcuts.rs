@@ -926,8 +926,8 @@ mod tests {
 
     #[test]
     fn independent_clients_can_reset_one_profile_while_adding_to_the_other() -> Result<()> {
-        use crate::server_apps::DesktopPreferences;
-        use crate::sync::merge_desktop;
+        use crate::desktop::server_apps::DesktopPreferences;
+        use crate::desktop::sync::merge_desktop;
         let mut base = DesktopPreferences::default();
         base.shortcuts
             .profile_mut(WIN)

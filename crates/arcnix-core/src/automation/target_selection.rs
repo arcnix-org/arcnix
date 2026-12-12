@@ -3,8 +3,8 @@ use std::collections::HashSet;
 
 use anyhow::{Result, ensure};
 
-use crate::scripts::Template;
-use crate::{AppConfig, ServerProfile};
+use crate::automation::scripts::Template;
+use crate::config::model::{AppConfig, ServerProfile};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Group {
@@ -72,7 +72,11 @@ impl Filter {
                         || p.tags
                             .iter()
                             .any(|v| v.to_lowercase() == self.tag.trim().to_lowercase()))
-                    && crate::server_labels::matches(p, group.unwrap_or_default(), &self.search)
+                    && crate::config::server_labels::matches(
+                        p,
+                        group.unwrap_or_default(),
+                        &self.search,
+                    )
             })
             .collect()
     }
@@ -147,9 +151,9 @@ fn validate_scoped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::automation::operations::Snippet;
+    use crate::config::model::{ServerGroup, TrustedHost};
     use crate::maintenance::backups;
-    use crate::operations::Snippet;
-    use crate::{ServerGroup, TrustedHost};
     fn setup() -> (AppConfig, Template) {
         let servers = (0..4)
             .map(|i| ServerProfile {

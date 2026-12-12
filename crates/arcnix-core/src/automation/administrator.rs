@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Result, bail, ensure};
 use zeroize::Zeroizing;
 
-use crate::remote::{CommandStream, RemoteSession};
+use crate::connection::remote::{CommandStream, RemoteSession};
 
 /// How the account reaches root.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,8 +51,8 @@ pub fn run(session: &RemoteSession, request: Request<'_>, cancel: &AtomicBool) -
     if let Some(password) = password {
         ensure!(password_valid(password), "Invalid administrator password");
     }
-    let execution = crate::operations::shell_execution(
-        &crate::operations::Plan {
+    let execution = crate::automation::operations::shell_execution(
+        &crate::automation::operations::Plan {
             label: label.into(),
             script: request.script,
             administrator: true,
@@ -163,7 +163,7 @@ pub fn redact_text(text: &str, password: Option<&str>) -> String {
 /// recognizable as one.
 pub fn redact<T>(result: Result<T>, password: Option<&str>) -> Result<T> {
     result.map_err(|error| {
-        let connection_lost = crate::transport_error::is_connection_error(&error);
+        let connection_lost = crate::connection::transport_error::is_connection_error(&error);
         let message = redact_text(&format!("{error:#}"), password);
         if connection_lost {
             anyhow::Error::new(std::io::Error::new(

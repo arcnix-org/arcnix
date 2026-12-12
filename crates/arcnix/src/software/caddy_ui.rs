@@ -10,10 +10,10 @@
 //! the operator accepts it.
 use std::rc::Rc;
 
-use arcnix_core::caddy::{self, Control, Instance};
-use arcnix_core::caddy_config::{self, Block, Simple, Site, Structure};
 use arcnix_core::maintenance::configurations;
-use arcnix_core::nginx::Certificates;
+use arcnix_core::software::caddy::{self, Control, Instance};
+use arcnix_core::software::caddy_config::{self, Block, Simple, Site, Structure};
+use arcnix_core::software::nginx::Certificates;
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::icon_action;
@@ -358,7 +358,7 @@ impl Ui {
                 .targets
                 .iter()
                 .find(|t| s.selected.as_ref() == Some(&t.id))?;
-            let failed = target.status == arcnix_core::tasks::Status::Failed;
+            let failed = target.status == arcnix_core::automation::tasks::Status::Failed;
             let private = s
                 .scripts
                 .private_failures
@@ -412,7 +412,7 @@ impl Ui {
         }
     }
 
-    fn caddy_task(&self, template: anyhow::Result<arcnix_core::scripts::Template>) {
+    fn caddy_task(&self, template: anyhow::Result<arcnix_core::automation::scripts::Template>) {
         self.state.revise(|s| s.caddy.notice.clear());
         match template {
             Ok(template) => self.choose_server_script(template),
@@ -510,7 +510,7 @@ impl Ui {
             if probes.is_empty() {
                 return None;
             }
-            arcnix_core::nginx::certificates_command(&probes).ok()
+            arcnix_core::software::nginx::certificates_command(&probes).ok()
         });
         let Some(command) = request else {
             return;

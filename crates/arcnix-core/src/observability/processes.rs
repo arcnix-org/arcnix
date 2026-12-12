@@ -1,8 +1,8 @@
 //! On-demand process inventory visible to the SSH user.
 use anyhow::{Context, Result, ensure};
 
-use crate::remote::RemoteSession;
-use crate::server_apps::execute;
+use crate::connection::remote::RemoteSession;
+use crate::desktop::server_apps::execute;
 
 #[derive(Clone, Debug)]
 pub struct Process {

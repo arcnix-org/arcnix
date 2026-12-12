@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::AppConfig;
-use crate::script_parameters::{self, Source};
+use crate::automation::script_parameters::{self, Source};
+use crate::config::model::AppConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
@@ -76,17 +76,20 @@ pub fn remove_user(config: &mut AppConfig, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::operations::Snippet;
-    use crate::store::ConfigStore;
+    use crate::automation::operations::Snippet;
+    use crate::config::store::ConfigStore;
 
     #[test]
     fn storage_keeps_source_identity_and_current_definition_without_copying_code() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("arcnix-favorites-{}", crate::new_id()));
+        let root = std::env::temp_dir().join(format!(
+            "arcnix-favorites-{}",
+            crate::config::model::new_id()
+        ));
         std::fs::create_dir(&root)?;
         let result = (|| -> Result<()> {
             let store = ConfigStore::at(root.join("config.json"));
             let mut config = store.load()?;
-            let official = crate::scripts::catalog().remove(0);
+            let official = crate::automation::scripts::catalog().remove(0);
             let id = official.snippet.id;
             config.snippets.push(Snippet {
                 id: id.clone(),
@@ -131,7 +134,10 @@ mod tests {
 
     #[test]
     fn legacy_and_unavailable_references_load_but_invalid_saves_preserve_old_bytes() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("arcnix-favorites-{}", crate::new_id()));
+        let root = std::env::temp_dir().join(format!(
+            "arcnix-favorites-{}",
+            crate::config::model::new_id()
+        ));
         std::fs::create_dir(&root)?;
         let result = (|| -> Result<()> {
             let store = ConfigStore::at(root.join("config.json"));

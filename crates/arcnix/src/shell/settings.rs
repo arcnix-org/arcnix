@@ -199,7 +199,7 @@ pub(crate) fn restore_local_defaults(
 pub(crate) fn restore_desktop_defaults(
     ui: &Ui,
     label: &'static str,
-    restore: impl Fn(&mut arcnix_core::server_apps::DesktopPreferences) + 'static,
+    restore: impl Fn(&mut arcnix_core::desktop::server_apps::DesktopPreferences) + 'static,
 ) -> sapid::Button {
     let ui = ui.clone();
     let state = ui.state;

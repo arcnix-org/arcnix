@@ -1,11 +1,11 @@
 //! Service queries and reviewed native changes on the workspace SSH worker.
 use anyhow::Result;
-use arcnix_core::host::HostOs;
+use arcnix_core::automation::operations::{Service, ServiceAction};
+use arcnix_core::connection::host::HostOs;
+use arcnix_core::connection::remote::RemoteSession;
 use arcnix_core::observability::host_capabilities::{
     NativeServiceController, NativeServicePlan, ServiceReader,
 };
-use arcnix_core::operations::{Service, ServiceAction};
-use arcnix_core::remote::RemoteSession;
 
 pub enum Action {
     List,
@@ -54,9 +54,9 @@ pub fn handle(remote: &RemoteSession, action: Action, mut send: impl FnMut(Event
 
 #[cfg(test)]
 mod tests {
-    use arcnix_core::ServerProfile;
+    use arcnix_core::config::model::ServerProfile;
+    use arcnix_core::connection::remote::PendingConnection;
     use arcnix_core::observability::host_capabilities::ServiceChangePlanner;
-    use arcnix_core::remote::PendingConnection;
 
     use super::*;
     #[test]

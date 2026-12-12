@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use arcnix_core::updates::{self, Package, Prepared};
+use arcnix_core::software::updates::{self, Package, Prepared};
 use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 struct Plan {
@@ -78,7 +78,10 @@ fn candidate_version(candidate: &Path, version: &str) -> Result<()> {
     }
 }
 pub(crate) fn package_for_directory(directory: &Path) -> Result<Package> {
-    let probe = directory.join(format!(".arcnix-write-test-{}", arcnix_core::new_id()));
+    let probe = directory.join(format!(
+        ".arcnix-write-test-{}",
+        arcnix_core::config::model::new_id()
+    ));
     match OpenOptions::new().create_new(true).write(true).open(&probe) {
         Ok(file) => {
             drop(file);
@@ -122,7 +125,7 @@ pub(crate) fn launch(prepared: &Prepared, config: &Path) -> Result<()> {
         .executable
         .parent()
         .context("Missing update stage")?;
-    let job = arcnix_core::new_id();
+    let job = arcnix_core::config::model::new_id();
     let helper = stage.join(format!("updater-{job}.exe"));
     fs::copy(&target, &helper)?;
     let plan = Plan {
@@ -334,7 +337,10 @@ pub(crate) fn apply(path: &Path) -> Result<()> {
         .context("Invalid application filename")?
         .to_string_lossy();
     let backup = parent.join(format!("{name}.previous"));
-    let replacement = parent.join(format!(".arcnix-replacement-{}.exe", arcnix_core::new_id()));
+    let replacement = parent.join(format!(
+        ".arcnix-replacement-{}.exe",
+        arcnix_core::config::model::new_id()
+    ));
     let mut backed_up = false;
     let mut launched = None;
     let result: Result<()> = (|| {
@@ -372,9 +378,9 @@ pub(crate) fn apply(path: &Path) -> Result<()> {
             updates::digest(&replacement)? == plan.digest,
             "Replacement checksum failed"
         );
-        arcnix_core::local::rename(&plan.target, &backup)?;
+        arcnix_core::files::local::rename(&plan.target, &backup)?;
         backed_up = true;
-        arcnix_core::local::rename(&replacement, &plan.target)?;
+        arcnix_core::files::local::rename(&replacement, &plan.target)?;
         launched = Some(start(&plan.target, &plan, true)?);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -414,7 +420,7 @@ pub(crate) fn apply(path: &Path) -> Result<()> {
                 updates::digest(&backup)? == plan.old_digest,
                 "Update backup changed"
             );
-            arcnix_core::local::rename(&backup, &plan.target)?;
+            arcnix_core::files::local::rename(&backup, &plan.target)?;
         }
         if replacement.try_exists()? && updates::digest(&replacement)? == plan.digest {
             let _ = fs::remove_file(&replacement);

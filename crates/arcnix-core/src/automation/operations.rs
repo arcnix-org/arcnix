@@ -2,12 +2,12 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::remote::RemoteSession;
+use crate::connection::remote::RemoteSession;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Snippet {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parameters: Vec<crate::script_parameters::Parameter>,
+    pub parameters: Vec<crate::automation::script_parameters::Parameter>,
     pub id: String,
     pub name: String,
     pub description: String,
@@ -33,7 +33,10 @@ impl Snippet {
         );
         validate_command(&self.command)?;
         if !self.parameters.is_empty() {
-            crate::script_parameters::validate_definitions(&self.command, &self.parameters)?;
+            crate::automation::script_parameters::validate_definitions(
+                &self.command,
+                &self.parameters,
+            )?;
         }
         Ok(())
     }
@@ -254,12 +257,15 @@ pub fn plan(intent: Intent, is_root: bool, sudo_available: bool) -> Result<Plan>
         sudo_available,
     })
 }
-pub fn execution(plan: &Plan, password: bool) -> Result<crate::packages::Execution> {
+pub fn execution(plan: &Plan, password: bool) -> Result<crate::software::packages::Execution> {
     validate_command(&plan.script)?;
     shell_execution(plan, password)
 }
 /// Quoting a server-owned launcher can exceed the user snippet size limit.
-pub fn hosted_execution(plan: &Plan, password: bool) -> Result<crate::packages::Execution> {
+pub fn hosted_execution(
+    plan: &Plan,
+    password: bool,
+) -> Result<crate::software::packages::Execution> {
     ensure!(
         plan.script.starts_with("# arcnix:tasks:launch\n")
             && plan.script.len() <= 64 * 1024
@@ -268,7 +274,10 @@ pub fn hosted_execution(plan: &Plan, password: bool) -> Result<crate::packages::
     );
     shell_execution(plan, password)
 }
-pub(crate) fn shell_execution(plan: &Plan, password: bool) -> Result<crate::packages::Execution> {
+pub(crate) fn shell_execution(
+    plan: &Plan,
+    password: bool,
+) -> Result<crate::software::packages::Execution> {
     ensure!(
         !plan.administrator || plan.is_root || plan.sudo_available,
         "Administrator access unavailable"
@@ -288,7 +297,7 @@ pub(crate) fn shell_execution(plan: &Plan, password: bool) -> Result<crate::pack
     } else {
         plan.script.clone()
     };
-    Ok(crate::packages::Execution {
+    Ok(crate::software::packages::Execution {
         command: format!(
             "# arcnix:operations:execute\n{prefix}sh -c {}",
             quote(&script)
@@ -316,18 +325,21 @@ mod tests {
     fn saved_commands_roundtrip_and_old_configs_remain_readable() {
         let old =
             serde_json::json!({"servers":[],"groups":[],"trusted_hosts":[],"local_directory":null});
-        let mut config: crate::AppConfig = serde_json::from_value(old).unwrap();
+        let mut config: crate::config::model::AppConfig = serde_json::from_value(old).unwrap();
         assert!(config.snippets.is_empty());
         config.snippets.push(Snippet {
             parameters: vec![],
-            id: crate::new_id(),
+            id: crate::config::model::new_id(),
             name: "磁盘".into(),
             description: "Usage".into(),
             command: "df -h\nprintf done".into(),
             administrator: false,
         });
-        let path = std::env::temp_dir().join(format!("arcnix-commands-{}.json", crate::new_id()));
-        let store = crate::store::ConfigStore::at(path.clone());
+        let path = std::env::temp_dir().join(format!(
+            "arcnix-commands-{}.json",
+            crate::config::model::new_id()
+        ));
+        let store = crate::config::store::ConfigStore::at(path.clone());
         store.save(&config).unwrap();
         assert_eq!(store.load().unwrap(), config);
         config.snippets.push(config.snippets[0].clone());

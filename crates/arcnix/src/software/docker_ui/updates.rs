@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arcnix_core::docker_registry::{self, Freshness};
+use arcnix_core::software::docker_registry::{self, Freshness};
 
 use super::*;
 
@@ -175,7 +175,7 @@ impl Ui {
 
     /// Pulls the newer image for `reference` as a server task.
     pub(crate) fn docker_update_image(&self, reference: String) {
-        match arcnix_core::docker_pull::pull(&reference, "") {
+        match arcnix_core::software::docker_pull::pull(&reference, "") {
             Ok(template) => self.choose_server_script(template),
             Err(error) => self.state.revise(|s| s.docker.error = format!("{error:#}")),
         }

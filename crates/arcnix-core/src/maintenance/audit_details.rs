@@ -4,16 +4,16 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::automation::remote_tasks;
 use crate::maintenance::cleanup_records::Location;
 use crate::maintenance::{audit_cleanup, record_cleanup, record_maintenance};
-use crate::remote_tasks;
 
 pub fn execution(
     id: &str,
     is_root: bool,
     sudo_available: bool,
     password: bool,
-) -> Result<crate::packages::Execution> {
+) -> Result<crate::software::packages::Execution> {
     remote_tasks::validate_id(id)?;
     let source = crate::maintenance::programs::Program::AuditDetails.source();
     let bootstrap = format!(
@@ -25,8 +25,8 @@ pub fn execution(
         remote_tasks::quote(&bootstrap),
         remote_tasks::quote(id)
     );
-    let result = crate::operations::shell_execution(
-        &crate::operations::Plan {
+    let result = crate::automation::operations::shell_execution(
+        &crate::automation::operations::Plan {
             label: "Read audit cleanup details".into(),
             script,
             administrator: true,

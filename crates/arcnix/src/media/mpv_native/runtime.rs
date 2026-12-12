@@ -20,7 +20,7 @@ pub(super) fn library_path() -> Result<PathBuf> {
     let member = archive.by_name(DLL)?;
     let cache_name = format!("libmpv-{:08x}-{}", member.crc32(), member.size());
     drop(member);
-    let cache = arcnix_core::paths::media_cache_dir()?;
+    let cache = arcnix_core::config::paths::media_cache_dir()?;
     let installed = cache.join(cache_name);
     let dll = installed.join(DLL);
     if dll.is_file() {

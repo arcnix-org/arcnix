@@ -2,8 +2,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::automation::remote_tasks::quote;
 use crate::maintenance::backups::{Policy, Snapshot, server_tag, validate_snapshot_id};
-use crate::remote_tasks::quote;
 
 #[derive(Clone, Debug)]
 pub struct Query {
@@ -109,7 +109,7 @@ impl Query {
         request["directory"] = serde_json::json!(self.directory);
         request["offset"] = serde_json::json!(self.offset);
         let command = command(policy, request)?;
-        crate::operations::validate_command(&command)?;
+        crate::automation::operations::validate_command(&command)?;
         Ok(command)
     }
     pub fn parse(&self, raw: &str, policy: &Policy, server: &str) -> Result<Page> {
@@ -177,7 +177,7 @@ pub fn selection_command(
     request["action"] = serde_json::json!("selection");
     request["paths"] = serde_json::json!(paths);
     let command = command(policy, request)?;
-    crate::operations::validate_command(&command)?;
+    crate::automation::operations::validate_command(&command)?;
     Ok(command)
 }
 pub fn verify_selection(

@@ -4,9 +4,9 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
-use arcnix_core::local_desktop::Target;
-use arcnix_core::local_shells;
-use arcnix_core::terminal::Output;
+use arcnix_core::connection::local_desktop::Target;
+use arcnix_core::connection::local_shells;
+use arcnix_core::connection::terminal::Output;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 /// Check before advertising a local terminal. portable-pty assumes the ConPTY
@@ -36,7 +36,7 @@ pub(crate) fn check_support(target: &Target) -> Result<()> {
             "This Windows version does not support local terminals."
         );
         if matches!(target, Target::Native) {
-            arcnix_core::local_desktop::windows_host::powershell()?;
+            arcnix_core::connection::local_desktop::windows_host::powershell()?;
         }
     }
     Ok(())
@@ -85,7 +85,7 @@ impl LocalTerminal {
     ) -> Result<Self> {
         check_support(target)?;
         if let Some(path) = directory {
-            arcnix_core::terminal::validate_directory(path)?;
+            arcnix_core::connection::terminal::validate_directory(path)?;
         }
         // A chosen shell runs on this computer only. A saved choice that is no
         // longer installed falls back to the default and says so in the tab.
@@ -107,7 +107,7 @@ impl LocalTerminal {
         let command = match (target, chosen) {
             #[cfg(windows)]
             (Target::Native, Some(shell)) => {
-                use arcnix_core::local_desktop::windows_host;
+                use arcnix_core::connection::local_desktop::windows_host;
                 let mut cmd = shell_command(&shell);
                 let home = target.home()?;
                 cmd.cwd(windows_host::physical(
@@ -125,14 +125,15 @@ impl LocalTerminal {
             (target, _) => match target {
                 #[cfg(windows)]
                 Target::Wsl(name) => {
-                    arcnix_core::wsl::profile_host(name)?;
-                    let mut cmd = CommandBuilder::new(arcnix_core::wsl::launcher_path()?);
+                    arcnix_core::connection::wsl::profile_host(name)?;
+                    let mut cmd =
+                        CommandBuilder::new(arcnix_core::connection::wsl::launcher_path()?);
                     cmd.args(["--distribution", name, "--cd", directory.unwrap_or("~")]);
                     cmd
                 }
                 #[cfg(windows)]
                 Target::Native | Target::ReadOnlyHost => {
-                    use arcnix_core::local_desktop::windows_host;
+                    use arcnix_core::connection::local_desktop::windows_host;
                     let mut cmd = CommandBuilder::new(windows_host::powershell()?);
                     cmd.args(["-NoLogo", "-NoProfile"]);
                     let home = target.home()?;
@@ -305,7 +306,10 @@ mod tests {
     }
 
     fn scratch() -> Result<std::path::PathBuf> {
-        let folder = std::env::temp_dir().join(format!("arcnix-pty-{}", arcnix_core::new_id()));
+        let folder = std::env::temp_dir().join(format!(
+            "arcnix-pty-{}",
+            arcnix_core::config::model::new_id()
+        ));
         std::fs::create_dir(&folder)?;
         Ok(folder)
     }
@@ -374,7 +378,10 @@ mod tests {
     #[test]
     fn native_terminal_uses_requested_directory_and_size() -> Result<()> {
         use std::time::{Duration, Instant};
-        let folder = std::env::temp_dir().join(format!("arcnix-pty-{}", arcnix_core::new_id()));
+        let folder = std::env::temp_dir().join(format!(
+            "arcnix-pty-{}",
+            arcnix_core::config::model::new_id()
+        ));
         std::fs::create_dir(&folder)?;
         let result = (|| -> Result<()> {
             let mut pty = LocalTerminal::open(&Target::Native, folder.to_str(), None, 80, 24)?;

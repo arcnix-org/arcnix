@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
-use arcnix_core::local_shells::WindowsProfile;
-use arcnix_core::server_apps::{NewTabPosition, TerminalPalette};
+use arcnix_core::connection::local_shells::WindowsProfile;
+use arcnix_core::desktop::server_apps::{NewTabPosition, TerminalPalette};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
@@ -195,7 +195,7 @@ struct UiCommand {
     kind: String,
 }
 pub(crate) fn directory_supported(directory: &str) -> bool {
-    arcnix_core::terminal::validate_directory(directory).is_ok()
+    arcnix_core::connection::terminal::validate_directory(directory).is_ok()
 }
 fn quote_dropped_path(_s: &State, path: &str) -> Option<String> {
     if !directory_supported(path) {
@@ -215,17 +215,17 @@ fn quote_dropped_path(_s: &State, path: &str) -> Option<String> {
         quoted.push('\'');
         return Some(quoted);
     }
-    Some(arcnix_core::remote_tasks::quote(path))
+    Some(arcnix_core::automation::remote_tasks::quote(path))
 }
-pub(crate) fn layout(s: &State) -> arcnix_core::server_apps::TerminalLayout {
+pub(crate) fn layout(s: &State) -> arcnix_core::desktop::server_apps::TerminalLayout {
     let groups = &s.terminal.groups;
-    arcnix_core::server_apps::TerminalLayout {
+    arcnix_core::desktop::server_apps::TerminalLayout {
         tabs: groups
             .window_ids()
             .flat_map(|window| groups.tabs(window))
             .filter_map(|id| s.terminal.session(*id))
             .filter(|v| !v.persistent_id.is_empty())
-            .map(|v| arcnix_core::server_apps::TerminalTab {
+            .map(|v| arcnix_core::desktop::server_apps::TerminalTab {
                 id: v.persistent_id.clone(),
                 name: v.name.clone(),
                 directory: v.directory.clone(),
@@ -236,7 +236,7 @@ pub(crate) fn layout(s: &State) -> arcnix_core::server_apps::TerminalLayout {
         maximized: s.workbench.window(WorkspacePage::Terminal).maximized,
     }
 }
-pub(crate) fn restore(s: &mut State, layout: &arcnix_core::server_apps::TerminalLayout) {
+pub(crate) fn restore(s: &mut State, layout: &arcnix_core::desktop::server_apps::TerminalLayout) {
     if s.terminal.session_count() > 0 {
         return;
     }
@@ -335,7 +335,7 @@ struct Metadata<'a> {
     palette: TerminalPalette,
     font_family: &'static str,
     font_size: u8,
-    cursor_style: arcnix_core::server_apps::CursorStyle,
+    cursor_style: arcnix_core::desktop::server_apps::CursorStyle,
     cursor_blink: bool,
     epoch: u64,
     id: u64,
@@ -440,7 +440,7 @@ impl Ui {
                     .any(|page| page.base() == WorkspacePage::Terminal)
             {
                 window_tabs::page(
-                    arcnix_core::server_apps::DesktopApp::Terminal,
+                    arcnix_core::desktop::server_apps::DesktopApp::Terminal,
                     s.terminal.groups.new_window(),
                 )
             } else {
@@ -693,7 +693,10 @@ impl Ui {
     pub(crate) fn terminal_drop_paths(&self, id: u64, paths: &[String]) {
         let target = self.state.with(|s| {
             let window = s.terminal.groups.owner(id)?;
-            let page = window_tabs::page(arcnix_core::server_apps::DesktopApp::Terminal, window);
+            let page = window_tabs::page(
+                arcnix_core::desktop::server_apps::DesktopApp::Terminal,
+                window,
+            );
             if paths.is_empty()
                 || s.terminal.groups.selected(window) != Some(id)
                 || session_status(s, id) != Some(Status::Running)

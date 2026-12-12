@@ -8,11 +8,11 @@ fn inventory_and_exact_preview_preserve_files_references_and_deadlines() -> anyh
     use std::time::{Duration, Instant};
 
     use anyhow::ensure;
+    use arcnix_core::automation::remote_tasks::quote;
     use arcnix_core::maintenance::configurations::{self, Job, Kind, Spec};
     use arcnix_core::maintenance::record_maintenance::{
         self as storage, Account, Action, Policy, Request, Scope,
     };
-    use arcnix_core::remote_tasks::quote;
 
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {
@@ -35,7 +35,7 @@ fn inventory_and_exact_preview_preserve_files_references_and_deadlines() -> anyh
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let fixture = arcnix_core::new_id();
+    let fixture = arcnix_core::config::model::new_id();
     let base = format!("/var/lib/arcnix/storage-fixture-{fixture}");
     let home = format!("{base}/home 中文 '$");
     let account = Account {

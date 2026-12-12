@@ -8,8 +8,8 @@ fn saved_exits_do_not_override_live_stopping_failed_or_unavailable_services() ->
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use arcnix_core::remote_tasks as jobs;
-    use arcnix_core::tasks::Status;
+    use arcnix_core::automation::remote_tasks as jobs;
+    use arcnix_core::automation::tasks::Status;
     use base64::Engine as _;
     let distribution = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {
@@ -28,10 +28,13 @@ fn saved_exits_do_not_override_live_stopping_failed_or_unavailable_services() ->
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let base = format!("/tmp/arcnix-observation-{}", arcnix_core::new_id());
+    let base = format!(
+        "/tmp/arcnix-observation-{}",
+        arcnix_core::config::model::new_id()
+    );
     let records = (0..3)
         .map(|index| {
-            let id = arcnix_core::new_id();
+            let id = arcnix_core::config::model::new_id();
             let directory = format!("{base}/case-{index} 中文 '$");
             (id, directory)
         })
@@ -96,7 +99,7 @@ fn saved_exits_do_not_override_live_stopping_failed_or_unavailable_services() ->
                     jobs::quote(&format!("{directory}/result"))
                 ))?;
                 anyhow::ensure!(
-                    arcnix_core::task_result::parse(
+                    arcnix_core::automation::task_result::parse(
                         &base64::engine::general_purpose::STANDARD.encode(&raw),
                         id,
                         None

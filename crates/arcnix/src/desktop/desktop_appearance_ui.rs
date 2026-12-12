@@ -1,5 +1,5 @@
-use arcnix_core::desktop_customization::{Appearance, Wallpaper};
-use arcnix_core::desktop_theme::{
+use arcnix_core::desktop::desktop_customization::{Appearance, Wallpaper};
+use arcnix_core::desktop::desktop_theme::{
     ColorRole, CustomTheme, IconFamily, IconStyle, Overrides, Preset, Rgb, Theme as DesktopTheme,
 };
 

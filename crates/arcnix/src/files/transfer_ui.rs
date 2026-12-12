@@ -1,4 +1,4 @@
-use arcnix_core::transfer::{ConflictAction, TransferConflict};
+use arcnix_core::files::transfer::{ConflictAction, TransferConflict};
 use worker::{ConflictDecision, ConflictScope};
 
 use crate::*;

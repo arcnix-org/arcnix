@@ -4,15 +4,16 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Result, ensure};
 
 use super::{DocumentReader, DocumentWriter};
-use crate::deletion::{Progress, Target as DeletionTarget};
-use crate::local_desktop::Target;
-use crate::permissions::Target as PermissionTarget;
-use crate::remote::{AdminTextRetry, FileAction, ManagedFileRetry, RemoteSession};
-use crate::text_files::Document;
-use crate::transfer::{
+use crate::config::model::TransferDirection;
+use crate::connection::local_desktop::Target;
+use crate::connection::remote::{AdminTextRetry, FileAction, ManagedFileRetry, RemoteSession};
+use crate::files::deletion::{Progress, Target as DeletionTarget};
+use crate::files::permissions::Target as PermissionTarget;
+use crate::files::text_files::Document;
+use crate::files::transfer::{
     ConflictAction, PlannedFile, TransferConflict, TransferPlan, TransferSummary,
 };
-use crate::{TransferDirection, local, recycle};
+use crate::files::{local, recycle};
 
 /// The client-side pane uses native paths even while working with a remote desktop.
 pub struct ClientFiles;

@@ -4,15 +4,15 @@ use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::ServerProfile;
-use arcnix_core::file_capabilities::{
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::connection::file_capabilities::{
     DirectoryReader, DocumentReader, DocumentWriter, FileErrorKind, ReviewedDocument,
     ReviewedFileOperations, ReviewedPageOpener, TextPage, TextPageReader,
 };
-use arcnix_core::remote::{
-    FileAction, PendingConnection, SudoPasswordRequired, file_permission_denied,
+use arcnix_core::connection::remote::{
+    EditorSession, FileAction, PendingConnection, SudoPasswordRequired, file_permission_denied,
 };
-use arcnix_core::text_files::TextSnapshot;
+use arcnix_core::files::text_files::TextSnapshot;
 
 #[test]
 #[ignore = "requires disposable loopback OpenSSH and sudo fixture"]
@@ -20,16 +20,19 @@ fn reviewed_capabilities_keep_read_write_and_page_authorization_scoped() -> Resu
     let address: SocketAddr = std::env::var("ARCNIX_TEST_REVIEW_SSH_ADDR")?.parse()?;
     ensure!(address.ip().is_loopback(), "fixture must be loopback");
     let fingerprint = std::env::var("ARCNIX_TEST_REVIEW_SSH_FINGERPRINT")?;
-    let pending = PendingConnection::open_for_known_host(
-        &ServerProfile {
-            host: address.ip().to_string(),
-            port: address.port(),
-            username: "arcnix".into(),
-            ..Default::default()
-        },
-        &fingerprint,
-    )?;
-    let mut session = pending.authenticate("arcnix-test", &fingerprint)?;
+    let connect = || {
+        PendingConnection::open_for_known_host(
+            &ServerProfile {
+                host: address.ip().to_string(),
+                port: address.port(),
+                username: "arcnix".into(),
+                ..Default::default()
+            },
+            &fingerprint,
+        )
+        .and_then(|pending| pending.authenticate("arcnix-test", &fingerprint))
+    };
+    let session = connect()?;
     let cancel = AtomicBool::new(false);
     let check = || Ok(());
     let path = "/home/arcnix/review-fixture/notes.txt";
@@ -82,15 +85,30 @@ fn reviewed_capabilities_keep_read_write_and_page_authorization_scoped() -> Resu
         reviewed_handle: Some(1),
     };
     let review = session.prepare_admin_page(path)?;
-    session.attach_reviewed_page(page, &review, "arcnix-test")?;
-    let range = session.read_page(page, 0, None, &check)?;
-    assert_eq!(range.text, content);
-    session.close_reviewed_page(page.reviewed_handle);
-    let error = session
-        .read_page(page, 0, None, &check)
-        .err()
-        .context("reviewed page must close")?;
-    assert!(error.to_string().contains("File viewer closed"));
+    let mut editor = EditorSession::default();
+    let mut pages = editor.bind(&session);
+    let other = TextPage {
+        reviewed_handle: Some(2),
+        ..page
+    };
+    pages.attach_reviewed_page(page, &review, "arcnix-test")?;
+    pages.attach_reviewed_page(other, &review, "arcnix-test")?;
+    assert_eq!(pages.open_reader_count(), 2);
+    pages.close_reviewed_page(page.reviewed_handle);
+    assert_eq!(pages.open_reader_count(), 1);
+    assert!(pages.read_page(page, 0, None, &check).is_err());
+    assert_eq!(pages.read_page(other, 0, None, &check)?.text, content);
+    pages.close_editor();
+    assert_eq!(pages.open_reader_count(), 0);
+    assert!(pages.read_page(other, 0, None, &check).is_err());
+    session.keepalive()?;
+    editor
+        .bind(&session)
+        .attach_reviewed_page(page, &review, "arcnix-test")?;
+    let reconnected = connect()?;
+    let mut pages = editor.bind(&reconnected);
+    assert_eq!(pages.open_reader_count(), 0);
+    assert!(pages.read_page(page, 0, None, &check).is_err());
 
     let directory = "/home/arcnix/review-fixture";
     let copy = session.prepare_managed_retry(FileAction::Copy(None), vec![path.into()])?;
@@ -100,7 +118,7 @@ fn reviewed_capabilities_keep_read_write_and_page_authorization_scoped() -> Resu
         .iter()
         .find(|entry| entry.name == "notes copy.txt")
         .context("missing reviewed copy")?;
-    let target = arcnix_core::deletion::Target::from(copied);
+    let target = arcnix_core::files::deletion::Target::from(copied);
     assert_eq!(
         session.delete_reviewed_entries(&[target], "arcnix-test", &cancel, &check)?,
         1

@@ -19,7 +19,7 @@
 use base64::engine::general_purpose::STANDARD;
 
 use super::*;
-use crate::transfer::RelaySource;
+use crate::files::transfer::RelaySource;
 
 /// Seconds during which the temporary key can start a connection.
 const KEY_WINDOW: u32 = 900;

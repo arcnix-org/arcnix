@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 
-use crate::remote::RemoteSession;
+use crate::connection::remote::RemoteSession;
 
 #[derive(Clone, Debug, Default)]
 pub struct Space {
@@ -270,7 +270,7 @@ pub fn parse(text: &str) -> Result<Snapshot> {
 }
 
 pub fn read(remote: &RemoteSession) -> Result<Snapshot> {
-    let output = crate::server_apps::execute(remote, command(), 2 * 1024 * 1024)?;
+    let output = crate::desktop::server_apps::execute(remote, command(), 2 * 1024 * 1024)?;
     ensure!(
         output.exit_code == 0,
         "Disk query failed: {}",

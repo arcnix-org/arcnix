@@ -5,8 +5,8 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 
-use crate::FileEntry;
-use crate::deletion::{self, FileSystem, Kind, Stamp, Target};
+use crate::config::model::FileEntry;
+use crate::files::deletion::{self, FileSystem, Kind, Stamp, Target};
 
 struct LocalFiles;
 fn is_link(metadata: &fs::Metadata) -> bool {
@@ -329,7 +329,8 @@ mod tests {
     struct Sandbox(PathBuf);
     impl Sandbox {
         fn new() -> Result<Self> {
-            let root = std::env::temp_dir().join(format!("arcnix-delete-{}", crate::new_id()));
+            let root = std::env::temp_dir()
+                .join(format!("arcnix-delete-{}", crate::config::model::new_id()));
             fs::create_dir(&root)?;
             Ok(Self(root))
         }
@@ -510,7 +511,8 @@ mod tests {
     }
     #[test]
     fn unicode_listing_and_no_overwrite() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("arcnix-local-{}", crate::new_id()));
+        let root =
+            std::env::temp_dir().join(format!("arcnix-local-{}", crate::config::model::new_id()));
         fs::create_dir(&root)?;
         let result = (|| {
             mkdir(&root.join("目录"))?;

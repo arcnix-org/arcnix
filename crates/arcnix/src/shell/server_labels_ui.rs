@@ -1,5 +1,5 @@
 //! Shared, compact local classification controls.
-use arcnix_core::target_selection::Filter;
+use arcnix_core::automation::target_selection::Filter;
 
 use crate::*;
 pub(crate) fn editor(ui: Ui) -> impl Widget {
@@ -83,7 +83,7 @@ pub(crate) fn summary(profile: Cage<ServerProfile>) -> impl Widget {
                 })),
                 crate::help_ui::tip_raw(
                     "Server labels",
-                    profile.map(arcnix_core::server_labels::summary),
+                    profile.map(arcnix_core::config::server_labels::summary),
                 ),
             ))
         },

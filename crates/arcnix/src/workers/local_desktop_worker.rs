@@ -2,18 +2,18 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Result, ensure};
-use arcnix_core::FileEntry;
-use arcnix_core::desktop_customization::DesktopItems;
-use arcnix_core::file_capabilities::{
+use arcnix_core::config::model::FileEntry;
+use arcnix_core::connection::file_capabilities::{
     DirectoryReader, DocumentDestinationWriter, DocumentReader, DocumentWriter, EntryKind,
     FileEntryCreator, FileRenamer, TextPage, TextPageReader,
 };
-use arcnix_core::local_desktop::{Target, join};
-use arcnix_core::observability::host_capabilities::DiskInventoryReader;
-use arcnix_core::observability::metrics::ResourceReader;
-use arcnix_core::settings_capabilities::{
+use arcnix_core::connection::local_desktop::{Target, join};
+use arcnix_core::desktop::desktop_customization::DesktopItems;
+use arcnix_core::desktop::settings_capabilities::{
     DesktopPreferencesReader, DesktopPreferencesWriter, HostClockReader, LocalDesktopPreferences,
 };
+use arcnix_core::observability::host_capabilities::DiskInventoryReader;
+use arcnix_core::observability::metrics::ResourceReader;
 
 use super::worker::{Action, FileFailure, Update, create_named_entry};
 use crate::server_apps_worker::{Action as AppAction, Reply};
@@ -45,15 +45,17 @@ impl Session {
                     matches!(target, Target::Native),
                     "Shell history is available for this computer's own shells"
                 );
-                Reply::ShellHistory(arcnix_core::shell_history::read_local(
+                Reply::ShellHistory(arcnix_core::connection::shell_history::read_local(
                     std::path::Path::new(&self.home),
                 )?)
             }
-            AppAction::ReadTimeZone => Reply::TimeZone(arcnix_core::desktop_time_zone::TimeZones {
-                system: false,
-                name: None,
-                choices: Vec::new(),
-            }),
+            AppAction::ReadTimeZone => {
+                Reply::TimeZone(arcnix_core::desktop::desktop_time_zone::TimeZones {
+                    system: false,
+                    name: None,
+                    choices: Vec::new(),
+                })
+            }
             AppAction::FileLocations => Reply::FileLocations(target.locations(&self.home)?),
             AppAction::RemoveWallpaperCache(request) => {
                 request.remove_cached()?;
@@ -70,7 +72,7 @@ impl Session {
                     {
                         entries.push(FileEntry {
                             hidden_attribute: m.hidden_attribute,
-                            name: arcnix_core::file_associations::filename(&path).into(),
+                            name: arcnix_core::files::file_associations::filename(&path).into(),
                             path,
                             is_dir: m.directory,
                             is_symlink: false,
@@ -175,7 +177,7 @@ impl Session {
             Action::RemoteRename(from, to) => match target.rename_entry(&from, &to) {
                 Ok(()) => Update::Renamed {
                     remote: true,
-                    name: arcnix_core::file_associations::filename(&to).into(),
+                    name: arcnix_core::files::file_associations::filename(&to).into(),
                 },
                 Err(error) => Update::Error(format!("{error:#}")),
             },

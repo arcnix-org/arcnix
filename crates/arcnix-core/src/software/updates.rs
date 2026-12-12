@@ -602,7 +602,7 @@ pub fn prepare(
         progress(asset.size, asset.size);
         return Ok(cached);
     }
-    let stage = root.join(crate::new_id());
+    let stage = root.join(crate::config::model::new_id());
     fs::create_dir(&stage)?;
     let archive = stage.join("portable.zip");
     let candidate = stage.join(match release.package {
@@ -612,7 +612,7 @@ pub fn prepare(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let temporary_receipt = root.join(format!("ready-{}.tmp", crate::new_id()));
+    let temporary_receipt = root.join(format!("ready-{}.tmp", crate::config::model::new_id()));
     let result = runtime.block_on(async {
         let executable_digest = if release.package == Package::WindowsSetup {
             fetch(source, asset, &candidate, &check, &mut progress).await?;
@@ -889,7 +889,8 @@ mod tests {
     }
     #[test]
     fn verifies_downloads_reuses_verified_cache_and_cleans_corruption() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("arcnix-updates-{}", crate::new_id()));
+        let root =
+            std::env::temp_dir().join(format!("arcnix-updates-{}", crate::config::model::new_id()));
         fs::create_dir(&root)?;
         let bytes = payload();
         let expected = format!("{:x}", Sha256::digest(&bytes));

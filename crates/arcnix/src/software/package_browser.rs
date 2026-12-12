@@ -1,4 +1,4 @@
-use arcnix_core::packages::{Package, PackageAction, SystemEnvironment};
+use arcnix_core::software::packages::{Package, PackageAction, SystemEnvironment};
 
 use crate::*;
 
@@ -28,10 +28,9 @@ impl Ui {
                 && s.software.pending.is_none()
                 && (!require_manager
                     || s.software.source == 1
-                    || s.software
-                        .environment
-                        .as_ref()
-                        .is_some_and(|e| arcnix_core::software_install::supported(e.manager)))
+                    || s.software.environment.as_ref().is_some_and(|e| {
+                        arcnix_core::software::software_install::supported(e.manager)
+                    }))
         })
     }
     pub(crate) fn software_detect(&self) {
@@ -58,8 +57,8 @@ impl Ui {
         let source = self.state.with(software_source);
         let serial = self.send(
             if source
-                == arcnix_core::software_install::Source::Native(
-                    arcnix_core::packages::PackageManager::Apt,
+                == arcnix_core::software::software_install::Source::Native(
+                    arcnix_core::software::packages::PackageManager::Apt,
                 )
             {
                 Action::PackageSearch(query)
@@ -84,8 +83,8 @@ impl Ui {
         let source = self.state.with(software_source);
         let serial = self.send(
             if source
-                == arcnix_core::software_install::Source::Native(
-                    arcnix_core::packages::PackageManager::Apt,
+                == arcnix_core::software::software_install::Source::Native(
+                    arcnix_core::software::packages::PackageManager::Apt,
                 )
             {
                 Action::PackageInstalled
@@ -119,19 +118,19 @@ pub(crate) fn event(ui: &Ui, serial: u64, event: Event) {
             }
             let supported = result
                 .as_ref()
-                .is_ok_and(|e| arcnix_core::software_install::supported(e.manager));
+                .is_ok_and(|e| arcnix_core::software::software_install::supported(e.manager));
             ui.state.revise(|s| {
                 s.software.pending = None;
                 match result {
                     Ok(env) => {
                         s.software.error.clear();
                         s.software.packages.clear();
-                        s.software.status = if arcnix_core::software_install::supported(env.manager)
-                        {
-                            "系统识别完成".into()
-                        } else {
-                            format!("No supported package manager: {}", env.manager.label())
-                        };
+                        s.software.status =
+                            if arcnix_core::software::software_install::supported(env.manager) {
+                                "系统识别完成".into()
+                            } else {
+                                format!("No supported package manager: {}", env.manager.label())
+                            };
                         s.software.environment = Some(env);
                     }
                     Err(e) => {
@@ -188,7 +187,7 @@ fn ready(s: &State) -> bool {
             s.software
                 .environment
                 .as_ref()
-                .is_some_and(|e| arcnix_core::software_install::supported(e.manager))
+                .is_some_and(|e| arcnix_core::software::software_install::supported(e.manager))
         }
 }
 
@@ -386,14 +385,14 @@ fn package_table(ui: Ui) -> impl Widget {
                                 btn("Upgrade…", move || {
                                     upgrade.software_source_action(
                                         vec![package.get().name],
-                                        arcnix_core::software_install::Action::Upgrade,
+                                        arcnix_core::software::software_install::Action::Upgrade,
                                     )
                                 })
                                 .enabled(state.map(|s| ready(s) && !scripts_ui::busy(s))),
                                 btn("Remove…", move || {
                                     remove.software_source_action(
                                         vec![package.get().name],
-                                        arcnix_core::software_install::Action::Remove,
+                                        arcnix_core::software::software_install::Action::Remove,
                                     )
                                 })
                                 .enabled(state.map(|s| ready(s) && !scripts_ui::busy(s))),
@@ -422,16 +421,16 @@ fn package_table(ui: Ui) -> impl Widget {
     ))
 }
 
-pub(super) fn software_source(s: &State) -> arcnix_core::software_install::Source {
+pub(super) fn software_source(s: &State) -> arcnix_core::software::software_install::Source {
     if s.software.source == 1 {
-        arcnix_core::software_install::Source::Snap
+        arcnix_core::software::software_install::Source::Snap
     } else {
-        arcnix_core::software_install::Source::Native(
+        arcnix_core::software::software_install::Source::Native(
             s.software
                 .environment
                 .as_ref()
                 .map(|e| e.manager)
-                .unwrap_or(arcnix_core::packages::PackageManager::Unknown),
+                .unwrap_or(arcnix_core::software::packages::PackageManager::Unknown),
         )
     }
 }

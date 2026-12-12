@@ -62,7 +62,7 @@ jobs:
             build-essential pkg-config perl libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev zsh fish python3-paramiko
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - name: Check partial and complete SFTP directory listings on loopback
+      - name: Check SFTP directory listings and editor reader lifetimes on loopback
         shell: bash
         timeout-minutes: 5
         run: |
@@ -76,11 +76,14 @@ jobs:
             sleep 0.1
           done
           address=$(jq -er '.address' "$ready")
-          scenario=non_utf8_names_allow_partial_browsing_but_require_complete_tree_listings
-          ARCNIX_TEST_SSH_ADDR="$address" cargo test --locked -p arcnix-core --test sftp_integration \
-            -- --ignored --exact "$scenario" --color never --format pretty | tee "$RUNNER_TEMP/sftp.log"
-          # libtest also exits successfully when the exact filter matches no tests.
-          grep -Fx "test $scenario ... ok" "$RUNNER_TEMP/sftp.log"
+          for scenario in \
+            non_utf8_names_allow_partial_browsing_but_require_complete_tree_listings \
+            file_capabilities_seek_page_and_cancel_without_replacing_the_destination; do
+            ARCNIX_TEST_SSH_ADDR="$address" cargo test --locked -p arcnix-core --test sftp_integration \
+              -- --ignored --exact "$scenario" --color never --format pretty | tee "$RUNNER_TEMP/sftp.log"
+            # libtest also exits successfully when the exact filter matches no tests.
+            grep -Fx "test $scenario ... ok" "$RUNNER_TEMP/sftp.log"
+          done
       - name: Test process actions through a fish login shell
         run: cargo test --locked -p arcnix-core process_actions --lib
         env:

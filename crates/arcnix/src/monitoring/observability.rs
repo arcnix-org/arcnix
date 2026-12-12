@@ -12,7 +12,7 @@ use crate::*;
 pub(crate) struct MetricState {
     pub section: monitor_ui::Section,
     pub gpu_id: String,
-    pub remote_platform: Option<arcnix_core::host::HostOs>,
+    pub remote_platform: Option<arcnix_core::connection::host::HostOs>,
     pub pending: Option<u64>,
     previous: Option<ResourceSnapshot>,
     pub usage: Option<ResourceUsage>,

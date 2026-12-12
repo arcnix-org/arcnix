@@ -125,7 +125,7 @@ pub(crate) fn has_linux_details(s: &State) -> bool {
     s.local_desktop.is_none()
         && s.metrics
             .remote_platform
-            .is_none_or(|os| os == arcnix_core::host::HostOs::Linux)
+            .is_none_or(|os| os == arcnix_core::connection::host::HostOs::Linux)
 }
 
 pub(crate) fn set_section(s: &mut State, section: Section) {

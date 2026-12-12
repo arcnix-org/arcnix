@@ -10,7 +10,7 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::browser::{
+use arcnix_core::desktop::browser::{
     CertificateException, CertificateProblem, downloadable_address, parse_address, pem_der,
 };
 use glory::wry::shell::NativeWindow;
@@ -456,7 +456,10 @@ impl Host {
                     web_browser::visible_tabs(s)
                         .find(|(_, tab, _)| tab.id == id)
                         .map(|(window, ..)| {
-                            window_tabs::page(arcnix_core::server_apps::DesktopApp::Browser, window)
+                            window_tabs::page(
+                                arcnix_core::desktop::server_apps::DesktopApp::Browser,
+                                window,
+                            )
                         })
                         .filter(|page| *page != s.workspace_page)
                 }) {
@@ -1143,7 +1146,7 @@ fn observe_resources(
                 Some("Stylesheet" | "Script" | "Font" | "Image")
             )
             && let Ok(destination) =
-                arcnix_core::browser_proxy::forwarding_destination(request.request.url)
+                arcnix_core::connection::browser_proxy::forwarding_destination(request.request.url)
         {
             let mut pending = started.borrow_mut();
             if pending.len() < 512 {

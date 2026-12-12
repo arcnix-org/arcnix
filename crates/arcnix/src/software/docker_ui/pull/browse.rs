@@ -3,7 +3,7 @@
 //! their own, so a slow registry doesn't hold up the Docker app.
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arcnix_core::docker_registry::{self, Repository, Tag};
+use arcnix_core::software::docker_registry::{self, Repository, Tag};
 
 use super::*;
 

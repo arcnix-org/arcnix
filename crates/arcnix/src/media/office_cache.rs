@@ -4,9 +4,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::remote::RemoteSession;
-use arcnix_core::store::ConfigStore;
-use arcnix_core::text_files::Version;
+use arcnix_core::config::store::ConfigStore;
+use arcnix_core::connection::remote::RemoteSession;
+use arcnix_core::files::text_files::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -197,9 +197,9 @@ impl Cache {
 
     fn file(&self, hash: &[u8; 32]) -> PathBuf {
         let hash = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let ext =
-            arcnix_core::file_associations::extension(&self.path).expect("validated Office path");
-        let name = arcnix_core::file_associations::filename(&self.path);
+        let ext = arcnix_core::files::file_associations::extension(&self.path)
+            .expect("validated Office path");
+        let name = arcnix_core::files::file_associations::filename(&self.path);
         if name.len() <= 120 && crate::safe_local_name(name) {
             self.directory.join(format!("{hash}-{name}"))
         } else {

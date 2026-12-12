@@ -1,4 +1,4 @@
-use arcnix_core::server_apps::{FilesPreferences, FolderColor};
+use arcnix_core::desktop::server_apps::{FilesPreferences, FolderColor};
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{btn, icon_action};
@@ -107,7 +107,7 @@ impl Cleanup {
     }
 }
 
-fn check_missing_paths(ui: &Ui, deleted: Option<&[arcnix_core::deletion::Target]>) {
+fn check_missing_paths(ui: &Ui, deleted: Option<&[arcnix_core::files::deletion::Target]>) {
     let report = deleted.is_none();
     let Some(snapshot) = ui.state.with(|s| {
         (editable(s) && (!report || !s.server_apps.files_cleanup.checking_manually()))
@@ -234,7 +234,7 @@ pub(crate) fn cleanup_settings(ui: Ui) -> impl Widget {
     )))
 }
 
-pub(crate) fn check_permanently_deleted(ui: &Ui, targets: &[arcnix_core::deletion::Target]) {
+pub(crate) fn check_permanently_deleted(ui: &Ui, targets: &[arcnix_core::files::deletion::Target]) {
     if !targets.is_empty() {
         check_missing_paths(ui, Some(targets));
     }

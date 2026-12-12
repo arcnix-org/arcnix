@@ -12,9 +12,9 @@ use anyhow::{Context, Result, ensure};
 #[cfg(windows)]
 use sha2::{Digest, Sha256};
 
-use crate::FileEntry;
-use crate::permissions::Metadata;
-use crate::text_files::{Document, TextRange, TextSnapshot, Version};
+use crate::config::model::FileEntry;
+use crate::files::permissions::Metadata;
+use crate::files::text_files::{Document, TextRange, TextSnapshot, Version};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -33,7 +33,7 @@ impl<T: Read + Seek> ReadSeek for T {}
 
 impl crate::observability::metrics::ResourceReader for Target {
     fn sample_gpus(&self) -> Result<Vec<crate::observability::gpu::Gpu>> {
-        use crate::host::HostOs;
+        use crate::connection::host::HostOs;
         use crate::observability::gpu;
         ensure!(
             self.supports_metrics(),
@@ -105,7 +105,7 @@ impl crate::observability::host_capabilities::DiskInventoryReader for Target {
         {
             use std::os::windows::process::CommandExt;
 
-            use crate::host::{parse_powershell_json, powershell_json_script};
+            use crate::connection::host::{parse_powershell_json, powershell_json_script};
             use crate::observability::windows_host::{DISKS, DiskReply};
             if matches!(self, Self::Wsl(_)) {
                 let bytes =
@@ -173,8 +173,8 @@ impl Target {
             #[cfg(windows)]
             Self::Wsl(name) => {
                 use std::os::windows::process::CommandExt;
-                crate::wsl::profile_host(name)?;
-                let mut command = Command::new(crate::wsl::launcher_path()?);
+                crate::connection::wsl::profile_host(name)?;
+                let mut command = Command::new(crate::connection::wsl::launcher_path()?);
                 command.creation_flags(0x08000000);
                 command.args(["--distribution", name, "--cd", "/", "--exec", "/bin/sh"]);
                 Ok(command)
@@ -202,7 +202,7 @@ impl Target {
         Self::run_command(command, args[0], input)
     }
 
-    pub fn system_power(&self, action: crate::host::PowerAction) -> Result<()> {
+    pub fn system_power(&self, action: crate::connection::host::PowerAction) -> Result<()> {
         self.require_write()?;
         ensure!(
             matches!(self, Self::Native),
@@ -222,20 +222,20 @@ impl Target {
         }
         #[cfg(target_os = "linux")]
         self.run_script(
-            &action.unix_command(crate::host::HostOs::Linux)?,
+            &action.unix_command(crate::connection::host::HostOs::Linux)?,
             &[action.key()],
             &[],
         )?;
         #[cfg(target_os = "macos")]
         self.run_script(
-            &action.unix_command(crate::host::HostOs::MacOs)?,
+            &action.unix_command(crate::connection::host::HostOs::MacOs)?,
             &[action.key()],
             &[],
         )?;
         Ok(())
     }
 
-    pub fn device_info(&self) -> Result<crate::device_info::DeviceInfo> {
+    pub fn device_info(&self) -> Result<crate::desktop::device_info::DeviceInfo> {
         #[cfg(windows)]
         if !matches!(self, Self::Wsl(_)) {
             use std::os::windows::process::CommandExt;
@@ -244,13 +244,17 @@ impl Target {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                crate::device_info::WINDOWS,
+                crate::desktop::device_info::WINDOWS,
             ]);
             let output = Self::run_command(command, "device information", &[])?;
-            return crate::device_info::DeviceInfo::parse(std::str::from_utf8(&output)?);
+            return crate::desktop::device_info::DeviceInfo::parse(std::str::from_utf8(&output)?);
         }
-        let output = self.run_script(crate::device_info::UNIX, &["device information"], &[])?;
-        crate::device_info::DeviceInfo::parse(&String::from_utf8_lossy(&output))
+        let output = self.run_script(
+            crate::desktop::device_info::UNIX,
+            &["device information"],
+            &[],
+        )?;
+        crate::desktop::device_info::DeviceInfo::parse(&String::from_utf8_lossy(&output))
     }
 
     fn run_command(mut command: Command, operation: &str, input: &[u8]) -> Result<Vec<u8>> {
@@ -301,7 +305,7 @@ impl Target {
                     return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
                 }
                 ("read" | "write", Some(42)) => {
-                    return Err(crate::file_capabilities::VersionConflict(
+                    return Err(crate::connection::file_capabilities::VersionConflict(
                         "File changed since opening. Reload before saving",
                     )
                     .into());
@@ -325,7 +329,7 @@ impl Target {
             return windows_host::home();
         }
         let path = String::from_utf8(self.run(&["home"], &[])?)?;
-        crate::terminal::validate_directory(&path)?;
+        crate::connection::terminal::validate_directory(&path)?;
         Ok(path)
     }
 
@@ -339,10 +343,10 @@ impl Target {
         } else {
             path.into()
         };
-        crate::terminal::validate_directory(&path)?;
+        crate::connection::terminal::validate_directory(&path)?;
         #[cfg(unix)]
         {
-            let (directory, entries) = crate::local::list_dir(std::path::Path::new(&path))?;
+            let (directory, entries) = crate::files::local::list_dir(std::path::Path::new(&path))?;
             Ok((
                 directory.to_str().context("Invalid directory name")?.into(),
                 entries,
@@ -396,7 +400,7 @@ impl Target {
         if !matches!(self, Self::Wsl(_)) {
             return windows_host::metadata(path);
         }
-        crate::terminal::validate_directory(path)?;
+        crate::connection::terminal::validate_directory(path)?;
         let output = self.run(&["properties", path], &[])?;
         let output = String::from_utf8_lossy(&output);
         let mut lines = output.lines();
@@ -413,7 +417,7 @@ impl Target {
         if !matches!(self, Self::Wsl(_)) {
             return windows_host::metadata(path);
         }
-        crate::terminal::validate_directory(path)?;
+        crate::connection::terminal::validate_directory(path)?;
         metadata(std::str::from_utf8(&self.run(&["stat", path], &[])?)?)
     }
     pub fn resolve_alias(&self, path: &str) -> Result<(String, bool)> {
@@ -429,12 +433,12 @@ impl Target {
         let metadata = self.metadata(resolved)?;
         Ok((resolved.into(), metadata.directory))
     }
-    pub fn locations(&self, home: &str) -> Result<Vec<crate::remote::FileLocation>> {
+    pub fn locations(&self, home: &str) -> Result<Vec<crate::connection::remote::FileLocation>> {
         #[cfg(windows)]
         if !matches!(self, Self::Wsl(_)) {
             return windows_host::locations(home);
         }
-        use crate::remote::FileLocation;
+        use crate::connection::remote::FileLocation;
         let mut entries = vec![FileLocation {
             name: "Home",
             path: home.into(),
@@ -463,7 +467,7 @@ impl Target {
         if !matches!(self, Self::Wsl(_)) {
             return windows_host::create(parent, name, directory);
         }
-        crate::terminal::validate_directory(parent)?;
+        crate::connection::terminal::validate_directory(parent)?;
         ensure!(
             !name.is_empty() && !matches!(name, "." | "..") && !name.contains('/'),
             "Invalid file name"
@@ -522,7 +526,7 @@ impl Target {
         }
         validate_file(path)?;
         ensure!(
-            bytes.len() <= crate::text_files::LIMIT,
+            bytes.len() <= crate::files::text_files::LIMIT,
             "Edited file exceeds 1 MiB"
         );
         let (digest, signature): (String, String) = if let Some(v) = base {
@@ -543,8 +547,13 @@ impl Target {
         self.run(&["write", path, &digest, &signature], bytes)?;
         self.read(path)
     }
-    pub fn read_image(&self, path: &str) -> Result<crate::desktop_customization::WallpaperImage> {
-        crate::desktop_customization::read_image(path, |limit| self.read_bounded_file(path, limit))
+    pub fn read_image(
+        &self,
+        path: &str,
+    ) -> Result<crate::desktop::desktop_customization::WallpaperImage> {
+        crate::desktop::desktop_customization::read_image(path, |limit| {
+            self.read_bounded_file(path, limit)
+        })
     }
 
     pub fn read_bounded_file(&self, path: &str, limit: usize) -> Result<Vec<u8>> {
@@ -606,7 +615,7 @@ impl Target {
         offset: u64,
         snapshot: TextSnapshot,
     ) -> Result<TextRange> {
-        use crate::text_files::{PAGE_BYTES, decode_page};
+        use crate::files::text_files::{PAGE_BYTES, decode_page};
         ensure!(
             offset <= snapshot.size && offset.is_multiple_of(PAGE_BYTES),
             "Invalid page offset"
@@ -649,7 +658,7 @@ impl Target {
         {
             return Ok((previous, stamp));
         }
-        let result = crate::text_files::sample_tail(&mut file, current, previous, stamp)?;
+        let result = crate::files::text_files::sample_tail(&mut file, current, previous, stamp)?;
         let after = self.metadata(path)?;
         ensure!(
             after.size > current.size
@@ -659,17 +668,17 @@ impl Target {
         Ok(result)
     }
 
-    pub fn clock(&self) -> Result<crate::server_apps::ClockSample> {
+    pub fn clock(&self) -> Result<crate::desktop::server_apps::ClockSample> {
         #[cfg(windows)]
         if !matches!(self, Self::Wsl(_)) {
             return windows_host::clock();
         }
-        crate::server_apps::parse_clock(&String::from_utf8(self.run(&["clock"], &[])?)?)
+        crate::desktop::server_apps::parse_clock(&String::from_utf8(self.run(&["clock"], &[])?)?)
     }
 }
 
 fn validate_file(path: &str) -> Result<()> {
-    crate::terminal::validate_directory(path)?;
+    crate::connection::terminal::validate_directory(path)?;
     ensure!(
         !matches!(path.rsplit('/').next(), None | Some("" | "." | "..")),
         "Expected a file path"
@@ -705,14 +714,15 @@ mod tests {
 
     #[test]
     fn native_files_preserve_format_and_reject_stale_writes() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("arcnix-local-{}", crate::new_id()));
+        let root =
+            std::env::temp_dir().join(format!("arcnix-local-{}", crate::config::model::new_id()));
         std::fs::create_dir(&root)?;
         let result = (|| -> Result<()> {
             let target = Target::Native;
             let directory = root.to_str().context("Missing test path")?;
             let name = "test 'desk' λ.md";
             let path = join(directory, name);
-            use crate::file_capabilities::FileErrorKind;
+            use crate::connection::file_capabilities::FileErrorKind;
             for missing in [&path, &join(directory, "absent/parent/missing.md")] {
                 for error in [target.metadata(missing).err(), target.read(missing).err()] {
                     let error = error.context("missing file resolved")?;

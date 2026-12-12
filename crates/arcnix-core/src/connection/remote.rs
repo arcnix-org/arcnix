@@ -13,11 +13,11 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use sha2::{Digest, Sha256};
 use ssh2::{ErrorCode, MethodType, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 
-use crate::transfer::{
-    ConflictAction, PlannedFile, TransferConflict, TransferPlan, TransferSummary,
-};
-use crate::{
+use crate::config::model::{
     AuthMethod, CommandOutput, FileEntry, ServerInfo, ServerProfile, TransferDirection, new_id,
+};
+use crate::files::transfer::{
+    ConflictAction, PlannedFile, TransferConflict, TransferPlan, TransferSummary,
 };
 
 #[path = "remote_direct.rs"]
@@ -42,6 +42,7 @@ pub use file_admin::{
     AdminTextRetry, ManagedFileRetry, PermissionsRetry, SudoPasswordRequired,
     file_permission_denied,
 };
+pub use file_pager::{EditorSession, RemoteEditor};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -80,8 +81,8 @@ fn addressable_name(bytes: Vec<u8>) -> Option<String> {
 }
 
 struct DeleteFiles<'a>(&'a Sftp);
-fn deletion_stamp(stat: ssh2::FileStat) -> crate::deletion::Stamp {
-    use crate::deletion::Kind;
+fn deletion_stamp(stat: ssh2::FileStat) -> crate::files::deletion::Stamp {
+    use crate::files::deletion::Kind;
     let kind = if stat.file_type().is_symlink() {
         Kind::Link
     } else if stat.is_dir() {
@@ -89,13 +90,13 @@ fn deletion_stamp(stat: ssh2::FileStat) -> crate::deletion::Stamp {
     } else {
         Kind::File
     };
-    crate::deletion::Stamp {
+    crate::files::deletion::Stamp {
         kind,
         size: stat.size.unwrap_or(0),
         modified: stat.mtime,
     }
 }
-impl crate::deletion::FileSystem for DeleteFiles<'_> {
+impl crate::files::deletion::FileSystem for DeleteFiles<'_> {
     fn normalize(&self, path: &str) -> Result<PathBuf> {
         validate_path(path)?;
         ensure!(
@@ -110,7 +111,7 @@ impl crate::deletion::FileSystem for DeleteFiles<'_> {
         );
         Ok(PathBuf::from(path))
     }
-    fn stat(&self, path: &Path) -> Result<crate::deletion::Stamp> {
+    fn stat(&self, path: &Path) -> Result<crate::files::deletion::Stamp> {
         let stat = self.0.lstat(path)?;
         Ok(deletion_stamp(stat))
     }
@@ -125,7 +126,7 @@ impl crate::deletion::FileSystem for DeleteFiles<'_> {
         &self,
         path: &Path,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Vec<(PathBuf, crate::deletion::Stamp)>> {
+    ) -> Result<Vec<(PathBuf, crate::files::deletion::Stamp)>> {
         let mut entries = Vec::new();
         let mut directory = self.0.opendir(path)?;
         loop {
@@ -145,8 +146,8 @@ impl crate::deletion::FileSystem for DeleteFiles<'_> {
         }
         Ok(entries)
     }
-    fn remove(&self, path: &Path, kind: crate::deletion::Kind) -> Result<()> {
-        if kind == crate::deletion::Kind::Directory {
+    fn remove(&self, path: &Path, kind: crate::files::deletion::Kind) -> Result<()> {
+        if kind == crate::files::deletion::Kind::Directory {
             self.0.rmdir(path)?;
         } else {
             self.0.unlink(path)?;
@@ -292,17 +293,8 @@ pub struct RemoteSession {
     resume_scope: String,
     session: Session,
     sftp: Option<Sftp>,
-    pub(super) host_os: std::sync::OnceLock<crate::host::HostOs>,
+    pub(super) host_os: std::sync::OnceLock<crate::connection::host::HostOs>,
     connection_id: std::sync::OnceLock<String>,
-    editor: EditorReaders,
-}
-
-/// Editor resources have a shorter lifetime than the SSH transport.
-/// Replace the entire set on editor teardown, including future reader types.
-#[derive(Default)]
-struct EditorReaders {
-    search_reader: Option<SearchReader>,
-    admin_pages: std::collections::HashMap<u64, file_pager::Reader>,
 }
 
 /// The server presented a different key than the one trusted for its address.
@@ -441,15 +433,6 @@ fn kexinit_host_key_algorithms(payload: &[u8]) -> Result<Vec<String>> {
         .collect())
 }
 
-struct SearchReader {
-    cursor: u64,
-    path: String,
-    snapshot: crate::text_files::TextSnapshot,
-    next: u64,
-    overlap: Vec<u8>,
-    file: ssh2::File,
-}
-
 impl PendingConnection {
     pub fn open(profile: &ServerProfile) -> Result<Self> {
         let settings = profile.connection.unwrap_or_default();
@@ -585,12 +568,12 @@ impl PendingConnection {
                     "Open this local WSL profile in its direct workspace"
                 );
                 ensure!(
-                    profile.host == crate::wsl::profile_host(distribution)?,
+                    profile.host == crate::connection::wsl::profile_host(distribution)?,
                     "Invalid WSL profile address"
                 );
                 (
                     "127.0.0.1",
-                    Some(crate::wsl::host_keys(distribution, deadline)?),
+                    Some(crate::connection::wsl::host_keys(distribution, deadline)?),
                 )
             }
             None => (host, None),
@@ -651,7 +634,10 @@ impl PendingConnection {
         }
         #[cfg(windows)]
         if let Some(name) = &profile.wsl_distribution {
-            session.set_tcp_stream(crate::wsl::keep_running(name, socket.try_clone()?)?);
+            session.set_tcp_stream(crate::connection::wsl::keep_running(
+                name,
+                socket.try_clone()?,
+            )?);
         } else {
             session.set_tcp_stream(socket.try_clone()?);
         }
@@ -691,7 +677,7 @@ impl PendingConnection {
             Ok(sftp) => Some(sftp),
             Err(error) => {
                 let error = anyhow::Error::new(error).context("Cannot start SFTP subsystem");
-                if crate::transport_error::is_connection_error(&error) {
+                if crate::connection::transport_error::is_connection_error(&error) {
                     return Err(error);
                 }
                 None
@@ -703,7 +689,6 @@ impl PendingConnection {
             sftp,
             host_os: Default::default(),
             connection_id: Default::default(),
-            editor: EditorReaders::default(),
         })
     }
 
@@ -771,10 +756,6 @@ impl PendingConnection {
 }
 
 impl RemoteSession {
-    pub fn close_editor_readers(&mut self) {
-        self.editor = EditorReaders::default();
-    }
-
     pub(crate) fn connection_id(&self) -> &str {
         self.connection_id.get_or_init(new_id)
     }
@@ -796,11 +777,11 @@ impl RemoteSession {
     pub fn poll_text_tail(
         &self,
         path: &str,
-        previous: crate::text_files::TextSnapshot,
+        previous: crate::files::text_files::TextSnapshot,
         stamp: Option<[u8; 32]>,
-    ) -> Result<(crate::text_files::TextSnapshot, [u8; 32])> {
-        use crate::deletion::FileSystem;
-        use crate::text_files::TextSnapshot;
+    ) -> Result<(crate::files::text_files::TextSnapshot, [u8; 32])> {
+        use crate::files::deletion::FileSystem;
+        use crate::files::text_files::TextSnapshot;
         let sftp = self.sftp()?;
         let path = DeleteFiles(sftp).normalize(path)?;
         let stat = sftp.lstat(&path)?;
@@ -821,7 +802,7 @@ impl RemoteSession {
             "Linked paths cannot be followed"
         );
         let mut file = sftp.open(&path)?;
-        let result = crate::text_files::sample_tail(
+        let result = crate::files::text_files::sample_tail(
             &mut file,
             TextSnapshot {
                 size,
@@ -840,92 +821,13 @@ impl RemoteSession {
         Ok(result)
     }
 
-    pub fn read_text_range(
-        &mut self,
-        path: &str,
-        offset: u64,
-        snapshot: crate::text_files::TextSnapshot,
-        cursor: Option<u64>,
-        check: impl Fn() -> Result<()>,
-    ) -> Result<crate::text_files::TextRange> {
-        use std::io::{Seek, SeekFrom};
-
-        use crate::deletion::FileSystem;
-        use crate::text_files::PAGE_BYTES;
-        ensure!(
-            offset <= snapshot.size && offset.is_multiple_of(PAGE_BYTES),
-            "Invalid page offset"
-        );
-        let next = offset.saturating_add(PAGE_BYTES).min(snapshot.size);
-        let start = offset.saturating_sub(3);
-        let end = next.saturating_add(1).min(snapshot.size);
-        let verify = |stat: ssh2::FileStat| -> Result<()> {
-            // Search the original extent of a growing log. A shorter file or an
-            // in-place change with a new timestamp invalidates that snapshot.
-            ensure!(
-                stat.is_file()
-                    && stat.size.is_some_and(|len| len > snapshot.size
-                        || (len == snapshot.size && stat.mtime == snapshot.modified)),
-                "Remote file changed. Run the search again."
-            );
-            Ok(())
-        };
-        let cached = cursor.and_then(|id| {
-            self.editor.search_reader.take_if(|r| {
-                r.cursor == id && r.path == path && r.snapshot == snapshot && r.next == offset
-            })
-        });
-        let (mut file, mut bytes) = if let Some(reader) = cached {
-            (reader.file, reader.overlap)
-        } else {
-            let sftp = self.sftp()?;
-            let normalized = DeleteFiles(sftp).normalize(path)?;
-            ensure!(
-                sftp.realpath(&normalized)? == normalized,
-                "Linked paths cannot be searched"
-            );
-            verify(sftp.lstat(&normalized)?)?;
-            let mut file = sftp.open(&normalized)?;
-            verify(file.stat()?)?;
-            file.seek(SeekFrom::Start(start))?;
-            (file, Vec::new())
-        };
-        let buffered = bytes.len();
-        bytes.resize((end - start) as usize, 0);
-        for part in bytes[buffered..].chunks_mut(32768) {
-            check()?;
-            file.read_exact(part)?;
-        }
-        verify(file.stat()?)?;
-        let range = crate::text_files::decode_page(&bytes, start, offset, next)?;
-        if let Some(cursor) = cursor
-            && range.next < snapshot.size
-        {
-            self.editor.search_reader = Some(SearchReader {
-                cursor,
-                path: path.to_owned(),
-                snapshot,
-                next,
-                overlap: bytes[(next - 3 - start) as usize..].to_vec(),
-                file,
-            });
-        }
-        Ok(range)
-    }
-
-    pub fn close_search_reader(&mut self, cursor: Option<u64>) {
-        self.editor
-            .search_reader
-            .take_if(|reader| cursor.is_none_or(|id| reader.cursor == id));
-    }
-
     fn text_path(&self, path: &str) -> Result<PathBuf> {
-        use crate::deletion::FileSystem;
+        use crate::files::deletion::FileSystem;
         let files = DeleteFiles(self.sftp()?);
         let path = files.normalize(path)?;
         for parent in path.ancestors().skip(1).filter(|p| p.file_name().is_some()) {
             ensure!(
-                files.stat(parent)?.kind == crate::deletion::Kind::Directory,
+                files.stat(parent)?.kind == crate::files::deletion::Kind::Directory,
                 "Linked parent is not supported"
             );
         }
@@ -936,7 +838,7 @@ impl RemoteSession {
         &self,
         path: &str,
         check: impl Fn() -> Result<()>,
-    ) -> Result<crate::text_files::Document> {
+    ) -> Result<crate::files::text_files::Document> {
         check()?;
         let path = self.text_path(path)?;
         let before = self.sftp()?.lstat(&path)?;
@@ -945,7 +847,7 @@ impl RemoteSession {
                 && !before.file_type().is_symlink()
                 && before
                     .size
-                    .is_some_and(|n| n <= crate::text_files::LIMIT as u64),
+                    .is_some_and(|n| n <= crate::files::text_files::LIMIT as u64),
             "Only regular UTF-8 files up to 1 MiB can be edited"
         );
         let mut file = self.sftp()?.open(&path)?;
@@ -958,7 +860,7 @@ impl RemoteSession {
                 break;
             }
             ensure!(
-                bytes.len() + count <= crate::text_files::LIMIT,
+                bytes.len() + count <= crate::files::text_files::LIMIT,
                 "Text file exceeds 1 MiB"
             );
             bytes.extend_from_slice(&buffer[..count]);
@@ -975,7 +877,7 @@ impl RemoteSession {
                 && bytes.len() as u64 == before.size.unwrap_or(0),
             "Remote file changed while reading; reload it"
         );
-        let mut document = crate::text_files::Document::decode(
+        let mut document = crate::files::text_files::Document::decode(
             path_string(&path)?.replace('\\', "/"),
             bytes,
             before.mtime,
@@ -987,15 +889,15 @@ impl RemoteSession {
     }
     pub fn save_text(
         &self,
-        document: &crate::text_files::Document,
+        document: &crate::files::text_files::Document,
         content: &str,
         check: impl Fn() -> Result<()>,
-    ) -> Result<crate::text_files::Document> {
+    ) -> Result<crate::files::text_files::Document> {
         let bytes = document.encode(content)?;
         let current = self.read_text(&document.path, &check)?;
         ensure!(
             current.version == document.version,
-            crate::file_capabilities::VersionConflict(
+            crate::connection::file_capabilities::VersionConflict(
                 "Remote file changed since it was opened. Reload before saving; the file was not overwritten."
             )
         );
@@ -1006,12 +908,12 @@ impl RemoteSession {
         &self,
         path: &str,
         bytes: &[u8],
-        replace: Option<crate::text_files::TextSnapshot>,
+        replace: Option<crate::files::text_files::TextSnapshot>,
         check: impl Fn() -> Result<()>,
-    ) -> Result<crate::text_files::Document> {
+    ) -> Result<crate::files::text_files::Document> {
         check()?;
         ensure!(
-            bytes.len() <= crate::text_files::LIMIT,
+            bytes.len() <= crate::files::text_files::LIMIT,
             "Edited file exceeds 1 MiB"
         );
         let existing = if let Some(expected) = replace {
@@ -1035,7 +937,7 @@ impl RemoteSession {
         &self,
         path: &str,
         limit: usize,
-    ) -> Result<(Vec<u8>, crate::text_files::Version)> {
+    ) -> Result<(Vec<u8>, crate::files::text_files::Version)> {
         let checked = self.text_path(path)?;
         let stat = || self.sftp()?.lstat(&checked).map_err(anyhow::Error::from);
         let before = stat()?;
@@ -1053,7 +955,7 @@ impl RemoteSession {
             after.is_file() && after.size == Some(bytes.len() as u64),
             "Remote file changed while reading; reopen it."
         );
-        let version = crate::text_files::Version {
+        let version = crate::files::text_files::Version {
             hash: Sha256::digest(&bytes).into(),
             size: bytes.len() as u64,
             modified: after.mtime,
@@ -1068,11 +970,11 @@ impl RemoteSession {
         &self,
         path: &str,
         bytes: &[u8],
-        baseline: &crate::text_files::Version,
+        baseline: &crate::files::text_files::Version,
         limit: usize,
         check: impl Fn() -> Result<()>,
         progress: impl Fn(u64),
-    ) -> Result<crate::text_files::Version> {
+    ) -> Result<crate::files::text_files::Version> {
         ensure!(bytes.len() <= limit, "Document exceeds the upload limit.");
         let verify = || -> Result<_> {
             check()?;
@@ -1084,7 +986,7 @@ impl RemoteSession {
             // Also acknowledges a completed upload whose reply was lost.
             return Ok(current);
         }
-        let unchanged = |current: &crate::text_files::Version| {
+        let unchanged = |current: &crate::files::text_files::Version| {
             ensure!(
                 current == baseline,
                 "The server file changed. Your cached copy was kept."
@@ -1107,14 +1009,14 @@ impl RemoteSession {
         &self,
         path: &str,
         bytes: &[u8],
-        existing: Option<&crate::text_files::Version>,
+        existing: Option<&crate::files::text_files::Version>,
         check: impl Fn() -> Result<()>,
-    ) -> Result<crate::text_files::Document> {
+    ) -> Result<crate::files::text_files::Document> {
         self.publish_bytes(path, bytes, existing, &check, |_| {}, || {
             if let Some(version) = existing {
                 let latest = self.read_text(path, &check)?;
                 ensure!(&latest.version == version,
-                    crate::file_capabilities::VersionConflict("Remote file changed during upload. Reload before saving; the file was not overwritten."));
+                    crate::connection::file_capabilities::VersionConflict("Remote file changed during upload. Reload before saving; the file was not overwritten."));
             }
             Ok(())
         })?;
@@ -1126,7 +1028,7 @@ impl RemoteSession {
         &self,
         path: &str,
         bytes: &[u8],
-        existing: Option<&crate::text_files::Version>,
+        existing: Option<&crate::files::text_files::Version>,
         check: &impl Fn() -> Result<()>,
         progress: impl Fn(u64),
         verify: impl Fn() -> Result<()>,
@@ -1143,9 +1045,9 @@ impl RemoteSession {
             progress(0);
             for chunk in bytes.chunks(32768) {
                 check()?;
-                output
-                    .write_all(chunk)
-                    .map_err(|error| crate::transport_error::stream_error(&self.session, error))?;
+                output.write_all(chunk).map_err(|error| {
+                    crate::connection::transport_error::stream_error(&self.session, error)
+                })?;
                 written += chunk.len() as u64;
                 progress(written);
             }
@@ -1188,14 +1090,17 @@ impl RemoteSession {
         Ok(())
     }
     fn into_ssh_session(self) -> Session {
-        drop(self.editor);
         drop(self.sftp);
         self.session
     }
 
     /// Use only a dedicated SSH transport: PTY polling changes its blocking mode.
-    pub fn into_terminal(self, columns: u32, rows: u32) -> Result<crate::terminal::Pty> {
-        crate::terminal::Pty::open(self.into_ssh_session(), columns, rows)
+    pub fn into_terminal(
+        self,
+        columns: u32,
+        rows: u32,
+    ) -> Result<crate::connection::terminal::Pty> {
+        crate::connection::terminal::Pty::open(self.into_ssh_session(), columns, rows)
     }
     /// Opens a fresh interactive shell in an exact absolute remote directory.
     /// The fixed bootstrap never writes commands into an existing terminal.
@@ -1204,19 +1109,30 @@ impl RemoteSession {
         columns: u32,
         rows: u32,
         directory: &str,
-    ) -> Result<crate::terminal::Pty> {
-        crate::terminal::validate_directory(directory)?;
-        crate::terminal::Pty::open_here(self.into_ssh_session(), columns, rows, directory)
+    ) -> Result<crate::connection::terminal::Pty> {
+        crate::connection::terminal::validate_directory(directory)?;
+        crate::connection::terminal::Pty::open_here(
+            self.into_ssh_session(),
+            columns,
+            rows,
+            directory,
+        )
     }
     pub(crate) fn into_windows_terminal(
         self,
         columns: u32,
         rows: u32,
-        profile: crate::local_shells::WindowsProfile,
+        profile: crate::connection::local_shells::WindowsProfile,
         directory: Option<&str>,
-    ) -> Result<crate::terminal::Pty> {
-        let command = crate::local_shells::remote_windows_profile_command(profile, directory)?;
-        crate::terminal::Pty::open_command(self.into_ssh_session(), columns, rows, Some(&command))
+    ) -> Result<crate::connection::terminal::Pty> {
+        let command =
+            crate::connection::local_shells::remote_windows_profile_command(profile, directory)?;
+        crate::connection::terminal::Pty::open_command(
+            self.into_ssh_session(),
+            columns,
+            rows,
+            Some(&command),
+        )
     }
     pub fn into_terminal_persistent(
         self,
@@ -1224,8 +1140,14 @@ impl RemoteSession {
         rows: u32,
         id: &str,
         directory: Option<&str>,
-    ) -> Result<crate::terminal::Pty> {
-        crate::terminal::Pty::resume(self.into_ssh_session(), columns, rows, id, directory)
+    ) -> Result<crate::connection::terminal::Pty> {
+        crate::connection::terminal::Pty::resume(
+            self.into_ssh_session(),
+            columns,
+            rows,
+            id,
+            directory,
+        )
     }
     pub fn sftp_available(&self) -> bool {
         self.sftp.is_some()
@@ -1859,13 +1781,13 @@ impl RemoteSession {
     }
 
     pub(crate) fn login_home(&self) -> Result<String> {
-        let output = crate::server_apps::execute(
+        let output = crate::desktop::server_apps::execute(
             self,
             "# arcnix:desktop:home\nprintf '%s' \"${HOME:-}\"",
             8192,
         )?;
         ensure!(output.exit_code == 0, "Cannot resolve remote login home");
-        crate::terminal::validate_directory(&output.stdout)?;
+        crate::connection::terminal::validate_directory(&output.stdout)?;
         Ok(output.stdout)
     }
 
@@ -1876,7 +1798,7 @@ impl RemoteSession {
             // An SFTP-only account or chroot can expose a different path namespace.
             _ => path_string(&sftp.realpath(Path::new("."))?)?,
         };
-        crate::terminal::validate_directory(&home)?;
+        crate::connection::terminal::validate_directory(&home)?;
         let mut locations = Vec::new();
         if home != "/" {
             locations.push(FileLocation {
@@ -1957,7 +1879,7 @@ impl RemoteSession {
                 permissions: stat.perm,
             });
         }
-        crate::local::sort_entries(&mut entries);
+        crate::files::local::sort_entries(&mut entries);
         Ok(DirectoryListing {
             path: canonical,
             entries,
@@ -2037,10 +1959,10 @@ impl RemoteSession {
         );
         Ok(bytes)
     }
-    pub fn file_metadata(&self, path: &str) -> Result<crate::permissions::Metadata> {
+    pub fn file_metadata(&self, path: &str) -> Result<crate::files::permissions::Metadata> {
         validate_path(path)?;
         let stat = self.sftp()?.lstat(Path::new(path))?;
-        Ok(crate::permissions::Metadata {
+        Ok(crate::files::permissions::Metadata {
             hidden_attribute: false,
             size: stat.size.unwrap_or(0),
             modified: stat.mtime,
@@ -2054,7 +1976,7 @@ impl RemoteSession {
         })
     }
 
-    pub fn file_properties(&self, path: &str) -> Result<crate::permissions::Metadata> {
+    pub fn file_properties(&self, path: &str) -> Result<crate::files::permissions::Metadata> {
         let mut info = self.file_metadata(path)?;
         // SFTP v3 supplies numeric IDs. Resolve those on the same host if SSH exec is available.
         let lookup = |database: &str, id: Option<u32>| {
@@ -2078,7 +2000,7 @@ impl RemoteSession {
     }
 
     pub fn find_missing_desktop_paths(&self, paths: Vec<String>) -> Result<(Vec<String>, usize)> {
-        use crate::server_apps::FilesPreferences;
+        use crate::desktop::server_apps::FilesPreferences;
 
         ensure!(
             paths.len()
@@ -2108,7 +2030,7 @@ impl RemoteSession {
             }
         }
         if !missing.is_empty() {
-            let trash = self.recycle(&crate::recycle::Operation::List, || Ok(()))?;
+            let trash = self.recycle(&crate::files::recycle::Operation::List, || Ok(()))?;
             missing.retain(|path| {
                 !trash.iter().any(|item| {
                     item.payload.as_ref().is_some_and(|payload| {
@@ -2133,22 +2055,22 @@ impl RemoteSession {
     }
     pub fn set_permissions(
         &self,
-        targets: &[crate::permissions::Target],
+        targets: &[crate::files::permissions::Target],
         mode: u32,
         check: impl Fn() -> Result<()>,
     ) -> Result<usize> {
-        use crate::deletion::FileSystem;
+        use crate::files::deletion::FileSystem;
         ensure!(
             !targets.is_empty() && targets.len() <= 1000 && mode <= 0o7777,
             "Invalid permission request"
         );
         let files = DeleteFiles(self.sftp()?);
-        let validate = |target: &crate::permissions::Target| -> Result<PathBuf> {
+        let validate = |target: &crate::files::permissions::Target| -> Result<PathBuf> {
             check()?;
             let path = files.normalize(&target.path)?;
             for parent in path.ancestors().skip(1).filter(|p| p.file_name().is_some()) {
                 ensure!(
-                    files.stat(parent)?.kind == crate::deletion::Kind::Directory,
+                    files.stat(parent)?.kind == crate::files::deletion::Kind::Directory,
                     "Linked parent is not supported"
                 );
             }
@@ -2190,18 +2112,23 @@ impl RemoteSession {
     }
     pub fn delete(
         &self,
-        targets: &[crate::deletion::Target],
+        targets: &[crate::files::deletion::Target],
         check: impl Fn() -> Result<()>,
     ) -> Result<usize> {
-        crate::deletion::remove(&DeleteFiles(self.sftp()?), targets, check)
+        crate::files::deletion::remove(&DeleteFiles(self.sftp()?), targets, check)
     }
     pub fn delete_with_progress(
         &self,
-        targets: &[crate::deletion::Target],
+        targets: &[crate::files::deletion::Target],
         check: impl Fn() -> Result<()>,
-        progress: impl FnMut(crate::deletion::Progress),
+        progress: impl FnMut(crate::files::deletion::Progress),
     ) -> Result<usize> {
-        crate::deletion::remove_with_progress(&DeleteFiles(self.sftp()?), targets, check, progress)
+        crate::files::deletion::remove_with_progress(
+            &DeleteFiles(self.sftp()?),
+            targets,
+            check,
+            progress,
+        )
     }
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         validate_path(from)?;
@@ -2916,7 +2843,10 @@ impl RemoteSession {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                         Err(_) if channel.eof() => {}
                         Err(error) => {
-                            return Err(crate::transport_error::stream_error(&self.session, error));
+                            return Err(crate::connection::transport_error::stream_error(
+                                &self.session,
+                                error,
+                            ));
                         }
                     }
                 }
@@ -2951,7 +2881,10 @@ impl RemoteSession {
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                         Err(error) => {
-                            return Err(crate::transport_error::stream_error(&self.session, error));
+                            return Err(crate::connection::transport_error::stream_error(
+                                &self.session,
+                                error,
+                            ));
                         }
                     }
                 }

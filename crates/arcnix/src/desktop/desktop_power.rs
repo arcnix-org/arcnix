@@ -1,4 +1,4 @@
-use arcnix_core::host::PowerAction;
+use arcnix_core::connection::host::PowerAction;
 use glory::render::{AnchorAlign, AnchorPlacement, AnchorSide};
 
 use crate::desktop_customization_ui::{SettingsPage, settings_page};

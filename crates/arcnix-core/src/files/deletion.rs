@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::FileEntry;
+use crate::config::model::FileEntry;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Target {

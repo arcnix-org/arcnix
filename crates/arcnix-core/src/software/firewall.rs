@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 
-use crate::administrator::{self, Access, Ran};
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote;
+use crate::automation::administrator::{self, Access, Ran};
+use crate::automation::remote_tasks::quote;
+use crate::connection::remote::RemoteSession;
 
 const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const RULE_LIMIT: usize = 4096;
@@ -186,7 +186,7 @@ pub struct Rule {
     pub comment: String,
 }
 
-pub use crate::docker::Published;
+pub use crate::software::docker::Published;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Firewall {
@@ -1046,7 +1046,7 @@ pub fn parse(output: &str) -> Result<Report> {
         if line == "ARCNIX_END" {
             ended = true;
         } else if docker {
-            crate::docker::parse_published(line, &mut published);
+            crate::software::docker::parse_published(line, &mut published);
         } else if line == "ARCNIX_DOCKER" {
             docker = true;
         } else if let Some(message) = line.strip_prefix("ARCNIX_FAILED\t") {

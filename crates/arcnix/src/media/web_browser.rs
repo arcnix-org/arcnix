@@ -1,12 +1,12 @@
 //! The browser chrome belongs to the desktop. Web content is hosted separately.
 use std::collections::{BTreeMap, VecDeque};
 
-use arcnix_core::browser::{
+use arcnix_core::connection::browser_proxy::Diagnosis;
+use arcnix_core::desktop::browser::{
     BOOKMARK_LIMIT, Bookmark, CertificateException, CertificateProblem, URL_LIMIT,
     address_candidates, parse_address,
 };
-use arcnix_core::browser_proxy::Diagnosis;
-use arcnix_core::server_apps::DesktopApp;
+use arcnix_core::desktop::server_apps::DesktopApp;
 use zeroize::Zeroizing;
 
 use crate::browser_downloads::{self, FinishedDownload};
@@ -362,7 +362,7 @@ impl Ui {
             browser.input_error = false;
             browser.draft.clear();
             if let Some(tab) = browser.tab_mut(id) {
-                tab.title = arcnix_core::file_associations::filename(path).to_owned();
+                tab.title = arcnix_core::files::file_associations::filename(path).to_owned();
                 tab.loading = true;
                 tab.error = None;
                 tab.html = Some(HtmlPreview {
@@ -646,7 +646,11 @@ pub(crate) fn html_result(ui: &Ui, serial: u64, result: std::result::Result<Stri
         }
     });
     if let Some(path) = opened {
-        file_open::remember(ui, &path, arcnix_core::file_associations::FileApp::Browser);
+        file_open::remember(
+            ui,
+            &path,
+            arcnix_core::files::file_associations::FileApp::Browser,
+        );
     }
 }
 

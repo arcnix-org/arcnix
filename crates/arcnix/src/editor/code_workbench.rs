@@ -1,11 +1,11 @@
 //! Files exposed to the embedded workbench from the active desktop.
 use std::result::Result;
 
-use arcnix_core::file_capabilities::{
+use arcnix_core::connection::file_capabilities::{
     DirectoryReader, DocumentReader, EntryKind, FileEntryCreator, TextPage, TextPageReader,
 };
-use arcnix_core::remote::RemoteSession;
-use arcnix_core::text_files::{Document, TextSnapshot, Version};
+use arcnix_core::connection::remote::RemoteEditor;
+use arcnix_core::files::text_files::{Document, TextSnapshot, Version};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -57,20 +57,20 @@ pub enum FileRequest {
         handle: Option<u64>,
         path: String,
         offset: u64,
-        snapshot: arcnix_core::text_files::TextSnapshot,
+        snapshot: arcnix_core::files::text_files::TextSnapshot,
         cursor: Option<u64>,
     },
     PollTail {
         handle: Option<u64>,
         path: String,
-        snapshot: arcnix_core::text_files::TextSnapshot,
+        snapshot: arcnix_core::files::text_files::TextSnapshot,
         stamp: Option<[u8; 32]>,
     },
     CountLines {
         handle: Option<u64>,
         path: String,
         offset: u64,
-        snapshot: arcnix_core::text_files::TextSnapshot,
+        snapshot: arcnix_core::files::text_files::TextSnapshot,
         cursor: u64,
     },
     ClosePage {
@@ -113,44 +113,51 @@ fn page_snapshot(
     file: bool,
     size: u64,
     modified: Option<u64>,
-) -> Option<arcnix_core::text_files::TextSnapshot> {
-    (file && size > arcnix_core::text_files::LIMIT as u64)
-        .then_some(arcnix_core::text_files::TextSnapshot { size, modified })
+) -> Option<arcnix_core::files::text_files::TextSnapshot> {
+    (file && size > arcnix_core::files::text_files::LIMIT as u64)
+        .then_some(arcnix_core::files::text_files::TextSnapshot { size, modified })
 }
 
 /// File capabilities shared by local and remote editor requests.
-pub(crate) trait EditorFiles:
-    DirectoryReader + FileEntryCreator + DocumentReader + TextPageReader
-{
-    fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::permissions::Metadata>;
+pub(crate) trait EditorFiles: TextPageReader {
+    fn storage(&self) -> &(impl DirectoryReader + FileEntryCreator + DocumentReader);
+    fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::files::permissions::Metadata>;
     fn image(
         &self,
         path: &str,
-    ) -> anyhow::Result<arcnix_core::desktop_customization::WallpaperImage>;
+    ) -> anyhow::Result<arcnix_core::desktop::desktop_customization::WallpaperImage>;
 }
 
-impl EditorFiles for RemoteSession {
-    fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::permissions::Metadata> {
-        self.file_metadata(path)
+impl EditorFiles for RemoteEditor<'_> {
+    fn storage(&self) -> &(impl DirectoryReader + FileEntryCreator + DocumentReader) {
+        self.remote()
+    }
+
+    fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::files::permissions::Metadata> {
+        self.remote().file_metadata(path)
     }
 
     fn image(
         &self,
         path: &str,
-    ) -> anyhow::Result<arcnix_core::desktop_customization::WallpaperImage> {
-        arcnix_core::desktop_customization::read_wallpaper(self, path)
+    ) -> anyhow::Result<arcnix_core::desktop::desktop_customization::WallpaperImage> {
+        arcnix_core::desktop::desktop_customization::read_wallpaper(self.remote(), path)
     }
 }
 
-impl EditorFiles for arcnix_core::local_desktop::Target {
-    fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::permissions::Metadata> {
+impl EditorFiles for arcnix_core::connection::local_desktop::Target {
+    fn storage(&self) -> &(impl DirectoryReader + FileEntryCreator + DocumentReader) {
+        self
+    }
+
+    fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::files::permissions::Metadata> {
         self.metadata(path)
     }
 
     fn image(
         &self,
         path: &str,
-    ) -> anyhow::Result<arcnix_core::desktop_customization::WallpaperImage> {
+    ) -> anyhow::Result<arcnix_core::desktop::desktop_customization::WallpaperImage> {
         self.read_image(path)
     }
 }
@@ -165,11 +172,11 @@ impl FileRequest {
         check()?;
         match self {
             Self::Create { path } => {
-                files.create_entry(&path, EntryKind::File)?;
+                files.storage().create_entry(&path, EntryKind::File)?;
                 Ok(Value::Null)
             }
             Self::Mkdir { path } => {
-                files.create_entry(&path, EntryKind::Directory)?;
+                files.storage().create_entry(&path, EntryKind::Directory)?;
                 Ok(Value::Null)
             }
             Self::Stat { path } => {
@@ -181,7 +188,7 @@ impl FileRequest {
                 )
             }
             Self::List { path } => {
-                let listing = files.list_entries(&path)?;
+                let listing = files.storage().list_entries(&path)?;
                 let entries = listing
                     .entries
                     .into_iter()
@@ -205,7 +212,7 @@ impl FileRequest {
                 )))
             }
             Self::SearchDirectory { path, max_bytes } => {
-                let listing = files.list_entries(&path)?;
+                let listing = files.storage().list_entries(&path)?;
                 anyhow::ensure!(listing.path == path, "Search directory changed");
                 let entries = listing
                     .entries
@@ -220,18 +227,18 @@ impl FileRequest {
                                         .is_none_or(|mode| mode & 0o170000 == 0o100000)))
                     })
                     .map(|entry| {
-                        let snapshot = arcnix_core::text_files::TextSnapshot {
+                        let snapshot = arcnix_core::files::text_files::TextSnapshot {
                             size: entry.size,
                             modified: entry.modified,
                         };
-                        let paged = entry.size > arcnix_core::text_files::LIMIT as u64;
+                        let paged = entry.size > arcnix_core::files::text_files::LIMIT as u64;
                         json!([entry.name, entry.is_dir, snapshot, paged])
                     })
                     .collect::<Vec<_>>();
                 Ok(json!({"entries": entries, "skipped": listing.skipped_unsupported}))
             }
             Self::Read { path } => {
-                let d = files.read_document(&path, &check)?;
+                let d = files.storage().read_document(&path, &check)?;
                 Ok(json!({"content":d.content,"version":d.version,"bom":d.bom,"crlf":d.crlf}))
             }
             Self::ReadRange {
@@ -414,7 +421,7 @@ pub(crate) fn attach_page(
 pub(crate) fn retry_read(
     ui: &Ui,
     serial: u64,
-    retry: arcnix_core::remote::AdminTextRetry,
+    retry: arcnix_core::connection::remote::AdminTextRetry,
     password: zeroize::Zeroizing<String>,
 ) {
     match ui.state.revise(|s| s.code.pending.remove(&serial)) {
@@ -596,7 +603,7 @@ mod file_tests {
         assert_eq!(code.replies.len(), 1);
     }
 
-    use arcnix_core::local_desktop::Target;
+    use arcnix_core::connection::local_desktop::Target;
 
     use super::*;
 

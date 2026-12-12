@@ -3,9 +3,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Result;
-use arcnix_core::ServerProfile;
-use arcnix_core::operations::{self, Intent, ServiceAction, Snippet};
-use arcnix_core::remote::{PendingConnection, RemoteSession};
+use arcnix_core::automation::operations::{self, Intent, ServiceAction, Snippet};
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::connection::remote::{PendingConnection, RemoteSession};
 
 fn session(username: &str) -> Result<RemoteSession> {
     let address: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;

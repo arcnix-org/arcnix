@@ -1,5 +1,5 @@
 //! A read-only PDF window. A document's renderer lives until its command sender is dropped.
-use arcnix_core::file_associations::{FileApp, filename};
+use arcnix_core::files::file_associations::{FileApp, filename};
 use base64::Engine;
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 use hayro::{PixmapSettings, RenderCache};
@@ -207,7 +207,7 @@ pub(crate) fn open(ui: &Ui, path: &str) {
     if let Some((window, id)) = ui.state.with(|s| s.pdf.find(path)) {
         document_tabs::select(
             ui,
-            arcnix_core::server_apps::DesktopApp::PdfReader,
+            arcnix_core::desktop::server_apps::DesktopApp::PdfReader,
             window,
             id,
         );
@@ -376,7 +376,10 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                 .class("viewer-controls")
                 .fill(viewer_fullscreen_button(
                     state,
-                    window_tabs::page(arcnix_core::server_apps::DesktopApp::PdfReader, window),
+                    window_tabs::page(
+                        arcnix_core::desktop::server_apps::DesktopApp::PdfReader,
+                        window,
+                    ),
                 )),
         )),
         col().class("pdf-stage").fill((

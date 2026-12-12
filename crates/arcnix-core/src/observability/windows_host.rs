@@ -5,9 +5,9 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 
 use super::{disks, network, processes};
-use crate::host::powershell_json as json;
+use crate::connection::host::powershell_json as json;
+use crate::connection::remote::RemoteSession;
 use crate::observability::resource_ports::{ObservedPort, ObservedPorts};
-use crate::remote::RemoteSession;
 
 pub(crate) const DISKS: &str = r#"
 $volumes = @(Get-Volume -ErrorAction SilentlyContinue)

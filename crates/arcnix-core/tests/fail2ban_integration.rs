@@ -4,9 +4,9 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, ensure};
-use arcnix_core::ServerProfile;
-use arcnix_core::fail2ban::{self, Access, Change};
-use arcnix_core::remote::PendingConnection;
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::connection::remote::PendingConnection;
+use arcnix_core::software::fail2ban::{self, Access, Change};
 
 fn run(change: Option<&Change>) -> Result<fail2ban::Server> {
     let script = fail2ban::script(change)?;

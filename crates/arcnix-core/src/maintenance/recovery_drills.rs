@@ -5,9 +5,9 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::automation::remote_tasks::{quote, validate_id};
 use crate::maintenance::backups::{self, Action};
 use crate::maintenance::{backup_evidence, database_backups, snapshot_files};
-use crate::remote_tasks::{quote, validate_id};
 
 const PROGRAM: &str = include_str!("recovery_drills.py");
 pub const MARKER: &str = "ARCNIX_DRILL_REPORT_V1\t";
@@ -315,18 +315,19 @@ impl Job {
         hash.update(self.preflight(&description.origin_server)?);
         Ok(format!("{:x}", hash.finalize())[..16].into())
     }
-    pub fn template(&self) -> Result<crate::scripts::Template> {
-        let mut template = crate::scripts::Template::custom(crate::operations::Snippet {
-            parameters: vec![],
-            id: "builtin:recovery-drill:v1".into(),
-            name: "Recovery drill".into(),
-            description:
-                "Restore to a new destination and run explicit acceptance checks on the server."
+    pub fn template(&self) -> Result<crate::automation::scripts::Template> {
+        let mut template =
+            crate::automation::scripts::Template::custom(crate::automation::operations::Snippet {
+                parameters: vec![],
+                id: "builtin:recovery-drill:v1".into(),
+                name: "Recovery drill".into(),
+                description:
+                    "Restore to a new destination and run explicit acceptance checks on the server."
+                        .into(),
+                command: "printf '%s\\n' 'Review the typed recovery drill plan before execution'"
                     .into(),
-            command: "printf '%s\\n' 'Review the typed recovery drill plan before execution'"
-                .into(),
-            administrator: self.backup.policy.administrator,
-        });
+                administrator: self.backup.policy.administrator,
+            });
         template.revision = self.revision()?;
         template.drill = Some(self.clone());
         Ok(template)
@@ -653,7 +654,7 @@ mod tests {
     }
     #[test]
     fn saved_requests_survive_large_metadata_without_becoming_completion_proof() -> Result<()> {
-        use crate::task_records::{self, Kind, Metadata};
+        use crate::automation::task_records::{self, Kind, Metadata};
         let mut d = job().description()?;
         d.repository = format!("/backups/{}", "r".repeat(1000));
         d.checks = (0..MAX_CHECKS)
@@ -819,7 +820,7 @@ mod tests {
                 .allows_target("unrelated")
         );
         assert!(
-            crate::scripts::Template::custom(template.snippet.clone())
+            crate::automation::scripts::Template::custom(template.snippet.clone())
                 .for_cross_server_recovery()
                 .is_err()
         );
@@ -871,7 +872,7 @@ mod tests {
         };
         assert_ne!(j.revision()?, changed.revision()?);
         assert!(
-            crate::scripts::Template::custom(template.snippet)
+            crate::automation::scripts::Template::custom(template.snippet)
                 .drill
                 .is_none()
         );
@@ -917,14 +918,14 @@ mod tests {
             minimum_rows: 1,
         }];
         let payload = j.command("task", "two")?;
-        let launch = crate::remote_tasks::launch(
+        let launch = crate::automation::remote_tasks::launch(
             "task",
             "/home/user/.local/state/arcnix/tasks/task",
             &payload,
             Some(1000),
         )?;
-        let execution = crate::operations::hosted_execution(
-            &crate::operations::Plan {
+        let execution = crate::automation::operations::hosted_execution(
+            &crate::automation::operations::Plan {
                 label: "Drill".into(),
                 script: launch,
                 administrator: true,
@@ -983,7 +984,10 @@ mod tests {
         );
         let mut r = complete(&job());
         r.steps[2].detail = "secret 密".repeat(30);
-        let safe = crate::tasks::redact_log(&packet(&r), &["passed", "1", "task", "secret", "密"]);
+        let safe = crate::automation::tasks::redact_log(
+            &packet(&r),
+            &["passed", "1", "task", "secret", "密"],
+        );
         let parsed = report(
             &safe,
             "task",
@@ -1001,14 +1005,17 @@ mod tests {
     fn drill_success_is_separate_and_never_inferred_from_exit_zero_alone() -> Result<()> {
         let job = job();
         let r = complete(&job);
-        let mut task: crate::tasks::Task = serde_json::from_value(serde_json::json!({
+        let mut task: crate::automation::tasks::Task = serde_json::from_value(serde_json::json!({
             "id":"task","name":"Drill","script_id":"typed","revision":r.revision,"created":1,
             "drill":r.description,"backup":backup_evidence::TaskInfo::from_drill(&job)?,
             "targets":[{"id":"two","name":"Two","endpoint":"user@host:22","fingerprint":"known",
                 "status":"Succeeded","preview":"","output":packet(&r),"exit_code":0}]
         }))?;
         task.confirm_required_checks();
-        assert_eq!(task.targets[0].status, crate::tasks::Status::Succeeded);
+        assert_eq!(
+            task.targets[0].status,
+            crate::automation::tasks::Status::Succeeded
+        );
         let mut records = vec![];
         backup_evidence::observe(&mut records, &task, &task.targets[0], 2);
         assert_eq!(records[0].kind, backup_evidence::Kind::RecoveryDrill);
@@ -1020,10 +1027,16 @@ mod tests {
         task.created = 3;
         task.targets[0].output = "exit 0; incomplete drill".into();
         backup_evidence::observe(&mut records, &task, &task.targets[0], 4);
-        assert_eq!(records[0].latest.status, crate::tasks::Status::Unknown);
+        assert_eq!(
+            records[0].latest.status,
+            crate::automation::tasks::Status::Unknown
+        );
         assert_eq!(records[0].last_success.as_ref().unwrap().task, "task");
         task.confirm_required_checks();
-        assert_eq!(task.targets[0].status, crate::tasks::Status::Unknown);
+        assert_eq!(
+            task.targets[0].status,
+            crate::automation::tasks::Status::Unknown
+        );
         Ok(())
     }
 }

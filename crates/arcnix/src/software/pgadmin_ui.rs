@@ -1,7 +1,7 @@
 //! The pgAdmin window: component installation, the database connection and the
 //! area that hosts pgAdmin's own interface.
-use arcnix_core::browser_proxy::Diagnosis;
-use arcnix_core::pgadmin::{self, Connection};
+use arcnix_core::connection::browser_proxy::Diagnosis;
+use arcnix_core::software::pgadmin::{self, Connection};
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{btn, icon_action};
@@ -75,7 +75,7 @@ fn download_size() -> Option<u64> {
 }
 
 fn install_component(base: &Path, cancel: &AtomicBool, reply: impl Fn(InstallEvent)) {
-    use arcnix_core::{pgadmin, updates};
+    use arcnix_core::software::{pgadmin, updates};
 
     let check = || {
         anyhow::ensure!(!cancel.load(Ordering::Acquire), "Installation cancelled");

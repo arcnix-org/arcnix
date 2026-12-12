@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::ServerProfile;
-use crate::browser_proxy::{self, Diagnosis};
-use crate::store::{ConfigStore, replace_document};
-use crate::updates::{self, Asset, Source};
+use crate::config::model::ServerProfile;
+use crate::config::store::{ConfigStore, replace_document};
+use crate::connection::browser_proxy::{self, Diagnosis};
+use crate::software::updates::{self, Asset, Source};
 
 /// The only pgAdmin release whose desktop-mode contract this client supports.
 pub const VERSION: &str = "9.19";
@@ -211,7 +211,7 @@ struct Stage(PathBuf);
 
 impl Stage {
     fn new(base: &Path) -> Result<Self> {
-        let path = base.join(format!(".installing-{}", crate::new_id()));
+        let path = base.join(format!(".installing-{}", crate::config::model::new_id()));
         fs::create_dir(&path)?;
         Ok(Self(path))
     }
@@ -301,7 +301,7 @@ fn remove_superseded(base: &Path) -> Result<()> {
         let name = name.to_string_lossy();
         if release_number(&name).is_some_and(|release| release < current) {
             // Moved aside first, so nothing sees a partly deleted version.
-            let aside = base.join(format!(".removing-{}", crate::new_id()));
+            let aside = base.join(format!(".removing-{}", crate::config::model::new_id()));
             fs::rename(entry.path(), &aside)?;
             fs::remove_dir_all(aside)?;
         } else if name.starts_with(".removing-") {
@@ -404,7 +404,7 @@ impl Connection {
 
 fn server_dir(base: &Path, profile: &ServerProfile, fingerprint: &str) -> PathBuf {
     base.join("servers")
-        .join(crate::browser::profile_key(profile, fingerprint))
+        .join(crate::desktop::browser::profile_key(profile, fingerprint))
 }
 
 pub fn saved_connection(base: &Path, profile: &ServerProfile, fingerprint: &str) -> Connection {
@@ -575,7 +575,7 @@ fn backend(
     ready: impl FnOnce(String),
 ) -> Result<()> {
     let key = random_hex()?;
-    let launch = crate::new_id();
+    let launch = crate::config::model::new_id();
     let request = Zeroizing::new(serde_json::to_vec(&serde_json::json!({
         "root": component.root,
         "data": data,
@@ -702,8 +702,8 @@ mod tests {
         assert!(tag.starts_with(&prefix), "{tag}");
         for (_, _, file, size, digest) in super::PLATFORMS {
             assert!(file.starts_with(tag) && file.ends_with(".zip"), "{file}");
-            assert!(*size > 0 && *size <= crate::updates::MAX_ASSET);
-            assert!(crate::updates::valid_digest(digest), "{digest}");
+            assert!(*size > 0 && *size <= crate::software::updates::MAX_ASSET);
+            assert!(crate::software::updates::valid_digest(digest), "{digest}");
         }
     }
 
@@ -713,7 +713,8 @@ mod tests {
 
     impl Temporary {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("arcnix-pgadmin-{}", crate::new_id()));
+            let path = std::env::temp_dir()
+                .join(format!("arcnix-pgadmin-{}", crate::config::model::new_id()));
             fs::create_dir(&path).unwrap();
             Self(path)
         }

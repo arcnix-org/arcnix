@@ -4,21 +4,25 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 
 use anyhow::Context;
-use arcnix_core::file_capabilities::{
+#[cfg(test)]
+use arcnix_core::config::model::{AuthMethod, TransferDirection, TransferStatus, new_id};
+use arcnix_core::config::model::{FileEntry, ServerProfile, TransferJob};
+use arcnix_core::connection::file_capabilities::{
     BoundedFileReader, ClientFiles, DirectoryReader, DocumentDestinationWriter, DocumentReader,
     DocumentWriter, EntryKind, FileDeleter, FileEntryCreator, FileErrorKind, FilePermissionWriter,
     FileRenamer, FileTreeOperator, ReviewedDocument, ReviewedFileOperations, ReviewedPageOpener,
     SeekableFileReader, TextPage, TextPageReader, TrashAccess,
 };
+use arcnix_core::connection::remote::{EditorSession, PendingConnection, RemoteSession};
+use arcnix_core::connection::{local_desktop, remote};
+use arcnix_core::files::{local, recycle};
 use arcnix_core::observability::host_capabilities::{
     PortController, PortInventoryReader, SystemLogReader,
 };
 use arcnix_core::observability::metrics::{ResourceReader, ResourceReading};
 use arcnix_core::observability::system_logs::{LogCapabilities, LogQuery, LogSnapshot};
-use arcnix_core::packages::{self, SystemEnvironment};
-use arcnix_core::remote::{PendingConnection, RemoteSession};
-use arcnix_core::software_capabilities::PackageInventoryReader;
-use arcnix_core::{local, *};
+use arcnix_core::software::packages::{self, SystemEnvironment};
+use arcnix_core::software::software_capabilities::PackageInventoryReader;
 
 pub(crate) use super::directory_admission::{RequestSender, request_channel};
 
@@ -31,7 +35,7 @@ pub enum ConflictScope {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct ConflictDecision {
-    pub action: arcnix_core::transfer::ConflictAction,
+    pub action: arcnix_core::files::transfer::ConflictAction,
     pub scope: ConflictScope,
 }
 
@@ -51,7 +55,11 @@ pub struct FileFailure {
 }
 
 impl FileFailure {
-    pub(crate) fn text_message(&self, reading: bool, language: arcnix_core::Language) -> String {
+    pub(crate) fn text_message(
+        &self,
+        reading: bool,
+        language: arcnix_core::config::model::Language,
+    ) -> String {
         let detail = crate::i18n::translate_for(&self.message, language);
         if !self.permission_denied {
             return detail;
@@ -91,13 +99,13 @@ pub enum Action {
     LocalDesktop(local_desktop::Target, PathBuf),
     OpenOffice(
         String,
-        arcnix_core::store::ConfigStore,
+        arcnix_core::config::store::ConfigStore,
         Option<crate::office_cache::Record>,
     ),
-    PendingOffice(arcnix_core::store::ConfigStore),
-    ResumeOffice(arcnix_core::store::ConfigStore),
+    PendingOffice(arcnix_core::config::store::ConfigStore),
+    ResumeOffice(arcnix_core::config::store::ConfigStore),
     SyncOffice(
-        arcnix_core::store::ConfigStore,
+        arcnix_core::config::store::ConfigStore,
         crate::office_cache::Record,
         Option<Arc<str>>,
     ),
@@ -119,7 +127,7 @@ pub enum Action {
     CodeFile(crate::code_workbench::FileRequest),
     AttachCodePage {
         path: String,
-        snapshot: arcnix_core::text_files::TextSnapshot,
+        snapshot: arcnix_core::files::text_files::TextSnapshot,
         sudo: Option<TextAuthorization>,
     },
     TextRead {
@@ -128,7 +136,7 @@ pub enum Action {
         cancel: Arc<AtomicBool>,
     },
     TextSave {
-        document: arcnix_core::text_files::Document,
+        document: arcnix_core::files::text_files::Document,
         content: String,
         cancel: Arc<AtomicBool>,
         sudo: Option<TextAuthorization>,
@@ -136,7 +144,7 @@ pub enum Action {
     TextSaveAs {
         path: String,
         bytes: zeroize::Zeroizing<Vec<u8>>,
-        replace: Option<arcnix_core::text_files::TextSnapshot>,
+        replace: Option<arcnix_core::files::text_files::TextSnapshot>,
         cancel: Arc<AtomicBool>,
     },
     Keepalive,
@@ -172,7 +180,7 @@ pub enum Action {
     LocalRename(PathBuf, PathBuf),
     Delete {
         remote: bool,
-        targets: Vec<arcnix_core::deletion::Target>,
+        targets: Vec<arcnix_core::files::deletion::Target>,
         cancel: Arc<AtomicBool>,
         sudo: Option<zeroize::Zeroizing<String>>,
     },
@@ -182,20 +190,20 @@ pub enum Action {
     #[cfg(windows)]
     WslFiles(String, crate::wsl_workspace::Operation),
     RemoteRename(String, String),
-    ManageRemoteFiles(arcnix_core::remote::FileAction, Vec<String>),
+    ManageRemoteFiles(arcnix_core::connection::remote::FileAction, Vec<String>),
     ManageFilesAsAdmin(remote::ManagedFileRetry, zeroize::Zeroizing<String>),
     ResolveFileAlias(String),
     FileMetadata(String),
     Permissions {
-        targets: Vec<arcnix_core::permissions::Target>,
+        targets: Vec<arcnix_core::files::permissions::Target>,
         mode: u32,
         cancel: Arc<AtomicBool>,
     },
     /// Recursive or ownership changes through the server's file helper;
     /// `preview` only counts the entries.
     ChangePermissions {
-        targets: Vec<arcnix_core::deletion::Target>,
-        change: arcnix_core::permissions::Change,
+        targets: Vec<arcnix_core::files::deletion::Target>,
+        change: arcnix_core::files::permissions::Change,
         preview: bool,
         cancel: Arc<AtomicBool>,
     },
@@ -221,13 +229,13 @@ pub enum Action {
         sudo: zeroize::Zeroizing<String>,
     },
     StartPortForward {
-        rule: arcnix_core::port_forwarding::PortForwardRule,
+        rule: arcnix_core::connection::port_forwarding::PortForwardRule,
         stop: Arc<AtomicBool>,
     },
     PgAdminOpen(PathBuf),
     PgAdminStart {
         base: PathBuf,
-        connection: arcnix_core::pgadmin::Connection,
+        connection: arcnix_core::software::pgadmin::Connection,
         stop: Arc<AtomicBool>,
     },
     PackageDetect,
@@ -358,20 +366,20 @@ pub enum Update {
     #[cfg(any(windows, target_os = "linux"))]
     Html(Result<String, String>),
     CodeFile(Result<serde_json::Value, FileFailure>),
-    TextFile(Result<arcnix_core::text_files::Document, FileFailure>),
+    TextFile(Result<arcnix_core::files::text_files::Document, FileFailure>),
     #[cfg(any(windows, target_os = "linux"))]
     BrowserProxy(Result<(u16, String), String>),
     #[cfg(any(windows, target_os = "linux"))]
-    BrowserDiagnosis(arcnix_core::browser_proxy::Diagnosis),
+    BrowserDiagnosis(arcnix_core::connection::browser_proxy::Diagnosis),
     #[cfg(any(windows, target_os = "linux"))]
     BrowserForwardingRepaired(Result<(), String>),
     ServerApps(Box<Result<crate::server_apps_worker::Reply, String>>),
     Alive,
-    FileMetadata(Result<arcnix_core::permissions::Metadata, String>),
+    FileMetadata(Result<arcnix_core::files::permissions::Metadata, String>),
     Permissions(Result<usize, String>),
-    PermissionsPreview(Result<arcnix_core::permissions::Counts, String>),
+    PermissionsPreview(Result<arcnix_core::files::permissions::Counts, String>),
     PermissionsAdminRequired(remote::PermissionsRetry),
-    DeletionProgress(arcnix_core::deletion::Progress),
+    DeletionProgress(arcnix_core::files::deletion::Progress),
     Operations(crate::operations_worker::Event),
     Terminal(crate::terminal_worker::Event),
     Fingerprint(String),
@@ -390,8 +398,8 @@ pub enum Update {
         result: Result<remote::DirectoryListing, String>,
     },
     Progress(String, u64, u64, u64),
-    TransferPlan(String, Arc<arcnix_core::transfer::TransferPlan>),
-    TransferFile(String, arcnix_core::transfer::FileProgress),
+    TransferPlan(String, Arc<arcnix_core::files::transfer::TransferPlan>),
+    TransferFile(String, arcnix_core::files::transfer::FileProgress),
     Finished(String, Result<(), String>),
     Renamed {
         remote: bool,
@@ -418,7 +426,7 @@ pub enum Update {
     },
     CredentialPrompt(Option<&'static str>),
     CredentialNotice(&'static str),
-    Imported(arcnix_core::ssh_config::ImportReport),
+    Imported(arcnix_core::connection::ssh_config::ImportReport),
     #[cfg(windows)]
     WslFiles(Result<crate::wsl_workspace::ResultView, String>),
     BrowseError {
@@ -435,10 +443,10 @@ pub enum Update {
     SystemLogs(Result<LogSnapshot, String>),
     TransferConflict(
         String,
-        arcnix_core::transfer::TransferConflict,
+        arcnix_core::files::transfer::TransferConflict,
         mpsc::Sender<ConflictDecision>,
     ),
-    TransferReport(String, arcnix_core::transfer::TransferSummary),
+    TransferReport(String, arcnix_core::files::transfer::TransferSummary),
     /// A message about a running transfer for the log, such as a direct copy
     /// falling back to the relay.
     TransferNotice(String, String),
@@ -458,7 +466,7 @@ fn publish_file_result<T>(
             Ok(())
         }
         Err(error) => {
-            let lost = arcnix_core::transport_error::is_connection_error(&error);
+            let lost = arcnix_core::connection::transport_error::is_connection_error(&error);
             send(Err(format!("{error:#}")));
             if lost { Err(error) } else { Ok(()) }
         }
@@ -506,7 +514,7 @@ fn publish_elevatable_result<T>(
     match result {
         Ok(value) => send(Ok(value)),
         Err(error) => {
-            let lost = arcnix_core::transport_error::is_connection_error(&error);
+            let lost = arcnix_core::connection::transport_error::is_connection_error(&error);
             send(Err(FileFailure {
                 permission_denied: allow_elevation
                     && !lost
@@ -524,7 +532,7 @@ fn deletion_progress(
     events: async_channel::Sender<Response>,
     epoch: u64,
     serial: u64,
-) -> impl FnMut(arcnix_core::deletion::Progress) {
+) -> impl FnMut(arcnix_core::files::deletion::Progress) {
     let mut previous = None;
     let mut last = std::time::Instant::now();
     move |progress| {
@@ -765,7 +773,7 @@ pub(crate) fn start_with_limiter(
                     op.run(&name).map_err(|e| format!("{e:#}")),
                 )),
                 Action::ImportSshConfig(path) => {
-                    arcnix_core::ssh_config::import_file(&path).map(Update::Imported)
+                    arcnix_core::connection::ssh_config::import_file(&path).map(Update::Imported)
                 }
                 _ => unreachable!(),
             };
@@ -798,7 +806,13 @@ pub(crate) fn start_with_limiter(
             crate::transfer_worker::Pool::with_limiter(events.clone(), generation.clone(), limiter);
         let mut local_desktop: Option<super::local_desktop_worker::Session> = None;
         let mut pending: Option<PendingConnection> = None;
-        let mut session: Option<RemoteSession> = None;
+        // Drop editor channels before the transport on every disconnect,
+        // replacement and worker shutdown.
+        struct Connected {
+            editor: EditorSession,
+            remote: RemoteSession,
+        }
+        let mut session: Option<Connected> = None;
         let mut saved_login: Option<(crate::ssh_credentials::Key, zeroize::Zeroizing<String>)> =
             None;
         let mut active_epoch = 0;
@@ -894,13 +908,16 @@ pub(crate) fn start_with_limiter(
                 };
                 let remote = || {
                     check()?;
-                    let ssh = session.as_ref().context("SSH is disconnected.")?;
+                    let ssh = session
+                        .as_ref()
+                        .map(|s| &s.remote)
+                        .context("SSH is disconnected.")?;
                     let profile = active_profile.as_ref().context("Missing server profile.")?;
                     let (fingerprint, _) =
                         session_access.as_ref().context("Missing SSH identity.")?;
                     Ok::<_, anyhow::Error>((
                         ssh,
-                        arcnix_core::browser::profile_key(profile, fingerprint),
+                        arcnix_core::desktop::browser::profile_key(profile, fingerprint),
                     ))
                 };
                 use crate::office_sync::Stage;
@@ -911,49 +928,52 @@ pub(crate) fn start_with_limiter(
                         stage,
                     })
                 };
-                let sync = |store: &arcnix_core::store::ConfigStore,
+                let sync = |store: &arcnix_core::config::store::ConfigStore,
                             expected: &crate::office_cache::Record,
                             model: Option<&str>| {
-                    let result =
-                        crate::office_cache::Cache::lock(store, &expected.server, &expected.path)
-                            .and_then(|cache| {
-                                cache.save(expected, model, |bytes, baseline| {
-                                    let (ssh, server) = remote()?;
-                                    anyhow::ensure!(
-                                        server == expected.server,
-                                        "The SSH server changed. Your cached copy was kept."
-                                    );
-                                    status(expected, Stage::Checking);
-                                    let last = std::cell::Cell::new(None);
-                                    ssh.sync_versioned_file(
-                                        &expected.path,
-                                        bytes,
-                                        baseline,
-                                        crate::office_reader::LIMIT,
-                                        check,
-                                        |written| {
-                                            let percent =
-                                                (written * 100 / bytes.len() as u64) as u8;
-                                            if last.replace(Some(percent)) != Some(percent) {
-                                                status(
-                                                    expected,
-                                                    if percent == 100 {
-                                                        Stage::Verifying
-                                                    } else {
-                                                        Stage::Uploading(percent)
-                                                    },
-                                                );
-                                            }
-                                        },
-                                    )
-                                    .inspect_err(|error| {
-                                        if arcnix_core::transport_error::is_connection_error(error)
-                                        {
-                                            let _ = lost.set(format!("{error:#}"));
-                                        }
-                                    })
-                                })
-                            });
+                    let result = crate::office_cache::Cache::lock(
+                        store,
+                        &expected.server,
+                        &expected.path,
+                    )
+                    .and_then(|cache| {
+                        cache.save(expected, model, |bytes, baseline| {
+                            let (ssh, server) = remote()?;
+                            anyhow::ensure!(
+                                server == expected.server,
+                                "The SSH server changed. Your cached copy was kept."
+                            );
+                            status(expected, Stage::Checking);
+                            let last = std::cell::Cell::new(None);
+                            ssh.sync_versioned_file(
+                                &expected.path,
+                                bytes,
+                                baseline,
+                                crate::office_reader::LIMIT,
+                                check,
+                                |written| {
+                                    let percent = (written * 100 / bytes.len() as u64) as u8;
+                                    if last.replace(Some(percent)) != Some(percent) {
+                                        status(
+                                            expected,
+                                            if percent == 100 {
+                                                Stage::Verifying
+                                            } else {
+                                                Stage::Uploading(percent)
+                                            },
+                                        );
+                                    }
+                                },
+                            )
+                            .inspect_err(|error| {
+                                if arcnix_core::connection::transport_error::is_connection_error(
+                                    error,
+                                ) {
+                                    let _ = lost.set(format!("{error:#}"));
+                                }
+                            })
+                        })
+                    });
                     let stage = match &result {
                         Ok(doc) => {
                             match doc.remote.as_ref().expect("remote save has a cache record") {
@@ -1193,6 +1213,7 @@ pub(crate) fn start_with_limiter(
             if let Action::ReadHtml(path) = action {
                 let result = session
                     .as_ref()
+                    .map(|s| &s.remote)
                     .filter(|_| epoch == active_epoch)
                     .ok_or_else(|| anyhow::anyhow!("Connect a server first"))
                     .and_then(|remote| {
@@ -1211,13 +1232,18 @@ pub(crate) fn start_with_limiter(
             }
             #[cfg(any(windows, target_os = "linux"))]
             if let Action::RepairBrowserForwarding { sudo } = action {
-                let result = match session.as_ref().filter(|_| {
+                let result = match session.as_ref().map(|s| &s.remote).filter(|_| {
                     epoch == active_epoch && epoch == generation.load(Ordering::Acquire)
                 }) {
-                    Some(remote) => arcnix_core::browser_proxy::repair_forwarding(remote, &sudo)
-                        .map_err(|error| {
-                            arcnix_core::tasks::redact_log(&format!("{error:#}"), &[sudo.as_str()])
-                        }),
+                    Some(remote) => {
+                        arcnix_core::connection::browser_proxy::repair_forwarding(remote, &sudo)
+                            .map_err(|error| {
+                                arcnix_core::automation::tasks::redact_log(
+                                    &format!("{error:#}"),
+                                    &[sudo.as_str()],
+                                )
+                            })
+                    }
                     None => Err("Connect a server first".into()),
                 };
                 send(Update::BrowserForwardingRepaired(result));
@@ -1230,7 +1256,7 @@ pub(crate) fn start_with_limiter(
                     let (fingerprint, secret) = access.clone();
                     let events = events.clone();
                     thread::spawn(move || {
-                        let diagnosis = arcnix_core::browser_proxy::diagnose(
+                        let diagnosis = arcnix_core::connection::browser_proxy::diagnose(
                             &profile,
                             &fingerprint,
                             secret,
@@ -1244,7 +1270,7 @@ pub(crate) fn start_with_limiter(
                     });
                 } else {
                     send(Update::BrowserDiagnosis(
-                        arcnix_core::browser_proxy::Diagnosis::TunnelUnavailable,
+                        arcnix_core::connection::browser_proxy::Diagnosis::TunnelUnavailable,
                     ));
                 }
                 continue;
@@ -1254,11 +1280,11 @@ pub(crate) fn start_with_limiter(
                 if let Some((profile, access)) = connection() {
                     let profile = profile.clone();
                     let (fingerprint, secret) = access.clone();
-                    let key = arcnix_core::browser::profile_key(&profile, &fingerprint);
+                    let key = arcnix_core::desktop::browser::profile_key(&profile, &fingerprint);
                     let listener = match browser_listeners.entry(key.clone()) {
                         std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            arcnix_core::browser_proxy::listener()
+                            arcnix_core::connection::browser_proxy::listener()
                                 .map(|listener| entry.insert(Arc::new(listener)))
                         }
                     }
@@ -1285,7 +1311,7 @@ pub(crate) fn start_with_limiter(
                             });
                         };
                         while !stopped() {
-                            let result = arcnix_core::browser_proxy::run(
+                            let result = arcnix_core::connection::browser_proxy::run(
                                 &listener,
                                 &profile,
                                 &fingerprint,
@@ -1318,7 +1344,7 @@ pub(crate) fn start_with_limiter(
             }
             let action = match action {
                 Action::PgAdminOpen(base) => {
-                    use arcnix_core::pgadmin;
+                    use arcnix_core::software::pgadmin;
                     let connection = connection()
                         .map(|(profile, (fingerprint, _))| {
                             pgadmin::saved_connection(&base, profile, fingerprint)
@@ -1341,7 +1367,7 @@ pub(crate) fn start_with_limiter(
                     let events = events.clone();
                     let generation = generation.clone();
                     thread::spawn(move || {
-                        use arcnix_core::pgadmin;
+                        use arcnix_core::software::pgadmin;
 
                         use crate::pgadmin_ui::Reply;
                         let reply = |reply| {
@@ -1409,7 +1435,7 @@ pub(crate) fn start_with_limiter(
                         };
                         let result = match access {
                             Some((profile, fingerprint, secret)) => {
-                                arcnix_core::port_forwarding::run_rule(
+                                arcnix_core::connection::port_forwarding::run_rule(
                                     &profile,
                                     &fingerprint,
                                     secret,
@@ -1480,6 +1506,7 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
                     match action {
                         AppAction::Firewall { sudo, cancel, .. } => {
@@ -1494,7 +1521,7 @@ pub(crate) fn start_with_limiter(
                     }
                 })();
                 if let Err(error) = &outcome
-                    && arcnix_core::transport_error::is_connection_error(error)
+                    && arcnix_core::connection::transport_error::is_connection_error(error)
                 {
                     session = None;
                     pending = None;
@@ -1516,13 +1543,14 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
                     crate::operations_worker::handle(remote, action, |e| {
                         send(Update::Operations(e))
                     })
                 })();
                 if let Err(error) = result {
-                    if arcnix_core::transport_error::is_connection_error(&error) {
+                    if arcnix_core::connection::transport_error::is_connection_error(&error) {
                         session = None;
                         pending = None;
                         transfers.release();
@@ -1547,6 +1575,7 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
                     match action {
                         Action::PortsRead {
@@ -1580,7 +1609,7 @@ pub(crate) fn start_with_limiter(
                     Ok(())
                 })();
                 if let Err(error) = outcome {
-                    if arcnix_core::transport_error::is_connection_error(&error) {
+                    if arcnix_core::connection::transport_error::is_connection_error(&error) {
                         session = None;
                         pending = None;
                         transfers.release();
@@ -1612,6 +1641,7 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("请先连接服务器"))?;
                     send(match action {
                         Action::MetricsSample(gpu) => {
@@ -1628,7 +1658,7 @@ pub(crate) fn start_with_limiter(
                     Ok(())
                 })();
                 if let Err(error) = outcome {
-                    if arcnix_core::transport_error::is_connection_error(&error) {
+                    if arcnix_core::connection::transport_error::is_connection_error(&error) {
                         session = None;
                         pending = None;
                         transfers.release();
@@ -1656,6 +1686,7 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
                     if package_environment.is_none() || detect {
                         package_environment = Some(remote.read_package_environment()?);
@@ -1676,7 +1707,7 @@ pub(crate) fn start_with_limiter(
                     Ok(())
                 })();
                 if let Err(error) = outcome {
-                    if arcnix_core::transport_error::is_connection_error(&error) {
+                    if arcnix_core::connection::transport_error::is_connection_error(&error) {
                         session = None;
                         pending = None;
                         transfers.release();
@@ -1827,7 +1858,12 @@ pub(crate) fn start_with_limiter(
                             }
                         };
                         match connection.authenticate(&secret, &fingerprint) {
-                            Ok(remote) => session = Some(remote),
+                            Ok(remote) => {
+                                session = Some(Connected {
+                                    editor: EditorSession::default(),
+                                    remote,
+                                })
+                            }
                             Err(error) => {
                                 if let Some(key) = saved_key
                                     && crate::ssh_credentials::rejected(&error, &profile.auth)
@@ -1874,7 +1910,7 @@ pub(crate) fn start_with_limiter(
                             });
                         }
                         send(Update::Connected(
-                            session.as_ref().is_some_and(|s| s.sftp_available()),
+                            session.as_ref().is_some_and(|s| s.remote.sftp_available()),
                             profile.endpoint(),
                         ));
                     }
@@ -1893,7 +1929,7 @@ pub(crate) fn start_with_limiter(
                         if epoch != active_epoch {
                             anyhow::bail!("连接已切换，操作已忽略");
                         }
-                        let remote = session
+                        let Connected { remote, editor } = session
                             .as_mut()
                             .ok_or_else(|| anyhow::anyhow!("请先连接服务器"))?;
                         match action {
@@ -2008,11 +2044,12 @@ pub(crate) fn start_with_limiter(
                                     snapshot,
                                     reviewed_handle: handle,
                                 };
+                                let mut pages = editor.bind(remote);
                                 let result = match &sudo {
                                     Some((retry, password)) => {
-                                        remote.attach_reviewed_page(page, retry, password)
+                                        pages.attach_reviewed_page(page, retry, password)
                                     }
-                                    None => remote.sample_page_tail(page, None),
+                                    None => pages.sample_page_tail(page, None),
                                 };
                                 publish_text_result(
                                     result,
@@ -2028,7 +2065,7 @@ pub(crate) fn start_with_limiter(
                                 )?;
                             }
                             Action::CodeFile(request) => {
-                                let result = request.execute(remote, || {
+                                let result = request.execute(&mut editor.bind(remote), || {
                                     anyhow::ensure!(
                                         generation.load(Ordering::Acquire) == epoch,
                                         "Connection changed"
@@ -2042,7 +2079,7 @@ pub(crate) fn start_with_limiter(
                                         send(Update::CodeFile(Err(FileFailure::from_error(
                                             &error,
                                         ))));
-                                        if arcnix_core::transport_error::is_connection_error(&error)
+                                        if arcnix_core::connection::transport_error::is_connection_error(&error)
                                         {
                                             return Err(error);
                                         }
@@ -2064,7 +2101,7 @@ pub(crate) fn start_with_limiter(
                                         result: Ok(entries),
                                     }),
                                     Err(error)
-                                        if arcnix_core::transport_error::is_connection_error(
+                                        if arcnix_core::connection::transport_error::is_connection_error(
                                             &error,
                                         ) =>
                                     {
@@ -2336,7 +2373,9 @@ pub(crate) fn start_with_limiter(
                     }
                     send(failure(detail));
                 }
-                if had_session && arcnix_core::transport_error::is_connection_error(&error) {
+                if had_session
+                    && arcnix_core::connection::transport_error::is_connection_error(&error)
+                {
                     session = None;
                     pending = None;
                     transfers.release();
@@ -2357,7 +2396,9 @@ pub(crate) fn start_with_limiter(
                 } else if connecting {
                     saved_login = None;
                     send(
-                        match error.downcast_ref::<arcnix_core::remote::HostKeyChanged>() {
+                        match error
+                            .downcast_ref::<arcnix_core::connection::remote::HostKeyChanged>()
+                        {
                             Some(changed) => Update::HostKeyChanged {
                                 saved: changed.expected.clone(),
                                 observed: changed.observed.clone(),

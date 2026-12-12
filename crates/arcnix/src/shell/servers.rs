@@ -1,3 +1,5 @@
+use arcnix_core::connection::ssh_config;
+
 use crate::*;
 
 pub(crate) fn new_server(ui: &Ui) {
@@ -139,7 +141,8 @@ fn matching_servers<'a>(
     s.config.available_servers().filter(move |p| {
         p.group_id.as_deref() == group
             && (!s.connected_servers_only || s.server_connection(&p.id).0)
-            && (query.is_empty() || arcnix_core::server_labels::matches(p, group_name, query))
+            && (query.is_empty()
+                || arcnix_core::config::server_labels::matches(p, group_name, query))
     })
 }
 
@@ -1021,10 +1024,11 @@ fn server_dialog(ui: Ui) -> impl Widget {
                                 .parse()
                                 .map_err(|_| anyhow::anyhow!("端口应为 1–65535 的数字"))?;
                             profile.environment = profile.environment.trim().into();
-                            profile.tags = arcnix_core::server_labels::parse_tags(&s.server_tags)?;
+                            profile.tags =
+                                arcnix_core::config::server_labels::parse_tags(&s.server_tags)?;
                             let labels_only =
                                 s.server_editor_original.as_ref().is_some_and(|original| {
-                                    arcnix_core::server_labels::same_except_labels(
+                                    arcnix_core::config::server_labels::same_except_labels(
                                         original, &profile,
                                     )
                                 });
@@ -1178,7 +1182,11 @@ impl DefaultSshImport {
         }
     }
 
-    fn load(&mut self, config: &AppConfig, report: arcnix_core::ssh_config::ImportReport) {
+    fn load(
+        &mut self,
+        config: &AppConfig,
+        report: arcnix_core::connection::ssh_config::ImportReport,
+    ) {
         self.ignored_options_warning = report.ignored_options_warning;
         self.warnings = report.warnings;
         self.rows = ssh_config::import_rows(config, report.servers);
@@ -1224,7 +1232,8 @@ pub(crate) fn detect_default_ssh_import(ui: &Ui) {
     if !ui.writable.get() || !ui.state.with(should_offer_default_ssh_import) {
         return;
     }
-    let Some(path) = arcnix_core::ssh_config::default_user_config_path().filter(|p| p.is_file())
+    let Some(path) =
+        arcnix_core::connection::ssh_config::default_user_config_path().filter(|p| p.is_file())
     else {
         return;
     };
@@ -1237,7 +1246,7 @@ fn open_default_ssh_import(ui: &Ui) {
     if ui.file_task_blocks_dialog() || ui.state.with(|s| s.import_pending.is_some()) {
         return;
     }
-    let Some(path) = arcnix_core::ssh_config::default_user_config_path() else {
+    let Some(path) = arcnix_core::connection::ssh_config::default_user_config_path() else {
         ui.error("无法确定用户主目录");
         return;
     };
@@ -1297,7 +1306,7 @@ pub(crate) fn ssh_import_failed(ui: &Ui, serial: u64, message: &str) -> bool {
 pub(crate) fn ssh_import_ready(
     ui: &Ui,
     serial: u64,
-    report: arcnix_core::ssh_config::ImportReport,
+    report: arcnix_core::connection::ssh_config::ImportReport,
 ) {
     for warning in report.warnings() {
         ui.log(format!("SSH 配置导入：{warning}"));

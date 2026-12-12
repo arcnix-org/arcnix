@@ -1,5 +1,5 @@
-use arcnix_core::software_catalog::{self as catalog, App, Category, Inventory};
-use arcnix_core::software_install::{self, Source};
+use arcnix_core::software::software_catalog::{self as catalog, App, Category, Inventory};
+use arcnix_core::software::software_install::{self, Source};
 
 use super::software_install_ui::InstallSource;
 use crate::i18n::desktop as i18n;
@@ -20,9 +20,9 @@ pub(crate) struct AppCenterState {
 }
 #[derive(Clone)]
 enum Item {
-    Package(Source, arcnix_core::packages::Package),
-    Project(arcnix_core::compose_apps::Project),
-    Container(arcnix_core::docker::Container),
+    Package(Source, arcnix_core::software::packages::Package),
+    Project(arcnix_core::software::compose_apps::Project),
+    Container(arcnix_core::software::docker::Container),
 }
 impl Item {
     fn key(&self) -> String {
@@ -177,8 +177,8 @@ fn status(s: &State, app: App) -> Status {
             Status::Installing
         } else if matches!(s.pgadmin_component, pgadmin_ui::ComponentState::Ready) {
             Status::Installed
-        } else if arcnix_core::pgadmin::supported_platform()
-            || arcnix_core::pgadmin::local_package().is_some()
+        } else if arcnix_core::software::pgadmin::supported_platform()
+            || arcnix_core::software::pgadmin::local_package().is_some()
         {
             Status::Missing
         } else {
@@ -258,7 +258,7 @@ impl Ui {
     }
     /// A quick check of local files, repeated whenever App Center is shown.
     pub(crate) fn app_center_local_status(&self) {
-        if let Ok(base) = arcnix_core::pgadmin::base(&self.store) {
+        if let Ok(base) = arcnix_core::software::pgadmin::base(&self.store) {
             self.refresh_pgadmin_component(&base);
         }
     }
@@ -761,13 +761,17 @@ fn install_sources(state: Cage<State>, app: App) -> impl Widget {
 }
 /// The pgAdmin component: where it runs and whether it is downloaded.
 fn local_installation(state: Cage<State>, app: App) -> impl Widget {
-    let size = arcnix_core::pgadmin::package().map(|asset| formatting::bytes(asset.size));
+    let size = arcnix_core::software::pgadmin::package().map(|asset| formatting::bytes(asset.size));
     row().class("app-center-installation").fill((
         text()
             .class("app-center-source-badge")
             .content(i18n::bind("This computer")),
         col().class("app-center-installation-name").fill((
-            text().content(format!("{} {}", app.name, arcnix_core::pgadmin::VERSION)),
+            text().content(format!(
+                "{} {}",
+                app.name,
+                arcnix_core::software::pgadmin::VERSION
+            )),
             text()
                 .class("app-center-installed-version subtle")
                 .content(i18n::bind(state.map(move |s| {
@@ -1082,7 +1086,7 @@ fn installed_page(ui: Ui) -> impl Widget {
                             .content(i18n::bind("This computer")),
                         text()
                             .class("app-center-installed-version subtle")
-                            .content(arcnix_core::pgadmin::VERSION),
+                            .content(arcnix_core::software::pgadmin::VERSION),
                         row()
                             .class("app-center-installed-actions")
                             .fill(primary_button(local.clone(), app, "button app-center-open")),
@@ -1215,8 +1219,8 @@ mod tests {
     fn local_apps_report_their_component_and_are_never_installed_on_the_server() {
         let pgadmin = catalog::get("pgadmin").unwrap();
         let mut s = state();
-        let downloadable = arcnix_core::pgadmin::supported_platform()
-            || arcnix_core::pgadmin::local_package().is_some();
+        let downloadable = arcnix_core::software::pgadmin::supported_platform()
+            || arcnix_core::software::pgadmin::local_package().is_some();
         assert!(
             status(&s, pgadmin)
                 == if downloadable {

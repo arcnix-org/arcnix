@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::remote::RemoteSession;
+use crate::connection::remote::RemoteSession;
 
 pub const SAMPLE_COMMAND: &str = r#"# arcnix:metrics:sample
 LC_ALL=C; export LC_ALL
@@ -102,7 +102,7 @@ pub struct ResourceSnapshot {
 pub struct ResourceReading {
     pub snapshot: ResourceSnapshot,
     pub measured_cpu_percent: Option<f64>,
-    pub remote_platform: Option<crate::host::HostOs>,
+    pub remote_platform: Option<crate::connection::host::HostOs>,
 }
 
 impl From<ResourceSnapshot> for ResourceReading {
@@ -149,10 +149,10 @@ pub trait ResourceReader {
 impl ResourceReader for RemoteSession {
     fn sample_gpus(&self) -> Result<Vec<super::gpu::Gpu>> {
         use super::gpu;
-        use crate::host::HostOs;
+        use crate::connection::host::HostOs;
         let os = self.host_os()?;
         let command = match os {
-            HostOs::Windows => crate::host::powershell_command(gpu::WINDOWS),
+            HostOs::Windows => crate::connection::host::powershell_command(gpu::WINDOWS),
             HostOs::MacOs => gpu::MACOS.into(),
             HostOs::Linux => gpu::linux_remote_command(),
             HostOs::Unknown => return Ok(Vec::new()),
