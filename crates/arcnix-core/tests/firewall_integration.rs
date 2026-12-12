@@ -297,6 +297,7 @@ fn changes_ufw_behind_a_restore_timer() -> Result<()> {
         // Confirming too late reports the rollback.
         let late = sudo_sh(&firewall::confirm_script("00000000000000a8")?)?;
         ensure!(late.confirmed == Some(false), "{late:?}");
+        println!("arcnix-fixture-ok firewall-ssh-restore");
     } else {
         eprintln!("ARCNIX_TEST_FW_HOST not set; skipping the SSH checks");
     }
@@ -442,5 +443,6 @@ fn changes_over_ssh_and_rolls_back_a_lockout() -> Result<()> {
     connect(&profile, &password)?;
 
     ensure!(!confirmed(&Change::Disable)?.active, "UFW still active");
+    println!("arcnix-fixture-ok firewall-ssh-lockout");
     reset()
 }
