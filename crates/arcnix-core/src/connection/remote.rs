@@ -937,11 +937,13 @@ impl RemoteSession {
         &self,
         path: &str,
         limit: usize,
+        active: &dyn Fn() -> bool,
     ) -> Result<(Vec<u8>, crate::files::text_files::Version)> {
         let checked = self.text_path(path)?;
         let stat = || self.sftp()?.lstat(&checked).map_err(anyhow::Error::from);
         let before = stat()?;
-        let bytes = self.read_bounded_file(path, limit)?;
+        use crate::connection::file_capabilities::BoundedFileReader;
+        let bytes = self.read_file_while(path, limit, active)?;
         let after = stat()?;
         ensure!(
             before.size == after.size
@@ -978,7 +980,7 @@ impl RemoteSession {
         ensure!(bytes.len() <= limit, "Document exceeds the upload limit.");
         let verify = || -> Result<_> {
             check()?;
-            Ok(self.read_versioned_file(path, limit)?.1)
+            Ok(self.read_versioned_file(path, limit, &|| true)?.1)
         };
         let current = verify()?;
         let hash: [u8; 32] = Sha256::digest(bytes).into();

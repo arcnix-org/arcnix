@@ -121,18 +121,21 @@ fn load(ui: &Ui, path: &str, replace: Option<office_cache::Record>) {
         {
             return;
         }
-    } else {
-        ui.open_desktop_app(WorkspacePage::Office);
     }
     if !supports(path) {
         ui.error("Supported formats are DOCX, XLSX and PPTX.");
         return;
     }
-    let serial = ui.send(Action::OpenOffice(
+    let Ok(serial) = ui.submit_read(Action::OpenOffice(
         path.into(),
         ui.store.as_ref().clone(),
         replace,
-    ));
+    )) else {
+        return;
+    };
+    if existing.is_none() {
+        ui.open_desktop_app(WorkspacePage::Office);
+    }
     ui.state.revise(|s| {
         let reader = Reader {
             request: Some(serial),

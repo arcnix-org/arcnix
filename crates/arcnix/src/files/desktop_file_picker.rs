@@ -395,7 +395,7 @@ pub(crate) fn parent(path: &str) -> Option<String> {
 }
 
 fn read_directory(ui: &Ui, path: String) {
-    let result = ui.submit_directory(Action::Children {
+    let result = ui.submit_read(Action::Children {
         remote: true,
         path: path.clone(),
     });

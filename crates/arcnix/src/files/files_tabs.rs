@@ -232,7 +232,7 @@ pub(crate) fn refresh_windows(ui: &Ui) {
             .collect::<std::collections::BTreeSet<_>>()
     });
     for path in directories {
-        let Ok(serial) = ui.submit_directory(Action::Children {
+        let Ok(serial) = ui.submit_read(Action::Children {
             remote: true,
             path: path.clone(),
         }) else {

@@ -1026,16 +1026,20 @@ pub(crate) fn start_with_limiter(
                                     crate::office_reader::local_target(&desktop.target),
                                     "This desktop cannot open Office files."
                                 );
-                                let bytes = desktop
-                                    .target
-                                    .read_file_bytes(&path, crate::office_reader::LIMIT)?;
+                                let bytes = desktop.target.read_file_while(
+                                    &path,
+                                    crate::office_reader::LIMIT,
+                                    &|| generation.load(Ordering::Acquire) == epoch,
+                                )?;
                                 crate::office_reader::render(&path, &bytes)
                                     .map_err(anyhow::Error::msg)
                             } else {
                                 let (ssh, server) = remote()?;
                                 let cache =
                                     crate::office_cache::Cache::lock(&store, &server, &path)?;
-                                let doc = cache.open(ssh, replace.as_ref())?;
+                                let doc = cache.open(ssh, replace.as_ref(), &|| {
+                                    generation.load(Ordering::Acquire) == epoch
+                                })?;
                                 if let Some(record) = &replace {
                                     status(record, Stage::Preserved);
                                 }
@@ -1520,7 +1524,9 @@ pub(crate) fn start_with_limiter(
                                 &cancel,
                             )
                         }
-                        action => crate::server_apps_worker::handle(remote, action),
+                        action => crate::server_apps_worker::handle(remote, action, &|| {
+                            generation.load(Ordering::Acquire) == epoch
+                        }),
                     }
                 })();
                 if let Err(error) = &outcome

@@ -234,7 +234,12 @@ impl Cache {
         }
     }
 
-    pub fn open(&self, session: &RemoteSession, replace: Option<&Record>) -> Result<Document> {
+    pub fn open(
+        &self,
+        session: &RemoteSession,
+        replace: Option<&Record>,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Document> {
         let previous = self.record()?;
         if let Some(expected) = replace {
             ensure!(
@@ -253,7 +258,8 @@ impl Cache {
                 "Local changes are waiting to sync.".into(),
             );
         }
-        let (bytes, baseline) = session.read_versioned_file(&self.path, LIMIT)?;
+        let (bytes, baseline) = session.read_versioned_file(&self.path, LIMIT, active)?;
+        anyhow::ensure!(active(), "File read canceled");
         let file = self.file(&baseline.hash);
         let record = Record {
             server: self.server.clone(),

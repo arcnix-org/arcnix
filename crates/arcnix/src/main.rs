@@ -884,9 +884,7 @@ impl Ui {
             restore_paths
         });
         if let Some(paths) = restore_paths {
-            let serial = self
-                .submit_directory(Action::RestoreLocal(paths))
-                .unwrap_or(0);
+            let serial = self.submit_read(Action::RestoreLocal(paths)).unwrap_or(0);
             self.state.revise(|s| s.local_request = serial);
         }
     }
@@ -1150,7 +1148,7 @@ impl Ui {
             })
     }
 
-    fn submit_directory(&self, action: Action) -> std::result::Result<u64, &'static str> {
+    fn submit_read(&self, action: Action) -> std::result::Result<u64, &'static str> {
         self.submit_worker(action).map_err(|(_, message)| {
             self.error(message);
             message
@@ -1764,7 +1762,7 @@ impl Ui {
                 s.local_path.clone()
             }
         });
-        let result = self.submit_directory(if remote {
+        let result = self.submit_read(if remote {
             Action::Remote(path)
         } else {
             Action::Local(path.into())

@@ -141,7 +141,7 @@ impl EditorFiles for RemoteEditor<'_> {
         &self,
         path: &str,
     ) -> anyhow::Result<arcnix_core::desktop::desktop_customization::WallpaperImage> {
-        arcnix_core::desktop::desktop_customization::read_wallpaper(self.remote(), path)
+        arcnix_core::desktop::desktop_customization::read_wallpaper(self.remote(), path, &|| true)
     }
 }
 
