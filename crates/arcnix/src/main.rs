@@ -7,6 +7,7 @@ mod files;
 mod maintenance;
 mod media;
 mod monitoring;
+mod session_routing;
 mod shared;
 mod shell;
 mod software;
@@ -386,7 +387,7 @@ define_state! {
         transfer_pauses: HashMap<String, Arc<AtomicBool>> = HashMap::new(),
         // Set with a job's cancel when the user cancels it: discard partials.
         transfer_discards: HashMap<String, Arc<AtomicBool>> = HashMap::new(),
-        inflight_transfers: HashSet<String> = HashSet::new(),
+        inflight_transfers: HashMap<String, u64> = HashMap::new(),
         logs: String = String::new(),
         navigation: navigation::Page = Default::default(),
         settings_section: navigation::SettingsSection = Default::default(),
@@ -1124,15 +1125,14 @@ impl Ui {
 
     // The error carries the rejected serial for legacy fire-and-forget callers.
     fn submit_worker(&self, action: Action) -> std::result::Result<u64, u64> {
-        let (epoch, serial, worker, server) = self.state.revise(|s| {
-            s.request_serial += 1;
-            (
-                s.epoch,
-                s.request_serial,
-                s.worker.clone(),
-                s.selected.clone(),
-            )
-        });
+        let serial = self.state.revise(State::reserve_request);
+        self.send_reserved(serial, action)
+    }
+
+    fn send_reserved(&self, serial: u64, action: Action) -> std::result::Result<u64, u64> {
+        let (epoch, worker, server) = self
+            .state
+            .with(|s| (s.epoch, s.worker.clone(), s.selected.clone()));
         let tx = if let Some((_, tx)) = worker {
             tx
         } else {
@@ -1192,24 +1192,14 @@ impl Ui {
             }
             return;
         }
-        let finished = if let Update::Finished(id, _) = &response.update {
-            self.state.revise(|s| s.inflight_transfers.remove(id))
-        } else {
-            false
-        };
-        let (active, parked) = self.state.with(|s| {
-            (
-                s.worker.as_ref().is_some_and(|(id, _)| *id == worker_id),
-                s.parked
-                    .get(server)
-                    .and_then(|session| session.worker.as_ref())
-                    .is_some_and(|(id, _)| *id == worker_id),
-            )
-        });
-        if active {
-            self.worker_response(response);
-        } else if parked {
-            self.with_parked(server, || self.worker_response(response));
+        use session_routing::Target;
+        let (target, finished) = self
+            .state
+            .revise(|s| s.route_reply(server, worker_id, &response));
+        match target {
+            Target::Active => self.worker_response(response),
+            Target::Parked => self.with_parked(server, || self.worker_response(response)),
+            Target::Handled => {}
         }
         if finished {
             self.schedule();
@@ -1220,9 +1210,6 @@ impl Ui {
     fn worker_response(&self, response: worker::Response) {
         let state = self.state;
         let events = self;
-        // Local listings are scoped by the session worker and local_request. Connecting
-        // SSH can advance the remote epoch while the first local listing is in flight.
-        if !accepts_response(state.with(|s|s.epoch),response.epoch) && !matches!(&response.update, Update::Local(..)|Update::BrowseError{remote:false,..}|Update::Children {remote:false,..}|Update::Trash{..}|Update::Deleted{..}|Update::Permissions(_)|Update::CredentialNotice(_)){return;}
         match response.update {
             #[cfg(windows)]
             Update::WslFiles(result)=>wsl_workspace::receive(events,response.serial,result),
@@ -1236,7 +1223,7 @@ impl Ui {
             Update::Video(result)=>events.player.ready(events,response.serial,result),
             #[cfg(any(windows, target_os = "linux"))]
             Update::Html(result)=>web_browser::html_result(events,response.serial,result),
-            Update::Alive=>state.revise(|s|s.keepalive_pending=false),
+            Update::Alive | Update::Progress(..) => unreachable!("handled by route_reply"),
             Update::ServerApps(result)=>server_apps_ui::event(events,response.serial,*result),
             Update::Operations(event)=>operations::event(events,response.serial,event),
             Update::Terminal(event)=>terminal::update(events,event),
@@ -1318,8 +1305,6 @@ impl Ui {
             Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
             Update::TransferNotice(id,message)=>{state.revise(|s|{s.direct_relayed.insert(id);});events.log(format!("直接复制不可用，改为经由 Arcnix 中转：{message}"));},
             Update::TransferReport(id,summary)=>{events.log(format!("传输结果：写入 {} 个文件，跳过 {} 个文件",summary.transferred_files,summary.skipped_files));state.revise(|s|{s.transfer_summaries.insert(id,summary);});},
-            Update::Progress(id,done,total,actual)=>state.revise(|s|{s.transfer_now=std::time::Instant::now();if let Some(m)=s.transfer_meters.get_mut(&id){m.observe(actual,s.transfer_now);}
-                if let Some(job)=s.jobs.iter_mut().find(|j|j.id==id){job.transferred_bytes=done;job.total_bytes=total;}}),
             Update::Finished(id,result)=>{
                 transfer_ui::finished(events,&id);
                 let desktop_drop = state.with(|s| s.desktop_uploads.contains(&id));
@@ -1972,16 +1957,17 @@ impl Ui {
                         && !workspace::transfer_paused(s, &job.id)
                         && Some(&job.server_id) == s.selected.as_ref()
                         && !s.jobs.iter().any(|active| {
-                            s.inflight_transfers.contains(&active.id)
+                            s.inflight_transfers.contains_key(&active.id)
                                 && transfer_worker::overlap(job, active)
                         })
                 });
                 let Some(index) = index else {
                     break;
                 };
+                let serial = s.reserve_request();
                 let job = &mut s.jobs[index];
                 job.status = TransferStatus::Running;
-                s.inflight_transfers.insert(job.id.clone());
+                s.inflight_transfers.insert(job.id.clone(), serial);
                 s.transfer_now = std::time::Instant::now();
                 s.transfer_meters.insert(
                     job.id.clone(),
@@ -1992,23 +1978,41 @@ impl Ui {
                 let discard = Arc::new(AtomicBool::new(false));
                 s.transfer_discards.insert(job.id.clone(), discard.clone());
                 let paused = s.transfer_pauses.entry(job.id.clone()).or_default().clone();
-                next.push((job.clone(), cancel, discard, paused));
+                next.push((serial, job.clone(), cancel, discard, paused));
             }
             next
         });
-        for (job, cancel, discard, paused) in next {
+        for (serial, job, cancel, discard, paused) in next {
             let options = self.state.with(|s| transfer_worker::Options {
                 policy: transfer_ui::policy(s, &job.id, job.direction),
                 desktop_upload: s.desktop_uploads.contains(&job.id),
                 direct: s.direct_copies.get(&job.id).copied(),
             });
-            self.send(Action::TransferInteractive {
-                job,
-                cancel,
-                discard,
-                paused,
-                options,
-            });
+            let id = job.id.clone();
+            if self
+                .send_reserved(
+                    serial,
+                    Action::TransferInteractive {
+                        job,
+                        cancel,
+                        discard,
+                        paused,
+                        options,
+                    },
+                )
+                .is_err()
+            {
+                self.state.revise(|s| {
+                    s.inflight_transfers.remove(&id);
+                    s.cancels.remove(&id);
+                    s.transfer_pauses.remove(&id);
+                    s.transfer_discards.remove(&id);
+                    s.transfer_meters.remove(&id);
+                    if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
+                        job.status = TransferStatus::Failed("Worker stopped".into());
+                    }
+                });
+            }
         }
     }
 }
