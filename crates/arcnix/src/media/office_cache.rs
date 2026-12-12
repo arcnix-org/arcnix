@@ -58,29 +58,80 @@ fn server_files(store: &ConfigStore, server: &str) -> Result<PathBuf> {
         .join("files"))
 }
 
-pub fn pending_records(store: &ConfigStore, server: &str) -> Result<Vec<Record>> {
+pub(crate) struct PendingScan {
+    pub records: Vec<Record>,
+    pub warning: Option<String>,
+}
+
+fn read_record(directory: &Path) -> Result<Option<Record>> {
+    let file = match File::open(directory.join("sync.json")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(65537).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 65536, "Office cache record is too large.");
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn pending_record(entry: fs::DirEntry, server: &str) -> Result<Option<Record>> {
+    if !entry.file_type()?.is_dir() {
+        return Ok(None);
+    }
+    let Some(record) = read_record(&entry.path())? else {
+        return Ok(None);
+    };
+    ensure!(
+        record.server == server
+            && record.path.starts_with('/')
+            && office_reader::supports(&record.path)
+            && entry.file_name().to_str() == Some(cache_key(&record.path).as_str()),
+        "Cache record belongs to another file."
+    );
+    Ok(record.pending.is_some().then_some(record))
+}
+
+fn cache_key(path: &str) -> String {
+    format!("{:x}", Sha256::digest(path.as_bytes()))
+}
+
+pub fn pending_records(store: &ConfigStore, server: &str) -> Result<PendingScan> {
     let root = server_files(store, server)?;
-    if !root.try_exists()? {
-        return Ok(Vec::new());
-    }
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
+    let mut records = Vec::new();
+    let mut skipped = 0;
+    let mut first_error = None;
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PendingScan {
+                records,
+                warning: None,
+            });
         }
-        let file = match File::open(entry.path().join("sync.json")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let record: Record = serde_json::from_reader(file.take(65536))?;
-        if record.server == server && record.pending.is_some() {
-            paths.push(record);
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let result = entry.map_err(anyhow::Error::from).and_then(|entry| {
+            let path = entry.path();
+            pending_record(entry, server)
+                .with_context(|| path.join("sync.json").display().to_string())
+        });
+        match result {
+            Ok(Some(record)) => records.push(record),
+            Ok(None) => {}
+            Err(error) => {
+                skipped += 1;
+                // Bound the diagnostic even if many files are unreadable.
+                first_error.get_or_insert(error);
+            }
         }
     }
-    paths.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(paths)
+    records.sort_by(|a, b| a.path.cmp(&b.path));
+    let warning = first_error.map(|error| {
+        format!("Skipped {skipped} unreadable Office cache record(s). First error: {error:#}")
+    });
+    Ok(PendingScan { records, warning })
 }
 
 impl Cache {
@@ -89,8 +140,7 @@ impl Cache {
             office_reader::supports(path) && path.starts_with('/'),
             "Invalid remote Office path."
         );
-        let directory =
-            server_files(store, server)?.join(format!("{:x}", Sha256::digest(path.as_bytes())));
+        let directory = server_files(store, server)?.join(cache_key(path));
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -118,18 +168,14 @@ impl Cache {
     }
 
     fn record(&self) -> Result<Option<Record>> {
-        match File::open(self.directory.join("sync.json")) {
-            Ok(file) => {
-                let record: Record = serde_json::from_reader(file.take(65536))?;
-                ensure!(
-                    record.path == self.path && record.server == self.server,
-                    "Cache record belongs to another file."
-                );
-                Ok(Some(record))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+        let record = read_record(&self.directory)?;
+        if let Some(record) = &record {
+            ensure!(
+                record.path == self.path && record.server == self.server,
+                "Cache record belongs to another file."
+            );
         }
+        Ok(record)
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
@@ -278,5 +324,77 @@ impl Cache {
         };
         doc.remote = Some(self.copy(record, notice));
         Ok(doc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(server: &str, path: &str) -> Record {
+        Record {
+            server: server.to_owned(),
+            path: path.to_owned(),
+            baseline: Version {
+                hash: [0; 32],
+                size: 0,
+                modified: None,
+                mode: 0o600,
+                uid: None,
+                gid: None,
+            },
+            pending: Some([1; 32]),
+            previous: None,
+            kept: None,
+        }
+    }
+
+    #[test]
+    fn broken_office_record_does_not_hide_other_pending_uploads() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ConfigStore::at(root.path().join("config.json"));
+        let server = "a".repeat(64);
+        assert!(pending_records(&store, &server)?.records.is_empty());
+
+        let damaged = Cache::lock(&store, &server, "/broken.docx")?;
+        let path = damaged.directory.join("sync.json");
+        let first = pending(&server, "/alpha.docx");
+        let last = pending(&server, "/zeta.docx");
+        for record in [&last, &first] {
+            Cache::lock(&store, &server, &record.path)?.track(record)?;
+        }
+        let mut saved = pending(&server, "/saved.docx");
+        saved.pending = None;
+        Cache::lock(&store, &server, &saved.path)?.track(&saved)?;
+
+        for bytes in [
+            b"{".to_vec(),
+            serde_json::to_vec(&first)?,
+            vec![b' '; 65537],
+        ] {
+            fs::write(&path, &bytes)?;
+            let scan = pending_records(&store, &server)?;
+            assert_eq!(scan.records, [first.clone(), last.clone()]);
+            assert!(scan.warning.unwrap().contains(&cache_key("/broken.docx")));
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+
+        fs::remove_file(&path)?;
+        let scan = pending_records(&store, &server)?;
+        assert_eq!(scan.records, [first, last]);
+        assert!(scan.warning.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn inaccessible_office_cache_root_is_a_scan_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ConfigStore::at(root.path().join("config.json"));
+        let server = "b".repeat(64);
+        let files = server_files(&store, &server)?;
+        fs::create_dir_all(files.parent().unwrap())?;
+        fs::write(files, b"not a directory")?;
+        assert!(pending_records(&store, &server).is_err());
+        Ok(())
     }
 }

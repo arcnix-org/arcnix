@@ -166,22 +166,29 @@ pub(crate) fn received(ui: &Ui, serial: u64, result: Result<Document, String>) {
     }
 }
 
-pub(crate) fn pending_received(ui: &Ui, serial: u64, result: Result<Vec<String>, String>) {
+pub(crate) fn pending_received(
+    ui: &Ui,
+    serial: u64,
+    result: Result<office_cache::PendingScan, String>,
+) {
     ui.state.revise(|s| {
         let Some(reader) = s.office.all_mut().find(|r| r.list_request == Some(serial)) else {
             return;
         };
         reader.list_request = None;
         match result {
-            Ok(paths) => {
-                reader.error = if paths.is_empty() {
-                    "No pending uploads.".into()
-                } else {
-                    String::new()
+            Ok(scan) => {
+                reader.pending_paths = scan.records.into_iter().map(|r| r.path).collect();
+                reader.error = match scan.warning {
+                    Some(warning) => warning,
+                    None if reader.pending_paths.is_empty() => "No pending uploads.".into(),
+                    None => String::new(),
                 };
-                reader.pending_paths = paths;
             }
-            Err(error) => reader.error = error,
+            Err(error) => {
+                reader.pending_paths.clear();
+                reader.error = error;
+            }
         }
     });
 }
