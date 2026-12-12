@@ -1480,6 +1480,9 @@ class DelayedHandle(paramiko.SFTPHandle):
     """Optional latency for visible transfer progress in loopback UI tests."""
     delay = 0
     range_trace = None
+    read_probe = None
+    reading = False
+    trace_lock = threading.Lock()
     upload_gate = None
     mount_read_failure = None
     # A file holding a byte offset: the first transfer stream (an upload
@@ -1504,7 +1507,22 @@ class DelayedHandle(paramiko.SFTPHandle):
         if stream is None:
             return paramiko.SFTP_FAILURE
         return paramiko.SFTPAttributes.from_stat(os.fstat(stream.fileno()))
+    def trace_read(self, event):
+        directory, name = self.read_probe
+        with self.trace_lock, (directory / 'events.jsonl').open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(dict(event=event, handle=id(self), name=name, at=time.monotonic_ns())) + '\n')
+
     def read(self, offset, length):
+        if self.read_probe and not self.reading:
+            self.reading = True
+            self.trace_read('start')
+            directory, name = self.read_probe
+            gate = directory / (name + '.hold')
+            deadline = time.monotonic() + 30
+            while gate.exists():
+                if time.monotonic() >= deadline:
+                    return paramiko.SFTP_FAILURE
+                time.sleep(.01)
         if self.mount_read_failure and self.mount_read_failure.exists():
             if self.mount_read_failure.read_text() == "disconnect":
                 self.transport.close()
@@ -1532,6 +1550,9 @@ class DelayedHandle(paramiko.SFTPHandle):
         return super().write(offset, data)
     def close(self):
         super().close()
+        if self.reading:
+            self.trace_read('end')
+            self.reading = False
         if self.range_trace:
             with self.range_trace.with_suffix('.closed').open('a', encoding='utf-8') as trace:
                 trace.write(self.media_path + '\n')
@@ -1678,6 +1699,9 @@ class Files(paramiko.SFTPServerInterface):
                 handle.range_trace = trace
                 handle.media_path = path
             if not flags & os.O_WRONLY:
+                probe = self.root.parent / 'read-probe'
+                if probe.is_dir() and (probe / (Path(path).name + '.trace')).is_file():
+                    handle.read_probe = (probe, Path(path).name)
                 handle.readfile = stream
             if flags & (os.O_WRONLY | os.O_RDWR):
                 handle.writefile = stream
