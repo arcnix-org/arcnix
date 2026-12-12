@@ -65,10 +65,12 @@ pub(crate) fn open(ui: &Ui, path: &str) {
     });
     read(ui, path.to_owned());
     if let Some(parent) = desktop_file_picker::parent(path) {
-        let request = ui.send(Action::Children {
+        let Ok(request) = ui.submit_directory(Action::Children {
             remote: true,
             path: parent,
-        });
+        }) else {
+            return;
+        };
         ui.state
             .revise(|s| s.images.directory_request = Some(request));
     }

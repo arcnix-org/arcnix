@@ -25,7 +25,7 @@ impl Drop for File {
 }
 
 struct Bridge {
-    tx: mpsc::Sender<Request>,
+    tx: worker::RequestSender,
     rx: async_channel::Receiver<Response>,
     epoch: u64,
     serial: u64,

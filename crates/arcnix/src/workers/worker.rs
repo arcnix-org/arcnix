@@ -20,6 +20,8 @@ use arcnix_core::remote::{PendingConnection, RemoteSession};
 use arcnix_core::software_capabilities::PackageInventoryReader;
 use arcnix_core::{local, *};
 
+pub(crate) use super::directory_admission::{RequestSender, request_channel};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictScope {
     ThisFile,
@@ -558,17 +560,17 @@ pub(super) fn create_named_entry(
 }
 
 #[cfg(test)]
-pub fn start() -> (mpsc::Sender<Request>, async_channel::Receiver<Response>) {
+pub fn start() -> (RequestSender, async_channel::Receiver<Response>) {
     start_with_limiter(Arc::new(crate::transfer_worker::Limiter::default()))
 }
 
 pub(crate) fn start_with_limiter(
     limiter: Arc<crate::transfer_worker::Limiter>,
-) -> (mpsc::Sender<Request>, async_channel::Receiver<Response>) {
-    let (tx, rx) = mpsc::channel::<Request>();
+) -> (RequestSender, async_channel::Receiver<Response>) {
+    let (tx, rx) = request_channel();
     let (events, receive) = async_channel::bounded(128);
-    let (local_tx, local_rx) = mpsc::channel::<Request>();
-    let (remote_tx, remote_rx) = mpsc::channel::<Request>();
+    let (local_tx, local_rx) = mpsc::channel();
+    let (remote_tx, remote_rx) = mpsc::channel();
     let generation = Arc::new(AtomicU64::new(0));
     let router_generation = generation.clone();
     let terminal = crate::terminal_worker::start(events.clone(), generation.clone());
@@ -577,7 +579,7 @@ pub(crate) fn start_with_limiter(
     // Local filesystem work must stay available during a large SFTP transfer.
     thread::spawn(move || {
         let mut read_only_demo = false;
-        for request in rx {
+        for (request, slot) in rx {
             match &request.action {
                 Action::LocalDesktop(target, _) => read_only_demo = target.read_only(),
                 Action::Probe(..) | Action::ProbeSaved(..) | Action::Disconnect => {
@@ -616,7 +618,7 @@ pub(crate) fn start_with_limiter(
                 }
                 #[cfg(windows)]
                 Action::WslFiles(..) => {
-                    if local_tx.send(request).is_err() {
+                    if local_tx.send((request, slot)).is_err() {
                         break;
                     }
                 }
@@ -635,7 +637,7 @@ pub(crate) fn start_with_limiter(
                 | Action::Trash { remote: false, .. }
                 | Action::Delete { remote: false, .. }
                 | Action::ImportSshConfig(_) => {
-                    if local_tx.send(request).is_err() {
+                    if local_tx.send((request, slot)).is_err() {
                         break;
                     }
                 }
@@ -650,7 +652,7 @@ pub(crate) fn start_with_limiter(
                         router_generation.store(request.epoch, Ordering::Release);
                         let _ = routed_terminal.send(crate::terminal_worker::Command::Reset);
                     }
-                    if remote_tx.send(request).is_err() {
+                    if remote_tx.send((request, slot)).is_err() {
                         break;
                     }
                 }
@@ -659,11 +661,14 @@ pub(crate) fn start_with_limiter(
     });
     let local_events = events.clone();
     thread::spawn(move || {
-        for Request {
-            epoch,
-            serial,
-            action,
-        } in local_rx
+        for (
+            Request {
+                epoch,
+                serial,
+                action,
+            },
+            _slot,
+        ) in local_rx
         {
             let browsing = matches!(action, Action::Local(_) | Action::RestoreLocal(_));
             let result = match action {
@@ -803,11 +808,14 @@ pub(crate) fn start_with_limiter(
         #[cfg(any(windows, target_os = "linux"))]
         let mut browser_listeners = std::collections::HashMap::new();
         let mut package_environment: Option<SystemEnvironment> = None;
-        for Request {
-            epoch,
-            serial,
-            action,
-        } in remote_rx
+        for (
+            Request {
+                epoch,
+                serial,
+                action,
+            },
+            _slot,
+        ) in remote_rx
         {
             let send = |update| {
                 let _ = events.send_blocking(Response {

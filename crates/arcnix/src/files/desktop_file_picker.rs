@@ -395,11 +395,14 @@ pub(crate) fn parent(path: &str) -> Option<String> {
 }
 
 fn read_directory(ui: &Ui, path: String) {
-    let serial = ui.send(Action::Children {
+    let result = ui.submit_directory(Action::Children {
         remote: true,
         path: path.clone(),
     });
-    load(ui, serial, Some(path), None);
+    load(ui, result.unwrap_or(0), Some(path), None);
+    if let Err(message) = result {
+        listed(ui, Err(message.into()));
+    }
 }
 
 fn read_collection(ui: &Ui, collection: Collection) {
