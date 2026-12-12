@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::io::Write;
 
 use base64::Engine;
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 
 // Keep the existing reproducible JS bundle as the source. Embed only the
 // independently compressed bytes and their byte ranges in the executable.
