@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use arcnix_core::config::store::ConfigStore;
-use arcnix_core::connection::remote::RemoteSession;
+use arcnix_core::connection::file_capabilities::read_bounded_while;
 use arcnix_core::files::text_files::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -207,13 +207,13 @@ impl Cache {
         }
     }
 
-    fn working_bytes(&self, hash: &[u8; 32]) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        File::open(self.file(hash))?
-            .take(LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)?;
+    fn working_bytes(&self, hash: &[u8; 32], active: &dyn Fn() -> bool) -> Result<Vec<u8>> {
+        let file = File::open(self.file(hash))?;
+        let size = file.metadata()?.len();
+        let bytes = read_bounded_while(file, size, LIMIT, active)?;
+        ensure!(active(), "File read canceled");
         ensure!(
-            bytes.len() <= LIMIT && digest(&bytes) == *hash,
+            digest(&bytes) == *hash,
             "Cached document changed or is incomplete."
         );
         Ok(bytes)
@@ -236,10 +236,11 @@ impl Cache {
 
     pub fn open(
         &self,
-        session: &RemoteSession,
         replace: Option<&Record>,
         active: &dyn Fn() -> bool,
+        read_server: impl FnOnce(&str) -> Result<(Vec<u8>, Version)>,
     ) -> Result<Document> {
+        ensure!(active(), "File read canceled");
         let previous = self.record()?;
         if let Some(expected) = replace {
             ensure!(
@@ -251,15 +252,17 @@ impl Cache {
             && let Some(record) = &previous
             && let Some(hash) = &record.pending
         {
-            let bytes = self.working_bytes(hash)?;
+            let bytes = self.working_bytes(hash, active)?;
+            ensure!(active(), "File read canceled");
             return self.render(
                 &bytes,
                 record.clone(),
                 "Local changes are waiting to sync.".into(),
             );
         }
-        let (bytes, baseline) = session.read_versioned_file(&self.path, LIMIT, active)?;
-        anyhow::ensure!(active(), "File read canceled");
+        ensure!(active(), "File read canceled");
+        let (bytes, baseline) = read_server(&self.path)?;
+        ensure!(active(), "File read canceled");
         let file = self.file(&baseline.hash);
         let record = Record {
             server: self.server.clone(),
@@ -270,6 +273,9 @@ impl Cache {
             pending: None,
         };
         let doc = self.render(&bytes, record.clone(), String::new())?;
+        // A canceled replacement must keep the pending upload. Once committed
+        // to writing, finish the file and recovery record as a single operation.
+        ensure!(active(), "File read canceled");
         self.write(&file, &bytes)?;
         self.track(&record)?;
         // Keep conflicting edits as recoverable local files.
@@ -292,7 +298,10 @@ impl Cache {
     ) -> Result<Document> {
         let bytes = match model {
             Some(model) => office_reader::encode(model)?,
-            None => self.working_bytes(&expected.pending.context("No pending upload.")?)?,
+            // Recovery and save are independent of the tab that opened the file.
+            None => {
+                self.working_bytes(&expected.pending.context("No pending upload.")?, &|| true)?
+            }
         };
         let hash = digest(&bytes);
         let file = self.file(&hash);
@@ -353,6 +362,40 @@ mod tests {
             previous: None,
             kept: None,
         }
+    }
+
+    #[test]
+    fn canceled_office_replacement_preserves_the_pending_upload() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ConfigStore::at(root.path().join("config.json"));
+        let mut record = pending(&"a".repeat(64), "/draft.docx");
+        let cache = Cache::lock(&store, &record.server, &record.path)?;
+        let bytes =
+            syntra_export::docx::writer_to_docx(&Default::default()).map_err(anyhow::Error::msg)?;
+        let hash = digest(&bytes);
+        cache.write(&cache.file(&hash), &bytes)?;
+        record.pending = Some(hash);
+        cache.track(&record)?;
+
+        let (tab, interest) = super::super::test_read(1);
+        let result = cache.open(Some(&record), &|| interest.active(), |_| {
+            drop(tab);
+            Ok((vec![], record.baseline.clone()))
+        });
+        assert_eq!(result.err().unwrap().to_string(), "File read canceled");
+        assert_eq!(cache.record()?.as_ref(), Some(&record));
+        let restored = cache.open(None, &|| true, |_| panic!("must use the pending copy"))?;
+        assert!(restored.remote.unwrap().pending());
+        let uploaded = cache.save(&record, None, |payload, baseline| {
+            assert_eq!(payload, bytes);
+            Ok(Version {
+                hash,
+                size: payload.len() as u64,
+                ..baseline.clone()
+            })
+        })?;
+        assert!(!uploaded.remote.unwrap().pending());
+        Ok(())
     }
 
     #[test]

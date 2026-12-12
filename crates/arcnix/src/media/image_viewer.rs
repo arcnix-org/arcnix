@@ -32,7 +32,7 @@ impl From<WallpaperImage> for Picture {
 #[derive(Clone, Default)]
 pub(crate) struct Viewer {
     pub fullscreen: bool,
-    pub request: Option<u64>,
+    pub request: Option<PendingRead>,
     pub directory_request: Option<u64>,
     pub(crate) path: String,
     siblings: Vec<String>,
@@ -80,8 +80,13 @@ pub(crate) fn open(ui: &Ui, path: &str) {
     }
 }
 
-fn read(ui: &Ui, path: &str) -> std::result::Result<u64, &'static str> {
-    ui.submit_read(Action::ServerApps(AppAction::ReadImage(path.to_owned())))
+fn read(ui: &Ui, path: &str) -> std::result::Result<PendingRead, &'static str> {
+    PendingRead::submit(|interest| {
+        ui.submit_read(Action::ServerApps(AppAction::ReadImage(
+            path.to_owned(),
+            interest,
+        )))
+    })
 }
 
 pub(crate) fn listed(viewer: &mut Viewer, entries: Vec<FileEntry>, show_hidden: bool) {
@@ -151,6 +156,49 @@ fn step(ui: &Ui, direction: isize) {
         v.picture = None;
         v.error.clear();
     });
+}
+
+#[test]
+fn superseded_image_stops_after_one_in_flight_chunk() {
+    use std::io::{self, Read};
+
+    use arcnix_core::connection::file_capabilities::read_bounded_while;
+
+    struct Switching<'a> {
+        viewer: &'a mut Viewer,
+        replacement: Option<PendingRead>,
+        bytes: usize,
+    }
+    impl Read for Switching<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.viewer.request = Some(self.replacement.take().expect("unexpected second read"));
+            self.bytes += buffer.len();
+            Ok(buffer.len())
+        }
+    }
+    let (first, stale) = super::test_read(1);
+    let (next, current) = super::test_read(2);
+    let mut viewer = Viewer {
+        request: Some(first),
+        ..Default::default()
+    };
+    let mut source = Switching {
+        viewer: &mut viewer,
+        replacement: Some(next),
+        bytes: 0,
+    };
+    let limit = 8 * 1024 * 1024;
+    let error =
+        read_bounded_while(&mut source, limit as u64, limit, &|| stale.active()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(source.bytes, 64 * 1024);
+    eprintln!(
+        "image switched during first read, consumed {} bytes of {limit}",
+        source.bytes
+    );
+    assert!(current.active());
+    drop(viewer);
+    assert!(!current.active());
 }
 
 pub(crate) fn panel(ui: Ui) -> impl Widget {

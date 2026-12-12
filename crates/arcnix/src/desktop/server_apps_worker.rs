@@ -23,7 +23,7 @@ pub enum Action {
     SetTimeZone(String),
     FileLocations,
     FileItem(String),
-    ReadImage(String),
+    ReadImage(String, crate::media::ReadInterest),
     ReadWallpaper(arcnix_core::desktop::wallpaper_cache::Request),
     RemoveWallpaperCache(arcnix_core::desktop::wallpaper_cache::Request),
     PickerEntries(Vec<String>),
@@ -344,8 +344,10 @@ pub fn handle(
             Reply::WallpaperRemoved
         }
         Action::ReadWallpaper(request) => Reply::Wallpaper(request.remote(session)?),
-        Action::ReadImage(path) => {
-            Reply::Image(desktop_customization::read_wallpaper(session, &path, active)?.into())
+        Action::ReadImage(path, _) => {
+            let image = desktop_customization::read_wallpaper(session, &path, active)?;
+            anyhow::ensure!(active(), "File read canceled");
+            Reply::Image(image.into())
         }
         Action::FileItem(path) => Reply::FileItem(session.file_metadata(&path)?),
         Action::PickerEntries(paths) => Reply::PickerEntries(picker_entries(

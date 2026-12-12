@@ -4,8 +4,8 @@ use std::sync::atomic::Ordering;
 use anyhow::{Result, ensure};
 use arcnix_core::config::model::FileEntry;
 use arcnix_core::connection::file_capabilities::{
-    DirectoryReader, DocumentDestinationWriter, DocumentReader, DocumentWriter, EntryKind,
-    FileEntryCreator, FileRenamer, TextPage, TextPageReader,
+    BoundedFileReader, DirectoryReader, DocumentDestinationWriter, DocumentReader, DocumentWriter,
+    EntryKind, FileEntryCreator, FileRenamer, TextPage, TextPageReader,
 };
 use arcnix_core::connection::local_desktop::{Target, join};
 use arcnix_core::desktop::desktop_customization::DesktopItems;
@@ -29,7 +29,7 @@ fn message<T>(result: Result<T>) -> Result<T, String> {
 }
 
 impl Session {
-    fn apps(&self, action: AppAction) -> Result<Reply> {
+    fn apps(&self, action: AppAction, active: &dyn Fn() -> bool) -> Result<Reply> {
         let target = &self.target;
         Ok(match action {
             AppAction::SystemPower(action) => {
@@ -62,7 +62,14 @@ impl Session {
                 Reply::WallpaperRemoved
             }
             AppAction::ReadWallpaper(request) => Reply::Wallpaper(request.local(target)?),
-            AppAction::ReadImage(path) => Reply::Image(target.read_image(&path)?.into()),
+            AppAction::ReadImage(path, _) => {
+                let image =
+                    arcnix_core::desktop::desktop_customization::read_image(&path, |limit| {
+                        target.read_file_while(&path, limit, active)
+                    })?;
+                ensure!(active(), "File read canceled");
+                Reply::Image(image.into())
+            }
             AppAction::FileItem(path) => Reply::FileItem(target.metadata(&path)?),
             AppAction::PickerEntries(paths) => {
                 let mut entries = Vec::new();
@@ -115,7 +122,11 @@ impl Session {
         })
     }
 
-    pub fn dispatch(&mut self, action: Action) -> std::ops::ControlFlow<Update, Action> {
+    pub fn dispatch(
+        &mut self,
+        action: Action,
+        active: &dyn Fn() -> bool,
+    ) -> std::ops::ControlFlow<Update, Action> {
         let target = &self.target;
         let file_result = |r: anyhow::Result<_>| r.map_err(|error| FileFailure::from_error(&error));
         std::ops::ControlFlow::Break(match action {
@@ -221,7 +232,9 @@ impl Session {
                     Ok(())
                 },
             ))),
-            Action::ServerApps(action) => Update::ServerApps(Box::new(message(self.apps(action)))),
+            Action::ServerApps(action) => {
+                Update::ServerApps(Box::new(message(self.apps(action, active))))
+            }
             other => return std::ops::ControlFlow::Continue(other),
         })
     }

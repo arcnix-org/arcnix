@@ -482,7 +482,12 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         wallpaper_ui::received(ui, result);
         return;
     }
-    if ui.state.with(|s| s.images.request == Some(serial)) {
+    if ui.state.with(|s| {
+        s.images
+            .request
+            .as_ref()
+            .is_some_and(|read| read.serial == serial)
+    }) {
         image_viewer::received(ui, serial, result);
         return;
     }

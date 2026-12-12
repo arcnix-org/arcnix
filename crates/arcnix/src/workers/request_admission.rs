@@ -64,7 +64,7 @@ impl RequestSender {
             Action::Remote(_) | Action::Children { remote: true, .. } => {
                 Some((&self.remote, MAX_LISTINGS_PER_SIDE, DIRECTORY_FULL))
             }
-            Action::OpenOffice(..) | Action::ServerApps(App::ReadImage(_)) => {
+            Action::OpenOffice(..) | Action::ServerApps(App::ReadImage(..)) => {
                 Some((&self.media, MAX_MEDIA_READS, MEDIA_FULL))
             }
             Action::OpenPdf(..) => Some((&self.pdf, MAX_PDF_OPENS, PDF_FULL)),
@@ -112,7 +112,10 @@ mod tests {
         let (tx, router) = request_channel();
         let image = || {
             request(Action::ServerApps(
-                crate::server_apps_worker::Action::ReadImage("/test.png".into()),
+                crate::server_apps_worker::Action::ReadImage(
+                    "/test.png".into(),
+                    Default::default(),
+                ),
             ))
         };
         let office = || {
@@ -120,6 +123,7 @@ mod tests {
                 "/test.docx".into(),
                 arcnix_core::config::store::ConfigStore::at("config.json".into()),
                 None,
+                Default::default(),
             ))
         };
         let mut paused = Vec::new();
