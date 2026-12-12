@@ -324,13 +324,7 @@ impl Host {
             {
                 crate::code_terminal::close_all(&self.ui);
                 self.ui
-                    .send(Action::CodeFile(code_workbench::FileRequest::ClosePage {
-                        handle: None,
-                    }));
-                self.ui
-                    .send(Action::CodeFile(code_workbench::FileRequest::CloseRange {
-                        cursor: None,
-                    }));
+                    .send(Action::CodeFile(code_workbench::FileRequest::CloseEditor));
             }
             self.view = None;
             self.bounds = None;

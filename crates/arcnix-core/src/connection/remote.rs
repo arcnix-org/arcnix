@@ -293,7 +293,14 @@ pub struct RemoteSession {
     session: Session,
     sftp: Option<Sftp>,
     pub(super) host_os: std::sync::OnceLock<crate::host::HostOs>,
-    service_review_scope: std::sync::OnceLock<String>,
+    connection_id: std::sync::OnceLock<String>,
+    editor: EditorReaders,
+}
+
+/// Editor resources have a shorter lifetime than the SSH transport.
+/// Replace the entire set on editor teardown, including future reader types.
+#[derive(Default)]
+struct EditorReaders {
     search_reader: Option<SearchReader>,
     admin_pages: std::collections::HashMap<u64, file_pager::Reader>,
 }
@@ -695,9 +702,8 @@ impl PendingConnection {
             session,
             sftp,
             host_os: Default::default(),
-            service_review_scope: Default::default(),
-            search_reader: None,
-            admin_pages: Default::default(),
+            connection_id: Default::default(),
+            editor: EditorReaders::default(),
         })
     }
 
@@ -765,8 +771,12 @@ impl PendingConnection {
 }
 
 impl RemoteSession {
-    pub(crate) fn service_review_scope(&self) -> &str {
-        self.service_review_scope.get_or_init(new_id)
+    pub fn close_editor_readers(&mut self) {
+        self.editor = EditorReaders::default();
+    }
+
+    pub(crate) fn connection_id(&self) -> &str {
+        self.connection_id.get_or_init(new_id)
     }
 
     /// Open a regular file once for seekable, binary SFTP reads. The reported
@@ -861,7 +871,7 @@ impl RemoteSession {
             Ok(())
         };
         let cached = cursor.and_then(|id| {
-            self.search_reader.take_if(|r| {
+            self.editor.search_reader.take_if(|r| {
                 r.cursor == id && r.path == path && r.snapshot == snapshot && r.next == offset
             })
         });
@@ -891,7 +901,7 @@ impl RemoteSession {
         if let Some(cursor) = cursor
             && range.next < snapshot.size
         {
-            self.search_reader = Some(SearchReader {
+            self.editor.search_reader = Some(SearchReader {
                 cursor,
                 path: path.to_owned(),
                 snapshot,
@@ -904,7 +914,8 @@ impl RemoteSession {
     }
 
     pub fn close_search_reader(&mut self, cursor: Option<u64>) {
-        self.search_reader
+        self.editor
+            .search_reader
             .take_if(|reader| cursor.is_none_or(|id| reader.cursor == id));
     }
 
@@ -1175,7 +1186,7 @@ impl RemoteSession {
         Ok(())
     }
     fn into_ssh_session(self) -> Session {
-        drop(self.search_reader);
+        drop(self.editor);
         drop(self.sftp);
         self.session
     }

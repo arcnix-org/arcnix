@@ -268,7 +268,7 @@ pub(super) fn prepare(
     };
     Ok(NativeServicePlan {
         os,
-        session: remote.service_review_scope().into(),
+        session: remote.connection_id().into(),
         unit: unit.into(),
         action,
         state,
@@ -278,7 +278,7 @@ pub(super) fn prepare(
 
 pub(super) fn apply(remote: &RemoteSession, os: HostOs, plan: &NativeServicePlan) -> Result<()> {
     ensure!(
-        plan.session == remote.service_review_scope(),
+        plan.session == remote.connection_id(),
         "The service review belongs to a different SSH session"
     );
     let current = prepare(remote, os, &plan.unit, plan.action)?;
