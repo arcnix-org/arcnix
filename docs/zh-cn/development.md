@@ -395,6 +395,20 @@ Windows 综合与专项脚本均自行启动独立 SSH fixture、配置和 WebVi
 
 综合脚本已适配当前导航：未选择／未连接时不访问单机模块，连接后从 Servers 工作区进入；安装统一审核并提交服务器任务，断开和切换按钮保持可用。站点与分栏状态按固定测试身份核对，不依赖分组后的行号或配置列表顺序。每轮写入独立的 `artifacts/ui-smoke/run-<time>/`，失败时先捕获页面与截图再关闭 WebView；`latest-files.json` 和 `latest-packages.json` 分别指向最近通过的对应模式。专项继续保留各自 artifacts 目录。结束时只关闭自己的进程；界面原语约定见 [docs/zh-cn/ui-design.md](ui-design.md)。
 
+### Windows 代码编辑器实测
+
+在可交互的 Windows 桌面使用上述 Playwright 和 Paramiko 依赖。对比两个构建时保持打包参数、硬件和 WebView2 版本一致。
+
+```powershell
+python tools/editor_metrics.py --binary .\dist\arcnix.exe --package .\dist\setup.exe --runs 3
+```
+
+请使用实际的程序和安装包路径。省略 `--binary` 时，脚本通过 Cargo 元数据查找工作区调试程序。省略 `--package` 时，安装包数据为 null。脚本读取文件的实际字节数和 SHA-256，只启动应用本身。
+
+每轮新建桌面进程、WebView2 用户目录和回环 SFTP 服务。从双击远端 Python 文件开始计时，直到 Monaco 显示实际输入的标记。丢弃编辑并关闭编辑器后，在同一进程重新打开该文件。系统缓存保持原状。每轮数据和中位数保存在 `artifacts/editor-metrics`，也可用 `--output` 指定新的 JSON 文件。
+
+只统计 Arcnix 主进程，排除 WebView2 子进程。`sampled_peak_bytes` 在每次打开期间每 10 毫秒采集一次工作集，可能漏掉短暂尖峰。`process_peak_bytes` 是该阶段结束时 [Windows 记录的工作集峰值](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters)，包含进程启动以来的所有阶段。
+
 ## 文件任务与属性
 
 Files 窗口的齿轮设置保存默认视图、图标大小（24–96 px）、排序和显示列。「显示隐藏文件」是全局开关，Ctrl+H 切换同一设置。显示隐藏项时，其图标使用 60% 不透明度。工具栏的视图按钮、“…”菜单、列标题和 Ctrl+滚轮修改当前文件夹。再次进入目录、在另一标签页打开或重启后均使用该目录的配置；没有单独设置的项目继续继承默认值。“使用默认视图”清除当前文件夹的覆盖。名称列固定显示，大小、类型、修改时间和权限列可选。本机目录按路径保存，远端目录按服务器和路径保存。旧配置中的服务器分栏偏好作为默认列的兼容回退。
