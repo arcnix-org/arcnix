@@ -1,6 +1,7 @@
 //! Windows Explorer drag source for a snapshot of the selected remote files.
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use glory::wry::shell::{NativeWindow, NativeWindowExtWindows, ShellError};
@@ -58,19 +59,13 @@ pub(crate) fn poll(window: &NativeWindow, ui: &Ui, host: &Host) {
             reply,
         });
         let external = Rc::new(Cell::new(false));
-        let stage = Rc::new(RefCell::new(Stage {
-            start,
-            result,
-            directory: None,
-            error: None,
-        }));
+        let stage = Rc::new(Stage::new(start, result));
         let data: IDataObject = DragData {
             id,
             names,
             external: external.clone(),
             stage: stage.clone(),
             async_mode: Cell::new(true),
-            active: Cell::new(false),
         }
         .into();
         let source: IDropSource = DragSource {
@@ -88,6 +83,7 @@ pub(crate) fn poll(window: &NativeWindow, ui: &Ui, host: &Host) {
                         DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
                         &mut effect,
                     );
+                    stage.after_drag(result);
                     OleUninitialize();
                     if let Err(error) = result.ok() {
                         ui.error(error.to_string());
@@ -96,7 +92,7 @@ pub(crate) fn poll(window: &NativeWindow, ui: &Ui, host: &Host) {
                 Err(error) => ui.error(error.to_string()),
             }
         }
-        if let Some(error) = stage.borrow_mut().error.take() {
+        if let Some(error) = stage.error.take() {
             ui.error(error);
         }
     }
@@ -108,11 +104,95 @@ pub(crate) fn poll(window: &NativeWindow, ui: &Ui, host: &Host) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Synchronous,
+    Asynchronous,
+    Finished,
+}
+
 struct Stage {
-    start: async_channel::Sender<()>,
+    start: Cell<Option<async_channel::Sender<()>>>,
     result: async_channel::Receiver<anyhow::Result<tempfile::TempDir>>,
-    directory: Option<tempfile::TempDir>,
-    error: Option<String>,
+    directory: RefCell<Option<tempfile::TempDir>>,
+    error: Cell<Option<String>>,
+    operation: Cell<Operation>,
+}
+
+impl Stage {
+    fn new(
+        start: async_channel::Sender<()>,
+        result: async_channel::Receiver<anyhow::Result<tempfile::TempDir>>,
+    ) -> Self {
+        Self {
+            start: Cell::new(Some(start)),
+            result,
+            directory: RefCell::default(),
+            error: Cell::default(),
+            operation: Cell::new(Operation::Synchronous),
+        }
+    }
+
+    fn request(&self) {
+        if let Some(start) = self.start.take() {
+            let _ = start.try_send(());
+        }
+    }
+
+    fn path(&self) -> windows::core::Result<PathBuf> {
+        if self.operation.get() == Operation::Finished {
+            return Err(E_FAIL.into());
+        }
+        if let Some(directory) = self.directory.borrow().as_ref() {
+            return Ok(directory.path().to_owned());
+        }
+        self.request();
+        // Advertising async capability does not mean the target negotiated
+        // it. Only StartOperation permits waiting for a worker response.
+        let result = if self.operation.get() == Operation::Asynchronous {
+            self.result.recv_blocking().map_err(|_| E_FAIL)?
+        } else {
+            self.result.try_recv().map_err(|_| {
+                self.error.set(Some(
+                    "The drop target needs local files immediately. Use Download instead.".into(),
+                ));
+                E_FAIL
+            })?
+        };
+        let directory = result.map_err(|error| {
+            self.error
+                .set(Some(format!("无法下载拖出的文件：{error:#}")));
+            E_FAIL
+        })?;
+        self.error.take();
+        let path = directory.path().to_owned();
+        self.directory.replace(Some(directory));
+        Ok(path)
+    }
+
+    // A successful async drop can outlive DoDragDrop. EndOperation or the
+    // final COM release then owns cleanup, even if no GetData ever arrived.
+    fn after_drag(&self, result: HRESULT) {
+        if result != DRAGDROP_S_DROP || self.operation.get() != Operation::Asynchronous {
+            self.finish();
+        }
+    }
+
+    fn finish(&self) {
+        self.operation.set(Operation::Finished);
+        self.start.take();
+        // Closing notifies an in-flight worker even if the target keeps its
+        // COM reference. Drop both queued and previously handed-out files.
+        self.result.close();
+        let _ = self.result.try_recv();
+        self.directory.take();
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 #[implement(IDropSource)]
@@ -148,9 +228,8 @@ struct DragData {
     id: u64,
     names: Vec<String>,
     external: Rc<Cell<bool>>,
-    stage: Rc<RefCell<Stage>>,
+    stage: Rc<Stage>,
     async_mode: Cell<bool>,
-    active: Cell<bool>,
 }
 
 impl IDataObjectAsyncCapability_Impl for DragData_Impl {
@@ -164,16 +243,23 @@ impl IDataObjectAsyncCapability_Impl for DragData_Impl {
     }
 
     fn StartOperation(&self, _: Ref<IBindCtx>) -> windows::core::Result<()> {
-        self.active.set(true);
+        if !self.async_mode.get() || self.stage.operation.get() == Operation::Finished {
+            return Err(E_FAIL.into());
+        }
+        self.stage.operation.set(Operation::Asynchronous);
+        self.stage.error.take();
+        if self.external.get() {
+            self.stage.request();
+        }
         Ok(())
     }
 
     fn InOperation(&self) -> windows::core::Result<BOOL> {
-        Ok(self.active.get().into())
+        Ok((self.stage.operation.get() == Operation::Asynchronous).into())
     }
 
     fn EndOperation(&self, _: HRESULT, _: Ref<IBindCtx>, _: u32) -> windows::core::Result<()> {
-        self.active.set(false);
+        self.stage.finish();
         Ok(())
     }
 }
@@ -222,33 +308,13 @@ impl IDataObject_Impl for DragData_Impl {
         if !self.external.get() {
             return Err(DV_E_FORMATETC.into());
         }
-        if self.stage.borrow().directory.is_none() {
-            let stage = self.stage.borrow();
-            if stage.start.try_send(()).is_err() {
-                return Err(E_FAIL.into());
-            }
-            let result = stage.result.clone();
-            drop(stage);
-            let result = result.recv_blocking();
-            let mut stage = self.stage.borrow_mut();
-            match result {
-                Ok(Ok(directory)) => stage.directory = Some(directory),
-                Ok(Err(error)) => {
-                    stage.error = Some(format!("无法下载拖出的文件：{error:#}"));
-                    return Err(E_FAIL.into());
-                }
-                Err(_) => return Err(E_FAIL.into()),
-            }
-        }
-        let stage = self.stage.borrow();
-        let directory = stage.directory.as_ref().expect("staged drag files");
+        let directory = self.stage.path()?;
         let words = self
             .names
             .iter()
             .enumerate()
             .flat_map(|(index, name)| {
                 directory
-                    .path()
                     .join(index.to_string())
                     .join(name)
                     .as_os_str()
@@ -316,5 +382,165 @@ impl IDataObject_Impl for DragData_Impl {
     }
     fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
         Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+    use windows::core::Interface;
+
+    use super::*;
+
+    struct Drag {
+        data: IDataObject,
+        stage: Rc<Stage>,
+        external: Rc<Cell<bool>>,
+        go: async_channel::Receiver<()>,
+        reply: async_channel::Sender<anyhow::Result<tempfile::TempDir>>,
+    }
+
+    impl Drag {
+        fn new() -> Self {
+            let (start, go) = async_channel::bounded(1);
+            let (reply, result) = async_channel::bounded(1);
+            let stage = Rc::new(Stage::new(start, result));
+            let external = Rc::new(Cell::new(false));
+            let data: IDataObject = DragData {
+                id: 42,
+                names: vec!["sample.txt".into()],
+                external: external.clone(),
+                stage: stage.clone(),
+                async_mode: Cell::new(true),
+            }
+            .into();
+            Self {
+                data,
+                stage,
+                external,
+                go,
+                reply,
+            }
+        }
+
+        fn get(&self, id: u16) -> windows::core::Result<()> {
+            unsafe {
+                let mut medium = self.data.GetData(&format(id))?;
+                ReleaseStgMedium(&mut medium);
+            }
+            Ok(())
+        }
+
+        fn ready(&self) -> PathBuf {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().to_owned();
+            std::fs::create_dir(path.join("0")).unwrap();
+            std::fs::write(path.join("0/sample.txt"), b"staged copy").unwrap();
+            self.reply.try_send(Ok(directory)).unwrap();
+            path
+        }
+    }
+
+    #[test]
+    fn hovering_internal_drops_and_escape_never_start_a_download() {
+        let drag = Drag::new();
+        drag.get(CF_UNICODETEXT.0).unwrap();
+        assert!(drag.get(CF_HDROP.0).is_err());
+        drag.stage.after_drag(DRAGDROP_S_CANCEL);
+        assert!(drag.go.is_closed() && drag.go.is_empty());
+        assert!(drag.reply.is_closed());
+    }
+
+    #[test]
+    fn synchronous_probe_can_retry_without_blocking_or_starting_a_second_download() {
+        for advertised in [true, false] {
+            let drag = Drag::new();
+            drag.external.set(true);
+            let operation = drag.data.cast::<IDataObjectAsyncCapability>().unwrap();
+            unsafe { operation.SetAsyncMode(advertised).unwrap() };
+            // If a regression blocks in GetData, release it with a worker
+            // error so this test fails rather than hanging the test process.
+            let (done, wait) = std::sync::mpsc::channel();
+            let reply = drag.reply.clone();
+            let guard = std::thread::spawn(move || {
+                if wait
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .is_err()
+                {
+                    reply.close();
+                }
+            });
+            assert!(drag.get(CF_HDROP.0).is_err());
+            done.send(()).unwrap();
+            guard.join().unwrap();
+            assert!(drag.stage.error.take().unwrap().contains("Download"));
+            drag.go.try_recv().unwrap();
+            let path = drag.ready();
+            drag.get(CF_HDROP.0).unwrap();
+            drag.get(CF_HDROP.0).unwrap();
+            assert!(drag.go.is_empty() && path.exists());
+            drag.stage.after_drag(DRAGDROP_S_DROP);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn asynchronous_target_keeps_staged_files_through_end_operation() {
+        let drag = Drag::new();
+        drag.external.set(true);
+        let operation = drag.data.cast::<IDataObjectAsyncCapability>().unwrap();
+        unsafe { operation.StartOperation(None).unwrap() };
+        drag.stage.after_drag(DRAGDROP_S_DROP);
+        drag.go.try_recv().unwrap();
+        let path = drag.ready();
+        drag.get(CF_HDROP.0).unwrap();
+        assert!(path.exists());
+        unsafe {
+            assert!(operation.InOperation().unwrap().as_bool());
+            operation
+                .EndOperation(S_OK, None, DROPEFFECT_COPY.0)
+                .unwrap();
+            assert!(!operation.InOperation().unwrap().as_bool());
+        }
+        assert!(!path.exists());
+        assert!(drag.get(CF_HDROP.0).is_err());
+    }
+
+    #[test]
+    fn ending_an_inflight_operation_cancels_the_worker_and_rejects_late_files() {
+        let drag = Drag::new();
+        drag.external.set(true);
+        let operation = drag.data.cast::<IDataObjectAsyncCapability>().unwrap();
+        unsafe { operation.StartOperation(None).unwrap() };
+        drag.go.try_recv().unwrap();
+        drag.stage.after_drag(DRAGDROP_S_DROP);
+        assert!(!drag.reply.is_closed());
+        unsafe { operation.EndOperation(E_FAIL, None, 0).unwrap() };
+        assert!(drag.reply.is_closed());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_owned();
+        assert!(drag.reply.try_send(Ok(directory)).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn abandoned_or_cancelled_operations_discard_unclaimed_results() {
+        for cancelled in [true, false] {
+            let drag = Drag::new();
+            drag.external.set(true);
+            let operation = drag.data.cast::<IDataObjectAsyncCapability>().unwrap();
+            unsafe { operation.StartOperation(None).unwrap() };
+            let path = drag.ready();
+            if cancelled {
+                drag.stage.after_drag(DRAGDROP_S_CANCEL);
+            } else {
+                drag.stage.after_drag(DRAGDROP_S_DROP);
+                drop(operation);
+                drop(drag.data);
+                drop(drag.stage);
+            }
+            assert!(drag.reply.is_closed());
+            assert!(!path.exists());
+        }
     }
 }
