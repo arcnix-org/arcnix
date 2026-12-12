@@ -1105,12 +1105,19 @@ impl Ui {
         });
     }
     fn send(&self, action: Action) -> u64 {
-        let serial = self.state.revise(State::reserve_request);
-        self.send_reserved(serial, action);
-        serial
+        self.submit_worker(action).unwrap_or_else(|serial| {
+            self.log("后台任务已停止");
+            serial
+        })
     }
 
-    fn send_reserved(&self, serial: u64, action: Action) {
+    // The error carries the rejected serial for legacy fire-and-forget callers.
+    fn submit_worker(&self, action: Action) -> std::result::Result<u64, u64> {
+        let serial = self.state.revise(State::reserve_request);
+        self.send_reserved(serial, action)
+    }
+
+    fn send_reserved(&self, serial: u64, action: Action) -> std::result::Result<u64, u64> {
         let (epoch, worker, server) = self
             .state
             .with(|s| (s.epoch, s.worker.clone(), s.selected.clone()));
@@ -1128,22 +1135,18 @@ impl Ui {
                 })
                 .is_err()
             {
-                self.log("后台任务已停止");
-                return;
+                return Err(serial);
             }
             self.state.revise(|s| s.worker = Some((serial, tx.clone())));
             tx
         };
-        if tx
-            .send(Request {
-                epoch,
-                serial,
-                action,
-            })
-            .is_err()
-        {
-            self.log("后台任务已停止");
-        }
+        tx.send(Request {
+            epoch,
+            serial,
+            action,
+        })
+        .map(|()| serial)
+        .map_err(|_| serial)
     }
 
     fn route_worker_response(
@@ -1979,16 +1982,31 @@ impl Ui {
                 desktop_upload: s.desktop_uploads.contains(&job.id),
                 direct: s.direct_copies.get(&job.id).copied(),
             });
-            self.send_reserved(
-                serial,
-                Action::TransferInteractive {
-                    job,
-                    cancel,
-                    discard,
-                    paused,
-                    options,
-                },
-            );
+            let id = job.id.clone();
+            if self
+                .send_reserved(
+                    serial,
+                    Action::TransferInteractive {
+                        job,
+                        cancel,
+                        discard,
+                        paused,
+                        options,
+                    },
+                )
+                .is_err()
+            {
+                self.state.revise(|s| {
+                    s.inflight_transfers.remove(&id);
+                    s.cancels.remove(&id);
+                    s.transfer_pauses.remove(&id);
+                    s.transfer_discards.remove(&id);
+                    s.transfer_meters.remove(&id);
+                    if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
+                        job.status = TransferStatus::Failed("Worker stopped".into());
+                    }
+                });
+            }
         }
     }
 }
