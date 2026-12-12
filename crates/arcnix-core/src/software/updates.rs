@@ -1,5 +1,5 @@
 //! Stable releases from one pinned HTTPS repository. Asset digests come from
-//! GitHub's authenticated API response, never from an untrusted local manifest.
+//! GitHub's authenticated API. Verify the manifest before using its package names.
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -179,8 +179,8 @@ pub fn check(source: &Source, current: &str) -> Result<Check> {
     check_package(source, current, Package::Portable)
 }
 pub fn check_package(source: &Source, current: &str, package: Package) -> Result<Check> {
-    let response = source
-        .client()?
+    let client = source.client()?;
+    let response = client
         .get(source.api.clone())
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
@@ -193,18 +193,137 @@ pub fn check_package(source: &Source, current: &str, package: Package) -> Result
     {
         bail!("Update service rate limit reached; try again later");
     }
-    let mut response = response.error_for_status()?;
+    let bytes = read_bounded(response, 2 * 1024 * 1024)?;
+    let package = cfg!(all(windows, target_arch = "x86_64")).then_some(package);
+    parse(source, current, &bytes, package, |asset| {
+        read_bounded(client.get(asset.url.as_str()).send()?, asset.size)
+    })
+}
+
+fn read_bounded(response: reqwest::blocking::Response, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     response
-        .by_ref()
-        .take(2 * 1024 * 1024 + 1)
+        .error_for_status()?
+        .take(limit + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() <= 2 * 1024 * 1024,
+        bytes.len() as u64 <= limit,
         "Update response exceeds size limit"
     );
-    parse(source, current, &bytes, package)
+    Ok(bytes)
 }
+
+#[derive(Deserialize)]
+struct Manifest {
+    schema: u32,
+    version: String,
+    commit: String,
+    packages: Vec<ManifestPackage>,
+}
+
+#[derive(Deserialize)]
+struct ManifestPackage {
+    platform: String,
+    target: String,
+    kind: String,
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+fn github_asset(
+    source: &Source,
+    assets: &[ApiAsset],
+    version: &str,
+    name: &str,
+    limit: u64,
+) -> Result<Asset> {
+    let mut matching = assets.iter().filter(|a| a.name == name);
+    let asset = matching.next().context("Missing release asset")?;
+    ensure!(matching.next().is_none(), "Duplicate release asset");
+    let url = Url::parse(&asset.browser_download_url)?;
+    ensure!(
+        source.allowed(&url)
+            && (source.loopback
+                || asset.browser_download_url
+                    == format!("{REPOSITORY}/releases/download/v{version}/{name}")),
+        "Update asset is not from the expected release"
+    );
+    ensure!(
+        asset.state == "uploaded" && (1..=limit).contains(&asset.size),
+        "Invalid update asset size or state"
+    );
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| valid_digest(s))
+        .context("Release asset has no SHA-256 digest")?;
+    Ok(Asset {
+        url: asset.browser_download_url.clone(),
+        size: asset.size,
+        digest: digest.to_ascii_lowercase(),
+    })
+}
+
+fn select_windows_asset(
+    source: &Source,
+    assets: &[ApiAsset],
+    version: &str,
+    package: Package,
+    fetch: impl FnOnce(&Asset) -> Result<Vec<u8>>,
+) -> Result<Asset> {
+    let manifest = github_asset(source, assets, version, "release-manifest.json", 64 * 1024)?;
+    let bytes = fetch(&manifest)?;
+    ensure!(
+        bytes.len() as u64 == manifest.size
+            && format!("{:x}", Sha256::digest(&bytes)) == manifest.digest,
+        "Release manifest checksum or size mismatch"
+    );
+    let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    ensure!(
+        manifest.schema == 1
+            && manifest.version == version
+            && manifest.commit.len() == 40
+            && manifest.commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid release manifest"
+    );
+    let (kind, extension) = match package {
+        Package::Portable => ("portable", ".zip"),
+        Package::WindowsSetup => ("installer", ".exe"),
+    };
+    let mut matching = manifest
+        .packages
+        .iter()
+        .filter(|p| p.platform == "windows-amd64" && p.kind == kind);
+    let row = matching.next().context("Missing Windows update package")?;
+    ensure!(
+        matching.next().is_none()
+            && manifest
+                .packages
+                .iter()
+                .filter(|p| p.name == row.name)
+                .count()
+                == 1,
+        "Ambiguous Windows update package"
+    );
+    ensure!(
+        row.target == "x86_64-pc-windows-msvc"
+            && row.name.ends_with(extension)
+            && row
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+        "Invalid Windows update package"
+    );
+    let asset = github_asset(source, assets, version, &row.name, MAX_ASSET)?;
+    ensure!(
+        asset.size == row.size && asset.digest == row.sha256,
+        "Package disagrees with the release manifest"
+    );
+    Ok(asset)
+}
+
 pub fn is_newer_stable_version(candidate: &str, current: &str) -> Result<bool> {
     let version = Version::parse(candidate)?;
     ensure!(
@@ -215,7 +334,13 @@ pub fn is_newer_stable_version(candidate: &str, current: &str) -> Result<bool> {
     Ok((version.major, version.minor, version.patch)
         > (installed.major, installed.minor, installed.patch))
 }
-fn parse(source: &Source, current: &str, bytes: &[u8], package: Package) -> Result<Check> {
+fn parse(
+    source: &Source,
+    current: &str,
+    bytes: &[u8],
+    package: Option<Package>,
+    fetch: impl FnOnce(&Asset) -> Result<Vec<u8>>,
+) -> Result<Check> {
     let release: ApiRelease = serde_json::from_slice(bytes)?;
     ensure!(
         !release.draft && !release.prerelease,
@@ -236,54 +361,19 @@ fn parse(source: &Source, current: &str, bytes: &[u8], package: Package) -> Resu
                 || page.as_str() == format!("{REPOSITORY}/releases/tag/v{version}")),
         "Release page is not trusted"
     );
-    let suffix = match package {
-        Package::Portable => "windows-amd64.zip",
-        Package::WindowsSetup => "windows-amd64-setup.exe",
-    };
-    let expected = format!("arcnix-v{version}-{suffix}");
-    let selected = release
-        .assets
-        .into_iter()
-        .find(|asset| asset.name == expected);
-    let mut reason = String::new();
-    let asset = if let Some(asset) = selected {
-        let url = Url::parse(&asset.browser_download_url)?;
-        ensure!(
-            source.allowed(&url)
-                && (source.loopback
-                    || url.as_str()
-                        == format!("{REPOSITORY}/releases/download/v{version}/{expected}")),
-            "Update asset is not from the expected release"
-        );
-        ensure!(
-            asset.state == "uploaded" && asset.size > 0 && asset.size <= MAX_ASSET,
-            "Invalid update asset size or state"
-        );
-        if let Some(digest) = asset
-            .digest
-            .and_then(|s| s.strip_prefix("sha256:").map(str::to_owned))
-            .filter(|s| valid_digest(s))
-        {
-            Some(Asset {
-                url: asset.browser_download_url,
-                size: asset.size,
-                digest: digest.to_ascii_lowercase(),
-            })
-        } else {
-            reason =
-                "Release asset has no SHA-256 digest; automatic installation is unavailable".into();
-            None
+    // Keep the release page available, but discard any previously prepared
+    // automatic update if this release can no longer be verified.
+    let (asset, reason) = match package {
+        Some(package) => {
+            match select_windows_asset(source, &release.assets, version, package, fetch) {
+                Ok(asset) => (Some(asset), String::new()),
+                Err(error) => (None, format!("Automatic update unavailable: {error}")),
+            }
         }
-    } else {
-        reason = match package {
-            Package::Portable => "This release does not include the Windows portable ZIP",
-            Package::WindowsSetup => "This release does not include the Windows installer",
-        }
-        .into();
-        None
+        None => (None, String::new()),
     };
     Ok(Check::Available(Release {
-        package,
+        package: package.unwrap_or_default(),
         version: version.to_string(),
         notes: release
             .body
@@ -571,7 +661,14 @@ mod tests {
     fn refuses_downgrades_and_prereleases_and_cross_repository_assets() {
         let source = Source::github();
         assert!(matches!(
-            parse(&source, "1.0.0", &response("v0.9.0"), Package::Portable).unwrap(),
+            parse(
+                &source,
+                "1.0.0",
+                &response("v0.9.0"),
+                None,
+                |_| unreachable!()
+            )
+            .unwrap(),
             Check::Current
         ));
         assert!(
@@ -579,7 +676,8 @@ mod tests {
                 &source,
                 "1.0.0",
                 &response("v1.1.0-beta.1"),
-                Package::Portable
+                None,
+                |_| unreachable!()
             )
             .is_err()
         );
@@ -590,83 +688,157 @@ mod tests {
                 &source,
                 "1.0.0",
                 &serde_json::to_vec(&value).unwrap(),
-                Package::Portable
+                None,
+                |_| unreachable!()
             )
             .is_err()
         );
         assert!(!valid_digest("deadbeef"));
         assert!(valid_digest(&"ab".repeat(32)));
     }
-    #[test]
-    fn selects_the_portable_zip_for_the_release() -> Result<()> {
-        let tag = "v1.1.0";
-        let mut release: serde_json::Value = serde_json::from_slice(&response(tag))?;
-        let asset = |suffix: &str| {
-            let name = format!("arcnix-{tag}-windows-amd64.{suffix}");
+    fn manifest() -> serde_json::Value {
+        let package = |name: &str, kind: &str| {
             serde_json::json!({
-                "name": name,
-                "browser_download_url": format!("{REPOSITORY}/releases/download/{tag}/{name}"),
-                "size": 128, "state": "uploaded", "digest": format!("sha256:{}", "ab".repeat(32))
+                "platform": "windows-amd64", "target": "x86_64-pc-windows-msvc",
+                "name": name, "kind": kind, "size": 128, "sha256": "ab".repeat(32),
             })
         };
-        release["assets"] = serde_json::json!([asset("exe")]);
-        let source = Source::github();
-        let available = |value: &serde_json::Value| -> Result<Release> {
-            let Check::Available(result) = parse(
-                &source,
-                "1.0.0",
-                &serde_json::to_vec(value)?,
-                Package::Portable,
-            )?
-            else {
-                bail!("Expected an available release");
-            };
-            Ok(result)
+        serde_json::json!({
+            "schema": 1, "version": "1.1.0", "commit": "d".repeat(40),
+            "packages": [package("setup.exe","installer"),package("portable.zip","portable")],
+        })
+    }
+
+    fn release_with_manifest(data: &[u8]) -> serde_json::Value {
+        let mut release: serde_json::Value = serde_json::from_slice(&response("v1.1.0")).unwrap();
+        let asset = |name: &str, size: usize, digest: String| {
+            serde_json::json!({
+                "name": name, "state":"uploaded", "size":size,"digest":format!("sha256:{digest}"),
+                "browser_download_url":format!("{REPOSITORY}/releases/download/v1.1.0/{name}"),
+            })
         };
-        assert!(available(&release)?.asset.is_none());
-        release["assets"] = serde_json::json!([asset("exe"), asset("zip")]);
-        assert!(
-            available(&release)?
-                .asset
-                .unwrap()
-                .url
-                .ends_with("windows-amd64.zip")
-        );
-        release["assets"][1]["browser_download_url"] =
-            format!("{REPOSITORY}/releases/download/v1.0.0/old.zip").into();
-        assert!(available(&release).is_err());
-        Ok(())
+        release["assets"] = serde_json::json!([
+            asset(
+                "release-manifest.json",
+                data.len(),
+                format!("{:x}", Sha256::digest(data))
+            ),
+            asset("portable.zip", 128, "ab".repeat(32)),
+            asset("setup.exe", 128, "ab".repeat(32)),
+            asset("arcnix-v1.1.0-windows-amd64.zip", 128, "cd".repeat(32)),
+        ]);
+        release
+    }
+
+    fn available(release: &serde_json::Value, data: &[u8], package: Option<Package>) -> Release {
+        let Check::Available(release) = parse(
+            &Source::github(),
+            "1.0.0",
+            &serde_json::to_vec(release).unwrap(),
+            package,
+            |asset| {
+                assert!(package.is_some() && asset.url.ends_with("/release-manifest.json"));
+                Ok(data.to_vec())
+            },
+        )
+        .unwrap() else {
+            panic!("expected an available release")
+        };
+        release
     }
 
     #[test]
-    fn setup_selection_requires_the_matching_release_asset_and_digest() -> Result<()> {
-        let tag = "v1.1.0";
-        let name = format!("arcnix-{tag}-windows-amd64-setup.exe");
-        let url = format!("{REPOSITORY}/releases/download/{tag}/{name}");
-        let mut release: serde_json::Value = serde_json::from_slice(&response(tag))?;
-        release["assets"] = serde_json::json!([{
-            "name": name, "browser_download_url": url, "size": 128,
-            "state": "uploaded", "digest": format!("sha256:{}", "ab".repeat(32))
-        }]);
-        let select = |value: &serde_json::Value| -> Result<Release> {
-            let Check::Available(result) = parse(
-                &Source::github(),
-                "1.0.0",
-                &serde_json::to_vec(value)?,
-                Package::WindowsSetup,
-            )?
-            else {
-                bail!("Expected an available release")
-            };
-            Ok(result)
+    fn selects_only_manifest_packages_for_supported_platform_and_install_type() {
+        let data = serde_json::to_vec(&manifest()).unwrap();
+        let release = release_with_manifest(&data);
+        for (package, name) in [
+            (Package::Portable, "portable.zip"),
+            (Package::WindowsSetup, "setup.exe"),
+        ] {
+            let asset = available(&release, &data, Some(package)).asset.unwrap();
+            assert_eq!(
+                asset.url,
+                format!("{REPOSITORY}/releases/download/v1.1.0/{name}")
+            );
+            assert_eq!(asset.digest, "ab".repeat(32));
+        }
+        assert!(available(&release, &data, None).asset.is_none());
+    }
+
+    #[test]
+    fn rejects_untrusted_or_missing_assets_without_guessing_names() {
+        let data = serde_json::to_vec(&manifest()).unwrap();
+        let release = release_with_manifest(&data);
+        let reject = |value: &serde_json::Value, bytes: &[u8]| {
+            let result = available(value, bytes, Some(Package::Portable));
+            assert!(result.asset.is_none() && !result.reason.is_empty());
         };
-        assert_eq!(select(&release)?.asset.unwrap().url, url);
-        release["assets"][0]["digest"] = serde_json::Value::Null;
-        assert!(select(&release)?.asset.is_none());
-        release["assets"][0]["browser_download_url"] =
-            format!("{REPOSITORY}/releases/download/v1.0.0/{name}").into();
-        assert!(select(&release).is_err());
-        Ok(())
+        let mut corrupt = data.clone();
+        corrupt[0] ^= 1;
+        reject(&release, &corrupt);
+        reject(&release, &data[1..]);
+        for index in [0usize, 1] {
+            for (key, value) in [
+                ("size", serde_json::json!(0)),
+                ("size", serde_json::json!(MAX_ASSET + 1)),
+                ("digest", serde_json::Value::Null),
+                ("state", "new".into()),
+                (
+                    "browser_download_url",
+                    format!("{REPOSITORY}/releases/download/v1.0.0/other").into(),
+                ),
+            ] {
+                let mut bad = release.clone();
+                bad["assets"][index][key] = value;
+                reject(&bad, &data);
+            }
+            let mut bad = release.clone();
+            let assets = bad["assets"].as_array_mut().unwrap();
+            assets.push(assets[index].clone());
+            reject(&bad, &data);
+            bad["assets"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|a| a != &release["assets"][index]);
+            reject(&bad, &data);
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_or_ambiguous_manifest_rows() {
+        let reject = |value: serde_json::Value| {
+            let data = serde_json::to_vec(&value).unwrap();
+            assert!(
+                available(
+                    &release_with_manifest(&data),
+                    &data,
+                    Some(Package::Portable)
+                )
+                .asset
+                .is_none()
+            );
+        };
+        for (key, value) in [
+            ("platform", "windows-arm64"),
+            ("target", "aarch64-pc-windows-msvc"),
+            ("kind", "installer"),
+            ("sha256", &"cd".repeat(32)),
+            ("name", "setup.exe"),
+        ] {
+            let mut bad = manifest();
+            bad["packages"][1][key] = value.into();
+            reject(bad);
+        }
+        let mut bad = manifest();
+        bad["packages"][1]["size"] = 129.into();
+        reject(bad);
+        let mut bad = manifest();
+        bad["version"] = "1.1.1".into();
+        reject(bad);
+        let mut bad = manifest();
+        let packages = bad["packages"].as_array_mut().unwrap();
+        packages.push(packages[1].clone());
+        reject(bad);
     }
     fn payload() -> Vec<u8> {
         let mut data = vec![0u8; 256];
