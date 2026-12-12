@@ -1262,6 +1262,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_idle_checks_unsaved_and_pending_text_edits_in_every_session() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let mut editor = new_editor(0, "/note", false);
+        editor.dirty = true;
+        state.desktop_editor.insert(editor);
+        assert!(!state.workspace_idle());
+        let mut parked = ServerSession::new(String::new());
+        state.swap_session(&mut parked);
+        state.parked.insert(None, parked);
+        assert!(!state.workspace_idle());
+        state.parked.clear();
+        assert!(state.workspace_idle());
+
+        let mut editor = new_editor(0, "/note", false);
+        editor.pending = Some(Pending {
+            serial: 1,
+            operation: Operation::Save,
+        });
+        state.remote_editor = Some(editor);
+        assert!(!state.workspace_idle());
+        state.remote_editor.as_mut().unwrap().pending = None;
+        assert!(state.workspace_idle());
+    }
+
+    #[test]
     fn markdown_preview_formats_text_without_active_elements_or_resource_urls() {
         let preview = render_markdown(
             "# Title\n\n**Bold** [link](javascript:alert%281%29) ![image](https://example.invalid/a.png)\n\n<iframe src=\"x\"></iframe>",

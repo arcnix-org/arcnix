@@ -22,26 +22,10 @@ pub(crate) fn forget(s: &mut State) {
         ..Default::default()
     };
 }
+const RESTORE_BLOCKED: &str = "Save or close edited documents and finish active operations in all workspaces before restoring configuration.";
+
 fn available(s: &State) -> bool {
-    !s.connecting
-        && !s.system_task_running
-        && !s.parked.values().any(|p| {
-            p.connecting
-                || p.system_task_running
-                || p.file_pending.is_some()
-                || p.code.dirty
-                || !p.code.pending.is_empty()
-        })
-        && !scripts_ui::busy(s)
-        && s.scripts.refreshing.is_empty()
-        && s.file_pending.is_none()
-        && s.import_pending.is_none()
-        && s.inflight_transfers.is_empty()
-        && s.cancels.is_empty()
-        && !s
-            .jobs
-            .iter()
-            .any(|j| matches!(j.status, TransferStatus::Queued | TransferStatus::Running))
+    s.import_pending.is_none() && s.workspace_idle()
 }
 fn counts(c: &AppConfig) -> String {
     format!(
@@ -172,10 +156,7 @@ impl Ui {
     }
     fn review_configuration_restore(&self) {
         let result = self.state.with(|s| -> anyhow::Result<_> {
-            anyhow::ensure!(
-                available(s),
-                "Finish active operations before restoring configuration"
-            );
+            anyhow::ensure!(available(s), RESTORE_BLOCKED);
             let source = s
                 .settings
                 .configuration_backup
@@ -200,10 +181,7 @@ impl Ui {
     }
     fn apply_configuration_restore(&self) {
         let result = self.state.with(|s| -> anyhow::Result<_> {
-            anyhow::ensure!(
-                available(s),
-                "Finish active operations before restoring configuration"
-            );
+            anyhow::ensure!(available(s), RESTORE_BLOCKED);
             s.settings
                 .configuration_backup
                 .restore
@@ -314,7 +292,7 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
         when(ui.state.map(|s|s.settings.configuration_backup.previous.is_some()),move||{let ui=previous.clone();btn("Review previous file…",move||ui.review_previous_configuration())}),
         crate::help_ui::group("Configuration backup",&[
             "Save servers, groups, labels, scripts and stored arguments, backup policies and confirmations, preferences and file-path references in a private readable JSON file. Key files, session passwords, task logs, configuration drafts and server data are stored separately. Saved text and presets can contain sensitive values; keep this backup private.",
-            "Restoring replaces saved configuration and disconnects the current workspace after the file is saved. This computer's existing SSH trust stays in place; imported trust entries do not grant trust. Recent local task history stays separate and restored confirmations remain historical observations. Configuration drafts remain in memory.",
+            "Restoring replaces saved configuration and disconnects all workspaces after the file is saved. This computer's existing SSH trust stays in place; imported trust entries do not grant trust. Recent local task history stays separate and restored confirmations remain historical observations. Configuration drafts remain in memory.",
             "Review the file and counts first. Changed source files or current settings require a new review. The previous configuration file, including corrupt bytes, is preserved beside the active file before replacement. Close other configuration editors; the final checks do not provide a transaction across unrelated applications.",
         ]),
     )))
@@ -549,10 +527,10 @@ fn restore_dialog(ui: Ui) -> impl Widget {
                         ))
                 },
             ),
-            when(state.map(|s| s.connected), || {
+            when(state.map(|s| s.active_connections() > 0), || {
                 text()
                     .class("observability-warning")
-                    .content(i18n::bind("Restoring disconnects the current workspace."))
+                    .content(i18n::bind("Restoring disconnects all workspaces."))
             }),
             when(
                 state.map(|s| s.settings.configuration_backup.restore.is_some()),
@@ -575,9 +553,9 @@ fn restore_dialog(ui: Ui) -> impl Widget {
                 },
             ),
             when(state.map(|s| !available(s)), || {
-                text().class("observability-warning").content(i18n::bind(
-                    "Finish active operations before restoring configuration",
-                ))
+                text()
+                    .class("observability-warning")
+                    .content(i18n::bind(RESTORE_BLOCKED))
             }),
             details(apply.clone(), true),
         )),
@@ -614,4 +592,41 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
             move || restore_dialog(ui.clone()),
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_protects_code_and_office_across_workspace_switches() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        state.connected = true;
+        assert!(available(&state));
+        state.code.dirty = true;
+        assert!(!available(&state));
+        let mut other = ServerSession::new(String::new());
+        state.swap_session(&mut other);
+        state.parked.insert(None, other);
+        assert!(!available(&state));
+
+        let parked = state.parked.get_mut(&None).unwrap();
+        parked.code.dirty = false;
+        parked
+            .code
+            .pending
+            .insert(1, code_workbench::Pending::File(2));
+        assert!(!available(&state));
+        state.parked.get_mut(&None).unwrap().code.pending.clear();
+        assert!(available(&state));
+
+        state.office.files.entry(1).or_default().dirty = true;
+        assert!(!available(&state));
+        let mut other = state.parked.remove(&None).unwrap();
+        state.swap_session(&mut other);
+        state.parked.insert(None, other);
+        assert!(!available(&state));
+        state.parked.get_mut(&None).unwrap().office.files.clear();
+        assert!(available(&state));
+    }
 }

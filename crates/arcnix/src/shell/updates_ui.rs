@@ -83,41 +83,10 @@ fn idle(s: &State) -> bool {
     s.dialog.is_none() && restart_safe(s)
 }
 fn restart_safe(s: &State) -> bool {
-    if s.pgadmin_component.installing() || !s.inflight_transfers.is_empty() {
-        return false;
-    }
-    !s.connected
-        && !s.connecting
-        && !s.parked.values().any(|p| {
-            p.connected
-                || p.connecting
-                || p.file_pending.is_some()
-                || p.system_task_running
-                || p.office
-                    .files
-                    .values()
-                    .any(|doc| doc.dirty || doc.is_saving())
-                || p.code.dirty
-                || !p.code.pending.is_empty()
-                || text_editor::has_pending_work(&p.desktop_editor, p.remote_editor.as_ref())
-        })
-        && !s.system_task_running
-        && !scripts_ui::busy(s)
-        && s.scripts.refreshing.is_empty()
-        && s.file_pending.is_none()
-        && !s
-            .office
-            .files
-            .values()
-            .any(|doc| doc.dirty || doc.is_saving())
-        && s.code.pending.is_empty()
-        && !s.code.dirty
-        && !text_editor::has_pending_work(&s.desktop_editor, s.remote_editor.as_ref())
-        && s.cancels.is_empty()
-        && !s
-            .jobs
-            .iter()
-            .any(|j| matches!(j.status, TransferStatus::Queued | TransferStatus::Running))
+    !s.pgadmin_component.installing()
+        && !s.connected
+        && !s.parked.values().any(|p| p.connected)
+        && s.workspace_idle()
 }
 fn root(ui: &Ui) -> PathBuf {
     ui.store
