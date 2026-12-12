@@ -6,10 +6,15 @@ pub(crate) fn tick(ui: &Ui) {
     if let Some(error) = ui.logger.error() {
         ui.state.revise(|s| s.settings.log_error = error);
     }
-    keepalive(ui);
+    if ui
+        .state
+        .revise(|s| tick_keepalives(s, std::time::Instant::now()))
+    {
+        ui.log("后台任务已停止");
+    }
 }
 
-pub(crate) fn keepalive_seconds(config: &AppConfig, server: Option<&str>) -> u32 {
+fn keepalive_seconds(config: &AppConfig, server: Option<&str>) -> u32 {
     config
         .servers
         .iter()
@@ -19,27 +24,62 @@ pub(crate) fn keepalive_seconds(config: &AppConfig, server: Option<&str>) -> u32
         .keepalive_seconds
 }
 
-pub(crate) fn keepalive(ui: &Ui) {
-    let due = ui.state.revise(|s| {
-        let seconds = keepalive_seconds(&s.config, s.selected.as_deref());
-        if seconds == 0
-            || !s.connected
-            || s.keepalive_pending
-            || s.system_task_running
-            || s.file_pending.is_some()
-            || !s.transfer_attempts.is_empty()
-            || s.keepalive_at.elapsed().as_secs() < u64::from(seconds)
-        {
-            return false;
+// A connected workspace already owns its worker. Submit directly to that
+// instance without borrowing the foreground or spawning a replacement.
+fn tick_keepalives(s: &mut State, now: std::time::Instant) -> bool {
+    let mut failed = false;
+    let mut submit = |selected: Option<&str>,
+                      epoch: u64,
+                      worker: &Option<(u64, worker::RequestSender)>,
+                      last: &mut std::time::Instant,
+                      pending: &mut bool| {
+        let seconds = keepalive_seconds(&s.config, selected);
+        if *pending || seconds == 0 || now.duration_since(*last).as_secs() < u64::from(seconds) {
+            return;
         }
-        s.keepalive_at = std::time::Instant::now();
-        s.keepalive_pending = true;
-        true
-    });
-    if due {
-        ui.send(Action::Keepalive);
+        *last = now;
+        s.request_serial += 1;
+        *pending = worker.as_ref().is_some_and(|(_, tx)| {
+            tx.send(Request {
+                epoch,
+                serial: s.request_serial,
+                action: Action::Keepalive,
+            })
+            .is_ok()
+        });
+        failed |= !*pending;
+    };
+    if s.connected
+        && !s.system_task_running
+        && s.file_pending.is_none()
+        && s.transfer_attempts.is_empty()
+    {
+        submit(
+            s.selected.as_deref(),
+            s.epoch,
+            &s.worker,
+            &mut s.keepalive_at,
+            &mut s.keepalive_pending,
+        );
     }
+    for session in s.parked.values_mut() {
+        if session.connected
+            && !session.system_task_running
+            && session.file_pending.is_none()
+            && session.transfer_attempts.is_empty()
+        {
+            submit(
+                session.selected.as_deref(),
+                session.epoch,
+                &session.worker,
+                &mut session.keepalive_at,
+                &mut session.keepalive_pending,
+            );
+        }
+    }
+    failed
 }
+
 fn label(value: &'static str) -> impl Widget {
     text().class("field-label").content(i18n::bind(value))
 }
@@ -881,4 +921,58 @@ pub(crate) fn server_transfer_dialog(ui: Ui) -> impl Widget {
     )),())
         },
     )
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn parked_heartbeat_uses_its_own_worker_epoch_and_interval() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        state.config.settings.connection.keepalive_seconds = 0;
+        state.config.servers.push(ServerProfile {
+            id: "parked".into(),
+            connection: Some(ConnectionSettings {
+                keepalive_seconds: 5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let now = Instant::now();
+        state.connected = true;
+        state.selected = Some("foreground".into());
+        state.dialog = Some(Dialog::TextEditor);
+        state.request_serial = 8;
+        let (tx, rx) = worker::request_channel();
+        let mut session = ServerSession::new(String::new());
+        session.connected = true;
+        session.epoch = 42;
+        session.worker = Some((7, tx));
+        session.selected = Some("parked".into());
+        session.keepalive_at = now;
+        let key = session.selected.clone();
+        state.parked.insert(key.clone(), session);
+
+        assert!(!tick_keepalives(&mut state, now + Duration::from_secs(4)));
+        assert!(rx.try_recv().is_err());
+        assert!(!tick_keepalives(&mut state, now + Duration::from_secs(5)));
+        let (request, _) = rx.try_recv().unwrap();
+        assert_eq!((request.epoch, request.serial), (42, 9));
+        assert!(matches!(request.action, Action::Keepalive));
+        assert!(state.parked[&key].keepalive_pending);
+        assert!(!state.keepalive_pending);
+        assert_eq!(state.selected.as_deref(), Some("foreground"));
+        assert!(matches!(state.dialog, Some(Dialog::TextEditor)));
+        assert!(!tick_keepalives(&mut state, now + Duration::from_secs(10)));
+        assert!(rx.try_recv().is_err());
+
+        state.parked.get_mut(&key).unwrap().keepalive_pending = false;
+        drop(rx);
+        assert!(tick_keepalives(&mut state, now + Duration::from_secs(11)));
+        assert!(!state.parked[&key].keepalive_pending);
+        assert!(!tick_keepalives(&mut state, now + Duration::from_secs(12)));
+    }
 }
