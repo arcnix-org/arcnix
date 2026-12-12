@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use super::*;
+use crate::file_capabilities::{FileErrorKind, VersionConflict};
 use crate::text_files::{Document, Version};
 
 #[derive(Debug)]
@@ -122,6 +123,38 @@ fn last_line(output: &str) -> &str {
         .next()
         .unwrap_or_default()
         .trim()
+}
+
+pub(super) const PROMPT: &str = "ARCNIX_SUDO_PASSWORD:";
+
+#[derive(serde::Deserialize)]
+struct Failure {
+    #[serde(rename = "fileError")]
+    kind: FileErrorKind,
+    message: String,
+}
+
+/// Only surface a helper record. Raw sudo diagnostics can contain the command.
+pub(super) fn admin_failure(stderr: &str, password: &str) -> anyhow::Error {
+    let Ok(Failure { kind, mut message }) = serde_json::from_str(last_line(stderr)) else {
+        if password.is_empty() && stderr.contains(PROMPT) {
+            return SudoPasswordRequired.into();
+        }
+        return anyhow::anyhow!("The server could not authorize the administrator file operation");
+    };
+    if !password.is_empty() {
+        message = message.replace(password, "[redacted]");
+    }
+    match kind {
+        FileErrorKind::NotFound => io::Error::new(io::ErrorKind::NotFound, message).into(),
+        FileErrorKind::PermissionDenied => {
+            io::Error::new(io::ErrorKind::PermissionDenied, message).into()
+        }
+        FileErrorKind::Conflict => {
+            anyhow::Error::new(VersionConflict("File version conflict")).context(message)
+        }
+        _ => anyhow::Error::msg(message),
+    }
 }
 
 fn archive_source(action: &FileAction) -> Option<&'static str> {
@@ -265,7 +298,6 @@ impl RemoteSession {
     pub(super) fn check_sudo_command(&self, command: &str) -> Result<()> {
         // Query precisely the command we would execute. Listing privileges can
         // itself require authentication. An unanswered prompt is inconclusive.
-        const PROMPT: &str = "ARCNIX_SUDO_PASSWORD:";
         let probe = format!(
             "export LC_ALL=C
 test \"$(id -u)\" != 0 || exit 80
@@ -566,8 +598,8 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         let staged = self.stage_request(stage, &request, check);
         let result = staged.and_then(|()| {
             let helper = admin_command(stage, &format!("{:x}", Sha256::digest(&request)));
-            let sudo_mode = if password.is_empty() { "-n" } else { "-S -p ''" };
-            let command = format!("# arcnix:files:administrator\nexport LC_ALL=C; exec /usr/bin/sudo -k {sudo_mode} -- {helper}");
+            // exec_stream_checked closes stdin after the optional password.
+            let command = format!("# arcnix:files:administrator\nexport LC_ALL=C; exec /usr/bin/sudo -k -S -p '{PROMPT}' -- {helper}");
             let input = Zeroizing::new(format!("{password}\n"));
             let mut response = Zeroizing::new(Vec::new());
             let output = self.exec_stream_checked(
@@ -586,15 +618,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
                 },
             )?;
             if output.exit_code != 0 {
-                let message = output.stderr.trim();
-                if password.is_empty() && message == "sudo: a password is required" {
-                    return Err(SudoPasswordRequired.into());
-                }
-                if message.contains(" -I -c ") {
-                    bail!("Administrator file operation failed: the server denied this command");
-                }
-                let message = if password.is_empty() { message.to_owned() } else { message.replace(password, "[redacted]") };
-                bail!("Administrator file operation failed: {message}");
+                return Err(admin_failure(&output.stderr, password));
             }
             serde_json::from_str(last_line(&String::from_utf8_lossy(&response))).context("Invalid administrator file operation response")
         });
@@ -616,6 +640,27 @@ mod tests {
         assert!(command.len() < 30 * 1024, "{} bytes", command.len());
         assert!(archive_source(&FileAction::Extract("/srv".into())).is_some());
         assert!(archive_source(&FileAction::Copy(None)).is_none());
+    }
+
+    #[test]
+    fn helper_failures_use_codes_and_redact_secrets() {
+        for (code, expected) in [
+            ("notFound", FileErrorKind::NotFound),
+            ("permissionDenied", FileErrorKind::PermissionDenied),
+            ("conflict", FileErrorKind::Conflict),
+            ("unknown", FileErrorKind::Unknown),
+        ] {
+            let record =
+                serde_json::json!({"fileError":code, "message":"无法读取\nsecret not found"});
+            let error = admin_failure(&format!("banner\n{PROMPT}\n{record}\n"), "secret");
+            assert_eq!(FileErrorKind::classify(&error), expected);
+            assert_eq!(error.to_string(), "无法读取\n[redacted] not found");
+        }
+        assert!(admin_failure(PROMPT, "").is::<SudoPasswordRequired>());
+        assert!(!admin_failure(PROMPT, "secret").is::<SudoPasswordRequired>());
+        let denied = admin_failure("sudo: a password is required -I -c sensitive", "");
+        assert!(!denied.is::<SudoPasswordRequired>());
+        assert!(!denied.to_string().contains("sensitive"));
     }
 
     #[test]

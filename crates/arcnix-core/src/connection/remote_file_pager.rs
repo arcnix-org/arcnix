@@ -2,6 +2,7 @@
 //! channel owns the remote reader and closing the pane releases it.
 use std::io::{Seek, SeekFrom};
 
+use super::file_admin::{PROMPT, admin_failure};
 use super::*;
 use crate::text_files::{PAGE_BYTES, TextRange, TextSnapshot, decode_page, sample_tail};
 
@@ -67,7 +68,7 @@ impl Drop for Reader {
 fn verify(current: TextSnapshot, expected: TextSnapshot) -> Result<()> {
     ensure!(
         current.size > expected.size || current == expected,
-        "Remote file changed. Reopen the file."
+        crate::file_capabilities::VersionConflict("Remote file changed. Reopen the file.")
     );
     Ok(())
 }
@@ -103,15 +104,9 @@ impl RemoteSession {
     }
 
     fn start_page_reader(&self, path: &str, password: &str) -> Result<ssh2::Channel> {
-        const PROMPT: &str = "ARCNIX_PAGE_PASSWORD:";
-        let mode = if password.is_empty() {
-            "-n".to_owned()
-        } else {
-            format!("-S -p '{PROMPT}'")
-        };
         let mut channel = self.session.channel_session()?;
         channel.exec(&format!(
-            "export LC_ALL=C; exec /usr/bin/sudo -k {mode} -- {}",
+            "export LC_ALL=C; exec /usr/bin/sudo -k -S -p '{PROMPT}' -- {}",
             command(path)
         ))?;
         let input = zeroize::Zeroizing::new(format!("{password}\n"));
@@ -146,19 +141,19 @@ impl RemoteSession {
             );
             let message = String::from_utf8_lossy(&stderr);
             if channel.eof() {
-                if password.is_empty() && message.trim() == "sudo: a password is required" {
-                    return Err(SudoPasswordRequired.into());
-                }
-                bail!("The server could not authorize opening this file");
+                return Err(admin_failure(&message, password));
             }
             // Only sudo receives the password. A second challenge means the
             // first attempt failed; end the channel instead of waiting again.
             let challenges = message.matches(PROMPT).count();
+            if challenges > 0 && password.is_empty() {
+                return Err(SudoPasswordRequired.into());
+            }
             ensure!(
                 challenges < 2,
                 "The server could not authorize opening this file"
             );
-            if challenges == 1 && !password.is_empty() && written < input.len() {
+            if challenges == 1 && written < input.len() {
                 match channel.write(&input.as_bytes()[written..]) {
                     Ok(0) => bail!("The SSH password prompt closed"),
                     Ok(n) => written += n,

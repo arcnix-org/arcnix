@@ -6,8 +6,8 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, Result, ensure};
 use arcnix_core::ServerProfile;
 use arcnix_core::file_capabilities::{
-    DirectoryReader, DocumentReader, DocumentWriter, ReviewedDocument, ReviewedFileOperations,
-    ReviewedPageOpener, TextPage, TextPageReader,
+    DirectoryReader, DocumentReader, DocumentWriter, FileErrorKind, ReviewedDocument,
+    ReviewedFileOperations, ReviewedPageOpener, TextPage, TextPageReader,
 };
 use arcnix_core::remote::{
     FileAction, PendingConnection, SudoPasswordRequired, file_permission_denied,
@@ -58,11 +58,15 @@ fn reviewed_capabilities_keep_read_write_and_page_authorization_scoped() -> Resu
 
     let content = "updated fixture data\n";
     let save = session.prepare_admin_save(&original, content)?;
-    let saved = ReviewedDocument {
+    let writer = ReviewedDocument {
         retry: &save,
         ..reader
-    }
-    .save_document(&original, content, &check)?;
+    };
+    let saved = writer.save_document(&original, content, &check)?;
+    let stale = writer
+        .save_document(&original, content, &check)
+        .unwrap_err();
+    assert_eq!(FileErrorKind::classify(&stale), FileErrorKind::Conflict);
     assert_eq!(saved.version.mode, original.version.mode);
     assert_eq!(saved.version.uid, original.version.uid);
     assert!(file_permission_denied(
