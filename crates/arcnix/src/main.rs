@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod automation;
+mod config_commit;
 mod desktop;
 mod editor;
 mod files;
@@ -624,8 +625,8 @@ impl Ui {
                 ConflictAction::Overwrite => ExistingFileAction::Overwrite,
                 _ => ExistingFileAction::Skip,
             };
-            let result = self.state.revise(|s| {
-                s.config.set_transfer_rule(
+            let result = self.edit_config(|s, config| {
+                config.set_transfer_rule(
                     s.selected.as_deref().unwrap_or(""),
                     direction,
                     Some(action),
@@ -633,16 +634,20 @@ impl Ui {
             });
             if let Err(error) = result {
                 self.error(error.to_string());
-            } else {
-                self.save();
             }
         }
     }
     fn reset_conflict_rules(&self, server_id: &str) {
-        self.state.revise(|s| {
-            s.config
+        if let Err(error) = self.edit_config(|_, config| {
+            config
                 .transfer_rules
                 .retain(|rule| rule.server_id != server_id);
+            Ok(())
+        }) {
+            self.error(error.to_string());
+            return;
+        }
+        self.state.revise(|s| {
             if s.selected.as_deref() == Some(server_id) {
                 s.session_rules.clear();
                 s.queue_rules.clear();
@@ -652,7 +657,6 @@ impl Ui {
             }
             s.host_menu = None;
         });
-        self.save();
         self.log("该服务器的文件冲突处理已恢复为全局默认设置");
     }
     fn activate_server(&self, id: String) -> bool {
@@ -904,17 +908,25 @@ impl Ui {
         } else {
             0.5
         };
-        let saved = self.state.revise(|s| {
-            s.file_split = ratio;
-            s.selected.clone().is_some_and(|id| {
-                s.config
-                    .set_file_pane_ratio(&id, (ratio * 1000.0).round() as u16)
-                    .is_ok()
+        if let Some(id) = self.state.with(|s| s.selected.clone())
+            && let Err(error) = self.edit_config(|_, config| {
+                config.set_file_pane_ratio(&id, (ratio * 1000.0).round() as u16)
             })
-        });
-        if saved {
-            self.save();
+        {
+            self.state.revise(|s| {
+                let saved = s
+                    .config
+                    .servers
+                    .iter()
+                    .find(|p| p.id == id)
+                    .and_then(|p| p.file_pane_ratio)
+                    .unwrap_or(500);
+                s.file_split = f64::from(saved) / 1000.0;
+            });
+            self.error(format!("保存失败: {error:#}"));
+            return;
         }
+        self.state.revise(|s| s.file_split = ratio);
     }
     fn file_task_blocks_dialog(&self) -> bool {
         let busy = self.state.with(file_task_busy);
@@ -1241,7 +1253,18 @@ impl Ui {
                 if state.with(|s| server_desktop::launcher_running(s, WorkspacePage::Browser)) { events.open_web_browser(); }
                 events.log("SSH 认证成功");events.server_apps_connected();events.auto_start_port_forwards();if sftp{events.send(Action::ResumeOffice(events.store.as_ref().clone()));events.refresh(true);events.files_enter();}else{events.log("服务器未启用 SFTP；SSH 系统软件管理仍可使用。");}events.terminal_enter();events.pgadmin_enter();events.observability_enter();if state.with(|s|s.workspace_page==WorkspacePage::AppCenter){events.software_detect();}}
             Update::Disconnected=>events.log("连接已断开"),
-            Update::Local(path,entries)=>{if !accepts_listing(state.with(|s|s.local_request),response.serial){return;}state.revise(|s|{s.local_path=local_display(&path);s.local_ready=true;s.local=entries;file_browser::listed(s,false);if !s.background{s.config.local_directory=Some(path.clone());};if let Some(profile)=s.config.servers.iter_mut().find(|p|Some(&p.id)==s.selected.as_ref())&& profile.locations.remember_paths{profile.locations.last_local=Some(path);}});events.save();}
+            Update::Local(path, entries) => {
+                if !accepts_listing(state.with(|s| s.local_request), response.serial) {
+                    return;
+                }
+                state.revise(|s| {
+                    s.local_path = local_display(&path);
+                    s.local_ready = true;
+                    s.local = entries;
+                    file_browser::listed(s, false);
+                });
+                events.remember_directory(Some(path), None);
+            }
             Update::Remote(path, entries, skipped) => {
                 if !accepts_listing(state.with(|s| s.remote_request), response.serial) {
                     return;
@@ -1252,15 +1275,11 @@ impl Ui {
                 state.revise(|s| {
                     file_browser::remote_listed(s, &path);
                     s.remote_path = path.clone();
-                    if let Some(profile) = s.config.servers.iter_mut().find(|p| Some(&p.id) == s.selected.as_ref())
-                        && profile.locations.remember_paths {
-                        profile.locations.last_remote = Some(path);
-                    }
                     s.remote_ready = true;
                     s.remote = entries;
                     file_browser::listed(s, true);
                 });
-                events.save();
+                events.remember_directory(None, Some(path));
             },
             Update::Children{remote:true,result,..} if state.with(|s|s.images.directory_request == Some(response.serial)) =>
                 state.revise(|s|image_viewer::listed(s,result.unwrap_or_default())),
@@ -1389,16 +1408,6 @@ impl Ui {
                 .retain(|id, _| s.jobs.iter().any(|j| &j.id == id));
         });
         self.schedule();
-    }
-    fn save(&self) {
-        if !self.writable.get() {
-            self.log("配置读取失败，已禁止覆盖。请修复配置文件后重新启动。");
-            return;
-        }
-        let config = self.state.with(|s| s.config.clone());
-        if let Err(e) = self.store.save(&config) {
-            self.log(format!("保存失败: {e:#}"));
-        }
     }
     fn request_connect(&self) {
         if self.state.with(|s| s.local_desktop.is_some()) {
@@ -1691,10 +1700,7 @@ impl Ui {
             let mut config = self.state.with(|s| s.config.clone());
             let result = config
                 .trust_host(&profile.host, profile.port, &fingerprint)
-                .and_then(|()| {
-                    anyhow::ensure!(self.writable.get(), "配置读取失败，禁止覆盖");
-                    self.store.save(&config)
-                });
+                .and_then(|()| self.persist_config(&config));
             match result {
                 Ok(()) => {
                     self.state.revise(|s| s.config = config);

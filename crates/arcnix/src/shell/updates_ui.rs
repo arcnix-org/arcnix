@@ -282,9 +282,6 @@ fn install_update(ui: &Ui) {
         Some(prepared)
     });
     if let Some(prepared) = prepared {
-        if ui.writable.get() {
-            ui.save();
-        }
         let config = ui.store.path().to_owned();
         let controller = ui.update_controller.clone();
         std::thread::spawn(move || {

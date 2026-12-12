@@ -184,11 +184,7 @@ impl Ui {
         config.snippets.retain(|old| old.id != snippet.id);
         config.snippets.push(snippet);
         arcnix_core::script_parameters::reconcile(&mut config);
-        match if self.writable.get() {
-            self.store.save(&config)
-        } else {
-            Err(anyhow::anyhow!("Configuration is read-only"))
-        } {
+        match self.persist_config(&config) {
             Ok(()) => {
                 self.state.revise(|s| {
                     s.config = config;
@@ -204,11 +200,7 @@ impl Ui {
         config.snippets.retain(|v| v.id != id);
         arcnix_core::script_favorites::remove_user(&mut config, id);
         arcnix_core::script_parameters::reconcile(&mut config);
-        match if self.writable.get() {
-            self.store.save(&config)
-        } else {
-            Err(anyhow::anyhow!("Configuration is read-only"))
-        } {
+        match self.persist_config(&config) {
             Ok(()) => {
                 self.state.revise(|s| s.config = config);
                 self.close_dialog();

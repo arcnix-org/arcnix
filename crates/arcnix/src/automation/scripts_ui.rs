@@ -97,10 +97,9 @@ fn can_submit(s: &State) -> bool {
 impl Ui {
     fn toggle_script_favorite(&self, favorite: Favorite) {
         let result = (|| -> anyhow::Result<_> {
-            anyhow::ensure!(self.writable.get(), "Configuration is read-only");
             let mut config = self.state.with(|s| s.config.clone());
             script_favorites::toggle(&mut config, favorite)?;
-            self.store.save(&config)?;
+            self.persist_config(&config)?;
             Ok(config)
         })();
         self.state.revise(|s| match result {
