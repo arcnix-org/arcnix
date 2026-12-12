@@ -56,16 +56,20 @@ pub(crate) fn open(ui: &Ui, path: &str) {
     if !ui.state.with(code_workbench::available) {
         return;
     }
+    let Ok(request) = read(ui, path) else {
+        return;
+    };
     ui.open_desktop_app(WorkspacePage::ImageViewer);
     ui.state.revise(|s| {
         s.images = Viewer {
             siblings: vec![path.to_owned()],
+            path: path.to_owned(),
+            request: Some(request),
             ..Default::default()
         }
     });
-    read(ui, path.to_owned());
     if let Some(parent) = desktop_file_picker::parent(path) {
-        let Ok(request) = ui.submit_directory(Action::Children {
+        let Ok(request) = ui.submit_read(Action::Children {
             remote: true,
             path: parent,
         }) else {
@@ -76,14 +80,8 @@ pub(crate) fn open(ui: &Ui, path: &str) {
     }
 }
 
-fn read(ui: &Ui, path: String) {
-    let request = ui.send(Action::ServerApps(AppAction::ReadImage(path.clone())));
-    ui.state.revise(|s| {
-        s.images.request = Some(request);
-        s.images.path = path;
-        s.images.picture = None;
-        s.images.error.clear();
-    });
+fn read(ui: &Ui, path: &str) -> std::result::Result<u64, &'static str> {
+    ui.submit_read(Action::ServerApps(AppAction::ReadImage(path.to_owned())))
 }
 
 pub(crate) fn listed(s: &mut State, entries: Vec<FileEntry>) {
@@ -136,18 +134,27 @@ pub(crate) fn received(ui: &Ui, serial: u64, result: std::result::Result<Reply, 
 }
 
 fn step(ui: &Ui, direction: isize) {
-    if let Some(path) = ui.state.revise(|s| {
-        let v = &mut s.images;
+    let Some((index, path)) = ui.state.with(|s| {
+        let v = &s.images;
         if v.request.is_some() {
             return None;
         }
         let index = v.index.checked_add_signed(direction)?;
-        let path = v.siblings.get(index)?.clone();
+        Some((index, v.siblings.get(index)?.clone()))
+    }) else {
+        return;
+    };
+    let Ok(request) = read(ui, &path) else {
+        return;
+    };
+    ui.state.revise(|s| {
+        let v = &mut s.images;
         v.index = index;
-        Some(path)
-    }) {
-        read(ui, path);
-    }
+        v.request = Some(request);
+        v.path = path;
+        v.picture = None;
+        v.error.clear();
+    });
 }
 
 pub(crate) fn panel(ui: Ui) -> impl Widget {

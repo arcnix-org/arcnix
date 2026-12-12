@@ -962,7 +962,7 @@ fn toggle_tree(ui: &Ui, remote: bool, target: &str, force: Option<bool>) {
             .then(|| target.to_owned())
     });
     if let Some(target) = request {
-        let Ok(serial) = ui.submit_directory(Action::Children {
+        let Ok(serial) = ui.submit_read(Action::Children {
             remote,
             path: target.clone(),
         }) else {

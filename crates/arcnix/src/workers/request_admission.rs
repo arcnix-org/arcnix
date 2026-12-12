@@ -9,6 +9,9 @@ const MAX_LISTINGS_PER_SIDE: usize = 16;
 const MAX_MONITOR_READS: usize = 8;
 // One worker reads files serially. Keep only a small burst of pending PDF
 // opens behind it, independently from directory navigation and monitoring.
+// Office and image reads share a separate burst budget per worker.
+const MAX_MEDIA_READS: usize = 4;
+const MEDIA_FULL: &str = "Too many images or Office files are loading. Try again shortly.";
 const MAX_PDF_OPENS: usize = 4;
 const PDF_FULL: &str = "Too many PDFs are loading. Try again after a file opens.";
 const DIRECTORY_FULL: &str = "Directory queue is full. Try again after a read finishes.";
@@ -20,6 +23,7 @@ pub(crate) struct RequestSender {
     local: Arc<AtomicUsize>,
     remote: Arc<AtomicUsize>,
     monitor: Arc<AtomicUsize>,
+    media: Arc<AtomicUsize>,
     pdf: Arc<AtomicUsize>,
 }
 
@@ -41,6 +45,7 @@ pub(crate) fn request_channel() -> (RequestSender, mpsc::Receiver<Queued>) {
             local: Arc::default(),
             remote: Arc::default(),
             monitor: Arc::default(),
+            media: Arc::default(),
             pdf: Arc::default(),
         },
         rx,
@@ -58,6 +63,9 @@ impl RequestSender {
             }
             Action::Remote(_) | Action::Children { remote: true, .. } => {
                 Some((&self.remote, MAX_LISTINGS_PER_SIDE, DIRECTORY_FULL))
+            }
+            Action::OpenOffice(..) | Action::ServerApps(App::ReadImage(_)) => {
+                Some((&self.media, MAX_MEDIA_READS, MEDIA_FULL))
             }
             Action::OpenPdf(..) => Some((&self.pdf, MAX_PDF_OPENS, PDF_FULL)),
             Action::MetricsSample(_)
@@ -97,6 +105,43 @@ mod tests {
             serial: 1,
             action,
         }
+    }
+
+    #[test]
+    fn office_and_image_bursts_share_slots_until_the_consumer_releases_them() {
+        let (tx, router) = request_channel();
+        let image = || {
+            request(Action::ServerApps(
+                crate::server_apps_worker::Action::ReadImage("/test.png".into()),
+            ))
+        };
+        let office = || {
+            request(Action::OpenOffice(
+                "/test.docx".into(),
+                arcnix_core::config::store::ConfigStore::at("config.json".into()),
+                None,
+            ))
+        };
+        let mut paused = Vec::new();
+        for i in 0..1000 {
+            let result = tx.clone().send(if i % 2 == 0 { image() } else { office() });
+            if i < MAX_MEDIA_READS {
+                result.unwrap();
+                paused.push(router.try_recv().unwrap());
+            } else {
+                assert_eq!(result, Err(Full(MEDIA_FULL)));
+            }
+        }
+        tx.send(request(Action::Disconnect)).unwrap();
+        assert!(matches!(
+            router.try_recv().unwrap().0.action,
+            Action::Disconnect
+        ));
+        paused.pop();
+        tx.send(office()).unwrap();
+        assert_eq!(tx.send(image()), Err(Full(MEDIA_FULL)));
+        drop(paused);
+        tx.send(image()).unwrap();
     }
 
     #[test]
