@@ -47,6 +47,20 @@ pub(crate) fn plan(s: &mut State, id: &str, plan: &TransferPlan) {
         .collect();
 }
 
+pub(crate) fn file_progress(s: &mut State, id: &str, progress: FileProgress) {
+    update(s, id, progress);
+    s.transfer_now = std::time::Instant::now();
+    let paused =
+        waiting(s, id) || reconnecting(s, id).is_some() || workspace::transfer_paused(s, id);
+    if let Some(meter) = s.transfer_meters.get_mut(id) {
+        if paused {
+            meter.pause(s.transfer_now);
+        } else {
+            meter.resume(s.transfer_now);
+        }
+    }
+}
+
 pub(crate) fn update(s: &mut State, id: &str, progress: FileProgress) {
     let Some(file) = s
         .transfer_details
