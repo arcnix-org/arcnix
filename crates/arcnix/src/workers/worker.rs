@@ -14,6 +14,7 @@ use arcnix_core::connection::file_capabilities::{
     SeekableFileReader, TextPage, TextPageReader, TrashAccess,
 };
 use arcnix_core::connection::remote::{EditorSession, PendingConnection, RemoteSession};
+use arcnix_core::connection::transport_error::is_connection_error;
 use arcnix_core::connection::{local_desktop, remote};
 use arcnix_core::files::{local, recycle};
 use arcnix_core::observability::host_capabilities::{
@@ -466,7 +467,7 @@ fn publish_file_result<T>(
             Ok(())
         }
         Err(error) => {
-            let lost = arcnix_core::connection::transport_error::is_connection_error(&error);
+            let lost = is_connection_error(&error);
             send(Err(format!("{error:#}")));
             if lost { Err(error) } else { Ok(()) }
         }
@@ -514,7 +515,7 @@ fn publish_elevatable_result<T>(
     match result {
         Ok(value) => send(Ok(value)),
         Err(error) => {
-            let lost = arcnix_core::connection::transport_error::is_connection_error(&error);
+            let lost = is_connection_error(&error);
             send(Err(FileFailure {
                 permission_denied: allow_elevation
                     && !lost
@@ -931,49 +932,45 @@ pub(crate) fn start_with_limiter(
                 let sync = |store: &arcnix_core::config::store::ConfigStore,
                             expected: &crate::office_cache::Record,
                             model: Option<&str>| {
-                    let result = crate::office_cache::Cache::lock(
-                        store,
-                        &expected.server,
-                        &expected.path,
-                    )
-                    .and_then(|cache| {
-                        cache.save(expected, model, |bytes, baseline| {
-                            let (ssh, server) = remote()?;
-                            anyhow::ensure!(
-                                server == expected.server,
-                                "The SSH server changed. Your cached copy was kept."
-                            );
-                            status(expected, Stage::Checking);
-                            let last = std::cell::Cell::new(None);
-                            ssh.sync_versioned_file(
-                                &expected.path,
-                                bytes,
-                                baseline,
-                                crate::office_reader::LIMIT,
-                                check,
-                                |written| {
-                                    let percent = (written * 100 / bytes.len() as u64) as u8;
-                                    if last.replace(Some(percent)) != Some(percent) {
-                                        status(
-                                            expected,
-                                            if percent == 100 {
-                                                Stage::Verifying
-                                            } else {
-                                                Stage::Uploading(percent)
-                                            },
-                                        );
-                                    }
-                                },
-                            )
-                            .inspect_err(|error| {
-                                if arcnix_core::connection::transport_error::is_connection_error(
-                                    error,
-                                ) {
-                                    let _ = lost.set(format!("{error:#}"));
-                                }
-                            })
-                        })
-                    });
+                    let result =
+                        crate::office_cache::Cache::lock(store, &expected.server, &expected.path)
+                            .and_then(|cache| {
+                                cache.save(expected, model, |bytes, baseline| {
+                                    let (ssh, server) = remote()?;
+                                    anyhow::ensure!(
+                                        server == expected.server,
+                                        "The SSH server changed. Your cached copy was kept."
+                                    );
+                                    status(expected, Stage::Checking);
+                                    let last = std::cell::Cell::new(None);
+                                    ssh.sync_versioned_file(
+                                        &expected.path,
+                                        bytes,
+                                        baseline,
+                                        crate::office_reader::LIMIT,
+                                        check,
+                                        |written| {
+                                            let percent =
+                                                (written * 100 / bytes.len() as u64) as u8;
+                                            if last.replace(Some(percent)) != Some(percent) {
+                                                status(
+                                                    expected,
+                                                    if percent == 100 {
+                                                        Stage::Verifying
+                                                    } else {
+                                                        Stage::Uploading(percent)
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .inspect_err(|error| {
+                                        if is_connection_error(error) {
+                                            let _ = lost.set(format!("{error:#}"));
+                                        }
+                                    })
+                                })
+                            });
                     let stage = match &result {
                         Ok(doc) => {
                             match doc.remote.as_ref().expect("remote save has a cache record") {
@@ -1521,7 +1518,7 @@ pub(crate) fn start_with_limiter(
                     }
                 })();
                 if let Err(error) = &outcome
-                    && arcnix_core::connection::transport_error::is_connection_error(error)
+                    && is_connection_error(error)
                 {
                     session = None;
                     pending = None;
@@ -1550,7 +1547,7 @@ pub(crate) fn start_with_limiter(
                     })
                 })();
                 if let Err(error) = result {
-                    if arcnix_core::connection::transport_error::is_connection_error(&error) {
+                    if is_connection_error(&error) {
                         session = None;
                         pending = None;
                         transfers.release();
@@ -1609,7 +1606,7 @@ pub(crate) fn start_with_limiter(
                     Ok(())
                 })();
                 if let Err(error) = outcome {
-                    if arcnix_core::connection::transport_error::is_connection_error(&error) {
+                    if is_connection_error(&error) {
                         session = None;
                         pending = None;
                         transfers.release();
@@ -1658,7 +1655,7 @@ pub(crate) fn start_with_limiter(
                     Ok(())
                 })();
                 if let Err(error) = outcome {
-                    if arcnix_core::connection::transport_error::is_connection_error(&error) {
+                    if is_connection_error(&error) {
                         session = None;
                         pending = None;
                         transfers.release();
@@ -1707,7 +1704,7 @@ pub(crate) fn start_with_limiter(
                     Ok(())
                 })();
                 if let Err(error) = outcome {
-                    if arcnix_core::connection::transport_error::is_connection_error(&error) {
+                    if is_connection_error(&error) {
                         session = None;
                         pending = None;
                         transfers.release();
@@ -2079,8 +2076,7 @@ pub(crate) fn start_with_limiter(
                                         send(Update::CodeFile(Err(FileFailure::from_error(
                                             &error,
                                         ))));
-                                        if arcnix_core::connection::transport_error::is_connection_error(&error)
-                                        {
+                                        if is_connection_error(&error) {
                                             return Err(error);
                                         }
                                     }
@@ -2100,11 +2096,7 @@ pub(crate) fn start_with_limiter(
                                         parent: path,
                                         result: Ok(entries),
                                     }),
-                                    Err(error)
-                                        if arcnix_core::connection::transport_error::is_connection_error(
-                                            &error,
-                                        ) =>
-                                    {
+                                    Err(error) if is_connection_error(&error) => {
                                         return Err(error);
                                     }
                                     Err(error) => send(Update::Children {
@@ -2373,9 +2365,7 @@ pub(crate) fn start_with_limiter(
                     }
                     send(failure(detail));
                 }
-                if had_session
-                    && arcnix_core::connection::transport_error::is_connection_error(&error)
-                {
+                if had_session && is_connection_error(&error) {
                     session = None;
                     pending = None;
                     transfers.release();
