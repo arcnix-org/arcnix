@@ -448,9 +448,9 @@ fn dock_toggle(ui: Ui, open: bool) -> sapid::ActionIcon {
     .on_press(move || ui.state.revise(|s| s.activity_open = !s.activity_open))
 }
 pub(crate) fn transfer_paused(s: &State, id: &str) -> bool {
-    s.transfer_pauses
-        .get(id)
-        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    s.queued_pauses.contains(id)
+        || s.transfer_attempt(id)
+            .is_some_and(|attempt| attempt.paused.load(Ordering::Acquire))
 }
 
 fn active_job(job: &TransferJob) -> bool {
@@ -460,8 +460,8 @@ fn active_job(job: &TransferJob) -> bool {
 fn can_pause(s: &State, job: &TransferJob) -> bool {
     active_job(job)
         && !s
-            .transfer_cancel(&job.id)
-            .is_some_and(|c| c.load(Ordering::Relaxed))
+            .transfer_attempt(&job.id)
+            .is_some_and(|c| c.cancel.load(Ordering::Relaxed))
 }
 
 fn set_paused(s: &mut State, id: String, paused: bool) {
@@ -474,10 +474,13 @@ fn set_paused(s: &mut State, id: String, paused: bool) {
             meter.resume(s.transfer_now);
         }
     }
-    s.transfer_pauses
-        .entry(id)
-        .or_default()
-        .store(paused, Ordering::Release);
+    if let Some(attempt) = s.transfer_attempt(&id) {
+        attempt.paused.store(paused, Ordering::Release);
+    } else if paused {
+        s.queued_pauses.insert(id);
+    } else {
+        s.queued_pauses.remove(&id);
+    }
 }
 
 fn pause_button(ui: Ui, job: Cage<TransferJob>, paused: bool) -> impl Widget {
@@ -746,19 +749,14 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                 .on_press(move || {
                                     cancel.state.revise(|s| {
                                         let id = job.get().id;
-                                        // The user's cancel discards resume partials;
-                                        // Release makes `discard` visible with `cancel`.
-                                        if let Some(discard) = s.transfer_discards.get(&id) {
-                                            discard.store(true, Ordering::Relaxed);
-                                        }
-                                        if let Some(token) = s.transfer_cancel(&id) {
-                                            token.store(true, Ordering::Release);
+                                        if let Some(attempt) = s.transfer_attempt(&id) {
+                                            attempt.stop(true);
                                         }
                                         if let Some(j) = s.jobs.iter_mut().find(|j| j.id == id)
                                             && j.status == TransferStatus::Queued
                                         {
                                             j.status = TransferStatus::Cancelled;
-                                            s.transfer_pauses.remove(&id);
+                                            s.queued_pauses.remove(&id);
                                         }
                                     });
                                     cancel.schedule();
@@ -769,7 +767,7 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                     let j = job.get();
                                     s.connected
                                         && Some(&j.server_id) == s.selected.as_ref()
-                                        && !s.cancels.contains_key(&j.id)
+                                        && !s.transfer_attempts.contains_key(&j.id)
                                         && matches!(
                                             j.status,
                                             TransferStatus::Failed(_) | TransferStatus::Cancelled
@@ -1070,7 +1068,7 @@ fn transfer_header(ui: Ui, direction: TransferDirection) -> impl Widget {
                     && s.jobs.iter().any(|j| {
                         failed(j)
                             && Some(&j.server_id) == s.selected.as_ref()
-                            && !s.cancels.contains_key(&j.id)
+                            && !s.transfer_attempts.contains_key(&j.id)
                     })
             }))
             .on_press(move || retry.retry(failed)),
