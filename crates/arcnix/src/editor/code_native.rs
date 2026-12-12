@@ -6,7 +6,6 @@ use std::sync::{OnceLock, mpsc};
 use std::task::Waker;
 
 use anyhow::{Context, Result};
-use base64::Engine;
 use glory::wry::shell::NativeWindow;
 use serde_json::{Value, json};
 #[cfg(target_os = "macos")]
@@ -130,30 +129,45 @@ fn position(
     Ok(())
 }
 
-fn assets() -> &'static HashMap<String, Vec<u8>> {
-    static FILES: OnceLock<HashMap<String, Vec<u8>>> = OnceLock::new();
+struct Asset {
+    gzip: &'static [u8],
+    bytes: OnceLock<Vec<u8>>,
+}
+
+impl Asset {
+    fn contents(&self) -> &[u8] {
+        self.bytes.get_or_init(|| {
+            let mut bytes = Vec::new();
+            flate2::read::GzDecoder::new(self.gzip)
+                .read_to_end(&mut bytes)
+                .expect("embedded workbench resource");
+            bytes
+        })
+    }
+}
+
+fn assets() -> &'static HashMap<String, Asset> {
+    static FILES: OnceLock<HashMap<String, Asset>> = OnceLock::new();
     FILES.get_or_init(|| {
-        let mut decoded = Vec::new();
-        flate2::read::GzDecoder::new(
-            &include_bytes!("../../assets/vendor/workbench/workbench.gz")[..],
-        )
-        .read_to_end(&mut decoded)
-        .expect("embedded workbench archive");
-        let packed: HashMap<String, String> =
-            serde_json::from_slice(&decoded).expect("embedded workbench manifest");
-        packed
+        let data = include_bytes!(concat!(env!("OUT_DIR"), "/editor.bin"));
+        let index: HashMap<String, (usize, usize)> =
+            serde_json::from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/editor.json")))
+                .expect("embedded workbench index");
+        index
             .into_iter()
-            .map(|(k, v)| {
+            .map(|(name, (start, end))| {
                 (
-                    k,
-                    base64::engine::general_purpose::STANDARD
-                        .decode(v)
-                        .expect("embedded workbench asset"),
+                    name,
+                    Asset {
+                        gzip: &data[start..end],
+                        bytes: OnceLock::new(),
+                    },
                 )
             })
             .collect()
     })
 }
+
 fn asset(req: wry::http::Request<Vec<u8>>) -> wry::http::Response<Cow<'static, [u8]>> {
     let name = req.uri().path().trim_start_matches('/');
     let response=wry::http::Response::builder().header("Content-Security-Policy",
@@ -174,7 +188,7 @@ fn asset(req: wry::http::Request<Vec<u8>>) -> wry::http::Response<Cow<'static, [
         };
         return response
             .header("Content-Type", mime)
-            .body(Cow::Borrowed(bytes.as_slice()))
+            .body(Cow::Borrowed(bytes.contents()))
             .unwrap();
     }
     response.status(404).body(Cow::Borrowed(&[][..])).unwrap()
@@ -553,5 +567,22 @@ impl Host {
             }
             self.bounds = next;
         }
+    }
+}
+
+#[test]
+fn indexed_editor_matches_every_source_asset() {
+    use base64::Engine;
+    let source = include_bytes!("../../assets/vendor/workbench/workbench.gz");
+    let files: HashMap<String, String> =
+        serde_json::from_reader(flate2::read::GzDecoder::new(&source[..])).unwrap();
+    assert_eq!(files.len(), assets().len());
+    for (name, encoded) in files {
+        let asset = &assets()[&name];
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert_eq!(asset.contents(), expected, "{name}");
+        assert!(std::ptr::eq(asset.contents(), asset.contents()));
     }
 }
