@@ -56,4 +56,4 @@ Desktop packages are available for **Windows (x64)**, **macOS (Apple Silicon & I
 
 ---
 
-[Development](docs/development.md) · [Changelog](CHANGELOG.md) · [Apache-2.0 license](LICENSE)
+[Development](docs/en/development.md) · [Changelog](CHANGELOG.md) · [Apache-2.0 license](LICENSE)
