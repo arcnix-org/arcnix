@@ -472,17 +472,25 @@ pub(crate) fn document_reply(
 }
 
 pub(crate) fn reply(s: &mut State, serial: u64, result: Result<Value, worker::FileFailure>) {
-    let id = match s.code.pending.remove(&serial) {
+    reply_to(&mut s.code, serial, result);
+}
+
+pub(crate) fn reply_to(
+    code: &mut Runtime,
+    serial: u64,
+    result: Result<Value, worker::FileFailure>,
+) {
+    let id = match code.pending.remove(&serial) {
         Some(
             Pending::File(id)
             | Pending::Read { id, .. }
             | Pending::Page { id, .. }
             | Pending::Save { id, .. },
         ) => Some(id),
-        None => s.code.background.remove(&serial),
+        None => code.background.remove(&serial),
     };
     if let Some(id) = id {
-        s.code.replies.push(match result {
+        code.replies.push(match result {
             Ok(value) => json!({"id":id,"value":value}),
             Err(error) => json!({"id":id,"error":error.message,"kind":error.kind}),
         });

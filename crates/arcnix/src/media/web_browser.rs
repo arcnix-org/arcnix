@@ -140,6 +140,21 @@ pub(crate) use crate::native_viewport::BoxPx;
 pub(crate) use crate::native_viewport::Viewport;
 
 impl Browser {
+    pub(crate) fn close(&mut self, dialog: &mut Option<Dialog>) {
+        self.proxy.stop();
+        if *dialog == Some(Dialog::BrowserForwardingRepair) {
+            *dialog = None;
+        }
+        // Preserve tab identities across a close/reopen while native events drain.
+        *self = Browser {
+            next_id: self.next_id,
+            // The engines keep allowed certificates for the session, so
+            // keep the list in step with them.
+            certificate_exceptions: std::mem::take(&mut self.certificate_exceptions),
+            ..Browser::default()
+        };
+    }
+
     pub fn tab(&self, id: u64) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
     }
@@ -384,18 +399,7 @@ impl Ui {
 
     pub(crate) fn close_web_browser(&self) {
         self.state.revise(|s| {
-            s.web_browser.proxy.stop();
-            if s.dialog == Some(Dialog::BrowserForwardingRepair) {
-                s.dialog = None;
-            }
-            // Preserve tab identities across a close/reopen while native events drain.
-            s.web_browser = Browser {
-                next_id: s.web_browser.next_id,
-                // The engines keep allowed certificates for the session, so
-                // keep the list in step with them.
-                certificate_exceptions: std::mem::take(&mut s.web_browser.certificate_exceptions),
-                ..Browser::default()
-            };
+            s.web_browser.close(&mut s.dialog);
         });
     }
 

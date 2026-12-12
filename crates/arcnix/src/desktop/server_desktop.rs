@@ -152,6 +152,7 @@ impl Workbench {
     }
 
     pub(crate) fn reset_open_windows(&mut self) {
+        self.settings_drawers.clear();
         self.overview = None;
         self.apps.clear();
         self.stack.clear();

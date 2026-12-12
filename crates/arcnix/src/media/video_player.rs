@@ -371,6 +371,12 @@ pub(crate) struct Playback {
     #[cfg(windows)]
     pub(crate) native: Option<crate::mpv_native::Playback>,
 }
+pub(crate) fn stop_playback(playback: &mut Option<Playback>) {
+    if let Some(video) = playback.take() {
+        video.active.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Player {
     #[cfg(windows)]
@@ -440,9 +446,7 @@ impl Player {
             if desktop_file_picker::current(s) == Some(desktop_file_picker::Purpose::Video) {
                 desktop_file_picker::dismiss(s);
             }
-            if let Some(video) = s.video.take() {
-                video.active.store(false, Ordering::Release);
-            }
+            stop_playback(&mut s.video);
         });
     }
 

@@ -20,20 +20,19 @@ pub(crate) struct Deletion {
 pub(crate) fn deletion_dialog(s: &State) -> bool {
     s.deletion.is_some() && matches!(s.dialog, Some(Dialog::DeleteFiles { .. }))
 }
-pub(crate) fn cancel_deletion(ui: &Ui) {
-    ui.state.with(|s| {
-        if let Some(task) = &s.deletion {
-            task.cancel.store(true, Ordering::Relaxed);
-        }
-    });
-    ui.state.revise(|_| {});
+pub(crate) fn cancel_deletion(deletion: Option<&Deletion>) {
+    if let Some(task) = deletion {
+        task.cancel.store(true, Ordering::Relaxed);
+    }
 }
 pub(crate) fn dismiss_deletion(ui: &Ui) -> bool {
     if !ui.state.with(deletion_dialog) {
         return false;
     }
-    cancel_deletion(ui);
-    ui.state.revise(|s| s.dialog = None);
+    ui.state.revise(|s| {
+        cancel_deletion(s.deletion.as_ref());
+        s.dialog = None;
+    });
     true
 }
 pub(crate) fn deletion_progress(
@@ -81,7 +80,11 @@ pub(crate) fn task_status(ui: Ui) -> impl Widget {
                         .as_ref()
                         .is_some_and(|d| !d.cancel.load(Ordering::Relaxed))
                 }))
-                .on_press(move || cancel_deletion(&cancel)),
+                .on_press(move || {
+                    cancel
+                        .state
+                        .revise(|s| cancel_deletion(s.deletion.as_ref()))
+                }),
         ))
     })
 }
