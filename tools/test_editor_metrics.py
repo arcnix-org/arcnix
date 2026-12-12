@@ -129,7 +129,7 @@ class EditorMetricsTests(unittest.TestCase):
             self.assertEqual([call.args[1] for call in run.call_args_list], [first, second, second, first] * 3)
             self.assertEqual(len({call.args[0] for call in run.call_args_list}), 12)
             report = json.loads(output.read_bytes())
-            self.assertEqual(report["order"], ["AB", "BA"] * 3)
+            self.assertEqual([list(order) for order in report["order"]], [["A", "B"], ["B", "A"]] * 3)
             for build, result, expected in [("A", report, [1, 4, 5, 8, 9, 12]),
                                             ("B", report["comparison"], [2, 3, 6, 7, 10, 11])]:
                 rows = result["runs"]
@@ -145,7 +145,8 @@ class EditorMetricsTests(unittest.TestCase):
         builds = {"A": ("a", {}), "B": ("b", {})}
         with (patch.object(metrics, "run", side_effect=lambda *_: {}),
               patch.object(metrics, "summarize")):
-            self.assertEqual(metrics.benchmark(builds, 3, Path("unused")), ["AB", "BA", "AB"])
+            order = metrics.benchmark(builds, 3, Path("unused"))
+            self.assertEqual([pair[0] for pair in order], ["A", "B", "A"])
         self.assertEqual([len(result["runs"]) for _, result in builds.values()], [3, 3])
 
     def test_only_owned_webviews_contribute_and_missing_children_are_reported(self):

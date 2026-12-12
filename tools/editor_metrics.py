@@ -192,7 +192,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="Arcnix executable (default: workspace debug build)")
     parser.add_argument("--package", type=Path, help="Optional final installer or portable archive to measure")
-    parser.add_argument("--compare-binary", type=Path, help="Compare in alternating AB/BA order")
+    parser.add_argument("--compare-binary", type=Path, help="Alternate which build starts each round")
     parser.add_argument("--compare-package", type=Path, help="Package for the second build")
     parser.add_argument("--runs", type=int, default=3, help="Rounds per build (use an even number for balanced order)")
     parser.add_argument("--output", type=Path, help="New JSON report path (default: inside the run directory)")

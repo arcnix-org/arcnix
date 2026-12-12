@@ -412,7 +412,7 @@ python tools/editor_metrics.py --binary .\A\arcnix.exe --package .\A\setup.exe -
 
 每轮新建桌面进程、WebView2 用户目录和回环 SFTP 服务。从双击远端 Python 文件开始计时，直到 Monaco 显示实际输入的标记。丢弃编辑并关闭编辑器后，在同一进程重新打开该文件。系统缓存保持原状。每轮数据和中位数保存在 `artifacts/editor-metrics`，也可用 `--output` 指定新的 JSON 文件。
 
-双版本对比时，`--runs 6` 执行六轮，共启动十二个隔离进程。A 对应 `--binary`，B 对应 `--compare-binary`。每轮按 AB、BA 交替运行，奇数轮时 A 多一次先运行的机会。省略两个对比参数可单独测量一个版本。`order` 记录原始顺序，`runs` 与 `comparison.runs` 分别保存两版逐轮结果，每条记录包含轮次 `round`、轮内位置 `position` 和版本标记 `build`。
+双版本对比时，`--runs 6` 执行六轮，共启动十二个隔离进程。A 对应 `--binary`，B 对应 `--compare-binary`。每轮按 A → B、B → A 交替运行，奇数轮时 A 多一次先运行的机会。省略两个对比参数可单独测量一个版本。`order` 记录原始顺序，`runs` 与 `comparison.runs` 分别保存两版逐轮结果，每条记录包含轮次 `round`、轮内位置 `position` 和版本标记 `build`。
 
 每次采样分别汇总 WebView2 子进程和整棵进程树的工作集。共享页可能重复计数。未观测到 WebView2 或存在访问错误时本轮无效。主进程 `sampled_peak_bytes`、WebView2 的 `webview_peak_bytes` 和进程树 `tree_peak_bytes` 都包含开始前和结束后的边界读数。`process_peak_bytes` 是 [Windows 记录的主进程工作集峰值](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters)，包含进程启动以来的所有阶段。
 
