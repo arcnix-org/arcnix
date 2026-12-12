@@ -116,57 +116,62 @@ fn page_snapshot(
         .then_some(arcnix_core::text_files::TextSnapshot { size, modified })
 }
 
-pub enum Files<'a> {
-    Remote(&'a mut RemoteSession),
-    Local(&'a arcnix_core::local_desktop::Target),
+/// File capabilities shared by local and remote editor requests.
+pub(crate) trait EditorFiles:
+    DirectoryReader + FileEntryCreator + DocumentReader + TextPageReader
+{
+    fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::permissions::Metadata>;
+    fn image(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<arcnix_core::desktop_customization::WallpaperImage>;
 }
 
-impl Files<'_> {
-    fn list(&self, path: &str) -> anyhow::Result<(String, Vec<arcnix_core::FileEntry>)> {
-        match self {
-            Self::Remote(remote) => remote.list_entries(path),
-            Self::Local(target) => target.list_entries(path),
-        }
+impl EditorFiles for RemoteSession {
+    fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::permissions::Metadata> {
+        self.file_metadata(path)
     }
 
-    fn create(&self, path: &str, directory: bool) -> anyhow::Result<()> {
-        let kind = EntryKind::from_directory(directory);
-        match self {
-            Self::Remote(remote) => remote.create_entry(path, kind),
-            Self::Local(target) => target.create_entry(path, kind),
-        }
+    fn image(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<arcnix_core::desktop_customization::WallpaperImage> {
+        arcnix_core::desktop_customization::read_wallpaper(self, path)
+    }
+}
+
+impl EditorFiles for arcnix_core::local_desktop::Target {
+    fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::permissions::Metadata> {
+        self.metadata(path)
     }
 
-    fn pages(&mut self) -> &mut dyn TextPageReader {
-        match self {
-            Self::Remote(remote) => *remote,
-            Self::Local(target) => target,
-        }
+    fn image(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<arcnix_core::desktop_customization::WallpaperImage> {
+        self.read_image(path)
     }
 }
 
 impl FileRequest {
-    pub fn execute(
+    pub(crate) fn execute(
         self,
-        mut files: Files<'_>,
+        files: &mut impl EditorFiles,
         check: impl Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<Value> {
         use base64::Engine;
         check()?;
         match self {
             Self::Create { path } => {
-                files.create(&path, false)?;
+                files.create_entry(&path, EntryKind::File)?;
                 Ok(Value::Null)
             }
             Self::Mkdir { path } => {
-                files.create(&path, true)?;
+                files.create_entry(&path, EntryKind::Directory)?;
                 Ok(Value::Null)
             }
             Self::Stat { path } => {
-                let m = match &files {
-                    Files::Remote(remote) => remote.file_metadata(&path)?,
-                    Files::Local(target) => target.metadata(&path)?,
-                };
+                let m = files.stat(&path)?;
                 Ok(
                     json!({"type":if m.directory {2} else {1}, "size":m.size,"ctime":0,
                     "mtime":m.modified.unwrap_or_default()*1000,
@@ -174,7 +179,7 @@ impl FileRequest {
                 )
             }
             Self::List { path } => {
-                let (_, entries) = files.list(&path)?;
+                let (_, entries) = files.list_entries(&path)?;
                 Ok(Value::Array(
                     entries
                         .into_iter()
@@ -190,12 +195,7 @@ impl FileRequest {
                 ))
             }
             Self::Image { path } => {
-                let image = match files {
-                    Files::Remote(remote) => {
-                        arcnix_core::desktop_customization::read_wallpaper(remote, &path)?
-                    }
-                    Files::Local(target) => target.read_image(&path)?,
-                };
+                let image = files.image(&path)?;
                 Ok(json!(format!(
                     "data:{};base64,{}",
                     image.mime,
@@ -203,7 +203,7 @@ impl FileRequest {
                 )))
             }
             Self::SearchDirectory { path, max_bytes } => {
-                let (canonical, entries) = files.list(&path)?;
+                let (canonical, entries) = files.list_entries(&path)?;
                 anyhow::ensure!(canonical == path, "Search directory changed");
                 Ok(Value::Array(
                     entries
@@ -229,10 +229,7 @@ impl FileRequest {
                 ))
             }
             Self::Read { path } => {
-                let d = match files {
-                    Files::Remote(remote) => remote.read_document(&path, &check)?,
-                    Files::Local(target) => target.read_document(&path, &check)?,
-                };
+                let d = files.read_document(&path, &check)?;
                 Ok(json!({"content":d.content,"version":d.version,"bom":d.bom,"crlf":d.crlf}))
             }
             Self::ReadRange {
@@ -241,7 +238,7 @@ impl FileRequest {
                 offset,
                 snapshot,
                 cursor,
-            } => Ok(serde_json::to_value(files.pages().read_page(
+            } => Ok(serde_json::to_value(files.read_page(
                 TextPage {
                     path: &path,
                     snapshot,
@@ -257,7 +254,7 @@ impl FileRequest {
                 snapshot,
                 stamp,
             } => {
-                let (snapshot, stamp) = files.pages().sample_page_tail(
+                let (snapshot, stamp) = files.sample_page_tail(
                     TextPage {
                         path: &path,
                         snapshot,
@@ -274,7 +271,7 @@ impl FileRequest {
                 snapshot,
                 cursor,
             } => {
-                let page = files.pages().read_page(
+                let page = files.read_page(
                     TextPage {
                         path: &path,
                         snapshot,
@@ -287,11 +284,11 @@ impl FileRequest {
                 Ok(json!({"next":page.next, "breaks":page.breaks}))
             }
             Self::ClosePage { handle } => {
-                files.pages().close_reviewed_page(handle);
+                files.close_reviewed_page(handle);
                 Ok(Value::Null)
             }
             Self::CloseRange { cursor } => {
-                files.pages().close_page_cursor(cursor);
+                files.close_page_cursor(cursor);
                 Ok(Value::Null)
             }
         }
@@ -521,4 +518,45 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
             .content(state.map(|s| s.code.error.clone())),
         col().class("browser-surface"),
     ))
+}
+
+#[cfg(test)]
+mod file_tests {
+    use arcnix_core::local_desktop::Target;
+
+    use super::*;
+
+    #[test]
+    fn editor_checks_read_only_access_and_cancellation_before_creation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("new.txt");
+        let path = file.to_string_lossy().replace('\\', "/");
+        let request = || FileRequest::Create { path: path.clone() };
+        let denied = request()
+            .execute(&mut Target::ReadOnlyHost, || Ok(()))
+            .unwrap_err();
+        assert!(denied.to_string().contains("read-only"));
+        let cancelled = request()
+            .execute(&mut Target::Native, || anyhow::bail!("cancelled"))
+            .unwrap_err();
+        assert_eq!(cancelled.to_string(), "cancelled");
+        assert!(!file.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_creates_lists_stats_and_reads_native_documents() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut target = Target::Native;
+        let mut run = |request: FileRequest| request.execute(&mut target, || Ok(()));
+        let root = dir.path().to_str().unwrap().to_owned();
+        let path = format!("{root}/note.txt");
+        run(FileRequest::Create { path: path.clone() })?;
+        std::fs::write(&path, b"hello")?;
+        assert_eq!(run(FileRequest::List { path: root })?[0][0], "note.txt");
+        assert_eq!(run(FileRequest::Stat { path: path.clone() })?["size"], 5);
+        assert_eq!(run(FileRequest::Read { path })?["content"], "hello");
+        Ok(())
+    }
 }

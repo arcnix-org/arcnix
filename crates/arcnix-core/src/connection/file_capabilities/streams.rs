@@ -58,7 +58,7 @@ impl SeekableFileReader for RemoteSession {
     }
 }
 
-impl TextPageReader for &Target {
+impl TextPageReader for Target {
     fn read_page(
         &mut self,
         page: TextPage<'_>,
