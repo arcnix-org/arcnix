@@ -1,5 +1,5 @@
 use arcnix_core::ai_agent::Ticket;
-use arcnix_core::host_capabilities::{
+use arcnix_core::observability::host_capabilities::{
     DiskInventoryReader, NetworkInventoryReader, ProcessInventoryReader,
 };
 use arcnix_core::remote::RemoteSession;
@@ -44,7 +44,7 @@ pub enum Action {
     /// Signals the process its details showed. The sudo password goes on
     /// standard input; this enum is never logged.
     ProcessSignal {
-        target: Box<arcnix_core::process_actions::Target>,
+        target: Box<arcnix_core::observability::process_actions::Target>,
         administrator: bool,
         sudo: zeroize::Zeroizing<String>,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -172,15 +172,18 @@ pub enum Reply {
     },
     DesktopItems(desktop_customization::DesktopItems),
     SoftwareInventory(arcnix_core::software_catalog::Inventory),
-    Disks(arcnix_core::disks::Snapshot),
-    NetworkSettings(arcnix_core::host::HostOs, arcnix_core::network::Snapshot),
-    Processes(Vec<arcnix_core::processes::Process>),
+    Disks(arcnix_core::observability::disks::Snapshot),
+    NetworkSettings(
+        arcnix_core::host::HostOs,
+        arcnix_core::observability::network::Snapshot,
+    ),
+    Processes(Vec<arcnix_core::observability::processes::Process>),
     AgentTool(String),
     AgentSystem(arcnix_core::host::HostOs),
     AgentStopped,
     ShellHistory(Vec<String>),
-    ProcessDetails(Box<arcnix_core::process_actions::Details>),
-    ProcessSignal(arcnix_core::process_actions::Outcome),
+    ProcessDetails(Box<arcnix_core::observability::process_actions::Details>),
+    ProcessSignal(arcnix_core::observability::process_actions::Outcome),
     SoftwarePackages(Vec<arcnix_core::packages::Package>),
     ComposeProjects(arcnix_core::compose_apps::Projects),
     Preferences(server_apps::DesktopPreferences),
@@ -296,19 +299,19 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
         Action::ShellHistory(cancel) => {
             Reply::ShellHistory(arcnix_core::shell_history::read_remote(session, &cancel)?)
         }
-        Action::ProcessDetails(pid) => {
-            Reply::ProcessDetails(Box::new(arcnix_core::process_actions::describe(
+        Action::ProcessDetails(pid) => Reply::ProcessDetails(Box::new(
+            arcnix_core::observability::process_actions::describe(
                 session,
                 pid,
                 &std::sync::atomic::AtomicBool::new(false),
-            )?))
-        }
+            )?,
+        )),
         Action::ProcessSignal {
             target,
             administrator,
             sudo,
             cancel,
-        } => Reply::ProcessSignal(arcnix_core::process_actions::send(
+        } => Reply::ProcessSignal(arcnix_core::observability::process_actions::send(
             session,
             &target,
             administrator,

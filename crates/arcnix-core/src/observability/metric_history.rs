@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 
 use serde::Serialize;
 
-use crate::metrics::ResourceUsage;
+use crate::observability::metrics::ResourceUsage;
 
 pub const MAX_POINTS: usize = 1024;
 pub const MAX_SECONDS: f64 = 900.0;
@@ -17,7 +17,7 @@ pub struct Point {
     pub receive: Option<f64>,
     pub transmit: Option<f64>,
     #[serde(skip)]
-    pub gpus: Vec<crate::gpu::Gpu>,
+    pub gpus: Vec<crate::observability::gpu::Gpu>,
     pub break_before: bool,
 }
 
@@ -83,9 +83,9 @@ impl History {
 mod tests {
     use super::*;
     fn sample(uptime: f64) -> ResourceUsage {
-        let snapshot = crate::metrics::ResourceSnapshot {
+        let snapshot = crate::observability::metrics::ResourceSnapshot {
             uptime_seconds: Some(uptime),
-            memory: Some(crate::metrics::MemoryUsage {
+            memory: Some(crate::observability::metrics::MemoryUsage {
                 total_bytes: 100,
                 available_bytes: 50,
                 used_bytes: 50,

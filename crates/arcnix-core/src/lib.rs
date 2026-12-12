@@ -6,10 +6,10 @@ mod connection;
 mod desktop;
 mod files;
 mod maintenance;
-mod observability;
+pub mod observability;
 mod software;
 
-// Keep existing module paths available to the client and external callers.
+// Domains still exposed through the crate root.
 pub use automation::{
     administrator, ai, ai_agent, native_tasks, operations, remote_tasks, schedule_changes,
     scheduled_jobs, script_bundles, script_favorites, script_parameters, scripts, startup_services,
@@ -36,10 +36,6 @@ pub use maintenance::{
     record_recovery, recovery_drills, snapshot_files,
 };
 pub use model::*;
-pub use observability::{
-    disks, gpu, host_capabilities, metric_history, metrics, network, process_actions, processes,
-    resource_ports, system_logs,
-};
 pub use software::{
     caddy, caddy_config, compose_apps, container_app, docker, docker_daemon, docker_pull,
     docker_registry, fail2ban, firewall, installation_plan, installers, nginx, nginx_config,

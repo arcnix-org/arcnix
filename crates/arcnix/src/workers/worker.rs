@@ -10,12 +10,14 @@ use arcnix_core::file_capabilities::{
     FileTreeOperator, ReviewedDocument, ReviewedFileOperations, ReviewedPageOpener,
     SeekableFileReader, TextPage, TextPageReader, TrashAccess,
 };
-use arcnix_core::host_capabilities::{PortController, PortInventoryReader, SystemLogReader};
-use arcnix_core::metrics::{ResourceReader, ResourceReading};
+use arcnix_core::observability::host_capabilities::{
+    PortController, PortInventoryReader, SystemLogReader,
+};
+use arcnix_core::observability::metrics::{ResourceReader, ResourceReading};
+use arcnix_core::observability::system_logs::{LogCapabilities, LogQuery, LogSnapshot};
 use arcnix_core::packages::{self, SystemEnvironment};
 use arcnix_core::remote::{PendingConnection, RemoteSession};
 use arcnix_core::software_capabilities::PackageInventoryReader;
-use arcnix_core::system_logs::{LogCapabilities, LogQuery, LogSnapshot};
 use arcnix_core::{local, *};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,7 +232,7 @@ pub enum Action {
         cancel: Arc<AtomicBool>,
     },
     PortTerminate {
-        target: Box<arcnix_core::resource_ports::Target>,
+        target: Box<arcnix_core::observability::resource_ports::Target>,
         administrator: bool,
         sudo: zeroize::Zeroizing<String>,
         cancel: Arc<AtomicBool>,
@@ -415,7 +417,7 @@ pub enum Update {
     PackageEnvironment(Result<SystemEnvironment, String>),
     PackageList(Result<Vec<packages::Package>, String>),
     Metrics(Result<ResourceReading, String>),
-    Ports(Result<arcnix_core::resource_ports::Inventory, String>),
+    Ports(Result<arcnix_core::observability::resource_ports::Inventory, String>),
     PortTerminated(Result<(), String>),
     LogCapabilities(Result<LogCapabilities, String>),
     SystemLogs(Result<LogSnapshot, String>),
@@ -2413,7 +2415,7 @@ mod tests {
     fn port_termination_requests_finish_without_a_session_and_reject_expired_epochs() -> Result<()>
     {
         let (tx, rx) = start();
-        let target: arcnix_core::resource_ports::Target =
+        let target: arcnix_core::observability::resource_ports::Target =
             serde_json::from_value(serde_json::json!({
                 "boot_id":"12345678-1234-1234-1234-123456789abc", "namespace":123,
                 "listener":{"protocol":"tcp","family":4,"address":"127.0.0.1","port":45678,

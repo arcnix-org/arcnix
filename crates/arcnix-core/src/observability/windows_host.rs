@@ -4,10 +4,10 @@ use std::net::IpAddr;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
+use super::{disks, network, processes};
 use crate::host::powershell_json as json;
+use crate::observability::resource_ports::{ObservedPort, ObservedPorts};
 use crate::remote::RemoteSession;
-use crate::resource_ports::{ObservedPort, ObservedPorts};
-use crate::{disks, network, processes};
 
 pub(crate) const DISKS: &str = r#"
 $volumes = @(Get-Volume -ErrorAction SilentlyContinue)

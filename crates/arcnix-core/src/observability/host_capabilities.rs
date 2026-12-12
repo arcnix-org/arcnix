@@ -5,9 +5,10 @@ use anyhow::{Result, ensure};
 pub use native_services::NativeServicePlan;
 
 use super::{darwin_host, native_logs, native_services, windows_host};
+use super::{disks, network, processes, resource_ports, system_logs};
 use crate::host::{HostOs, UnsupportedHostCapability};
+use crate::operations;
 use crate::remote::RemoteSession;
-use crate::{disks, network, operations, processes, resource_ports, system_logs};
 
 fn unsupported<T>(os: HostOs, capability: &'static str) -> Result<T> {
     Err(UnsupportedHostCapability { os, capability }.into())

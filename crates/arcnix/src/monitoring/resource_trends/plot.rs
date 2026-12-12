@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use arcnix_core::metric_history::Point as Sample;
+use arcnix_core::observability::metric_history::Point as Sample;
 use glory::render::PathCommand;
 use kartis::{ChartConfig, Curve, Geometry, LineOptions, Margin, Point, Series, line};
 use serde::Serialize;
@@ -183,7 +183,7 @@ fn layout_series(
 
 #[cfg(test)]
 mod tests {
-    use arcnix_core::metric_history::MAX_POINTS;
+    use arcnix_core::observability::metric_history::MAX_POINTS;
 
     use super::*;
 

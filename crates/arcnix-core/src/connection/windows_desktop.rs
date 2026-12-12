@@ -14,7 +14,7 @@ use crate::local_desktop::join;
 use crate::permissions::Metadata;
 use crate::remote::FileLocation;
 use crate::text_files::{Document, LIMIT, TextSnapshot, Version};
-use crate::{FileEntry, metrics};
+use crate::{FileEntry, observability::metrics};
 
 fn wide(path: &OsStr) -> Vec<u16> {
     path.encode_wide().chain(Some(0)).collect()

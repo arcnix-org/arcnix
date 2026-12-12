@@ -1,4 +1,4 @@
-use arcnix_core::disks::{Disk, Filesystem, Partition, SharedPool, Snapshot, Space};
+use arcnix_core::observability::disks::{Disk, Filesystem, Partition, SharedPool, Snapshot, Space};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use glory::style::{Color, Length, Style};

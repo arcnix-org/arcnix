@@ -1,7 +1,9 @@
 //! Service queries and reviewed native changes on the workspace SSH worker.
 use anyhow::Result;
 use arcnix_core::host::HostOs;
-use arcnix_core::host_capabilities::{NativeServiceController, NativeServicePlan, ServiceReader};
+use arcnix_core::observability::host_capabilities::{
+    NativeServiceController, NativeServicePlan, ServiceReader,
+};
 use arcnix_core::operations::{Service, ServiceAction};
 use arcnix_core::remote::RemoteSession;
 
@@ -53,7 +55,7 @@ pub fn handle(remote: &RemoteSession, action: Action, mut send: impl FnMut(Event
 #[cfg(test)]
 mod tests {
     use arcnix_core::ServerProfile;
-    use arcnix_core::host_capabilities::ServiceChangePlanner;
+    use arcnix_core::observability::host_capabilities::ServiceChangePlanner;
     use arcnix_core::remote::PendingConnection;
 
     use super::*;

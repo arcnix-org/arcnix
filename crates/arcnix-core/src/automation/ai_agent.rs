@@ -13,11 +13,11 @@ use serde_json::Value;
 
 use crate::ai::{self, Connection, Message, Role};
 use crate::host::HostOs;
-use crate::host_capabilities::{
+use crate::observability::host_capabilities::{
     DiskInventoryReader, ProcessInventoryReader, ServiceReader, SystemLogReader,
 };
+use crate::observability::system_logs::{JournalPeriod, LogQuery, LogSource};
 use crate::remote::RemoteSession;
-use crate::system_logs::{JournalPeriod, LogQuery, LogSource};
 
 /// Tool calls allowed for one question.
 pub const MAX_CALLS: usize = 8;
