@@ -418,6 +418,18 @@ Each sample sums the working sets of WebView2 descendants and the whole host tre
 
 For each build and phase, `peak_spread` reports minimum, median, maximum and unscaled median absolute deviation (`mad`) in bytes. Compare the sampled peaks with `in_phase_peaks`, restricted to reads that started and finished within the timed window. A null value means no complete sample. Check `in_phase_samples` and `max_gap_ms` before interpreting differences. The largest gap includes the window edges and the midpoints of complete reads. The sampler waits 10 ms between reads, so counting processes increases the interval and short spikes can be missed.
 
+#### Repeated opens in one process
+
+```powershell
+python tools/editor_metrics.py --binary .\A\arcnix.exe --runs 1 --cycles 10 --idle-ms 1500
+```
+
+`--cycles` counts all opens including the first (minimum two). It enables lifetime snapshots on each host. `--runs` still selects the number of fresh hosts per build. The default idle wait is 1000 ms. `first` and `reopen` continue to describe opens one and two. Without `--cycles` the existing two-open benchmark runs without the extra idle waits.
+
+`initial_idle` is measured on the transfer page before opening the editor. Each `cycles` entry records the full opening measurement, a `ready` snapshot after typing, a `closed` snapshot when the editor window disappears and an `idle` snapshot after returning to the transfer page and waiting. Each snapshot includes current working sets in bytes for the host, WebView2 descendants and whole process tree, WebView2 PIDs, and counts of live browser pages and editor pages. `editor_page_closed` checks the particular page opened this cycle. The script waits for it to close before continuing.
+
+`released` is ready minus idle. A negative number indicates growth. `from_initial_idle` and `from_first_close` subtract the pre-open and first post-close idle snapshots respectively from the current idle snapshot. Compare the latter across cycles to separate first-use costs from continuing growth. Shared process caches and delayed reclamation can keep memory resident after a page closes. Working sets and page counts alone cannot establish a leak.
+
 ## File tasks and properties
 
 The gear settings of the Files window save the default view, icon size (24–96 px), sorting, and displayed columns. "Show hidden files" is a global switch, and Ctrl+H toggles the same setting. When hidden items are shown, their icons use 60% opacity. The toolbar view button, the "…" menu, column headers, and Ctrl+scroll modify the current folder. The folder's configuration is used when entering the directory again, opening it in another tab, or after a restart; items without separate settings continue to inherit the defaults. "Use default view" clears the current folder's override. The name column is always shown, and the size, type, modified time, and permissions columns are optional. Local directories are saved by path, and remote directories by server and path. The server split-pane preference in legacy configurations serves as a compatibility fallback for the default columns.
