@@ -407,25 +407,35 @@ pub fn refresh_many(
     events: async_channel::Sender<Event>,
 ) {
     std::thread::spawn(move || {
-        let count = concurrency.clamp(1, 8).min(targets.len());
-        let targets = Mutex::new(targets.into_iter());
-        std::thread::scope(|scope| {
-            for _ in 0..count {
-                let task = &task;
-                let targets = &targets;
-                let events = &events;
-                scope.spawn(move || {
-                    loop {
-                        let Some(request) = targets.lock().unwrap().next() else {
-                            break;
-                        };
-                        refresh_one(task, request, events);
-                    }
-                });
-            }
+        for_each_target(targets.into_iter(), concurrency, |request| {
+            refresh_one(&task, request, &events);
         });
     });
 }
+
+/// Take the next target as soon as a worker is available. Never hold the
+/// iterator lock during a network operation or a UI event.
+fn for_each_target<T: Send>(
+    targets: impl ExactSizeIterator<Item = T> + Send,
+    concurrency: usize,
+    work: impl Fn(T) + Sync,
+) {
+    let count = concurrency.clamp(1, 8).min(targets.len());
+    let queue = Mutex::new(targets);
+    std::thread::scope(|scope| {
+        for _ in 0..count {
+            scope.spawn(|| {
+                loop {
+                    let Some(target) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    work(target);
+                }
+            });
+        }
+    });
+}
+
 fn refresh_one(task: &str, request: Refresh, events: &async_channel::Sender<Event>) {
     let Refresh {
         id,
@@ -597,19 +607,16 @@ struct Prepared {
     root: bool,
     sudo_available: bool,
 }
-struct SubmitState {
-    slots: usize,
-    next: usize,
-}
+// Only the dispatcher acquires permits, in reviewed target order.
 struct SubmitGate {
-    slots: Mutex<SubmitState>,
+    slots: Mutex<usize>,
     ready: Condvar,
 }
 struct Permit<'a>(&'a SubmitGate);
 impl SubmitGate {
-    fn acquire(&self, ticket: usize, stop: &AtomicBool) -> Option<Permit<'_>> {
+    fn acquire(&self, stop: &AtomicBool) -> Option<Permit<'_>> {
         let mut slots = self.slots.lock().ok()?;
-        while (slots.slots == 0 || slots.next != ticket) && !stop.load(Ordering::Acquire) {
+        while *slots == 0 && !stop.load(Ordering::Acquire) {
             slots = self
                 .ready
                 .wait_timeout(slots, Duration::from_millis(100))
@@ -619,9 +626,7 @@ impl SubmitGate {
         if stop.load(Ordering::Acquire) {
             None
         } else {
-            slots.slots -= 1;
-            slots.next += 1;
-            self.ready.notify_all();
+            *slots -= 1;
             Some(Permit(self))
         }
     }
@@ -629,8 +634,8 @@ impl SubmitGate {
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if let Ok(mut slots) = self.0.slots.lock() {
-            slots.slots += 1;
-            self.0.ready.notify_all();
+            *slots += 1;
+            self.0.ready.notify_one();
         }
     }
 }
@@ -1144,13 +1149,11 @@ fn execute(
     task: &str,
     events: &async_channel::Sender<Event>,
     stop: &AtomicBool,
-    gate: &SubmitGate,
+    permit: Permit<'_>,
     stop_on_failure: bool,
-    ticket: usize,
 ) -> bool {
     let id = &prepared.target.profile.id;
-    let mut permit = gate.acquire(ticket, stop);
-    if permit.is_none() {
+    if stop.load(Ordering::Acquire) {
         report(
             events,
             task,
@@ -1162,6 +1165,8 @@ fn execute(
         );
         return false;
     }
+    // Keep the slot on submission errors until the stop flag is published.
+    let mut permit = Some(permit);
     let result = (|| -> Result<bool> {
         let execution = execution(&prepared, task)?;
         prepared
@@ -1238,6 +1243,100 @@ fn execute(
         }
     }
 }
+/// A slow preflight cannot block a free worker. Associate each target with
+/// its own result slot before dispatch so completion order never changes
+/// which server is submitted first.
+fn prepare_batch<T: Send, P: Send>(
+    targets: Vec<T>,
+    concurrency: usize,
+    prepare_one: impl Fn(T) -> Option<P> + Sync,
+) -> Vec<P> {
+    let mut results: Vec<_> = (0..targets.len()).map(|_| None).collect();
+    for_each_target(
+        targets.into_iter().zip(&mut results),
+        concurrency,
+        |(target, slot)| {
+            *slot = prepare_one(target);
+        },
+    );
+    results.into_iter().flatten().collect()
+}
+
+fn preflight(
+    target: Target,
+    template: &Template,
+    task: &str,
+    events: &async_channel::Sender<Event>,
+    stop: &AtomicBool,
+) -> Option<Prepared> {
+    let id = target.profile.id.clone();
+    if stop.load(Ordering::Acquire) {
+        report(
+            events,
+            task,
+            &id,
+            Status::Cancelled,
+            None,
+            String::new(),
+            None,
+        );
+        return None;
+    }
+    match prepare(target, template, task).and_then(|p| {
+        let _ = execution(&p, task)?;
+        let text = preview(&p)?;
+        Ok((p, text))
+    }) {
+        Ok((p, text)) => {
+            if let Plan::Configuration(_, _, diff) = &p.plan {
+                let _ = events.send_blocking(Event::ConfigurationPreview {
+                    task: task.into(),
+                    id: id.clone(),
+                    diff: diff.clone(),
+                });
+            }
+            let _ = events.send_blocking(Event::Directory {
+                task: task.into(),
+                id: id.clone(),
+                directory: p.directory.clone(),
+            });
+            report(
+                events,
+                task,
+                &id,
+                Status::Ready,
+                Some(text),
+                String::new(),
+                None,
+            );
+            Some(p)
+        }
+        Err(e) => {
+            if let Some(failure) = e
+                .chain()
+                .find_map(|c| c.downcast_ref::<ConfigurationFailure>())
+                && !failure.0.is_empty()
+            {
+                let _ = events.send_blocking(Event::ConfigurationFailure {
+                    task: task.into(),
+                    id: id.clone(),
+                    detail: failure.0.clone(),
+                });
+            }
+            report(
+                events,
+                task,
+                &id,
+                Status::Failed,
+                None,
+                format!("Preflight failed: {e:#}\n"),
+                None,
+            );
+            None
+        }
+    }
+}
+
 pub fn start(
     task: String,
     template: Template,
@@ -1250,135 +1349,88 @@ pub fn start(
     let stopping = stop.clone();
     std::thread::spawn(move || {
         let stop_on_failure = template.configuration.is_some();
-        let mut prepared = Vec::new();
-        let mut targets = targets.into_iter();
-        loop {
-            let chunk: Vec<_> = targets.by_ref().take(concurrency.clamp(1, 8)).collect();
-            if chunk.is_empty() {
-                break;
-            }
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .into_iter()
-                    .map(|target| {
-                        let task = &task;
-                        let template = &template;
-                        let events = &events;
-                        let stop = &stopping;
-                        scope.spawn(move || {
-                            let id = target.profile.id.clone();
-                            if stop.load(Ordering::Acquire) {
-                                report(
-                                    events,
-                                    task,
-                                    &id,
-                                    Status::Cancelled,
-                                    None,
-                                    String::new(),
-                                    None,
-                                );
-                                return None;
-                            }
-                            match prepare(target, template, task).and_then(|p| {
-                                let _ = execution(&p, task)?;
-                                let text = preview(&p)?;
-                                Ok((p, text))
-                            }) {
-                                Ok((p, text)) => {
-                                    if let Plan::Configuration(_, _, diff) = &p.plan {
-                                        let _ = events.send_blocking(Event::ConfigurationPreview {
-                                            task: task.into(),
-                                            id: id.clone(),
-                                            diff: diff.clone(),
-                                        });
-                                    }
-                                    let _ = events.send_blocking(Event::Directory {
-                                        task: task.into(),
-                                        id: id.clone(),
-                                        directory: p.directory.clone(),
-                                    });
-                                    report(
-                                        events,
-                                        task,
-                                        &id,
-                                        Status::Ready,
-                                        Some(text),
-                                        String::new(),
-                                        None,
-                                    );
-                                    Some(p)
-                                }
-                                Err(e) => {
-                                    if let Some(failure) = e
-                                        .chain()
-                                        .find_map(|c| c.downcast_ref::<ConfigurationFailure>())
-                                        && !failure.0.is_empty()
-                                    {
-                                        let _ = events.send_blocking(Event::ConfigurationFailure {
-                                            task: task.into(),
-                                            id: id.clone(),
-                                            detail: failure.0.clone(),
-                                        });
-                                    }
-                                    report(
-                                        events,
-                                        task,
-                                        &id,
-                                        Status::Failed,
-                                        None,
-                                        format!("Preflight failed: {e:#}\n"),
-                                        None,
-                                    );
-                                    None
-                                }
-                            }
-                        })
-                    })
-                    .collect();
-                for handle in handles {
-                    if let Ok(Some(p)) = handle.join() {
-                        prepared.push(p);
-                    }
-                }
-            });
-        }
+        let prepared = prepare_batch(targets, concurrency, |target| {
+            preflight(target, &template, &task, &events, &stopping)
+        });
         let _ = events.send_blocking(Event::Prepared(task.clone()));
         // Unconfirmed plans expire after ten minutes; the connection and credentials drop.
         let run =
             !prepared.is_empty() && rx.recv_timeout(Duration::from_secs(600)).unwrap_or(false);
-        if run {
-            let gate = SubmitGate {
-                slots: Mutex::new(SubmitState {
-                    slots: concurrency.clamp(1, 8),
-                    next: 0,
-                }),
-                ready: Condvar::new(),
-            };
-            std::thread::scope(|scope| {
-                for (ticket, p) in prepared.into_iter().enumerate() {
-                    let events = &events;
-                    let task = &task;
-                    let stop = &stopping;
-                    let gate = &gate;
-                    scope.spawn(move || {
-                        execute(p, task, events, stop, gate, stop_on_failure, ticket);
-                    });
-                }
-            });
-        } else {
+        let gate = run.then(|| SubmitGate {
+            slots: Mutex::new(concurrency.clamp(1, 8)),
+            ready: Condvar::new(),
+        });
+        std::thread::scope(|scope| {
             for p in prepared {
-                report(
-                    &events,
-                    &task,
-                    &p.target.profile.id,
-                    Status::Cancelled,
-                    None,
-                    String::new(),
-                    None,
-                );
+                let Some(permit) = gate.as_ref().and_then(|gate| gate.acquire(&stopping)) else {
+                    report(
+                        &events,
+                        &task,
+                        &p.target.profile.id,
+                        Status::Cancelled,
+                        None,
+                        String::new(),
+                        None,
+                    );
+                    continue;
+                };
+                let events = &events;
+                let task = &task;
+                let stop = &stopping;
+                scope.spawn(move || {
+                    execute(p, task, events, stop, permit, stop_on_failure);
+                });
             }
-        }
+        });
         let _ = events.send_blocking(Event::Complete(task));
     });
     Controller { decision, stop }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_preflight_does_not_block_reuse_or_reorder_successes() {
+        let (completed, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let threads = Mutex::new(std::collections::HashSet::new());
+        let prepared = prepare_batch(vec![0, 1, 2, 3], 2, |target| {
+            threads.lock().unwrap().insert(std::thread::current().id());
+            match target {
+                // The first target cannot finish until another worker has
+                // moved beyond the initial pair.
+                0 => wait
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap(),
+                1 => return None,
+                2 => completed.send(()).unwrap(),
+                _ => {}
+            }
+            Some(target)
+        });
+        assert_eq!(prepared, [0, 2, 3]);
+        assert_eq!(threads.into_inner().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stopped_dispatcher_does_not_admit_another_target_when_a_slot_returns() {
+        let gate = SubmitGate {
+            slots: Mutex::new(1),
+            ready: Condvar::new(),
+        };
+        let stop = AtomicBool::new(false);
+        let permit = gate.acquire(&stop).unwrap();
+        assert_eq!(*gate.slots.lock().unwrap(), 0);
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| gate.acquire(&stop).is_some());
+            stop.store(true, Ordering::Release);
+            drop(permit);
+            assert!(!next.join().unwrap());
+        });
+        assert_eq!(*gate.slots.lock().unwrap(), 1);
+    }
 }
