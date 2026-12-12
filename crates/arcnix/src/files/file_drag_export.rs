@@ -222,12 +222,16 @@ impl IDataObject_Impl for DragData_Impl {
         if !self.external.get() {
             return Err(DV_E_FORMATETC.into());
         }
-        let mut stage = self.stage.borrow_mut();
-        if stage.directory.is_none() {
+        if self.stage.borrow().directory.is_none() {
+            let stage = self.stage.borrow();
             if stage.start.try_send(()).is_err() {
                 return Err(E_FAIL.into());
             }
-            match stage.result.recv_blocking() {
+            let result = stage.result.clone();
+            drop(stage);
+            let result = result.recv_blocking();
+            let mut stage = self.stage.borrow_mut();
+            match result {
                 Ok(Ok(directory)) => stage.directory = Some(directory),
                 Ok(Err(error)) => {
                     stage.error = Some(format!("无法下载拖出的文件：{error:#}"));
@@ -236,6 +240,7 @@ impl IDataObject_Impl for DragData_Impl {
                 Err(_) => return Err(E_FAIL.into()),
             }
         }
+        let stage = self.stage.borrow();
         let directory = stage.directory.as_ref().expect("staged drag files");
         let words = self
             .names
