@@ -90,7 +90,7 @@ impl Session {
                 let exists = location.is_some();
                 let path = location.map_or_else(|| join(&self.home, "Desktop"), |loc| loc.path);
                 let mut entries = if exists {
-                    target.list_entries(&path)?.1
+                    target.list_entries(&path)?.entries
                 } else {
                     Vec::new()
                 };
@@ -115,38 +115,43 @@ impl Session {
 
     pub fn dispatch(&mut self, action: Action) -> std::ops::ControlFlow<Update, Action> {
         let target = &self.target;
-        let file_result = |r| message(r).map_err(FileFailure::ordinary);
+        let file_result = |r: anyhow::Result<_>| r.map_err(|error| FileFailure::from_error(&error));
         std::ops::ControlFlow::Break(match action {
             Action::AttachCodePage {
                 path,
                 snapshot,
                 sudo,
-            } => Update::CodeFile(message((|| {
-                ensure!(sudo.is_none(), "Local editing uses the current account");
-                let (snapshot, stamp) = self.target.sample_page_tail(
-                    TextPage {
-                        path: &path,
-                        snapshot,
-                        reviewed_handle: None,
-                    },
-                    None,
-                )?;
-                Ok(serde_json::json!({ "snapshot":snapshot, "stamp":stamp }))
-            })())),
-            Action::CodeFile(request) => {
-                Update::CodeFile(message(request.execute(&mut self.target, || Ok(()))))
-            }
+            } => Update::CodeFile(
+                (|| -> anyhow::Result<_> {
+                    ensure!(sudo.is_none(), "Local editing uses the current account");
+                    let (snapshot, stamp) = self.target.sample_page_tail(
+                        TextPage {
+                            path: &path,
+                            snapshot,
+                            reviewed_handle: None,
+                        },
+                        None,
+                    )?;
+                    Ok(serde_json::json!({ "snapshot":snapshot, "stamp":stamp }))
+                })()
+                .map_err(|error| FileFailure::from_error(&error)),
+            ),
+            Action::CodeFile(request) => Update::CodeFile(
+                request
+                    .execute(&mut self.target, || Ok(()))
+                    .map_err(|error| FileFailure::from_error(&error)),
+            ),
             Action::MetricsSample(gpu) => Update::Metrics(message(target.sample_monitor(gpu))),
             Action::Keepalive => Update::Alive,
             Action::Remote(path) => match target.list_entries(&path) {
-                Ok((path, entries)) => Update::Remote(path, entries, 0),
+                Ok(listing) => Update::Remote(listing),
                 Err(error) => Update::BrowseError {
                     remote: true,
                     message: format!("{error:#}"),
                 },
             },
             Action::Children { remote: true, path } => Update::Children {
-                result: message(target.list_entries(&path).map(|(_, v)| v)),
+                result: message(target.list_entries(&path)),
                 parent: path,
                 remote: true,
             },

@@ -76,6 +76,7 @@ async function search(query, root) {
   let remaining = query.maxResults ?? 10000;
   let limitHit = false;
   let skipped = 0;
+  let unsupported = 0;
   const seen = new Set();
   for (const folder of query.folderQueries) {
     const base = folder.folder.path;
@@ -94,7 +95,9 @@ async function search(query, root) {
       const dir = stack.pop();
       let entries;
       try {
-        entries = await request('list', dir.path);
+        const listing = await request('list', dir.path);
+        entries = listing.entries;
+        unsupported += listing.skipped;
       } catch {
         skipped++;
         continue;
@@ -210,7 +213,7 @@ async function search(query, root) {
       }
     }
   }
-  self.postMessage({ kind: 'done', limitHit, skipped });
+  self.postMessage({ kind: 'done', limitHit, skipped, unsupported });
 }
 
 self.onmessage = ({ data }) => {

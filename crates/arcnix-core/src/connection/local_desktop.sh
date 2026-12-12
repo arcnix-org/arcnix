@@ -3,6 +3,22 @@ set -eu
 export LC_ALL=C
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 fail() { printf '%s\n' "$*" >&2; exit 1; }
+# File failure statuses are decoded by Target::run_command.
+conflict() { printf '%s\n' "$*" >&2; exit 42; }
+check_path() {
+    [ -e "$1" ] || [ -L "$1" ] || {
+        # Only an existing, unsearchable ancestor implies permission denial.
+        parent=${1%/*}
+        while [ -n "$parent" ] && [ ! -e "$parent" ]; do
+            case "$parent" in
+                /*) parent=${parent%/*} ;;
+                *) break ;;
+            esac
+        done
+        if [ -d "${parent:-/}" ] && [ ! -x "${parent:-/}" ]; then exit 41; fi
+        exit 40
+    }
+}
 op=$1; shift
 os=$(uname -s)
 meta() {
@@ -40,14 +56,16 @@ properties)
     else stat -c '%s %Y %a %u %g
 %U
 %G' "$1"; fi;;
-stat) info=$(meta "$1"); printf '%s %s' "$(kind "$1")" "$info";;
+stat) check_path "$1"; info=$(meta "$1"); printf '%s %s' "$(kind "$1")" "$info";;
 alias) realpath "$1";;
 read)
+    check_path "$1"
+    [ -r "$1" ] || exit 41
     [ -f "$1" ] && [ ! -L "$1" ] || fail 'Choose a regular text file'
     info=$(meta "$1")
     printf '%s\0' "$info"
     head -c 1048577 "$1"
-    [ "$info" = "$(meta "$1")" ] || fail 'File changed while reading';;
+    [ "$info" = "$(meta "$1")" ] || conflict 'File changed while reading';;
 create)
     if [ -e "$1" ] || [ -L "$1" ]; then printf 'exists'
     elif [ "$2" = dir ]; then mkdir "$1"
@@ -71,7 +89,7 @@ write)
     else
         [ -f "$path" ] && [ ! -L "$path" ] && [ -w "$path" ] || fail 'Choose a writable regular file'
         info=$(meta "$path")
-        [ "$info" = "$signature" ] || fail 'File changed since opening'
+        [ "$info" = "$signature" ] || conflict 'File changed since opening'
         # Copy the original metadata (including ACLs) before replacing the contents.
         # The digest is checked again immediately before publishing the replacement.
         set -- $info
@@ -80,8 +98,8 @@ write)
         cat > "$tmp"
         if [ "$os" = Darwin ]; then hash=$(shasum -a 256 < "$path")
         else hash=$(sha256sum < "$path"); fi
-        [ "${hash%% *}" = "$expected" ] || fail 'File contents changed since opening'
-        [ ! -L "$path" ] && [ "$info" = "$(meta "$path")" ] || fail 'File changed since opening'
+        [ "${hash%% *}" = "$expected" ] || conflict 'File contents changed since opening'
+        [ ! -L "$path" ] && [ "$info" = "$(meta "$path")" ] || conflict 'File changed since opening'
         if [ "$os" = Darwin ]; then mv -fh "$tmp" "$path"
         else mv -fT "$tmp" "$path"; fi
     fi;;

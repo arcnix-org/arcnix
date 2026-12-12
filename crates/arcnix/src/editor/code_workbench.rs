@@ -181,20 +181,20 @@ impl FileRequest {
                 )
             }
             Self::List { path } => {
-                let (_, entries) = files.list_entries(&path)?;
-                Ok(Value::Array(
-                    entries
-                        .into_iter()
-                        .filter(|e| !e.is_symlink)
-                        .map(|e| {
-                            json!([
-                                e.name,
-                                if e.is_dir { 2 } else { 1 },
-                                page_snapshot(!e.is_dir, e.size, e.modified)
-                            ])
-                        })
-                        .collect(),
-                ))
+                let listing = files.list_entries(&path)?;
+                let entries = listing
+                    .entries
+                    .into_iter()
+                    .filter(|e| !e.is_symlink)
+                    .map(|e| {
+                        json!([
+                            e.name,
+                            if e.is_dir { 2 } else { 1 },
+                            page_snapshot(!e.is_dir, e.size, e.modified)
+                        ])
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!({"entries": entries, "skipped": listing.skipped_unsupported}))
             }
             Self::Image { path } => {
                 let image = files.image(&path)?;
@@ -205,30 +205,30 @@ impl FileRequest {
                 )))
             }
             Self::SearchDirectory { path, max_bytes } => {
-                let (canonical, entries) = files.list_entries(&path)?;
-                anyhow::ensure!(canonical == path, "Search directory changed");
-                Ok(Value::Array(
-                    entries
-                        .into_iter()
-                        .filter(|entry| {
-                            !entry.is_symlink
-                                && (entry.is_dir
-                                    || (max_bytes
-                                        .is_none_or(|limit| entry.size > 0 && entry.size <= limit)
-                                        && entry
-                                            .permissions
-                                            .is_none_or(|mode| mode & 0o170000 == 0o100000)))
-                        })
-                        .map(|entry| {
-                            let snapshot = arcnix_core::text_files::TextSnapshot {
-                                size: entry.size,
-                                modified: entry.modified,
-                            };
-                            let paged = entry.size > arcnix_core::text_files::LIMIT as u64;
-                            json!([entry.name, entry.is_dir, snapshot, paged])
-                        })
-                        .collect(),
-                ))
+                let listing = files.list_entries(&path)?;
+                anyhow::ensure!(listing.path == path, "Search directory changed");
+                let entries = listing
+                    .entries
+                    .into_iter()
+                    .filter(|entry| {
+                        !entry.is_symlink
+                            && (entry.is_dir
+                                || (max_bytes
+                                    .is_none_or(|limit| entry.size > 0 && entry.size <= limit)
+                                    && entry
+                                        .permissions
+                                        .is_none_or(|mode| mode & 0o170000 == 0o100000)))
+                    })
+                    .map(|entry| {
+                        let snapshot = arcnix_core::text_files::TextSnapshot {
+                            size: entry.size,
+                            modified: entry.modified,
+                        };
+                        let paged = entry.size > arcnix_core::text_files::LIMIT as u64;
+                        json!([entry.name, entry.is_dir, snapshot, paged])
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!({"entries": entries, "skipped": listing.skipped_unsupported}))
             }
             Self::Read { path } => {
                 let d = files.read_document(&path, &check)?;
@@ -458,13 +458,13 @@ pub(crate) fn document_reply(
                 );
                 return;
             }
-            Err(message)
+            Err(worker::FileFailure::new(error.kind, message))
         }
     };
     reply(s, serial, value);
 }
 
-pub(crate) fn reply(s: &mut State, serial: u64, result: Result<Value, String>) {
+pub(crate) fn reply(s: &mut State, serial: u64, result: Result<Value, worker::FileFailure>) {
     let id = match s.code.pending.remove(&serial) {
         Some(
             Pending::File(id)
@@ -477,7 +477,7 @@ pub(crate) fn reply(s: &mut State, serial: u64, result: Result<Value, String>) {
     if let Some(id) = id {
         s.code.replies.push(match result {
             Ok(value) => json!({"id":id,"value":value}),
-            Err(error) => json!({"id":id,"error":error}),
+            Err(error) => json!({"id":id,"error":error.message,"kind":error.kind}),
         });
     }
 }
@@ -624,11 +624,21 @@ mod file_tests {
         let dir = tempfile::tempdir()?;
         let mut target = Target::Native;
         let mut run = |request: FileRequest| request.execute(&mut target, || Ok(()));
-        let root = dir.path().to_str().unwrap().to_owned();
+        let root = dir.path().canonicalize()?.to_str().unwrap().to_owned();
         let path = format!("{root}/note.txt");
         run(FileRequest::Create { path: path.clone() })?;
         std::fs::write(&path, b"hello")?;
-        assert_eq!(run(FileRequest::List { path: root })?[0][0], "note.txt");
+        for request in [
+            FileRequest::List { path: root.clone() },
+            FileRequest::SearchDirectory {
+                path: root,
+                max_bytes: None,
+            },
+        ] {
+            let listing = run(request)?;
+            assert_eq!(listing["entries"][0][0], "note.txt");
+            assert_eq!(listing["skipped"], 0);
+        }
         assert_eq!(run(FileRequest::Stat { path: path.clone() })?["size"], 5);
         assert_eq!(run(FileRequest::Read { path })?["content"], "hello");
         Ok(())

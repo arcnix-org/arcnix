@@ -44,8 +44,8 @@ export function createRequests(post, failure, { ipcLimit, textLimit, zh }, timeo
   }
 
   function reply(replies) {
-    for (const { id, value, error } of replies)
-      finish(id, value, error == null ? null : failure(error));
+    for (const { id, value, error, kind } of replies)
+      finish(id, value, error == null ? null : failure(error, kind));
   }
 
   function close() {

@@ -1118,14 +1118,24 @@ pub(crate) fn mutation_failed(ui: &Ui, serial: u64, message: &str) -> bool {
     }
     true
 }
+pub(crate) fn skipped_notice(listing: &arcnix_core::remote::DirectoryListing) -> Option<String> {
+    let skipped = listing.skipped_unsupported;
+    (skipped > 0).then(|| {
+        format!(
+            "已跳过 {skipped} 个非 UTF-8 或名称含反斜杠的项目，目录：{}",
+            listing.path
+        )
+    })
+}
+
 pub(crate) fn accept_children(
     ui: &Ui,
     remote: bool,
     parent: String,
     serial: u64,
-    result: std::result::Result<Vec<FileEntry>, String>,
+    result: std::result::Result<arcnix_core::remote::DirectoryListing, String>,
 ) {
-    let error = ui.state.revise(|s| {
+    let notice = ui.state.revise(|s| {
         let root = path(s, remote).to_owned();
         let pane = s.file_browser.pane_mut(remote);
         if pane.root != root || pane.pending.get(&parent) != Some(&serial) {
@@ -1133,18 +1143,19 @@ pub(crate) fn accept_children(
         }
         pane.pending.remove(&parent);
         match result {
-            Ok(entries) => {
-                pane.children.insert(parent, entries);
-                None
+            Ok(listing) => {
+                let notice = skipped_notice(&listing);
+                pane.children.insert(parent, listing.entries);
+                notice
             }
             Err(error) => {
                 pane.expanded.remove(&parent);
-                Some(error)
+                Some(format!("读取目录失败：{error}"))
             }
         }
     });
-    if let Some(error) = error {
-        ui.error(format!("读取目录失败：{error}"));
+    if let Some(notice) = notice {
+        ui.error(notice);
     }
 }
 fn gesture(ui: &Ui, remote: bool, value: String) {

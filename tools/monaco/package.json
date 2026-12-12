@@ -3,7 +3,7 @@
   "type": "module",
   "scripts": {
     "build": "node build-workbench.js",
-    "test": "node --test requests.test.js"
+    "test": "node --test requests.test.js search-worker.test.js"
   },
   "devDependencies": {
     "@codingame/monaco-vscode-api": "39.0.5",

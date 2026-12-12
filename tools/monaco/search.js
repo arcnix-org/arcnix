@@ -129,6 +129,12 @@ export class RemoteSearch {
                     },
                   ]
                 : [];
+              if (data.unsupported) messages.push({
+                type: 2,
+                text: this.zh
+                  ? '已跳过 ' + data.unsupported + ' 个名称不受支持的项目。'
+                  : 'Skipped ' + data.unsupported + ' entries with unsupported names.',
+              });
               resolve({ results, limitHit: data.limitHit, messages });
               break;
             }

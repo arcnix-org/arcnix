@@ -138,7 +138,13 @@ impl Target {
     }
 
     pub fn require_write(&self) -> Result<()> {
-        ensure!(!self.read_only(), "This local desktop is read-only");
+        ensure!(
+            !self.read_only(),
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "This local desktop is read-only"
+            )
+        );
         Ok(())
     }
     pub fn scope(&self) -> String {
@@ -279,6 +285,21 @@ impl Target {
                 output.len() as u64 <= LIMIT,
                 "Directory exceeds the desktop listing limit"
             );
+            match (operation, status.code()) {
+                ("stat" | "read", Some(40)) => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+                }
+                ("stat" | "read", Some(41)) => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+                }
+                ("read" | "write", Some(42)) => {
+                    return Err(crate::file_capabilities::VersionConflict(
+                        "File changed since opening. Reload before saving",
+                    )
+                    .into());
+                }
+                _ => {}
+            }
             ensure!(
                 status.success(),
                 "Local desktop {} failed: {}",
@@ -683,6 +704,13 @@ mod tests {
             let directory = root.to_str().context("Missing test path")?;
             let name = "test 'desk' λ.md";
             let path = join(directory, name);
+            use crate::file_capabilities::FileErrorKind;
+            for missing in [&path, &join(directory, "absent/parent/missing.md")] {
+                for error in [target.metadata(missing).err(), target.read(missing).err()] {
+                    let error = error.context("missing file resolved")?;
+                    assert_eq!(FileErrorKind::classify(&error), FileErrorKind::NotFound);
+                }
+            }
             assert!(target.try_create(directory, name, false)?);
             assert!(!target.try_create(directory, name, false)?);
             assert_eq!(target.list(directory)?.1[0].name, name);
@@ -691,7 +719,11 @@ mod tests {
             let bytes = doc.encode("second\n")?;
             target.write(&path, Some(&doc.version), &bytes)?;
             assert_eq!(std::fs::read(&path)?, bytes);
-            assert!(target.write(&path, Some(&doc.version), b"stale").is_err());
+            let stale = target
+                .write(&path, Some(&doc.version), b"stale")
+                .err()
+                .context("stale save succeeded")?;
+            assert_eq!(FileErrorKind::classify(&stale), FileErrorKind::Conflict);
             assert!(target.write(&path, None, b"conflict").is_err());
             let copy = join(directory, "saved as.md");
             target.write(&copy, None, b"copy")?;

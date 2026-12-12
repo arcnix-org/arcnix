@@ -37,3 +37,13 @@ test('send failure, host error, close, timeout and late reply settle once', asyn
   rpc.close();
   await assert.rejects(last, /closed/);
 });
+
+test('file classifications survive localized and misleading messages', async () => {
+  const rpc = createRequests(() => {}, (message, kind) => Object.assign(new Error(message), { kind }), limits);
+  const missing = rpc.request('stat', '/missing');
+  const unrelated = rpc.request('stat', '/other');
+  rpc.reply([{ id: 1, error: '文件不存在', kind: 'notFound' },
+             { id: 2, error: 'helper not found: SFTP(2)', kind: 'unknown' }]);
+  await assert.rejects(missing, { kind: 'notFound', message: '文件不存在' });
+  await assert.rejects(unrelated, { kind: 'unknown' });
+});

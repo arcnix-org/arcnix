@@ -1255,13 +1255,12 @@ impl Ui {
                 });
                 events.remember_directory(Some(path), None);
             }
-            Update::Remote(path, entries, skipped) => {
+            Update::Remote(listing) => {
                 if !accepts_listing(state.with(|s| s.remote_request), response.serial) {
                     return;
                 }
-                if skipped > 0 {
-                    events.error(format!("已跳过 {skipped} 个非 UTF-8 或名称含反斜杠的项目，目录：{path}"));
-                }
+                if let Some(notice) = file_browser::skipped_notice(&listing) { events.error(notice); }
+                let arcnix_core::remote::DirectoryListing { path, entries, .. } = listing;
                 state.revise(|s| {
                     file_browser::remote_listed(s, &path);
                     s.remote_path = path.clone();
@@ -1271,13 +1270,22 @@ impl Ui {
                 });
                 events.remember_directory(None, Some(path));
             },
-            Update::Children{remote:true,result,..} if state.with(|s|s.images.directory_request == Some(response.serial)) =>
-                state.revise(|s|image_viewer::listed(s,result.unwrap_or_default())),
-            Update::Children{remote:true,result,..} if desktop_file_picker::awaiting_directory(events, response.serial) =>
-                desktop_file_picker::listed(events,result),
-            Update::Children{remote:true,parent,result} if files_tabs::awaiting_refresh(events, response.serial) =>
-                files_tabs::refreshed(events, response.serial, &parent, result),
-            Update::Children{remote,parent,result}=>file_browser::accept_children(events,remote,parent,response.serial,result),
+            Update::Children{remote,parent,result} => {
+                let entries = |listing| {
+                    if let Some(notice) = file_browser::skipped_notice(&listing) { events.error(notice); }
+                    listing.entries
+                };
+                if remote && state.with(|s|s.images.directory_request == Some(response.serial)) {
+                    let files = result.map(entries).unwrap_or_default();
+                    state.revise(|s|image_viewer::listed(s,files));
+                } else if remote && desktop_file_picker::awaiting_directory(events, response.serial) {
+                    desktop_file_picker::listed(events,result.map(entries));
+                } else if remote && files_tabs::awaiting_refresh(events, response.serial) {
+                    files_tabs::refreshed(events, response.serial, &parent, result.map(entries));
+                } else {
+                    file_browser::accept_children(events,remote,parent,response.serial,result);
+                }
+            },
             Update::BrowseError{remote,message}=>{let latest=state.with(|s|if remote{s.remote_request}else{s.local_request});if accepts_listing(latest,response.serial){if remote{state.revise(file_browser::remote_browse_failed);}events.error(format!("读取目录失败：{message}"));}},
             #[cfg(any(windows, target_os = "linux"))]
             Update::BrowserProxy(result)=>web_browser::proxy_event(events,response.serial,result),
