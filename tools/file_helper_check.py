@@ -168,11 +168,39 @@ def main():
         expect(not (root / 'evil').exists() and not (root.parent / 'x').exists(), 'escaped write')
         check_publish_without_renameat2(root)
         check_permissions(root)
+        check_file_errors(root)
     print('file helper checks passed')
 
 
 def mode(path):
     return oct(path.lstat().st_mode & 0o7777)
+
+
+def check_file_errors(root):
+    helper = {'__name__': 'arcnix_helper'}
+    exec(compile(HELPER.read_text(encoding='utf-8'), str(HELPER), 'exec'), helper)
+    classify = helper['failure_kind']
+    expect(classify(ValueError('not found: SFTP(2)')) == 'unknown', 'classified message text')
+    denied = ValueError('wrapped')
+    denied.__cause__ = PermissionError(13, '拒绝访问')
+    expect(classify(denied) == 'permissionDenied', 'lost wrapped permission error')
+    path = root / 'editor.txt'
+
+    def fails(kind, fn, *args):
+        try:
+            fn(*args)
+        except (OSError, ValueError) as error:
+            expect(classify(error) == kind, f'{kind}: {error}')
+        else:
+            raise AssertionError(f'expected {kind}')
+
+    fails('unknown', helper['load_request'], str(path), '', os.geteuid())
+    fails('notFound', helper['read_text'], str(path))
+    path.write_bytes(b'initial')
+    version = helper['read_text'](str(path))['version']
+    path.write_bytes(b'changed')
+    fails('conflict', helper['save'], str(path), version, b'new data')
+    expect(path.read_bytes() == b'changed', 'stale editor save replaced the file')
 
 
 def check_permissions(root):

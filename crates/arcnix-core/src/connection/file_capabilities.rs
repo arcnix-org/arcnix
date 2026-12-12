@@ -11,7 +11,7 @@ pub use mutations::*;
 pub use streams::*;
 
 /// Stable failure categories for file clients, independent of display text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FileErrorKind {
     NotFound,
