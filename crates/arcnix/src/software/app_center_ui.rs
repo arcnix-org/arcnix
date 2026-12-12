@@ -114,9 +114,7 @@ fn matches_search(s: &State, app: App) -> bool {
 }
 /// Searched applications in `category`, or in every category.
 fn in_category(s: &State, category: Option<Category>) -> Vec<App> {
-    catalog::DISCOVERABLE
-        .iter()
-        .filter_map(|id| catalog::get(id))
+    catalog::discoverable()
         .filter(|a| category.is_none_or(|c| a.category == c) && matches_search(s, *a))
         .collect()
 }
@@ -124,21 +122,11 @@ fn apps(s: &State) -> Vec<App> {
     in_category(s, s.software.app_center.category)
 }
 fn installed(s: &State, app: App) -> bool {
-    s.software.app_center.inventory.as_ref().is_some_and(|i| {
-        i.native
-            .iter()
-            .any(|p| app.matches_package(i.manager, &p.name))
-            || app.id == "docker" && i.docker_cli
-            || i.snap
-                .iter()
-                .any(|p| app.snap.is_some_and(|v| v.name == p.name))
-            || i.projects
-                .iter()
-                .any(|p| app.compose.is_some() && app.compose == p.definition.kind())
-            || i.containers
-                .iter()
-                .any(|c| catalog::for_container(c).is_some_and(|a| a.id == app.id))
-    })
+    s.software
+        .app_center
+        .inventory
+        .as_ref()
+        .is_some_and(|i| i.installed(app))
 }
 fn badge(app: App) -> impl Widget {
     text()
@@ -245,33 +233,12 @@ fn installations(s: &State, app: App) -> Vec<Item> {
     let Some(inv) = &s.software.app_center.inventory else {
         return vec![];
     };
-    let source = Source::Native(inv.manager);
-    inv.native
-        .iter()
-        .filter(|p| app.matches_package(inv.manager, &p.name))
-        .cloned()
-        .map(|p| Item::Package(source, p))
-        .chain(
-            inv.snap
-                .iter()
-                .filter(|p| app.snap.is_some_and(|snap| snap.name == p.name))
-                .cloned()
-                .map(|p| Item::Package(Source::Snap, p)),
-        )
-        .chain(
-            inv.projects
-                .iter()
-                .filter(|p| app.compose.is_some() && app.compose == p.definition.kind())
-                .cloned()
-                .map(Item::Project),
-        )
-        .chain(
-            inv.containers
-                .iter()
-                .filter(|c| catalog::for_container(c).is_some_and(|a| a.id == app.id))
-                .cloned()
-                .map(Item::Container),
-        )
+    inv.installations(app)
+        .map(|item| match item {
+            catalog::Installation::Package(source, p) => Item::Package(source, p.clone()),
+            catalog::Installation::Project(p) => Item::Project(p.clone()),
+            catalog::Installation::Container(c) => Item::Container(c.clone()),
+        })
         .collect()
 }
 
