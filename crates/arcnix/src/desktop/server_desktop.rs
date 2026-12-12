@@ -901,7 +901,7 @@ impl Ui {
             self.state.revise(|s| s.code = Default::default());
         }
         if page == WorkspacePage::PgAdmin {
-            self.state.revise(pgadmin_ui::reset);
+            self.state.revise(|s| s.pgadmin.reset());
         }
         if page == WorkspacePage::Fail2ban {
             self.state.revise(fail2ban_ui::reset);

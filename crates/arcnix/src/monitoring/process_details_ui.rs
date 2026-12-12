@@ -34,13 +34,10 @@ pub(crate) fn dismiss(s: &mut State) {
     }
 }
 
-/// The connection changed: close the dialog and stop what it was doing.
-pub(crate) fn reset(s: &mut State) {
-    view(s).cancel.store(true, Ordering::Release);
-    *view_mut(s) = View::default();
-    if open(s) {
-        s.dialog = None;
-        s.dialog_error.clear();
+impl View {
+    /// Stop the old dialog's worker before its desktop state is discarded.
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
     }
 }
 
@@ -100,7 +97,7 @@ pub(crate) fn show(ui: &Ui, pid: u32, program: String) {
         {
             return false;
         }
-        view(s).cancel.store(true, Ordering::Release);
+        view(s).cancel();
         *view_mut(s) = View {
             identity: new_id(),
             pid,
@@ -506,4 +503,26 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
             ),
         )
     })
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    #[test]
+    fn connection_reset_cancels_the_old_process_view_only() {
+        let mut s = State::new(AppConfig::default(), String::new(), String::new());
+        let other = ServerSession::new(String::new());
+        let parked = other.server_apps.processes.details.cancel.clone();
+        s.parked.insert(Some("other".into()), other);
+        s.dialog = Some(Dialog::ProcessDetails);
+        s.dialog_error = "old".into();
+        let running = view(&s).cancel.clone();
+        s.reset_connection_apps();
+        assert!(running.load(Ordering::Acquire));
+        assert!(!view(&s).cancel.load(Ordering::Acquire));
+        assert!(!parked.load(Ordering::Acquire));
+        assert!(s.dialog.is_none());
+        assert!(s.dialog_error.is_empty());
+    }
 }

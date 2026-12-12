@@ -78,9 +78,15 @@ pub(crate) struct FirewallState {
     confirmation: Option<Confirmation>,
 }
 
+impl FirewallState {
+    pub(crate) fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        *self = Self::default();
+    }
+}
+
 pub(crate) fn reset(s: &mut State) {
-    s.firewall.cancel.store(true, Ordering::Release);
-    s.firewall = Default::default();
+    s.firewall.reset();
     if s.dialog == Some(Dialog::FirewallChange) {
         s.dialog = None;
         s.dialog_error.clear();

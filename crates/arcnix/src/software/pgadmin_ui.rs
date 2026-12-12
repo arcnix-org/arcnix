@@ -141,6 +141,11 @@ impl PgAdmin {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.stop();
+        *self = Self::default();
+    }
+
     fn stop(&self) {
         match &self.stage {
             Stage::Starting { stop: flag, .. } | Stage::Running { stop: flag, .. } => {
@@ -228,11 +233,6 @@ pub(crate) enum Reply {
     Ready(String),
     Unreachable(Diagnosis),
     Ended(std::result::Result<(), String>),
-}
-
-pub(crate) fn reset(s: &mut State) {
-    s.pgadmin.stop();
-    s.pgadmin = PgAdmin::default();
 }
 
 impl Ui {
@@ -634,7 +634,7 @@ mod tests {
         let first = state.pgadmin_component.begin().unwrap();
         state.pgadmin_component.event(InstallEvent::Progress(43));
         state.swap_session(&mut other);
-        reset(&mut state);
+        state.reset_connection_apps();
         assert!(!first.load(Ordering::Acquire));
         state.pgadmin_component.refresh(false);
         assert!(matches!(
@@ -653,6 +653,30 @@ mod tests {
         assert!(matches!(state.pgadmin.stage, Stage::Connect));
         assert!(matches!(state.pgadmin_component, ComponentState::Ready));
         assert!(state.pgadmin_component.begin().is_none());
+    }
+
+    #[test]
+    fn connection_reset_stops_both_starting_and_running_instances() {
+        let mut session = ServerSession::new(String::new());
+        for running in [false, true] {
+            let stop = Arc::new(AtomicBool::new(false));
+            session.pgadmin.stage = if running {
+                Stage::Running {
+                    serial: 8,
+                    stop: stop.clone(),
+                    url: "local".into(),
+                }
+            } else {
+                Stage::Starting {
+                    serial: 8,
+                    stop: stop.clone(),
+                }
+            };
+            session.pgadmin.reset();
+            assert!(stop.load(Ordering::Acquire));
+            assert!(!session.pgadmin.awaits(8));
+            assert!(session.pgadmin.url().is_none());
+        }
     }
 
     #[test]

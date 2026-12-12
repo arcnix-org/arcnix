@@ -47,12 +47,10 @@ pub(crate) fn dismiss(s: &mut State) {
     s.ports.password.clear();
 }
 
-pub(crate) fn reset(s: &mut State) {
-    s.ports.cancel.store(true, Ordering::Release);
-    s.ports = Default::default();
-    if s.dialog == Some(Dialog::TerminatePortProcess) {
-        s.dialog = None;
-        s.dialog_error.clear();
+impl PortState {
+    pub(crate) fn reset(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        *self = Self::default();
     }
 }
 
