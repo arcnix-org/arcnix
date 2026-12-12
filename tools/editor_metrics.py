@@ -11,6 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 INTERVAL_MS = 10
+PHASES = ("first", "reopen")
+SAMPLED = {"sampled_peak_bytes": 0, "webview_peak_bytes": 2, "tree_peak_bytes": 3}
+PEAKS = (*SAMPLED, "process_peak_bytes")
 SOURCE = b"arcnix_probe = 1\n"
 
 
@@ -41,35 +44,54 @@ def working_set(pid):
     return read
 
 
+def phase_metrics(samples, started, ended):
+    """Preserve boundary-inclusive peaks and expose fully in-phase samples separately."""
+    rows = [row for _, _, row in samples]
+    interior = [(begin, end, row) for begin, end, row in samples[1:-1] if started <= begin <= end <= ended]
+    midpoints = [started, *((begin + end) // 2 for begin, end, _ in interior), ended]
+    gap = max(right - left for left, right in zip(midpoints, midpoints[1:]))
+    return {
+        "ready_ms": round((ended - started) / 1_000_000, 3),
+        "baseline_bytes": rows[0][0],
+        **{key: max(row[column] for row in rows) for key, column in SAMPLED.items()},
+        "webview_count": max(row[4] for row in rows),
+        "inaccessible_samples": sum(row[5] > 0 for row in rows),
+        "process_peak_bytes": rows[-1][1],
+        "samples": len(rows),
+        "in_phase_samples": len(interior),
+        "max_gap_ms": round(gap / 1_000_000, 3),
+        "in_phase_peaks": {
+            key: max((row[column] for _, _, row in interior), default=None)
+            for key, column in SAMPLED.items()
+        },
+    }
+
+
 def measure(read, open_editor):
     stop = threading.Event()
-    samples = [read()]
+
+    def capture():
+        before = time.perf_counter_ns()
+        row = read()
+        return before, time.perf_counter_ns(), row
+
+    samples = [capture()]
 
     def sample():
         while not stop.wait(INTERVAL_MS / 1000):
-            samples.append(read())
+            samples.append(capture())
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         monitor = pool.submit(sample)
         try:
             started = time.perf_counter_ns()
             editor = open_editor()
-            elapsed = time.perf_counter_ns() - started
+            ended = time.perf_counter_ns()
         finally:
             stop.set()
         monitor.result()
-    samples.append(read())
-    return editor, {
-        "ready_ms": round(elapsed / 1_000_000, 3),
-        "baseline_bytes": samples[0][0],
-        "sampled_peak_bytes": max(row[0] for row in samples),
-        "webview_peak_bytes": max(row[2] for row in samples),
-        "tree_peak_bytes": max(row[3] for row in samples),
-        "webview_count": max(row[4] for row in samples),
-        "inaccessible_samples": sum(row[5] > 0 for row in samples),
-        "process_peak_bytes": samples[-1][1],
-        "samples": len(samples),
-    }
+    samples.append(capture())
+    return editor, phase_metrics(samples, started, ended)
 
 
 def open_file(app, row):
@@ -108,7 +130,7 @@ def run(out, binary):
             app.connect()
             result = {"pid": app.process.pid, "webview": app.browser.version}
             read = working_set(app.process.pid)
-            for phase in ("first", "reopen"):
+            for phase in PHASES:
                 app.workspace("Transfer files")
                 row = app.file(probe.name)
                 row.wait_for()
@@ -128,20 +150,51 @@ def artifact(path):
     return {"path": str(path), "bytes": path.stat().st_size, "sha256": digest}
 
 
-def medians(runs):
-    return {phase: {key: statistics.median(row[phase][key] for row in runs)
-                    for key in ("ready_ms", "baseline_bytes", "sampled_peak_bytes", "process_peak_bytes",
-                                "webview_peak_bytes", "tree_peak_bytes")}
-            for phase in ("first", "reopen")}
+def spread(values):
+    center = statistics.median(values)
+    return {"min": min(values), "max": max(values), "median": center,
+            "mad": statistics.median(abs(value - center) for value in values)}
+
+
+def summarize(result):
+    runs = result["runs"]
+    result["medians"] = {}
+    result["peak_spread"] = {}
+    for phase in PHASES:
+        rows = [run[phase] for run in runs]
+        result["medians"][phase] = {
+            key: statistics.median(row[key] for row in rows)
+            for key in ("ready_ms", "baseline_bytes", *PEAKS)
+        }
+        result["peak_spread"][phase] = {
+            key: spread([row[key] for row in rows]) for key in PEAKS
+        }
+
+
+def benchmark(builds, rounds, out):
+    order = []
+    for index in range(rounds):
+        sequence = list(builds)
+        if index % 2:
+            sequence.reverse()
+        order.append("".join(sequence))
+        for position, label in enumerate(sequence, 1):
+            path, result = builds[label]
+            sample = run(out / f"round-{index + 1}-{label}", path)
+            sample.update(round=index + 1, position=position, build=label)
+            result.setdefault("runs", []).append(sample)
+    for _, result in builds.values():
+        summarize(result)
+    return order
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="Arcnix executable (default: workspace debug build)")
     parser.add_argument("--package", type=Path, help="Optional final installer or portable archive to measure")
-    parser.add_argument("--compare-binary", type=Path, help="Alternate each run with this second build")
+    parser.add_argument("--compare-binary", type=Path, help="Alternate which build starts each round")
     parser.add_argument("--compare-package", type=Path, help="Package for the second build")
-    parser.add_argument("--runs", type=int, default=3, help="Fresh desktop sessions, each with two opens")
+    parser.add_argument("--runs", type=int, default=3, help="Rounds per build (use an even number for balanced order)")
     parser.add_argument("--output", type=Path, help="New JSON report path (default: inside the run directory)")
     args = parser.parse_args()
     if args.compare_package and not args.compare_binary:
@@ -165,25 +218,20 @@ def main():
         "scope": "Working sets of the host, its WebView2 descendants and the whole tree. Shared pages may count multiple times. Process peak is cumulative for the host.",
         "timing": "Remote file double-click through visible inserted text. Reopen uses the same host.",
     }
-    builds = [(binary, report)]
+    builds = {"A": (binary, report)}
     if args.compare_binary:
         other = args.compare_binary.resolve()
         report["comparison"] = {
             "binary": artifact(other),
             "package": artifact(args.compare_package) if args.compare_package else None,
         }
-        builds.append((other, report["comparison"]))
-    for index in range(args.runs):
-        for number, (path, result) in enumerate(builds, start=1):
-            sample = run(out / f"run-{index + 1}-build-{number}", path)
-            result.setdefault("runs", []).append(sample)
-    for _, result in builds:
-        result["medians"] = medians(result["runs"])
+        builds["B"] = (other, report["comparison"])
+    report["order"] = benchmark(builds, args.runs, out)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
-    print(json.dumps({"report": str(output.resolve()), "medians": [r["medians"] for _, r in builds]}))
+    print(json.dumps({"report": str(output.resolve()), "medians": [r["medians"] for _, r in builds.values()]}))
 
 
 if __name__ == "__main__":

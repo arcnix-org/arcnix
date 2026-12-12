@@ -405,14 +405,18 @@ Windows 综合与专项脚本均自行启动独立 SSH fixture、配置和 WebVi
 
 ```powershell
 python -m pip install --target artifacts/python psutil==7.2.2
-python tools/editor_metrics.py --binary .\dist\arcnix.exe --package .\dist\setup.exe --runs 3
+python tools/editor_metrics.py --binary .\A\arcnix.exe --package .\A\setup.exe --compare-binary .\B\arcnix.exe --compare-package .\B\setup.exe --runs 6
 ```
 
 请使用实际的程序和安装包路径。省略 `--binary` 时，脚本通过 Cargo 元数据查找工作区调试程序。省略 `--package` 时，安装包数据为 null。脚本读取文件的实际字节数和 SHA-256，只启动应用本身。
 
 每轮新建桌面进程、WebView2 用户目录和回环 SFTP 服务。从双击远端 Python 文件开始计时，直到 Monaco 显示实际输入的标记。丢弃编辑并关闭编辑器后，在同一进程重新打开该文件。系统缓存保持原状。每轮数据和中位数保存在 `artifacts/editor-metrics`，也可用 `--output` 指定新的 JSON 文件。
 
-主进程字段保持原含义。每次采样分别汇总该进程下 WebView2 子进程及整棵进程树的当前工作集，再取各自峰值。共享页可能重复计数。未观测到 WebView2 或存在访问错误时本轮无效。追加 --compare-binary 与 --compare-package 指定第二组文件，每轮依次运行两个构建。 `sampled_peak_bytes` 在打开期间采集主进程工作集，每次采样后等待 10 毫秒，可能漏掉短暂尖峰。`process_peak_bytes` 是该阶段结束时 [Windows 记录的工作集峰值](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters)，包含进程启动以来的所有阶段。
+双版本对比时，`--runs 6` 执行六轮，共启动十二个隔离进程。A 对应 `--binary`，B 对应 `--compare-binary`。每轮按 A → B、B → A 交替运行，奇数轮时 A 多一次先运行的机会。省略两个对比参数可单独测量一个版本。`order` 记录原始顺序，`runs` 与 `comparison.runs` 分别保存两版逐轮结果，每条记录包含轮次 `round`、轮内位置 `position` 和版本标记 `build`。
+
+每次采样分别汇总 WebView2 子进程和整棵进程树的工作集。共享页可能重复计数。未观测到 WebView2 或存在访问错误时本轮无效。主进程 `sampled_peak_bytes`、WebView2 的 `webview_peak_bytes` 和进程树 `tree_peak_bytes` 都包含开始前和结束后的边界读数。`process_peak_bytes` 是 [Windows 记录的主进程工作集峰值](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters)，包含进程启动以来的所有阶段。
+
+`peak_spread` 按版本和阶段报告峰值的最小值、中位数、最大值和未经缩放的绝对中位差（`mad`），单位为字节。`in_phase_peaks` 只统计完全落入计时区间的采样，缺少完整采样时为 null。比较峰值时还需检查阶段内采样次数 `in_phase_samples` 和最大间隔 `max_gap_ms`。后者按阶段起止点和各次完整采样的时间中点计算。每次读数后等待 10 毫秒，实际间隔还包含遍历进程的耗时，可能漏掉短暂尖峰。
 
 ## 文件任务与属性
 

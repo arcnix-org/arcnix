@@ -38,10 +38,9 @@ class EditorMetricsTests(unittest.TestCase):
             during_open.clear()
             return "editor"
 
-        with patch.object(metrics.time, "perf_counter_ns", side_effect=[10, 12_345_010]):
-            editor, result = metrics.measure(read, launch)
+        editor, result = metrics.measure(read, launch)
         self.assertEqual(editor, "editor")
-        self.assertEqual(result["ready_ms"], 12.345)
+        self.assertGreater(result["ready_ms"], 0)
         self.assertEqual(result["baseline_bytes"], 100)
         self.assertEqual(result["sampled_peak_bytes"], 600)
         self.assertEqual(result["process_peak_bytes"], 1000)
@@ -49,6 +48,28 @@ class EditorMetricsTests(unittest.TestCase):
         self.assertEqual(result["tree_peak_bytes"], 900)
         self.assertEqual(result["webview_count"], 3)
         self.assertGreaterEqual(result["samples"], 3)
+
+    def test_boundary_and_straddling_samples_are_not_counted_as_in_phase(self):
+        def sample(begin, end, value):
+            return begin * 1_000_000, end * 1_000_000, (value, 500, value * 2, value * 3, 2, 0)
+
+        samples = [sample(0, 3, 300), sample(8, 12, 400), sample(15, 17, 80),
+                   sample(27, 29, 100), sample(29, 32, 200), sample(33, 35, 250)]
+        result = metrics.phase_metrics(samples, 10_000_000, 30_000_000)
+        self.assertEqual(result["ready_ms"], 20)
+        self.assertEqual(result["tree_peak_bytes"], 1200)
+        self.assertEqual(result["in_phase_peaks"], dict(sampled_peak_bytes=100, webview_peak_bytes=200,
+                                                       tree_peak_bytes=300))
+        self.assertEqual(result["in_phase_samples"], 2)
+        self.assertEqual(result["max_gap_ms"], 12)
+        brief = metrics.phase_metrics(samples[:2], 5_000_000, 7_000_000)
+        self.assertEqual(brief["in_phase_samples"], 0)
+        self.assertEqual(brief["max_gap_ms"], 2)
+        self.assertTrue(all(value is None for value in brief["in_phase_peaks"].values()))
+
+    def test_peak_dispersion_is_median_absolute_deviation(self):
+        self.assertEqual(metrics.spread([10, 10, 14, 500]), dict(min=10, median=12, max=500, mad=2))
+        self.assertEqual(metrics.spread([17]), dict(min=17, median=17, max=17, mad=0))
 
     def test_failed_open_propagates_without_a_partial_measurement(self):
         with self.assertRaisesRegex(RuntimeError, "missing editor"):
@@ -77,7 +98,8 @@ class EditorMetricsTests(unittest.TestCase):
             self.assertEqual(run.call_count, 3)
             self.assertEqual(len({call.args[0] for call in run.call_args_list}), 3)
             report = json.loads(output.read_bytes())
-            self.assertEqual(report["runs"], runs)
+            self.assertEqual(report["order"], ["A"] * 3)
+            self.assertEqual([row["position"] for row in report["runs"]], [1] * 3)
             self.assertEqual(report["medians"]["first"]["ready_ms"], 70)
             self.assertEqual(report["medians"]["reopen"]["ready_ms"], 20)
             self.assertEqual(report["binary"]["bytes"], 6)
@@ -92,18 +114,40 @@ class EditorMetricsTests(unittest.TestCase):
             second.write_bytes(b"bb")
             output = root / "results.json"
             argv = ["editor_metrics.py", "--binary", str(first), "--compare-binary", str(second),
-                    "--runs", "2", "--output", str(output)]
+                    "--runs", "6", "--output", str(output)]
+            def sample(index):
+                phase = dict(ready_ms=index, baseline_bytes=50, sampled_peak_bytes=100,
+                             process_peak_bytes=110, webview_peak_bytes=800, tree_peak_bytes=index * 10)
+                return dict(first=phase, reopen=phase)
+
             with (patch.object(sys, "platform", "win32"), patch.object(sys, "argv", argv),
                   patch.dict(sys.modules, desktop_fixture=Mock(ROOT=root)),
                   patch.object(metrics.platform, "platform", return_value="offline"),
-                  patch.object(metrics, "medians", return_value={}),
-                  patch.object(metrics, "run", side_effect=[1, 2, 3, 4]) as run, patch("builtins.print")):
+                  patch.object(metrics, "run", side_effect=[sample(i) for i in range(1, 13)]) as run,
+                  patch("builtins.print")):
                 metrics.main()
-            self.assertEqual([call.args[1] for call in run.call_args_list], [first, second] * 2)
-            self.assertEqual(len({call.args[0] for call in run.call_args_list}), 4)
+            self.assertEqual([call.args[1] for call in run.call_args_list], [first, second, second, first] * 3)
+            self.assertEqual(len({call.args[0] for call in run.call_args_list}), 12)
             report = json.loads(output.read_bytes())
-            self.assertEqual(report["runs"], [1, 3])
-            self.assertEqual(report["comparison"]["runs"], [2, 4])
+            self.assertEqual([list(order) for order in report["order"]], [["A", "B"], ["B", "A"]] * 3)
+            for build, result, expected in [("A", report, [1, 4, 5, 8, 9, 12]),
+                                            ("B", report["comparison"], [2, 3, 6, 7, 10, 11])]:
+                rows = result["runs"]
+                self.assertEqual([row["first"]["ready_ms"] for row in rows], expected)
+                self.assertEqual([row["round"] for row in rows], list(range(1, 7)))
+                self.assertEqual([row["build"] for row in rows], [build] * 6)
+                for row in rows:
+                    self.assertEqual(report["order"][row["round"] - 1][row["position"] - 1], build)
+                self.assertEqual(result["peak_spread"]["reopen"]["tree_peak_bytes"],
+                                 metrics.spread([i * 10 for i in expected]))
+
+    def test_unpaired_final_round_preserves_every_run(self):
+        builds = {"A": ("a", {}), "B": ("b", {})}
+        with (patch.object(metrics, "run", side_effect=lambda *_: {}),
+              patch.object(metrics, "summarize")):
+            order = metrics.benchmark(builds, 3, Path("unused"))
+            self.assertEqual([pair[0] for pair in order], ["A", "B", "A"])
+        self.assertEqual([len(result["runs"]) for _, result in builds.values()], [3, 3])
 
     def test_only_owned_webviews_contribute_and_missing_children_are_reported(self):
         api = Mock(NoSuchProcess=ProcessLookupError, AccessDenied=PermissionError)
