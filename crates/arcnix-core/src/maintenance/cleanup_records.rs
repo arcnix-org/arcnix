@@ -38,13 +38,7 @@ pub fn execution(
             return crate::audit_storage::execution(request, is_root, sudo_available, password);
         }
     };
-    let source = format!(
-        "{}\n{}\n{}",
-        include_str!("../automation/configuration_records.py"),
-        include_str!("../automation/record_maintenance.py"),
-        include_str!("cleanup_records.py")
-    )
-    .replace("\r\n", "\n");
+    let source = crate::maintenance::programs::Program::Reports.source();
     let bootstrap = format!(
         "import base64,sys,zlib\nns={{'__name__':'arcnix_cleanup_records'}}\nexec(compile(zlib.decompress(base64.b64decode({})),'<arcnix-cleanup-records>','exec'),ns)\ntry:ns['cleanup_records_main'](sys.argv[1],sys.argv[2])\nexcept BaseException as error:\n print('Cannot read cleanup reports: '+str(error),file=sys.stderr);sys.exit(2)",
         remote_tasks::quote(&storage::compressed(source.as_bytes())?)
