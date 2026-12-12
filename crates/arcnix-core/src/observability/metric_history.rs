@@ -45,7 +45,8 @@ impl History {
         let reboot = matches!((uptime,self.uptime),(Some(now),Some(before)) if now<=before);
         let point = Point {
             gpus: usage
-                .and_then(|u| u.snapshot.gpus.clone())
+                .and_then(|u| u.snapshot.gpus.cards())
+                .map(<[_]>::to_vec)
                 .unwrap_or_default(),
             at,
             cpu: usage
