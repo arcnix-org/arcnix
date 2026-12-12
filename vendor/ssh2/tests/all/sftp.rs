@@ -60,6 +60,24 @@ fn ops() {
 }
 
 #[test]
+fn directory_eof_is_distinct_from_a_read_error() {
+    let td = TempDir::new().unwrap();
+    let sess = ::authed_session();
+    let sftp = sess.sftp().unwrap();
+    let mut empty = sftp.opendir(td.path()).unwrap();
+    while let Some((name, _)) = empty.readdir_bytes().unwrap() {
+        assert!(name == b"." || name == b"..");
+    }
+
+    File::create(td.path().join("item")).unwrap();
+    let mut dir = sftp.opendir(td.path()).unwrap();
+    assert!(dir.readdir().unwrap().is_some());
+    dir.close().unwrap();
+    assert!(dir.readdir_bytes().is_err());
+    assert!(dir.readdir().is_err());
+}
+
+#[test]
 fn not_found() {
     let td = TempDir::new().unwrap();
 

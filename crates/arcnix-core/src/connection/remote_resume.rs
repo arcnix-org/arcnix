@@ -479,8 +479,11 @@ impl RemoteSession {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let Ok((name, stat)) = directory.readdir_bytes() else {
-                break;
+            let (name, stat) = match directory.readdir_bytes() {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                // Discard any candidates from a failed scan.
+                Err(_) => return,
             };
             if let Ok(name) = String::from_utf8(name)
                 && stat.is_file()
