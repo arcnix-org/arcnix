@@ -687,11 +687,11 @@ mod tests {
             rows.push(line.to_owned());
             Ok(())
         };
-        for byte in "curl - caf\u{e9}\r\nlast".as_bytes() {
+        for byte in "curl - \u{6587}\u{6863}\r\nlast".as_bytes() {
             lines.push(&[*byte], &mut save)?;
         }
         lines.finish(&mut save)?;
-        assert_eq!(rows, ["curl - caf\u{e9}", "last"]);
+        assert_eq!(rows, ["curl - \u{6587}\u{6863}", "last"]);
         assert!(lines.push(&vec![b'x'; 65537], &mut |_| Ok(())).is_err());
         Ok(())
     }
