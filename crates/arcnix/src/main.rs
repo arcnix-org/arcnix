@@ -2746,7 +2746,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
     let store = Rc::new(if let Some(path) = config_path {
         ConfigStore::at(path)
     } else {
-        ConfigStore::migrate_default_location()?
+        ConfigStore::default_location()?
     });
     crash_report::set_config_path(store.path());
     if let Some(path) = &health_marker {

@@ -52,18 +52,6 @@ impl ConfigStore {
         Ok(root.join("configs").join(format!("{digest:x}")))
     }
 
-    /// Called only for normal startup; explicit --config paths stay portable.
-    pub fn migrate_default_location() -> Result<Self> {
-        let store = Self::default_location()?;
-        super::paths::migrate_config(
-            store
-                .path
-                .parent()
-                .context("Missing configuration directory")?,
-        )?;
-        Ok(store)
-    }
-
     /// Local application data follows the configuration for portable installs.
     pub fn local_data_root(&self) -> Result<PathBuf> {
         if self.path != Self::default_location()?.path {
@@ -97,23 +85,10 @@ impl ConfigStore {
                 .context("Configuration directory is unavailable")?
                 .to_owned()
         };
-        let path = parent
+        Ok(parent
             .join("self-demo-server")
             .join(scope)
-            .join("desktop.json");
-        let legacy = self
-            .path
-            .with_file_name("local-desktops")
-            .join(scope)
-            .join("desktop.json");
-        if legacy.is_file() && !path.try_exists()? {
-            let _lock = crate::sync::lock_local_desktop(&path)?;
-            if !path.try_exists()? {
-                let prefs = crate::sync::read_local_desktop(&legacy)?;
-                replace_document(&path, &serde_json::to_vec(&prefs)?)?;
-            }
-        }
-        Ok(path)
+            .join("desktop.json"))
     }
 
     pub fn at(path: PathBuf) -> Self {
@@ -753,7 +728,7 @@ mod tests {
         }
     }
     #[test]
-    fn demo_state_is_isolated_and_imported_only_once() {
+    fn demo_path_does_not_import_previous_desktops() {
         let dir = TestDir::new();
         let store = dir.store();
         let parent = store.path().parent().unwrap();
@@ -766,16 +741,12 @@ mod tests {
         assert!(store.demo_preferences("../desktop").is_err());
         let legacy = parent.join("local-desktops/local-linux/desktop.json");
         fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-        fs::write(
-            &legacy,
-            serde_json::to_vec(&crate::server_apps::DesktopPreferences::default()).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(store.demo_preferences("local-linux").unwrap(), path);
-        assert!(crate::sync::read_local_desktop(&path).is_ok());
-        assert!(path.is_file());
-        fs::write(legacy, b"invalid legacy config").unwrap();
-        assert_eq!(store.demo_preferences("local-linux").unwrap(), path);
+        for bytes in [b"{}".as_slice(), b"invalid legacy config"] {
+            fs::write(&legacy, bytes).unwrap();
+            assert_eq!(store.demo_preferences("local-linux").unwrap(), path);
+            assert!(!parent.join("self-demo-server").exists());
+            assert_eq!(fs::read(&legacy).unwrap(), bytes);
+        }
         assert!(!parent.join("desktop").exists());
     }
 
