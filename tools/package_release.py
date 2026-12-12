@@ -9,16 +9,10 @@ import tarfile
 import tempfile
 import zipfile
 from libmpv_runtime import stage as stage_libmpv
+from release_targets import BY_TRIPLE
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = {
-    "aarch64-apple-darwin": "macos-arm64",
-    "x86_64-apple-darwin": "macos-amd64",
-    "x86_64-pc-windows-msvc": "windows-amd64",
-    "aarch64-unknown-linux-gnu": "linux-arm64",
-    "x86_64-unknown-linux-gnu": "linux-amd64",
-}
 
 
 def macos_bundle(binary, directory, version):
@@ -83,7 +77,7 @@ def macos_disk_image(staging, archive):
         image.replace(archive)
 
 
-def windows_installer(staging, output, stem, version):
+def windows_installer(staging, output, installer, version):
     compiler = shutil.which("ISCC.exe")
     if not compiler:
         raise SystemExit("Windows packaging requires Inno Setup (ISCC.exe on PATH).")
@@ -94,13 +88,14 @@ def windows_installer(staging, output, stem, version):
         f"/DAppVersion={version}",
         f"/DFileVersion={file_version}",
         f"/O{output}",
-        f"/F{stem}-setup",
+        f"/F{Path(installer).stem}",
         str(ROOT / "packaging/windows/arcnix.iss"),
     ], check=True)
 
 
 def package(binary, target, tag, output, version):
-    platform = TARGETS[target]
+    row = BY_TRIPLE[target]
+    platform = row.platform
     stem = f"arcnix-{tag}-{platform}"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="arcnix-package-") as temporary:
@@ -125,9 +120,9 @@ def package(binary, target, tag, output, version):
                         ignore=shutil.ignore_patterns("workbench.gz"))
         shutil.copy2(vendor / "README.md", staging / "LICENSES/README.md")
         if target.endswith("-apple-darwin"):
-            archive = output / f"{stem}.dmg"
+            archive = output / row.filename(tag, "disk-image")
             macos_disk_image(staging, archive)
-        elif platform == "windows-amd64":
+        elif "installer" in row.kinds:
             stage_libmpv(staging)
             # All Windows distributions use the identical self-contained executable.
             # ZIP supports a PE prefix, so the normal updater can replace one file.
@@ -135,14 +130,14 @@ def package(binary, target, tag, output, version):
                 for member in ("libmpv-2.dll", "LICENSES/libmpv/LICENSE.LGPL", "LICENSES/libmpv/SOURCE.txt"):
                     payload.write(staging / member, member)
             (staging / "libmpv-2.dll").unlink()
-            windows_installer(staging, output, stem, version)
-            archive = output / f"{stem}.zip"
+            windows_installer(staging, output, row.filename(tag, "installer"), version)
+            archive = output / row.filename(tag, "portable")
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as stream:
                 for path in sorted(staging.rglob("*")):
                     if path.is_file():
                         stream.write(path, path.relative_to(directory).as_posix())
         else:
-            archive = output / f"{stem}.tar.gz"
+            archive = output / row.filename(tag, "tarball")
             with tarfile.open(archive, "w:gz") as stream:
                 stream.add(staging, arcname=stem, filter=archive_permissions)
     return archive
@@ -150,7 +145,7 @@ def package(binary, target, tag, output, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", choices=TARGETS, required=True)
+    parser.add_argument("--target", choices=BY_TRIPLE, required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
@@ -161,7 +156,7 @@ def main():
     version = next(item["version"] for item in metadata["packages"] if item["name"] == "arcnix")
     if args.tag != f"v{version}":
         parser.error(f"Tag {args.tag} does not match arcnix version {version}")
-    name = "arcnix.exe" if args.target == "x86_64-pc-windows-msvc" else "arcnix"
+    name = "arcnix.exe" if "installer" in BY_TRIPLE[args.target].kinds else "arcnix"
     binary = Path(metadata["target_directory"]) / args.target / "release" / name
     if not binary.is_file():
         parser.error(f"Release binary not found: {binary}")
