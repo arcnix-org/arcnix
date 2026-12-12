@@ -49,7 +49,7 @@ impl RequestSender {
         };
         let slot = if let Some(counter) = counter {
             counter
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                     (used < MAX_LISTINGS_PER_SIDE).then_some(used + 1)
                 })
                 .map_err(|_| mpsc::TrySendError::Full(()))?;
