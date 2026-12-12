@@ -1,4 +1,5 @@
 //! A bounded pool of independent SSH sessions, shared by uploads and downloads.
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
@@ -221,11 +222,39 @@ impl Default for Limiter {
 struct Permit<'a> {
     limiter: &'a Limiter,
     destination: Option<String>,
+    // Progress and conflict callbacks share the reservation on one worker.
+    active: Cell<bool>,
+}
+impl Permit<'_> {
+    /// Reserve the destination through a wait without holding a global copy slot.
+    fn suspend(&self) {
+        if self.active.replace(false) {
+            self.limiter.state.lock().unwrap().active -= 1;
+            self.limiter.changed.notify_all();
+        }
+    }
+
+    fn resume(&self, run: &Run) -> Result<()> {
+        debug_assert!(!self.active.get());
+        self.limiter.wait_for_slot(run, None)?;
+        self.active.set(true);
+        Ok(())
+    }
+
+    fn checkpoint(&self, run: &Run) -> Result<()> {
+        if run.paused.load(Ordering::Acquire) {
+            self.suspend();
+            self.resume(run)?;
+        }
+        run.check()
+    }
 }
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         let mut state = self.limiter.state.lock().unwrap();
-        state.active -= 1;
+        if self.active.get() {
+            state.active -= 1;
+        }
         if let Some(destination) = &self.destination {
             state.destinations.remove(destination);
         }
@@ -263,22 +292,28 @@ impl Limiter {
     }
 
     fn acquire(&self, run: &Run, destination: Option<String>) -> Result<Permit<'_>> {
+        self.wait_for_slot(run, destination.as_deref())?;
+        Ok(Permit {
+            limiter: self,
+            destination,
+            active: Cell::new(true),
+        })
+    }
+
+    /// On resume the caller already owns its destination.
+    fn wait_for_slot(&self, run: &Run, destination: Option<&str>) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         loop {
             run.check()?;
-            if state.active < state.limit
-                && destination
-                    .as_ref()
-                    .is_none_or(|key| !state.destinations.contains(key))
+            if !run.paused.load(Ordering::Acquire)
+                && state.active < state.limit
+                && destination.is_none_or(|key| !state.destinations.contains(key))
             {
                 state.active += 1;
-                if let Some(key) = &destination {
-                    state.destinations.insert(key.clone());
+                if let Some(key) = destination {
+                    state.destinations.insert(key.to_owned());
                 }
-                return Ok(Permit {
-                    limiter: self,
-                    destination,
-                });
+                return Ok(());
             }
             state = self
                 .changed
@@ -326,7 +361,7 @@ struct Run {
     stop: AtomicBool,
     events: async_channel::Sender<Response>,
     policy: Mutex<Option<ConflictAction>>,
-    plan: OnceLock<TransferPlan>,
+    plan: OnceLock<Arc<TransferPlan>>,
     progress: Mutex<Aggregate>,
     failure: Mutex<Option<String>>,
 }
@@ -427,8 +462,15 @@ impl Run {
     /// Waits out the reconnect delay (and any pause), then opens the
     /// sessions the file needs. Failed connection attempts count toward
     /// `attempt`; a failure another attempt cannot fix ends the wait at once.
-    fn reconnect(&self, index: usize, attempt: &mut u32, sessions: &mut Sessions) -> Result<()> {
+    fn reconnect(
+        &self,
+        index: usize,
+        attempt: &mut u32,
+        sessions: &mut Sessions,
+        permit: &Permit<'_>,
+    ) -> Result<()> {
         loop {
+            permit.suspend();
             *attempt += 1;
             self.state(index, FileStatus::Reconnecting(*attempt));
             let until = Instant::now() + reconnect_delay(*attempt);
@@ -436,7 +478,7 @@ impl Run {
                 self.check()?;
                 std::thread::sleep(Duration::from_millis(50));
             }
-            self.wait_if_paused()?;
+            permit.resume(self)?;
             match sessions.open(self) {
                 Ok(()) => return Ok(()),
                 Err(failure) if !failure.retry || *attempt >= RECONNECT_ATTEMPTS => {
@@ -458,11 +500,13 @@ impl Run {
         &self,
         index: usize,
         conflict: &arcnix_core::transfer::TransferConflict,
+        permit: &Permit<'_>,
     ) -> Result<ConflictAction> {
         self.check()?;
         if let Some(action) = *self.policy.lock().unwrap() {
             return Ok(action);
         }
+        permit.suspend();
         self.state(index, FileStatus::Waiting);
         let (reply, answer) = mpsc::channel();
         self.send(Update::TransferConflict(
@@ -476,9 +520,12 @@ impl Run {
                 Ok(decision) => {
                     if decision.action == ConflictAction::Cancel {
                         self.stop.store(true, Ordering::Relaxed);
-                    } else if decision.scope != ConflictScope::ThisFile {
+                        return Ok(decision.action);
+                    }
+                    if decision.scope != ConflictScope::ThisFile {
                         *self.policy.lock().unwrap() = Some(decision.action);
                     }
+                    permit.resume(self)?;
                     self.state(index, FileStatus::Running);
                     return Ok(decision.action);
                 }
@@ -492,17 +539,30 @@ impl Run {
 /// when it was unavailable and the relay should run instead.
 type DirectReply = std::result::Result<Option<String>, String>;
 
+// The coordinator keeps a sender while admitting more files. A dropped task
+// must still retire its place in the window, even if its worker unwinds.
+type FileResult = std::result::Result<TransferSummary, String>;
+struct FileReply(Option<mpsc::Sender<FileResult>>);
+impl FileReply {
+    fn send(mut self, result: FileResult) {
+        let _ = self.0.take().unwrap().send(result);
+    }
+}
+impl Drop for FileReply {
+    fn drop(&mut self) {
+        if let Some(reply) = self.0.take() {
+            let _ = reply.send(Err("Transfer worker stopped".into()));
+        }
+    }
+}
+
 enum Task {
     Plan(
         Arc<Run>,
         mpsc::Sender<std::result::Result<TransferPlan, String>>,
     ),
     Direct(Arc<Run>, mpsc::Sender<DirectReply>),
-    File(
-        Arc<Run>,
-        usize,
-        mpsc::Sender<std::result::Result<TransferSummary, String>>,
-    ),
+    File(Arc<Run>, usize, FileReply),
 }
 impl Task {
     fn run(&self) -> &Arc<Run> {
@@ -576,14 +636,13 @@ impl Pool {
                             }
                             _ => None,
                         };
-                        run.wait_if_paused()?;
                         let permit = limiter.acquire(run, destination)?;
                         if let Err(failure) = sessions.open(run) {
                             // A file waits out an outage like a copy that lost
                             // its connection, instead of failing the whole job.
                             match &task {
                                 Task::File(_, index, _) if failure.retry => {
-                                    run.reconnect(*index, &mut attempt, &mut sessions)?
+                                    run.reconnect(*index, &mut attempt, &mut sessions, &permit)?
                                 }
                                 _ => return Err(failure.error),
                             }
@@ -608,7 +667,7 @@ impl Pool {
                                     };
                                     run.state(index, status);
                                     run.failed(&error);
-                                    let _ = reply.send(Err(format!("{error:#}")));
+                                    reply.send(Err(format!("{error:#}")));
                                 }
                             }
                             continue;
@@ -681,7 +740,7 @@ impl Pool {
                                     );
                                     // The copy checks the stop flag before writing the next
                                     // block.
-                                    let _ = run.wait_if_paused();
+                                    let _ = permit.checkpoint(&run);
                                 };
                                 let mut on_conflict = |conflict: &_| {
                                     if let Some((previous, action)) = &decided
@@ -689,7 +748,7 @@ impl Pool {
                                     {
                                         return Ok(*action);
                                     }
-                                    let action = run.resolve(index, conflict)?;
+                                    let action = run.resolve(index, conflict, &permit)?;
                                     decided = Some((conflict.clone(), action));
                                     Ok(action)
                                 };
@@ -728,7 +787,7 @@ impl Pool {
                                     break result;
                                 }
                                 sessions.lost();
-                                match run.reconnect(index, &mut attempt, &mut sessions) {
+                                match run.reconnect(index, &mut attempt, &mut sessions, &permit) {
                                     Ok(()) => run.state(index, FileStatus::Running),
                                     Err(error) => break Err(error),
                                 }
@@ -784,7 +843,7 @@ impl Pool {
                                     sessions.lost();
                                 }
                             }
-                            let _ = reply.send(result.map_err(|error| format!("{error:#}")));
+                            reply.send(result.map_err(|error| format!("{error:#}")));
                         }
                     }
                     drop(permit);
@@ -899,8 +958,9 @@ impl Pool {
             failure: Mutex::new(None),
         });
         let tx = self.tx.get_or_init(|| self.start_workers()).clone();
+        let limiter = self.limiter.clone();
         std::thread::spawn(move || {
-            let result = run_job(&tx, &run);
+            let result = run_job(&tx, &run, &limiter);
             run.send(Update::Finished(
                 run.job.id.clone(),
                 result.map_err(|error| format!("{error:#}")),
@@ -990,7 +1050,7 @@ fn try_direct(tx: &mpsc::SyncSender<Task>, run: &Arc<Run>) -> Result<bool> {
     }
 }
 
-fn run_job(tx: &mpsc::SyncSender<Task>, run: &Arc<Run>) -> Result<()> {
+fn run_job(tx: &mpsc::SyncSender<Task>, run: &Arc<Run>, limiter: &Limiter) -> Result<()> {
     if try_direct(tx, run)? {
         return Ok(());
     }
@@ -1014,33 +1074,54 @@ fn run_job(tx: &mpsc::SyncSender<Task>, run: &Arc<Run>) -> Result<()> {
             emitted: Instant::now(),
         })
         .collect();
+    let plan = Arc::new(plan);
     run.send(Update::TransferPlan(run.job.id.clone(), plan.clone()));
     let count = plan.files.len();
     let total = plan.total_bytes;
     let _ = run.plan.set(plan);
     run.send(Update::Progress(run.job.id.clone(), 0, total, 0));
+    let summary = copy_files(tx, run, limiter, count)?;
+    run.send(Update::TransferReport(run.job.id.clone(), summary));
+    Ok(())
+}
+
+fn copy_files(
+    tx: &mpsc::SyncSender<Task>,
+    run: &Arc<Run>,
+    limiter: &Limiter,
+    count: usize,
+) -> Result<TransferSummary> {
+    // Keep at most one window of outstanding files per job. Suspended files
+    // still occupy this window, so unanswered conflicts cannot flood the UI.
     let (reply, answer) = mpsc::channel();
-    let mut submitted = 0;
+    let mut next = 0;
+    let mut outstanding = 0;
     let mut failure = None;
-    for index in 0..count {
-        if let Err(error) = enqueue(tx, Task::File(run.clone(), index, reply.clone())) {
-            failure = Some(error.to_string());
+    let mut summary = TransferSummary::default();
+    loop {
+        let limit = limiter.state.lock().unwrap().limit;
+        while next < count && outstanding < limit && failure.is_none() {
+            let task = Task::File(run.clone(), next, FileReply(Some(reply.clone())));
+            // Enqueue failure drops the task, which also produces a reply.
+            outstanding += 1;
+            if let Err(error) = enqueue(tx, task) {
+                failure = Some(error.to_string());
+                break;
+            }
+            next += 1;
+        }
+        if outstanding == 0 {
             break;
         }
-        submitted += 1;
-    }
-    drop(reply);
-    let mut summary = TransferSummary::default();
-    while submitted > 0 {
         let _ = run.check();
         match answer.recv_timeout(Duration::from_millis(50)) {
             Ok(Ok(report)) => {
-                submitted -= 1;
+                outstanding -= 1;
                 summary.transferred_files += report.transferred_files;
                 summary.skipped_files += report.skipped_files;
             }
             Ok(Err(error)) => {
-                submitted -= 1;
+                outstanding -= 1;
                 if failure.is_none() {
                     failure = Some(error);
                 }
@@ -1054,8 +1135,7 @@ fn run_job(tx: &mpsc::SyncSender<Task>, run: &Arc<Run>) -> Result<()> {
         return Err(anyhow::Error::msg(error));
     }
     run.check()?;
-    run.send(Update::TransferReport(run.job.id.clone(), summary));
-    Ok(())
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -1077,6 +1157,175 @@ mod tests {
                 path: path.into(),
             }),
         }
+    }
+
+    #[test]
+    fn waiting_files_yield_capacity_but_keep_their_destination() -> Result<()> {
+        let limiter = Limiter::default();
+        limiter.set_limit(1);
+        for reason in ["pause", "conflict", "reconnect"] {
+            let (run, events) = test_run("a");
+            let (other, _) = test_run("b");
+            let permit = limiter.acquire(&run, Some("a:/file".into()))?;
+            std::thread::scope(|scope| -> Result<()> {
+                let first = &run;
+                let worker = scope.spawn(move || -> Result<()> {
+                    match reason {
+                        "pause" => {
+                            first.paused.store(true, Ordering::Release);
+                            permit.checkpoint(first)
+                        }
+                        "conflict" => {
+                            let conflict = arcnix_core::transfer::TransferConflict {
+                                direction: TransferDirection::Upload,
+                                source_path: "file".into(),
+                                destination_path: "/file".into(),
+                                source_size: 1,
+                                destination_size: 2,
+                                source_modified: None,
+                                destination_modified: None,
+                            };
+                            first.resolve(0, &conflict, &permit).map(|_| ())
+                        }
+                        _ => first.reconnect(0, &mut 0, &mut Sessions::default(), &permit),
+                    }
+                });
+                let (state, timeout) = limiter
+                    .changed
+                    .wait_timeout_while(
+                        limiter.state.lock().unwrap(),
+                        Duration::from_secs(1),
+                        |s| s.active != 0,
+                    )
+                    .unwrap();
+                if timeout.timed_out() {
+                    run.cancel.store(true, Ordering::Release);
+                    drop(state);
+                    anyhow::bail!("{reason} held the last copy slot");
+                }
+                let reserved = state.destinations.contains("a:/file");
+                drop(state);
+                let second = limiter.acquire(&other, Some("b:/file".into()))?;
+                // Cancelling a suspended file must not retire the other job's slot.
+                run.cancel.store(true, Ordering::Release);
+                let result = worker.join().unwrap();
+                assert!(reserved);
+                assert!(result.unwrap_err().is::<TransferCancelled>());
+                assert_eq!(limiter.state.lock().unwrap().active, 1);
+                assert!(
+                    !limiter
+                        .state
+                        .lock()
+                        .unwrap()
+                        .destinations
+                        .contains("a:/file")
+                );
+                drop(second);
+                drop(events);
+                Ok(())
+            })?;
+            assert_eq!(limiter.state.lock().unwrap().active, 0);
+            assert!(limiter.state.lock().unwrap().destinations.is_empty());
+        }
+        Ok(())
+    }
+
+    fn test_run(server: &str) -> (Arc<Run>, async_channel::Receiver<Response>) {
+        let (events, rx) = async_channel::bounded(16);
+        let plan = TransferPlan {
+            files: vec![arcnix_core::transfer::PlannedFile {
+                relative_path: "file".into(),
+                local_path: "file".into(),
+                remote_path: "/file".into(),
+                size: 1,
+                source_modified: None,
+                relay: None,
+            }],
+            total_bytes: 1,
+            is_directory: false,
+            merged_directory: false,
+        };
+        let run = Run {
+            access: Arc::new(Credentials {
+                epoch: 1,
+                generation: Arc::new(AtomicU64::new(1)),
+                profile: ServerProfile::default(),
+                fingerprint: String::new(),
+                secret: Zeroizing::new(String::new()),
+                revoked: AtomicBool::new(false),
+            }),
+            desktop_upload: false,
+            direct: None,
+            source: None,
+            serial: 1,
+            job: job(server, "file", "/file", None),
+            cancel: Arc::default(),
+            discard: Arc::default(),
+            paused: Arc::default(),
+            stop: AtomicBool::new(false),
+            events,
+            policy: Mutex::default(),
+            plan: OnceLock::from(Arc::new(plan)),
+            progress: Mutex::new(Aggregate {
+                files: vec![FileMeter {
+                    done: 0,
+                    actual: 0,
+                    emitted: Instant::now(),
+                }],
+                done: 0,
+                actual: 0,
+                emitted: Instant::now(),
+            }),
+            failure: Mutex::default(),
+        };
+        (Arc::new(run), rx)
+    }
+
+    #[test]
+    fn resuming_retakes_exactly_one_slot() -> Result<()> {
+        let limiter = Limiter::default();
+        limiter.set_limit(1);
+        let (run, _) = test_run("a");
+        let permit = limiter.acquire(&run, Some("a:/file".into()))?;
+        permit.suspend();
+        permit.resume(&run)?;
+        assert_eq!(limiter.state.lock().unwrap().active, 1);
+        drop(permit);
+        assert_eq!(limiter.state.lock().unwrap().active, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn job_refills_its_window_as_files_finish_and_handles_lost_replies() -> Result<()> {
+        let limiter = Limiter::default();
+        limiter.set_limit(2);
+        let (run, _) = test_run("a");
+        let (tx, rx) = mpsc::sync_channel(8);
+        std::thread::scope(|scope| -> Result<()> {
+            let task = scope.spawn(|| copy_files(&tx, &run, &limiter, 4));
+            let file = || match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                Task::File(_, index, reply) => (index, reply),
+                _ => unreachable!(),
+            };
+            let (i, first) = file();
+            let (j, second) = file();
+            assert_eq!((i, j), (0, 1));
+            assert!(rx.try_recv().is_err());
+            second.send(Ok(TransferSummary::default()));
+            let (k, third) = file();
+            assert_eq!(k, 2);
+            drop(third);
+            first.send(Ok(TransferSummary::default()));
+            assert!(
+                task.join()
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("worker stopped")
+            );
+            assert!(rx.try_recv().is_err());
+            Ok(())
+        })
     }
 
     #[test]
