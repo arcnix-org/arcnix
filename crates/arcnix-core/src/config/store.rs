@@ -804,25 +804,6 @@ mod tests {
         }
     }
     #[test]
-    fn independent_writers_reject_stale_replacements_and_deletions() {
-        let dir = TestDir::new();
-        let a = dir.store();
-        let b = dir.store();
-        let mut current = a.load().unwrap();
-        let stale = b.load().unwrap();
-        current.settings.debug_mode = !current.settings.debug_mode;
-        a.save(&current).unwrap();
-        assert!(b.save(&stale).is_err());
-        assert_eq!(b.load().unwrap(), current);
-        b.save(&stale).unwrap();
-        assert!(a.save(&current).is_err());
-        assert_eq!(a.load().unwrap(), stale);
-        fs::remove_file(a.path()).unwrap();
-        assert!(a.save(&current).is_err());
-        assert!(!a.path().exists());
-    }
-
-    #[test]
     fn demo_state_is_isolated_and_imported_only_once() {
         let dir = TestDir::new();
         let store = dir.store();
@@ -857,6 +838,25 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn independent_writers_reject_stale_replacements_and_deletions() {
+        let dir = TestDir::new();
+        let a = dir.store();
+        let b = dir.store();
+        let mut current = a.load().unwrap();
+        let stale = b.load().unwrap();
+        current.settings.debug_mode = !current.settings.debug_mode;
+        a.save(&current).unwrap();
+        assert!(b.save(&stale).is_err());
+        assert_eq!(b.load().unwrap(), current);
+        b.save(&stale).unwrap();
+        assert!(a.save(&current).is_err());
+        assert_eq!(a.load().unwrap(), stale);
+        fs::remove_file(a.path()).unwrap();
+        assert!(a.save(&current).is_err());
+        assert!(!a.path().exists());
+    }
+
     #[test]
     fn foreign_local_profiles_round_trip_without_becoming_ssh_targets() {
         let ssh = server();
