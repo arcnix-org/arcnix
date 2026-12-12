@@ -4,8 +4,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Result, ensure};
 pub use native_services::NativeServicePlan;
 
-use super::{darwin_host, native_logs, native_services, windows_host};
-use super::{disks, network, processes, resource_ports, system_logs};
+use super::{
+    darwin_host, disks, native_logs, native_services, network, processes, resource_ports,
+    system_logs, windows_host,
+};
 use crate::host::{HostOs, UnsupportedHostCapability};
 use crate::operations;
 use crate::remote::RemoteSession;

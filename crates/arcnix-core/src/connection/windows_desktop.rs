@@ -10,11 +10,12 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, Result, bail, ensure};
 use windows_sys::Win32::Storage::FileSystem::*;
 
+use crate::FileEntry;
 use crate::local_desktop::join;
+use crate::observability::metrics;
 use crate::permissions::Metadata;
 use crate::remote::FileLocation;
 use crate::text_files::{Document, LIMIT, TextSnapshot, Version};
-use crate::{FileEntry, observability::metrics};
 
 fn wide(path: &OsStr) -> Vec<u16> {
     path.encode_wide().chain(Some(0)).collect()
