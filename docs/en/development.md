@@ -94,6 +94,10 @@ The top right of each file pane can independently switch between **Detailed list
 
 Drag files or folders between the two panes to upload/download; on release they are saved to the other side's current directory, and the target pane is highlighted with a prompt. Dragging a selected item transfers the whole selection, while dragging an unselected item transfers only that item; when a folder and its children are both selected, the directory tree is transferred only once. Both display modes are supported, reusing the queue, recursive directories, and same-name conflict handling. Symbolic links, drops within the same pane, and canceled drags produce no transfer; changing directory, refreshing, or changing connection during a drag invalidates the original drag. Run `python tools/file_drag_drop_smoke.py` to verify with an isolated desktop and loopback SFTP.
 
+On a dedicated interactive Windows desktop, run `python tools/files_explorer_drop_smoke.py --binary .\dist\arcnix.exe` with the actual executable path. Omit the binary argument to use the workspace debug build. Install Playwright and Paramiko first. Leave the mouse and keyboard idle. The script opens a new Explorer window, moves the pointer and sends input. It refuses a reused Explorer window or an unrelated foreground window.
+
+The test holds an ordinary loopback SFTP download at a concurrency limit of one, attempts a competing drop and checks that no additional read starts. It also checks Escape, returning to the source without dropping in Explorer, successful copies of one and two files, source integrity and removal of the observed two-file staging directory. `artifacts/files-explorer-drop-*/results.json` records first-read to handle-close intervals and milliseconds from button release to observed drag completion, copy and cleanup. Polling and the deliberate gate on the second file contribute to these times.
+
 ## App settings and local file browsing
 
 **Settings** at the bottom left opens a standalone settings page:

@@ -5,6 +5,7 @@ import json
 from ctypes import wintypes
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -78,13 +79,13 @@ def drag(start, end, shell, target, *, cancel=False, via=None, copy=False):
 
     origin = start
     check()
+    if any(user32.GetAsyncKeyState(key) < 0 for key in (1, 2, 0x10, 0x11, 0x12, 0x1B)):
+        raise RuntimeError("Release the mouse and modifier keys before running this interactive fixture")
     assert root(start) == shell
     assert user32.SetCursorPos(*start)
     time.sleep(.15)
     check()
     assert root(start) == shell
-    if any(user32.GetAsyncKeyState(key) < 0 for key in (1, 2, 0x10, 0x11, 0x12, 0x1B)):
-        raise RuntimeError("Release the mouse and modifier keys before running this interactive fixture")
     if copy:
         user32.keybd_event(0x11, 0, 0, 0)
     user32.mouse_event(2, 0, 0, 0, 0)
@@ -125,9 +126,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, help='Arcnix executable (default: workspace debug build)')
     args = parser.parse_args()
+    if sys.platform != "win32":
+        parser.error("An interactive Windows desktop is required")
     if not __debug__:
         parser.error('This interactive test requires assertions')
-    from desktop_fixture import Desktop, Peer, ROOT, eventually, expect
+    from desktop_fixture import Desktop, Peer, ROOT, eventually, executable, expect
     from windows_shortcuts_smoke import window_process
 
     user32 = ctypes.windll.user32
@@ -143,7 +146,7 @@ def main():
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    binary = args.binary.resolve(strict=True) if args.binary else None
+    binary = (args.binary or executable()).resolve(strict=True)
     screen = wintypes.RECT()
     assert user32.SystemParametersInfoW(48, 0, ctypes.byref(screen), 0)
     width = min(1560, screen.right - screen.left)
