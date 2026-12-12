@@ -182,12 +182,10 @@ pub(crate) fn metrics_event(
         match result {
             Ok(reading) => {
                 if m.section == monitor_ui::Section::Gpu
-                    && reading.snapshot.gpus.is_none()
-                    && !reading
-                        .snapshot
-                        .warnings
-                        .iter()
-                        .any(|w| w.starts_with("GPU:"))
+                    && matches!(
+                        reading.snapshot.gpus,
+                        arcnix_core::metrics::GpuSample::NotRequested
+                    )
                 {
                     // A CPU-only request was already in flight when the GPU page opened.
                     m.completed = None;

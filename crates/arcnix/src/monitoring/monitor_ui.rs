@@ -90,7 +90,7 @@ impl Section {
             Self::Gpu => usage
                 .snapshot
                 .gpus
-                .as_ref()?
+                .cards()?
                 .iter()
                 .filter_map(|g| g.utilization)
                 .reduce(f64::max)
@@ -447,7 +447,7 @@ fn memory_cards(state: Cage<State>) -> impl Widget {
 }
 
 pub(super) fn selected_gpu(s: &State) -> Option<&arcnix_core::gpu::Gpu> {
-    let cards = s.metrics.usage.as_ref()?.snapshot.gpus.as_ref()?;
+    let cards = s.metrics.usage.as_ref()?.snapshot.gpus.cards()?;
     cards
         .iter()
         .find(|g| g.id == s.metrics.gpu_id)
@@ -461,7 +461,7 @@ fn gpu_header(state: Cage<State>) -> impl Widget {
                 s.metrics
                     .usage
                     .as_ref()
-                    .and_then(|u| u.snapshot.gpus.as_ref())
+                    .and_then(|u| u.snapshot.gpus.cards())
                     .filter(|v| v.len() > 1)
                     .map(|cards| cards.iter().map(|g| g.id.clone()).collect::<Vec<_>>())
                     .unwrap_or_default()
@@ -478,7 +478,7 @@ fn gpu_header(state: Cage<State>) -> impl Widget {
                         s.metrics
                             .usage
                             .as_ref()
-                            .and_then(|u| u.snapshot.gpus.as_ref())
+                            .and_then(|u| u.snapshot.gpus.cards())
                             .and_then(|v| v.iter().position(|g| g.id == key))
                             .map(|i| format!("GPU {i}"))
                             .unwrap_or_default()
@@ -495,14 +495,13 @@ fn gpu_header(state: Cage<State>) -> impl Widget {
                 if s.metrics
                     .usage
                     .as_ref()
-                    .is_some_and(|u| u.snapshot.gpus.as_ref().is_some_and(Vec::is_empty))
+                    .is_some_and(|u| u.snapshot.gpus.cards().is_some_and(<[_]>::is_empty))
                 {
                     "No GPU reported by this host"
                 } else if !s.metrics.error.is_empty()
-                    || s.metrics
-                        .usage
-                        .as_ref()
-                        .is_some_and(|u| u.snapshot.warnings.iter().any(|w| w.starts_with("GPU:")))
+                    || s.metrics.usage.as_ref().is_some_and(|u| {
+                        matches!(u.snapshot.gpus, arcnix_core::metrics::GpuSample::Failed)
+                    })
                 {
                     "Unavailable"
                 } else {

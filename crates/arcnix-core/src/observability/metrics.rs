@@ -68,8 +68,25 @@ pub struct NetworkCounters {
 }
 
 #[derive(Clone, Debug, Default)]
+pub enum GpuSample {
+    #[default]
+    NotRequested,
+    Available(Vec<super::gpu::Gpu>),
+    Failed,
+}
+
+impl GpuSample {
+    pub fn cards(&self) -> Option<&[super::gpu::Gpu]> {
+        match self {
+            Self::Available(cards) => Some(cards),
+            Self::NotRequested | Self::Failed => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ResourceSnapshot {
-    pub gpus: Option<Vec<super::gpu::Gpu>>,
+    pub gpus: GpuSample,
     pub cpu: Option<CpuCounters>,
     pub uptime_seconds: Option<f64>,
     pub load_average: Option<[f64; 3]>,
@@ -117,10 +134,13 @@ pub trait ResourceReader {
     fn sample_monitor(&self, include_gpu: bool) -> Result<ResourceReading> {
         let mut reading = self.sample_resources()?;
         if include_gpu {
-            match self.sample_gpus() {
-                Ok(cards) => reading.snapshot.gpus = Some(cards),
-                Err(error) => reading.snapshot.warnings.push(format!("GPU: {error}")),
-            }
+            reading.snapshot.gpus = match self.sample_gpus() {
+                Ok(cards) => GpuSample::Available(cards),
+                Err(error) => {
+                    reading.snapshot.warnings.push(format!("GPU: {error}"));
+                    GpuSample::Failed
+                }
+            };
         }
         Ok(reading)
     }
@@ -526,4 +546,34 @@ pub fn usage(current: &ResourceSnapshot, previous: Option<&ResourceSnapshot>) ->
         receive_bytes_per_second,
         transmit_bytes_per_second,
     }
+}
+
+#[test]
+fn gpu_status_is_independent_of_warning_text() -> Result<()> {
+    struct Reader(bool);
+    impl ResourceReader for Reader {
+        fn sample_resources(&self) -> Result<ResourceReading> {
+            let mut reading = ResourceReading::default();
+            reading
+                .snapshot
+                .warnings
+                .push("GPU: unrelated warning".into());
+            Ok(reading)
+        }
+        fn sample_gpus(&self) -> Result<Vec<super::gpu::Gpu>> {
+            ensure!(self.0, "unavailable");
+            Ok(Vec::new())
+        }
+    }
+    assert!(matches!(
+        Reader(true).sample_monitor(false)?.snapshot.gpus,
+        GpuSample::NotRequested
+    ));
+    assert!(
+        matches!(Reader(true).sample_monitor(true)?.snapshot.gpus, GpuSample::Available(cards) if cards.is_empty())
+    );
+    let mut failed = Reader(false).sample_monitor(true)?;
+    failed.snapshot.warnings.clear();
+    assert!(matches!(failed.snapshot.gpus, GpuSample::Failed));
+    Ok(())
 }
