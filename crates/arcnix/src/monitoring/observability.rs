@@ -215,72 +215,74 @@ pub(crate) fn metrics_leave(s: &mut State) {
     s.metrics.history.interrupt();
     s.metrics.previous = None;
 }
+impl LogsState {
+    pub(crate) fn capabilities_received(
+        &mut self,
+        serial: u64,
+        result: std::result::Result<LogCapabilities, String>,
+    ) -> bool {
+        if self.pending != Some(serial) || !self.discovering {
+            return false;
+        }
+        let success = result.as_ref().is_ok_and(|c| !c.sources.is_empty());
+        self.pending = None;
+        self.discovering = false;
+        self.completed = Some(Instant::now());
+        match result {
+            Ok(capabilities) => {
+                if !capabilities.sources.contains(&self.query.source) {
+                    if self.query.source == LogSource::Journal && !self.query.unit.is_empty() {
+                        self.error = "Service logs require a readable systemd journal.".into();
+                    } else if let Some(source) = capabilities.sources.first() {
+                        self.query.source = *source;
+                        self.snapshot = None;
+                        self.updated.clear();
+                    }
+                }
+                if capabilities.sources.is_empty() && self.error.is_empty() {
+                    self.error =
+                        "没有可读取的日志源。请检查服务器日志服务和当前账号的读取权限。".into();
+                }
+                self.capabilities = Some(capabilities);
+            }
+            Err(error) => self.error = error,
+        }
+        success
+    }
+
+    pub(crate) fn snapshot_received(
+        &mut self,
+        serial: u64,
+        result: std::result::Result<LogSnapshot, String>,
+    ) {
+        if self.pending != Some(serial) || self.discovering {
+            return;
+        }
+        self.pending = None;
+        self.completed = Some(Instant::now());
+        match result {
+            Ok(snapshot) => {
+                self.snapshot = Some(snapshot);
+                self.reply = serial;
+                self.updated = clock_label();
+                self.error.clear();
+            }
+            Err(error) => self.error = error,
+        }
+    }
+}
+
 pub(crate) fn logs_capabilities_event(
     ui: &Ui,
     serial: u64,
     result: std::result::Result<LogCapabilities, String>,
 ) {
-    if !ui
-        .state
-        .with(|s| s.system_logs.pending == Some(serial) && s.system_logs.discovering)
-    {
-        return;
-    }
-    let success = result.as_ref().is_ok_and(|c| !c.sources.is_empty());
-    ui.state.revise(|s| {
-        let l = &mut s.system_logs;
-        l.pending = None;
-        l.discovering = false;
-        l.completed = Some(Instant::now());
-        match result {
-            Ok(capabilities) => {
-                if !capabilities.sources.contains(&l.query.source) {
-                    if l.query.source == LogSource::Journal && !l.query.unit.is_empty() {
-                        l.error = "Service logs require a readable systemd journal.".into();
-                    } else if let Some(source) = capabilities.sources.first() {
-                        l.query.source = *source;
-                        l.snapshot = None;
-                        l.updated.clear();
-                    }
-                }
-                if capabilities.sources.is_empty() && l.error.is_empty() {
-                    l.error =
-                        "没有可读取的日志源。请检查服务器日志服务和当前账号的读取权限。".into();
-                }
-                l.capabilities = Some(capabilities);
-            }
-            Err(error) => l.error = error,
-        }
-    });
-    if success
-        && ui
-            .state
-            .with(|s| monitor_ui::active(s) == Some(monitor_ui::Section::Logs))
-    {
+    if ui.state.revise(|s| {
+        s.system_logs.capabilities_received(serial, result)
+            && monitor_ui::active(s) == Some(monitor_ui::Section::Logs)
+    }) {
         ui.logs_refresh();
     }
-}
-pub(crate) fn logs_event(ui: &Ui, serial: u64, result: std::result::Result<LogSnapshot, String>) {
-    if !ui
-        .state
-        .with(|s| s.system_logs.pending == Some(serial) && !s.system_logs.discovering)
-    {
-        return;
-    }
-    ui.state.revise(|s| {
-        let l = &mut s.system_logs;
-        l.pending = None;
-        l.completed = Some(Instant::now());
-        match result {
-            Ok(snapshot) => {
-                l.snapshot = Some(snapshot);
-                l.reply = serial;
-                l.updated = clock_label();
-                l.error.clear();
-            }
-            Err(error) => l.error = error,
-        }
-    });
 }
 fn log_ready(s: &State) -> bool {
     s.connected && !s.system_task_running && s.system_logs.pending.is_none()
@@ -686,6 +688,35 @@ mod tests {
                 .collect(),
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn parked_log_results_only_settle_the_matching_request_kind_and_serial() {
+        let mut logs = LogsState {
+            pending: Some(5),
+            discovering: true,
+            ..Default::default()
+        };
+        logs.snapshot_received(5, Err("wrong kind".into()));
+        assert!(!logs.capabilities_received(4, Err("stale".into())));
+        assert_eq!(logs.pending, Some(5));
+        assert!(logs.error.is_empty());
+        assert!(logs.capabilities_received(
+            5,
+            Ok(LogCapabilities {
+                sources: vec![LogSource::Journal],
+                warnings: vec![],
+            })
+        ));
+        assert!(logs.pending.is_none());
+        logs.pending = Some(6);
+        assert!(!logs.capabilities_received(6, Err("wrong kind".into())));
+        logs.snapshot_received(5, Err("stale".into()));
+        assert_eq!(logs.pending, Some(6));
+        logs.snapshot_received(6, Ok(snapshot(&[("unit", "parked")])));
+        assert!(logs.pending.is_none());
+        assert_eq!(logs.reply, 6);
+        assert_eq!(logs.snapshot.unwrap().entries[0].message, "parked");
     }
 
     #[test]

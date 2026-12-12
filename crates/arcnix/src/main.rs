@@ -892,30 +892,6 @@ impl Ui {
         });
     }
 
-    fn tick_parked(&self) {
-        let due = self.state.with(|s| {
-            s.parked
-                .iter()
-                .filter_map(|(key, session)| {
-                    if !session.connected
-                        || session.keepalive_pending
-                        || session.system_task_running
-                        || session.file_pending.is_some()
-                        || !session.transfer_attempts.is_empty()
-                    {
-                        return None;
-                    }
-                    let seconds = preferences_ui::keepalive_seconds(&s.config, key.as_deref());
-                    (seconds > 0 && session.keepalive_at.elapsed().as_secs() >= u64::from(seconds))
-                        .then(|| key.clone())
-                })
-                .collect::<Vec<_>>()
-        });
-        for key in due {
-            self.with_parked(&key, || preferences_ui::keepalive(self));
-        }
-    }
-
     fn discard_parked(&self, key: &Option<String>) {
         if self
             .state
@@ -1246,7 +1222,25 @@ impl Ui {
             .revise(|s| s.route_reply(server, worker_id, &response));
         match target {
             Target::Active => self.worker_response(response),
-            Target::Parked => self.with_parked(server, || self.worker_response(response)),
+            Target::Parked => match response.update {
+                Update::LogCapabilities(result) => self.state.revise(|s| {
+                    if let Some(session) = s.parked.get_mut(server) {
+                        // Re-entering Logs will read the selected source. No
+                        // follow-up work should run against the foreground.
+                        session
+                            .system_logs
+                            .capabilities_received(response.serial, result);
+                    }
+                }),
+                Update::SystemLogs(result) => self.state.revise(|s| {
+                    if let Some(session) = s.parked.get_mut(server) {
+                        session
+                            .system_logs
+                            .snapshot_received(response.serial, result);
+                    }
+                }),
+                _ => self.with_parked(server, || self.worker_response(response)),
+            },
             Target::Handled => {}
         }
         if finished {
@@ -1412,7 +1406,7 @@ impl Ui {
             Update::Ports(result)=>resource_ports_ui::event(events,response.serial,result),
             Update::PortTerminated(result)=>resource_ports_ui::terminated(events,response.serial,result),
             Update::LogCapabilities(result)=>observability::logs_capabilities_event(events,response.serial,result),
-            Update::SystemLogs(result)=>observability::logs_event(events,response.serial,result),
+            Update::SystemLogs(result)=>state.revise(|s|s.system_logs.snapshot_received(response.serial,result)),
             Update::PackageEnvironment(result)=>software::event(events,response.serial,software::Event::Environment(result)),
             Update::PackageList(result)=>software::event(events,response.serial,software::Event::Packages(result)),
             Update::Imported(_) => unreachable!("SSH imports are routed independently of sessions"),
@@ -2978,7 +2972,6 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             browser_cookies::tick(&polling);
             polling.transfer_tick();
             preferences_ui::tick(&polling);
-            polling.tick_parked();
             updates_ui::tick(&polling);
         }
     })?;
