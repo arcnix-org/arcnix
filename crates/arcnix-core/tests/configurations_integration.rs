@@ -8,7 +8,7 @@ fn server_publication_restores_and_rejects_concurrent_edits() -> anyhow::Result<
     use std::time::{Duration, Instant};
 
     use anyhow::ensure;
-    use arcnix_core::configurations::{self, Job, Kind, Preview, Spec};
+    use arcnix_core::maintenance::configurations::{self, Job, Kind, Preview, Spec};
     use arcnix_core::remote_tasks as tasks;
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let tools = std::env::var("ARCNIX_TEST_DIAGNOSTIC_TOOL_DIRECTORY")?;
@@ -137,11 +137,14 @@ fn server_publication_restores_and_rejects_concurrent_edits() -> anyhow::Result<
                 std::thread::sleep(Duration::from_millis(100));
             }
         };
-        let source = arcnix_core::configuration_templates::Source::parse(&config("{{body}}"))?;
-        let rendered = source.render(&arcnix_core::configuration_templates::Values::from([(
-            "body".into(),
-            "after-中文".into(),
-        )]))?;
+        let source =
+            arcnix_core::maintenance::configuration_templates::Source::parse(&config("{{body}}"))?;
+        let rendered = source.render(
+            &arcnix_core::maintenance::configuration_templates::Values::from([(
+                "body".into(),
+                "after-中文".into(),
+            )]),
+        )?;
         ensure!(
             rendered == candidate,
             "Template rendering changed the Nginx candidate"
@@ -178,10 +181,13 @@ fn server_publication_restores_and_rejects_concurrent_edits() -> anyhow::Result<
         // without using the original in-memory publication settings.
         let deadline = Instant::now() + Duration::from_secs(5);
         let recovered = loop {
-            let command = arcnix_core::configuration_records::command(
-                &arcnix_core::configuration_records::Query::Detail(id.clone()),
+            let command = arcnix_core::maintenance::configuration_records::command(
+                &arcnix_core::maintenance::configuration_records::Query::Detail(id.clone()),
             )?;
-            let detail = arcnix_core::configuration_records::parse_detail(&run(&command)?, &id)?;
+            let detail = arcnix_core::maintenance::configuration_records::parse_detail(
+                &run(&command)?,
+                &id,
+            )?;
             if detail.restorable {
                 break detail;
             }

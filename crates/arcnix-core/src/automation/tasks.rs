@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::maintenance::{configurations, recovery_drills};
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Status {
     Checking,
@@ -79,20 +81,19 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stops: Option<std::collections::BTreeMap<String, crate::task_stops::Description>>,
     #[serde(default)]
-    pub drill: Option<crate::recovery_drills::Description>,
+    pub drill: Option<recovery_drills::Description>,
     #[serde(default)]
     pub installation: Option<crate::installers::Definition>,
     #[serde(default)]
-    pub configuration: Option<crate::configurations::Record>,
+    pub configuration: Option<configurations::Record>,
     /// Exact per-server candidates for a parameterized publication; no values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub configuration_targets:
-        Option<std::collections::BTreeMap<String, crate::configurations::Record>>,
+    pub configuration_targets: Option<std::collections::BTreeMap<String, configurations::Record>>,
     #[serde(default)]
     // Preserve the request stored by older clients when rewriting task history.
     pub diagnostic: Option<serde_json::Value>,
     #[serde(default)]
-    pub backup: Option<crate::backup_evidence::TaskInfo>,
+    pub backup: Option<crate::maintenance::backup_evidence::TaskInfo>,
     pub id: String,
     pub name: String,
     pub script_id: String,
@@ -101,7 +102,7 @@ pub struct Task {
     pub targets: Vec<Target>,
 }
 impl Task {
-    pub fn configuration_for(&self, id: &str) -> Option<&crate::configurations::Record> {
+    pub fn configuration_for(&self, id: &str) -> Option<&configurations::Record> {
         if !self.targets.iter().any(|target| target.id == id) {
             return None;
         }
@@ -144,7 +145,7 @@ impl Task {
         if let Some(description) = &self.drill {
             for target in &mut self.targets {
                 if target.status == Status::Succeeded
-                    && !crate::recovery_drills::report(
+                    && !recovery_drills::report(
                         &target.output,
                         &self.id,
                         &self.revision,
@@ -304,8 +305,8 @@ pub fn redact_log(output: &str, secrets: &[&str]) -> String {
         .map(|line| {
             let body = line.strip_suffix('\n').unwrap_or(line);
             let newline = if line.ends_with('\n') { "\n" } else { "" };
-            if body.len() <= 32 * 1024 + crate::recovery_drills::MARKER.len()
-                && let Some(safe) = crate::recovery_drills::redact_line(body, secrets)
+            if body.len() <= 32 * 1024 + recovery_drills::MARKER.len()
+                && let Some(safe) = recovery_drills::redact_line(body, secrets)
             {
                 return format!("{safe}{newline}");
             }
@@ -318,7 +319,7 @@ pub fn redact_log(output: &str, secrets: &[&str]) -> String {
                 .strip_prefix("ARCNIX_CONFIG_V1\t")
                 .and_then(|v| v.split_once('\t'))
                 && crate::remote_tasks::validate_id(id).is_ok()
-                && crate::configurations::phase(body, id).is_some()
+                && configurations::phase(body, id).is_some()
             {
                 return line.to_owned();
             }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use arcnix_core::export_download as exports;
+use arcnix_core::maintenance::export_download as exports;
 
 use super::*;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -52,7 +52,8 @@ pub(super) fn open(ui: &Ui, server: &str, id: &str) {
             .ok_or_else(|| anyhow::anyhow!("Reconnect to cleanup reports"))?;
         anyhow::ensure!(group.pending.is_none(), "Wait for the report query");
         let source = if s.cleanup_reports.storage.visible
-            && s.cleanup_reports.storage.scope == arcnix_core::audit_storage::Scope::Recovery
+            && s.cleanup_reports.storage.scope
+                == arcnix_core::maintenance::audit_storage::Scope::Recovery
         {
             group
                 .storage

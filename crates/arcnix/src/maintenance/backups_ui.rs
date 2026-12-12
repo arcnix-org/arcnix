@@ -1,4 +1,7 @@
-use arcnix_core::backups::{Action as BackupAction, Policy, Snapshot};
+use arcnix_core::maintenance::backups::{Action as BackupAction, Policy, Snapshot};
+use arcnix_core::maintenance::{
+    backup_evidence, database_backups, recovery_drills, snapshot_files,
+};
 
 use crate::*;
 
@@ -10,7 +13,7 @@ pub(crate) struct BackupState {
     keep: String,
     database_port: String,
     restore_port: String,
-    database_restore: Option<arcnix_core::database_backups::Restore>,
+    database_restore: Option<database_backups::Restore>,
     browse: Option<Policy>,
     server: String,
     cross_server: bool,
@@ -26,8 +29,8 @@ pub(crate) struct BackupState {
     destination: String,
     error: String,
     target: Option<batch_worker::Target>,
-    files: Option<arcnix_core::snapshot_files::Page>,
-    file_query: Option<arcnix_core::snapshot_files::Query>,
+    files: Option<snapshot_files::Page>,
+    file_query: Option<snapshot_files::Query>,
     file_directory: String,
     selected_paths: std::collections::BTreeSet<String>,
     restore_paths: Vec<String>,
@@ -72,13 +75,13 @@ impl Ui {
                             anyhow::anyhow!("Enter a nonnegative minimum byte or row count")
                         })?;
                         Ok(if database {
-                            arcnix_core::recovery_drills::Check::Table {
+                            recovery_drills::Check::Table {
                                 schema: input.schema.clone(),
                                 table: input.table.clone(),
                                 minimum_rows: minimum,
                             }
                         } else {
-                            arcnix_core::recovery_drills::Check::File {
+                            recovery_drills::Check::File {
                                 path: input.path.clone(),
                                 minimum_bytes: minimum,
                                 sha256: input.sha256.trim().to_ascii_lowercase(),
@@ -87,8 +90,8 @@ impl Ui {
                     })
                     .collect::<anyhow::Result<Vec<_>>>()
             })?;
-            let job = arcnix_core::recovery_drills::Job {
-                backup: arcnix_core::backups::Job { policy, action },
+            let job = recovery_drills::Job {
+                backup: arcnix_core::maintenance::backups::Job { policy, action },
                 snapshot_paths: snapshot.paths.clone(),
                 checks,
             };
@@ -143,7 +146,7 @@ impl Ui {
             );
             target.name.clear();
             s.backups.restore_port = target.port.to_string();
-            s.backups.database_restore = Some(arcnix_core::database_backups::Restore {
+            s.backups.database_restore = Some(database_backups::Restore {
                 target,
                 archive_path,
             });
@@ -428,10 +431,10 @@ impl Ui {
             let directory = snapshot
                 .paths
                 .first()
-                .filter(|p| arcnix_core::snapshot_files::validate_path(p, true).is_ok())
+                .filter(|p| snapshot_files::validate_path(p, true).is_ok())
                 .cloned()
                 .unwrap_or_else(|| "/".into());
-            Ok(arcnix_core::snapshot_files::Query {
+            Ok(snapshot_files::Query {
                 snapshot: snapshot.id,
                 directory,
                 offset: 0,
@@ -445,7 +448,7 @@ impl Ui {
             Err(e) => self.state.revise(|s| s.dialog_error = e.to_string()),
         }
     }
-    fn query_snapshot_files(&self, query: arcnix_core::snapshot_files::Query) {
+    fn query_snapshot_files(&self, query: snapshot_files::Query) {
         if self.state.with(|s| s.backups.pending.is_some()) {
             return;
         }
@@ -526,12 +529,7 @@ pub(crate) fn record_confirmations(ui: &Ui) {
     let mut changed = false;
     for task in &tasks {
         for target in &task.targets {
-            changed |= arcnix_core::backup_evidence::observe(
-                &mut config.backup_evidence,
-                task,
-                target,
-                now,
-            );
+            changed |= backup_evidence::observe(&mut config.backup_evidence, task, target, now);
         }
     }
     if !changed {
@@ -568,7 +566,7 @@ pub(crate) fn snapshots_event(
 pub(crate) fn files_event(
     ui: &Ui,
     serial: u64,
-    result: std::result::Result<arcnix_core::snapshot_files::Page, String>,
+    result: std::result::Result<snapshot_files::Page, String>,
 ) {
     ui.state.revise(|s| {
         if s.dialog != Some(Dialog::BackupFiles) || s.backups.pending != Some(serial) {
@@ -890,14 +888,13 @@ fn browse_dialog(ui: Ui) -> impl Widget {
                         let is_postgres = snapshot
                             .tags
                             .iter()
-                            .any(|t| t == arcnix_core::database_backups::Engine::PostgreSql.tag());
+                            .any(|t| t == database_backups::Engine::PostgreSql.tag());
                         let drill_allowed = ui.state.with(|s| {
                             s.backups.browse.as_ref().is_some_and(|p| {
                                 p.database.is_none()
                                     || is_postgres
                                         && p.database.as_ref().is_some_and(|d| {
-                                            d.engine
-                                                == arcnix_core::database_backups::Engine::PostgreSql
+                                            d.engine == database_backups::Engine::PostgreSql
                                         })
                             })
                         });
@@ -956,16 +953,16 @@ fn files_dialog(ui: Ui) -> impl Widget {
         row().class("help-heading").fill((text().class("field-label").content(i18n::bind("Browse snapshots…")),crate::help_ui::group("Browse snapshots…",&["Browse snapshot metadata on demand. Select regular files or directories across pages; a selected directory includes its contents. Restore recreates snapshot paths in a new destination. Credentials remain in memory until backup browsing closes or access is forgotten."]))),
         field("Snapshot directory",&ui,|s|s.backups.file_directory.clone(),|s,v|s.backups.file_directory=v),
         row().class("script-actions").fill((
-            btn("Open snapshot directory",move||{let query=open.state.with(|s|s.backups.snapshot.as_ref().map(|p|arcnix_core::snapshot_files::Query{snapshot:p.id.clone(),directory:s.backups.file_directory.clone(),offset:0}));if let Some(q)=query{open.query_snapshot_files(q);}}).enabled(state.map(|s|s.backups.pending.is_none()&&s.backups.target.is_some())),
-            btn("Parent snapshot directory",move||{let query=up.state.with(|s|s.backups.files.as_ref().map(|p|arcnix_core::snapshot_files::Query{snapshot:p.snapshot.id.clone(),directory:p.directory.rsplit_once('/').map(|v|if v.0.is_empty(){"/"}else{v.0}).unwrap_or("/").into(),offset:0}));if let Some(q)=query{up.query_snapshot_files(q);}}).enabled(state.map(|s|s.backups.pending.is_none()&&s.backups.target.is_some()&&s.backups.files.as_ref().is_some_and(|p|p.directory!="/"))),
+            btn("Open snapshot directory",move||{let query=open.state.with(|s|s.backups.snapshot.as_ref().map(|p|snapshot_files::Query{snapshot:p.id.clone(),directory:s.backups.file_directory.clone(),offset:0}));if let Some(q)=query{open.query_snapshot_files(q);}}).enabled(state.map(|s|s.backups.pending.is_none()&&s.backups.target.is_some())),
+            btn("Parent snapshot directory",move||{let query=up.state.with(|s|s.backups.files.as_ref().map(|p|snapshot_files::Query{snapshot:p.snapshot.id.clone(),directory:p.directory.rsplit_once('/').map(|v|if v.0.is_empty(){"/"}else{v.0}).unwrap_or("/").into(),offset:0}));if let Some(q)=query{up.query_snapshot_files(q);}}).enabled(state.map(|s|s.backups.pending.is_none()&&s.backups.target.is_some()&&s.backups.files.as_ref().is_some_and(|p|p.directory!="/"))),
             btn("Forget backup access",move||state.revise(forget)),
         )),
         text().class("snapshot-files-state subtle").content(state.map(|s|i18n::translate(if s.backups.pending.is_some(){"Reading snapshot files…"}else if !s.backups.error.is_empty(){"Snapshot file query failed"}else if s.backups.files.is_some(){"Snapshot file query completed"}else{"Load snapshots again to authenticate"}))),
         text().class(state.map(|s|if s.backups.error.is_empty(){"hidden"}else{"form-error"}.to_owned())).content(state.map(|s|s.backups.error.clone())),
         text().class("snapshot-files-summary subtle").content(state.map(|s|s.backups.files.as_ref().map(|p|format!("{} · {} · {}–{} / {}",formatting::timestamp(Some(p.sampled)),p.directory,(p.offset+1).min(p.total),p.offset+p.entries.len() as u32,p.total)).unwrap_or_default())),
         row().class("script-actions").fill((
-            btn("Previous files",move||{let query=previous.state.with(|s|s.backups.files.as_ref().map(|p|arcnix_core::snapshot_files::Query{snapshot:p.snapshot.id.clone(),directory:p.directory.clone(),offset:p.offset.saturating_sub(100)}));if let Some(q)=query{previous.query_snapshot_files(q);}}).enabled(state.map(|s|s.backups.pending.is_none()&&s.backups.target.is_some()&&s.backups.files.as_ref().is_some_and(|p|p.offset>0))),
-            btn("More files",move||{let query=next.state.with(|s|s.backups.files.as_ref().map(|p|arcnix_core::snapshot_files::Query{snapshot:p.snapshot.id.clone(),directory:p.directory.clone(),offset:p.offset+100}));if let Some(q)=query{next.query_snapshot_files(q);}}).enabled(state.map(|s|s.backups.pending.is_none()&&s.backups.target.is_some()&&s.backups.files.as_ref().is_some_and(|p|p.offset+100<p.total))),
+            btn("Previous files",move||{let query=previous.state.with(|s|s.backups.files.as_ref().map(|p|snapshot_files::Query{snapshot:p.snapshot.id.clone(),directory:p.directory.clone(),offset:p.offset.saturating_sub(100)}));if let Some(q)=query{previous.query_snapshot_files(q);}}).enabled(state.map(|s|s.backups.pending.is_none()&&s.backups.target.is_some()&&s.backups.files.as_ref().is_some_and(|p|p.offset>0))),
+            btn("More files",move||{let query=next.state.with(|s|s.backups.files.as_ref().map(|p|snapshot_files::Query{snapshot:p.snapshot.id.clone(),directory:p.directory.clone(),offset:p.offset+100}));if let Some(q)=query{next.query_snapshot_files(q);}}).enabled(state.map(|s|s.backups.pending.is_none()&&s.backups.target.is_some()&&s.backups.files.as_ref().is_some_and(|p|p.offset+100<p.total))),
         )),
         col().class("snapshot-file-list").fill(each(state.map(|s|s.backups.files.as_ref().map(|p|p.entries.clone()).unwrap_or_default())).key(|n|n.path.clone()).children({let ui=ui.clone();move|item|{
             let node=item.value.get();let path=node.path.clone();let chosen=path.clone();let toggle=path.clone();let open_path=path.clone();let can_select=node.selectable();let directory=node.kind=="dir";let open_ui=ui.clone();
@@ -976,10 +973,10 @@ fn files_dialog(ui: Ui) -> impl Widget {
                     btn("Select path",move||state.revise(|s|{
                         if s.backups.selected_paths.contains(&toggle){s.backups.selected_paths.remove(&toggle);}else{
                             let mut paths=s.backups.selected_paths.iter().cloned().collect::<Vec<_>>();paths.push(toggle.clone());
-                            match arcnix_core::snapshot_files::validate_selection(&paths){Ok(())=>{s.backups.selected_paths.insert(toggle.clone());},Err(e)=>s.dialog_error=e.to_string()}
+                            match snapshot_files::validate_selection(&paths){Ok(())=>{s.backups.selected_paths.insert(toggle.clone());},Err(e)=>s.dialog_error=e.to_string()}
                         }
                     })).class(state.map(move|s|if s.backups.selected_paths.contains(&chosen){"choice snapshot-file-select active"}else{"choice snapshot-file-select"}.to_owned())).enabled(state.map(move|s|can_select&&s.backups.pending.is_none()&&s.backups.target.is_some()&&s.backups.error.is_empty())),
-                    btn("Open directory",move||{let query=open_ui.state.with(|s|s.backups.snapshot.as_ref().map(|p|arcnix_core::snapshot_files::Query{snapshot:p.id.clone(),directory:open_path.clone(),offset:0}));if let Some(q)=query{open_ui.query_snapshot_files(q);}}).enabled(state.map(move|s|directory&&s.backups.pending.is_none()&&s.backups.target.is_some()&&s.backups.error.is_empty())),
+                    btn("Open directory",move||{let query=open_ui.state.with(|s|s.backups.snapshot.as_ref().map(|p|snapshot_files::Query{snapshot:p.id.clone(),directory:open_path.clone(),offset:0}));if let Some(q)=query{open_ui.query_snapshot_files(q);}}).enabled(state.map(move|s|directory&&s.backups.pending.is_none()&&s.backups.target.is_some()&&s.backups.error.is_empty())),
                 )),
             ))
         }})),
@@ -994,8 +991,8 @@ fn connection_field(
     label: &'static str,
     ui: &Ui,
     restoring: bool,
-    read: fn(&arcnix_core::database_backups::Connection) -> String,
-    write: fn(&mut arcnix_core::database_backups::Connection, String),
+    read: fn(&database_backups::Connection) -> String,
+    write: fn(&mut database_backups::Connection, String),
 ) -> impl Widget {
     let state = ui.state;
     col().class("field").fill((
@@ -1064,7 +1061,7 @@ fn database_port(ui: &Ui, restoring: bool) -> impl Widget {
     ))
 }
 fn database_editor(ui: Ui) -> impl Widget {
-    use arcnix_core::database_backups::{Connection, Database, Engine};
+    use arcnix_core::maintenance::database_backups::{Connection, Database, Engine};
     let state = ui.state;
     col().class("form-stack").fill((
         text().class("field-label").content(i18n::bind("Backup source type")),
@@ -1162,30 +1159,30 @@ fn drill_fields(ui: Ui, database: bool) -> impl Widget {
                 ))
             }),
             btn("Add acceptance check",move||add.state.revise(|s|{
-                if s.backups.drill_inputs.len()<arcnix_core::recovery_drills::MAX_CHECKS{s.backups.drill_inputs.push(DrillInput::default());}
-            })).enabled(state.map(|s|s.backups.drill_inputs.len()<arcnix_core::recovery_drills::MAX_CHECKS)),
+                if s.backups.drill_inputs.len()<recovery_drills::MAX_CHECKS{s.backups.drill_inputs.push(DrillInput::default());}
+            })).enabled(state.map(|s|s.backups.drill_inputs.len()<recovery_drills::MAX_CHECKS)),
         ))
     })
 }
 fn confirmation_summary(s: &State, policy: &Policy) -> String {
-    use arcnix_core::backup_evidence::Kind;
+    use arcnix_core::maintenance::backup_evidence::Kind;
     let mut kinds = vec![Kind::Backup, Kind::IntegrityCheck, Kind::FileRestore];
     if policy.database.is_none()
         || policy
             .database
             .as_ref()
-            .is_some_and(|d| d.engine == arcnix_core::database_backups::Engine::PostgreSql)
+            .is_some_and(|d| d.engine == database_backups::Engine::PostgreSql)
     {
         kinds.push(Kind::RecoveryDrill);
     }
     if policy
         .database
         .as_ref()
-        .is_some_and(|d| d.engine == arcnix_core::database_backups::Engine::PostgreSql)
+        .is_some_and(|d| d.engine == database_backups::Engine::PostgreSql)
     {
         kinds.push(Kind::DatabaseRestore);
     }
-    let revision = arcnix_core::backup_evidence::TaskInfo::policy_revision(policy);
+    let revision = backup_evidence::TaskInfo::policy_revision(policy);
     let mut lines = Vec::new();
     for server in &policy.servers {
         let name = s

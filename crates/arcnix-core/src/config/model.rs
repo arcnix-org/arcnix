@@ -176,9 +176,9 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub script_presets: Vec<crate::script_parameters::Preset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub backup_evidence: Vec<crate::backup_evidence::Evidence>,
+    pub backup_evidence: Vec<crate::maintenance::backup_evidence::Evidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub backup_policies: Vec<crate::backups::Policy>,
+    pub backup_policies: Vec<crate::maintenance::backups::Policy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub snippets: Vec<crate::operations::Snippet>,
     pub groups: Vec<ServerGroup>,

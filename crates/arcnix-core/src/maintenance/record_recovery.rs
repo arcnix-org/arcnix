@@ -2,8 +2,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::cleanup_records as records;
-use crate::record_maintenance::Account;
+use crate::maintenance::record_maintenance::Account;
+use crate::maintenance::{cleanup_records as records, configurations, record_cleanup};
 use crate::remote_tasks::validate_id;
 pub const ROOT: &str = "/var/lib/arcnix/record-recoveries";
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -175,7 +175,7 @@ pub struct Prepared {
 }
 impl Prepared {
     pub fn command(&self) -> Result<String> {
-        crate::record_cleanup::frozen_command(
+        record_cleanup::frozen_command(
             ROOT,
             &self.id,
             &self.request_sha256,
@@ -215,7 +215,7 @@ impl Job {
         }
         let mut template=crate::scripts::Template::custom(crate::operations::Snippet{ parameters: vec![], id:"builtin:record-recovery".into(),name:if action==Action::Export{"Export residual files"}else{"Release exported residual copies"}.into(),description:"Server-owned residual recovery with a separate export and verified release.".into(),command:"Reauthenticate, inspect every residual file plan, then submit. Export preserves the quarantine. Release requires a completed copy and verifies its checksums before removing any source files.".into(),administrator:true});
         template.recovery = Some(self.clone());
-        template.revision = crate::configurations::hash(&digest)[..16].into();
+        template.revision = configurations::hash(&digest)[..16].into();
         Ok(template)
     }
     pub fn contains(&self, id: &str) -> bool {
@@ -248,7 +248,7 @@ mod tests {
     fn detail() -> records::Detail {
         let absent = serde_json::json!({"state":"absent","identity":null,"logical_bytes":null,"allocated_bytes":null});
         let objects=["output","result","record.json"].into_iter().map(|name|serde_json::json!({"name":name,"saved_removed":false,"saved_pending":name=="output","normal":absent,"quarantine":if name=="output"{absent.clone()}else{serde_json::json!({"state":"matching","identity":"a".repeat(64),"logical_bytes":2,"allocated_bytes":4096})}})).collect::<Vec<_>>();
-        serde_json::from_value(serde_json::json!({"version":1,"root":crate::record_cleanup::ROOT,"sampled":1700000001,"record":{"id":"cleanup-1","modified":1700000000,"phase":"interrupted","scope":"task","selected_count":1,"processed_count":1,"removed_files":0,"pending_files":1,"service":"failed","issue":null},"scope":"task","account":{"uid":1001,"home":"/home/test 中文 '$"},"policy":{"min_age_days":7,"keep_latest":10},"record_root":"/home/test 中文 '$/.local/state/arcnix/tasks","report_path":format!("{}/cleanup-1/report.json",crate::record_cleanup::ROOT),"request_identity":"b".repeat(64),"report_identity":"c".repeat(64),"quarantine_path":"/home/test 中文 '$/.local/state/arcnix/tasks/.arcnix-cleanup-cleanup-1","quarantine_present":true,"quarantine_identity":"d".repeat(64),"quarantine_complete":true,"issues":[],"error":null,"records":[{"id":"original-1","saved_phase":"quarantined","normal_present":false,"quarantine_present":true,"directory_proven":true,"objects":objects}],"recoveries":[{"id":"export-1","source":"cleanup-1","action":"export","phase":"completed","service":"inactive","destination":format!("{ROOT}/export-1/files"),"file_count":2,"logical_bytes":4,"manifest_identity":"e".repeat(64),"manifest_sha256":"f".repeat(64),"issue":null}]})).unwrap()
+        serde_json::from_value(serde_json::json!({"version":1,"root":record_cleanup::ROOT,"sampled":1700000001,"record":{"id":"cleanup-1","modified":1700000000,"phase":"interrupted","scope":"task","selected_count":1,"processed_count":1,"removed_files":0,"pending_files":1,"service":"failed","issue":null},"scope":"task","account":{"uid":1001,"home":"/home/test 中文 '$"},"policy":{"min_age_days":7,"keep_latest":10},"record_root":"/home/test 中文 '$/.local/state/arcnix/tasks","report_path":format!("{}/cleanup-1/report.json",record_cleanup::ROOT),"request_identity":"b".repeat(64),"report_identity":"c".repeat(64),"quarantine_path":"/home/test 中文 '$/.local/state/arcnix/tasks/.arcnix-cleanup-cleanup-1","quarantine_present":true,"quarantine_identity":"d".repeat(64),"quarantine_complete":true,"issues":[],"error":null,"records":[{"id":"original-1","saved_phase":"quarantined","normal_present":false,"quarantine_present":true,"directory_proven":true,"objects":objects}],"recoveries":[{"id":"export-1","source":"cleanup-1","action":"export","phase":"completed","service":"inactive","destination":format!("{ROOT}/export-1/files"),"file_count":2,"logical_bytes":4,"manifest_identity":"e".repeat(64),"manifest_sha256":"f".repeat(64),"issue":null}]})).unwrap()
     }
     #[test]
     fn recovery_requires_stopped_proven_source_and_the_exact_completed_export() {
@@ -319,7 +319,7 @@ mod tests {
         assert!(
             execution
                 .command
-                .contains(&crate::configurations::hash(source().as_bytes()))
+                .contains(&configurations::hash(source().as_bytes()))
         );
         assert!(plan.stage_command(&actor, "../../escape").is_err());
         let valid = serde_json::json!({"version":1,"id":"export-2","destination":format!("{ROOT}/export-2/files"),"file_count":2,"request_sha256":"a".repeat(64),"runner_sha256":"b".repeat(64)});

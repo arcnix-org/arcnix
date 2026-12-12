@@ -9,9 +9,10 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
 
-use crate::configurations::hash;
+use crate::maintenance::audit_cleanup;
+use crate::maintenance::configurations::hash;
+use crate::maintenance::record_maintenance::Account;
 use crate::private_program::Purpose;
-use crate::record_maintenance::Account;
 use crate::{operations, remote_tasks};
 
 pub const ROOT: &str = "/var/lib/arcnix/task-stops";
@@ -272,9 +273,9 @@ impl Plan {
             (is_root, sudo, password),
         )
     }
-    pub fn parse_prepared(&self, raw: &str, id: &str) -> Result<crate::audit_cleanup::Prepared> {
+    pub fn parse_prepared(&self, raw: &str, id: &str) -> Result<audit_cleanup::Prepared> {
         ensure!(raw.len() <= 8192, "Task preparation response is too large");
-        let prepared: crate::audit_cleanup::Prepared = serde_json::from_str(raw)?;
+        let prepared: audit_cleanup::Prepared = serde_json::from_str(raw)?;
         ensure!(
             prepared.version == 1
                 && prepared.id == id
@@ -286,8 +287,8 @@ impl Plan {
         Ok(prepared)
     }
 }
-pub fn frozen_command(prepared: &crate::audit_cleanup::Prepared) -> Result<String> {
-    crate::record_cleanup::frozen_command(
+pub fn frozen_command(prepared: &audit_cleanup::Prepared) -> Result<String> {
+    crate::maintenance::record_cleanup::frozen_command(
         ROOT,
         &prepared.id,
         &prepared.request_sha256,

@@ -5,7 +5,8 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::backups::{self, Action};
+use crate::maintenance::backups::{self, Action};
+use crate::maintenance::{backup_evidence, database_backups, snapshot_files};
 use crate::remote_tasks::{quote, validate_id};
 
 const PROGRAM: &str = include_str!("recovery_drills.py");
@@ -134,7 +135,7 @@ impl Description {
             "Recovery drill snapshot scope is too large"
         );
         for path in &self.snapshot_paths {
-            crate::snapshot_files::validate_path(path, false)?;
+            snapshot_files::validate_path(path, false)?;
         }
         ensure!(
             !self.checks.is_empty() && self.checks.len() <= MAX_CHECKS,
@@ -151,7 +152,7 @@ impl Description {
                         sha256,
                     },
                 ) => {
-                    crate::snapshot_files::validate_path(destination, false)?;
+                    snapshot_files::validate_path(destination, false)?;
                     ensure!(
                         !self.snapshot_paths.iter().any(|root| {
                             let a = destination.trim_end_matches('/');
@@ -162,7 +163,7 @@ impl Description {
                         }),
                         "Drill destination must be outside all original snapshot paths"
                     );
-                    crate::snapshot_files::validate_path(path, false)?;
+                    snapshot_files::validate_path(path, false)?;
                     ensure!(
                         self.snapshot_paths.iter().any(|root| path == root
                             || path.starts_with(&format!("{}/", root.trim_end_matches('/')))),
@@ -197,7 +198,7 @@ impl Description {
                         self.snapshot_paths.len() == 1,
                         "Recovery drills require one matching PostgreSQL export path"
                     );
-                    crate::database_backups::Connection {
+                    database_backups::Connection {
                         host: host.clone(),
                         port: *port,
                         name: database.clone(),
@@ -205,8 +206,8 @@ impl Description {
                         auth_file: "/server-auth-reference".into(),
                     }
                     .validate()?;
-                    crate::database_backups::identifier(schema)?;
-                    crate::database_backups::identifier(table)?;
+                    database_backups::identifier(schema)?;
+                    database_backups::identifier(table)?;
                     ensure!(
                         *minimum_rows <= (1u64 << 48),
                         "Minimum row count is too large"
@@ -291,7 +292,7 @@ impl Job {
         let description = Description {
             version: 1,
             policy: self.backup.policy.id.clone(),
-            policy_revision: crate::backup_evidence::TaskInfo::policy_revision(&self.backup.policy),
+            policy_revision: backup_evidence::TaskInfo::policy_revision(&self.backup.policy),
             repository: self.backup.policy.repository.clone(),
             snapshot,
             origin_server,
@@ -393,7 +394,7 @@ impl Job {
         });
         let code = format!(
             "import base64,json,sys,zlib\nns={{'__name__':'arcnix_recovery_drill'}}\nexec(compile(zlib.decompress(base64.b64decode({})),'<arcnix-recovery-drill>','exec'),ns)\nsys.exit(ns['main'](json.loads(base64.b64decode(sys.argv[1]))))",
-            quote(&crate::record_maintenance::compressed(
+            quote(&crate::maintenance::record_maintenance::compressed(
                 PROGRAM.replace("\r\n", "\n").as_bytes()
             )?)
         );
@@ -878,7 +879,7 @@ mod tests {
     }
     #[test]
     fn postgres_payload_remains_bounded_after_sudo_and_systemd_quoting() -> Result<()> {
-        use crate::database_backups::{Connection, Database, Engine, Restore};
+        use crate::maintenance::database_backups::{Connection, Database, Engine, Restore};
         let mut j = job();
         let mut overlap = j.clone();
         overlap.backup.policy.source = "/srv/new-site".into();
@@ -1002,15 +1003,15 @@ mod tests {
         let r = complete(&job);
         let mut task: crate::tasks::Task = serde_json::from_value(serde_json::json!({
             "id":"task","name":"Drill","script_id":"typed","revision":r.revision,"created":1,
-            "drill":r.description,"backup":crate::backup_evidence::TaskInfo::from_drill(&job)?,
+            "drill":r.description,"backup":backup_evidence::TaskInfo::from_drill(&job)?,
             "targets":[{"id":"two","name":"Two","endpoint":"user@host:22","fingerprint":"known",
                 "status":"Succeeded","preview":"","output":packet(&r),"exit_code":0}]
         }))?;
         task.confirm_required_checks();
         assert_eq!(task.targets[0].status, crate::tasks::Status::Succeeded);
         let mut records = vec![];
-        crate::backup_evidence::observe(&mut records, &task, &task.targets[0], 2);
-        assert_eq!(records[0].kind, crate::backup_evidence::Kind::RecoveryDrill);
+        backup_evidence::observe(&mut records, &task, &task.targets[0], 2);
+        assert_eq!(records[0].kind, backup_evidence::Kind::RecoveryDrill);
         assert_eq!(
             records[0].last_success.as_ref().unwrap().drill_checks,
             Some(1)
@@ -1018,7 +1019,7 @@ mod tests {
         task.id = "second".into();
         task.created = 3;
         task.targets[0].output = "exit 0; incomplete drill".into();
-        crate::backup_evidence::observe(&mut records, &task, &task.targets[0], 4);
+        backup_evidence::observe(&mut records, &task, &task.targets[0], 4);
         assert_eq!(records[0].latest.status, crate::tasks::Status::Unknown);
         assert_eq!(records[0].last_success.as_ref().unwrap().task, "task");
         task.confirm_required_checks();

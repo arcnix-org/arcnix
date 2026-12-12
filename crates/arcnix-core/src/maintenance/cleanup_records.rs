@@ -4,13 +4,14 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{operations, record_cleanup, record_maintenance as storage, remote_tasks};
+use crate::maintenance::{audit_storage, record_cleanup, record_maintenance as storage};
+use crate::{operations, remote_tasks};
 
 #[derive(Clone)]
 pub enum Query {
     List(u32),
     Detail(String),
-    Storage(crate::audit_storage::Request),
+    Storage(audit_storage::Request),
     AuditDetail(String),
 }
 pub fn execution(
@@ -32,10 +33,15 @@ pub fn execution(
             ("detail", id.clone())
         }
         Query::AuditDetail(id) => {
-            return crate::audit_details::execution(id, is_root, sudo_available, password);
+            return crate::maintenance::audit_details::execution(
+                id,
+                is_root,
+                sudo_available,
+                password,
+            );
         }
         Query::Storage(request) => {
-            return crate::audit_storage::execution(request, is_root, sudo_available, password);
+            return audit_storage::execution(request, is_root, sudo_available, password);
         }
     };
     let source = crate::maintenance::programs::Program::Reports.source();
@@ -368,7 +374,7 @@ pub fn parse_detail(raw: &str, id: &str) -> Result<Detail> {
             && detail.record_root != "/"
             && path(&detail.account.home)
             && (detail.scope != storage::Scope::Configuration
-                || detail.record_root == crate::configurations::ROOT)
+                || detail.record_root == crate::maintenance::configurations::ROOT)
             && detail.report_path == format!("{}/{id}/report.json", record_cleanup::ROOT)
             && detail.quarantine_path == format!("{}/.arcnix-cleanup-{id}", detail.record_root),
         "Cleanup detail escaped its original store"
@@ -422,7 +428,7 @@ pub fn parse_detail(raw: &str, id: &str) -> Result<Detail> {
         if recovery.issue.is_none() {
             let destination_id = recovery
                 .destination
-                .strip_prefix(crate::record_recovery::ROOT)
+                .strip_prefix(crate::maintenance::record_recovery::ROOT)
                 .and_then(|v| v.strip_prefix('/'))
                 .and_then(|v| v.strip_suffix("/files"))
                 .ok_or_else(|| anyhow::anyhow!("Invalid residual export destination"))?;

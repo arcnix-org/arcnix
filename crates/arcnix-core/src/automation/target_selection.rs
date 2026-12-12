@@ -147,6 +147,7 @@ fn validate_scoped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::maintenance::backups;
     use crate::operations::Snippet;
     use crate::{ServerGroup, TrustedHost};
     fn setup() -> (AppConfig, Template) {
@@ -268,7 +269,7 @@ mod tests {
             filter.visible(&config, &template, &selected)[0].id,
             "server-1"
         );
-        let policy = crate::backups::Policy {
+        let policy = backups::Policy {
             name: "Website".into(),
             repository: "/backup".into(),
             password_file: "/secrets/restic".into(),
@@ -276,9 +277,9 @@ mod tests {
             servers: vec!["server-1".into()],
             ..Default::default()
         };
-        template.backup = Some(crate::backups::Job {
+        template.backup = Some(backups::Job {
             policy,
-            action: crate::backups::Action::Backup,
+            action: backups::Action::Backup,
         });
         filter.tag = "web".into();
         assert!(filter.visible(&config, &template, &selected).is_empty());
@@ -286,7 +287,7 @@ mod tests {
     #[test]
     fn bulk_selection_preserves_scope_trust_endpoint_and_capacity_guards() {
         let (mut config, mut template) = setup();
-        let policy = crate::backups::Policy {
+        let policy = backups::Policy {
             name: "Website".into(),
             repository: "/backup".into(),
             password_file: "/secrets/restic".into(),
@@ -294,9 +295,9 @@ mod tests {
             servers: vec!["server-1".into()],
             ..Default::default()
         };
-        template.backup = Some(crate::backups::Job {
+        template.backup = Some(backups::Job {
             policy,
-            action: crate::backups::Action::Backup,
+            action: backups::Action::Backup,
         });
         let selected = Filter::default()
             .add_visible(&config, &template, &HashSet::new())

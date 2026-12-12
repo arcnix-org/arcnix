@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
 
+use crate::maintenance::configurations;
 use crate::operations::{self, ServiceAction, Snippet};
 use crate::packages::{self, PackageAction};
 
@@ -10,15 +11,15 @@ use crate::packages::{self, PackageAction};
 pub struct Template {
     source: crate::script_parameters::Source,
     external_recovery_targets: bool,
-    pub drill: Option<crate::recovery_drills::Job>,
+    pub drill: Option<crate::maintenance::recovery_drills::Job>,
     pub installation: Option<crate::installers::Definition>,
-    pub recovery: Option<crate::record_recovery::Job>,
-    pub cleanup: Option<crate::record_cleanup::Job>,
-    pub audit_cleanup: Option<crate::audit_cleanup::Job>,
+    pub recovery: Option<crate::maintenance::record_recovery::Job>,
+    pub cleanup: Option<crate::maintenance::record_cleanup::Job>,
+    pub audit_cleanup: Option<crate::maintenance::audit_cleanup::Job>,
     pub service: Option<ServiceOperation>,
-    pub configuration: Option<crate::configurations::Job>,
-    configuration_targets: BTreeMap<String, std::sync::Arc<crate::configurations::Job>>,
-    pub backup: Option<crate::backups::Job>,
+    pub configuration: Option<configurations::Job>,
+    configuration_targets: BTreeMap<String, std::sync::Arc<configurations::Job>>,
+    pub backup: Option<crate::maintenance::backups::Job>,
     pub snippet: Snippet,
     pub revision: String,
     pub package_action: Option<PackageAction>,
@@ -148,7 +149,7 @@ impl Template {
     }
     pub fn with_configuration_targets(
         mut self,
-        jobs: BTreeMap<String, crate::configurations::Job>,
+        jobs: BTreeMap<String, configurations::Job>,
     ) -> Result<Self> {
         let base = self
             .configuration
@@ -167,9 +168,9 @@ impl Template {
                     && job.record.restore_from.is_none()
                     && base.record.spec.same_options(&job.record.spec)
                     && job.content.as_ref().is_some_and(|c| !c.is_empty()
-                        && c.len() <= crate::configurations::LIMIT
+                        && c.len() <= configurations::LIMIT
                         && !c.contains(['\0', '\r'])
-                        && crate::configurations::hash(c.as_bytes()) == job.record.spec.sha256),
+                        && configurations::hash(c.as_bytes()) == job.record.spec.sha256),
                 "Configuration candidates do not match the reviewed publication"
             );
         }
@@ -177,9 +178,9 @@ impl Template {
             .iter()
             .map(|(id, j)| (id.clone(), j.record.clone()))
             .collect::<BTreeMap<_, _>>();
-        self.revision =
-            crate::configurations::hash(&serde_json::to_vec(&(&self.revision, &records))?)[..16]
-                .to_owned();
+        self.revision = configurations::hash(&serde_json::to_vec(&(&self.revision, &records))?)
+            [..16]
+            .to_owned();
         self.configuration = jobs.values().next().cloned();
         self.snippet.command = self.configuration.as_ref().unwrap().review();
         self.configuration_targets = jobs
@@ -188,7 +189,7 @@ impl Template {
             .collect();
         Ok(self)
     }
-    pub fn configuration_records(&self) -> Option<BTreeMap<String, crate::configurations::Record>> {
+    pub fn configuration_records(&self) -> Option<BTreeMap<String, configurations::Record>> {
         (!self.configuration_targets.is_empty()).then(|| {
             self.configuration_targets
                 .iter()

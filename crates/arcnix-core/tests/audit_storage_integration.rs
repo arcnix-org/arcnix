@@ -7,7 +7,7 @@ fn audit_inventory_and_preview_preserve_bytes_and_protect_evidence() -> anyhow::
     use std::process::{Command, Stdio};
 
     use anyhow::ensure;
-    use arcnix_core::audit_storage::{self as audit, Action, Policy, Request, Scope};
+    use arcnix_core::maintenance::audit_storage::{self as audit, Action, Policy, Request, Scope};
     use arcnix_core::remote_tasks::quote;
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {

@@ -4,8 +4,9 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::cleanup_records::Location;
-use crate::{audit_cleanup, record_maintenance, remote_tasks};
+use crate::maintenance::cleanup_records::Location;
+use crate::maintenance::{audit_cleanup, record_cleanup, record_maintenance};
+use crate::remote_tasks;
 
 pub fn execution(
     id: &str,
@@ -109,7 +110,7 @@ pub fn parse(raw: &str, id: &str) -> Result<Detail> {
         detail.version == 1
             && detail.id == id
             && detail.root == audit_cleanup::ROOT
-            && detail.source_root == crate::record_cleanup::ROOT
+            && detail.source_root == record_cleanup::ROOT
             && detail.report_path == format!("{}/{id}/report.json", audit_cleanup::ROOT)
             && detail.quarantine_path == format!("{}/{id}/quarantine", audit_cleanup::ROOT),
         "Audit cleanup details do not match the requested record"
@@ -253,7 +254,7 @@ mod tests {
         let absent =
             json!({"state":"absent","identity":null,"logical_bytes":null,"allocated_bytes":null});
         let files=["request.json","report.json","runner.py"].map(|name|json!({"name":name,"removal":"not_recorded","original":absent,"quarantine":absent}));
-        json!({"version":1,"id":"inspect-1","root":audit_cleanup::ROOT,"source_root":crate::record_cleanup::ROOT,"report_path":format!("{}/inspect-1/report.json",audit_cleanup::ROOT),"quarantine_path":format!("{}/inspect-1/quarantine",audit_cleanup::ROOT),"sampled":100,"phase":"interrupted","service_before":"failed","service":"failed","stable":true,"selected_count":1,"request_identity":"a".repeat(64),"report_identity":"b".repeat(64),"error":null,"issues":[],"records":[{"id":"source-1","phase":null,"original_present":false,"quarantine_present":false,"quarantine_proven":false,"objects":files}]})
+        json!({"version":1,"id":"inspect-1","root":audit_cleanup::ROOT,"source_root":record_cleanup::ROOT,"report_path":format!("{}/inspect-1/report.json",audit_cleanup::ROOT),"quarantine_path":format!("{}/inspect-1/quarantine",audit_cleanup::ROOT),"sampled":100,"phase":"interrupted","service_before":"failed","service":"failed","stable":true,"selected_count":1,"request_identity":"a".repeat(64),"report_identity":"b".repeat(64),"error":null,"issues":[],"records":[{"id":"source-1","phase":null,"original_present":false,"quarantine_present":false,"quarantine_proven":false,"objects":files}]})
     }
     fn read(frame: &Value) -> Result<Detail> {
         parse(&frame.to_string(), "inspect-1")

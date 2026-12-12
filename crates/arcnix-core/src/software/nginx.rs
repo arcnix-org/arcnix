@@ -3,7 +3,7 @@
 //! A server can run Nginx itself, in Docker containers, or both; each is an
 //! instance. Reading runs as the SSH account. Every change runs as a reviewed
 //! administrator task: service and site switches as short shell scripts, and
-//! file edits through [`crate::configurations`], which checks the complete
+//! file edits through [`crate::maintenance::configurations`], which checks the complete
 //! configuration before replacing a file and puts the old file back if Nginx
 //! stops answering.
 //!
@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
-use crate::configurations;
+use crate::maintenance::configurations;
 pub use crate::nginx_config::Serves;
 use crate::nginx_config::{self, Summary};
 use crate::operations::Snippet;

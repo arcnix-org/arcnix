@@ -7,8 +7,8 @@ fn private_records_paginate_compare_and_refuse_unsafe_restore_sources() -> anyho
     use std::process::{Command, Stdio};
 
     use anyhow::ensure;
-    use arcnix_core::configuration_records::{self as records, Query};
-    use arcnix_core::configurations::{self, Job, Kind, Spec};
+    use arcnix_core::maintenance::configuration_records::{self as records, Query};
+    use arcnix_core::maintenance::configurations::{self, Job, Kind, Spec};
     use arcnix_core::remote_tasks::quote;
 
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;

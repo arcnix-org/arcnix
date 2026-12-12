@@ -9,8 +9,9 @@ fn audit_cleanup_survives_submission_and_preserves_protected_and_partial_evidenc
     use std::time::{Duration, Instant};
 
     use anyhow::ensure;
-    use arcnix_core::record_maintenance::Account;
-    use arcnix_core::{audit_cleanup as cleanup, audit_storage as audit, remote_tasks as jobs};
+    use arcnix_core::maintenance::record_maintenance::Account;
+    use arcnix_core::maintenance::{audit_cleanup as cleanup, audit_storage as audit};
+    use arcnix_core::remote_tasks as jobs;
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {
         let mut child = Command::new("wsl.exe")
@@ -92,15 +93,19 @@ fn audit_cleanup_survives_submission_and_preserves_protected_and_partial_evidenc
             uid: 0,
         };
         let name = |n: usize| seed["names"][n].as_str().unwrap().to_owned();
-        let details = |id: &str| -> anyhow::Result<arcnix_core::audit_details::Detail> {
-            arcnix_core::audit_details::parse(
-                &namespace(
-                    &arcnix_core::audit_details::execution(id, true, false, false)?.command,
-                    &[],
-                )?,
-                id,
-            )
-        };
+        let details =
+            |id: &str| -> anyhow::Result<arcnix_core::maintenance::audit_details::Detail> {
+                arcnix_core::maintenance::audit_details::parse(
+                    &namespace(
+                        &arcnix_core::maintenance::audit_details::execution(
+                            id, true, false, false,
+                        )?
+                        .command,
+                        &[],
+                    )?,
+                    id,
+                )
+            };
         let preview = |ids: Vec<String>| -> anyhow::Result<audit::View> {
             let request = audit::Request {
                 scope: audit::Scope::Cleanup,

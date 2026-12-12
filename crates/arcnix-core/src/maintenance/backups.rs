@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::maintenance::{database_backups, snapshot_files};
 use crate::operations::Snippet;
 use crate::remote_tasks::quote;
 use crate::scripts::Template;
@@ -16,7 +17,7 @@ pub struct Policy {
     pub password_file: String,
     pub source: String,
     #[serde(default)]
-    pub database: Option<crate::database_backups::Database>,
+    pub database: Option<database_backups::Database>,
     #[serde(default)]
     pub excludes: Vec<String>,
     #[serde(default)]
@@ -256,7 +257,7 @@ pub enum Action {
     RestoreDatabase {
         snapshot: String,
         origin_server: String,
-        restore: crate::database_backups::Restore,
+        restore: database_backups::Restore,
     },
     Restore {
         snapshot: String,
@@ -291,7 +292,7 @@ impl Action {
             validate_server_id(origin_server)?;
             absolute_path(destination)?;
             if !paths.is_empty() {
-                crate::snapshot_files::validate_selection(paths)?;
+                snapshot_files::validate_selection(paths)?;
             }
         }
         if let Self::RestoreDatabase {
@@ -414,7 +415,7 @@ impl Job {
                         quote(snapshot)
                     )
                 } else {
-                    crate::snapshot_files::selection_command(p, origin_server, snapshot, paths)?
+                    snapshot_files::selection_command(p, origin_server, snapshot, paths)?
                 }
             ),
             Action::RestoreDatabase {
@@ -425,7 +426,7 @@ impl Job {
                 ensure!(
                     p.database
                         .as_ref()
-                        .is_some_and(|d| d.engine == crate::database_backups::Engine::PostgreSql),
+                        .is_some_and(|d| d.engine == database_backups::Engine::PostgreSql),
                     "Choose a PostgreSQL backup policy"
                 );
                 ensure!(
@@ -502,7 +503,7 @@ impl Job {
                 ensure!(
                     p.database
                         .as_ref()
-                        .is_some_and(|d| d.engine == crate::database_backups::Engine::PostgreSql),
+                        .is_some_and(|d| d.engine == database_backups::Engine::PostgreSql),
                     "Choose a PostgreSQL backup policy"
                 );
                 ensure!(
@@ -541,18 +542,13 @@ impl Job {
                 } else {
                     format!(
                         "(\n{}\n) >/dev/null\n",
-                        crate::snapshot_files::selection_command(
-                            p,
-                            origin_server,
-                            snapshot,
-                            paths
-                        )?
+                        snapshot_files::selection_command(p, origin_server, snapshot, paths)?
                     )
                 };
                 let includes = if paths.is_empty() {
                     String::new()
                 } else {
-                    crate::snapshot_files::include_arguments(paths)?
+                    snapshot_files::include_arguments(paths)?
                 };
                 format!(
                     "{}{checked}umask 077\nmkdir -- {dest}\nexec {base} restore --verify --json --target {dest}{includes} {snapshot}",
@@ -575,7 +571,7 @@ impl Job {
         } = &self.action
             && !paths.is_empty()
         {
-            return crate::snapshot_files::verify_selection(
+            return snapshot_files::verify_selection(
                 text,
                 &self.policy,
                 origin_server,
@@ -604,7 +600,7 @@ impl Job {
                     snapshots[0]
                         .tags
                         .iter()
-                        .any(|t| t == crate::database_backups::Engine::PostgreSql.tag()),
+                        .any(|t| t == database_backups::Engine::PostgreSql.tag()),
                     "Snapshot is not a PostgreSQL export"
                 );
                 ensure!(

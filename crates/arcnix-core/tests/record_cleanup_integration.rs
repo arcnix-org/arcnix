@@ -8,10 +8,11 @@ fn cleanup_revalidates_freezes_and_survives_the_submitting_process() -> anyhow::
     use std::time::{Duration, Instant};
 
     use anyhow::ensure;
-    use arcnix_core::{
+    use arcnix_core::maintenance::{
         cleanup_records as audits, configurations, record_cleanup as cleanup,
-        record_maintenance as storage, record_recovery as recovery, remote_tasks,
+        record_maintenance as storage, record_recovery as recovery,
     };
+    use arcnix_core::remote_tasks;
     use base64::Engine;
     use remote_tasks::quote;
 
@@ -624,18 +625,21 @@ for n,name in enumerate({configs}):
             std::thread::sleep(Duration::from_millis(100));
         }
         let copied = format!("{}/{export_id}/files/{}/result", recovery::ROOT, names[4]);
-        let inspect_export = |id: &str| -> anyhow::Result<arcnix_core::export_download::Snapshot> {
-            arcnix_core::export_download::parse_snapshot(
-                &run(
-                    &arcnix_core::export_download::inspect_execution(id, true, false, false)?
+        let inspect_export =
+            |id: &str| -> anyhow::Result<arcnix_core::maintenance::export_download::Snapshot> {
+                arcnix_core::maintenance::export_download::parse_snapshot(
+                    &run(
+                        &arcnix_core::maintenance::export_download::inspect_execution(
+                            id, true, false, false,
+                        )?
                         .command,
-                )?,
-                id,
-            )
-        };
+                    )?,
+                    id,
+                )
+            };
         let bundle_export =
-            |snapshot: &arcnix_core::export_download::Snapshot| -> anyhow::Result<()> {
-                let execution = arcnix_core::export_download::stream_execution(
+            |snapshot: &arcnix_core::maintenance::export_download::Snapshot| -> anyhow::Result<()> {
+                let execution = arcnix_core::maintenance::export_download::stream_execution(
                     &snapshot.request,
                     true,
                     false,
@@ -653,11 +657,12 @@ for n,name in enumerate({configs}):
         bundle_export(&downloaded)?;
         let mut stale = downloaded.request.clone();
         stale.manifest_sha256 = "0".repeat(64);
-        let refuse_bundle = |request: &arcnix_core::export_download::Request,
+        let refuse_bundle = |request: &arcnix_core::maintenance::export_download::Request,
                              reason: &str|
          -> anyhow::Result<()> {
-            let execution =
-                arcnix_core::export_download::stream_execution(request, true, false, false)?;
+            let execution = arcnix_core::maintenance::export_download::stream_execution(
+                request, true, false, false,
+            )?;
             let code = format!(
                 "import subprocess\np=subprocess.run(['/bin/sh','-c',{}],capture_output=True);assert p.returncode!=0 and b'ARCNIX_EXPORT_ZIP_V1' not in p.stderr and {}.encode() in p.stderr,p.stderr",
                 serde_json::to_string(&execution.command)?,

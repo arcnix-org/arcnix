@@ -2,9 +2,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::audit_storage as audit;
+use crate::maintenance::record_maintenance::Account;
+use crate::maintenance::{audit_storage as audit, configurations};
 use crate::private_program::Purpose;
-use crate::record_maintenance::Account;
 
 pub const ROOT: &str = "/var/lib/arcnix/audit-cleanups";
 #[derive(Clone, Debug, Serialize)]
@@ -96,7 +96,7 @@ impl Plan {
             prepared.version == 1
                 && prepared.id == id
                 && prepared.candidates == self.count()
-                && prepared.request_sha256 == crate::configurations::hash(&self.request()?),
+                && prepared.request_sha256 == configurations::hash(&self.request()?),
             "Audit preparation does not match the reviewed request"
         );
         ensure!(
@@ -121,7 +121,7 @@ pub struct Prepared {
 }
 impl Prepared {
     pub fn command(&self) -> Result<String> {
-        crate::record_cleanup::frozen_command(
+        crate::maintenance::record_cleanup::frozen_command(
             ROOT,
             &self.id,
             &self.request_sha256,
@@ -165,7 +165,7 @@ impl Job {
         }
         let mut template=crate::scripts::Template::custom(crate::operations::Snippet{parameters:vec![],id:"builtin:audit-cleanup".into(),name:"Clean up audit records".into(),description:"Review exact audit evidence before irreversible server cleanup.".into(),command:"Review the selected servers and inspect each exact audit file plan before execution.".into(),administrator:true});
         template.audit_cleanup = Some(self.clone());
-        template.revision = crate::configurations::hash(&bytes)[..16].into();
+        template.revision = configurations::hash(&bytes)[..16].into();
         Ok(template)
     }
     pub fn contains(&self, id: &str) -> bool {
@@ -271,7 +271,7 @@ mod tests {
         );
         let execution = plan.prepare_execution(&actor, "task-1", false, true, true)?;
         assert!(execution.use_stdin_password && execution.command.len() < 32768);
-        let value = serde_json::json!({"version":1,"id":"task-1","request_sha256":crate::configurations::hash(&plan.request()?),"runner_sha256":"e".repeat(64),"candidates":1});
+        let value = serde_json::json!({"version":1,"id":"task-1","request_sha256":configurations::hash(&plan.request()?),"runner_sha256":"e".repeat(64),"candidates":1});
         let prepared = plan.parse_prepared(&value.to_string(), "task-1")?;
         assert!(prepared.command()?.contains(ROOT));
         for (key, value) in [
@@ -288,7 +288,7 @@ mod tests {
     }
     fn value_for(plan: &Plan) -> Result<serde_json::Value> {
         Ok(
-            serde_json::json!({"version":1,"id":"task-1","request_sha256":crate::configurations::hash(&plan.request()?),"runner_sha256":"e".repeat(64),"candidates":1}),
+            serde_json::json!({"version":1,"id":"task-1","request_sha256":configurations::hash(&plan.request()?),"runner_sha256":"e".repeat(64),"candidates":1}),
         )
     }
 }

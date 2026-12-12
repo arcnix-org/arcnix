@@ -4,6 +4,10 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::Result;
+use arcnix_core::maintenance::{
+    audit_details, audit_storage, backups, cleanup_records, configurations, record_maintenance,
+    snapshot_files,
+};
 use arcnix_core::observability::host_capabilities::ServiceChangePlanner;
 use arcnix_core::remote::{PendingConnection, RemoteSession};
 use arcnix_core::scripts::Template;
@@ -102,8 +106,8 @@ pub enum Event {
         id: String,
         snapshot: Snapshot,
     },
-    Snapshots(u64, Result<Vec<arcnix_core::backups::Snapshot>, String>),
-    SnapshotFiles(u64, Result<arcnix_core::snapshot_files::Page, String>),
+    Snapshots(u64, Result<Vec<backups::Snapshot>, String>),
+    SnapshotFiles(u64, Result<snapshot_files::Page, String>),
     Refreshed {
         task: String,
         id: String,
@@ -136,24 +140,24 @@ impl std::fmt::Display for ConfigurationFailure {
 }
 impl std::error::Error for ConfigurationFailure {}
 pub enum StorageResponse {
-    Inventory(Box<arcnix_core::record_maintenance::Inventory>),
-    Preview(Box<arcnix_core::record_maintenance::Preview>),
+    Inventory(Box<record_maintenance::Inventory>),
+    Preview(Box<record_maintenance::Preview>),
 }
 pub enum CleanupResponse {
-    Page(Box<arcnix_core::cleanup_records::Page>),
-    Detail(Box<arcnix_core::cleanup_records::Detail>),
-    Storage(Box<arcnix_core::audit_storage::View>),
-    AuditDetail(Box<arcnix_core::audit_details::Detail>),
+    Page(Box<cleanup_records::Page>),
+    Detail(Box<cleanup_records::Detail>),
+    Storage(Box<audit_storage::View>),
+    AuditDetail(Box<audit_details::Detail>),
 }
 pub fn cleanup_records(
     serial: u64,
     target: Target,
-    query: arcnix_core::cleanup_records::Query,
+    query: cleanup_records::Query,
     events: async_channel::Sender<Event>,
 ) {
     std::thread::spawn(move || {
         let result = (|| -> Result<_> {
-            use arcnix_core::cleanup_records as records;
+            use arcnix_core::maintenance::cleanup_records as records;
             let remote =
                 PendingConnection::open_for_known_host(&target.profile, &target.fingerprint)?
                     .authenticate(&target.secret, &target.fingerprint)?;
@@ -168,7 +172,7 @@ pub fn cleanup_records(
             )?;
             match query {
                 records::Query::AuditDetail(id) => {
-                    let mut detail = arcnix_core::audit_details::parse(&text, &id)?;
+                    let mut detail = audit_details::parse(&text, &id)?;
                     if let Some(error) = &mut detail.error {
                         *error = arcnix_core::tasks::redact_log(
                             error,
@@ -178,7 +182,7 @@ pub fn cleanup_records(
                     Ok(CleanupResponse::AuditDetail(Box::new(detail)))
                 }
                 records::Query::Storage(request) => Ok(CleanupResponse::Storage(Box::new(
-                    arcnix_core::audit_storage::parse(&text, &request)?,
+                    audit_storage::parse(&text, &request)?,
                 ))),
                 records::Query::List(offset) => Ok(CleanupResponse::Page(Box::new(
                     records::parse_page(&text, offset)?,
@@ -206,13 +210,13 @@ pub fn cleanup_records(
 pub fn record_storage(
     serial: u64,
     target: Target,
-    request: arcnix_core::record_maintenance::Request,
-    account: Option<arcnix_core::record_maintenance::Account>,
+    request: record_maintenance::Request,
+    account: Option<record_maintenance::Account>,
     events: async_channel::Sender<Event>,
 ) {
     std::thread::spawn(move || {
         let result = (|| -> Result<_> {
-            use arcnix_core::record_maintenance as storage;
+            use arcnix_core::maintenance::record_maintenance as storage;
             let remote =
                 PendingConnection::open_for_known_host(&target.profile, &target.fingerprint)?
                     .authenticate(&target.secret, &target.fingerprint)?;
@@ -510,7 +514,7 @@ pub fn read_command(
 }
 pub fn snapshots(
     serial: u64,
-    policy: arcnix_core::backups::Policy,
+    policy: backups::Policy,
     origin: String,
     target: Target,
     events: async_channel::Sender<Event>,
@@ -526,7 +530,7 @@ pub fn snapshots(
             );
             let command = policy.snapshots_command(&origin)?;
             let text = read_command(&remote, &command, policy.administrator, &target.sudo)?;
-            arcnix_core::backups::parse_snapshots(&text, &policy, &origin)
+            backups::parse_snapshots(&text, &policy, &origin)
         })()
         .map_err(|error| configuration_record_error(error, &target));
         let _ = events.send_blocking(Event::Snapshots(serial, result));
@@ -534,10 +538,10 @@ pub fn snapshots(
 }
 pub fn snapshot_files(
     serial: u64,
-    policy: arcnix_core::backups::Policy,
+    policy: backups::Policy,
     origin: String,
     target: Target,
-    query: arcnix_core::snapshot_files::Query,
+    query: snapshot_files::Query,
     events: async_channel::Sender<Event>,
 ) {
     std::thread::spawn(move || {
@@ -677,7 +681,7 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
             root == (uid == 0),
             "Audit cleanup actor identity changed during preflight"
         );
-        let actor = arcnix_core::record_maintenance::Account {
+        let actor = record_maintenance::Account {
             home: home.clone(),
             uid,
         };
@@ -714,7 +718,7 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
             root == (uid == 0),
             "Recovery actor identity changed during preflight"
         );
-        let actor = arcnix_core::record_maintenance::Account {
+        let actor = record_maintenance::Account {
             home: home.clone(),
             uid,
         };
@@ -781,7 +785,7 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
             remote.sftp_available(),
             "Configuration publication requires SFTP for private staging"
         );
-        let staging = arcnix_core::configurations::Job::staging(&home, task)?;
+        let staging = configurations::Job::staging(&home, task)?;
         let parent = staging.rsplit_once('/').unwrap().0;
         let result = remote.exec(&format!(
             "# arcnix:configurations:stage\nset -eu\numask 077\nmkdir -p -- {}\nmkdir -- {}",
@@ -792,11 +796,7 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
             result.exit_code == 0,
             "Cannot create a private configuration staging directory"
         );
-        remote.put_private_task_file(
-            &staging,
-            "runner.py",
-            arcnix_core::configurations::runner().as_bytes(),
-        )?;
+        remote.put_private_task_file(&staging, "runner.py", configurations::runner().as_bytes())?;
         remote.put_private_task_file(&staging, "request.json", &job.request()?)?;
         if let Some(content) = &job.content {
             remote.put_private_task_file(&staging, "candidate", content.as_bytes())?;
@@ -828,13 +828,11 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
             },
         )?;
         if result.exit_code != 0 || oversized {
-            let detail =
-                arcnix_core::configurations::preview_failure(&String::from_utf8_lossy(&response))
-                    .unwrap_or_default();
+            let detail = configurations::preview_failure(&String::from_utf8_lossy(&response))
+                .unwrap_or_default();
             return Err(ConfigurationFailure(detail).into());
         }
-        let checked =
-            arcnix_core::configurations::Preview::parse(&String::from_utf8(response)?, job, task)?;
+        let checked = configurations::Preview::parse(&String::from_utf8(response)?, job, task)?;
         let command = job.execute_command(task)?;
         Plan::Configuration(
             operations::Plan {
@@ -956,10 +954,12 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
                 .drill
                 .as_ref()
                 .map(|job| -> Result<_> {
-                    Ok(Box::new(arcnix_core::recovery_drills::SavedRequest {
-                        server: target.profile.id.clone(),
-                        description: job.description()?,
-                    }))
+                    Ok(Box::new(
+                        arcnix_core::maintenance::recovery_drills::SavedRequest {
+                            server: target.profile.id.clone(),
+                            description: job.description()?,
+                        },
+                    ))
                 })
                 .transpose()?,
             kind: if template.drill.is_some() {

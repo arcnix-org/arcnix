@@ -2,7 +2,7 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::backups::{Policy, Snapshot, server_tag, validate_snapshot_id};
+use crate::maintenance::backups::{Policy, Snapshot, server_tag, validate_snapshot_id};
 use crate::remote_tasks::quote;
 
 #[derive(Clone, Debug)]
@@ -84,7 +84,7 @@ fn request(policy: &Policy, server: &str, snapshot: &str) -> Result<serde_json::
 fn command(policy: &Policy, request: serde_json::Value) -> Result<String> {
     let code = format!(
         "import base64,json,signal,sys,zlib\nns={{'__name__':'arcnix_snapshot_files'}}\nexec(compile(zlib.decompress(base64.b64decode({})),'<arcnix-snapshot-files>','exec'),ns)\ndef timeout(*_):raise TimeoutError('Snapshot query interrupted or exceeded 45 seconds')\nfor sig in [signal.SIGALRM,signal.SIGTERM,signal.SIGHUP,signal.SIGINT]:signal.signal(sig,timeout)\nsignal.alarm(45)\ntry:ns['snapshot_files_main'](json.loads(sys.argv[1]))\nexcept Exception as error:\n print(str(error),file=sys.stderr);sys.exit(2)",
-        quote(&crate::record_maintenance::compressed(
+        quote(&crate::maintenance::record_maintenance::compressed(
             include_str!("snapshot_files.py")
                 .replace("\r\n", "\n")
                 .as_bytes()
@@ -222,6 +222,7 @@ pub fn include_arguments(paths: &[String]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::maintenance::backups;
     fn policy() -> Policy {
         Policy {
             id: "policy-1".into(),
@@ -289,9 +290,9 @@ mod tests {
         ] {
             assert!(validate_selection(&invalid).is_err());
         }
-        let job = crate::backups::Job {
+        let job = backups::Job {
             policy: policy.clone(),
-            action: crate::backups::Action::Restore {
+            action: backups::Action::Restore {
                 snapshot: "a".repeat(64),
                 origin_server: "one".into(),
                 destination: "/restore/new".into(),

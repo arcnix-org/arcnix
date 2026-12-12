@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
 
-use crate::configurations::{Job, LIMIT};
+use crate::maintenance::configurations::{Job, LIMIT};
 
 pub type Values = BTreeMap<String, String>;
 pub type Overrides = BTreeMap<String, Values>;
@@ -183,7 +183,7 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::configurations::{Kind, Spec};
+    use crate::maintenance::configurations::{Kind, Spec};
     fn spec() -> Spec {
         Spec {
             kind: Kind::Custom,
@@ -323,7 +323,7 @@ mod tests {
         }
         assert!(template.for_target("gamma").is_err() && !template.allows_target("gamma"));
         let targets=["alpha","beta"].map(|id|serde_json::json!({"id":id,"name":id,"endpoint":"user@host:22","fingerprint":"pinned","status":"Succeeded","preview":"","output":"","exit_code":0}));
-        let value = serde_json::json!({"id":"job-1","name":"Publish configuration","script_id":crate::configurations::SCRIPT_ID,"revision":template.revision,"created":1,"targets":targets,"configuration":template.configuration.as_ref().unwrap().record,"configuration_targets":template.configuration_records()});
+        let value = serde_json::json!({"id":"job-1","name":"Publish configuration","script_id":crate::maintenance::configurations::SCRIPT_ID,"revision":template.revision,"created":1,"targets":targets,"configuration":template.configuration.as_ref().unwrap().record,"configuration_targets":template.configuration_records()});
         let text = serde_json::to_string(&value)?;
         assert!(!text.contains("private-default-value") && !text.contains("private-beta-value"));
         let mut task: crate::tasks::Task = serde_json::from_str(&text)?;

@@ -8,7 +8,7 @@ fn reviewed_control_survives_submission_and_never_stops_replacements() -> anyhow
     use std::time::{Duration, Instant};
 
     use anyhow::{Result, ensure};
-    use arcnix_core::record_maintenance::Account;
+    use arcnix_core::maintenance::record_maintenance::Account;
     use arcnix_core::{remote_tasks as jobs, task_stops as stops};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -73,7 +73,9 @@ fn reviewed_control_survives_submission_and_never_stops_replacements() -> anyhow
         let execution = stops::inspect_execution(selection, true, true, false)?;
         stops::parse_snapshot(&run(&execution.command)?, selection)
     };
-    let prepare = |id: &str, plan: &stops::Plan| -> Result<arcnix_core::audit_cleanup::Prepared> {
+    let prepare = |id: &str,
+                   plan: &stops::Plan|
+     -> Result<arcnix_core::maintenance::audit_cleanup::Prepared> {
         let input = STANDARD.encode(plan.stage_input()?);
         run(&format!(
             "printf %s {} | base64 -d | sh -c {}",

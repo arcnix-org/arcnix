@@ -7,7 +7,7 @@ fn backup_restore_verify_and_retention_use_real_server_tools() -> anyhow::Result
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use arcnix_core::backups::{Action, Job, Policy, parse_snapshots};
+    use arcnix_core::maintenance::backups::{Action, Job, Policy, parse_snapshots};
     use arcnix_core::remote_tasks as jobs;
     let distribution = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let tools = std::env::var("ARCNIX_TEST_RESTIC_BIN_DIRECTORY")?;
@@ -80,7 +80,7 @@ fn backup_restore_verify_and_retention_use_real_server_tools() -> anyhow::Result
     let snapshots = parse_snapshots(&run(&p.snapshots_command("one")?)?, &p, "one")?;
     assert_eq!(snapshots.len(), 1);
     let original = snapshots[0].id.clone();
-    let query = arcnix_core::snapshot_files::Query {
+    let query = arcnix_core::maintenance::snapshot_files::Query {
         snapshot: original.clone(),
         directory: p.source.clone(),
         offset: 0,
@@ -92,7 +92,7 @@ fn backup_restore_verify_and_retention_use_real_server_tools() -> anyhow::Result
             .any(|e| e.path == format!("{}/{}", p.source, literal)),
         "Literal filename missing from snapshot browse"
     );
-    let page_query = arcnix_core::snapshot_files::Query {
+    let page_query = arcnix_core::maintenance::snapshot_files::Query {
         snapshot: original.clone(),
         directory: format!("{}/pages", p.source),
         offset: 100,

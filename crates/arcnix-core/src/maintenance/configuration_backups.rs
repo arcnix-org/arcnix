@@ -326,15 +326,17 @@ mod tests {
                 crate::script_parameters::Source::User,
                 "script",
             ));
-        config.backup_policies.push(crate::backups::Policy {
-            id: "p".into(),
-            name: "Website".into(),
-            source: "/srv/site".into(),
-            repository: "/backup/site".into(),
-            password_file: "/secrets/restic".into(),
-            servers: vec!["alpha".into()],
-            ..Default::default()
-        });
+        config
+            .backup_policies
+            .push(crate::maintenance::backups::Policy {
+                id: "p".into(),
+                name: "Website".into(),
+                source: "/srv/site".into(),
+                repository: "/backup/site".into(),
+                password_file: "/secrets/restic".into(),
+                servers: vec!["alpha".into()],
+                ..Default::default()
+            });
         config.validate().unwrap();
         config
     }

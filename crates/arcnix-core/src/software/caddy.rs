@@ -4,7 +4,7 @@
 //! containers, or both; each is an instance. Reading runs as the SSH
 //! account. Every change runs as a reviewed administrator task: service
 //! controls as short shell scripts, and Caddyfile edits through
-//! [`crate::configurations`], which runs `caddy validate` on the candidate
+//! [`crate::maintenance::configurations`], which runs `caddy validate` on the candidate
 //! before replacing the file, reloads, checks that the site still answers
 //! and puts the old file back if it doesn't.
 //!
@@ -13,7 +13,7 @@ use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
 use crate::caddy_config::{self, Structure};
-use crate::configurations;
+use crate::maintenance::configurations;
 use crate::operations::Snippet;
 use crate::remote::RemoteSession;
 use crate::remote_tasks::quote;

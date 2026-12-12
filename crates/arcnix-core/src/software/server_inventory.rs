@@ -1,7 +1,8 @@
 //! Local, time-labelled evidence summaries; no probes or health certification.
 use std::collections::HashMap;
 
-use crate::backup_evidence::{Confirmation, Evidence, Kind, TaskInfo};
+use crate::maintenance::backup_evidence::{Confirmation, Evidence, Kind, TaskInfo};
+use crate::maintenance::backups;
 use crate::tasks::Status;
 use crate::{AppConfig, ServerProfile};
 
@@ -128,9 +129,9 @@ pub fn rows(config: &AppConfig, now: u64, age: u64) -> Vec<Row> {
                                         s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit())
                                     })
                                     || c.destination.as_ref().is_none_or(|s| s.is_empty())
-                                    || c.snapshot.as_ref().is_none_or(|s| {
-                                        crate::backups::validate_snapshot_id(s).is_err()
-                                    })
+                                    || c.snapshot
+                                        .as_ref()
+                                        .is_none_or(|s| backups::validate_snapshot_id(s).is_err())
                                 {
                                     return None;
                                 }
@@ -222,8 +223,8 @@ mod tests {
             ..Default::default()
         }
     }
-    fn policy(id: &str) -> crate::backups::Policy {
-        crate::backups::Policy {
+    fn policy(id: &str) -> backups::Policy {
+        backups::Policy {
             id: id.into(),
             name: id.into(),
             repository: format!("/backup/{id}"),

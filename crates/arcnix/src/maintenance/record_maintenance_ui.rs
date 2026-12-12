@@ -1,5 +1,8 @@
 //! Global storage inspection and an explicit handoff to reviewed server cleanup.
-use arcnix_core::record_maintenance::{self as storage, Action as StorageAction, Scope};
+use arcnix_core::maintenance::record_cleanup;
+use arcnix_core::maintenance::record_maintenance::{
+    self as storage, Action as StorageAction, Scope,
+};
 use zeroize::Zeroizing;
 
 use crate::*;
@@ -125,17 +128,17 @@ impl Ui {
                     peers.insert((bound.profile.host.to_lowercase(), bound.profile.port)),
                     "Choose each server endpoint only once"
                 );
-                targets.push(arcnix_core::record_cleanup::TargetPlan {
+                targets.push(record_cleanup::TargetPlan {
                     id: bound.profile.id.clone(),
                     endpoint: format!(
                         "{}@{}:{}",
                         bound.profile.username, bound.profile.host, bound.profile.port
                     ),
                     fingerprint: bound.fingerprint,
-                    plan: arcnix_core::record_cleanup::Plan::new(preview)?,
+                    plan: record_cleanup::Plan::new(preview)?,
                 });
             }
-            arcnix_core::record_cleanup::Job { targets }.template()
+            record_cleanup::Job { targets }.template()
         });
         match result {
             Err(error) => self

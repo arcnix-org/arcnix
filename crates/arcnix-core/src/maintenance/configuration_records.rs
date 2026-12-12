@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
-use crate::{configurations, operations, remote_tasks};
+use crate::maintenance::configurations;
+use crate::{operations, remote_tasks};
 
 pub const PAGE_SIZE: u32 = 100;
 pub enum Query {

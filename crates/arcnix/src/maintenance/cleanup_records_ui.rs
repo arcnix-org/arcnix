@@ -1,5 +1,6 @@
 //! Session-only, global cleanup report inspection without a resident poller.
-use arcnix_core::cleanup_records::{self as records, Query};
+use arcnix_core::maintenance::cleanup_records::{self as records, Query};
+use arcnix_core::maintenance::{audit_storage, record_recovery};
 use zeroize::Zeroizing;
 
 use crate::*;
@@ -126,17 +127,17 @@ impl Ui {
                     peers.insert((bound.profile.host.to_lowercase(), bound.profile.port)),
                     "Choose each server endpoint only once"
                 );
-                targets.push(arcnix_core::record_recovery::TargetPlan {
+                targets.push(record_recovery::TargetPlan {
                     id: bound.profile.id.clone(),
                     endpoint: format!(
                         "{}@{}:{}",
                         bound.profile.username, bound.profile.host, bound.profile.port
                     ),
                     fingerprint: bound.fingerprint,
-                    plan: arcnix_core::record_recovery::Plan::new(detail, export)?,
+                    plan: record_recovery::Plan::new(detail, export)?,
                 });
             }
-            arcnix_core::record_recovery::Job { targets }.template()
+            record_recovery::Job { targets }.template()
         });
         match result {
             Err(error) => self
@@ -309,8 +310,7 @@ impl Ui {
             if let Query::AuditDetail(record) = &query {
                 anyhow::ensure!(
                     s.cleanup_reports.storage.visible
-                        && s.cleanup_reports.storage.scope
-                            == arcnix_core::audit_storage::Scope::Maintenance
+                        && s.cleanup_reports.storage.scope == audit_storage::Scope::Maintenance
                         && (group.storage.detail_id.as_ref() == Some(record)
                             || group.storage.page.as_ref().is_some_and(|page| page
                                 .records
@@ -377,8 +377,7 @@ pub(crate) fn event(ui: &Ui, event: batch_worker::Event) {
                 match result {
                     Ok(batch_worker::CleanupResponse::AuditDetail(detail)) => {
                         if s.cleanup_reports.storage.visible
-                            && s.cleanup_reports.storage.scope
-                                == arcnix_core::audit_storage::Scope::Maintenance
+                            && s.cleanup_reports.storage.scope == audit_storage::Scope::Maintenance
                             && group.storage.detail_pending == Some(serial)
                             && group.storage.detail_id.as_ref() == Some(&detail.id)
                         {

@@ -5,6 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::maintenance::configurations;
 use crate::operations::Snippet;
 use crate::remote::RemoteSession;
 use crate::remote_tasks::quote as q;
@@ -475,7 +476,7 @@ impl Definition {
             "Only Caddy projects mount a Caddyfile"
         );
         ensure!(
-            digest == crate::configurations::hash(self.yaml_without_caddyfile()?.as_bytes()),
+            digest == configurations::hash(self.yaml_without_caddyfile()?.as_bytes()),
             "The Compose file was changed by hand; add the Caddyfile mount to it yourself"
         );
         let name = &self.name;
@@ -548,24 +549,22 @@ mod tests {
         assert!(starter.sites().next().unwrap().simple.is_some());
 
         let moved = caddy
-            .mount_caddyfile(&crate::configurations::hash(legacy.as_bytes()))
+            .mount_caddyfile(&configurations::hash(legacy.as_bytes()))
             .unwrap()
             .snippet
             .command;
-        assert!(moved.contains(&crate::configurations::hash(legacy.as_bytes())));
+        assert!(moved.contains(&configurations::hash(legacy.as_bytes())));
         assert!(moved.contains("cp application:/etc/caddy/Caddyfile ./Caddyfile"));
         assert!(moved.find("config --quiet").unwrap() < moved.find("up --detach").unwrap());
         assert!(
             caddy
-                .mount_caddyfile(&crate::configurations::hash(yaml.as_bytes()))
+                .mount_caddyfile(&configurations::hash(yaml.as_bytes()))
                 .is_err()
         );
         let nginx = Definition::default();
         assert!(
             nginx
-                .mount_caddyfile(&crate::configurations::hash(
-                    nginx.yaml().unwrap().as_bytes()
-                ))
+                .mount_caddyfile(&configurations::hash(nginx.yaml().unwrap().as_bytes()))
                 .is_err()
         );
     }
