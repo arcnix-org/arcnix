@@ -1,7 +1,8 @@
 //! Client observations of separate operations, never a substitute for server data.
 use serde::{Deserialize, Serialize};
 
-use crate::backups::{Action, Job};
+use crate::maintenance::backups::{Action, Job};
+use crate::maintenance::{backups, recovery_drills};
 use crate::tasks::{Status, Target, Task};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,14 +41,14 @@ pub struct TaskInfo {
     pub origin_server: Option<String>,
 }
 impl TaskInfo {
-    pub fn from_drill(job: &crate::recovery_drills::Job) -> anyhow::Result<Self> {
+    pub fn from_drill(job: &recovery_drills::Job) -> anyhow::Result<Self> {
         job.description()?;
         let mut info =
             Self::from_job(&job.backup).expect("Validated drill always has a restore action");
         info.kind = Kind::RecoveryDrill;
         Ok(info)
     }
-    pub fn policy_revision(policy: &crate::backups::Policy) -> String {
+    pub fn policy_revision(policy: &backups::Policy) -> String {
         use sha2::{Digest, Sha256};
         format!(
             "{:x}",
@@ -144,7 +145,7 @@ pub fn observe(records: &mut Vec<Evidence>, task: &Task, target: &Target, now: u
         && target.status == Status::Succeeded
         && !(target.exit_code == Some(0)
             && task.drill.as_ref().is_some_and(|description| {
-                crate::recovery_drills::report(
+                recovery_drills::report(
                     &target.output,
                     &task.id,
                     &task.revision,
@@ -180,7 +181,7 @@ pub fn observe(records: &mut Vec<Evidence>, task: &Task, target: &Target, now: u
                         .and_then(|s| s.as_str())
                         .map(str::to_owned)
                 })
-                .find(|id| crate::backups::validate_snapshot_id(id).is_ok())
+                .find(|id| backups::validate_snapshot_id(id).is_ok())
         }),
         destination: info.destination.clone(),
         paths: info.paths.clone(),

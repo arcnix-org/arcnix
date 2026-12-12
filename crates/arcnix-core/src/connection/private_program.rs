@@ -3,8 +3,9 @@ use anyhow::{Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
+use crate::maintenance::configurations;
+use crate::maintenance::record_maintenance::Account;
 use crate::operations;
-use crate::record_maintenance::Account;
 use crate::remote_tasks::{quote, validate_id};
 
 #[derive(Clone, Copy)]
@@ -49,7 +50,10 @@ impl Purpose {
     }
     pub fn staging(self, account: &Account, id: &str) -> Result<String> {
         validate_id(id)?;
-        crate::record_maintenance::parse_account(&format!("{}\n{}", account.uid, account.home))?;
+        crate::maintenance::record_maintenance::parse_account(&format!(
+            "{}\n{}",
+            account.uid, account.home
+        ))?;
         Ok(format!(
             "{}/.local/state/arcnix/{}/{id}",
             account.home.trim_end_matches('/'),
@@ -105,8 +109,8 @@ impl Purpose {
             quote(&code),
             quote(&self.staging(account, id)?),
             quote(id),
-            quote(&crate::configurations::hash(source.as_bytes())),
-            quote(&crate::configurations::hash(request)),
+            quote(&configurations::hash(source.as_bytes())),
+            quote(&configurations::hash(request)),
             account.uid
         );
         let result = operations::shell_execution(

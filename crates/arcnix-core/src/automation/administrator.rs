@@ -151,7 +151,12 @@ fn last_lines(text: &str) -> String {
 }
 
 pub fn redact_text(text: &str, password: Option<&str>) -> String {
-    crate::configuration_compare::redact_text(text, &[password.unwrap_or_default()], 4096).0
+    crate::maintenance::configuration_compare::redact_text(
+        text,
+        &[password.unwrap_or_default()],
+        4096,
+    )
+    .0
 }
 
 /// Removes the password from an error, keeping a lost connection

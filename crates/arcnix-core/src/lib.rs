@@ -5,7 +5,7 @@ mod config;
 mod connection;
 mod desktop;
 mod files;
-mod maintenance;
+pub mod maintenance;
 pub mod observability;
 mod software;
 
@@ -29,12 +29,6 @@ pub use desktop::{
     device_info, server_apps, settings_capabilities, sync, wallpaper_cache,
 };
 pub use files::{deletion, file_associations, local, permissions, recycle, text_files, transfer};
-pub use maintenance::{
-    audit_cleanup, audit_details, audit_storage, backup_evidence, backups, cleanup_records,
-    configuration_backups, configuration_compare, configuration_records, configuration_templates,
-    configurations, database_backups, export_download, record_cleanup, record_maintenance,
-    record_recovery, recovery_drills, snapshot_files,
-};
 pub use model::*;
 pub use software::{
     caddy, caddy_config, compose_apps, container_app, docker, docker_daemon, docker_pull,

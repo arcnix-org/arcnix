@@ -1,7 +1,7 @@
 //! One finite read per user action; credentials and binary data stay off history.
 use std::path::PathBuf;
 
-use arcnix_core::export_download as exports;
+use arcnix_core::maintenance::export_download as exports;
 
 use super::*;
 pub enum Update {

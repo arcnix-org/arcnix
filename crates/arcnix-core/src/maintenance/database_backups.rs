@@ -2,7 +2,7 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::backups::absolute_path;
+use crate::maintenance::backups::absolute_path;
 use crate::remote_tasks::quote;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,7 +237,7 @@ impl Restore {
     }
     pub fn command(&self, restic: &str, snapshot: &str, staging: &str) -> Result<String> {
         self.validate()?;
-        crate::backups::validate_snapshot_id(snapshot)?;
+        crate::maintenance::backups::validate_snapshot_id(snapshot)?;
         absolute_path(staging)?;
         let c = &self.target;
         let manifest = self.archive_path.rsplit_once('/').unwrap().0.to_owned() + "/export.sha256";

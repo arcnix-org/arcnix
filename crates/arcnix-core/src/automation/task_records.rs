@@ -58,7 +58,7 @@ pub struct Metadata {
     pub kind: Kind,
     pub created: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drill: Option<Box<crate::recovery_drills::SavedRequest>>,
+    pub drill: Option<Box<crate::maintenance::recovery_drills::SavedRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stops: Option<crate::task_stops::Description>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

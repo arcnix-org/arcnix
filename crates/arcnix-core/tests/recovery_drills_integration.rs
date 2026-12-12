@@ -4,8 +4,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use arcnix_core::backups::{Action, Job as BackupJob, Policy, parse_snapshots};
-use arcnix_core::recovery_drills::{self as drills, Check, Job, Report, State};
+use arcnix_core::maintenance::backups::{Action, Job as BackupJob, Policy, parse_snapshots};
+use arcnix_core::maintenance::recovery_drills::{self as drills, Check, Job, Report, State};
 use arcnix_core::remote_tasks::{self as jobs, quote};
 
 struct Linux {
@@ -443,7 +443,7 @@ fn directory_recovery_checks_real_bytes_symlinks_retention_and_interruption() ->
         )?
         .is_none()
     );
-    use arcnix_core::record_maintenance as maintenance;
+    use arcnix_core::maintenance::record_maintenance as maintenance;
     let account = maintenance::Account {
         home: root.clone(),
         uid: 0,
@@ -483,7 +483,7 @@ fn directory_recovery_checks_real_bytes_symlinks_retention_and_interruption() ->
 #[test]
 #[ignore = "requires tools/database_fixture.py owned PostgreSQL fixture"]
 fn postgres_recovery_acceptance_counts_tables_and_retains_failed_drills() -> Result<()> {
-    use arcnix_core::database_backups::{Connection, Database, Engine, Restore};
+    use arcnix_core::maintenance::database_backups::{Connection, Database, Engine, Restore};
     let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(std::env::var(
         "ARCNIX_TEST_DATABASE_FIXTURE",
     )?)?)?;

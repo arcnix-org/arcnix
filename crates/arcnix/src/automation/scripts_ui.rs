@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use arcnix_core::maintenance::{backup_evidence, backups, configurations, recovery_drills};
 use arcnix_core::script_favorites::{self, Favorite};
 use arcnix_core::script_parameters::Source;
 use arcnix_core::scripts::{self, Template};
@@ -215,7 +216,7 @@ impl Ui {
                 arcnix_core::target_selection::validate(&s.config,&template,&s.scripts.targets)?;
                 template.snippet = template.render(&s.scripts.values)?;
                 if let Some(job)=&template.backup
-                    && matches!(job.action,arcnix_core::backups::Action::Initialize)
+                    && matches!(job.action,backups::Action::Initialize)
                     && !job.policy.repository.starts_with('/') {
                     anyhow::ensure!(s.scripts.targets.len()==1,"Initialize a shared repository from one server at a time");
                 }
@@ -238,7 +239,7 @@ impl Ui {
                     targets.push(batch_worker::Target { profile, fingerprint, secret: Zeroizing::new(secret), sudo: Zeroizing::new(sudo) });
                 }
                 anyhow::ensure!(!targets.is_empty() && targets.len() <= 32, "Select between 1 and 32 servers");
-                let task = Task { configuration_targets:template.configuration_records(),stops:None, drill: template.drill.as_ref().map(arcnix_core::recovery_drills::Job::description).transpose()?, installation: template.installation.clone(), configuration:template.configuration.as_ref().map(|j|j.record.clone()), diagnostic: None, backup: if let Some(job)=&template.drill {Some(arcnix_core::backup_evidence::TaskInfo::from_drill(job)?)}else{template.backup.as_ref().and_then(arcnix_core::backup_evidence::TaskInfo::from_job)}, id: new_id(), name: template.snippet.name.clone(), script_id: template.snippet.id.clone(), revision: template.revision.clone(), created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(), targets: records };
+                let task = Task { configuration_targets:template.configuration_records(),stops:None, drill: template.drill.as_ref().map(recovery_drills::Job::description).transpose()?, installation: template.installation.clone(), configuration:template.configuration.as_ref().map(|j|j.record.clone()), diagnostic: None, backup: if let Some(job)=&template.drill {Some(backup_evidence::TaskInfo::from_drill(job)?)}else{template.backup.as_ref().and_then(backup_evidence::TaskInfo::from_job)}, id: new_id(), name: template.snippet.name.clone(), script_id: template.snippet.id.clone(), revision: template.revision.clone(), created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(), targets: records };
                 Ok((task, template, targets, s.scripts.concurrency.clamp(1,8)))
             })
         })();
@@ -405,7 +406,7 @@ pub(crate) fn event(ui: &Ui, event: batch_worker::Event) {
                     .is_some_and(|task| {
                         (task.script_id.starts_with("builtin:nginx:")
                             || task.script_id.starts_with("builtin:redis:")
-                            || task.script_id == arcnix_core::configurations::SCRIPT_ID
+                            || task.script_id == configurations::SCRIPT_ID
                             || task.script_id == "builtin:service-operation")
                             && task
                                 .targets
@@ -834,13 +835,13 @@ fn recent_tasks(ui: Ui) -> impl Widget {
                             )),
                             text().class("script-code").selectable(true).content(t.map(|t|t.preview.clone())),
                             text().class("script-code configuration-diff").selectable(true).content(state.map(move|s|configuration_report(s,&(diff_task.clone(),diff_id.clone())))),
-                            text().class("subtle").content(t.map(|t|arcnix_core::backups::progress(&t.output).map(|p|i18n::translate(&format!("{:.0}% · {} / {} · {} / {} files",p.fraction*100.0,formatting::bytes(p.bytes),formatting::bytes(p.total_bytes),p.files,p.total_files))).unwrap_or_default())),
-                            col().class(t.map(|t|if arcnix_core::backups::progress(&t.output).is_some(){"backup-progress-track"}else{"hidden"}.to_owned())).name(i18n::bind("Backup progress")).role(glory::render::Role::ProgressBar).semantics(t.map(|t|Some(Box::new(glory::render::Semantics{progress:Some(glory::render::ProgressValue{min:0.0,max:100.0,current:arcnix_core::backups::progress(&t.output).map(|p|p.fraction*100.0),value_text:None}),..Default::default()})))).fill(col().class("backup-progress-fill").style(t.map(|t|glory::style::Style::new().width(glory::style::Length::Percent(arcnix_core::backups::progress(&t.output).map(|p|p.fraction*100.0).unwrap_or(0.0)))))),
+                            text().class("subtle").content(t.map(|t|backups::progress(&t.output).map(|p|i18n::translate(&format!("{:.0}% · {} / {} · {} / {} files",p.fraction*100.0,formatting::bytes(p.bytes),formatting::bytes(p.total_bytes),p.files,p.total_files))).unwrap_or_default())),
+                            col().class(t.map(|t|if backups::progress(&t.output).is_some(){"backup-progress-track"}else{"hidden"}.to_owned())).name(i18n::bind("Backup progress")).role(glory::render::Role::ProgressBar).semantics(t.map(|t|Some(Box::new(glory::render::Semantics{progress:Some(glory::render::ProgressValue{min:0.0,max:100.0,current:backups::progress(&t.output).map(|p|p.fraction*100.0),value_text:None}),..Default::default()})))).fill(col().class("backup-progress-fill").style(t.map(|t|glory::style::Style::new().width(glory::style::Length::Percent(backups::progress(&t.output).map(|p|p.fraction*100.0).unwrap_or(0.0)))))),
                             text().class("script-code installation-report").selectable(true).content(t.map(move|t|if has_installation {crate::installation_ui::summary(&t.output,&install_id,&install_revision,install_definition.as_ref(),matches!(t.status,Status::Succeeded|Status::Failed).then_some(t.exit_code).flatten())}else{String::new()})),
                             fragment((text().class("script-code task-stop-report").selectable(true).content(t.map(move|t|task_records_ui::stop_report(&t.output,&stop_id,&stop_revision,stop_description.as_ref()))),
                             text().class("script-code drill-report").selectable(true).content(t.map(move|t|if has_drill {crate::recovery_ui::summary(&t.output,&drill_id,&drill_revision,Some(&t.id),drill_description.as_ref(),t.exit_code,matches!(t.status,Status::Succeeded|Status::Failed))}else{String::new()})))),
 
-                            crate::log_text::output_view("script-code task-output",t.map(move|t|crate::log_text::shown(if has_stops {arcnix_core::task_stops::human_log(&t.output)}else if has_installation {arcnix_core::installers::human_log(&t.output)}else if has_drill {arcnix_core::recovery_drills::human_log(&t.output)}else{t.output.clone()}))),
+                            crate::log_text::output_view("script-code task-output",t.map(move|t|crate::log_text::shown(if has_stops {arcnix_core::task_stops::human_log(&t.output)}else if has_installation {arcnix_core::installers::human_log(&t.output)}else if has_drill {recovery_drills::human_log(&t.output)}else{t.output.clone()}))),
                             text().class("subtle").content(t.map(|t|t.exit_code.map(|code|format!("Exit code: {code}")).unwrap_or_default())),
                         ))
                     }))
@@ -1069,7 +1070,7 @@ fn configuration_report(s: &State, key: &(String, String)) -> String {
         .iter()
         .find(|task| task.id == key.0)
         .and_then(|task| task.targets.iter().find(|target| target.id == key.1))
-        .and_then(|target| arcnix_core::configurations::outcome(&target.output))
+        .and_then(|target| configurations::outcome(&target.output))
         .map(i18n::translate);
     let detail = s
         .scripts
@@ -1154,9 +1155,9 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
             when(state.map(|s|s.scripts.template.as_ref().is_some_and(|t|t.configuration.is_some())),||text().class("hint").content(i18n::bind("Check targets reads the file on the server and shows the changes here. Nothing changes on the server until you run the task."))),
             when(state.map(|s|s.scripts.template.as_ref().is_some_and(|t|t.service.is_some())),||text().class("hint").content(i18n::bind("Service changes may interrupt connections. Check the unit on every target before running."))),
             when(state.map(|s|s.scripts.template.as_ref().is_some_and(|t|t.is_cross_server_recovery())),||text().class("hint cross-server-recovery-scope").content(i18n::bind("Cross-server recovery: trusted restore targets may be outside the original backup policy. Each target must access the same repository and prepared credential files. The source server is not contacted; backup and retention target scopes are unchanged."))),
-            when(state.map(|s|s.scripts.template.as_ref().is_some_and(|t|t.cleanup.is_some()||t.audit_cleanup.is_some()||t.recovery.as_ref().is_some_and(|j|j.targets.iter().any(|target|target.plan.action==arcnix_core::record_recovery::Action::Release)))),||text().class("hint").content(i18n::bind("Deletion cannot be undone. Review the exact file plan before execution."))),
+            when(state.map(|s|s.scripts.template.as_ref().is_some_and(|t|t.cleanup.is_some()||t.audit_cleanup.is_some()||t.recovery.as_ref().is_some_and(|j|j.targets.iter().any(|target|target.plan.action==arcnix_core::maintenance::record_recovery::Action::Release)))),||text().class("hint").content(i18n::bind("Deletion cannot be undone. Review the exact file plan before execution."))),
             col().class("form-stack").fill(crate::script_parameters_ui::run_form(ui.clone())),
-            row().class("script-actions").fill((text().class("field-label").content(i18n::bind("Parallel submissions")),row().class("script-actions").fill(each(state.map(|s|if s.scripts.template.as_ref().and_then(|t|t.backup.as_ref()).is_some_and(|j|!matches!(j.action,arcnix_core::backups::Action::Backup)){vec![1usize]}else{vec![1usize,3,5,8]})).key(|n|*n).children(move|item|{let n=item.value.get();btn(format!("{n}"),move||state.revise(|s|s.scripts.concurrency=n)).class(state.map(move|s|if s.scripts.concurrency==n {"choice active"}else{"choice"}.to_owned()))})),crate::help_ui::group("Parallel submissions",&["Maximum parallel submissions; accepted jobs run independently on all servers","Each server runs one global Arcnix operation at a time. Server locks survive client closure."]))),
+            row().class("script-actions").fill((text().class("field-label").content(i18n::bind("Parallel submissions")),row().class("script-actions").fill(each(state.map(|s|if s.scripts.template.as_ref().and_then(|t|t.backup.as_ref()).is_some_and(|j|!matches!(j.action,backups::Action::Backup)){vec![1usize]}else{vec![1usize,3,5,8]})).key(|n|*n).children(move|item|{let n=item.value.get();btn(format!("{n}"),move||state.revise(|s|s.scripts.concurrency=n)).class(state.map(move|s|if s.scripts.concurrency==n {"choice active"}else{"choice"}.to_owned()))})),crate::help_ui::group("Parallel submissions",&["Maximum parallel submissions; accepted jobs run independently on all servers","Each server runs one global Arcnix operation at a time. Server locks survive client closure."]))),
             task_target_picker::picker(ui.clone()),
             text().class("hint").content(i18n::bind("Parameters and script text must not contain passwords or tokens. Credentials are used only for this submission.")),
         )),(btn("Cancel",move||cancel.close_dialog()),btn("Run on a schedule…",move||schedule.schedule_saved_script()).class(state.map(|s|if schedule_ui::schedulable(s){"button"}else{"hidden"}.to_owned())),btn("Check targets",move||prepare.prepare_script(Submission::ReviewBatch)).class("button primary").enabled(state.map(|s|task_target_picker::hidden(s)==0))))

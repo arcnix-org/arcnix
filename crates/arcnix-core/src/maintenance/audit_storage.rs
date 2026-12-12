@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{operations, record_maintenance, remote_tasks};
+use crate::maintenance::record_maintenance;
+use crate::{operations, remote_tasks};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

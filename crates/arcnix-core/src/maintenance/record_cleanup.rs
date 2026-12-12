@@ -2,7 +2,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::record_maintenance::{self as storage, Action, Preview, Request};
+use crate::maintenance::configurations;
+use crate::maintenance::record_maintenance::{self as storage, Action, Preview, Request};
 use crate::remote_tasks::{quote, validate_id};
 
 pub const ROOT: &str = "/var/lib/arcnix/record-cleanups";
@@ -54,7 +55,7 @@ impl Job {
             digest.extend_from_slice(target.id.as_bytes());
             digest.extend_from_slice(&target.plan.request()?);
         }
-        template.revision = crate::configurations::hash(&digest)[..16].into();
+        template.revision = configurations::hash(&digest)[..16].into();
         template.cleanup = Some(self.clone());
         Ok(template)
     }
@@ -172,7 +173,7 @@ impl Plan {
             quote(&bootstrap),
             quote(id),
             quote(&self.staging(id)?),
-            quote(&crate::configurations::hash(&self.request()?)),
+            quote(&configurations::hash(&self.request()?)),
             self.account().uid
         );
         let execution = crate::operations::shell_execution(

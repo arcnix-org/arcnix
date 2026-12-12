@@ -7,8 +7,8 @@ fn native_exports_restore_data_and_failures_never_create_snapshots() -> anyhow::
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use arcnix_core::backups::{Action, Job, Policy, parse_snapshots};
-    use arcnix_core::database_backups::{Connection, Database, Engine, Restore};
+    use arcnix_core::maintenance::backups::{Action, Job, Policy, parse_snapshots};
+    use arcnix_core::maintenance::database_backups::{Connection, Database, Engine, Restore};
     use arcnix_core::{operations, remote_tasks as jobs};
     let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(std::env::var(
         "ARCNIX_TEST_DATABASE_FIXTURE",

@@ -1,5 +1,7 @@
 //! Manual, local configuration backup and reviewed restore; no remote execution.
-use arcnix_core::configuration_backups::{self as backups, ExportPlan, Loaded, RestorePlan};
+use arcnix_core::maintenance::configuration_backups::{
+    self as backups, ExportPlan, Loaded, RestorePlan,
+};
 
 use crate::*;
 
