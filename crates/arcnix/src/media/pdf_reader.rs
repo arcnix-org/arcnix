@@ -1,4 +1,8 @@
 //! A read-only PDF window. A document's renderer lives until its command sender is dropped.
+mod resources;
+
+use std::sync::LazyLock;
+
 use arcnix_core::files::file_associations::{FileApp, filename};
 use base64::Engine;
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
@@ -11,6 +15,7 @@ use crate::*;
 const ZOOM_PRESETS: [u16; 9] = [25, 50, 75, 100, 125, 150, 200, 300, 400];
 
 pub const LIMIT: usize = 64 * 1024 * 1024;
+static BUDGET: LazyLock<resources::Budget> = LazyLock::new(resources::Budget::default);
 
 pub enum Command {
     Page(usize),
@@ -24,15 +29,15 @@ pub enum Reply {
     Failed(String),
 }
 
-#[derive(Clone)]
 pub struct RenderedPage {
-    source: Arc<str>,
+    source: String,
     width: f32,
+    _storage: resources::Lease,
 }
 
 fn render<'a>(
     page: &'a hayro::hayro_syntax::page::Page<'a>,
-    cache: &RenderCache<'a>,
+    budget: &resources::Budget,
 ) -> anyhow::Result<RenderedPage> {
     let (width, height) = page.render_dimensions();
     anyhow::ensure!(
@@ -48,7 +53,8 @@ fn render<'a>(
     );
     let pixels = hayro::render(
         page,
-        cache,
+        // Hayro cannot clear an existing cache. Keep it for one page only.
+        &RenderCache::new(),
         &Default::default(),
         &Default::default(),
         &PixmapSettings {
@@ -58,17 +64,29 @@ fn render<'a>(
         },
     );
     let png = pixels.into_png()?;
+    const HEADER: &str = "data:image/png;base64,";
+    let size = base64::encoded_len(png.len(), true)
+        .and_then(|n| n.checked_add(HEADER.len()))
+        .ok_or_else(|| anyhow::anyhow!("PDF page is too large."))?;
+    let storage = budget.page(size).ok_or_else(|| {
+        anyhow::anyhow!("PDF page cache is full. Close another PDF and try again.")
+    })?;
+    let mut source = String::with_capacity(size);
+    source.push_str(HEADER);
+    base64::engine::general_purpose::STANDARD.encode_string(png, &mut source);
     Ok(RenderedPage {
-        source: format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(png)
-        )
-        .into(),
+        source,
         width: width * (96.0 / 72.0),
+        _storage: storage,
     })
 }
 
-fn serve(bytes: Vec<u8>, commands: async_channel::Receiver<Command>, publish: &impl Fn(Reply)) {
+fn serve(
+    bytes: Vec<u8>,
+    commands: async_channel::Receiver<Command>,
+    publish: &impl Fn(Reply),
+    budget: &resources::Budget,
+) {
     if commands.is_closed() {
         return;
     }
@@ -97,8 +115,12 @@ fn serve(bytes: Vec<u8>, commands: async_channel::Receiver<Command>, publish: &i
         return;
     }
     publish(Reply::Opened(pages.len()));
-    let cache = RenderCache::new();
     while let Ok(Command::Page(number)) = commands.recv_blocking() {
+        if commands.is_closed() {
+            break;
+        }
+        let rendering = budget.render();
+        // The tab may have closed while another document was rendering.
         if commands.is_closed() {
             break;
         }
@@ -106,7 +128,8 @@ fn serve(bytes: Vec<u8>, commands: async_channel::Receiver<Command>, publish: &i
             .checked_sub(1)
             .and_then(|i| pages.get(i))
             .ok_or_else(|| anyhow::anyhow!("Invalid PDF page number."))
-            .and_then(|p| render(p, &cache));
+            .and_then(|p| render(p, budget));
+        drop(rendering);
         if !commands.is_closed() {
             publish(Reply::Page(result.map_err(|e| format!("{e:#}"))));
         }
@@ -127,13 +150,24 @@ pub fn start(
             update: Update::Pdf(reply),
         });
     };
+    if commands.is_closed() {
+        return;
+    }
+    let Some(reservation) = BUDGET.open(bytes.capacity()) else {
+        drop(bytes);
+        publish(Reply::Failed(
+            "PDF reader limit reached. Close another PDF and try again.".into(),
+        ));
+        return;
+    };
     let errors = publish.clone();
     if std::thread::Builder::new()
         .name("pdf-reader".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                serve(bytes, commands, &publish)
+                let _reservation = reservation;
+                serve(bytes, commands, &publish, &BUDGET)
             }))
             .is_err()
             {
@@ -159,7 +193,7 @@ pub(crate) struct Document {
     busy: bool,
     locked: bool,
     password: Zeroizing<String>,
-    rendered: Option<RenderedPage>,
+    rendered: Option<Arc<RenderedPage>>,
     error: String,
 }
 
@@ -263,7 +297,7 @@ pub(crate) fn received(ui: &Ui, serial: u64, reply: Reply) {
                 r.show(1);
                 return Some(r.path.clone());
             }
-            Reply::Page(Ok(page)) => r.rendered = Some(page),
+            Reply::Page(Ok(page)) => r.rendered = Some(Arc::new(page)),
             Reply::Page(Err(error)) => r.error = error,
             Reply::Failed(error) => {
                 r.commands = None;
@@ -412,7 +446,7 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                     let r = s.pdf.selected(window);
                     let p = r.rendered.as_ref().unwrap();
                     (
-                        p.source.to_string(),
+                        p.source.clone(),
                         p.width.to_string(),
                         format!("{} · {}", filename(&r.path), r.page),
                     )
@@ -511,8 +545,8 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
     ))
 }
 
-#[test]
-fn pdf_reports_rendered_page_bytes_and_skips_abandoned_documents() {
+#[cfg(test)]
+fn pdf_fixture(size: usize) -> Vec<u8> {
     use std::fmt::Write;
 
     // A small valid PDF with one solid rectangle, independent of desktop fonts.
@@ -533,24 +567,39 @@ fn pdf_reports_rendered_page_bytes_and_skips_abandoned_documents() {
         writeln!(xref, "{:010} 00000 n ", pdf.len()).unwrap();
         writeln!(pdf, "{} 0 obj\n{object}\nendobj", index + 1).unwrap();
     }
-    let offset = pdf.len();
-    write!(
-        pdf,
-        "{xref}trailer\n<< /Root 1 0 R /Size 5 >>\nstartxref\n{offset}\n%%EOF\n"
-    )
-    .unwrap();
+    let trailer =
+        |offset| format!("{xref}trailer\n<< /Root 1 0 R /Size 5 >>\nstartxref\n{offset}\n%%EOF\n");
+    // The large fixture inserts legal whitespace before the cross-reference
+    // table. Object offsets are unchanged and all input bytes are touched.
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend_from_slice(pdf.as_bytes());
+    if size > 0 {
+        bytes.resize(size - trailer(size).len(), b' ');
+    }
+    bytes.extend_from_slice(trailer(bytes.len()).as_bytes());
+    bytes
+}
 
+#[test]
+fn pdf_reports_rendered_page_bytes_and_skips_abandoned_documents() {
+    let pdf = pdf_fixture(0);
     let (commands, rx) = async_channel::bounded(1);
+    let budget = resources::Budget::default();
     let returned = std::cell::Cell::new(0);
-    serve(pdf.as_bytes().to_vec(), rx, &|reply| match reply {
-        Reply::Opened(1) => commands.try_send(Command::Page(1)).unwrap(),
-        Reply::Page(Ok(page)) => {
-            assert!(page.source.starts_with("data:image/png;base64,"));
-            returned.set(page.source.len());
-            commands.close();
-        }
-        _ => panic!("expected a single rendered page"),
-    });
+    serve(
+        pdf.clone(),
+        rx,
+        &|reply| match reply {
+            Reply::Opened(1) => commands.try_send(Command::Page(1)).unwrap(),
+            Reply::Page(Ok(page)) => {
+                assert!(page.source.starts_with("data:image/png;base64,"));
+                returned.set(page.source.len());
+                commands.close();
+            }
+            _ => panic!("expected a single rendered page"),
+        },
+        &budget,
+    );
     assert!(returned.get() > 0);
     eprintln!(
         "PDF input {} bytes, rendered PNG data URL {} bytes",
@@ -560,7 +609,60 @@ fn pdf_reports_rendered_page_bytes_and_skips_abandoned_documents() {
 
     let (tx, abandoned) = async_channel::bounded(1);
     drop(tx);
-    serve(pdf.into_bytes(), abandoned, &|_| {
-        panic!("closed tab received a reply")
-    });
+    serve(
+        pdf,
+        abandoned,
+        &|_| panic!("closed tab received a reply"),
+        &budget,
+    );
+}
+
+#[test]
+#[ignore = "holds four 64 MiB PDF inputs for a process working-set measurement"]
+fn pdf_large_documents_release_sources_and_cached_pages() {
+    let mut tabs = Vec::new();
+    for serial in 1..=4 {
+        let (commands, rx) = async_channel::bounded(1);
+        let (events, replies) = async_channel::bounded(2);
+        let bytes = pdf_fixture(LIMIT);
+        assert_eq!(bytes.len(), LIMIT);
+        start(bytes, rx, events, 1, serial);
+        assert!(matches!(
+            replies.recv_blocking().unwrap().update,
+            Update::Pdf(Reply::Opened(1))
+        ));
+        tabs.push((commands, replies));
+    }
+    let (commands, rx) = async_channel::bounded(1);
+    let (events, replies) = async_channel::bounded(1);
+    start(pdf_fixture(0), rx, events, 1, 5);
+    assert!(matches!(
+        replies.recv_blocking().unwrap().update,
+        Update::Pdf(Reply::Failed(_))
+    ));
+    drop(commands);
+
+    for (commands, _) in &tabs {
+        commands.try_send(Command::Page(1)).unwrap();
+    }
+    let mut pages = Vec::new();
+    for (_, replies) in &tabs {
+        let Update::Pdf(Reply::Page(Ok(page))) = replies.recv_blocking().unwrap().update else {
+            panic!("expected a rendered page");
+        };
+        pages.push(Arc::new(page));
+    }
+    let retained = pages.iter().map(|page| page.source.len()).sum::<usize>();
+    eprintln!(
+        "PDF readers, source capacity and encoded page bytes: {:?}",
+        BUDGET.usage()
+    );
+    assert_eq!(BUDGET.usage(), (4, 4 * LIMIT, retained));
+    for (commands, replies) in tabs {
+        drop(commands);
+        assert!(replies.recv_blocking().is_err());
+    }
+    assert_eq!(BUDGET.usage(), (0, 0, retained));
+    drop(pages);
+    assert_eq!(BUDGET.usage(), (0, 0, 0));
 }
