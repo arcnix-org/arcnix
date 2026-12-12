@@ -30,9 +30,13 @@ client = select.poll()
 client.register(sys.stdout.fileno(), select.POLLERR | select.POLLHUP)
 
 
-def require(condition, message):
+class VersionConflict(ValueError):
+    pass
+
+
+def require(condition, message, failure=ValueError):
     if not condition:
-        raise ValueError(message)
+        raise failure(message)
 
 
 def check_client():
@@ -163,7 +167,7 @@ def open_source(parent, name, info):
     if hasattr(os, 'O_PATH') and os.path.isdir('/proc/self/fd'):
         pinned = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
         try:
-            require(stamp(os.fstat(pinned)) == stamp(info), 'Source changed')
+            require(stamp(os.fstat(pinned)) == stamp(info), 'Source changed', VersionConflict)
             return os.open(f'/proc/self/fd/{pinned}', os.O_RDONLY)
         finally:
             os.close(pinned)
@@ -176,11 +180,11 @@ def read_text(path):
         require(stat.S_ISREG(info.st_mode) and info.st_size <= TEXT_LIMIT,
                 'Only regular UTF-8 files up to 1 MiB can be edited')
         with os.fdopen(open_source(parent, name, info), 'rb') as file:
-            require(stamp(os.fstat(file.fileno())) == stamp(info), 'Source changed')
+            require(stamp(os.fstat(file.fileno())) == stamp(info), 'Source changed', VersionConflict)
             data = file.read(TEXT_LIMIT + 1)
             require(len(data) == info.st_size and stamp(metadata(parent, name)) == stamp(info)
                     and os.fstat(file.fileno()).st_ctime_ns == info.st_ctime_ns,
-                    'Remote file changed while reading; reload it')
+                    'Remote file changed while reading; reload it', VersionConflict)
             return dict(data=base64.b64encode(data).decode('ascii'), version=version(info, data))
 
 
@@ -194,7 +198,7 @@ def save(path, baseline, data):
             current = original.read(TEXT_LIMIT + 1)
             require(len(current) == info.st_size and all(value == baseline[key]
                     for key, value in version(info, current).items() if baseline[key] is not None),
-                    'Remote file changed since it was opened. Reload before saving')
+                    'Remote file changed since it was opened. Reload before saving', VersionConflict)
 
             staging = '.arcnix-' + uuid.uuid4().hex
             os.mkdir(staging, 0o700, dir_fd=parent)
@@ -219,7 +223,7 @@ def save(path, baseline, data):
                         check_client()
                         latest = metadata(parent, name)
                         require(stamp(latest) == stamp(info) and latest.st_ctime_ns == info.st_ctime_ns,
-                                'Remote file changed during upload. Reload before saving')
+                                'Remote file changed during upload. Reload before saving', VersionConflict)
                         os.replace('candidate', name, src_dir_fd=work, dst_dir_fd=parent)
                     finally:
                         try:
@@ -458,7 +462,7 @@ def manage(action, targets):
                 else:
                     with parent_directory(parts) as (fd, leaf):
                         info = metadata(fd, leaf)
-                        require(stamp(info) == snapshots[tuple(parts)], 'Source changed')
+                        require(stamp(info) == snapshots[tuple(parts)], 'Source changed', VersionConflict)
                         if kind in ('alias', 'alias_in'):
                             os.symlink('/' + '/'.join(parts), 'candidate', dir_fd=work)
                             os.chown('candidate', int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']),
@@ -476,18 +480,26 @@ def manage(action, targets):
         raise ValueError(f'{label} stopped after {completed} items: {error}') from error
 
 
-def run(path, digest):
-    require(os.geteuid() == 0, 'Administrator file operation requires root')
-    with parent_directory(path_parts(path)) as (fd, name):
-        with os.fdopen(os.open(name, READ_FILE, dir_fd=fd), 'rb') as source:
-            info = os.fstat(source.fileno())
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == int(os.environ['SUDO_UID'])
-                    and info.st_mode & 0o077 == 0 and info.st_size <= REQUEST_LIMIT,
-                    'Invalid private file request')
-            data = source.read(REQUEST_LIMIT + 1)
+def load_request(path, digest, owner):
+    try:
+        with parent_directory(path_parts(path)) as (fd, name):
+            with os.fdopen(os.open(name, READ_FILE, dir_fd=fd), 'rb') as source:
+                info = os.fstat(source.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == owner
+                        and info.st_mode & 0o077 == 0 and info.st_size <= REQUEST_LIMIT,
+                        'Invalid private file request')
+                data = source.read(REQUEST_LIMIT + 1)
+    except OSError:
+        # A missing request says nothing about the target document.
+        raise ValueError('Cannot read private file request') from None
     require(len(data) <= REQUEST_LIMIT and hashlib.sha256(data).hexdigest() == digest,
             'File request changed or is unavailable to the SSH shell')
-    request = json.loads(data)
+    return json.loads(data)
+
+
+def run(path, digest):
+    require(os.geteuid() == 0, 'Administrator file operation requires root')
+    request = load_request(path, digest, int(os.environ['SUDO_UID']))
     if request['operation'] in ('manage', 'permissions'):
         return run_request(request)
     if request['operation'] == 'read':
@@ -503,24 +515,19 @@ def run_user(path, digest):
     global USER_MODE
     USER_MODE = True
     check_client()  # first heartbeat: the helper runs
-    with parent_directory(path_parts(path)) as (fd, name):
-        with os.fdopen(os.open(name, READ_FILE, dir_fd=fd), 'rb') as source:
-            info = os.fstat(source.fileno())
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
-                    and info.st_mode & 0o077 == 0 and info.st_size <= REQUEST_LIMIT,
-                    'Invalid private file request')
-            data = source.read(REQUEST_LIMIT + 1)
-    require(len(data) <= REQUEST_LIMIT and hashlib.sha256(data).hexdigest() == digest,
-            'File request changed or is unavailable')
-    return run_request(json.loads(data))
+    return run_request(load_request(path, digest, os.geteuid()))
 
 
-def permission_denied(error):
+def failure_kind(error):
     while error is not None:
+        if isinstance(error, VersionConflict):
+            return 'conflict'
+        if isinstance(error, FileNotFoundError):
+            return 'notFound'
         if isinstance(error, OSError) and error.errno in (errno.EACCES, errno.EPERM):
-            return True
+            return 'permissionDenied'
         error = error.__cause__
-    return False
+    return 'unknown'
 
 
 def page_reader(path):
@@ -532,7 +539,7 @@ def page_reader(path):
         require(stat.S_ISREG(info.st_mode), 'Expected a regular file')
         source = open_source(parent, name, info)
     with os.fdopen(source, 'rb', buffering=0) as file:
-        require(stamp(os.fstat(source)) == stamp(info), 'Source changed')
+        require(stamp(os.fstat(source)) == stamp(info), 'Source changed', VersionConflict)
         # Only the open descriptor needs privilege. Drop it before accepting requests.
         os.setgroups([])
         os.setgid(gid)
@@ -549,7 +556,7 @@ def page_reader(path):
             data = os.pread(source, length, offset)
             after = os.fstat(source)
             require(after.st_size > current.st_size or stamp(after) == stamp(current),
-                    'File changed while reading')
+                    'File changed while reading', VersionConflict)
             sys.stdout.buffer.write(struct.pack('>QQI', current.st_size, mtime(current), len(data)) + data)
             sys.stdout.buffer.flush()
 
@@ -563,8 +570,11 @@ if __name__ == '__main__':
         else:
             print(json.dumps(run(*sys.argv[1:])), flush=True)
     except (OSError, ValueError, KeyError) as error:
-        # Exit 13 tells Arcnix to offer an administrator retry.
-        if USER_MODE and permission_denied(error):
+        kind = failure_kind(error)
+        if USER_MODE:
+            # Exit 13 offers an administrator retry for ordinary SSH operations.
             print(error, file=sys.stderr)
-            sys.exit(13)
-        sys.exit(str(error))
+            sys.exit(13 if kind == 'permissionDenied' else 1)
+        # A sudo prompt may precede this record without a newline.
+        print('\n' + json.dumps(dict(fileError=kind, message=str(error))), file=sys.stderr)
+        sys.exit(1)
