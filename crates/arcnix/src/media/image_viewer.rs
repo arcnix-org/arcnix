@@ -5,26 +5,58 @@ use arcnix_core::files::file_associations::{FileApp, extension, filename};
 use base64::Engine;
 use glory::render::{EventKind, ImageStatus};
 
+use super::preview::Preview;
 use crate::i18n::desktop as i18n;
 use crate::server_apps_worker::{Action as AppAction, Reply};
 use crate::*;
 
+// Keep SVG in the isolated image data URL, well below Wry's shared 8 MiB
+// command budget even after base64 expansion and repeated UI updates.
+const MAX_INLINE_SVG: usize = 256 * 1024;
+
 #[derive(Clone)]
-pub(crate) struct Picture {
-    source: Arc<str>,
-    bytes: u64,
+pub(crate) enum Picture {
+    Raster(Arc<Preview<()>>),
+    Svg { source: Arc<str>, bytes: u64 },
 }
 
-impl From<WallpaperImage> for Picture {
-    fn from(image: WallpaperImage) -> Self {
-        Self {
-            source: format!(
-                "data:{};base64,{}",
-                image.mime,
-                base64::engine::general_purpose::STANDARD.encode(&image.bytes)
-            )
-            .into(),
-            bytes: image.bytes.len() as u64,
+impl TryFrom<WallpaperImage> for Picture {
+    type Error = anyhow::Error;
+
+    fn try_from(image: WallpaperImage) -> anyhow::Result<Self> {
+        if image.mime == "image/svg+xml" {
+            anyhow::ensure!(
+                image.bytes.len() <= MAX_INLINE_SVG,
+                "SVG previews are limited to 256 KiB."
+            );
+            return Ok(Self::Svg {
+                source: format!(
+                    "data:image/svg+xml;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&image.bytes)
+                )
+                .into(),
+                bytes: image.bytes.len() as u64,
+            });
+        }
+        Ok(Self::Raster(Arc::new(Preview::image(
+            image.bytes,
+            image.mime,
+        )?)))
+    }
+}
+
+impl Picture {
+    fn source(&self) -> &str {
+        match self {
+            Self::Raster(image) => image.path(),
+            Self::Svg { source, .. } => source,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Raster(image) => image.len(),
+            Self::Svg { bytes, .. } => *bytes,
         }
     }
 }
@@ -159,6 +191,55 @@ fn step(ui: &Ui, direction: isize) {
 }
 
 #[test]
+fn image_preview_expires_after_the_last_view_and_bounds_whole_assets() {
+    use super::preview::{MAX_BYTES, asset};
+    let image = |size| WallpaperImage {
+        path: "/private/holiday.png".into(),
+        mime: "image/png",
+        bytes: vec![42; size],
+    };
+    let picture = Picture::try_from(image(MAX_BYTES)).unwrap();
+    let path = picture.source().to_owned();
+    assert!(path.starts_with("/image/") && path.len() < 128);
+    assert!(!path.contains("holiday"));
+    assert_eq!(picture.bytes(), MAX_BYTES as u64);
+    let file = asset(&path).unwrap();
+    assert_eq!(file.mime(), "image/png");
+    assert_eq!(file.read_range(file.len() - 1, 1).unwrap(), [42]);
+    assert!(file.read_range(file.len(), 1).is_err());
+    assert!(file.read_range(u64::MAX, 2).is_err());
+    assert!(asset(&format!("{path}/more")).is_none());
+    let parked = picture.clone();
+    drop(picture);
+    assert!(asset(&path).is_some());
+    let next = Picture::try_from(image(16)).unwrap();
+    assert_ne!(path, next.source());
+    drop(parked);
+    assert!(asset(&path).is_none());
+    assert!(!file.current());
+    assert!(file.read_range(0, 1).is_err());
+    assert!(asset(next.source()).is_some());
+    assert!(Picture::try_from(image(0)).is_err());
+    assert!(Picture::try_from(image(MAX_BYTES + 1)).is_err());
+    eprintln!("Image bytes {MAX_BYTES}, preview path {} bytes", path.len());
+}
+
+#[test]
+fn svg_preview_is_bounded_and_never_a_local_document() {
+    let svg = |size| WallpaperImage {
+        path: "/art.svg".into(),
+        mime: "image/svg+xml",
+        bytes: vec![b' '; size],
+    };
+    let picture = Picture::try_from(svg(MAX_INLINE_SVG)).unwrap();
+    assert!(picture.source().starts_with("data:image/svg+xml;base64,"));
+    assert!(super::preview::asset(picture.source()).is_none());
+    assert!(Picture::try_from(svg(MAX_INLINE_SVG + 1)).is_err());
+    assert!(Preview::image(b"<svg/>".to_vec(), "image/svg+xml").is_err());
+    assert!(Preview::image(vec![0], "text/html").is_err());
+}
+
+#[test]
 fn superseded_image_stops_after_one_in_flight_chunk() {
     use std::io::{self, Read};
 
@@ -259,7 +340,7 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
                         s.images
                             .picture
                             .as_ref()
-                            .map(|(_, p)| p.source.to_string())
+                            .map(|(_, p)| p.source().to_owned())
                             .unwrap_or_default(),
                         filename(&s.images.path).to_owned(),
                     )
@@ -314,7 +395,7 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
                 s.images
                     .picture
                     .as_ref()
-                    .map(|(_, p)| size(p.bytes))
+                    .map(|(_, p)| size(p.bytes()))
                     .unwrap_or_default()
             })),
             text().content(state.map(|s| {

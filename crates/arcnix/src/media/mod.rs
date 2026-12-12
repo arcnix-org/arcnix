@@ -14,6 +14,7 @@ pub(crate) mod office_reader;
 pub(crate) mod office_sync;
 pub(crate) mod office_view;
 pub(crate) mod pdf_reader;
+mod preview;
 pub(crate) mod video_player;
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod web_browser;

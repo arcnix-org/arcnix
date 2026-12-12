@@ -68,7 +68,7 @@ impl Session {
                         target.read_file_while(&path, limit, active)
                     })?;
                 ensure!(active(), "File read canceled");
-                Reply::Image(image.into())
+                Reply::Image(image.try_into()?)
             }
             AppAction::FileItem(path) => Reply::FileItem(target.metadata(&path)?),
             AppAction::PickerEntries(paths) => {

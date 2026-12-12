@@ -356,8 +356,8 @@ impl AssetProvider for Assets {
         {
             return Some(source.clone());
         }
-        if path.starts_with("/pdf/") {
-            return super::pdf_reader::asset(path);
+        if path.starts_with("/pdf/") || path.starts_with("/image/") {
+            return super::preview::asset(path);
         }
         wallpaper_ui::asset(&self.wallpapers, path)
     }

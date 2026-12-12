@@ -347,7 +347,7 @@ pub fn handle(
         Action::ReadImage(path, _) => {
             let image = desktop_customization::read_wallpaper(session, &path, active)?;
             anyhow::ensure!(active(), "File read canceled");
-            Reply::Image(image.into())
+            Reply::Image(image.try_into()?)
         }
         Action::FileItem(path) => Reply::FileItem(session.file_metadata(&path)?),
         Action::PickerEntries(paths) => Reply::PickerEntries(picker_entries(
