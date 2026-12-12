@@ -1,3 +1,4 @@
+use arcnix_core::ai_agent::Ticket;
 use arcnix_core::host_capabilities::{
     DiskInventoryReader, NetworkInventoryReader, ProcessInventoryReader,
 };
@@ -33,9 +34,9 @@ pub enum Action {
     NetworkSettings,
     Processes,
     /// A read-only tool call from the assistant's agent.
-    AgentTool(arcnix_core::ai_agent::Tool),
+    AgentTool(arcnix_core::ai_agent::Tool, Ticket),
     /// The server's system, for the assistant's agent.
-    AgentSystem,
+    AgentSystem(Ticket),
     /// Recent commands from the account's shell history files.
     ShellHistory(std::sync::Arc<std::sync::atomic::AtomicBool>),
     /// Reads one Linux process for its details dialog.
@@ -176,6 +177,7 @@ pub enum Reply {
     Processes(Vec<arcnix_core::processes::Process>),
     AgentTool(String),
     AgentSystem(arcnix_core::host::HostOs),
+    AgentStopped,
     ShellHistory(Vec<String>),
     ProcessDetails(Box<arcnix_core::process_actions::Details>),
     ProcessSignal(arcnix_core::process_actions::Outcome),
@@ -286,8 +288,11 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
             Reply::NetworkSettings(session.host_os()?, session.read_network_inventory()?)
         }
         Action::Processes => Reply::Processes(session.read_process_inventory()?),
-        Action::AgentTool(tool) => Reply::AgentTool(arcnix_core::ai_agent::run(session, &tool)?),
-        Action::AgentSystem => Reply::AgentSystem(session.host_os()?),
+        Action::AgentTool(_, ticket) | Action::AgentSystem(ticket) if ticket.cancelled() => {
+            Reply::AgentStopped
+        }
+        Action::AgentTool(tool, _) => Reply::AgentTool(arcnix_core::ai_agent::run(session, &tool)?),
+        Action::AgentSystem(_) => Reply::AgentSystem(session.host_os()?),
         Action::ShellHistory(cancel) => {
             Reply::ShellHistory(arcnix_core::shell_history::read_remote(session, &cancel)?)
         }
