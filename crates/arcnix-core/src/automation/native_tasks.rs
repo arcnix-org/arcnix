@@ -8,7 +8,9 @@ use base64::engine::general_purpose::STANDARD;
 use crate::host::{HostOs, UnsupportedHostCapability, powershell_command, powershell_literal};
 use crate::remote::{CommandStream, RemoteSession};
 use crate::remote_tasks::quote;
-use crate::task_records::{Detail, Kind, Metadata, PAGE_SIZE, Page, Record, ServiceState};
+use crate::task_records::{
+    Detail, Kind, Metadata, PAGE_SIZE, Page, Record, ServiceState, valid_offset,
+};
 
 const WINDOWS_BOOTSTRAP: &str = r#"# ARCNIX_NATIVE_TASKS_V1
 $ErrorActionPreference='Stop'
@@ -91,10 +93,7 @@ fn exchange(remote: &RemoteSession, root: Option<&str>, request: Request<'_>) ->
     let os = remote.host_os()?;
     let (op, offset, id, path, digest) = match request {
         Request::List(offset) => {
-            ensure!(
-                offset <= 100_000 && offset.is_multiple_of(PAGE_SIZE as u32),
-                "Invalid task page"
-            );
+            ensure!(valid_offset(offset), "Invalid task page");
             ("list", offset, "", "", "")
         }
         Request::Detail(id) => ("detail", 0, id, "", ""),
@@ -122,7 +121,7 @@ fn exchange(remote: &RemoteSession, root: Option<&str>, request: Request<'_>) ->
                 String::new()
             };
             let script = format!(
-                "op={op}\noffset={offset}\nid={}\nsource={}\ndigest={}\nexpected_root={}\n{runner}{}",
+                "op={op}\noffset={offset}\npage_size={PAGE_SIZE}\nid={}\nsource={}\ndigest={}\nexpected_root={}\n{runner}{}",
                 quote(id),
                 quote(path),
                 quote(digest),
@@ -145,7 +144,7 @@ fn exchange(remote: &RemoteSession, root: Option<&str>, request: Request<'_>) ->
                 String::new()
             };
             let script = format!(
-                "$op='{op}'\n$offset={offset}\n$id='{id}'\n$source={}\n$digest='{digest}'\n$expectedRoot={}\n$runner='{runner}'\n{}",
+                "$op='{op}'\n$offset={offset}\n$pageSize={PAGE_SIZE}\n$id='{id}'\n$source={}\n$digest='{digest}'\n$expectedRoot={}\n$runner='{runner}'\n{}",
                 powershell_literal(&path.replace('/', "\\")),
                 powershell_literal(root.unwrap_or("")),
                 include_str!("native_task_windows.ps1")

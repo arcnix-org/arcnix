@@ -90,9 +90,9 @@ switch ($op) {
         if ($exists) {
             $rows = @(Get-ChildItem -LiteralPath $root -Directory -Force | Where-Object {
                 $_.Name -cmatch '^verify-[0-9a-f]{32}$' -and (ValidRecord $_.FullName)
-            } | Sort-Object CreationTimeUtc, Name -Descending | Select-Object -Skip $offset -First 101)
-            if ($rows.Count -gt 100) { $more = 1 }
-            $rows | Select-Object -First 100 | ForEach-Object { Row $_.FullName $_.Name }
+            } | Sort-Object CreationTimeUtc, Name -Descending | Select-Object -Skip $offset -First ($pageSize + 1))
+            if ($rows.Count -gt $pageSize) { $more = 1 }
+            $rows | Select-Object -First $pageSize | ForEach-Object { Row $_.FullName $_.Name }
         }
         [Console]::WriteLine("END`t$more")
     }

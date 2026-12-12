@@ -9,6 +9,7 @@ action=$2
 offset=$3
 identifier=$4
 expected_root=$5
+page_size=$6
 raw_root=${home%/}/.local/state/arcnix/tasks
 test ! -L "$raw_root" || { printf 'Task root is a symbolic link\n' >&2; exit 2; }
 root=$(readlink -m -- "$raw_root")
@@ -50,11 +51,11 @@ case "$action" in
         trap 'exit 143' HUP INT TERM
         find -P "$root" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended -regex '.*/[A-Za-z0-9-]{1,80}' -printf '%T@ %f\n' > "$work/records"
         sort -S 1M -k1,1nr -k2,2r -- "$work/records" > "$work/sorted"
-        sed -n "$((offset+1)),$((offset+101))p" "$work/sorted" > "$work/page"
+        sed -n "$((offset+1)),$((offset+page_size+1))p" "$work/sorted" > "$work/page"
         count=0
         more=0
         while read -r timestamp id; do
-            if test "$count" -eq 100; then more=1; break; fi
+            if test "$count" -eq "$page_size"; then more=1; break; fi
             record_row
             count=$((count+1))
         done < "$work/page"
