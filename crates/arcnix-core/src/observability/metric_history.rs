@@ -68,14 +68,13 @@ impl History {
         self.uptime = uptime;
         self.break_before = usage.is_none();
     }
-    pub fn window(&self, seconds: u16) -> Vec<Point> {
+    /// Borrow the visible samples so changing charts never copies GPU data.
+    pub fn window(&self, seconds: u16) -> Vec<&Point> {
         let seconds = f64::from(seconds).min(MAX_SECONDS);
         let end = self.points.back().map_or(0.0, |p| p.at);
-        self.points
-            .iter()
-            .filter(|p| end - p.at <= seconds)
-            .cloned()
-            .collect()
+        // push rejects timestamps older than the last sample.
+        let start = self.points.partition_point(|p| end - p.at > seconds);
+        self.points.range(start..).collect()
     }
 }
 
@@ -120,6 +119,24 @@ mod tests {
             p[2].break_before && p[2].memory.is_none() && p[3].break_before && p[4].break_before
         );
     }
+    #[test]
+    fn windows_borrow_retained_points_even_after_the_ring_wraps() {
+        let mut h = History::default();
+        assert!(h.window(900).is_empty());
+        for i in 0..MAX_POINTS + 20 {
+            h.push(i as f64 / 10.0, None);
+        }
+        let window = h.window(900);
+        assert_eq!(window.len(), MAX_POINTS);
+        assert!(
+            window
+                .iter()
+                .zip(&h.points)
+                .all(|(&view, stored)| std::ptr::eq(view, stored))
+        );
+        assert_eq!(h.window(0).len(), 1);
+    }
+
     #[test]
     fn history_has_time_and_count_bounds_and_windows_end_at_the_last_read() {
         let mut h = History::default();
