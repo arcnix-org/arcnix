@@ -844,18 +844,12 @@ pub(crate) fn current_remote_folder_listed(s: &State) -> bool {
     s.remote_ready || s.file_browser.remote_history.current() == Some(s.remote_path.as_str())
 }
 
-pub(crate) fn remote_listed(s: &mut State, path: &str) {
-    if s.file_browser.remote_history.record(path) {
-        s.server_apps.files_search = Default::default();
-    }
-}
-
-pub(crate) fn remote_browse_failed(s: &mut State) {
+pub(crate) fn remote_browse_failed(s: &mut SessionMut<'_>) {
     let history = &mut s.file_browser.remote_history;
     history.requested = None;
     if let Some(path) = history.current() {
-        s.remote_path = path.to_owned();
-        s.remote_ready = true;
+        *s.remote_path = path.to_owned();
+        *s.remote_ready = true;
     }
 }
 
@@ -1039,21 +1033,88 @@ pub(crate) fn refresh_changed_entry(ui: &Ui, remote: bool, serial: u64, focus: N
     }
 }
 
-pub(crate) fn listed(s: &mut State, remote: bool) {
+impl State {
+    pub(crate) fn directory_reply(
+        &mut self,
+        target: &session_routing::Target,
+        server: &Option<String>,
+        serial: u64,
+        update: Update,
+        write: impl FnOnce(&AppConfig) -> anyhow::Result<()>,
+    ) -> Vec<String> {
+        use config_commit::Directory;
+        let mut logs = Vec::new();
+        let foreground = *target == session_routing::Target::Active && !self.background;
+        let Some(mut s) = self.reply_session(target, server) else {
+            return logs;
+        };
+        let directory = match update {
+            Update::Local(path, entries) if accepts_listing(*s.local_request, serial) => {
+                *s.local_path = local_display(&path);
+                *s.local_ready = true;
+                *s.local = entries;
+                listed(&mut s, false);
+                Directory::Local(path)
+            }
+            Update::Remote(listing) if accepts_listing(*s.remote_request, serial) => {
+                if let Some(notice) = skipped_notice(&listing) {
+                    logs.push(s.notify(notice));
+                }
+                if s.file_browser.remote_history.record(&listing.path) {
+                    s.server_apps.files_search = Default::default();
+                }
+                *s.remote_path = listing.path.clone();
+                *s.remote_ready = true;
+                *s.remote = listing.entries;
+                listed(&mut s, true);
+                Directory::Remote(listing.path)
+            }
+            Update::BrowseError { remote, message } => {
+                let latest = if remote {
+                    *s.remote_request
+                } else {
+                    *s.local_request
+                };
+                if accepts_listing(latest, serial) {
+                    if remote {
+                        remote_browse_failed(&mut s);
+                    }
+                    logs.push(s.notify(format!("读取目录失败：{message}")));
+                }
+                return logs;
+            }
+            _ => return logs,
+        };
+        let owner = s.selected.clone();
+        if let Err(error) = self.remember_directory(owner.as_deref(), foreground, directory, write)
+            && let Some(session) = self.reply_session(target, server)
+        {
+            logs.push(prepare_log(&format!("保存失败: {error:#}"), session.secret));
+        }
+        logs
+    }
+}
+
+fn listed(s: &mut SessionMut<'_>, remote: bool) {
     let focus = s.file_browser.pane_mut(remote).after_listing.take();
     s.file_browser.reset(remote);
-    selection(s, remote).clear();
+    let selected = if remote {
+        &mut *s.remote_selection
+    } else {
+        &mut *s.local_selection
+    };
+    selected.clear();
     let Some(focus) = focus else { return };
     let name = match &focus {
         NewEntryFocus::Edit(name) | NewEntryFocus::Select(name) => name,
     };
-    let entries = if remote { &s.remote } else { &s.local };
+    let entries = if remote { &*s.remote } else { &*s.local };
     if let Some(path) = entries
         .iter()
         .find(|entry| entry.name == *name)
         .map(|entry| entry.path.clone())
     {
-        selection(s, remote).insert(path.clone());
+        selected.insert(path.clone());
         let pane = s.file_browser.pane_mut(remote);
         pane.anchor = Some(path.clone());
         if matches!(focus, NewEntryFocus::Edit(_)) {
@@ -1832,6 +1893,99 @@ pub(crate) fn pathbar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parked_listings_validate_serials_and_only_remember_their_own_paths() {
+        use arcnix_core::connection::remote::DirectoryListing;
+        let mut state = State::new(AppConfig::default(), "current".into(), "foreground".into());
+        let key = Some("A".to_owned());
+        for id in ["A", "B"] {
+            state.config.servers.push(ServerProfile {
+                id: id.into(),
+                ..Default::default()
+            });
+        }
+        state.selected = Some("B".into());
+        state.worker = Some((2, worker::request_channel().0));
+        state.remote_request = 8;
+        state.config.local_directory = Some("current".into());
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.worker = Some((1, worker::request_channel().0));
+        parked.epoch = 2;
+        parked.local_request = 6;
+        parked.remote_request = 7;
+        parked.secret = "private".into();
+        parked.file_browser.remote.after_listing = Some(NewEntryFocus::Edit("new".into()));
+        state.parked.insert(key.clone(), parked);
+
+        let listing = || {
+            Update::Remote(DirectoryListing {
+                path: "/private".into(),
+                entries: vec![FileEntry {
+                    hidden_attribute: false,
+                    name: "new".into(),
+                    path: "/private/new".into(),
+                    is_dir: false,
+                    is_symlink: false,
+                    size: 4,
+                    modified: None,
+                    permissions: None,
+                }],
+                skipped_unsupported: 1,
+            })
+        };
+        let replay = |s: &mut State, epoch, serial, update| {
+            let response = worker::Response {
+                epoch,
+                serial,
+                update,
+            };
+            let (target, _) = s.route_reply(&key, 1, &response);
+            s.directory_reply(&target, &key, serial, response.update, |_| Ok(()))
+        };
+        // The foreground serial cannot validate a parked reply. A stale
+        // remote epoch fails even when its request serial still matches.
+        assert!(replay(&mut state, 2, 8, listing()).is_empty());
+        assert!(replay(&mut state, 1, 7, listing()).is_empty());
+        assert!(!state.parked[&key].remote_ready);
+        // Local navigation survives the start of a new connection.
+        replay(&mut state, 1, 6, Update::Local("parked".into(), Vec::new()));
+        let logs = replay(&mut state, 2, 7, listing());
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("[redacted]"));
+        let parked = &state.parked[&key];
+        assert!(parked.local_ready && parked.remote_ready);
+        assert!(parked.remote_selection.contains("/private/new"));
+        assert_eq!(
+            parked.file_browser.remote.edit_path.as_deref(),
+            Some("/private/new")
+        );
+        assert_eq!(
+            state.config.local_directory.as_deref(),
+            Some(Path::new("current"))
+        );
+        let paths = &state.config.servers[0].locations;
+        assert_eq!(paths.last_local.as_deref(), Some(Path::new("parked")));
+        assert_eq!(paths.last_remote.as_deref(), Some("/private"));
+        assert!(state.config.servers[1].locations.last_remote.is_none());
+
+        let parked = state.parked.get_mut(&key).unwrap();
+        parked.remote_path = "/missing".into();
+        parked.remote_request = 9;
+        let error = || Update::BrowseError {
+            remote: true,
+            message: "private directory unavailable".into(),
+        };
+        assert!(replay(&mut state, 2, 7, error()).is_empty());
+        assert_eq!(state.parked[&key].remote_path, "/missing");
+        assert!(replay(&mut state, 2, 9, error())[0].contains("[redacted]"));
+        assert_eq!(state.parked[&key].remote_path, "/private");
+        assert_eq!(state.local_path, "current");
+        assert_eq!(state.remote_path, ".");
+        assert_eq!(state.notice, "foreground");
+        assert!(!state.background);
+    }
+
     #[test]
     fn nested_selection_transfers_parent_once_without_confusing_sibling_prefixes() {
         let entries: Vec<_> = [

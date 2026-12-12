@@ -1,7 +1,7 @@
 //! Resolve worker instances before borrowing a workspace. Request serials are
 //! process-wide and the first one sent to each worker identifies its lifetime.
 use crate::worker::Response;
-use crate::{State, Update, accepts_response};
+use crate::{SessionMut, State, Update, accepts_response, prepare_log};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -10,7 +10,27 @@ pub(crate) enum Target {
     Handled,
 }
 
+impl SessionMut<'_> {
+    // A parked notice stays with its owner. Only the redacted log text is shared.
+    pub(crate) fn notify(&mut self, message: String) -> String {
+        *self.notice = message;
+        prepare_log(self.notice, self.secret)
+    }
+}
+
 impl State {
+    pub(crate) fn reply_session(
+        &mut self,
+        target: &Target,
+        server: &Option<String>,
+    ) -> Option<SessionMut<'_>> {
+        match target {
+            Target::Active => Some(self.session_mut()),
+            Target::Parked => Some(self.parked.get_mut(server)?.session_mut()),
+            Target::Handled => None,
+        }
+    }
+
     pub(crate) fn reserve_request(&mut self) -> u64 {
         self.request_serial += 1;
         self.request_serial

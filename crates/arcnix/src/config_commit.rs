@@ -35,36 +35,51 @@ impl Ui {
         self.state
             .revise(|s| s.try_edit_config(edit, |config| self.persist_config(config)))
     }
+}
 
-    pub(crate) fn remember_directory(&self, local: Option<PathBuf>, remote: Option<String>) {
-        let remember = self.state.with(|s| {
-            s.config
-                .servers
-                .iter()
-                .position(|p| Some(&p.id) == s.selected.as_ref() && p.locations.remember_paths)
-        });
-        if remember.is_none() && (local.is_none() || self.state.with(|s| s.background)) {
-            return;
+pub(crate) enum Directory {
+    Local(PathBuf),
+    Remote(String),
+}
+
+impl State {
+    pub(crate) fn remember_directory(
+        &mut self,
+        server: Option<&str>,
+        foreground: bool,
+        directory: Directory,
+        write: impl FnOnce(&AppConfig) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let remember = self
+            .config
+            .servers
+            .iter()
+            .position(|p| Some(p.id.as_str()) == server && p.locations.remember_paths);
+        let update_global = foreground && matches!(directory, Directory::Local(_));
+        if remember.is_none() && !update_global {
+            return Ok(());
         }
-        let result = self.edit_config(|s, config| {
-            if !s.background
-                && let Some(path) = &local
-            {
-                config.local_directory = Some(path.clone());
-            }
-            if let Some(index) = remember {
-                let locations = &mut config.servers[index].locations;
-                if local.is_some() {
-                    locations.last_local = local;
-                } else {
-                    locations.last_remote = remote;
+        self.try_edit_config(
+            |_, config| {
+                match directory {
+                    Directory::Local(path) => {
+                        if foreground {
+                            config.local_directory = Some(path.clone());
+                        }
+                        if let Some(index) = remember {
+                            config.servers[index].locations.last_local = Some(path);
+                        }
+                    }
+                    Directory::Remote(path) => {
+                        if let Some(index) = remember {
+                            config.servers[index].locations.last_remote = Some(path);
+                        }
+                    }
                 }
-            }
-            Ok(())
-        });
-        if let Err(error) = result {
-            self.log(format!("保存失败: {error:#}"));
-        }
+                Ok(())
+            },
+            write,
+        )
     }
 }
 
