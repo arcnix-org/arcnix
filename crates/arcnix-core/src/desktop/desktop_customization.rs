@@ -581,13 +581,18 @@ pub struct WallpaperImage {
     pub bytes: Vec<u8>,
 }
 
-pub fn read_wallpaper(session: &RemoteSession, path: &str) -> Result<WallpaperImage> {
+pub fn read_wallpaper(
+    session: &RemoteSession,
+    path: &str,
+    active: &dyn Fn() -> bool,
+) -> Result<WallpaperImage> {
+    use crate::connection::file_capabilities::BoundedFileReader;
     let path = if let Some(relative) = path.strip_prefix("~/") {
         format!("{}/{relative}", session.login_home()?.trim_end_matches('/'))
     } else {
         path.to_owned()
     };
-    read_image(&path, |limit| session.read_bounded_file(&path, limit))
+    read_image(&path, |limit| session.read_file_while(&path, limit, active))
 }
 
 pub fn read_image(

@@ -538,6 +538,34 @@ fn roundtrip_unicode_listing_rename_and_no_overwrite() -> Result<()> {
 
 #[test]
 #[ignore = "requires loopback SSH fixture"]
+fn image_and_versioned_reads_stop_on_session_change() -> Result<()> {
+    use std::cell::Cell;
+    let session = connect()?;
+    let path = format!("/cancel-{}.png", new_id());
+    let limit = 512 * 1024;
+    session.write_document_destination(&path, &vec![b'a'; limit], None, &|| Ok(()))?;
+    let calls = Cell::new(0);
+    let active = || {
+        calls.set(calls.get() + 1);
+        calls.get() <= 2
+    };
+    let err = arcnix_core::desktop::desktop_customization::read_wallpaper(&session, &path, &active)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "File read canceled");
+    calls.set(0);
+    let err = session
+        .read_versioned_file(&path, limit, &active)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "File read canceled");
+    assert_eq!(
+        session.read_versioned_file(&path, limit, &|| true)?.0.len(),
+        limit
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires loopback SSH fixture"]
 fn file_capabilities_seek_page_and_cancel_without_replacing_the_destination() -> Result<()> {
     use arcnix_core::files::text_files::{PAGE_BYTES, TextSnapshot};
 

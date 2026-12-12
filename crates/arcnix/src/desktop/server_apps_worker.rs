@@ -277,7 +277,11 @@ pub fn firewall_read(
     )?))
 }
 
-pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> {
+pub fn handle(
+    session: &RemoteSession,
+    action: Action,
+    active: &dyn Fn() -> bool,
+) -> anyhow::Result<Reply> {
     Ok(match action {
         // The worker runs these itself: they need the connection details.
         Action::Firewall { .. } => anyhow::bail!("Connect a server first"),
@@ -341,7 +345,7 @@ pub fn handle(session: &RemoteSession, action: Action) -> anyhow::Result<Reply> 
         }
         Action::ReadWallpaper(request) => Reply::Wallpaper(request.remote(session)?),
         Action::ReadImage(path) => {
-            Reply::Image(desktop_customization::read_wallpaper(session, &path)?.into())
+            Reply::Image(desktop_customization::read_wallpaper(session, &path, active)?.into())
         }
         Action::FileItem(path) => Reply::FileItem(session.file_metadata(&path)?),
         Action::PickerEntries(paths) => Reply::PickerEntries(picker_entries(
