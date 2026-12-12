@@ -113,7 +113,7 @@ impl Session {
         })
     }
 
-    pub fn dispatch(&self, action: Action) -> std::ops::ControlFlow<Update, Action> {
+    pub fn dispatch(&mut self, action: Action) -> std::ops::ControlFlow<Update, Action> {
         let target = &self.target;
         let file_result = |r| message(r).map_err(FileFailure::ordinary);
         std::ops::ControlFlow::Break(match action {
@@ -123,8 +123,7 @@ impl Session {
                 sudo,
             } => Update::CodeFile(message((|| {
                 ensure!(sudo.is_none(), "Local editing uses the current account");
-                let mut pages = target;
-                let (snapshot, stamp) = pages.sample_page_tail(
+                let (snapshot, stamp) = self.target.sample_page_tail(
                     TextPage {
                         path: &path,
                         snapshot,
@@ -134,9 +133,9 @@ impl Session {
                 )?;
                 Ok(serde_json::json!({ "snapshot":snapshot, "stamp":stamp }))
             })())),
-            Action::CodeFile(request) => Update::CodeFile(message(
-                request.execute(crate::code_workbench::Files::Local(target), || Ok(())),
-            )),
+            Action::CodeFile(request) => {
+                Update::CodeFile(message(request.execute(&mut self.target, || Ok(()))))
+            }
             Action::MetricsSample(gpu) => Update::Metrics(message(target.sample_monitor(gpu))),
             Action::Keepalive => Update::Alive,
             Action::Remote(path) => match target.list_entries(&path) {
