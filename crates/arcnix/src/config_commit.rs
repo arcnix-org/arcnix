@@ -1,7 +1,6 @@
 //! The UI writes only detached candidates. Keep restore separate: it also
 //! recovers unreadable documents and backs up their exact bytes.
 use crate::{AppConfig, ConfigStore, PathBuf, State, Ui};
-use glory::prelude::*;
 
 fn persist(store: &ConfigStore, writable: bool, candidate: &AppConfig) -> anyhow::Result<()> {
     anyhow::ensure!(writable, "Configuration is read-only");
