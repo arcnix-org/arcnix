@@ -405,14 +405,18 @@ Use an interactive Windows desktop and the Playwright and Paramiko dependencies 
 
 ```powershell
 python -m pip install --target artifacts/python psutil==7.2.2
-python tools/editor_metrics.py --binary .\dist\arcnix.exe --package .\dist\setup.exe --runs 3
+python tools/editor_metrics.py --binary .\A\arcnix.exe --package .\A\setup.exe --compare-binary .\B\arcnix.exe --compare-package .\B\setup.exe --runs 6
 ```
 
 Supply your own executable and installer paths. Omitting `--binary` selects the workspace debug executable via Cargo metadata. Omitting `--package` leaves package size null. Supplied files are hashed and measured on disk, and only the application is launched.
 
 Each run uses a fresh host, WebView2 profile and loopback SFTP server. Timing covers a remote Python file double-click through the first visible inserted marker in Monaco. The edit is discarded, then the same file is reopened in the same host. OS caches remain intact. Per-run measurements and medians are reported under `artifacts/editor-metrics`, or choose a new JSON file via `--output`.
 
-The host fields retain their original meaning. Each sample sums the current working sets of WebView2 descendants and of the whole host tree separately. The reported peaks are the maxima of those sums. Shared pages may count more than once. Missing WebView2 processes or access errors invalidate the run. Add `--compare-binary` and `--compare-package` to run A then B in each round. `sampled_peak_bytes` uses the host working set with a 10 ms pause between samples during each open and can miss short spikes. `process_peak_bytes` is the cumulative [Windows peak working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters) at the end of that phase, including earlier activity.
+For two builds, `--runs 6` runs six rounds and starts twelve isolated hosts. A is `--binary` and B is `--compare-binary`. Launch order alternates between AB and BA. An odd count gives A one more first position. Omit both comparison arguments for a single build. Check `order` for the original sequence. `runs` and `comparison.runs` keep each build's measurements in round order with `round`, `position` and `build`.
+
+Each sample sums the working sets of WebView2 descendants and the whole host tree separately. Shared pages may count multiple times. Missing WebView2 processes or access errors invalidate the run. `sampled_peak_bytes`, `webview_peak_bytes` and `tree_peak_bytes` include the baseline and final observations. `process_peak_bytes` is the cumulative [Windows host peak](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters) since launch, including earlier phases.
+
+For each build and phase, `peak_spread` reports minimum, median, maximum and unscaled median absolute deviation (`mad`) in bytes. Compare the sampled peaks with `in_phase_peaks`, restricted to reads that started and finished within the timed window. A null value means no complete sample. Check `in_phase_samples` and `max_gap_ms` before interpreting differences. The largest gap includes the window edges and the midpoints of complete reads. The sampler waits 10 ms between reads, so counting processes increases the interval and short spikes can be missed.
 
 ## File tasks and properties
 
