@@ -31,10 +31,10 @@ pub mod windows_host;
 pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
-impl crate::metrics::ResourceReader for Target {
-    fn sample_gpus(&self) -> Result<Vec<crate::gpu::Gpu>> {
-        use crate::gpu;
+impl crate::observability::metrics::ResourceReader for Target {
+    fn sample_gpus(&self) -> Result<Vec<crate::observability::gpu::Gpu>> {
         use crate::host::HostOs;
+        use crate::observability::gpu;
         ensure!(
             self.supports_metrics(),
             "GPU monitoring is unavailable on this desktop"
@@ -68,7 +68,7 @@ impl crate::metrics::ResourceReader for Target {
         };
         gpu::parse(os, std::str::from_utf8(&output)?)
     }
-    fn sample_resources(&self) -> Result<crate::metrics::ResourceReading> {
+    fn sample_resources(&self) -> Result<crate::observability::metrics::ResourceReading> {
         ensure!(
             self.supports_metrics(),
             "Resource monitoring is unavailable on this desktop"
@@ -79,8 +79,13 @@ impl crate::metrics::ResourceReader for Target {
         }
         #[cfg(target_os = "linux")]
         {
-            let bytes = self.run_script(crate::metrics::SAMPLE_COMMAND, &["metrics"], &[])?;
-            crate::metrics::parse_snapshot(std::str::from_utf8(&bytes)?).map(Into::into)
+            let bytes = self.run_script(
+                crate::observability::metrics::SAMPLE_COMMAND,
+                &["metrics"],
+                &[],
+            )?;
+            crate::observability::metrics::parse_snapshot(std::str::from_utf8(&bytes)?)
+                .map(Into::into)
         }
         #[cfg(target_os = "macos")]
         {
@@ -93,8 +98,8 @@ impl crate::metrics::ResourceReader for Target {
     }
 }
 
-impl crate::host_capabilities::DiskInventoryReader for Target {
-    fn read_disk_inventory(&self) -> Result<crate::disks::Snapshot> {
+impl crate::observability::host_capabilities::DiskInventoryReader for Target {
+    fn read_disk_inventory(&self) -> Result<crate::observability::disks::Snapshot> {
         const OPERATION: &str = "Disk inventory";
         #[cfg(windows)]
         {
@@ -103,8 +108,9 @@ impl crate::host_capabilities::DiskInventoryReader for Target {
             use crate::host::{parse_powershell_json, powershell_json_script};
             use crate::observability::windows_host::{DISKS, DiskReply};
             if matches!(self, Self::Wsl(_)) {
-                let bytes = self.run_script(crate::disks::command(), &[OPERATION], &[])?;
-                return crate::disks::parse(std::str::from_utf8(&bytes)?);
+                let bytes =
+                    self.run_script(crate::observability::disks::command(), &[OPERATION], &[])?;
+                return crate::observability::disks::parse(std::str::from_utf8(&bytes)?);
             }
             let mut command = Command::new(windows_host::powershell()?);
             command.creation_flags(0x08000000).args([
@@ -118,8 +124,9 @@ impl crate::host_capabilities::DiskInventoryReader for Target {
         }
         #[cfg(target_os = "linux")]
         {
-            let bytes = self.run_script(crate::disks::command(), &[OPERATION], &[])?;
-            crate::disks::parse(std::str::from_utf8(&bytes)?)
+            let bytes =
+                self.run_script(crate::observability::disks::command(), &[OPERATION], &[])?;
+            crate::observability::disks::parse(std::str::from_utf8(&bytes)?)
         }
         #[cfg(target_os = "macos")]
         {
@@ -184,8 +191,9 @@ impl Target {
             && matches!(self, Self::Native | Self::ReadOnlyHost)
     }
 
-    pub fn metrics(&self) -> Result<crate::metrics::ResourceSnapshot> {
-        crate::metrics::ResourceReader::sample_resources(self).map(|reading| reading.snapshot)
+    pub fn metrics(&self) -> Result<crate::observability::metrics::ResourceSnapshot> {
+        crate::observability::metrics::ResourceReader::sample_resources(self)
+            .map(|reading| reading.snapshot)
     }
 
     fn run_script(&self, script: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {

@@ -1,5 +1,5 @@
 use arcnix_core::host::HostOs;
-use arcnix_core::network::Snapshot;
+use arcnix_core::observability::network::Snapshot;
 
 use crate::desktop_customization_ui::{SettingsPage, settings_page};
 use crate::i18n::desktop as i18n;

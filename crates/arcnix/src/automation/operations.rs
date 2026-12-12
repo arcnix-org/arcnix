@@ -1,5 +1,5 @@
 use arcnix_core::host::HostOs;
-use arcnix_core::host_capabilities::NativeServicePlan;
+use arcnix_core::observability::host_capabilities::NativeServicePlan;
 use arcnix_core::operations::{Intent, Service, ServiceAction, Snippet};
 
 use crate::operations_worker::{Action as OpAction, Event as OpEvent, Kind};

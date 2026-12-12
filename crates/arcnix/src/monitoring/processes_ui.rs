@@ -1,4 +1,4 @@
-use arcnix_core::processes::Process;
+use arcnix_core::observability::processes::Process;
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{btn, text_action};

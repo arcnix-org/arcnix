@@ -3,8 +3,8 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use arcnix_core::ServerProfile;
+use arcnix_core::observability::system_logs::{self, JournalPeriod, LogQuery, LogSource};
 use arcnix_core::remote::PendingConnection;
-use arcnix_core::system_logs::{self, JournalPeriod, LogQuery, LogSource};
 
 #[test]
 #[ignore = "requires tools/sftp_fixture.py and ARCNIX_TEST_SSH_ADDR"]

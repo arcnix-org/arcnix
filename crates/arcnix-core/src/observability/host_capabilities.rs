@@ -4,10 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Result, ensure};
 pub use native_services::NativeServicePlan;
 
-use super::{darwin_host, native_logs, native_services, windows_host};
+use super::{
+    darwin_host, disks, native_logs, native_services, network, processes, resource_ports,
+    system_logs, windows_host,
+};
 use crate::host::{HostOs, UnsupportedHostCapability};
+use crate::operations;
 use crate::remote::RemoteSession;
-use crate::{disks, network, operations, processes, resource_ports, system_logs};
 
 fn unsupported<T>(os: HostOs, capability: &'static str) -> Result<T> {
     Err(UnsupportedHostCapability { os, capability }.into())

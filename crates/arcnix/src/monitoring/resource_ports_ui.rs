@@ -1,7 +1,7 @@
 //! Current-server listening ports and explicitly confirmed process termination.
 use std::collections::{BTreeSet, HashMap};
 
-use arcnix_core::resource_ports::{
+use arcnix_core::observability::resource_ports::{
     Holder, Inventory, Listener, ObservedPort, ObservedPorts, Snapshot, Target,
 };
 use zeroize::Zeroizing;
@@ -323,7 +323,7 @@ fn index_by_process(snapshot: &Snapshot) -> HashMap<ProcessKey, String> {
 
 pub(crate) fn process_ports<'a>(
     s: &'a State,
-    process: &arcnix_core::processes::Process,
+    process: &arcnix_core::observability::processes::Process,
 ) -> &'a str {
     if uses_observed_ports(s) {
         return s

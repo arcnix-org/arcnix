@@ -8,9 +8,9 @@ use arcnix_core::file_capabilities::{
     DirectoryReader, DocumentDestinationWriter, DocumentReader, DocumentWriter, EntryKind,
     FileEntryCreator, FileRenamer, TextPage, TextPageReader,
 };
-use arcnix_core::host_capabilities::DiskInventoryReader;
 use arcnix_core::local_desktop::{Target, join};
-use arcnix_core::metrics::ResourceReader;
+use arcnix_core::observability::host_capabilities::DiskInventoryReader;
+use arcnix_core::observability::metrics::ResourceReader;
 use arcnix_core::settings_capabilities::{
     DesktopPreferencesReader, DesktopPreferencesWriter, HostClockReader, LocalDesktopPreferences,
 };

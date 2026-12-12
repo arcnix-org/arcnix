@@ -34,7 +34,7 @@ use glory::wry::shell::{Config, Shell, WindowApp};
 use icons::{Icon, close_action, icon_action, text_action};
 use maintenance::*;
 use media::*;
-use monitoring::*;
+use monitoring::{observability, *};
 use shared::*;
 use shell::*;
 use software::{

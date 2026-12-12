@@ -32,7 +32,9 @@ fn native_desktop_storage_bootstrap_and_persistent_terminal() -> anyhow::Result<
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let disk = arcnix_core::disks::parse(&run(arcnix_core::disks::command())?)?;
+    let disk = arcnix_core::observability::disks::parse(&run(
+        arcnix_core::observability::disks::command(),
+    )?)?;
     ensure!(
         !disk.disks.is_empty()
             && disk.disks.iter().any(|disk| {

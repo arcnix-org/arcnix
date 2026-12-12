@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::Result;
-use arcnix_core::host_capabilities::ServiceChangePlanner;
+use arcnix_core::observability::host_capabilities::ServiceChangePlanner;
 use arcnix_core::remote::{PendingConnection, RemoteSession};
 use arcnix_core::scripts::Template;
 use arcnix_core::software_capabilities::{PackageChangePlanner, PackageInventoryReader};

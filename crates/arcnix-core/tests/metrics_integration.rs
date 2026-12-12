@@ -3,10 +3,10 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use arcnix_core::ServerProfile;
-use arcnix_core::host_capabilities::{
+use arcnix_core::observability::host_capabilities::{
     DiskInventoryReader, NetworkInventoryReader, ProcessInventoryReader, SystemLogReader,
 };
-use arcnix_core::metrics::{self, ResourceReader, ResourceSnapshot};
+use arcnix_core::observability::metrics::{self, ResourceReader, ResourceSnapshot};
 use arcnix_core::remote::PendingConnection;
 
 #[cfg(target_os = "macos")]
@@ -46,7 +46,7 @@ fn samples_the_read_only_mac_twice() -> Result<()> {
 
 /// Mounts attributed to a partition, an APFS volume or a shared pool no longer
 /// appear in the unattributed `filesystems` list.
-fn mounted(inventory: &arcnix_core::disks::Snapshot, target: &str) -> bool {
+fn mounted(inventory: &arcnix_core::observability::disks::Snapshot, target: &str) -> bool {
     let volumes = inventory
         .disks
         .iter()
@@ -312,12 +312,13 @@ fn windows_host_capabilities_over_encoded_ssh_commands() -> Result<()> {
     use std::sync::atomic::AtomicBool;
 
     use arcnix_core::host::HostOs;
-    use arcnix_core::host_capabilities::{
+    use arcnix_core::observability::host_capabilities::{
         NativeServiceController, PortInventoryReader, ServiceReader,
     };
+    use arcnix_core::observability::resource_ports::Inventory;
+    use arcnix_core::observability::system_logs::{LogQuery, LogSource};
     use arcnix_core::operations::ServiceAction;
     use arcnix_core::packages::PackageManager;
-    use arcnix_core::resource_ports::Inventory;
     use arcnix_core::settings_capabilities::{
         DesktopPreferencesReader, DesktopPreferencesWriter, HostClockReader, SystemTimeZoneReader,
         SystemTimeZoneWriter,
@@ -328,7 +329,6 @@ fn windows_host_capabilities_over_encoded_ssh_commands() -> Result<()> {
     };
     use arcnix_core::software_install::Source;
     use arcnix_core::sync::{DesktopResult, Document, Pending};
-    use arcnix_core::system_logs::{LogQuery, LogSource};
     use arcnix_core::task_capabilities::HostedTaskSubmitter;
     use arcnix_core::{Language, Theme, docker};
 
@@ -524,16 +524,16 @@ fn samples_darwin_over_native_openssh() -> Result<()> {
     use std::sync::atomic::AtomicBool;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use arcnix_core::host_capabilities::{
+    use arcnix_core::observability::host_capabilities::{
         NativeServiceController, PortInventoryReader, ServiceReader,
     };
+    use arcnix_core::observability::resource_ports::Inventory;
+    use arcnix_core::observability::system_logs::{JournalPeriod, LogQuery, LogSource};
     use arcnix_core::operations::ServiceAction;
-    use arcnix_core::resource_ports::Inventory;
     use arcnix_core::settings_capabilities::{
         HostClockReader, SystemTimeZoneReader, SystemTimeZoneWriter,
     };
     use arcnix_core::software_capabilities::{ContainerInventoryReader, PackageInventoryReader};
-    use arcnix_core::system_logs::{JournalPeriod, LogQuery, LogSource};
 
     #[derive(serde::Deserialize)]
     struct Fixture {

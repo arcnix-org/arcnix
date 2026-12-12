@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arcnix_core::metrics::{ResourceReading, ResourceSnapshot, ResourceUsage};
-use arcnix_core::system_logs::{JournalPeriod, LogCapabilities, LogQuery, LogSnapshot, LogSource};
+use arcnix_core::observability::metrics::{ResourceReading, ResourceSnapshot, ResourceUsage};
+use arcnix_core::observability::system_logs::{
+    JournalPeriod, LogCapabilities, LogQuery, LogSnapshot, LogSource,
+};
 
 use crate::log_text::{LogSpan, Spans};
 use crate::*;
@@ -17,7 +19,7 @@ pub(crate) struct MetricState {
     pub error: String,
     pub(super) completed: Option<Instant>,
     pub updated: String,
-    pub history: arcnix_core::metric_history::History,
+    pub history: arcnix_core::observability::metric_history::History,
     pub origin: Option<Instant>,
     pub paused: bool,
     pub window: u16,
@@ -184,7 +186,7 @@ pub(crate) fn metrics_event(
                 if m.section == monitor_ui::Section::Gpu
                     && matches!(
                         reading.snapshot.gpus,
-                        arcnix_core::metrics::GpuSample::NotRequested
+                        arcnix_core::observability::metrics::GpuSample::NotRequested
                     )
                 {
                     // A CPU-only request was already in flight when the GPU page opened.
@@ -666,7 +668,7 @@ pub(crate) fn logs(ui: Ui) -> impl Widget {
 
 #[cfg(test)]
 mod tests {
-    use arcnix_core::system_logs::LogEntry;
+    use arcnix_core::observability::system_logs::LogEntry;
 
     use super::*;
 

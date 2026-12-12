@@ -1,4 +1,4 @@
-use arcnix_core::metrics::ResourceUsage;
+use arcnix_core::observability::metrics::ResourceUsage;
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::icon_action;
@@ -446,7 +446,7 @@ fn memory_cards(state: Cage<State>) -> impl Widget {
     ))
 }
 
-pub(super) fn selected_gpu(s: &State) -> Option<&arcnix_core::gpu::Gpu> {
+pub(super) fn selected_gpu(s: &State) -> Option<&arcnix_core::observability::gpu::Gpu> {
     let cards = s.metrics.usage.as_ref()?.snapshot.gpus.cards()?;
     cards
         .iter()
@@ -500,7 +500,10 @@ fn gpu_header(state: Cage<State>) -> impl Widget {
                     "No GPU reported by this host"
                 } else if !s.metrics.error.is_empty()
                     || s.metrics.usage.as_ref().is_some_and(|u| {
-                        matches!(u.snapshot.gpus, arcnix_core::metrics::GpuSample::Failed)
+                        matches!(
+                            u.snapshot.gpus,
+                            arcnix_core::observability::metrics::GpuSample::Failed
+                        )
                     })
                 {
                     "Unavailable"

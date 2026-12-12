@@ -1,7 +1,7 @@
 //! The process details dialog in Monitor → Processes: one Linux process read
 //! on demand, with End process (SIGTERM) and Force end (SIGKILL).
 use arcnix_core::administrator::Access;
-use arcnix_core::process_actions::{Details, Outcome, Signal};
+use arcnix_core::observability::process_actions::{Details, Outcome, Signal};
 use zeroize::Zeroizing;
 
 use crate::i18n::desktop as i18n;
