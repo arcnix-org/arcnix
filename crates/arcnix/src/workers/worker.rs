@@ -1705,11 +1705,17 @@ pub(crate) fn start_with_limiter(
                         Action::PackageDetect => {
                             Update::PackageEnvironment(Ok(environment.clone()))
                         }
-                        Action::PackageSearch(query) => {
-                            Update::PackageList(Ok(remote.search_packages(environment, &query)?))
-                        }
-                        Action::PackageInstalled => {
-                            Update::PackageList(Ok(remote.read_installed_packages(environment)?))
+                        Action::PackageSearch(_) | Action::PackageInstalled => {
+                            let query = if let Action::PackageSearch(ref query) = action {
+                                Some(query.as_str())
+                            } else {
+                                None
+                            };
+                            Update::PackageList(Ok(remote.package_inventory_while(
+                                environment,
+                                query,
+                                &|| generation.load(Ordering::Acquire) == epoch,
+                            )?))
                         }
                         _ => unreachable!(),
                     });

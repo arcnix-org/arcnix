@@ -206,14 +206,12 @@ fn stream_deadline(deadline: Instant) -> Result<()> {
 }
 fn stream_retry_checked<T>(
     deadline: Instant,
-    cancel: Option<&AtomicBool>,
+    check: &dyn Fn() -> Result<()>,
     mut operation: impl FnMut() -> std::result::Result<T, ssh2::Error>,
 ) -> Result<T> {
     loop {
         stream_deadline(deadline)?;
-        if let Some(cancel) = cancel {
-            check_cancel(cancel)?;
-        }
+        check()?;
         match operation() {
             Ok(value) => return Ok(value),
             Err(error) if error.code() == ErrorCode::Session(-37) => {
@@ -2756,7 +2754,7 @@ impl RemoteSession {
             timeout,
             false,
             require_complete_input,
-            cancel,
+            &|| cancel.map_or(Ok(()), check_cancel),
             retain_stdout,
             on_output,
         )
@@ -2778,7 +2776,7 @@ impl RemoteSession {
             idle,
             true,
             false,
-            Some(cancel),
+            &|| check_cancel(cancel),
             // Callers read progress from the callback; keep no stdout tail.
             false,
             on_output,
@@ -2793,7 +2791,7 @@ impl RemoteSession {
         timeout: Duration,
         idle: bool,
         require_complete_input: bool,
-        cancel: Option<&AtomicBool>,
+        check: &dyn Fn() -> Result<()>,
         retain_stdout: bool,
         mut on_output: impl FnMut(CommandStream, &[u8]) -> Result<()>,
     ) -> Result<CommandOutput> {
@@ -2808,10 +2806,10 @@ impl RemoteSession {
             blocking: self.session.is_blocking(),
         };
         self.session.set_blocking(false);
-        let mut channel = stream_retry_checked(deadline, cancel, || self.session.channel_session())
+        let mut channel = stream_retry_checked(deadline, check, || self.session.channel_session())
             .context("Cannot open streaming command channel")?;
         let result = (|| {
-            stream_retry_checked(deadline, cancel, || channel.exec(command))
+            stream_retry_checked(deadline, check, || channel.exec(command))
                 .context("Cannot start streaming command")?;
             let mut written = 0;
             let mut eof_sent = false;
@@ -2820,9 +2818,7 @@ impl RemoteSession {
             let mut buffer = [0u8; 8192];
             loop {
                 stream_deadline(deadline)?;
-                if let Some(cancel) = cancel {
-                    check_cancel(cancel)?;
-                }
+                check()?;
                 let mut advanced = false;
                 // Drain both output streams while uploading. A staging error
                 // or a full SSH output window must not deadlock a large input.
@@ -2898,7 +2894,7 @@ impl RemoteSession {
                 !require_complete_input || written == stdin.len(),
                 "Task upload stopped before the complete input was sent"
             );
-            stream_retry_checked(deadline, cancel, || channel.wait_close())
+            stream_retry_checked(deadline, check, || channel.wait_close())
                 .context("Cannot finish streaming command")?;
             Ok(CommandOutput {
                 stdout: stdout.text(),
@@ -2910,6 +2906,41 @@ impl RemoteSession {
             let _ = channel.close();
         }
         result
+    }
+
+    /// Drain stdout incrementally without retaining a second copy. Check the
+    /// caller even while the remote process is silent or opening a channel.
+    pub(crate) fn read_command_while(
+        &self,
+        command: &str,
+        active: &dyn Fn() -> bool,
+        mut consume: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let result = self.exec_stream_inner(
+            command,
+            &[],
+            TIMEOUT,
+            false,
+            false,
+            &|| {
+                ensure!(active(), "Session changed during command");
+                Ok(())
+            },
+            false,
+            |kind, bytes| {
+                if matches!(kind, CommandStream::Stdout) {
+                    consume(bytes)?;
+                }
+                Ok(())
+            },
+        )?;
+        ensure!(
+            result.exit_code == 0,
+            "Remote command failed ({}): {}",
+            result.exit_code,
+            result.stderr.trim()
+        );
+        Ok(())
     }
 
     pub fn exec(&self, command: &str) -> Result<CommandOutput> {

@@ -1425,6 +1425,14 @@ ARCNIX_METRICS_END
                     pretty='Fedora test' if os_id=='fedora' else 'Alpine test' if os_id=='alpine' else 'Ubuntu 24.04 LTS'
                     sudo = int(not (self.fixture_root/'software-no-sudo').exists())
                     channel.sendall(f'ARCNIX_OS_BEGIN\nPRETTY_NAME="{pretty}"\nID={os_id}\nVERSION_ID="24.04"\nARCNIX_OS_END\nARCNIX_MANAGER\t{manager}\nARCNIX_UID\t1000\nARCNIX_SUDO\t{sudo}\nARCNIX_ARCH\tamd64\n'.encode())
+                elif marker.endswith(":search") and "arcnix-large-list-fixture" in text:
+                    # Exceed the generic SSH output limit even with short summaries.
+                    for start in range(0, 60000, 1000):
+                        channel.sendall("".join(
+                            f"pkg{i:05d} - test package\n" for i in range(start, start + 1000)
+                        ).encode())
+                elif marker.endswith(":search") and "arcnix-silent-list-fixture" in text:
+                    time.sleep(1)
                 elif marker.endswith(":search"):
                     channel.sendall(b"nginx - web server\ncurl - transfer tool\n")
                 elif marker.endswith(":installed"):
