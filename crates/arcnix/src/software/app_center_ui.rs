@@ -1,6 +1,7 @@
 use arcnix_core::software_catalog::{self as catalog, App, Category, Inventory};
 use arcnix_core::software_install::{self, Source};
 
+use super::software_install_ui::InstallSource;
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{btn, icon_action, text_action};
 use crate::*;
@@ -189,7 +190,8 @@ fn status(s: &State, app: App) -> Status {
         None => Status::Unknown,
         Some(_) if installed(s, app) => Status::Installed,
         Some(_)
-            if (0..3)
+            if InstallSource::ALL
+                .into_iter()
                 .any(|source| software_install_ui::catalog_source_available(s, app, source)) =>
         {
             Status::Missing
@@ -414,7 +416,9 @@ fn card(ui: Ui, app: App) -> impl Widget {
 fn can_install(s: &State, app: App) -> bool {
     !app.local
         && software_install_ui::can_change_software(s)
-        && (0..3).any(|source| software_install_ui::catalog_source_available(s, app, source))
+        && InstallSource::ALL
+            .into_iter()
+            .any(|source| software_install_ui::catalog_source_available(s, app, source))
 }
 fn categories(state: Cage<State>) -> impl Widget {
     col()
@@ -706,17 +710,17 @@ fn server_installations(ui: Ui, app: App) -> impl Widget {
     ))
 }
 /// Whether this source already provides an installation of `app`.
-pub(crate) fn source_in_use(s: &State, app: App, source: u8) -> bool {
+pub(super) fn source_in_use(s: &State, app: App, source: InstallSource) -> bool {
     installations(s, app).iter().any(|item| {
         matches!(
             (source, item),
-            (0, Item::Package(Source::Native(_), _))
-                | (1, Item::Package(Source::Snap, _))
-                | (2, Item::Project(_))
+            (InstallSource::System, Item::Package(Source::Native(_), _))
+                | (InstallSource::Snap, Item::Package(Source::Snap, _))
+                | (InstallSource::Compose, Item::Project(_))
         )
     })
 }
-fn source_state(s: &State, app: App, source: u8) -> (&'static str, &'static str) {
+fn source_state(s: &State, app: App, source: InstallSource) -> (&'static str, &'static str) {
     if source_in_use(s, app, source) {
         ("Installed", " installed")
     } else if software_install_ui::catalog_source_available(s, app, source) {
@@ -727,37 +731,32 @@ fn source_state(s: &State, app: App, source: u8) -> (&'static str, &'static str)
 }
 fn install_sources(state: Cage<State>, app: App) -> impl Widget {
     col().class("app-center-sources").fill(
-        [
-            (0, "System packages", Icon::Server),
-            (1, "Snap", Icon::Grid),
-            (2, "Docker Compose", Icon::Docker),
-        ]
-        .into_iter()
-        .map(move |(source, label, icon)| {
-            row()
-                .class(
-                    state.map(move |s| {
+        InstallSource::ALL
+            .into_iter()
+            .map(InstallSource::card)
+            .map(move |(source, label, icon)| {
+                row()
+                    .class(state.map(move |s| {
                         format!("app-center-source{}", source_state(s, app, source).1)
-                    }),
-                )
-                .fill((
-                    icons::glyph(icon),
-                    col().class("app-center-source-text").fill((
-                        text()
-                            .class("app-center-source-name")
-                            .content(i18n::bind(label)),
-                        text()
-                            .class("app-center-source-note subtle")
-                            .content(i18n::bind(state.map(move |s| {
-                                software_install_ui::source_note(s, Some(app), source)
-                            }))),
-                    )),
-                    text().class("app-center-source-state").content(i18n::bind(
-                        state.map(move |s| source_state(s, app, source).0.to_owned()),
-                    )),
-                ))
-        })
-        .collect::<Vec<_>>(),
+                    }))
+                    .fill((
+                        icons::glyph(icon),
+                        col().class("app-center-source-text").fill((
+                            text()
+                                .class("app-center-source-name")
+                                .content(i18n::bind(label)),
+                            text()
+                                .class("app-center-source-note subtle")
+                                .content(i18n::bind(state.map(move |s| {
+                                    software_install_ui::source_note(s, Some(app), source)
+                                }))),
+                        )),
+                        text().class("app-center-source-state").content(i18n::bind(
+                            state.map(move |s| source_state(s, app, source).0.to_owned()),
+                        )),
+                    ))
+            })
+            .collect::<Vec<_>>(),
     )
 }
 /// The pgAdmin component: where it runs and whether it is downloaded.
@@ -899,8 +898,8 @@ fn detail(ui: Ui) -> impl Widget {
                                     move || {
                                         let install = install.clone();
                                         btn("Install another way…", move || {
-                                            let used: Vec<u8> = install.state.with(|s| {
-                                                (0..3)
+                                            let used: Vec<InstallSource> = install.state.with(|s| {
+                                                InstallSource::ALL.into_iter()
                                                     .filter(|source| source_in_use(s, app, *source))
                                                     .collect()
                                             });
@@ -1160,7 +1159,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
                             .as_ref()
                             .is_some_and(|inv| software_install::supported(inv.manager) || s.server_apps.applications.snap || inv.compose_ready)
                 }))
-                .on_press(move || custom.open_software_install(0, Some(String::new()))),
+                .on_press(move || custom.open_software_install(InstallSource::System, String::new())),
             icon_action("Search package repositories", Icon::Search)
                 .class("icon-button app-center-repository-search")
                 .enabled(state.map(|s| s.connected))
