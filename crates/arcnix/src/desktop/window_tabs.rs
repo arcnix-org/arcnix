@@ -108,7 +108,7 @@ impl WorkspacePage {
     }
 }
 
-fn groups_mut(s: &mut State, app: DesktopApp) -> Option<&mut Groups> {
+fn groups_mut<'a>(s: &'a mut SessionMut<'_>, app: DesktopApp) -> Option<&'a mut Groups> {
     match app {
         DesktopApp::Files => Some(&mut s.workbench.files.groups),
         DesktopApp::Terminal => Some(&mut s.terminal.groups),
@@ -133,7 +133,7 @@ pub fn current(s: &State, base: WorkspacePage) -> WorkspacePage {
     }
 }
 
-pub fn focus(s: &mut State, window: WorkspacePage) {
+pub fn focus(s: &mut SessionMut<'_>, window: WorkspacePage) {
     let Some(app) = server_desktop::app_id(window) else {
         return;
     };
@@ -168,7 +168,7 @@ pub fn focus(s: &mut State, window: WorkspacePage) {
     }
 }
 
-pub fn forget(s: &mut State, window: WorkspacePage) {
+pub fn forget(s: &mut SessionMut<'_>, window: WorkspacePage) {
     let id = window.tab_window().unwrap_or_default();
     match window.base() {
         WorkspacePage::Office => {
@@ -235,7 +235,8 @@ fn move_tab(ui: &Ui, request: Move) {
         return;
     }
     let moved = ui.state.revise(|s| {
-        let groups = groups_mut(s, request.app)?;
+        let mut session = s.session_mut();
+        let groups = groups_mut(&mut session, request.app)?;
         if !groups.tabs(request.source).contains(&request.tab)
             || request.before == Some(request.tab)
             || request
@@ -247,7 +248,8 @@ fn move_tab(ui: &Ui, request: Move) {
         if request.app == DesktopApp::Files {
             files_tabs::prepare_move(s);
         }
-        let groups = groups_mut(s, request.app)?;
+        let mut session = s.session_mut();
+        let groups = groups_mut(&mut session, request.app)?;
         let dest = groups.transfer(request.tab, request.target, request.before);
         let destination = page(request.app, dest);
         if dest != request.source && groups.tabs(request.source).is_empty() {

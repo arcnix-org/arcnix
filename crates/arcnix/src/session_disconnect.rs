@@ -2,6 +2,7 @@
 //! connection has a different policy and only shares connection-app cleanup.
 use std::result::Result;
 
+use crate::session_routing::Target;
 use crate::*;
 
 pub(super) fn closes_dialog(dialog: &Option<Dialog>) -> bool {
@@ -79,52 +80,84 @@ impl SessionMut<'_> {
         }
     }
 
-    pub(super) fn finish_disconnect(&mut self) {
-        video_player::stop_playback(self.video);
-        #[cfg(any(windows, target_os = "linux"))]
-        self.web_browser.close(self.dialog);
+    fn clear_documents(&mut self) {
+        *self.images = Default::default();
+        *self.pdf = Default::default();
+        *self.office = Default::default();
+        self.office_viewports.clear();
         if matches!(self.dialog, Some(Dialog::OpenDesktopFile(_))) {
             *self.desktop_file_picker = None;
             *self.dialog = None;
             self.dialog_error.clear();
         }
+    }
+
+    fn clear_connection(&mut self) {
+        *self.connected = false;
+        *self.sync_scope = None;
+        *self.connecting = false;
+        *self.fingerprint = None;
+        *self.remote_ready = false;
+        self.remote.clear();
+        self.remote_selection.clear();
+        *self.remote_request = 0;
+        self.trash[1] = Default::default();
+        self.reset_connection_apps();
+        *self.code = Default::default();
+        *self.metrics = Default::default();
+        *self.system_logs = Default::default();
+        self.session_rules.clear();
+        self.queue_rules.clear();
+        self.workbench.fullscreen = false;
+    }
+
+    fn connection_lost(&mut self, language: Language) {
+        self.clear_documents();
+        file_elevation::reset_session(self, language);
+        // The conflict dialog belongs to a running transfer with its own
+        // connection. It must remain answerable after the control channel dies.
+        if (*self.dialog != Some(Dialog::TransferConflict) && closes_dialog(self.dialog))
+            || matches!(
+                self.dialog,
+                Some(Dialog::Launcher | Dialog::SystemPower(..))
+            )
+        {
+            *self.dialog = None;
+        }
+        video_player::stop_playback(self.video);
+        server_desktop::remove_session_window(self, WorkspacePage::Player);
+        #[cfg(any(windows, target_os = "linux"))]
+        self.web_browser.close(self.dialog);
+        operations::connection_lost(self);
+        terminal::disconnected(self);
+        software::on_connection_lost(self.software);
+        self.file_browser.reset(true);
+        self.clear_connection();
+    }
+
+    pub(super) fn finish_disconnect(&mut self) {
+        self.clear_documents();
+        video_player::stop_playback(self.video);
+        #[cfg(any(windows, target_os = "linux"))]
+        self.web_browser.close(self.dialog);
         #[cfg(windows)]
         {
             self.wsl.cancel();
             *self.wsl = Default::default();
         }
-        *self.terminal = Default::default();
+        terminal::disconnected(self);
         self.transfer_attempts.clear();
-        *self.connected = false;
         *self.sftp_available = false;
-        *self.sync_scope = None;
-        *self.connecting = false;
         *self.keepalive_pending = false;
-        *self.fingerprint = None;
         self.secret.clear();
         *self.remember_ssh_credential = false;
         *self.connecting_with_saved_credential = false;
-        *self.remote_ready = false;
-        self.remote.clear();
-        self.remote_selection.clear();
-        *self.remote_request = 0;
         self.file_browser.reset_session();
-        self.trash[1] = Default::default();
         *self.software = Default::default();
-        self.reset_connection_apps();
-        *self.code = Default::default();
-        *self.images = Default::default();
-        *self.pdf = Default::default();
-        *self.office = Default::default();
-        self.office_viewports.clear();
         text_editor::disconnect(self);
         *self.operations = Default::default();
-        *self.metrics = Default::default();
-        *self.system_logs = Default::default();
-        self.session_rules.clear();
-        self.queue_rules.clear();
+        self.clear_connection();
         self.workbench.reset_open_windows();
-        self.workbench.fullscreen = false;
         *self.workspace_page = match self.workbench.active {
             server_desktop::Tab::TransferFiles => WorkspacePage::TransferFiles,
             server_desktop::Tab::PortForwarding => WorkspacePage::PortForwarding,
@@ -134,6 +167,54 @@ impl SessionMut<'_> {
 }
 
 impl State {
+    /// Called after route_reply verifies the worker generation and epoch.
+    /// Keep the epoch so independently running transfers can still reply.
+    pub(super) fn connection_lost(
+        &mut self,
+        target: Target,
+        server: &Option<String>,
+        message: &str,
+    ) -> Vec<String> {
+        let serial = self.reserve_request();
+        let mut language = self.config.settings.language;
+        let mut session = match target {
+            Target::Active => {
+                language = i18n::workspace_language(self);
+                self.session_mut()
+            }
+            Target::Parked => {
+                let Some(session) = self.parked.get_mut(server) else {
+                    return Vec::new();
+                };
+                session.session_mut()
+            }
+            Target::Handled => return Vec::new(),
+        };
+        session.connection_lost(language);
+        let mut logs = Vec::new();
+        if let Some((_, tx)) = session.worker.as_ref()
+            && let Err(TrySendError::Full(error) | TrySendError::Disconnected(error)) =
+                tx.send(Request {
+                    epoch: *session.epoch,
+                    serial,
+                    action: Action::Terminal(terminal_worker::Action::Detach),
+                })
+        {
+            logs.push(prepare_log(error, session.secret));
+        }
+        logs.push(prepare_log(
+            &format!("SSH 连接已断开：{message}"),
+            session.secret,
+        ));
+        let owner = session.selected.clone();
+        for job in &mut self.jobs {
+            if Some(&job.server_id) == owner.as_ref() && job.status == TransferStatus::Queued {
+                job.status = TransferStatus::Cancelled;
+            }
+        }
+        logs
+    }
+
     /// On disconnect, retain partial files for retry. User cancellation may
     /// discard them. The worker's final reply still owns the in-flight slot.
     pub(super) fn cancel_transfers(&mut self, key: &Option<String>, discard: bool) {
@@ -234,7 +315,6 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_routing::Target;
 
     fn job(id: &str, server: &str, status: TransferStatus) -> TransferJob {
         TransferJob {
@@ -248,6 +328,133 @@ mod tests {
             status,
             relay: None,
         }
+    }
+
+    #[test]
+    fn parked_loss_keeps_running_transfers_and_conflicts_until_explicit_disconnect() {
+        use std::sync::mpsc::{TryRecvError, channel};
+
+        use arcnix_core::files::transfer::{ConflictAction, TransferConflict};
+
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let (lost, lost_rx) = worker::request_channel();
+        let (active, active_rx) = worker::request_channel();
+        let key = Some("A".to_owned());
+        state.selected = key.clone();
+        state.worker = Some((1, lost));
+        state.connected = true;
+        state.epoch = 1;
+        state.secret = "private-value".into();
+        state.software.pending = Some(5);
+        server_desktop::select_app(&mut state, WorkspacePage::Files(7));
+        server_desktop::select_app(&mut state, WorkspacePage::Player);
+        state.workbench.fullscreen = true;
+        let attempt = TransferAttempt::default();
+        state
+            .transfer_attempts
+            .insert("upload".into(), attempt.clone());
+        let (reply, decisions) = channel();
+        let conflict = transfer_ui::PendingConflict {
+            identity: "A".into(),
+            job_id: "upload".into(),
+            info: TransferConflict {
+                direction: TransferDirection::Upload,
+                source_path: "local".into(),
+                destination_path: "/remote".into(),
+                source_size: 10,
+                destination_size: 1,
+                source_modified: None,
+                destination_modified: None,
+            },
+            reply,
+            action: ConflictAction::Skip,
+            scope: worker::ConflictScope::ThisFile,
+        };
+        state.dialog = Some(Dialog::TransferConflict);
+        state.transfer_conflicts.push_back(conflict.clone());
+        state.transfer_conflict = Some(conflict);
+
+        let mut other = ServerSession::new(String::new());
+        other.worker = Some((2, active));
+        other.epoch = 2;
+        other.selected = Some("B".into());
+        other.secret = "other-value".into();
+        other.connected = true;
+        other.dialog = Some(Dialog::TextEditor);
+        state.swap_session(&mut other);
+        state.parked.insert(key.clone(), other);
+        state.next_epoch = 2;
+        state.request_serial = 5;
+        state.jobs = vec![
+            job("upload", "A", TransferStatus::Running),
+            job("queued", "A", TransferStatus::Queued),
+            job("other", "B", TransferStatus::Queued),
+        ];
+        state.inflight_transfers.insert("upload".into(), 3);
+        let response = worker::Response {
+            epoch: 1,
+            serial: 4,
+            update: Update::ConnectionLost("failure: private-value".into()),
+        };
+        let (target, _) = state.route_reply(&key, 1, &response);
+        assert_eq!(target, Target::Parked);
+        let Update::ConnectionLost(message) = response.update else {
+            unreachable!()
+        };
+        let logs = state.connection_lost(target, &key, &message);
+        assert_eq!(logs.len(), 1);
+        assert!(logs[0].contains("[redacted]") && !logs[0].contains("private-value"));
+        let (detach, _) = lost_rx.try_recv().unwrap();
+        assert_eq!((detach.epoch, detach.serial), (1, 6));
+        assert!(matches!(
+            detach.action,
+            Action::Terminal(terminal_worker::Action::Detach)
+        ));
+        let parked = &state.parked[&key];
+        assert!(!parked.connected && !parked.workbench.fullscreen);
+        assert_eq!(parked.workspace_page, WorkspacePage::Files(7));
+        assert!(!parked.workbench.apps.contains(&WorkspacePage::Player));
+        assert!(parked.software.pending.is_none());
+        assert_eq!(parked.epoch, 1);
+        assert!(matches!(parked.dialog, Some(Dialog::TransferConflict)));
+        assert!(parked.transfer_conflict.is_some());
+        assert_eq!(parked.transfer_conflicts.len(), 1);
+        assert!(matches!(decisions.try_recv(), Err(TryRecvError::Empty)));
+        assert!(!attempt.cancel.load(Ordering::Acquire));
+        assert_eq!(state.jobs[0].status, TransferStatus::Running);
+        assert_eq!(state.jobs[1].status, TransferStatus::Cancelled);
+        assert_eq!(state.jobs[2].status, TransferStatus::Queued);
+        assert_eq!(
+            state.route_reply(
+                &key,
+                1,
+                &worker::Response {
+                    epoch: 1,
+                    serial: 3,
+                    update: Update::Progress("upload".into(), 7, 10, 7)
+                }
+            ),
+            (Target::Handled, false)
+        );
+        assert_eq!(state.jobs[0].transferred_bytes, 7);
+
+        state.disconnect_parked(&key, false).unwrap();
+        assert!(matches!(
+            lost_rx.try_recv().unwrap().0.action,
+            Action::Disconnect
+        ));
+        assert!(attempt.cancel.load(Ordering::Acquire));
+        assert_eq!(state.jobs[0].status, TransferStatus::Cancelled);
+        assert!(matches!(
+            decisions.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+        assert!(state.parked[&key].dialog.is_none());
+        assert_eq!(state.parked[&key].epoch, 3);
+        assert!(state.connected && !state.background);
+        assert!(matches!(state.dialog, Some(Dialog::TextEditor)));
+        assert_eq!(state.secret, "other-value");
+        assert!(active_rx.try_recv().is_err());
     }
 
     #[test]

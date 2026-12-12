@@ -42,7 +42,7 @@ impl Windows {
     }
 }
 
-fn save(s: &mut State) {
+fn save(s: &mut SessionMut<'_>) {
     let files = &s.workbench.files;
     if let Some(tab) = files.live.and_then(|id| files.groups.selected(id)) {
         let snapshot = Arc::new(file_browser::capture_tab(s));
@@ -50,7 +50,7 @@ fn save(s: &mut State) {
     }
 }
 
-fn load(s: &mut State, id: u32) {
+fn load(s: &mut SessionMut<'_>, id: u32) {
     let files = &mut s.workbench.files;
     files.live = Some(id);
     files.groups.current = id;
@@ -66,11 +66,11 @@ fn load(s: &mut State, id: u32) {
 
 // Capture the live view while the source window still owns its selected tab.
 pub(crate) fn prepare_move(s: &mut State) {
-    save(s);
+    save(&mut s.session_mut());
     s.workbench.files.live = None;
 }
 
-pub(crate) fn focus(s: &mut State, id: u32) {
+pub(crate) fn focus(s: &mut SessionMut<'_>, id: u32) {
     if s.workbench.files.live == Some(id) {
         return;
     }
@@ -81,7 +81,7 @@ pub(crate) fn focus(s: &mut State, id: u32) {
     load(s, id);
 }
 
-pub(crate) fn remove(s: &mut State, id: u32) {
+pub(crate) fn remove(s: &mut SessionMut<'_>, id: u32) {
     let files = &mut s.workbench.files;
     for tab in files.groups.tabs(id) {
         files.saved.remove(tab);
@@ -283,9 +283,10 @@ pub(crate) fn new_window(ui: &Ui, start: WindowStart) {
             return false;
         }
         let (saved, path) = match start {
-            WindowStart::Current if s.workspace_page.is_files() => {
-                (Some(Arc::new(file_browser::capture_tab(s))), None)
-            }
+            WindowStart::Current if s.workspace_page.is_files() => (
+                Some(Arc::new(file_browser::capture_tab(&s.session_mut()))),
+                None,
+            ),
             WindowStart::Current => return false,
             WindowStart::Default => (
                 None,
@@ -345,7 +346,7 @@ pub(crate) fn open_tab(ui: &Ui, id: u32, path: Option<String>) {
     }
     ui.focus_desktop_app(WorkspacePage::Files(id));
     ui.state.revise(|s| {
-        save(s);
+        save(&mut s.session_mut());
         s.workbench.files.add_tab(id);
         file_browser::fresh_tab(s);
     });
@@ -367,9 +368,9 @@ pub(crate) fn select(ui: &Ui, window: u32, tab: u64) {
     ui.focus_desktop_app(WorkspacePage::Files(window));
     ui.state.revise(|s| {
         if s.workbench.files.groups.selected(window) != Some(tab) {
-            save(s);
+            save(&mut s.session_mut());
             s.workbench.files.groups.select(tab);
-            load(s, window);
+            load(&mut s.session_mut(), window);
         }
     });
     after_change(ui);
@@ -397,7 +398,7 @@ fn close(ui: &Ui, id: u32, tab: u64) {
             return true;
         }
         if selected && files.live == Some(id) {
-            load(s, id);
+            load(&mut s.session_mut(), id);
         }
         false
     });

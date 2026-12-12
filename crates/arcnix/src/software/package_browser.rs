@@ -173,8 +173,8 @@ pub(crate) fn event(ui: &Ui, serial: u64, event: Event) {
     }
 }
 
-pub(crate) fn on_connection_lost(ui: &Ui, _message: &str) {
-    ui.state.revise(|s| s.software.pending = None);
+pub(crate) fn on_connection_lost(software: &mut SoftwareState) {
+    software.pending = None;
 }
 
 fn ready(s: &State) -> bool {

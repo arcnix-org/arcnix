@@ -846,15 +846,12 @@ impl Ui {
         }
     }
 }
-pub(crate) fn disconnected(ui: &Ui) {
-    ui.state.revise(|s| {
-        terminal_commands::reset(s);
-        s.terminal = TerminalState::default();
-        if matches!(s.dialog, Some(Dialog::TerminalRename { .. })) {
-            s.dialog = None;
-        }
-    });
-    ui.send(Action::Terminal(TerminalAction::Detach));
+pub(crate) fn disconnected(s: &mut SessionMut<'_>) {
+    terminal_commands::reset(&mut s.terminal.commands);
+    *s.terminal = TerminalState::default();
+    if matches!(s.dialog, Some(Dialog::TerminalRename { .. })) {
+        *s.dialog = None;
+    }
 }
 pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
     let mut notice = None;

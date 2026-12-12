@@ -353,8 +353,7 @@ pub(crate) fn event(
 }
 
 /// The connection changed: forget its history and stop reading it.
-pub(crate) fn reset(s: &mut State) {
-    let view = panel_mut(s);
+pub(crate) fn reset(view: &mut Panel) {
     view.cancel.store(true, Ordering::Release);
     view.history = None;
     view.reading = None;
@@ -549,6 +548,23 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_a_parked_terminal_cancels_only_its_command_history_read() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("lost".to_owned());
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.terminal.commands.reading = Some(1);
+        let lost_cancel = parked.terminal.commands.cancel.clone();
+        state.parked.insert(key.clone(), parked);
+        state.terminal.commands.reading = Some(2);
+        state.connection_lost(session_routing::Target::Parked, &key, "lost");
+        assert!(lost_cancel.load(Ordering::Acquire));
+        assert!(state.parked[&key].terminal.commands.reading.is_none());
+        assert_eq!(state.terminal.commands.reading, Some(2));
+        assert!(!state.terminal.commands.cancel.load(Ordering::Acquire));
+    }
 
     fn snippet(command: &str) -> Snippet {
         Snippet {

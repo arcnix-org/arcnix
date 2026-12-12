@@ -219,8 +219,12 @@ pub(crate) fn metrics_event(
     });
 }
 pub(crate) fn metrics_leave(s: &mut State) {
-    s.metrics.history.interrupt();
-    s.metrics.previous = None;
+    interrupt_metrics(&mut s.metrics);
+}
+
+pub(crate) fn interrupt_metrics(metrics: &mut MetricState) {
+    metrics.history.interrupt();
+    metrics.previous = None;
 }
 impl LogsState {
     pub(crate) fn capabilities_received(
