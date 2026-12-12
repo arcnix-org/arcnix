@@ -243,7 +243,6 @@ pub struct Request {
     pub serial: u64,
     pub action: Action,
 }
-#[cfg(test)]
 impl Action {
     // Capture the completion channel before dispatch consumes the action.
     fn file_failure(&self) -> Option<fn(String) -> Update> {
@@ -281,6 +280,7 @@ impl Action {
         })
     }
 
+    #[cfg(test)]
     fn transfer(job: TransferJob, cancel: Arc<AtomicBool>) -> Self {
         Self::TransferInteractive {
             job,
