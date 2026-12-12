@@ -1,4 +1,4 @@
-use arcnix_core::device_info::DeviceInfo;
+use arcnix_core::desktop::device_info::DeviceInfo;
 
 use crate::desktop_customization_ui::{SettingsPage, settings_page, settings_row};
 use crate::i18n::desktop as i18n;

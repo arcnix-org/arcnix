@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use arcnix_core::remote::{PendingConnection, RemoteSession};
-use arcnix_core::transfer::{ConflictAction, FileProgress, FileStatus};
-use arcnix_core::{ServerProfile, TransferDirection, TransferJob, TransferStatus, new_id};
+use arcnix_core::config::model::{
+    ServerProfile, TransferDirection, TransferJob, TransferStatus, new_id,
+};
+use arcnix_core::connection::remote::{PendingConnection, RemoteSession};
+use arcnix_core::files::transfer::{ConflictAction, FileProgress, FileStatus};
 use zeroize::Zeroizing;
 
 use crate::transfer_worker::Pool;
@@ -670,7 +672,7 @@ fn relay_job(
         total_bytes: 0,
         transferred_bytes: 0,
         status: TransferStatus::Queued,
-        relay: Some(arcnix_core::transfer::RelaySource {
+        relay: Some(arcnix_core::files::transfer::RelaySource {
             server_id: source.id.clone(),
             path: path.to_owned(),
         }),

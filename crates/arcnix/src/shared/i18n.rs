@@ -1,7 +1,7 @@
 //! Rust-side reactive localization; server output and user data are not rewritten.
 use std::cell::Cell;
 
-use arcnix_core::Language;
+use arcnix_core::config::model::Language;
 use glory::prelude::*;
 thread_local! { static LANGUAGE: Cell<Option<Cage<Language>>> = const { Cell::new(None) }; }
 pub fn init(scope: &Scope, language: Language) {

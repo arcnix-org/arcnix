@@ -2,7 +2,7 @@
 //! a long download keeps going when Arcnix closes. The Images list refreshes
 //! when the task finishes. The dialog can also search Docker Hub and list
 //! a repository's tags to choose from.
-use arcnix_core::docker_pull;
+use arcnix_core::software::docker_pull;
 
 use super::*;
 
@@ -24,7 +24,7 @@ pub(crate) struct PullState {
 pub(super) fn offered(s: &State) -> bool {
     s.metrics
         .remote_platform
-        .is_none_or(|p| p == arcnix_core::host::HostOs::Linux)
+        .is_none_or(|p| p == arcnix_core::connection::host::HostOs::Linux)
 }
 
 fn can_pull(s: &State) -> bool {

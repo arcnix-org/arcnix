@@ -5,9 +5,9 @@
 //! and they hold Arcnix's server task lock while they run.
 use anyhow::{Result, ensure};
 
-use crate::operations::Snippet;
-use crate::remote_tasks::quote;
-use crate::scripts::Template;
+use crate::automation::operations::Snippet;
+use crate::automation::remote_tasks::quote;
+use crate::automation::scripts::Template;
 
 pub const SCRIPT_ID: &str = "builtin:docker:pull";
 /// The longest a pull may run before the task stops it: below the hour the

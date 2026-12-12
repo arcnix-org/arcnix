@@ -2,7 +2,7 @@
 //! login in the SSH user's ~/.docker/config.json: base64-encoded, not
 //! encrypted, unless a credential helper is set up. Arcnix sends the password
 //! to `docker login` on standard input and doesn't keep it.
-use arcnix_core::docker::Login;
+use arcnix_core::software::docker::Login;
 
 use super::*;
 
@@ -48,7 +48,7 @@ fn shown(registry: &str) -> String {
 /// Whether Arcnix can log out of this entry; others are left to `docker
 /// logout` on the server.
 fn can_log_out(registry: &str) -> bool {
-    arcnix_core::docker::checked_registry(registry).is_ok()
+    arcnix_core::software::docker::checked_registry(registry).is_ok()
 }
 
 impl Ui {

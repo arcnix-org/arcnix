@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::task::Waker;
 use std::thread::JoinHandle;
 
-use arcnix_core::desktop_shortcuts::{Action, Preset, Scope};
+use arcnix_core::desktop::desktop_shortcuts::{Action, Preset, Scope};
 use glory::wry::shell::{NativeWindow, NativeWindowExtWindows};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;

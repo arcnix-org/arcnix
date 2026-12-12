@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::task::Waker;
 
 use anyhow::{Context, Result};
-use arcnix_core::browser::{CertificateException, CertificateProblem};
+use arcnix_core::desktop::browser::{CertificateException, CertificateProblem};
 use glory::wry::shell::NativeWindow;
 use gtk::gio::prelude::TlsCertificateExt;
 use gtk::gio::{IOErrorEnum, TlsError};
@@ -355,7 +355,10 @@ impl Host {
                 web_browser::visible_tabs(s)
                     .find(|(_, tab, _)| tab.id == id)
                     .map(|(window, ..)| {
-                        window_tabs::page(arcnix_core::server_apps::DesktopApp::Browser, window)
+                        window_tabs::page(
+                            arcnix_core::desktop::server_apps::DesktopApp::Browser,
+                            window,
+                        )
                     })
                     .filter(|page| *page != s.workspace_page)
             }) {
@@ -577,7 +580,7 @@ fn page_view(
             port: port.to_string(),
         }))
         .with_navigation_handler(|url| {
-            url == "about:blank" || arcnix_core::browser::parse_address(&url).is_ok()
+            url == "about:blank" || arcnix_core::desktop::browser::parse_address(&url).is_ok()
         })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_permission_handler(|_| wry::PermissionResponse::Deny);
@@ -588,7 +591,7 @@ fn page_view(
         let completed_pending = pending.clone();
         builder = builder
             .with_download_started_handler(move |url, path| {
-                if !arcnix_core::browser::downloadable_address(&url) {
+                if !arcnix_core::desktop::browser::downloadable_address(&url) {
                     return false;
                 }
                 match pending.begin(url, path) {
@@ -666,7 +669,8 @@ fn page_view(
         let resources = resources.clone();
         resource.connect_failed(move |resource, _| {
             if let Some(uri) = resource.uri()
-                && let Ok(destination) = arcnix_core::browser_proxy::forwarding_destination(&uri)
+                && let Ok(destination) =
+                    arcnix_core::connection::browser_proxy::forwarding_destination(&uri)
             {
                 resources.send(Event::ResourceFailed(destination));
             }

@@ -9,9 +9,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::pgadmin::{self, Connection, Event};
-use arcnix_core::remote::PendingConnection;
-use arcnix_core::{AuthMethod, ServerProfile, new_id};
+use arcnix_core::config::model::{AuthMethod, ServerProfile, new_id};
+use arcnix_core::connection::remote::PendingConnection;
+use arcnix_core::software::pgadmin::{self, Connection, Event};
 use zeroize::Zeroizing;
 
 fn variable(name: &str) -> Result<String> {

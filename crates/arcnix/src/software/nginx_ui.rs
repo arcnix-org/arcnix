@@ -3,8 +3,8 @@
 //! review, and that runs with administrator rights.
 use std::rc::Rc;
 
-use arcnix_core::nginx::{self, Control, Kind, Layout, Serves, Snapshot, Style};
-use arcnix_core::nginx_site::{self, Main, Site};
+use arcnix_core::software::nginx::{self, Control, Kind, Layout, Serves, Snapshot, Style};
+use arcnix_core::software::nginx_site::{self, Main, Site};
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{btn, icon_action, text_action};
@@ -375,7 +375,7 @@ impl Ui {
                 .targets
                 .iter()
                 .find(|t| s.selected.as_ref() == Some(&t.id))?;
-            let failed = target.status == arcnix_core::tasks::Status::Failed;
+            let failed = target.status == arcnix_core::automation::tasks::Status::Failed;
             let private = s
                 .scripts
                 .private_failures
@@ -388,7 +388,7 @@ impl Ui {
                 private,
                 target.output.clone(),
                 record.script_id == "builtin:nginx:certificate",
-                target.status == arcnix_core::tasks::Status::Succeeded,
+                target.status == arcnix_core::automation::tasks::Status::Succeeded,
             ))
         });
         if let Some((_, _, _, _, _, true, succeeded)) = &finished {
@@ -428,7 +428,7 @@ impl Ui {
             self.nginx_refresh();
         }
     }
-    fn nginx_task(&self, template: anyhow::Result<arcnix_core::scripts::Template>) {
+    fn nginx_task(&self, template: anyhow::Result<arcnix_core::automation::scripts::Template>) {
         self.state.revise(|s| s.nginx.notice.clear());
         match template {
             Ok(template) => self.choose_server_script(template),

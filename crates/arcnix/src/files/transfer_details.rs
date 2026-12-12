@@ -1,5 +1,5 @@
 //! Session-only file manifests and progress beneath a transfer queue item.
-use arcnix_core::transfer::{FileProgress, FileStatus, TransferPlan};
+use arcnix_core::files::transfer::{FileProgress, FileStatus, TransferPlan};
 
 use crate::*;
 

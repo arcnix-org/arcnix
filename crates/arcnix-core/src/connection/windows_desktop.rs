@@ -10,12 +10,12 @@ use std::time::UNIX_EPOCH;
 use anyhow::{Context, Result, bail, ensure};
 use windows_sys::Win32::Storage::FileSystem::*;
 
-use crate::FileEntry;
-use crate::local_desktop::join;
+use crate::config::model::FileEntry;
+use crate::connection::local_desktop::join;
+use crate::connection::remote::FileLocation;
+use crate::files::permissions::Metadata;
+use crate::files::text_files::{Document, LIMIT, TextSnapshot, Version};
 use crate::observability::metrics;
-use crate::permissions::Metadata;
-use crate::remote::FileLocation;
-use crate::text_files::{Document, LIMIT, TextSnapshot, Version};
 
 fn wide(path: &OsStr) -> Vec<u16> {
     path.encode_wide().chain(Some(0)).collect()
@@ -129,7 +129,7 @@ pub fn list(path: &str) -> Result<(String, Vec<FileEntry>)> {
         path.trim_end_matches('/').to_owned()
     };
     let dir = physical(&path)?;
-    let (_, mut entries) = crate::local::list_dir(&dir)?;
+    let (_, mut entries) = crate::files::local::list_dir(&dir)?;
     for entry in &mut entries {
         entry.path = join(&path, &entry.name);
     }
@@ -159,7 +159,7 @@ pub fn metadata(path: &str) -> Result<Metadata> {
     }
     let m = fs::symlink_metadata(physical(path)?)?;
     Ok(Metadata {
-        hidden_attribute: crate::local::hidden_attribute(&m),
+        hidden_attribute: crate::files::local::hidden_attribute(&m),
         directory: m.is_dir(),
         symlink: m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
         size: m.len(),
@@ -247,7 +247,7 @@ pub fn create(parent: &str, name: &str, directory: bool) -> Result<bool> {
     }
 }
 pub fn rename(from: &str, to: &str) -> Result<()> {
-    crate::local::rename(&physical(from)?, &physical(to)?)
+    crate::files::local::rename(&physical(from)?, &physical(to)?)
 }
 pub fn write(path: &str, base: Option<&Version>, bytes: &[u8]) -> Result<Document> {
     ensure!(bytes.len() <= LIMIT, "Edited file exceeds 1 MiB");
@@ -261,7 +261,7 @@ pub fn write(path: &str, base: Option<&Version>, bytes: &[u8]) -> Result<Documen
             .open(&target)?;
         ensure!(
             document(path, &mut f)?.version == *base,
-            crate::file_capabilities::VersionConflict(
+            crate::connection::file_capabilities::VersionConflict(
                 "File changed since it was opened. Reload before saving"
             )
         );
@@ -269,7 +269,7 @@ pub fn write(path: &str, base: Option<&Version>, bytes: &[u8]) -> Result<Documen
     } else {
         None
     };
-    let stage = parent.join(format!(".arcnix-{}.tmp", crate::new_id()));
+    let stage = parent.join(format!(".arcnix-{}.tmp", crate::config::model::new_id()));
     let mut f = File::create_new(&stage)?;
     let result = (|| -> Result<()> {
         f.write_all(bytes)?;
@@ -278,7 +278,7 @@ pub fn write(path: &str, base: Option<&Version>, bytes: &[u8]) -> Result<Documen
         if original.is_some() {
             replace_file(&target, &stage)?;
         } else {
-            crate::local::rename(&stage, &target)?;
+            crate::files::local::rename(&stage, &target)?;
         }
         Ok(())
     })();
@@ -305,9 +305,9 @@ pub fn replace_file(target: &Path, stage: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn clock() -> Result<crate::server_apps::ClockSample> {
+pub fn clock() -> Result<crate::desktop::server_apps::ClockSample> {
     let now = time::OffsetDateTime::now_utc();
-    Ok(crate::server_apps::ClockSample {
+    Ok(crate::desktop::server_apps::ClockSample {
         unix_seconds: now.unix_timestamp(),
         offset_minutes: time::UtcOffset::local_offset_at(now)?.whole_minutes(),
         zone: None,
@@ -400,7 +400,7 @@ pub fn sample() -> Result<metrics::ResourceSnapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_desktop::Target;
+    use crate::connection::local_desktop::Target;
 
     #[test]
     fn missing_shell_and_fallback_use_existing_candidates_only() {

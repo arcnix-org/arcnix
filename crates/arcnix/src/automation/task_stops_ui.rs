@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use arcnix_core::task_stops as stops;
-use arcnix_core::tasks::{self, Status, Task};
+use arcnix_core::automation::task_stops as stops;
+use arcnix_core::automation::tasks::{self, Status, Task};
 
 use super::*;
 #[derive(Clone, Default)]

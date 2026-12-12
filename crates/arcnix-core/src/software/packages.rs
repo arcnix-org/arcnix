@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::remote::RemoteSession;
+use crate::connection::remote::RemoteSession;
 
 pub const SEARCH_LIMIT: usize = 200;
 pub const INSTALLED_LIMIT: usize = 1000;

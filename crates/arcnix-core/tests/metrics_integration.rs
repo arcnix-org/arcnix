@@ -2,17 +2,17 @@
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
-use arcnix_core::ServerProfile;
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::connection::remote::PendingConnection;
 use arcnix_core::observability::host_capabilities::{
     DiskInventoryReader, NetworkInventoryReader, ProcessInventoryReader, SystemLogReader,
 };
 use arcnix_core::observability::metrics::{self, ResourceReader, ResourceSnapshot};
-use arcnix_core::remote::PendingConnection;
 
 #[cfg(target_os = "macos")]
 #[test]
 fn samples_the_read_only_mac_twice() -> Result<()> {
-    let target = arcnix_core::local_desktop::Target::ReadOnlyHost;
+    let target = arcnix_core::connection::local_desktop::Target::ReadOnlyHost;
     assert!(target.supports_metrics());
     assert!(target.require_write().is_err());
     let first = target.metrics()?;
@@ -256,7 +256,7 @@ fn samples_over_real_ssh_without_sftp() -> Result<()> {
     let reading = session.sample_resources()?;
     assert_eq!(
         reading.remote_platform,
-        Some(arcnix_core::host::HostOs::Linux)
+        Some(arcnix_core::connection::host::HostOs::Linux)
     );
     let snapshot = reading.snapshot;
     assert_eq!(snapshot.cpu.context("fixture CPU")?.logical_cpus, 2);
@@ -285,7 +285,7 @@ fn native_linux_ssh_reads_metrics_and_host_inventory() -> Result<()> {
     let sample = session.sample_resources()?;
     assert_eq!(
         sample.remote_platform,
-        Some(arcnix_core::host::HostOs::Linux)
+        Some(arcnix_core::connection::host::HostOs::Linux)
     );
     assert!(sample.snapshot.memory.is_some());
     assert!(
@@ -311,26 +311,27 @@ fn native_linux_ssh_reads_metrics_and_host_inventory() -> Result<()> {
 fn windows_host_capabilities_over_encoded_ssh_commands() -> Result<()> {
     use std::sync::atomic::AtomicBool;
 
-    use arcnix_core::host::HostOs;
+    use arcnix_core::automation::operations::ServiceAction;
+    use arcnix_core::automation::task_capabilities::HostedTaskSubmitter;
+    use arcnix_core::config::model::{Language, Theme};
+    use arcnix_core::connection::host::HostOs;
+    use arcnix_core::desktop::settings_capabilities::{
+        DesktopPreferencesReader, DesktopPreferencesWriter, HostClockReader, SystemTimeZoneReader,
+        SystemTimeZoneWriter,
+    };
+    use arcnix_core::desktop::sync::{DesktopResult, Document, Pending};
     use arcnix_core::observability::host_capabilities::{
         NativeServiceController, PortInventoryReader, ServiceReader,
     };
     use arcnix_core::observability::resource_ports::Inventory;
     use arcnix_core::observability::system_logs::{LogQuery, LogSource};
-    use arcnix_core::operations::ServiceAction;
-    use arcnix_core::packages::PackageManager;
-    use arcnix_core::settings_capabilities::{
-        DesktopPreferencesReader, DesktopPreferencesWriter, HostClockReader, SystemTimeZoneReader,
-        SystemTimeZoneWriter,
-    };
-    use arcnix_core::software_capabilities::{
+    use arcnix_core::software::docker;
+    use arcnix_core::software::packages::PackageManager;
+    use arcnix_core::software::software_capabilities::{
         ContainerController, ContainerInventoryReader, PackageInventoryReader,
         SoftwareCatalogReader,
     };
-    use arcnix_core::software_install::Source;
-    use arcnix_core::sync::{DesktopResult, Document, Pending};
-    use arcnix_core::task_capabilities::HostedTaskSubmitter;
-    use arcnix_core::{Language, Theme, docker};
+    use arcnix_core::software::software_install::Source;
 
     let address: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;
     anyhow::ensure!(address.ip().is_loopback(), "fixture must be loopback");
@@ -429,7 +430,7 @@ fn windows_host_capabilities_over_encoded_ssh_commands() -> Result<()> {
         session
             .hosted_task_home()
             .unwrap_err()
-            .is::<arcnix_core::host::UnsupportedHostCapability>()
+            .is::<arcnix_core::connection::host::UnsupportedHostCapability>()
     );
 
     let env = session.read_package_environment()?;
@@ -524,16 +525,18 @@ fn samples_darwin_over_native_openssh() -> Result<()> {
     use std::sync::atomic::AtomicBool;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use arcnix_core::automation::operations::ServiceAction;
+    use arcnix_core::desktop::settings_capabilities::{
+        HostClockReader, SystemTimeZoneReader, SystemTimeZoneWriter,
+    };
     use arcnix_core::observability::host_capabilities::{
         NativeServiceController, PortInventoryReader, ServiceReader,
     };
     use arcnix_core::observability::resource_ports::Inventory;
     use arcnix_core::observability::system_logs::{JournalPeriod, LogQuery, LogSource};
-    use arcnix_core::operations::ServiceAction;
-    use arcnix_core::settings_capabilities::{
-        HostClockReader, SystemTimeZoneReader, SystemTimeZoneWriter,
+    use arcnix_core::software::software_capabilities::{
+        ContainerInventoryReader, PackageInventoryReader,
     };
-    use arcnix_core::software_capabilities::{ContainerInventoryReader, PackageInventoryReader};
 
     #[derive(serde::Deserialize)]
     struct Fixture {
@@ -553,7 +556,7 @@ fn samples_darwin_over_native_openssh() -> Result<()> {
         host: fixture.address.ip().to_string(),
         port: fixture.address.port(),
         username: fixture.username,
-        auth: arcnix_core::AuthMethod::PrivateKey,
+        auth: arcnix_core::config::model::AuthMethod::PrivateKey,
         private_key: Some(fixture.private_key),
         ..Default::default()
     };
@@ -562,7 +565,7 @@ fn samples_darwin_over_native_openssh() -> Result<()> {
     let current = session.sample_resources()?;
     assert_eq!(
         current.remote_platform,
-        Some(arcnix_core::host::HostOs::MacOs)
+        Some(arcnix_core::connection::host::HostOs::MacOs)
     );
     let usage = current.usage(Some(&previous.snapshot));
     assert!(usage.cpu_percent.is_some_and(|p| (0. ..=100.).contains(&p)));
@@ -635,7 +638,10 @@ fn samples_darwin_over_native_openssh() -> Result<()> {
     assert!(session.read_host_clock()?.unix_seconds > 0);
     if std::env::var_os("ARCNIX_TEST_DARWIN_HOMEBREW").is_some() {
         let env = session.read_package_environment()?;
-        assert_eq!(env.manager, arcnix_core::packages::PackageManager::Homebrew);
+        assert_eq!(
+            env.manager,
+            arcnix_core::software::packages::PackageManager::Homebrew
+        );
         let installed = session.read_installed_packages(&env)?;
         assert!(!installed.is_empty() && installed.iter().all(|row| row.installed));
         assert!(
@@ -651,7 +657,7 @@ fn samples_darwin_over_native_openssh() -> Result<()> {
         );
     }
     if std::env::var_os("ARCNIX_TEST_DARWIN_DOCKER").is_some() {
-        assert!(arcnix_core::server_apps::discover(&session)?.docker);
+        assert!(arcnix_core::desktop::server_apps::discover(&session)?.docker);
         let docker = session.read_containers()?;
         assert!(!docker.version.is_empty());
     }

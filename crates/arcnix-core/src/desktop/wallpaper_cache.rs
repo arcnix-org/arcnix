@@ -26,7 +26,8 @@ pub struct Cached {
 }
 
 pub fn supports(path: &str) -> bool {
-    crate::file_associations::extension(path).is_some_and(|ext| EXTENSIONS.contains(&ext.as_str()))
+    crate::files::file_associations::extension(path)
+        .is_some_and(|ext| EXTENSIONS.contains(&ext.as_str()))
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -138,9 +139,9 @@ impl Request {
         Ok(())
     }
 
-    pub fn remote(&self, session: &crate::remote::RemoteSession) -> Result<Cached> {
+    pub fn remote(&self, session: &crate::connection::remote::RemoteSession) -> Result<Cached> {
         use std::cell::RefCell;
-        crate::desktop_customization::validate_image_path(&self.path)?;
+        crate::desktop::desktop_customization::validate_image_path(&self.path)?;
         // Hash on the server, without transferring the image when its content is unchanged.
         // O_NOFOLLOW/O_NONBLOCK reject symlinks and special files before reading.
         let script = "import os,stat,sys,hashlib\nf=os.open(sys.argv[1],os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)\nwith os.fdopen(f,'rb') as s:\n m=os.fstat(s.fileno());assert stat.S_ISREG(m.st_mode) and 0<m.st_size<=8388608\n b=s.read(8388609);assert len(b)==m.st_size\n print(hashlib.sha256(b).hexdigest())";
@@ -149,8 +150,8 @@ impl Request {
             || {
                 if let Ok(output) = session.exec(&format!(
                     "# arcnix:wallpaper:sha256\npython3 -c {} {}",
-                    crate::remote_tasks::quote(script),
-                    crate::remote_tasks::quote(&self.path)
+                    crate::automation::remote_tasks::quote(script),
+                    crate::automation::remote_tasks::quote(&self.path)
                 )) && output.exit_code == 0
                     && checked_hash(output.stdout.trim())
                 {
@@ -170,7 +171,7 @@ impl Request {
         )
     }
 
-    pub fn local(&self, target: &crate::local_desktop::Target) -> Result<Cached> {
+    pub fn local(&self, target: &crate::connection::local_desktop::Target) -> Result<Cached> {
         self.load(
             || {
                 let (file, stamp) = target.open_binary(&self.path)?;
@@ -198,7 +199,7 @@ impl Request {
         );
         let digest = fingerprint()?;
         ensure!(checked_hash(&digest), "Invalid wallpaper content hash");
-        let extension = crate::file_associations::extension(&self.path).unwrap();
+        let extension = crate::files::file_associations::extension(&self.path).unwrap();
         let extension = if extension == "jpeg" {
             "jpg"
         } else {
@@ -448,7 +449,7 @@ mod tests {
 
     #[test]
     fn custom_wallpapers_round_trip_and_survive_theme_reset() -> Result<()> {
-        use crate::desktop_customization::{Appearance, Wallpaper};
+        use crate::desktop::desktop_customization::{Appearance, Wallpaper};
         let path = "/home/user/picture.png".to_owned();
         let mut appearance = Appearance {
             wallpaper: Some(Wallpaper::Remote(path.clone())),
@@ -458,12 +459,14 @@ mod tests {
         appearance.validate()?;
         let saved: Appearance = serde_json::from_slice(&serde_json::to_vec(&appearance)?)?;
         assert_eq!(saved, appearance);
-        let prefs = crate::server_apps::DesktopPreferences {
+        let prefs = crate::desktop::server_apps::DesktopPreferences {
             appearance: appearance.clone(),
             ..Default::default()
         };
         assert_eq!(
-            crate::desktop_storage::decode(&crate::desktop_storage::encode(&prefs)?)?,
+            crate::desktop::desktop_storage::decode(&crate::desktop::desktop_storage::encode(
+                &prefs
+            )?)?,
             prefs
         );
         appearance.apply_theme_preset(Default::default());

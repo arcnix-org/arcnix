@@ -326,7 +326,7 @@ mod tests {
         let value = serde_json::json!({"id":"job-1","name":"Publish configuration","script_id":crate::maintenance::configurations::SCRIPT_ID,"revision":template.revision,"created":1,"targets":targets,"configuration":template.configuration.as_ref().unwrap().record,"configuration_targets":template.configuration_records()});
         let text = serde_json::to_string(&value)?;
         assert!(!text.contains("private-default-value") && !text.contains("private-beta-value"));
-        let mut task: crate::tasks::Task = serde_json::from_str(&text)?;
+        let mut task: crate::automation::tasks::Task = serde_json::from_str(&text)?;
         let restore = Job::restore(task.configuration_for("beta").unwrap(), "job-1")?;
         assert_eq!(restore.record.spec.sha256, jobs["beta"].record.spec.sha256);
         task.configuration_targets.as_mut().unwrap().remove("beta");
@@ -338,7 +338,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("configuration_targets");
-        let legacy: crate::tasks::Task = serde_json::from_value(legacy)?;
+        let legacy: crate::automation::tasks::Task = serde_json::from_value(legacy)?;
         assert!(
             legacy.configuration_for("alpha").is_some()
                 && legacy.configuration_for("gamma").is_none()

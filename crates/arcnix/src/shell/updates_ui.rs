@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use arcnix_core::updates::{self, Check, Package, Prepared, Release, Source};
+use arcnix_core::software::updates::{self, Check, Package, Prepared, Release, Source};
 
 use crate::*;
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

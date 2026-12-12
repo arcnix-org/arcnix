@@ -1,5 +1,5 @@
 //! Search and review the complete target set before any SSH preflight.
-use arcnix_core::target_selection::{self, Filter, Group};
+use arcnix_core::automation::target_selection::{self, Filter, Group};
 
 use crate::*;
 

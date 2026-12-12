@@ -160,12 +160,12 @@ fn valid_key(key: &str) -> bool {
 impl ContainerApp {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "Unsupported container project version");
-        crate::startup_services::validate_name(&self.name).map_err(|_| {
+        crate::automation::startup_services::validate_name(&self.name).map_err(|_| {
             anyhow::anyhow!(
                 "Use a project name of lower-case letters, digits and hyphens, up to 40"
             )
         })?;
-        crate::docker_pull::checked_reference(&self.image)?;
+        crate::software::docker_pull::checked_reference(&self.image)?;
         ensure!(self.ports.len() <= LIMIT, "Add at most {LIMIT} ports");
         ensure!(self.volumes.len() <= LIMIT, "Add at most {LIMIT} volumes");
         ensure!(
@@ -312,7 +312,7 @@ impl ContainerApp {
         }
     }
 
-    pub fn install(&self) -> Result<crate::scripts::Template> {
+    pub fn install(&self) -> Result<crate::automation::scripts::Template> {
         let yaml = self.yaml()?;
         let manifest = serde_json::to_string(self)?;
         // The task carries both files base64-encoded; a task is at most 8 KiB.
@@ -320,7 +320,7 @@ impl ContainerApp {
             (yaml.len() + manifest.len()) * 4 / 3 + 2500 <= 8192,
             "These settings are too long to run. Shorten the environment values or paths."
         );
-        crate::compose_apps::install_task(
+        crate::software::compose_apps::install_task(
             &self.name,
             &yaml,
             MANIFEST,

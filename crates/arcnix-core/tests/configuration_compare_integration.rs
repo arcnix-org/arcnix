@@ -8,8 +8,8 @@ fn finite_snapshots_keep_file_bytes_and_refuse_unstable_or_unsupported_sources()
     use std::process::{Command, Stdio};
 
     use anyhow::{Result, ensure};
+    use arcnix_core::automation::remote_tasks::quote;
     use arcnix_core::maintenance::configuration_compare as compare;
-    use arcnix_core::remote_tasks::quote;
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> Result<String> {
         let mut child = Command::new("wsl.exe")
@@ -31,7 +31,10 @@ fn finite_snapshots_keep_file_bytes_and_refuse_unstable_or_unsupported_sources()
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let base = format!("/tmp/arcnix-compare-{}", arcnix_core::new_id());
+    let base = format!(
+        "/tmp/arcnix-compare-{}",
+        arcnix_core::config::model::new_id()
+    );
     let file = format!("{base}/配置 ' $(id) $x.conf");
     let body = "\u{feff}token=fixture-value\r\nworkers=2\r\n";
     let setup = format!(

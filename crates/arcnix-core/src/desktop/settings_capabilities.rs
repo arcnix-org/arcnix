@@ -4,14 +4,14 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
-use crate::desktop_time_zone::{self, TimeZoneChoice, TimeZones};
-use crate::host::{
+use crate::connection::host::{
     HostOs, UnsupportedHostCapability, checked_host_command, powershell_json, powershell_literal,
 };
-use crate::local_desktop::Target;
-use crate::remote::RemoteSession;
-use crate::server_apps::{self, ClockSample, DesktopPreferences};
-use crate::sync::{self, DesktopResult, Pending};
+use crate::connection::local_desktop::Target;
+use crate::connection::remote::RemoteSession;
+use crate::desktop::desktop_time_zone::{self, TimeZoneChoice, TimeZones};
+use crate::desktop::server_apps::{self, ClockSample, DesktopPreferences};
+use crate::desktop::sync::{self, DesktopResult, Pending};
 
 pub trait HostClockReader {
     fn read_host_clock(&self) -> Result<ClockSample>;
@@ -107,7 +107,7 @@ impl SystemTimeZoneWriter for RemoteSession {
                     desktop_time_zone::valid_name(zone),
                     "Invalid macOS time zone"
                 );
-                let zone = crate::remote_tasks::quote(zone);
+                let zone = crate::automation::remote_tasks::quote(zone);
                 let command = format!(
                     r#"# arcnix:desktop:set-darwin-time-zone
 set -eu

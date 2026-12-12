@@ -5,8 +5,8 @@ use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use super::*;
-use crate::file_capabilities::{FileErrorKind, VersionConflict};
-use crate::text_files::{Document, Version};
+use crate::connection::file_capabilities::{FileErrorKind, VersionConflict};
+use crate::files::text_files::{Document, Version};
 
 #[derive(Debug)]
 pub(super) struct SavePublished;
@@ -37,20 +37,20 @@ enum Request<'a> {
     },
     Manage {
         action: &'a FileAction,
-        targets: &'a [crate::deletion::Target],
+        targets: &'a [crate::files::deletion::Target],
         /// Archive support for the helper, kept out of the command so it stays
         /// within the SSH request size limit; covered by the request digest.
         #[serde(skip_serializing_if = "Option::is_none")]
         extension: Option<&'static str>,
     },
     Permissions {
-        targets: &'a [crate::deletion::Target],
-        change: &'a crate::permissions::Change,
+        targets: &'a [crate::files::deletion::Target],
+        change: &'a crate::files::permissions::Change,
         preview: bool,
         extension: &'static str,
     },
     Delete {
-        targets: &'a [crate::deletion::Target],
+        targets: &'a [crate::files::deletion::Target],
     },
     Save {
         path: &'a str,
@@ -91,8 +91,8 @@ const HEARTBEAT: char = '\u{6}';
 #[derive(Clone)]
 pub struct PermissionsRetry {
     pub preview: bool,
-    pub targets: Vec<crate::deletion::Target>,
-    pub change: crate::permissions::Change,
+    pub targets: Vec<crate::files::deletion::Target>,
+    pub change: crate::files::permissions::Change,
     stage: String,
     pub needs_password: bool,
 }
@@ -100,7 +100,7 @@ pub struct PermissionsRetry {
 #[derive(Clone)]
 pub struct ManagedFileRetry {
     pub action: FileAction,
-    pub targets: Vec<crate::deletion::Target>,
+    pub targets: Vec<crate::files::deletion::Target>,
     stage: String,
     pub needs_password: bool,
 }
@@ -204,7 +204,7 @@ impl RemoteSession {
                     info.is_file() || info.is_dir(),
                     "Source changed; refresh and select it again"
                 );
-                Ok(crate::deletion::Target {
+                Ok(crate::files::deletion::Target {
                     path,
                     directory: info.is_dir(),
                     symlink: false,
@@ -338,7 +338,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
 
     pub fn delete_as_admin(
         &self,
-        targets: &[crate::deletion::Target],
+        targets: &[crate::files::deletion::Target],
         password: &str,
         cancel: &AtomicBool,
         check: impl Fn() -> Result<()>,
@@ -404,7 +404,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
     pub(super) fn run_file_helper_as_user(
         &self,
         action: &FileAction,
-        targets: &[crate::deletion::Target],
+        targets: &[crate::files::deletion::Target],
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
         self.run_file_helper(
@@ -421,11 +421,11 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
     /// user. With `preview`, only counts the entries the change would visit.
     pub fn change_permissions(
         &self,
-        targets: &[crate::deletion::Target],
-        change: &crate::permissions::Change,
+        targets: &[crate::files::deletion::Target],
+        change: &crate::files::permissions::Change,
         preview: bool,
         check: &impl Fn() -> Result<()>,
-    ) -> Result<crate::permissions::Counts> {
+    ) -> Result<crate::files::permissions::Counts> {
         change.validate()?;
         self.run_file_helper(
             Request::Permissions {
@@ -440,8 +440,8 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
 
     pub fn prepare_permissions_retry(
         &self,
-        targets: Vec<crate::deletion::Target>,
-        change: crate::permissions::Change,
+        targets: Vec<crate::files::deletion::Target>,
+        change: crate::files::permissions::Change,
         preview: bool,
     ) -> Result<PermissionsRetry> {
         change.validate()?;
@@ -470,7 +470,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         password: &str,
         cancel: &AtomicBool,
         check: impl Fn() -> Result<()>,
-    ) -> Result<crate::permissions::Counts> {
+    ) -> Result<crate::files::permissions::Counts> {
         self.run_file_admin_at(
             Request::Permissions {
                 targets: &retry.targets,
@@ -521,7 +521,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
                 Ok(output) => output,
                 // The account may not allow commands at all (SFTP only).
                 Err(error)
-                    if !started && check().is_ok() && !crate::transport_error::is_connection_error(&error) =>
+                    if !started && check().is_ok() && !crate::connection::transport_error::is_connection_error(&error) =>
                 {
                     return Err(HelperUnavailable(format!("{error:#}")).into());
                 }
@@ -570,7 +570,7 @@ exec /usr/bin/sudo -k -S -p '{PROMPT}' -l -- {command} </dev/null"
         check()?;
         // A 1 MiB document expands to ~1.34 MiB of base64 plus its version.
         let response_limit = if matches!(request, Request::Read { .. }) {
-            2 * crate::text_files::LIMIT
+            2 * crate::files::text_files::LIMIT
         } else {
             65536
         };

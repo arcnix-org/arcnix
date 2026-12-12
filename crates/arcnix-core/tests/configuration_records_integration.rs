@@ -7,9 +7,9 @@ fn private_records_paginate_compare_and_refuse_unsafe_restore_sources() -> anyho
     use std::process::{Command, Stdio};
 
     use anyhow::ensure;
+    use arcnix_core::automation::remote_tasks::quote;
     use arcnix_core::maintenance::configuration_records::{self as records, Query};
     use arcnix_core::maintenance::configurations::{self, Job, Kind, Spec};
-    use arcnix_core::remote_tasks::quote;
 
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {
@@ -32,7 +32,7 @@ fn private_records_paginate_compare_and_refuse_unsafe_restore_sources() -> anyho
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let fixture = arcnix_core::new_id();
+    let fixture = arcnix_core::config::model::new_id();
     let base = format!("/tmp/arcnix-config-records-{fixture}");
     let path = format!("{base}/配置 ' $.conf");
     let ids = (0..103)

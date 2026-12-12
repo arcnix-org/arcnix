@@ -1,7 +1,7 @@
 use std::result::Result;
 
-use arcnix_core::remote::{DesktopDrop, FileAction};
-use arcnix_core::server_apps::FolderColor;
+use arcnix_core::connection::remote::{DesktopDrop, FileAction};
+use arcnix_core::desktop::server_apps::FolderColor;
 use serde::Deserialize;
 
 use crate::*;
@@ -178,7 +178,7 @@ pub(crate) fn compress_tar_gz(ui: &Ui) {
 pub(crate) fn extractable(s: &State) -> Option<String> {
     let [item] = file_context::targets(s, true).try_into().ok()?;
     let name = item.path.rsplit('/').next()?;
-    (!item.directory && !item.symlink && arcnix_core::remote::is_archive_name(name))
+    (!item.directory && !item.symlink && arcnix_core::connection::remote::is_archive_name(name))
         .then_some(item.path)
 }
 
@@ -199,7 +199,11 @@ fn start(ui: &Ui, action: FileAction, paths: Vec<String>) {
     ui.state.revise(|s| s.file_pending = Some(serial));
 }
 
-pub(crate) fn offer_retry(ui: &Ui, serial: u64, retry: arcnix_core::remote::ManagedFileRetry) {
+pub(crate) fn offer_retry(
+    ui: &Ui,
+    serial: u64,
+    retry: arcnix_core::connection::remote::ManagedFileRetry,
+) {
     if !release(ui, serial) {
         return;
     }
@@ -226,7 +230,7 @@ pub(crate) fn offer_retry(ui: &Ui, serial: u64, retry: arcnix_core::remote::Mana
 
 pub(crate) fn retry_as_admin(
     ui: &Ui,
-    retry: arcnix_core::remote::ManagedFileRetry,
+    retry: arcnix_core::connection::remote::ManagedFileRetry,
     password: zeroize::Zeroizing<String>,
 ) {
     let serial = ui.send(Action::ManageFilesAsAdmin(retry, password));

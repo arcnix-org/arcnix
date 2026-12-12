@@ -3,14 +3,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::Theme;
-use crate::browser::Bookmark;
-use crate::desktop_customization::{
+use crate::config::model::Theme;
+use crate::desktop::browser::Bookmark;
+use crate::desktop::desktop_customization::{
     Appearance, Dock, Layout, Shortcut, Wallpaper, known_apps, known_shortcuts,
 };
-use crate::desktop_shortcuts::Shortcuts;
-use crate::desktop_theme::{Overrides, Preset, Themes, appearance_value, wallpaper_value};
-use crate::server_apps::{
+use crate::desktop::desktop_shortcuts::Shortcuts;
+use crate::desktop::desktop_theme::{Overrides, Preset, Themes, appearance_value, wallpaper_value};
+use crate::desktop::server_apps::{
     DesktopApp as App, DesktopClock, DesktopPreferences, DesktopWindow, EditorSettings,
     FilesPreferences, PlayerSettings, TerminalAppearance, TerminalLayout,
 };
@@ -57,7 +57,7 @@ struct System {
     version: u8,
     theme: Theme,
     #[serde(skip_serializing_if = "Option::is_none")]
-    language: Option<crate::Language>,
+    language: Option<crate::config::model::Language>,
     #[serde(skip_serializing_if = "Option::is_none")]
     time_zone: Option<String>,
     #[serde(skip_serializing_if = "DesktopClock::is_default")]
@@ -476,7 +476,7 @@ fn shell_command(limit: usize, operation: &str, action: &str) -> String {
     // The storage script needs sh's EXIT trap lifetime. Keep stdin for the upload.
     format!(
         "# arcnix:desktop:domains:{operation}\nexec /bin/sh -c {}",
-        crate::remote_tasks::quote(&script)
+        crate::automation::remote_tasks::quote(&script)
     )
 }
 

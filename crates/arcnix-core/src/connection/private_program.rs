@@ -3,10 +3,10 @@ use anyhow::{Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
+use crate::automation::operations;
+use crate::automation::remote_tasks::{quote, validate_id};
 use crate::maintenance::configurations;
 use crate::maintenance::record_maintenance::Account;
-use crate::operations;
-use crate::remote_tasks::{quote, validate_id};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Purpose {
@@ -99,7 +99,7 @@ impl Purpose {
         source: &str,
         request: &[u8],
         access: (bool, bool, bool),
-    ) -> Result<crate::packages::Execution> {
+    ) -> Result<crate::software::packages::Execution> {
         let (_, marker, namespace, source_key, entry) = self.names();
         let code = format!(
             "import hashlib,os,pathlib,stat,sys\np=sys.argv[1];uid=int(sys.argv[5]);fd=os.open('/',os.O_RDONLY|os.O_DIRECTORY)\ntry:\n for part in pathlib.Path(p).parts[1:]:\n  next_fd=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd);os.close(fd);fd=next_fd\n s=os.fstat(fd);assert s.st_uid==uid and stat.S_IMODE(s.st_mode)==0o700\n def read(name,limit,expected):\n  f=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd);s=os.fstat(f)\n  assert stat.S_ISREG(s.st_mode) and s.st_uid==uid and s.st_nlink==1 and stat.S_IMODE(s.st_mode)==0o600 and s.st_size<=limit\n  with os.fdopen(f,'rb') as stream:b=stream.read(limit+1)\n  assert len(b)<=limit and hashlib.sha256(b).hexdigest()==expected\n  return b\n source=read('source.py',262144,sys.argv[3]);raw=read('request.json',2097152,sys.argv[4])\nfinally:os.close(fd)\nns={{'__name__':'{namespace}','{source_key}':source,'_ARCNIX_ACTOR_UID':uid}}\nexec(compile(source,'<{namespace}>','exec'),ns)\nns['{entry}'](sys.argv[2],raw)"

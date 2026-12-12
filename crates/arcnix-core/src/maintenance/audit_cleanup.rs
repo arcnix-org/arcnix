@@ -2,9 +2,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::connection::private_program::Purpose;
 use crate::maintenance::record_maintenance::Account;
 use crate::maintenance::{audit_storage as audit, configurations};
-use crate::private_program::Purpose;
 
 pub const ROOT: &str = "/var/lib/arcnix/audit-cleanups";
 #[derive(Clone, Debug, Serialize)]
@@ -80,7 +80,7 @@ impl Plan {
         is_root: bool,
         sudo: bool,
         password: bool,
-    ) -> Result<crate::packages::Execution> {
+    ) -> Result<crate::software::packages::Execution> {
         Purpose::AuditCleanup.prepare(
             actor,
             id,
@@ -142,7 +142,7 @@ pub struct Job {
     pub targets: Vec<TargetPlan>,
 }
 impl Job {
-    pub fn template(&self) -> Result<crate::scripts::Template> {
+    pub fn template(&self) -> Result<crate::automation::scripts::Template> {
         ensure!(
             !self.targets.is_empty() && self.targets.len() <= 32,
             "Choose 1 to 32 verified audit previews"
@@ -163,7 +163,7 @@ impl Job {
             bytes.extend_from_slice(target.id.as_bytes());
             bytes.extend_from_slice(&target.plan.request()?);
         }
-        let mut template=crate::scripts::Template::custom(crate::operations::Snippet{parameters:vec![],id:"builtin:audit-cleanup".into(),name:"Clean up audit records".into(),description:"Review exact audit evidence before irreversible server cleanup.".into(),command:"Review the selected servers and inspect each exact audit file plan before execution.".into(),administrator:true});
+        let mut template=crate::automation::scripts::Template::custom(crate::automation::operations::Snippet{parameters:vec![],id:"builtin:audit-cleanup".into(),name:"Clean up audit records".into(),description:"Review exact audit evidence before irreversible server cleanup.".into(),command:"Review the selected servers and inspect each exact audit file plan before execution.".into(),administrator:true});
         template.audit_cleanup = Some(self.clone());
         template.revision = configurations::hash(&bytes)[..16].into();
         Ok(template)
@@ -171,7 +171,11 @@ impl Job {
     pub fn contains(&self, id: &str) -> bool {
         self.targets.iter().any(|t| t.id == id)
     }
-    pub fn target(&self, profile: &crate::ServerProfile, fingerprint: &str) -> Result<&Plan> {
+    pub fn target(
+        &self,
+        profile: &crate::config::model::ServerProfile,
+        fingerprint: &str,
+    ) -> Result<&Plan> {
         let target = self
             .targets
             .iter()
@@ -235,7 +239,7 @@ mod tests {
             .template()
             .is_err()
         );
-        let profile = crate::ServerProfile {
+        let profile = crate::config::model::ServerProfile {
             id: "server-a".into(),
             host: "server".into(),
             port: 22,

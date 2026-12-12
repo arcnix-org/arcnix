@@ -1,4 +1,4 @@
-use arcnix_core::installers::{self, Definition};
+use arcnix_core::software::installers::{self, Definition};
 
 use crate::{i18n, *};
 
@@ -14,13 +14,15 @@ pub(crate) fn options(ui: Ui) -> impl Widget {
         move || {
             col().class("installation-options form-stack").fill((
         row().class("help-heading").fill((text().class("field-label").content(i18n::bind("Installation policy")),crate::help_ui::tip("Installation policy","The default preserves installed packages, including dependencies. Allow reviewed upgrades enables changes shown in preflight; removals and downgrades are refused. A changed installed state or dpkg transaction requires a new review."))),
-        row().class("script-actions").fill(each(vec![arcnix_core::installers::Policy::PreserveInstalled,arcnix_core::installers::Policy::AllowUpgrades]).key(|p|p.label()).children(move|item|{let policy=item.value.get();btn(policy.label(),move||state.revise(|s|{if let Some(t)=&mut s.scripts.template {if let Err(e)=t.set_installation_policy(policy){s.dialog_error=e.to_string();}else{s.dialog_error.clear();}}})).class(state.map(move|s|if s.scripts.template.as_ref().and_then(|t|t.installation.as_ref()).is_some_and(|d|d.policy==Some(policy)){"choice active"}else{"choice"}.to_owned()))})),
+        row().class("script-actions").fill(each(vec![arcnix_core::software::installers::Policy::PreserveInstalled,arcnix_core::software::installers::Policy::AllowUpgrades]).key(|p|p.label()).children(move|item|{let policy=item.value.get();btn(policy.label(),move||state.revise(|s|{if let Some(t)=&mut s.scripts.template {if let Err(e)=t.set_installation_policy(policy){s.dialog_error=e.to_string();}else{s.dialog_error.clear();}}})).class(state.map(move|s|if s.scripts.template.as_ref().and_then(|t|t.installation.as_ref()).is_some_and(|d|d.policy==Some(policy)){"choice active"}else{"choice"}.to_owned()))})),
     ))
         },
     )
 }
 
-pub(crate) fn record_status(detail: &arcnix_core::task_records::Detail) -> &'static str {
+pub(crate) fn record_status(
+    detail: &arcnix_core::automation::task_records::Detail,
+) -> &'static str {
     let status = detail.record.label();
     if status == "Succeeded"
         && detail.output.contains("ARCNIX_INSTALL_")
@@ -28,7 +30,7 @@ pub(crate) fn record_status(detail: &arcnix_core::task_records::Detail) -> &'sta
             .record
             .metadata
             .as_ref()
-            .filter(|m| m.kind == arcnix_core::task_records::Kind::Package)
+            .filter(|m| m.kind == arcnix_core::automation::task_records::Kind::Package)
         && !installers::report(&detail.output, &detail.record.id, &metadata.revision, None)
             .is_ok_and(|r| r.is_some_and(|r| r.verified()))
     {
@@ -37,12 +39,12 @@ pub(crate) fn record_status(detail: &arcnix_core::task_records::Detail) -> &'sta
     status
 }
 
-pub(crate) fn saved(detail: &arcnix_core::task_records::Detail) -> String {
+pub(crate) fn saved(detail: &arcnix_core::automation::task_records::Detail) -> String {
     let Some(metadata) = detail
         .record
         .metadata
         .as_ref()
-        .filter(|m| m.kind == arcnix_core::task_records::Kind::Package)
+        .filter(|m| m.kind == arcnix_core::automation::task_records::Kind::Package)
     else {
         return String::new();
     };

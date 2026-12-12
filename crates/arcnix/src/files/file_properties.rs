@@ -2,7 +2,7 @@
 //! Changes to the selected items' modes use SFTP. Recursive and ownership
 //! changes run through the server's file helper: they are counted first and
 //! applied after the user confirms.
-use arcnix_core::permissions::{self, Change, Counts, Metadata, ModeChange};
+use arcnix_core::files::permissions::{self, Change, Counts, Metadata, ModeChange};
 
 use crate::*;
 
@@ -196,10 +196,10 @@ fn change(p: &Editor) -> std::result::Result<Change, String> {
     Ok(change)
 }
 
-fn targets(p: &Editor) -> Vec<arcnix_core::deletion::Target> {
+fn targets(p: &Editor) -> Vec<arcnix_core::files::deletion::Target> {
     p.entries
         .iter()
-        .map(|e| arcnix_core::deletion::Target {
+        .map(|e| arcnix_core::files::deletion::Target {
             path: e.path.clone(),
             directory: e.is_dir,
             symlink: false,
@@ -254,7 +254,11 @@ pub(crate) fn previewed(ui: &Ui, serial: u64, result: std::result::Result<Counts
     ui.schedule();
 }
 
-pub(crate) fn offer_admin(ui: &Ui, serial: u64, retry: arcnix_core::remote::PermissionsRetry) {
+pub(crate) fn offer_admin(
+    ui: &Ui,
+    serial: u64,
+    retry: arcnix_core::connection::remote::PermissionsRetry,
+) {
     let shown = ui.state.revise(|s| {
         let p = s
             .properties
@@ -277,7 +281,7 @@ pub(crate) fn offer_admin(ui: &Ui, serial: u64, retry: arcnix_core::remote::Perm
 
 pub(crate) fn retry_as_admin(
     ui: &Ui,
-    retry: arcnix_core::remote::PermissionsRetry,
+    retry: arcnix_core::connection::remote::PermissionsRetry,
     password: zeroize::Zeroizing<String>,
 ) {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -455,7 +459,7 @@ fn bit(ui: Ui, bit: u32, owner: &'static str, capability: &'static str) -> impl 
 fn detail(
     ui: &Ui,
     label: &'static str,
-    value: impl Fn(&Editor, arcnix_core::Language) -> String + 'static,
+    value: impl Fn(&Editor, arcnix_core::config::model::Language) -> String + 'static,
 ) -> impl Widget {
     row().class("property-detail").fill((
         text()
@@ -660,7 +664,7 @@ fn scope_controls(ui: Ui) -> impl Widget {
 }
 
 /// What the next press of the save button does, for its label and feedback.
-fn preview_text(p: &Editor, language: arcnix_core::Language) -> String {
+fn preview_text(p: &Editor, language: arcnix_core::config::model::Language) -> String {
     match &p.preview {
         Some(counts) => {
             let mut text = i18n::translate_for(

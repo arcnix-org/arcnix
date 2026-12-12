@@ -1,7 +1,7 @@
 //! One display policy for files, properties, logs and transfer statistics.
 use std::cell::Cell;
 
-use arcnix_core::preferences::{DateStyle, DisplaySettings, DisplayTimezone, SizeUnits};
+use arcnix_core::config::preferences::{DateStyle, DisplaySettings, DisplayTimezone, SizeUnits};
 thread_local! { static SETTINGS: Cell<DisplaySettings> = Cell::new(DisplaySettings::default()); }
 pub(crate) fn configure(settings: DisplaySettings) {
     SETTINGS.set(settings);

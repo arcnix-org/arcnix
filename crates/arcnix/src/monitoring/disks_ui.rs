@@ -269,7 +269,7 @@ fn browse_path(s: &State, target: &str) -> Option<String> {
     {
         return Some(format!("/{}", target.replace('\\', "/")));
     }
-    if s.metrics.remote_platform != Some(arcnix_core::host::HostOs::Windows)
+    if s.metrics.remote_platform != Some(arcnix_core::connection::host::HostOs::Windows)
         && target.starts_with('/')
     {
         return Some(target.to_owned());

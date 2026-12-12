@@ -6,8 +6,8 @@ use anyhow::{Result, ensure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::Theme as Mode;
-use crate::desktop_customization::{Wallpaper, validate_image_path};
+use crate::config::model::Theme as Mode;
+use crate::desktop::desktop_customization::{Wallpaper, validate_image_path};
 
 /// Built-in WebP wallpapers served by the desktop under each theme asset name.
 #[cfg(feature = "bundled-wallpapers")]
@@ -781,7 +781,7 @@ pub const BUNDLED_WALLPAPER_THUMBNAILS: &[(&str, &[u8])] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server_apps::{DesktopPreferences, parse_preferences};
+    use crate::desktop::server_apps::{DesktopPreferences, parse_preferences};
 
     #[test]
     fn preset_accents_are_readable_in_both_schemes() {
@@ -922,8 +922,8 @@ mod tests {
         let prefs = parse_preferences(
             r#"{"appearance":{"theme":"aurora","wallpaper":"fjord","overrides":{"mode":"Light","icons":"filled"}}}"#,
         )?;
-        let packet = crate::desktop_storage::encode(&prefs)?;
-        let prefs = crate::desktop_storage::decode(&packet)?;
+        let packet = crate::desktop::desktop_storage::encode(&prefs)?;
+        let prefs = crate::desktop::desktop_storage::decode(&packet)?;
         let effective = prefs.appearance.theme_settings(prefs.theme).resolve();
         assert_eq!(effective.mode, Mode::Light);
         assert_eq!(effective.icons, IconStyle::Filled);
@@ -952,7 +952,9 @@ mod tests {
         for preset in Preset::ALL {
             let mut prefs = customized.clone();
             prefs.appearance.apply_theme_preset(preset);
-            let saved = crate::desktop_storage::decode(&crate::desktop_storage::encode(&prefs)?)?;
+            let saved = crate::desktop::desktop_storage::decode(
+                &crate::desktop::desktop_storage::encode(&prefs)?,
+            )?;
             assert_eq!(
                 saved.appearance.theme_settings(saved.theme).resolve(),
                 preset.theme()
@@ -992,11 +994,11 @@ mod tests {
         assert_eq!(prefs.appearance.dock.position, Default::default());
         assert_eq!(
             prefs.appearance.layout.flow,
-            crate::desktop_customization::IconFlow::Rows
+            crate::desktop::desktop_customization::IconFlow::Rows
         );
         assert_eq!(
             prefs.appearance.layout.icon_pixels(),
-            crate::desktop_customization::Layout::default().icon_pixels()
+            crate::desktop::desktop_customization::Layout::default().icon_pixels()
         );
         let theme = prefs.appearance.theme_settings(prefs.theme).resolve();
         assert_eq!(
@@ -1008,7 +1010,9 @@ mod tests {
         assert_eq!(theme.mode, Mode::Dark);
         assert_eq!(theme.accent, None);
         assert_eq!(
-            crate::desktop_storage::decode(&crate::desktop_storage::encode(&prefs)?)?,
+            crate::desktop::desktop_storage::decode(&crate::desktop::desktop_storage::encode(
+                &prefs
+            )?)?,
             prefs
         );
         Ok(())
@@ -1054,8 +1058,8 @@ mod tests {
             .insert("Night watch".into(), custom);
         prefs.appearance.themes.selection = Selection::Saved("Night watch".into());
         prefs.validate()?;
-        let packet = crate::desktop_storage::encode(&prefs)?;
-        let reread = crate::desktop_storage::decode(&packet)?;
+        let packet = crate::desktop::desktop_storage::encode(&prefs)?;
+        let reread = crate::desktop::desktop_storage::decode(&packet)?;
         assert_eq!(reread, prefs);
         let original = prefs.appearance.theme_settings(prefs.theme).resolve();
         prefs.appearance.edit_theme_settings(prefs.theme);

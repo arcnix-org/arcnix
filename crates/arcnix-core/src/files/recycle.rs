@@ -1,7 +1,7 @@
 //! Reversible file operations, separate from permanent deletion.
 use anyhow::{Context, Result, ensure};
 
-use crate::deletion::Target;
+use crate::files::deletion::Target;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -50,7 +50,7 @@ pub(crate) fn move_roots(
 
 pub fn local(operation: &Operation) -> Result<Vec<Item>> {
     if let Operation::Move(targets) = operation {
-        move_roots(targets, &|| Ok(()), crate::local::recycle)?;
+        move_roots(targets, &|| Ok(()), crate::files::local::recycle)?;
         return Ok(Vec::new());
     }
     #[cfg(target_os = "macos")]

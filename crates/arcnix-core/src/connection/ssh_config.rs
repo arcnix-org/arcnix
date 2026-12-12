@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{AppConfig, AuthMethod, ServerProfile};
+use crate::config::model::{AppConfig, AuthMethod, ServerProfile};
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_ALIASES: usize = 512;
@@ -47,7 +47,7 @@ impl ImportRow {
 // Group similar addresses for the optional UI filter only. Exact identity
 // preserves a terminal DNS dot, just like the stored SSH trust endpoint.
 fn address(profile: &ServerProfile) -> String {
-    crate::store::host_key(profile.host.trim_end_matches('.'))
+    crate::config::store::host_key(profile.host.trim_end_matches('.'))
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -61,7 +61,7 @@ struct Login {
 
 fn login(profile: &ServerProfile) -> Login {
     Login {
-        host: crate::store::host_key(&profile.host),
+        host: crate::config::store::host_key(&profile.host),
         port: profile.port,
         username: profile.username.clone(),
         auth: profile.auth.clone(),
@@ -501,7 +501,7 @@ mod tests {
             ..Default::default()
         };
         let mut alternate = first.clone();
-        alternate.id = crate::new_id();
+        alternate.id = crate::config::model::new_id();
         alternate.name = "alternate".into();
         alternate.auth = AuthMethod::PrivateKey;
         alternate.private_key = Some("key.pem".into());
@@ -666,7 +666,10 @@ mod tests {
 
     #[test]
     fn file_size_and_utf8_are_checked_before_parsing() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("arcnix-ssh-config-{}", crate::new_id()));
+        let path = std::env::temp_dir().join(format!(
+            "arcnix-ssh-config-{}",
+            crate::config::model::new_id()
+        ));
         let outcome = (|| -> Result<()> {
             std::fs::write(&path, b"Host file\n User deploy\n")?;
             assert_eq!(import_file(&path)?.servers[0].name, "file");

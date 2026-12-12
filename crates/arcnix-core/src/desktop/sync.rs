@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::desktop_storage;
-pub use crate::desktop_storage::encode as encode_desktop;
-use crate::host::HostOs;
-use crate::remote::{CommandStream, RemoteSession};
-use crate::server_apps::{DESKTOP_JSON_READ_LIMIT, DesktopPreferences, parse_preferences};
+use crate::connection::host::HostOs;
+use crate::connection::remote::{CommandStream, RemoteSession};
+use crate::desktop::desktop_storage;
+pub use crate::desktop::desktop_storage::encode as encode_desktop;
+use crate::desktop::server_apps::{DESKTOP_JSON_READ_LIMIT, DesktopPreferences, parse_preferences};
 
 pub const COOKIE_LIMIT: usize = 512 * 1024;
 const COOKIE_JOURNAL_LIMIT: usize = 3 * COOKIE_LIMIT;
@@ -377,7 +377,7 @@ pub fn save_local_desktop(
     }
     merged.validate()?;
     if merged != remote {
-        crate::store::replace_document(path, &serde_json::to_vec(&merged)?)?;
+        crate::config::store::replace_document(path, &serde_json::to_vec(&merged)?)?;
     }
     Ok(DesktopResult::Saved(merged))
 }
@@ -489,7 +489,7 @@ impl Merge<'_> {
                 bookmarks(attempted.flatten()).as_ref().map(Some),
             )?;
             let mut items = merged.as_object()?.clone();
-            if items.len() > crate::browser::BOOKMARK_LIMIT {
+            if items.len() > crate::desktop::browser::BOOKMARK_LIMIT {
                 self.conflicts.push("bookmarks".into());
                 return if self.keep_local {
                     local.cloned()
@@ -580,7 +580,7 @@ fn save_journal<T: Serialize>(path: &Path, pending: &T, limit: usize) -> Result<
         pending,
     })?;
     ensure!(bytes.len() <= limit, "Local sync journal is too large");
-    crate::store::replace_document(path, &bytes)
+    crate::config::store::replace_document(path, &bytes)
 }
 
 /// Persist the identifier before a profile publishes its first ciphertext.
@@ -620,8 +620,8 @@ pub fn client_id(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Theme;
-    use crate::browser::Bookmark;
+    use crate::config::model::Theme;
+    use crate::desktop::browser::Bookmark;
 
     #[test]
     #[ignore = "exports real commands for tools/macos_sync_smoke.py; set ARCNIX_SYNC_FIXTURE"]
@@ -664,9 +664,9 @@ mod tests {
 
     #[test]
     fn large_desktop_snapshots_and_three_revision_outbox_fit() -> Result<()> {
-        use crate::browser::{BOOKMARK_LIMIT, BOOKMARK_TITLE_LIMIT, URL_LIMIT};
-        use crate::desktop_customization::{DESKTOP_NAME_LIMIT, MAX_ICONS, Shortcut};
-        use crate::server_apps::TerminalTab;
+        use crate::desktop::browser::{BOOKMARK_LIMIT, BOOKMARK_TITLE_LIMIT, URL_LIMIT};
+        use crate::desktop::desktop_customization::{DESKTOP_NAME_LIMIT, MAX_ICONS, Shortcut};
+        use crate::desktop::server_apps::TerminalTab;
 
         let browser_bookmarks = (0..BOOKMARK_LIMIT)
             .map(|i| {
@@ -681,15 +681,15 @@ mod tests {
             browser_bookmarks,
             ..DesktopPreferences::default()
         };
-        prefs.terminal.tabs = (0..crate::server_apps::TERMINAL_TAB_LIMIT)
+        prefs.terminal.tabs = (0..crate::desktop::server_apps::TERMINAL_TAB_LIMIT)
             .map(|id| TerminalTab {
                 id: format!("{id:x}"),
                 name: Some("\"".repeat(128)),
                 directory: Some(format!(
                     "/{}",
-                    "\"".repeat(crate::terminal::DIRECTORY_LIMIT - 1)
+                    "\"".repeat(crate::connection::terminal::DIRECTORY_LIMIT - 1)
                 )),
-                shell: Some("\"".repeat(crate::local_shells::ID_LIMIT)),
+                shell: Some("\"".repeat(crate::connection::local_shells::ID_LIMIT)),
             })
             .collect();
         prefs.appearance.order = (0..MAX_ICONS)
@@ -714,7 +714,10 @@ mod tests {
             },
             attempted: Some(prefs),
         };
-        let dir = std::env::temp_dir().join(format!("arcnix-desktop-outbox-{}", crate::new_id()));
+        let dir = std::env::temp_dir().join(format!(
+            "arcnix-desktop-outbox-{}",
+            crate::config::model::new_id()
+        ));
         fs::create_dir(&dir)?;
         let path = dir.join("desktop.json");
         let roundtrip = (|| -> Result<_> {
@@ -784,7 +787,7 @@ mod tests {
 
     #[test]
     fn theme_selection_conflicts_keep_the_tag_and_value_together() -> Result<()> {
-        use crate::desktop_theme::{CustomTheme, Preset, Selection};
+        use crate::desktop::desktop_theme::{CustomTheme, Preset, Selection};
 
         let mut base = DesktopPreferences::default();
         base.appearance

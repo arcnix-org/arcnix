@@ -14,13 +14,13 @@ use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
+use crate::automation::operations::Snippet;
+use crate::automation::remote_tasks::quote;
+use crate::automation::scripts::Template;
+use crate::connection::remote::RemoteSession;
 use crate::maintenance::configurations;
-pub use crate::nginx_config::Serves;
-use crate::nginx_config::{self, Summary};
-use crate::operations::Snippet;
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote;
-use crate::scripts::Template;
+pub use crate::software::nginx_config::Serves;
+use crate::software::nginx_config::{self, Summary};
 
 pub const SERVICE: &str = "nginx.service";
 const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
@@ -170,7 +170,7 @@ pub struct Site {
     /// The file could be read but not understood.
     pub invalid: bool,
     /// Which site of the file this is, when the file holds several (such
-    /// as nginx.conf): the key from [`crate::nginx_site::site_keys`].
+    /// as nginx.conf): the key from [`crate::software::nginx_site::site_keys`].
     pub scope: Option<String>,
 }
 
@@ -444,7 +444,7 @@ fn file_sites(
         Some(Ok(directives)) => directives,
         _ => Vec::new(),
     };
-    let keys = crate::nginx_site::site_keys(&directives);
+    let keys = crate::software::nginx_site::site_keys(&directives);
     let site = |summary, scope| Site {
         file: file.clone(),
         enabled,
@@ -460,7 +460,7 @@ fn file_sites(
     }
     keys.into_iter()
         .map(|key| {
-            let servers = crate::nginx_site::site_servers(&directives, &key);
+            let servers = crate::software::nginx_site::site_servers(&directives, &key);
             site(nginx_config::summary(&servers), Some(key))
         })
         .collect()
@@ -556,7 +556,7 @@ pub fn read_command() -> String {
 
 pub fn read(session: &RemoteSession) -> Result<Reading> {
     session.require_linux_capability("Nginx")?;
-    let output = crate::server_apps::execute(session, &read_command(), RESPONSE_LIMIT)?;
+    let output = crate::desktop::server_apps::execute(session, &read_command(), RESPONSE_LIMIT)?;
     ensure!(
         output.exit_code != 127,
         "Reading Nginx needs Python 3 on the server"
@@ -630,7 +630,7 @@ pub fn log_sources(snapshot: &Snapshot, kind: LogKind) -> Vec<LogSource> {
         let Some(text) = site.file.text.as_deref() else {
             continue;
         };
-        let Ok(form) = crate::nginx_site::read_in(text, site.scope.as_deref()) else {
+        let Ok(form) = crate::software::nginx_site::read_in(text, site.scope.as_deref()) else {
             continue;
         };
         let args = match kind {
@@ -698,7 +698,7 @@ pub fn read_logs(session: &RemoteSession, command: &str) -> Result<String> {
         command.starts_with("# arcnix:nginx:logs\n"),
         "Invalid log request"
     );
-    let output = crate::server_apps::execute_lossy(session, command, 4 * 1024 * 1024)?;
+    let output = crate::desktop::server_apps::execute_lossy(session, command, 4 * 1024 * 1024)?;
     if output.exit_code != 0 {
         let reason = output.stderr.trim();
         ensure!(
@@ -733,10 +733,13 @@ pub fn certificate_files(name: &str) -> (String, String) {
 pub fn letsencrypt_mounts(container: &Container) -> Vec<String> {
     let mut missing = Vec::new();
     if container
-        .server_path(crate::nginx_site::ACME_ROOT)
+        .server_path(crate::software::nginx_site::ACME_ROOT)
         .is_none()
     {
-        missing.push(format!("{0}:{0}:ro", crate::nginx_site::ACME_ROOT));
+        missing.push(format!(
+            "{0}:{0}:ro",
+            crate::software::nginx_site::ACME_ROOT
+        ));
     }
     // Certbot's live certificate paths link to their versions in archive.
     if ["live", "archive"].into_iter().any(|directory| {
@@ -791,7 +794,10 @@ pub fn certificate(
     check_email(email)?;
     let c = commands(snapshot)?;
     let (webroot, place) = match &snapshot.docker {
-        None => (crate::nginx_site::ACME_ROOT.to_owned(), String::new()),
+        None => (
+            crate::software::nginx_site::ACME_ROOT.to_owned(),
+            String::new(),
+        ),
         Some(container) => {
             let missing = letsencrypt_mounts(container);
             ensure!(
@@ -801,7 +807,7 @@ pub fn certificate(
             );
             (
                 container
-                    .server_path(crate::nginx_site::ACME_ROOT)
+                    .server_path(crate::software::nginx_site::ACME_ROOT)
                     .expect("a mounted challenge folder"),
                 format!(" in {}", container.name),
             )
@@ -1040,7 +1046,7 @@ pub fn read_certificates(session: &RemoteSession, command: &str) -> Result<Certi
         command.starts_with("# arcnix:nginx:certificates\n"),
         "Invalid certificate request"
     );
-    let output = crate::server_apps::execute(session, command, 1024 * 1024)?;
+    let output = crate::desktop::server_apps::execute(session, command, 1024 * 1024)?;
     ensure!(
         output.exit_code == 0,
         "Could not check certificates (exit {}): {}",
@@ -1747,15 +1753,15 @@ mod tests {
             "/etc/nginx/conf.d/new.example.com.conf"
         );
         let proxy = new_site(Kind::Proxy, "a.example.com", "http://127.0.0.1:3000").unwrap();
-        let site = crate::nginx_site::read(&proxy).unwrap();
+        let site = crate::software::nginx_site::read(&proxy).unwrap();
         assert!(matches!(
             &site.locations[0].kind,
-            crate::nginx_site::Kind::Proxy { target, forwarded: true, .. } if target == "http://127.0.0.1:3000"
+            crate::software::nginx_site::Kind::Proxy { target, forwarded: true, .. } if target == "http://127.0.0.1:3000"
         ));
         let folder = new_site(Kind::Folder, "a.example.com", "/srv/www").unwrap();
-        let site = crate::nginx_site::read(&folder).unwrap();
+        let site = crate::software::nginx_site::read(&folder).unwrap();
         assert!(
-            matches!(&site.locations[..], [l] if matches!(&l.kind, crate::nginx_site::Kind::Static { folder, .. } if folder == "/srv/www"))
+            matches!(&site.locations[..], [l] if matches!(&l.kind, crate::software::nginx_site::Kind::Static { folder, .. } if folder == "/srv/www"))
                 || site
                     .rows
                     .iter()

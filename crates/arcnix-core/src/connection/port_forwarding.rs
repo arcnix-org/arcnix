@@ -11,8 +11,9 @@ use ssh2::{Channel, ErrorCode, Session};
 use zeroize::Zeroizing;
 
 use super::browser_proxy::{Diagnosis, Relay, Request, Target, request};
-use crate::remote::PendingConnection;
-use crate::{ServerProfile, transport_error};
+use crate::config::model::ServerProfile;
+use crate::connection::remote::PendingConnection;
+use crate::connection::transport_error;
 
 pub const MAX_RULES_PER_SERVER: usize = 64;
 pub const MAX_LABEL_LEN: usize = 96;

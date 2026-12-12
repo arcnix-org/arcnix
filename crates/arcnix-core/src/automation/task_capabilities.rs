@@ -4,10 +4,12 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use zeroize::Zeroizing;
 
-use crate::native_tasks::{self, FileVerification};
-use crate::packages::Execution;
-use crate::remote::{CommandStream, RemoteSession};
-use crate::{operations, remote_tasks as jobs, task_records as records, task_stops as stops};
+use crate::automation::native_tasks::{self, FileVerification};
+use crate::automation::{
+    operations, remote_tasks as jobs, task_records as records, task_stops as stops,
+};
+use crate::connection::remote::{CommandStream, RemoteSession};
+use crate::software::packages::Execution;
 
 pub trait HostedTaskSubmitter {
     fn hosted_task_home(&self) -> Result<String>;

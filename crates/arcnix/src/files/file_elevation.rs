@@ -1,17 +1,23 @@
-use arcnix_core::deletion::Target;
+use arcnix_core::files::deletion::Target;
 use zeroize::Zeroizing;
 
 use crate::*;
 
 #[derive(Clone)]
 pub(crate) enum Retry {
-    Manage(arcnix_core::remote::ManagedFileRetry),
+    Manage(arcnix_core::connection::remote::ManagedFileRetry),
     Delete(Vec<Target>),
-    Save(text_editor::Surface, arcnix_core::remote::AdminTextRetry),
-    CodeSave(u64, arcnix_core::remote::AdminTextRetry),
-    Read(text_editor::Surface, arcnix_core::remote::AdminTextRetry),
-    CodeRead(u64, arcnix_core::remote::AdminTextRetry),
-    Permissions(arcnix_core::remote::PermissionsRetry),
+    Save(
+        text_editor::Surface,
+        arcnix_core::connection::remote::AdminTextRetry,
+    ),
+    CodeSave(u64, arcnix_core::connection::remote::AdminTextRetry),
+    Read(
+        text_editor::Surface,
+        arcnix_core::connection::remote::AdminTextRetry,
+    ),
+    CodeRead(u64, arcnix_core::connection::remote::AdminTextRetry),
+    Permissions(arcnix_core::connection::remote::PermissionsRetry),
 }
 
 impl Retry {
@@ -60,7 +66,7 @@ pub(crate) fn reset(s: &mut State) {
                 s,
                 serial,
                 Err(crate::worker::FileFailure::new(
-                    arcnix_core::file_capabilities::FileErrorKind::PermissionDenied,
+                    arcnix_core::connection::file_capabilities::FileErrorKind::PermissionDenied,
                     message,
                 )),
             );
@@ -69,7 +75,7 @@ pub(crate) fn reset(s: &mut State) {
             s,
             serial,
             Err(crate::worker::FileFailure::new(
-                arcnix_core::file_capabilities::FileErrorKind::Unknown,
+                arcnix_core::connection::file_capabilities::FileErrorKind::Unknown,
                 i18n::translate("Canceled"),
             )),
         ),
@@ -185,11 +191,11 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                         };
                         let action = match &prompt.retry {
                             Retry::Manage(retry) => match &retry.action {
-                                arcnix_core::remote::FileAction::Copy(Some(_)) => "Copy the following items as administrator.",
-                                arcnix_core::remote::FileAction::Copy(None) => "Duplicate the following items as administrator.",
-                                arcnix_core::remote::FileAction::Compress(_) => "Compress the following items as administrator.",
-                                arcnix_core::remote::FileAction::CompressTarGz(_) => "Create a tar.gz archive of the following items as administrator.",
-                                arcnix_core::remote::FileAction::Extract(_) => "Extract this archive as administrator.",
+                                arcnix_core::connection::remote::FileAction::Copy(Some(_)) => "Copy the following items as administrator.",
+                                arcnix_core::connection::remote::FileAction::Copy(None) => "Duplicate the following items as administrator.",
+                                arcnix_core::connection::remote::FileAction::Compress(_) => "Compress the following items as administrator.",
+                                arcnix_core::connection::remote::FileAction::CompressTarGz(_) => "Create a tar.gz archive of the following items as administrator.",
+                                arcnix_core::connection::remote::FileAction::Extract(_) => "Extract this archive as administrator.",
                                 _ => "Create symbolic links as administrator.",
                             },
                             Retry::Permissions(r) if r.preview => "Count the selected items as administrator.",
@@ -214,7 +220,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                             match s.file_elevation.as_ref().map(|p| &p.retry) {
                                 Some(Retry::Manage(retry)) => {
                                     let mut paths = retry.targets.iter().map(|t| display_path(&t.path)).collect::<Vec<_>>().join("\n");
-                                    if let arcnix_core::remote::FileAction::Copy(Some(dir)) | arcnix_core::remote::FileAction::Compress(dir) | arcnix_core::remote::FileAction::CompressTarGz(dir) | arcnix_core::remote::FileAction::Extract(dir) | arcnix_core::remote::FileAction::AliasIn(dir) = &retry.action {
+                                    if let arcnix_core::connection::remote::FileAction::Copy(Some(dir)) | arcnix_core::connection::remote::FileAction::Compress(dir) | arcnix_core::connection::remote::FileAction::CompressTarGz(dir) | arcnix_core::connection::remote::FileAction::Extract(dir) | arcnix_core::connection::remote::FileAction::AliasIn(dir) = &retry.action {
                                         paths.push_str(&format!("\n{}  {}", i18n::translate_for("Destination", i18n::workspace_language(s)), display_path(dir)));
                                     }
                                     paths

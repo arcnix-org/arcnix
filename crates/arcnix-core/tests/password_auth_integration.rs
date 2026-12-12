@@ -3,8 +3,8 @@ use std::fs;
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
-use arcnix_core::remote::PendingConnection;
-use arcnix_core::{AuthMethod, ServerProfile};
+use arcnix_core::config::model::{AuthMethod, ServerProfile};
+use arcnix_core::connection::remote::PendingConnection;
 
 #[test]
 #[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]

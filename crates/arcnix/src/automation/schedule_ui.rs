@@ -9,11 +9,11 @@
 //! crontab, one line at a time, and the timers Arcnix creates.
 use std::rc::Rc;
 
-use arcnix_core::administrator::{self, Access};
-use arcnix_core::schedule_changes::{
+use arcnix_core::automation::administrator::{self, Access};
+use arcnix_core::automation::schedule_changes::{
     self, Calendar, Change, CrontabEdit, Definition, Scope, TimerAction,
 };
-use arcnix_core::scheduled_jobs::{
+use arcnix_core::automation::scheduled_jobs::{
     self, Crontab, Job, Line, Periodic, Reading, Schedule, Source, Spool, Timer,
 };
 use zeroize::Zeroizing;
@@ -1924,7 +1924,7 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
 
 #[cfg(test)]
 mod tests {
-    use arcnix_core::scheduled_jobs::{Run, Stamp};
+    use arcnix_core::automation::scheduled_jobs::{Run, Stamp};
 
     use super::*;
 
@@ -2001,7 +2001,7 @@ mod tests {
 
     #[test]
     fn translates_schedule_words() {
-        use arcnix_core::Language::SimplifiedChinese;
+        use arcnix_core::config::model::Language::SimplifiedChinese;
         let zh = |text: &str| crate::i18n::translate_for(text, SimplifiedChinese);
         assert_eq!(zh("At 03:00 every day"), "每天 03:00");
         assert_eq!(zh("Every 5 minutes every day"), "每天每 5 分钟");
@@ -2015,7 +2015,7 @@ mod tests {
 
     #[test]
     fn translates_change_messages() {
-        use arcnix_core::Language::SimplifiedChinese;
+        use arcnix_core::config::model::Language::SimplifiedChinese;
         let zh = |text: &str| crate::i18n::translate_for(text, SimplifiedChinese);
         assert_eq!(
             zh("Deleted arcnix-schedule-nightly.timer"),

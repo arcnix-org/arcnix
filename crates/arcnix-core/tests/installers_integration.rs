@@ -6,9 +6,9 @@ fn private_apt_installation_and_server_owned_checks() -> anyhow::Result<()> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use arcnix_core::installers::{self, Definition};
-    use arcnix_core::packages;
-    use arcnix_core::remote_tasks::{self as jobs, quote};
+    use arcnix_core::automation::remote_tasks::{self as jobs, quote};
+    use arcnix_core::software::installers::{self, Definition};
+    use arcnix_core::software::packages;
 
     let distribution = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {
@@ -28,7 +28,7 @@ fn private_apt_installation_and_server_owned_checks() -> anyhow::Result<()> {
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let id = arcnix_core::new_id();
+    let id = arcnix_core::config::model::new_id();
     let root = format!("/tmp/arcnix-install-test-{id}");
     // Wrappers restrict APT and dpkg to a unique, private installation root.
     // A locally built .deb avoids network, repository trust and host dependencies.
@@ -76,12 +76,12 @@ os.execv('/usr/bin/apt-get',['/usr/bin/apt-get',*private,*args])
         "missing"
     );
     let snapshot =
-        |definition: &Definition| -> anyhow::Result<arcnix_core::installation_plan::Snapshot> {
+        |definition: &Definition| -> anyhow::Result<arcnix_core::software::installation_plan::Snapshot> {
             let output = run(&format!(
                 "export PATH={root}/bin:$PATH\n{}",
-                arcnix_core::installation_plan::Snapshot::command(definition, &environment)?
+                arcnix_core::software::installation_plan::Snapshot::command(definition, &environment)?
             ))?;
-            let snapshot = arcnix_core::installation_plan::Snapshot::parse(definition, &output)?;
+            let snapshot = arcnix_core::software::installation_plan::Snapshot::parse(definition, &output)?;
             if let Some(command) = snapshot.transaction.version_check()? {
                 assert_eq!(run(&command)?, "ARCNIX_APT_VERSIONS_OK\n");
             }
@@ -89,9 +89,9 @@ os.execv('/usr/bin/apt-get',['/usr/bin/apt-get',*private,*args])
         };
     let submit = |definition: &Definition,
                   environment: &packages::SystemEnvironment,
-                  transaction: &arcnix_core::installation_plan::Transaction|
+                  transaction: &arcnix_core::software::installation_plan::Transaction|
      -> anyhow::Result<(i32, String)> {
-        let task = arcnix_core::new_id();
+        let task = arcnix_core::config::model::new_id();
         let directory = format!("{root}/task-{task}");
         run(&jobs::initialize_command(&directory)?)?;
         let command = format!(
@@ -247,7 +247,7 @@ os.execv('/usr/bin/apt-get',['/usr/bin/apt-get',*private,*args])
             .transaction
             .actions()
             .iter()
-            .all(|a| a.operation == arcnix_core::installation_plan::Operation::Configure)
+            .all(|a| a.operation == arcnix_core::software::installation_plan::Operation::Configure)
     );
     assert!(!pending.transaction.actions().is_empty());
     let (code, output) = submit(&upgrade, &environment, &pending.transaction)?;
@@ -268,8 +268,8 @@ fn nginx_checks_distinguish_configuration_service_and_bounded_output() -> anyhow
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use arcnix_core::installers::{self, Definition, State};
-    use arcnix_core::remote_tasks::{self as jobs, quote};
+    use arcnix_core::automation::remote_tasks::{self as jobs, quote};
+    use arcnix_core::software::installers::{self, Definition, State};
 
     let distribution = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let tools = std::env::var("ARCNIX_TEST_DIAGNOSTIC_TOOL_DIRECTORY")?;
@@ -294,7 +294,7 @@ fn nginx_checks_distinguish_configuration_service_and_bounded_output() -> anyhow
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let id = arcnix_core::new_id();
+    let id = arcnix_core::config::model::new_id();
     let root = format!("/tmp/arcnix-install-probes-{id}");
     let service = format!("arcnix-install-probes-{id}.service");
     // Package acquisition is covered by the private APT test above. This fixture
@@ -328,11 +328,12 @@ esac
         quote(&format!("{tools}/nginx")),
         quote(&service)
     ))?;
-    let environment =
-        arcnix_core::packages::parse_environment(&run(arcnix_core::packages::DETECT_COMMAND)?)?;
+    let environment = arcnix_core::software::packages::parse_environment(&run(
+        arcnix_core::software::packages::DETECT_COMMAND,
+    )?)?;
     let definition = Definition::official("nginx", vec!["nginx".into()])?;
     let submit = || -> anyhow::Result<installers::Report> {
-        let task = arcnix_core::new_id();
+        let task = arcnix_core::config::model::new_id();
         let directory = format!("{root}/task-{task}");
         run(&jobs::initialize_command(&directory)?)?;
         let command = format!(
@@ -341,11 +342,11 @@ esac
                 &definition,
                 &environment,
                 &task,
-                &arcnix_core::installation_plan::Snapshot::parse(
+                &arcnix_core::software::installation_plan::Snapshot::parse(
                     &definition,
                     &run(&format!(
                         "export PATH={root}/bin:$PATH\n{}",
-                        arcnix_core::installation_plan::Snapshot::command(
+                        arcnix_core::software::installation_plan::Snapshot::command(
                             &definition,
                             &environment
                         )?

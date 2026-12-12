@@ -3,10 +3,10 @@
 //! server worker. Every call and its result is shown. The agent's only way
 //! to change anything is a proposed task, which opens the usual task dialog
 //! for the person to review and start.
-use arcnix_core::ai::Message;
-use arcnix_core::ai_agent::{self, Proposal, Step, Tool};
-use arcnix_core::operations::Snippet;
-use arcnix_core::scripts::Template;
+use arcnix_core::automation::ai::Message;
+use arcnix_core::automation::ai_agent::{self, Proposal, Step, Tool};
+use arcnix_core::automation::operations::Snippet;
+use arcnix_core::automation::scripts::Template;
 
 use crate::i18n::desktop as i18n;
 use crate::server_apps_worker::{Action as AppAction, Reply};
@@ -220,7 +220,7 @@ impl Ui {
                 }
             };
             agent.transcript.push(Message {
-                role: arcnix_core::ai::Role::Assistant,
+                role: arcnix_core::automation::ai::Role::Assistant,
                 text: reply,
             });
             const UNFINISHED: &str =
@@ -375,9 +375,9 @@ pub(crate) fn event(
                 .push(ai_agent::result_message(&tool, &output));
         }
         if let Some(Entry::Call { result, .. }) = agent.entries.last_mut() {
-            *result = Some(
-                output.map(|text| arcnix_core::ai::clip(&text, ai_agent::RESULT_LIMIT).to_owned()),
-            );
+            *result = Some(output.map(|text| {
+                arcnix_core::automation::ai::clip(&text, ai_agent::RESULT_LIMIT).to_owned()
+            }));
         }
     });
     // A result that arrives after the server changed needs no reply. (A lost

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
+use crate::automation::{operations, remote_tasks};
 use crate::maintenance::configurations;
-use crate::{operations, remote_tasks};
 
 pub const PAGE_SIZE: u32 = 100;
 pub enum Query {
@@ -38,7 +38,7 @@ pub fn execution(
     is_root: bool,
     sudo_available: bool,
     password: bool,
-) -> Result<crate::packages::Execution> {
+) -> Result<crate::software::packages::Execution> {
     operations::shell_execution(
         &operations::Plan {
             label: "Read private configuration records".into(),

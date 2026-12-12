@@ -7,8 +7,8 @@
 //! cleared as soon as it is sent.
 use std::rc::Rc;
 
-use arcnix_core::administrator::{self, Access};
-use arcnix_core::firewall::{
+use arcnix_core::automation::administrator::{self, Access};
+use arcnix_core::software::firewall::{
     self, Change, Direction, NewRule, Outcome, Policy, Protocol, Reading, Rule, Verdict,
 };
 use zeroize::Zeroizing;
@@ -1077,7 +1077,7 @@ mod tests {
 
     #[test]
     fn translates_the_lockout_and_rollback_messages() {
-        use arcnix_core::Language::SimplifiedChinese;
+        use arcnix_core::config::model::Language::SimplifiedChinese;
         let text = crate::i18n::translate_for(
             "This change would block new SSH connections to port 2222 from 192.0.2.5, which Arcnix needs. Add a rule that allows them first.",
             SimplifiedChinese,

@@ -1,9 +1,9 @@
 //! Built-in application identities, separate from installation providers.
-use crate::compose_apps;
-use crate::docker::{self, Container};
-use crate::packages::{Package, PackageManager as Manager};
-use crate::remote::RemoteSession;
-use crate::software_install::{self, Source};
+use crate::connection::remote::RemoteSession;
+use crate::software::compose_apps;
+use crate::software::docker::{self, Container};
+use crate::software::packages::{Package, PackageManager as Manager};
+use crate::software::software_install::{self, Source};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
@@ -627,7 +627,7 @@ pub(super) fn native_inventory(remote: &RemoteSession) -> anyhow::Result<Invento
     use super::software_capabilities::PackageInventoryReader;
 
     let env = remote.read_package_environment()?;
-    let apps = crate::server_apps::discover(remote)?;
+    let apps = crate::desktop::server_apps::discover(remote)?;
     let mut result = Inventory {
         manager: env.manager,
         native: vec![],
@@ -667,8 +667,8 @@ pub(super) fn native_inventory(remote: &RemoteSession) -> anyhow::Result<Invento
 }
 
 pub fn inventory(remote: &RemoteSession) -> anyhow::Result<Inventory> {
-    let env = crate::packages::detect(remote)?;
-    let apps = crate::server_apps::discover(remote)?;
+    let env = crate::software::packages::detect(remote)?;
+    let apps = crate::desktop::server_apps::discover(remote)?;
     let mut result = Inventory {
         manager: env.manager,
         native: vec![],
@@ -677,7 +677,7 @@ pub fn inventory(remote: &RemoteSession) -> anyhow::Result<Inventory> {
         containers: vec![],
         is_root: env.is_root,
         sudo_available: env.sudo_available,
-        hosted_tasks: crate::remote_tasks::preflight(remote).is_ok(),
+        hosted_tasks: crate::automation::remote_tasks::preflight(remote).is_ok(),
         docker_cli: apps.docker,
         compose_ready: false,
         native_candidates: vec![],

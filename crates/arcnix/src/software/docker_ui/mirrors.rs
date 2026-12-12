@@ -1,6 +1,6 @@
 //! Registry mirrors: the addresses Docker tries for images from Docker Hub,
 //! read from the daemon and published to its daemon.json as a reviewed task.
-use arcnix_core::docker_daemon::{self, Daemon, MirrorTest};
+use arcnix_core::software::docker_daemon::{self, Daemon, MirrorTest};
 
 use super::*;
 

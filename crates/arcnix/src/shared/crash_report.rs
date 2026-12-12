@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
-use arcnix_core::Language;
-use arcnix_core::store::ConfigStore;
+use arcnix_core::config::model::Language;
+use arcnix_core::config::store::ConfigStore;
 
 const MAX_CRASH_REPORTS: usize = 10;
 const REPORT_PREFIX: &str = "crash-";
@@ -552,8 +552,10 @@ mod tests {
 
     #[test]
     fn writes_crash_reports_and_prunes_only_owned_files_beyond_ten() {
-        let root =
-            std::env::temp_dir().join(format!("arcnix-crash-test-{}", arcnix_core::new_id()));
+        let root = std::env::temp_dir().join(format!(
+            "arcnix-crash-test-{}",
+            arcnix_core::config::model::new_id()
+        ));
         fs::create_dir_all(&root).unwrap();
         let _cleanup = TempCleanup(root.clone());
 

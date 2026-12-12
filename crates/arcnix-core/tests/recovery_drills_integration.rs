@@ -4,9 +4,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
+use arcnix_core::automation::remote_tasks::{self as jobs, quote};
 use arcnix_core::maintenance::backups::{Action, Job as BackupJob, Policy, parse_snapshots};
 use arcnix_core::maintenance::recovery_drills::{self as drills, Check, Job, Report, State};
-use arcnix_core::remote_tasks::{self as jobs, quote};
 
 struct Linux {
     distribution: String,
@@ -47,36 +47,38 @@ impl Linux {
     }
     fn initialize_on(&self, root: &str, task: &str, job: &Job, server: &str) -> Result<String> {
         let directory = jobs::directory(root, task)?;
-        self.run(&arcnix_core::task_records::initialize_metadata_command(
-            &directory,
-            &arcnix_core::task_records::Metadata {
-                stops: None,
-                diagnostic: None,
-                version: 1,
-                id: task.into(),
-                name: "Recovery drill".into(),
-                revision: job.revision()?,
-                created: 0,
-                kind: arcnix_core::task_records::Kind::RecoveryDrill,
-                drill: Some(Box::new(drills::SavedRequest {
-                    server: server.into(),
-                    description: job.description()?,
-                })),
-            },
-        )?)?;
+        self.run(
+            &arcnix_core::automation::task_records::initialize_metadata_command(
+                &directory,
+                &arcnix_core::automation::task_records::Metadata {
+                    stops: None,
+                    diagnostic: None,
+                    version: 1,
+                    id: task.into(),
+                    name: "Recovery drill".into(),
+                    revision: job.revision()?,
+                    created: 0,
+                    kind: arcnix_core::automation::task_records::Kind::RecoveryDrill,
+                    drill: Some(Box::new(drills::SavedRequest {
+                        server: server.into(),
+                        description: job.description()?,
+                    })),
+                },
+            )?,
+        )?;
         Ok(directory)
     }
     fn execute(&self, root: &str, job: &Job) -> Result<Report> {
         self.execute_on(root, job, "one")
     }
     fn execute_on(&self, root: &str, job: &Job, server: &str) -> Result<Report> {
-        let task = arcnix_core::new_id();
+        let task = arcnix_core::config::model::new_id();
         let directory = self.initialize_on(root, &task, job, server)?;
         let revision = job.revision()?;
         let payload = format!("{}{}", self.environment, job.command(&task, server)?);
         let launch = jobs::launch(&task, &directory, &payload, None)?;
-        let execution = arcnix_core::operations::hosted_execution(
-            &arcnix_core::operations::Plan {
+        let execution = arcnix_core::automation::operations::hosted_execution(
+            &arcnix_core::automation::operations::Plan {
                 label: "Native drill".into(),
                 script: launch,
                 administrator: true,
@@ -106,8 +108,8 @@ impl Linux {
         .unwrap();
         assert_eq!(code, report.exit_code, "{output}");
         let record_root = format!("{root}/.local/state/arcnix/tasks");
-        let detail = arcnix_core::task_records::parse_detail(
-            &self.run(&arcnix_core::task_records::detail_command(
+        let detail = arcnix_core::automation::task_records::parse_detail(
+            &self.run(&arcnix_core::automation::task_records::detail_command(
                 root,
                 &record_root,
                 &task,
@@ -118,7 +120,7 @@ impl Linux {
         let metadata = detail.record.metadata.unwrap();
         assert_eq!(
             metadata.kind,
-            arcnix_core::task_records::Kind::RecoveryDrill
+            arcnix_core::automation::task_records::Kind::RecoveryDrill
         );
         let request = metadata.drill.unwrap();
         assert_eq!(request.description, job.description()?);
@@ -148,7 +150,10 @@ fn directory_recovery_checks_real_bytes_symlinks_retention_and_interruption() ->
         restic.starts_with('/') && !restic.contains(['\n', '\0']),
         "Use an absolute restic directory"
     );
-    let root = format!("/tmp/arcnix-drill-test-{}", arcnix_core::new_id());
+    let root = format!(
+        "/tmp/arcnix-drill-test-{}",
+        arcnix_core::config::model::new_id()
+    );
     let environment = format!(
         "export PATH={}:{}:\"$PATH\"\n",
         quote(&format!("{root}/bin")),
@@ -317,7 +322,7 @@ fn directory_recovery_checks_real_bytes_symlinks_retention_and_interruption() ->
     );
     // Interrupt all processes only in this explicitly owned task cgroup.
     let interrupted = make("interrupted", vec![valid]);
-    let task = arcnix_core::new_id();
+    let task = arcnix_core::config::model::new_id();
     let directory = jobs::directory(&root, &task)?;
     linux.initialize(&root, &task, &interrupted)?;
     linux.run(&format!(": > {root}/pause"))?;
@@ -381,7 +386,7 @@ fn directory_recovery_checks_real_bytes_symlinks_retention_and_interruption() ->
     if let Check::File { path, .. } = &mut killed.checks[0] {
         path.push_str(&"p".repeat(padding));
     }
-    let killed_task = arcnix_core::new_id();
+    let killed_task = arcnix_core::config::model::new_id();
     let killed_directory = linux.initialize(&root, &killed_task, &killed)?;
     assert!(
         linux
@@ -419,8 +424,8 @@ fn directory_recovery_checks_real_bytes_symlinks_retention_and_interruption() ->
         std::thread::sleep(Duration::from_millis(100));
     }
     let record_root = format!("{root}/.local/state/arcnix/tasks");
-    let detail = arcnix_core::task_records::parse_detail(
-        &linux.run(&arcnix_core::task_records::detail_command(
+    let detail = arcnix_core::automation::task_records::parse_detail(
+        &linux.run(&arcnix_core::automation::task_records::detail_command(
             &root,
             &record_root,
             &killed_task,

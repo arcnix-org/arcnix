@@ -4,15 +4,15 @@ use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::ServerProfile;
-use arcnix_core::file_capabilities::{
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::connection::file_capabilities::{
     DirectoryReader, DocumentReader, DocumentWriter, FileErrorKind, ReviewedDocument,
     ReviewedFileOperations, ReviewedPageOpener, TextPage, TextPageReader,
 };
-use arcnix_core::remote::{
+use arcnix_core::connection::remote::{
     EditorSession, FileAction, PendingConnection, SudoPasswordRequired, file_permission_denied,
 };
-use arcnix_core::text_files::TextSnapshot;
+use arcnix_core::files::text_files::TextSnapshot;
 
 #[test]
 #[ignore = "requires disposable loopback OpenSSH and sudo fixture"]
@@ -118,7 +118,7 @@ fn reviewed_capabilities_keep_read_write_and_page_authorization_scoped() -> Resu
         .iter()
         .find(|entry| entry.name == "notes copy.txt")
         .context("missing reviewed copy")?;
-    let target = arcnix_core::deletion::Target::from(copied);
+    let target = arcnix_core::files::deletion::Target::from(copied);
     assert_eq!(
         session.delete_reviewed_entries(&[target], "arcnix-test", &cancel, &check)?,
         1

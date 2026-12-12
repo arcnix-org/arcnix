@@ -1,7 +1,7 @@
 //! Read-only image navigation for the active desktop session.
-use arcnix_core::desktop_customization::WallpaperImage;
-pub(crate) use arcnix_core::desktop_customization::image_extensions as extensions;
-use arcnix_core::file_associations::{FileApp, extension, filename};
+use arcnix_core::desktop::desktop_customization::WallpaperImage;
+pub(crate) use arcnix_core::desktop::desktop_customization::image_extensions as extensions;
+use arcnix_core::files::file_associations::{FileApp, extension, filename};
 use base64::Engine;
 use glory::render::{EventKind, ImageStatus};
 

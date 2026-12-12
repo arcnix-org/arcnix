@@ -8,9 +8,9 @@ use super::{
     darwin_host, disks, native_logs, native_services, network, processes, resource_ports,
     system_logs, windows_host,
 };
-use crate::host::{HostOs, UnsupportedHostCapability};
-use crate::operations;
-use crate::remote::RemoteSession;
+use crate::automation::operations;
+use crate::connection::host::{HostOs, UnsupportedHostCapability};
+use crate::connection::remote::RemoteSession;
 
 fn unsupported<T>(os: HostOs, capability: &'static str) -> Result<T> {
     Err(UnsupportedHostCapability { os, capability }.into())

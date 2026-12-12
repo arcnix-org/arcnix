@@ -5,16 +5,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use arcnix_core::ServerProfile;
-use arcnix_core::local_shells::{self, WindowsProfile};
-use arcnix_core::remote::PendingConnection;
-use arcnix_core::terminal::{Pty, TerminalMode, TerminalSessionOpener};
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::connection::local_shells::{self, WindowsProfile};
+use arcnix_core::connection::remote::PendingConnection;
+use arcnix_core::connection::terminal::{Pty, TerminalMode, TerminalSessionOpener};
 use zeroize::Zeroizing;
 
 use crate::worker::{Response, Update};
 
 pub const OUTPUT_WINDOW: usize = 256 * 1024;
-pub use arcnix_core::server_apps::TERMINAL_TAB_LIMIT as SESSION_LIMIT;
+pub use arcnix_core::desktop::server_apps::TERMINAL_TAB_LIMIT as SESSION_LIMIT;
 pub enum Action {
     Resume {
         id: u64,
@@ -99,7 +99,7 @@ pub enum Target {
         fingerprint: String,
         secret: Zeroizing<String>,
     },
-    Local(arcnix_core::local_desktop::Target),
+    Local(arcnix_core::connection::local_desktop::Target),
 }
 struct Credentials {
     epoch: u64,
@@ -110,7 +110,7 @@ pub(super) trait TerminalIo {
     /// Returns the intact packet for retry if the writer is backpressured.
     fn try_input(&mut self, bytes: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>>;
     fn resize(&mut self, columns: u32, rows: u32) -> anyhow::Result<()>;
-    fn poll(&mut self, budget: usize) -> anyhow::Result<arcnix_core::terminal::Output>;
+    fn poll(&mut self, budget: usize) -> anyhow::Result<arcnix_core::connection::terminal::Output>;
 }
 impl TerminalIo for Pty {
     fn try_input(&mut self, bytes: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
@@ -123,7 +123,7 @@ impl TerminalIo for Pty {
     fn resize(&mut self, columns: u32, rows: u32) -> anyhow::Result<()> {
         Pty::resize(self, columns, rows)
     }
-    fn poll(&mut self, budget: usize) -> anyhow::Result<arcnix_core::terminal::Output> {
+    fn poll(&mut self, budget: usize) -> anyhow::Result<arcnix_core::connection::terminal::Output> {
         Pty::poll(self, budget)
     }
 }
@@ -308,7 +308,7 @@ fn spawn_session(
             );
             let profile = shell.as_deref().and_then(WindowsProfile::from_id);
             let mode = if let Some(profile) = profile
-                && remote.host_os()? == arcnix_core::host::HostOs::Windows
+                && remote.host_os()? == arcnix_core::connection::host::HostOs::Windows
             {
                 if local_shells::remote_windows_profiles(&remote)
                     .is_ok_and(|profiles| profiles.contains(&profile))
@@ -507,13 +507,15 @@ pub fn start(
                             };
                             let result: anyhow::Result<()> = (|| {
                                 if let Some(directory) = &directory {
-                                    arcnix_core::terminal::validate_directory(directory)?;
+                                    arcnix_core::connection::terminal::validate_directory(
+                                        directory,
+                                    )?;
                                 }
                                 if let Some(shell) = &shell {
-                                    arcnix_core::local_shells::validate_id(shell)?;
+                                    arcnix_core::connection::local_shells::validate_id(shell)?;
                                 }
                                 if let Some(session) = &persistent {
-                                    arcnix_core::terminal::validate_session(session)?;
+                                    arcnix_core::connection::terminal::validate_session(session)?;
                                 }
                                 let credentials = credentials
                                     .as_ref()
@@ -630,7 +632,7 @@ mod tests {
             self.sizes.push((columns, rows));
             Ok(())
         }
-        fn poll(&mut self, _: usize) -> anyhow::Result<arcnix_core::terminal::Output> {
+        fn poll(&mut self, _: usize) -> anyhow::Result<arcnix_core::connection::terminal::Output> {
             unreachable!()
         }
     }

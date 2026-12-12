@@ -3,13 +3,15 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::host::{
+use crate::automation::remote_tasks::quote;
+use crate::connection::host::{
     HostOs, checked_host_command, powershell_json, powershell_literal, powershell7_json,
 };
-use crate::packages::{INSTALLED_LIMIT, Package, PackageManager, SEARCH_LIMIT, SystemEnvironment};
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote;
-use crate::server_apps::execute;
+use crate::connection::remote::RemoteSession;
+use crate::desktop::server_apps::execute;
+use crate::software::packages::{
+    INSTALLED_LIMIT, Package, PackageManager, SEARCH_LIMIT, SystemEnvironment,
+};
 
 const BREW: &str = r#"
 set -eu
@@ -93,7 +95,7 @@ $result=@{distribution=$os.Caption;version=$os.Version;architecture=$os.OSArchit
                 sudo_available: false,
             })
         }
-        _ => Err(crate::host::UnsupportedHostCapability {
+        _ => Err(crate::connection::host::UnsupportedHostCapability {
             os,
             capability: "Native package provider",
         }
@@ -125,7 +127,7 @@ pub(super) fn query(
     match (os, manager) {
         (HostOs::MacOs, PackageManager::Homebrew) => brew_query(remote, query),
         (HostOs::Windows, PackageManager::WinGet) => winget_query(remote, query),
-        _ => Err(crate::host::UnsupportedHostCapability {
+        _ => Err(crate::connection::host::UnsupportedHostCapability {
             os,
             capability: "Selected package provider",
         }

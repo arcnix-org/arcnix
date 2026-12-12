@@ -11,13 +11,13 @@ use std::sync::{Arc, Weak};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
 
-use crate::ai::{self, Connection, Message, Role};
-use crate::host::HostOs;
+use crate::automation::ai::{self, Connection, Message, Role};
+use crate::connection::host::HostOs;
+use crate::connection::remote::RemoteSession;
 use crate::observability::host_capabilities::{
     DiskInventoryReader, ProcessInventoryReader, ServiceReader, SystemLogReader,
 };
 use crate::observability::system_logs::{JournalPeriod, LogQuery, LogSource};
-use crate::remote::RemoteSession;
 
 /// Tool calls allowed for one question.
 pub const MAX_CALLS: usize = 8;
@@ -254,7 +254,7 @@ fn parse_step(reply: &str) -> Result<Step> {
                 script.len() <= SCRIPT_LIMIT,
                 "The proposed script is longer than 8 KiB"
             );
-            crate::operations::validate_command(&script)?;
+            crate::automation::operations::validate_command(&script)?;
             let name = text(&value, "name", 80);
             Tool::ProposeTask(Proposal {
                 name: if name.is_empty() {
@@ -405,7 +405,7 @@ const GROUP_LIMIT: usize = 40;
 /// failures and enabled units that aren't running, launchd leaves a
 /// non-zero exit status, and Windows reports its own state names in `sub`
 /// (Running, Stopped, Start Pending, Paused, ...).
-fn summarize_services(list: &[crate::operations::Service], os: HostOs) -> String {
+fn summarize_services(list: &[crate::automation::operations::Service], os: HostOs) -> String {
     let failed: Vec<_> = list
         .iter()
         .filter(|s| s.active == "failed" || s.sub.parse::<i64>().is_ok_and(|status| status != 0))
@@ -703,15 +703,16 @@ mod tests {
 
     #[test]
     fn services_are_summarized_for_every_system() {
-        let service =
-            |unit: &str, active: &str, sub: &str, startup: &str| crate::operations::Service {
+        let service = |unit: &str, active: &str, sub: &str, startup: &str| {
+            crate::automation::operations::Service {
                 unit: unit.into(),
                 load: "loaded".into(),
                 active: active.into(),
                 sub: sub.into(),
                 description: String::new(),
                 startup: startup.into(),
-            };
+            }
+        };
         let linux = summarize_services(
             &[
                 service("nginx.service", "failed", "failed", "enabled"),

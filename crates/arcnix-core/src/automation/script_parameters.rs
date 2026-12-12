@@ -5,8 +5,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::AppConfig;
-use crate::operations::Snippet;
+use crate::automation::operations::Snippet;
+use crate::config::model::AppConfig;
 
 fn yes() -> bool {
     true
@@ -194,7 +194,7 @@ pub fn validate_definitions(command: &str, definitions: &[Parameter]) -> Result<
         definitions.len() <= 16 && serde_json::to_vec(definitions)?.len() <= 16384,
         "Parameter definitions exceed their limit"
     );
-    let names = crate::scripts::parameters(command)?;
+    let names = crate::automation::scripts::parameters(command)?;
     let mut seen = BTreeSet::new();
     for definition in definitions {
         definition.validate()?;
@@ -207,7 +207,7 @@ pub fn validate_definitions(command: &str, definitions: &[Parameter]) -> Result<
 }
 pub fn definitions(snippet: &Snippet) -> Result<Vec<Parameter>> {
     validate_definitions(&snippet.command, &snippet.parameters)?;
-    Ok(crate::scripts::parameters(&snippet.command)?
+    Ok(crate::automation::scripts::parameters(&snippet.command)?
         .into_iter()
         .map(|name| {
             snippet
@@ -277,7 +277,7 @@ pub struct Preset {
 pub fn lookup(config: &AppConfig, source: Source, id: &str) -> Option<Snippet> {
     match source {
         Source::User => config.snippets.iter().find(|s| s.id == id).cloned(),
-        Source::Official => crate::scripts::catalog()
+        Source::Official => crate::automation::scripts::catalog()
             .into_iter()
             .find(|t| t.snippet.id == id)
             .map(|t| t.snippet),
@@ -365,7 +365,9 @@ pub fn capture(
         }
     }
     let preset = Preset {
-        id: id.map(str::to_owned).unwrap_or_else(crate::new_id),
+        id: id
+            .map(str::to_owned)
+            .unwrap_or_else(crate::config::model::new_id),
         source,
         script: snippet.id.clone(),
         name: name.trim().into(),
@@ -424,7 +426,7 @@ pub fn reconcile(config: &mut AppConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scripts::Template;
+    use crate::automation::scripts::Template;
     fn snippet() -> Snippet {
         let mut path = Parameter::text("path".into());
         path.kind = Kind::Path;
@@ -498,7 +500,7 @@ mod tests {
             "printf '%s\\n' '/srv/a'\\'' ; $(id) {{note}}' ''"
         );
         assert!(rendered.parameters.is_empty());
-        assert!(crate::scripts::render(&s.command, &values).is_err());
+        assert!(crate::automation::scripts::render(&s.command, &values).is_err());
         values.insert("unknown".into(), "v".into());
         assert!(Template::custom(s.clone()).render(&values).is_err());
         s.parameters[0].name = "not_in_command".into();
@@ -574,7 +576,7 @@ mod tests {
         config.script_presets.pop();
         config.script_presets[1].name = " PRESET 0 ".into();
         assert!(config.validate().is_err());
-        let official = crate::scripts::catalog()
+        let official = crate::automation::scripts::catalog()
             .into_iter()
             .find(|t| t.snippet.id == "builtin:directory")
             .unwrap();
@@ -623,7 +625,7 @@ mod tests {
     }
     #[test]
     fn typed_bundle_v2_round_trip_excludes_local_preset_values() -> Result<()> {
-        use crate::script_bundles::{Bundle, Script};
+        use crate::automation::script_bundles::{Bundle, Script};
         let s = snippet();
         let bundle = Bundle::new(vec![Script::from(&s)])?;
         assert_eq!(bundle.version, 2);

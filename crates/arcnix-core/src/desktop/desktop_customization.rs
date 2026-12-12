@@ -4,12 +4,12 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::FileEntry;
-use crate::desktop_theme::{
+use crate::config::model::FileEntry;
+use crate::connection::remote::RemoteSession;
+use crate::desktop::desktop_theme::{
     CustomTheme, Overrides, Preset, Themes, appearance_value, wallpaper_value,
 };
-use crate::remote::RemoteSession;
-use crate::server_apps::DesktopApp;
+use crate::desktop::server_apps::DesktopApp;
 
 const MAX_FILES: usize = 128;
 pub const MIN_ICON_SIZE: u8 = 32;
@@ -367,7 +367,7 @@ impl Appearance {
         *self.overrides = Overrides::default();
     }
 
-    pub fn theme_settings(&self, legacy_mode: crate::Theme) -> CustomTheme {
+    pub fn theme_settings(&self, legacy_mode: crate::config::model::Theme) -> CustomTheme {
         if self.theme.is_none() && self.overrides.is_default() {
             return self.themes.editable(self.wallpaper.as_ref(), legacy_mode);
         }
@@ -381,7 +381,7 @@ impl Appearance {
         CustomTheme { base, overrides }
     }
 
-    pub fn edit_theme_settings(&mut self, legacy_mode: crate::Theme) {
+    pub fn edit_theme_settings(&mut self, legacy_mode: crate::config::model::Theme) {
         if self.theme.is_some() {
             return;
         }
@@ -452,7 +452,7 @@ impl Appearance {
         for path in &self.wallpapers {
             validate_image_path(path)?;
             ensure!(
-                crate::wallpaper_cache::supports(path),
+                crate::desktop::wallpaper_cache::supports(path),
                 "Unsupported wallpaper format"
             );
         }

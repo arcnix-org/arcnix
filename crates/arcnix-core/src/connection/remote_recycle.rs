@@ -2,8 +2,8 @@
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 use super::*;
-use crate::deletion::Target;
-use crate::recycle::{Item, Operation, move_roots, timestamp};
+use crate::files::deletion::Target;
+use crate::files::recycle::{Item, Operation, move_roots, timestamp};
 
 const INFO_LIMIT: usize = 64 * 1024;
 const ENVIRONMENT: &str = "# arcnix:trash:environment\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$HOME\" \"$XDG_DATA_HOME\" \"$(id -u)\" \"$(date +%Y-%m-%dT%H:%M:%S)\"";
@@ -84,7 +84,7 @@ impl Bin {
             sftp_home == "/" || absolute(&sftp_home),
             "Invalid SFTP home directory"
         );
-        let env = crate::server_apps::execute(remote, ENVIRONMENT, 8192);
+        let env = crate::desktop::server_apps::execute(remote, ENVIRONMENT, 8192);
         let environment = env.ok().filter(|out| out.exit_code == 0).and_then(|out| {
             let mut lines = out.stdout.lines();
             let shell_home = lines.next()?;
@@ -195,7 +195,7 @@ impl Bin {
     fn put(&self, remote: &RemoteSession, target: &Target) -> Result<()> {
         self.safe_original(&target.path)?;
         let sftp = remote.sftp()?;
-        crate::deletion::checked_target(&DeleteFiles(sftp), target)?;
+        crate::files::deletion::checked_target(&DeleteFiles(sftp), target)?;
         let name = target
             .path
             .rsplit('/')
@@ -281,7 +281,9 @@ impl Bin {
             check()?;
             let (original, deleted) = match self.record(remote, &file.name) {
                 Ok(record) => record,
-                Err(e) if crate::transport_error::is_connection_error(&e) => return Err(e),
+                Err(e) if crate::connection::transport_error::is_connection_error(&e) => {
+                    return Err(e);
+                }
                 // Orphaned and malformed entries remain visible for explicit removal.
                 Err(_) => (String::new(), String::new()),
             };
@@ -309,7 +311,7 @@ impl Bin {
             .as_ref()
             .context("Missing selected Trash item")?;
         ensure!(target.path == payload, "Trash location changed");
-        crate::deletion::checked_target(&DeleteFiles(sftp), target)?;
+        crate::files::deletion::checked_target(&DeleteFiles(sftp), target)?;
         let record = self.record(remote, &item.id);
         if restore || !item.original.is_empty() {
             ensure!(
@@ -319,13 +321,15 @@ impl Bin {
         } else {
             match record {
                 Ok(_) => bail!("Trash metadata changed; refresh the list"),
-                Err(e) if crate::transport_error::is_connection_error(&e) => return Err(e),
+                Err(e) if crate::connection::transport_error::is_connection_error(&e) => {
+                    return Err(e);
+                }
                 Err(_) => {}
             }
         }
         check()?;
         if restore {
-            crate::deletion::check_parents(&DeleteFiles(sftp), Path::new(&item.original))?;
+            crate::files::deletion::check_parents(&DeleteFiles(sftp), Path::new(&item.original))?;
             remote.rename(&payload, &item.original)?;
         } else {
             remote.delete_with_progress(std::slice::from_ref(target), check, |_| {})?;
@@ -346,7 +350,7 @@ fn mounts(remote: &RemoteSession, listing: bool) -> Result<Vec<String>> {
         Err(e) if e.code() == ssh2::ErrorCode::SFTP(2) => return Ok(Vec::new()),
         Err(e) => {
             let error = anyhow::Error::from(e);
-            if listing && !crate::transport_error::is_connection_error(&error) {
+            if listing && !crate::connection::transport_error::is_connection_error(&error) {
                 return Ok(Vec::new());
             }
             return Err(error.context("Cannot open /proc/self/mountinfo"));
@@ -357,8 +361,8 @@ fn mounts(remote: &RemoteSession, listing: bool) -> Result<Vec<String>> {
         .take(2 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
     {
-        let error = crate::transport_error::stream_error(&remote.session, e);
-        if listing && !crate::transport_error::is_connection_error(&error) {
+        let error = crate::connection::transport_error::stream_error(&remote.session, e);
+        if listing && !crate::connection::transport_error::is_connection_error(&error) {
             return Ok(Vec::new());
         }
         return Err(error.context("Cannot read /proc/self/mountinfo"));
@@ -441,7 +445,9 @@ impl RemoteSession {
                         check()?;
                         match bin.prepare(self, false) {
                             Ok(true) => items.extend(bin.list(self, &check)?),
-                            Err(e) if crate::transport_error::is_connection_error(&e) => {
+                            Err(e)
+                                if crate::connection::transport_error::is_connection_error(&e) =>
+                            {
                                 return Err(e);
                             }
                             _ => {}
@@ -477,7 +483,11 @@ impl RemoteSession {
                                     destination = bin;
                                     break;
                                 }
-                                Err(e) if crate::transport_error::is_connection_error(&e) => {
+                                Err(e)
+                                    if crate::connection::transport_error::is_connection_error(
+                                        &e,
+                                    ) =>
+                                {
                                     return Err(e);
                                 }
                                 _ => {}

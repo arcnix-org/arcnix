@@ -3,9 +3,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use arcnix_core::ServerProfile;
-use arcnix_core::remote::PendingConnection;
-use arcnix_core::terminal::{Pty, TerminalMode, TerminalSessionOpener};
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::connection::remote::PendingConnection;
+use arcnix_core::connection::terminal::{Pty, TerminalMode, TerminalSessionOpener};
 fn terminal(username: &str) -> Result<Pty> {
     let address: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;
     anyhow::ensure!(address.ip().is_loopback(), "fixture must use loopback");

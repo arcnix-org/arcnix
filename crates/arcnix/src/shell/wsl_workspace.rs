@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 
 use anyhow::{Context, Result, ensure};
+use arcnix_core::connection::wsl;
 
 use crate::*;
 

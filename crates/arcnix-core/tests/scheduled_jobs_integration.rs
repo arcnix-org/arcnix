@@ -7,8 +7,10 @@
 use std::process::Command;
 
 use anyhow::{Result, ensure};
-use arcnix_core::schedule_changes::{self, CrontabEdit, Definition, Scope, TimerAction};
-use arcnix_core::scheduled_jobs::{self, Implementation, Line, Schedule, Source};
+use arcnix_core::automation::schedule_changes::{
+    self, CrontabEdit, Definition, Scope, TimerAction,
+};
+use arcnix_core::automation::scheduled_jobs::{self, Implementation, Line, Schedule, Source};
 
 fn sh(script: &str) -> Result<String> {
     let output = Command::new("sh").args(["-c", script]).output()?;

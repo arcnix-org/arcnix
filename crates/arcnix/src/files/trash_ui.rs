@@ -1,4 +1,4 @@
-use arcnix_core::recycle::{Item, Operation};
+use arcnix_core::files::recycle::{Item, Operation};
 
 use crate::*;
 
@@ -11,7 +11,7 @@ enum Confirmation {
 #[derive(Clone, Default)]
 pub(crate) struct Bin {
     items: Vec<Item>,
-    pending: Option<(u64, bool, Option<arcnix_core::deletion::Target>)>,
+    pending: Option<(u64, bool, Option<arcnix_core::files::deletion::Target>)>,
     confirm: Option<Confirmation>,
     purge_queue: std::collections::VecDeque<Item>,
     error: String,
@@ -76,7 +76,7 @@ pub(crate) fn desktop_file(ui: &Ui, file: &FileEntry, permanent: bool) {
     }) {
         return;
     }
-    let targets = vec![arcnix_core::deletion::Target::from(file)];
+    let targets = vec![arcnix_core::files::deletion::Target::from(file)];
     if permanent {
         ui.open_dialog(Dialog::DeleteFiles {
             remote: true,
@@ -98,7 +98,11 @@ pub(crate) fn move_items(ui: &Ui, remote: bool) {
     move_targets(ui, remote, targets);
 }
 
-pub(crate) fn move_targets(ui: &Ui, remote: bool, targets: Vec<arcnix_core::deletion::Target>) {
+pub(crate) fn move_targets(
+    ui: &Ui,
+    remote: bool,
+    targets: Vec<arcnix_core::files::deletion::Target>,
+) {
     if targets.is_empty() {
         return;
     }

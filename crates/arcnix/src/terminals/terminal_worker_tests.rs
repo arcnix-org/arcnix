@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use arcnix_core::ServerProfile;
+use arcnix_core::config::model::ServerProfile;
 
 use crate::terminal_worker::{Action as Term, Event};
 use crate::worker::{self, Action, Request, Response, Update};
@@ -150,7 +150,7 @@ fn terminal_remains_responsive_during_sftp_and_rejects_old_epochs() -> anyhow::R
 fn terminal_here_preserves_other_sessions_and_literal_working_directories() -> anyhow::Result<()> {
     use std::collections::HashMap;
 
-    use arcnix_core::remote::PendingConnection;
+    use arcnix_core::connection::remote::PendingConnection;
 
     let address: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;
     anyhow::ensure!(address.ip().is_loopback(), "fixture must be loopback");
@@ -180,7 +180,7 @@ fn terminal_here_preserves_other_sessions_and_literal_working_directories() -> a
         .authenticate("arcnix-test", &fingerprint)?;
     let directory = format!(
         "/terminal here-中文 a'$(touch marker);{}",
-        arcnix_core::new_id()
+        arcnix_core::config::model::new_id()
     );
     remote.mkdir(&directory)?;
     send(

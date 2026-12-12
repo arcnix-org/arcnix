@@ -8,8 +8,8 @@ fn reviewed_control_survives_submission_and_never_stops_replacements() -> anyhow
     use std::time::{Duration, Instant};
 
     use anyhow::{Result, ensure};
+    use arcnix_core::automation::{remote_tasks as jobs, task_stops as stops};
     use arcnix_core::maintenance::record_maintenance::Account;
-    use arcnix_core::{remote_tasks as jobs, task_stops as stops};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
@@ -33,7 +33,7 @@ fn reviewed_control_survives_submission_and_never_stops_replacements() -> anyhow
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let uuid = arcnix_core::new_id();
+    let uuid = arcnix_core::config::model::new_id();
     let base = format!("/tmp/arcnix-stops-{uuid}");
     let home = format!("{base}/home 中文 '$");
     let actor = Account {
@@ -157,7 +157,7 @@ fn reviewed_control_survives_submission_and_never_stops_replacements() -> anyhow
             "Read-only inspection created a private control record"
         );
         ensure!(
-            observe(&ids[0])?.status() == arcnix_core::tasks::Status::Running,
+            observe(&ids[0])?.status() == arcnix_core::automation::tasks::Status::Running,
             "Inspection stopped a target"
         );
         let plan = preview.plan()?;
@@ -167,24 +167,28 @@ fn reviewed_control_survives_submission_and_never_stops_replacements() -> anyhow
         );
         let prepared = prepare(&controls[0], &plan)?;
         let directory = jobs::directory(&home, &controls[0])?;
-        run(&arcnix_core::task_records::initialize_metadata_command(
-            &directory,
-            &arcnix_core::task_records::Metadata {
-                diagnostic: None,
-                version: 1,
-                id: controls[0].clone(),
-                name: "Stop server tasks".into(),
-                revision: stops::revision(),
-                kind: arcnix_core::task_records::Kind::TaskStop,
-                created: 0,
-                drill: None,
-                stops: Some(plan.selection.description()?),
-            },
-        )?)?;
+        run(
+            &arcnix_core::automation::task_records::initialize_metadata_command(
+                &directory,
+                &arcnix_core::automation::task_records::Metadata {
+                    diagnostic: None,
+                    version: 1,
+                    id: controls[0].clone(),
+                    name: "Stop server tasks".into(),
+                    revision: stops::revision(),
+                    kind: arcnix_core::automation::task_records::Kind::TaskStop,
+                    created: 0,
+                    drill: None,
+                    stops: Some(plan.selection.description()?),
+                },
+            )?,
+        )?;
         // This submitting shell exits as soon as systemd has accepted the job.
         let launcher=jobs::launch_with_access(&controls[0],&directory,&stops::frozen_command(&prepared)?,None,jobs::Access::Control)?.replace("--property=Type=exec",&format!("--property=Type=exec --property=RuntimeMaxSec=200 --property=TimeoutStopSec=10 --property=Description=arcnix-stop-fixture-{uuid}"));
         run(&launcher)?;
-        wait(&|| Ok(observe(&ids[0])?.status() == arcnix_core::tasks::Status::Stopping))?;
+        wait(&|| {
+            Ok(observe(&ids[0])?.status() == arcnix_core::automation::tasks::Status::Stopping)
+        })?;
         ensure!(
             observe(&controls[0])?.status().active(),
             "Control falsely completed while a child still held the original cgroup"
@@ -230,7 +234,9 @@ fn reviewed_control_survives_submission_and_never_stops_replacements() -> anyhow
             ids[0]
         ))?;
         launch(&ids[0], &jobs::directory(&home, &ids[0])?, false, None)?;
-        wait(&|| Ok(observe(&ids[0])?.status() == arcnix_core::tasks::Status::Running))?;
+        wait(
+            &|| Ok(observe(&ids[0])?.status() == arcnix_core::automation::tasks::Status::Running),
+        )?;
         let prepared = prepare(&controls[1], &plan)?;
         let directory = jobs::directory(&home, &controls[1])?;
         run(&jobs::initialize_command(&directory)?)?;
@@ -253,7 +259,7 @@ fn reviewed_control_survives_submission_and_never_stops_replacements() -> anyhow
             failed.output
         );
         ensure!(
-            observe(&ids[0])?.status() == arcnix_core::tasks::Status::Running,
+            observe(&ids[0])?.status() == arcnix_core::automation::tasks::Status::Running,
             "A replacement invocation was stopped"
         );
         // The private dispatcher cannot be replayed after its report advanced.

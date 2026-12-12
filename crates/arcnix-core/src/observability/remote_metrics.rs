@@ -4,8 +4,8 @@ use serde::Deserialize;
 use super::metrics::{
     self, CpuCounters, DiskUsage, MemoryUsage, NetworkCounters, ResourceReading, ResourceSnapshot,
 };
-use crate::host::{HostOs, powershell_command};
-use crate::remote::RemoteSession;
+use crate::connection::host::{HostOs, powershell_command};
+use crate::connection::remote::RemoteSession;
 
 const WINDOWS_COMMAND: &str = include_str!("windows_metrics.ps1");
 

@@ -10,9 +10,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::automation::remote_tasks;
+use crate::connection::remote::{CommandStream, RemoteSession};
 use crate::maintenance::record_maintenance;
-use crate::remote::{CommandStream, RemoteSession};
-use crate::remote_tasks;
 pub const ROOT: &str = "/var/lib/arcnix/record-recoveries";
 const EVIDENCE_LIMIT: u64 = 2 * 1024 * 1024;
 fn token(s: &str) -> bool {
@@ -223,7 +223,7 @@ pub fn inspect_execution(
     root: bool,
     sudo: bool,
     password: bool,
-) -> Result<crate::packages::Execution> {
+) -> Result<crate::software::packages::Execution> {
     remote_tasks::validate_id(id)?;
     execution("inspect", id, root, sudo, password)
 }
@@ -233,14 +233,14 @@ fn execution(
     root: bool,
     sudo: bool,
     password: bool,
-) -> Result<crate::packages::Execution> {
+) -> Result<crate::software::packages::Execution> {
     let source = crate::maintenance::programs::Program::Export.source();
     let bootstrap = format!(
         "import base64,sys,zlib\nns={{'__name__':'arcnix_export_download'}}\nexec(compile(zlib.decompress(base64.b64decode('{}')),'<arcnix-export-download>','exec'),ns)\ntry:ns['export_download_main'](sys.argv[1],sys.argv[2])\nexcept BaseException as error:\n print('Cannot download residual export: '+str(error),file=sys.stderr);sys.exit(2)",
         record_maintenance::compressed(source.as_bytes())?
     );
-    let result = crate::operations::shell_execution(
-        &crate::operations::Plan {
+    let result = crate::automation::operations::shell_execution(
+        &crate::automation::operations::Plan {
             label: "Read residual export".into(),
             script: format!(
                 "# arcnix:export-download:{action}\nexec python3 -I -c {} {action} {}",
@@ -264,7 +264,7 @@ pub fn stream_execution(
     root: bool,
     sudo: bool,
     password: bool,
-) -> Result<crate::packages::Execution> {
+) -> Result<crate::software::packages::Execution> {
     execution(
         "stream",
         &record_maintenance::compressed(&request.bytes()?)?,
@@ -329,7 +329,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
 pub fn download(
     remote: &RemoteSession,
     request: &Request,
-    execution: &crate::packages::Execution,
+    execution: &crate::software::packages::Execution,
     input: Option<&[u8]>,
     destination: &Path,
     cancel: &AtomicBool,
@@ -358,7 +358,10 @@ pub fn download(
         fs::symlink_metadata(&destination).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         "Download destination already exists or cannot be inspected"
     );
-    let path = parent.join(format!(".arcnix-export-{}.partial", crate::new_id()));
+    let path = parent.join(format!(
+        ".arcnix-export-{}.partial",
+        crate::config::model::new_id()
+    ));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -442,7 +445,7 @@ pub fn download(
         .context("Cannot flush verified export download")?;
     check_cancel(cancel)?;
     drop(partial.file.take());
-    crate::local::rename(&partial.path, &destination)
+    crate::files::local::rename(&partial.path, &destination)
         .context("Cannot publish verified ZIP without overwriting an existing file")?;
     Ok((destination, bytes))
 }
@@ -578,7 +581,10 @@ mod tests {
             assert!(execution.command.len() <= 32768);
             assert!(!execution.command.contains("systemd-run"));
         }
-        let path = std::env::temp_dir().join(format!("arcnix-export-partial-{}", crate::new_id()));
+        let path = std::env::temp_dir().join(format!(
+            "arcnix-export-partial-{}",
+            crate::config::model::new_id()
+        ));
         {
             let partial = Partial {
                 path: path.clone(),

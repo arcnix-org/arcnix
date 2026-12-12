@@ -8,11 +8,11 @@ fn cleanup_revalidates_freezes_and_survives_the_submitting_process() -> anyhow::
     use std::time::{Duration, Instant};
 
     use anyhow::ensure;
+    use arcnix_core::automation::remote_tasks;
     use arcnix_core::maintenance::{
         cleanup_records as audits, configurations, record_cleanup as cleanup,
         record_maintenance as storage, record_recovery as recovery,
     };
-    use arcnix_core::remote_tasks;
     use base64::Engine;
     use remote_tasks::quote;
 
@@ -37,7 +37,7 @@ fn cleanup_revalidates_freezes_and_survives_the_submitting_process() -> anyhow::
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let uuid = arcnix_core::new_id();
+    let uuid = arcnix_core::config::model::new_id();
     println!("cleanup audit fixture: {uuid}");
     let base = format!("/tmp/arcnix-cleanup-{uuid}");
     let home = format!("{base}/home 中文 '$");
@@ -313,7 +313,7 @@ for n,name in enumerate({configs}):
             ))?;
             if status.trim() != "pending" {
                 ensure!(
-                    arcnix_core::task_result::parse(
+                    arcnix_core::automation::task_result::parse(
                         &base64::engine::general_purpose::STANDARD.encode(&status),
                         &id,
                         None
@@ -606,7 +606,7 @@ for n,name in enumerate({configs}):
             ))?;
             if result.trim() != "pending" {
                 ensure!(
-                    arcnix_core::task_result::parse(
+                    arcnix_core::automation::task_result::parse(
                         &base64::engine::general_purpose::STANDARD.encode(&result),
                         &export_id,
                         None
@@ -832,7 +832,7 @@ for n,name in enumerate({configs}):
             ))?;
             if result.trim() != "pending" {
                 ensure!(
-                    arcnix_core::task_result::parse(
+                    arcnix_core::automation::task_result::parse(
                         &base64::engine::general_purpose::STANDARD.encode(&result),
                         &release_id,
                         None

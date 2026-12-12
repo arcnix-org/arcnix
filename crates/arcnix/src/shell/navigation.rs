@@ -344,7 +344,7 @@ pub(crate) fn local_desktop_entry(ui: Ui) -> impl Widget {
 /// List this computer's shells, then ask which one to open.
 pub(crate) fn open_local_terminal_dialog(ui: &Ui) {
     let shells = if terminals::check_local_terminal(&local_desktop::Target::Native).is_ok() {
-        arcnix_core::local_shells::discover()
+        arcnix_core::connection::local_shells::discover()
     } else {
         Vec::new()
     };

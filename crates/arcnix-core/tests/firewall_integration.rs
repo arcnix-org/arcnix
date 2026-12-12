@@ -15,13 +15,13 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
-use arcnix_core::ServerProfile;
-use arcnix_core::administrator::Access;
-use arcnix_core::firewall::{
+use arcnix_core::automation::administrator::Access;
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::config::preferences::ConnectionSettings;
+use arcnix_core::connection::remote::{PendingConnection, RemoteSession};
+use arcnix_core::software::firewall::{
     self, Change, Direction, NewRule, Outcome, Policy, Protocol, Report, Rule, Verdict,
 };
-use arcnix_core::preferences::ConnectionSettings;
-use arcnix_core::remote::{PendingConnection, RemoteSession};
 
 const PORT: u16 = 22222;
 const TIMEOUT: u32 = 5;

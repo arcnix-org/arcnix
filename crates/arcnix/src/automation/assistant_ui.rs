@@ -1,9 +1,9 @@
 //! The AI assistant's settings and the requests it sends. Providers and
-//! prompts are in `arcnix_core::ai`. The API key is kept in the system
+//! prompts are in `arcnix_core::automation::ai`. The API key is kept in the system
 //! keychain, one item per provider, and read only on the request's thread.
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use arcnix_core::ai::{self, AiSettings, PRESETS};
+use arcnix_core::automation::ai::{self, AiSettings, PRESETS};
 #[cfg(windows)]
 use keyring_core as keyring;
 use zeroize::Zeroizing;

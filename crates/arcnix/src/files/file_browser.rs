@@ -152,7 +152,7 @@ impl TabSnapshot {
         self.pane = PaneState::default();
     }
 
-    pub(crate) fn dragged_entries(&self, path: &str) -> Vec<arcnix_core::deletion::Target> {
+    pub(crate) fn dragged_entries(&self, path: &str) -> Vec<arcnix_core::files::deletion::Target> {
         if self.view == files_tabs::Location::Apps
             || !self
                 .entries
@@ -165,7 +165,7 @@ impl TabSnapshot {
         self.entries
             .iter()
             .filter(|entry| entry.path == path || multiple && self.selection.contains(&entry.path))
-            .map(arcnix_core::deletion::Target::from)
+            .map(arcnix_core::files::deletion::Target::from)
             .collect()
     }
 }
@@ -351,7 +351,10 @@ pub(crate) fn view_controls(ui: Ui, remote: bool) -> impl Widget {
             .on_press(move || files_view::change(&grid, remote, |v| v.icons = Some(true))),
     ))
 }
-pub(crate) fn file_kind(entry: &FileEntry, language: arcnix_core::Language) -> String {
+pub(crate) fn file_kind(
+    entry: &FileEntry,
+    language: arcnix_core::config::model::Language,
+) -> String {
     let translate = |label| i18n::translate_for(label, language);
     if entry.is_symlink {
         translate("链接")
@@ -1122,7 +1125,9 @@ pub(crate) fn mutation_failed(ui: &Ui, serial: u64, message: &str) -> bool {
     }
     true
 }
-pub(crate) fn skipped_notice(listing: &arcnix_core::remote::DirectoryListing) -> Option<String> {
+pub(crate) fn skipped_notice(
+    listing: &arcnix_core::connection::remote::DirectoryListing,
+) -> Option<String> {
     let skipped = listing.skipped_unsupported;
     (skipped > 0).then(|| {
         format!(
@@ -1137,7 +1142,7 @@ pub(crate) fn accept_children(
     remote: bool,
     parent: String,
     serial: u64,
-    result: std::result::Result<arcnix_core::remote::DirectoryListing, String>,
+    result: std::result::Result<arcnix_core::connection::remote::DirectoryListing, String>,
 ) {
     let notice = ui.state.revise(|s| {
         let root = path(s, remote).to_owned();
@@ -1307,7 +1312,7 @@ pub(crate) fn listing(ui: Ui, remote: bool, files: bool) -> impl Widget {
         .focus(FocusMode::Programmatic)
         .fill((
             when(!files, || {
-                use arcnix_core::desktop_shortcuts::{GROUPS, Scheme, Scope};
+                use arcnix_core::desktop::desktop_shortcuts::{GROUPS, Scheme, Scope};
                 let preset = Scheme::Auto.preset();
                 let bindings: std::collections::BTreeMap<_, _> = GROUPS
                     .iter()

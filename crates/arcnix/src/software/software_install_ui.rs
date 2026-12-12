@@ -1,6 +1,6 @@
-use arcnix_core::compose_apps;
-use arcnix_core::packages::{PackageAction, PackageManager};
-use arcnix_core::software_install::{self, Action as InstallAction, Source};
+use arcnix_core::software::compose_apps;
+use arcnix_core::software::packages::{PackageAction, PackageManager};
+use arcnix_core::software::software_install::{self, Action as InstallAction, Source};
 
 use crate::scripts_ui::Submission;
 use crate::*;
@@ -159,14 +159,14 @@ fn available(s: &State) -> bool {
             s.install.source == Some(InstallSource::Snap) && snap.classic && !s.install.classic
         })
 }
-fn selected_app(s: &State) -> Option<arcnix_core::software_catalog::App> {
+fn selected_app(s: &State) -> Option<arcnix_core::software::software_catalog::App> {
     s.install
         .catalog_id
-        .and_then(arcnix_core::software_catalog::get)
+        .and_then(arcnix_core::software::software_catalog::get)
 }
 fn native_catalog_package(
     s: &State,
-    app: arcnix_core::software_catalog::App,
+    app: arcnix_core::software::software_catalog::App,
 ) -> Option<&'static str> {
     s.software
         .app_center
@@ -176,7 +176,7 @@ fn native_catalog_package(
 }
 pub(super) fn catalog_source_available(
     s: &State,
-    app: arcnix_core::software_catalog::App,
+    app: arcnix_core::software::software_catalog::App,
     source: InstallSource,
 ) -> bool {
     s.software
@@ -215,7 +215,7 @@ impl Ui {
     }
     /// Prefer sources other than `used`, which already provide an installation.
     pub(super) fn install_catalog_app_avoiding(&self, id: &'static str, used: &[InstallSource]) {
-        let Some(app) = arcnix_core::software_catalog::get(id) else {
+        let Some(app) = arcnix_core::software::software_catalog::get(id) else {
             return;
         };
         self.state.revise(|s| {
@@ -303,7 +303,9 @@ impl Ui {
             }?;
             let review_upgrades = dependency_review(s);
             if review_upgrades {
-                template.set_installation_policy(arcnix_core::installers::Policy::AllowUpgrades)?;
+                template.set_installation_policy(
+                    arcnix_core::software::installers::Policy::AllowUpgrades,
+                )?;
             }
             Ok((template, target, review_upgrades))
         });
@@ -567,7 +569,7 @@ fn conflict_note(s: &State) -> String {
 /// Where `source` would install `app` from, or why it can't.
 pub(super) fn source_note(
     s: &State,
-    app: Option<arcnix_core::software_catalog::App>,
+    app: Option<arcnix_core::software::software_catalog::App>,
     source: InstallSource,
 ) -> String {
     // Availability comes from the inventory, so its package manager names the source.

@@ -8,9 +8,10 @@ use anyhow::{Context, Result, bail, ensure};
 use ssh2::{Channel, ErrorCode, Session};
 use zeroize::Zeroizing;
 
-use crate::remote::{CommandStream, PendingConnection, RemoteSession};
-use crate::remote_tasks::quote;
-use crate::{ServerProfile, transport_error};
+use crate::automation::remote_tasks::quote;
+use crate::config::model::ServerProfile;
+use crate::connection::remote::{CommandStream, PendingConnection, RemoteSession};
+use crate::connection::transport_error;
 
 const MAX_CLIENTS: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -37,7 +38,7 @@ pub enum Diagnosis {
 }
 
 pub fn forwarding_destination(address: &str) -> Result<String> {
-    let url = crate::browser::parse_address(address)?;
+    let url = crate::desktop::browser::parse_address(address)?;
     let host = url.host_str().context("Missing browser destination")?;
     let port = url
         .port_or_known_default()
@@ -115,7 +116,7 @@ pub fn diagnose(
     secret: Zeroizing<String>,
     address: &str,
 ) -> Diagnosis {
-    let Ok(url) = crate::browser::parse_address(address) else {
+    let Ok(url) = crate::desktop::browser::parse_address(address) else {
         return Diagnosis::ForwardingFailed;
     };
     let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {

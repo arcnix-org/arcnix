@@ -1,4 +1,7 @@
-use arcnix_core::docker::{Container, ContainerDetails, Operation, Snapshot, VolumeDetails};
+use arcnix_core::software::docker;
+use arcnix_core::software::docker::{
+    Container, ContainerDetails, Operation, Snapshot, VolumeDetails,
+};
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{icon_action, text_action};
@@ -155,7 +158,7 @@ fn socket_hint(error: &str, user: &str) -> Option<String> {
         )
     });
     (system_socket && error.contains("permission denied") && !user.is_empty()).then(|| {
-        let user = arcnix_core::remote_tasks::quote(user);
+        let user = arcnix_core::automation::remote_tasks::quote(user);
         i18n::translate(&format!(
             "This SSH account cannot use the Docker socket. On the server, run `sudo usermod -aG docker -- {user}`, then reconnect so the new group applies. Members of the docker group have root-equivalent access to the server."
         ))
@@ -314,7 +317,7 @@ impl Ui {
                 .target
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Select a container"))?;
-            arcnix_core::docker::operation_command(&target.0.id, &operation)?;
+            arcnix_core::software::docker::operation_command(&target.0.id, &operation)?;
             Ok(operation)
         });
         match result {

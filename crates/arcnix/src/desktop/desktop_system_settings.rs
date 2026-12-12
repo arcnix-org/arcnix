@@ -1,8 +1,8 @@
 use std::time::Instant;
 
-use arcnix_core::desktop_customization::DockPosition;
-use arcnix_core::desktop_time_zone::{TimeZoneChoice, TimeZones};
-use arcnix_core::server_apps::{ClockFormat, DesktopClock};
+use arcnix_core::desktop::desktop_customization::DockPosition;
+use arcnix_core::desktop::desktop_time_zone::{TimeZoneChoice, TimeZones};
+use arcnix_core::desktop::server_apps::{ClockFormat, DesktopClock};
 
 use crate::desktop_customization_ui::settings_row;
 use crate::i18n::desktop as i18n;

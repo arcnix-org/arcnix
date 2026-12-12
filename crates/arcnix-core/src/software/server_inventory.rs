@@ -1,10 +1,10 @@
 //! Local, time-labelled evidence summaries; no probes or health certification.
 use std::collections::HashMap;
 
+use crate::automation::tasks::Status;
+use crate::config::model::{AppConfig, ServerProfile};
 use crate::maintenance::backup_evidence::{Confirmation, Evidence, Kind, TaskInfo};
 use crate::maintenance::backups;
-use crate::tasks::Status;
-use crate::{AppConfig, ServerProfile};
 
 #[derive(Clone, Debug)]
 pub struct SavedConfirmation {
@@ -65,7 +65,7 @@ pub fn rows(config: &AppConfig, now: u64, age: u64) -> Vec<Row> {
         .iter()
         .map(|h| {
             (
-                (crate::store::host_key(&h.host), h.port),
+                (crate::config::store::host_key(&h.host), h.port),
                 h.fingerprint.as_str(),
             )
         })
@@ -77,7 +77,7 @@ pub fn rows(config: &AppConfig, now: u64, age: u64) -> Vec<Row> {
         .collect::<HashMap<_, _>>();
     let fingerprint = |p: &ServerProfile| {
         trust
-            .get(&(crate::store::host_key(&p.host), p.port))
+            .get(&(crate::config::store::host_key(&p.host), p.port))
             .copied()
     };
     let identity = |p: &ServerProfile, c: &Confirmation| {
@@ -214,7 +214,7 @@ mod tests {
             ..Default::default()
         };
         AppConfig {
-            trusted_hosts: vec![crate::TrustedHost {
+            trusted_hosts: vec![crate::config::model::TrustedHost {
                 host: "::1".into(),
                 port: 22,
                 fingerprint: "pinned".into(),

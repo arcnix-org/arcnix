@@ -1,10 +1,10 @@
-use arcnix_core::desktop_customization::{
+use arcnix_core::desktop::desktop_customization::{
     self as desktop, Appearance, DesktopItems, Dock, DockItem, DockPosition, IconDirection,
     IconFlow, Layout, MAX_ICON_SIZE, MEDIUM_ICON_SIZE, MIN_ICON_SIZE, Shortcut, SystemIcon,
     Wallpaper,
 };
-use arcnix_core::desktop_shortcuts::Action as KeyAction;
-use arcnix_core::server_apps::DesktopApp;
+use arcnix_core::desktop::desktop_shortcuts::Action as KeyAction;
+use arcnix_core::desktop::server_apps::DesktopApp;
 use serde::Deserialize;
 
 use crate::i18n::desktop as i18n;
@@ -890,7 +890,7 @@ fn open_documents(s: &State, app: DesktopApp) -> Vec<DockDocument> {
                 for (id, path) in tabs {
                     push(
                         Some(id),
-                        arcnix_core::file_associations::filename(&path).to_owned(),
+                        arcnix_core::files::file_associations::filename(&path).to_owned(),
                         selected == Some(id),
                     );
                 }

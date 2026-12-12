@@ -4,7 +4,7 @@ use std::io::{Seek, SeekFrom};
 
 use super::file_admin::{PROMPT, admin_failure};
 use super::*;
-use crate::text_files::{PAGE_BYTES, TextRange, TextSnapshot, decode_page, sample_tail};
+use crate::files::text_files::{PAGE_BYTES, TextRange, TextSnapshot, decode_page, sample_tail};
 
 pub(super) fn command(path: &str) -> String {
     let program = shell_path(include_str!("remote_file_admin.py"));
@@ -68,7 +68,9 @@ impl Drop for Reader {
 fn verify(current: TextSnapshot, expected: TextSnapshot) -> Result<()> {
     ensure!(
         current.size > expected.size || current == expected,
-        crate::file_capabilities::VersionConflict("Remote file changed. Reopen the file.")
+        crate::connection::file_capabilities::VersionConflict(
+            "Remote file changed. Reopen the file."
+        )
     );
     Ok(())
 }
@@ -107,7 +109,7 @@ pub struct RemoteEditor<'a> {
 struct SearchReader {
     cursor: u64,
     path: String,
-    snapshot: crate::text_files::TextSnapshot,
+    snapshot: crate::files::text_files::TextSnapshot,
     next: u64,
     overlap: Vec<u8>,
     file: ssh2::File,
@@ -131,12 +133,12 @@ impl RemoteEditor<'_> {
         &mut self,
         path: &str,
         offset: u64,
-        snapshot: crate::text_files::TextSnapshot,
+        snapshot: crate::files::text_files::TextSnapshot,
         cursor: Option<u64>,
         check: impl Fn() -> Result<()>,
-    ) -> Result<crate::text_files::TextRange> {
-        use crate::deletion::FileSystem;
-        use crate::text_files::PAGE_BYTES;
+    ) -> Result<crate::files::text_files::TextRange> {
+        use crate::files::deletion::FileSystem;
+        use crate::files::text_files::PAGE_BYTES;
         ensure!(
             offset <= snapshot.size && offset.is_multiple_of(PAGE_BYTES),
             "Invalid page offset"
@@ -182,7 +184,7 @@ impl RemoteEditor<'_> {
             file.read_exact(part)?;
         }
         verify(file.stat()?)?;
-        let range = crate::text_files::decode_page(&bytes, start, offset, next)?;
+        let range = crate::files::text_files::decode_page(&bytes, start, offset, next)?;
         if let Some(cursor) = cursor
             && range.next < snapshot.size
         {

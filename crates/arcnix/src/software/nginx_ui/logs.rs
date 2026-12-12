@@ -1,6 +1,6 @@
 //! The Logs view: the last lines of the access or error log, for every site
 //! or for a site that writes its own, read as the SSH account.
-use arcnix_core::nginx::{LogKind, LogSource};
+use arcnix_core::software::nginx::{LogKind, LogSource};
 
 use super::*;
 

@@ -133,12 +133,12 @@ fn criterion(check: &recovery_drills::Check) -> String {
         ),
     }
 }
-pub(crate) fn saved(detail: &arcnix_core::task_records::Detail) -> String {
+pub(crate) fn saved(detail: &arcnix_core::automation::task_records::Detail) -> String {
     let Some(metadata) = detail
         .record
         .metadata
         .as_ref()
-        .filter(|m| m.kind == arcnix_core::task_records::Kind::RecoveryDrill)
+        .filter(|m| m.kind == arcnix_core::automation::task_records::Kind::RecoveryDrill)
     else {
         return String::new();
     };
@@ -152,7 +152,9 @@ pub(crate) fn saved(detail: &arcnix_core::task_records::Detail) -> String {
         matches!(detail.record.label(), "Succeeded" | "Failed"),
     )
 }
-pub(crate) fn record_status(detail: &arcnix_core::task_records::Detail) -> &'static str {
+pub(crate) fn record_status(
+    detail: &arcnix_core::automation::task_records::Detail,
+) -> &'static str {
     let status = crate::installation_ui::record_status(detail);
     if let Some(metadata) = detail
         .record
@@ -166,7 +168,7 @@ pub(crate) fn record_status(detail: &arcnix_core::task_records::Detail) -> &'sta
             .status(detail.record.exit_code)
             .label();
         if status == "Succeeded"
-            && !arcnix_core::task_stops::report(
+            && !arcnix_core::automation::task_stops::report(
                 &detail.output,
                 &detail.record.id,
                 &metadata.revision,
@@ -183,7 +185,7 @@ pub(crate) fn record_status(detail: &arcnix_core::task_records::Detail) -> &'sta
             .record
             .metadata
             .as_ref()
-            .filter(|m| m.kind == arcnix_core::task_records::Kind::RecoveryDrill)
+            .filter(|m| m.kind == arcnix_core::automation::task_records::Kind::RecoveryDrill)
         && !recovery_drills::report(
             &detail.output,
             &detail.record.id,

@@ -5,12 +5,14 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::host::{HostOs, UnsupportedHostCapability, powershell_command, powershell_literal};
-use crate::remote::{CommandStream, RemoteSession};
-use crate::remote_tasks::quote;
-use crate::task_records::{
+use crate::automation::remote_tasks::quote;
+use crate::automation::task_records::{
     Detail, Kind, Metadata, PAGE_SIZE, Page, Record, ServiceState, valid_offset,
 };
+use crate::connection::host::{
+    HostOs, UnsupportedHostCapability, powershell_command, powershell_literal,
+};
+use crate::connection::remote::{CommandStream, RemoteSession};
 
 const WINDOWS_BOOTSTRAP: &str = r#"# ARCNIX_NATIVE_TASKS_V1
 $ErrorActionPreference='Stop'

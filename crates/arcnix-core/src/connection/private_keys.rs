@@ -278,7 +278,10 @@ mod tests {
 
     #[test]
     fn unreadable_binary_and_oversized_files_stay_unknown() -> std::io::Result<()> {
-        let directory = std::env::temp_dir().join(format!("arcnix-key-check-{}", crate::new_id()));
+        let directory = std::env::temp_dir().join(format!(
+            "arcnix-key-check-{}",
+            crate::config::model::new_id()
+        ));
         std::fs::create_dir(&directory)?;
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {

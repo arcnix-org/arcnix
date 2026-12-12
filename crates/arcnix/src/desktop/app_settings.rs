@@ -1,4 +1,4 @@
-use arcnix_core::server_apps::{
+use arcnix_core::desktop::server_apps::{
     CursorStyle, DesktopAppSettings, NewTabPosition, TerminalFont, TerminalPalette,
 };
 

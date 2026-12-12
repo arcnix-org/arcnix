@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::sync::{self, COOKIE_LIMIT, Revision, Snapshot};
+use arcnix_core::desktop::sync::{self, COOKIE_LIMIT, Revision, Snapshot};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};

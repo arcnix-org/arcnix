@@ -1,6 +1,6 @@
-use arcnix_core::host::HostOs;
+use arcnix_core::automation::operations::{Intent, Service, ServiceAction, Snippet};
+use arcnix_core::connection::host::HostOs;
 use arcnix_core::observability::host_capabilities::NativeServicePlan;
-use arcnix_core::operations::{Intent, Service, ServiceAction, Snippet};
 
 use crate::operations_worker::{Action as OpAction, Event as OpEvent, Kind};
 use crate::*;
@@ -8,7 +8,7 @@ use crate::*;
 #[derive(Clone, Default)]
 pub(crate) struct OperationsState {
     service_view: u8,
-    startup: arcnix_core::startup_services::Definition,
+    startup: arcnix_core::automation::startup_services::Definition,
     loaded: bool,
     platform: Option<HostOs>,
     services: Vec<Service>,
@@ -64,7 +64,7 @@ impl Ui {
     }
     fn new_startup_service(&self) {
         self.state.revise(|s| {
-            s.operations.startup = arcnix_core::startup_services::Definition {
+            s.operations.startup = arcnix_core::automation::startup_services::Definition {
                 user: s
                     .config
                     .servers
@@ -91,9 +91,11 @@ impl Ui {
     }
     fn preview_operation(&self, intent: Intent) {
         let template = match intent {
-            Intent::Command(snippet) => Ok(arcnix_core::scripts::Template::custom(snippet)),
+            Intent::Command(snippet) => {
+                Ok(arcnix_core::automation::scripts::Template::custom(snippet))
+            }
             Intent::Service { unit, action } => {
-                arcnix_core::scripts::Template::service(unit, action)
+                arcnix_core::automation::scripts::Template::service(unit, action)
             }
         };
         match template {
@@ -183,7 +185,7 @@ impl Ui {
         let mut config = self.state.with(|s| s.config.clone());
         config.snippets.retain(|old| old.id != snippet.id);
         config.snippets.push(snippet);
-        arcnix_core::script_parameters::reconcile(&mut config);
+        arcnix_core::automation::script_parameters::reconcile(&mut config);
         match self.persist_config(&config) {
             Ok(()) => {
                 self.state.revise(|s| {
@@ -198,8 +200,8 @@ impl Ui {
     fn delete_snippet(&self, id: &str) {
         let mut config = self.state.with(|s| s.config.clone());
         config.snippets.retain(|v| v.id != id);
-        arcnix_core::script_favorites::remove_user(&mut config, id);
-        arcnix_core::script_parameters::reconcile(&mut config);
+        arcnix_core::automation::script_favorites::remove_user(&mut config, id);
+        arcnix_core::automation::script_parameters::reconcile(&mut config);
         match self.persist_config(&config) {
             Ok(()) => {
                 self.state.revise(|s| s.config = config);

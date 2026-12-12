@@ -1,4 +1,4 @@
-use arcnix_core::{AppConfig, AuthMethod, ServerProfile};
+use arcnix_core::config::model::{AppConfig, AuthMethod, ServerProfile};
 #[cfg(windows)]
 use keyring_core as keyring;
 use sha2::{Digest, Sha256};
@@ -87,7 +87,7 @@ pub(crate) fn keychain_entry(service: &str, account: &str) -> keyring::Result<ke
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(crate) fn pgadmin_password_key() -> Option<Zeroizing<String>> {
     // The keychain entry is shared by all windows, processes and portable profiles.
-    let store = arcnix_core::store::ConfigStore::default_location().ok()?;
+    let store = arcnix_core::config::store::ConfigStore::default_location().ok()?;
     let folder = store.path().parent()?;
     std::fs::create_dir_all(folder).ok()?;
     let lock = std::fs::File::options()
@@ -101,7 +101,7 @@ pub(crate) fn pgadmin_password_key() -> Option<Zeroizing<String>> {
     match entry.get_password() {
         Ok(key) if !key.is_empty() => Some(Zeroizing::new(key)),
         Ok(_) | Err(keyring::Error::NoEntry) => {
-            let key = arcnix_core::pgadmin::new_password_key().ok()?;
+            let key = arcnix_core::software::pgadmin::new_password_key().ok()?;
             entry.set_password(&key).ok()?;
             Some(key)
         }

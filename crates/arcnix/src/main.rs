@@ -21,8 +21,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, TrySendError};
 
-use arcnix_core::store::ConfigStore;
-use arcnix_core::*;
+use arcnix_core::config::model::{
+    AppConfig, AppSettings, AuthMethod, ExistingFileAction, FileEntry, FolderOverrides, Language,
+    ServerProfile, Theme, TransferDirection, TransferJob, TransferStatus, VisibleFileColumns,
+    new_id,
+};
+use arcnix_core::config::store::ConfigStore;
+use arcnix_core::connection::local_desktop;
 use automation::{operations, *};
 use browser::{Sort, visible};
 use desktop::*;
@@ -62,7 +67,7 @@ enum Dialog {
     DesktopTimeZone,
     DesktopIcons,
     Launcher,
-    SystemPower(u64, arcnix_core::host::PowerAction),
+    SystemPower(u64, arcnix_core::connection::host::PowerAction),
     DockShortcuts,
     FileAssociation {
         extension: String,
@@ -70,14 +75,14 @@ enum Dialog {
     },
     OpenWith {
         path: String,
-        selected: Option<arcnix_core::file_associations::FileApp>,
+        selected: Option<arcnix_core::files::file_associations::FileApp>,
     },
     SoftwareInstall,
-    SystemUpdate(arcnix_core::system_update::Operation),
+    SystemUpdate(arcnix_core::software::system_update::Operation),
     SoftwareAction(
-        arcnix_core::software_install::Action,
+        arcnix_core::software::software_install::Action,
         String,
-        arcnix_core::software_install::Source,
+        arcnix_core::software::software_install::Source,
         Vec<String>,
     ),
     DesktopTask(String),
@@ -145,7 +150,7 @@ enum Dialog {
     },
     DeleteFiles {
         remote: bool,
-        targets: Vec<arcnix_core::deletion::Target>,
+        targets: Vec<arcnix_core::files::deletion::Target>,
     },
     FileElevation,
     DeleteServer(String),
@@ -187,7 +192,7 @@ enum WorkspacePage {
     Monitor,
     Terminal,
     Files(u32),
-    Detached(arcnix_core::server_apps::DesktopApp, u32),
+    Detached(arcnix_core::desktop::server_apps::DesktopApp, u32),
     Docker,
     Editor,
     Code,
@@ -384,8 +389,8 @@ define_state! {
         file_split: f64 = 0.5,
         transfer_conflict: Option<transfer_ui::PendingConflict> = None,
         transfer_conflicts: std::collections::VecDeque<transfer_ui::PendingConflict> = Default::default(),
-        queue_rules: HashMap<(String, TransferDirection), arcnix_core::transfer::ConflictAction> = HashMap::new(),
-        session_rules: HashMap<TransferDirection, arcnix_core::transfer::ConflictAction> = HashMap::new(),
+        queue_rules: HashMap<(String, TransferDirection), arcnix_core::files::transfer::ConflictAction> = HashMap::new(),
+        session_rules: HashMap<TransferDirection, arcnix_core::files::transfer::ConflictAction> = HashMap::new(),
         worker: Option<(u64, worker::RequestSender)> = None,
     }
     shared {
@@ -422,7 +427,7 @@ define_state! {
         office_syncs: std::collections::BTreeMap<(String, String), office_sync::Entry> = Default::default(),
         unread_notifications: usize = 0,
         // Shells found on this computer, read when a local terminal is offered.
-        local_shells: Vec<arcnix_core::local_shells::Shell> = Vec::new(),
+        local_shells: Vec<arcnix_core::connection::local_shells::Shell> = Vec::new(),
         scripts: scripts_ui::ScriptsState = Default::default(),
         task_records: task_records_ui::RecordState = Default::default(),
         record_storage: record_maintenance_ui::StorageState = Default::default(),
@@ -440,7 +445,7 @@ define_state! {
         batch_ids: HashMap<String, String> = HashMap::new(),
         transfer_now: std::time::Instant = std::time::Instant::now(),
         transfer_meters: HashMap<String, transfer_progress::Meter> = HashMap::new(),
-        transfer_summaries: HashMap<String, arcnix_core::transfer::TransferSummary> = HashMap::new(),
+        transfer_summaries: HashMap<String, arcnix_core::files::transfer::TransferSummary> = HashMap::new(),
         parked: HashMap<Option<String>, ServerSession> = HashMap::new(),
         next_epoch: u64 = 0,
         background: bool = false,
@@ -632,7 +637,7 @@ impl Ui {
         direction: TransferDirection,
         decision: worker::ConflictDecision,
     ) {
-        use arcnix_core::transfer::ConflictAction;
+        use arcnix_core::files::transfer::ConflictAction;
         if decision.action == ConflictAction::Cancel {
             self.cancel_all(true);
             return;
@@ -737,7 +742,7 @@ impl Ui {
         };
         let terminal_supported = terminals::check_local_terminal(&target).is_ok();
         if terminal_supported {
-            let shells = arcnix_core::local_shells::discover();
+            let shells = arcnix_core::connection::local_shells::discover();
             self.state.revise(|s| s.local_shells = shells);
         }
         let session_scope = if target.read_only() {
@@ -1001,7 +1006,7 @@ impl Ui {
         {
             self.cancel_all(true);
             let _ = pending.reply.send(worker::ConflictDecision {
-                action: arcnix_core::transfer::ConflictAction::Cancel,
+                action: arcnix_core::files::transfer::ConflictAction::Cancel,
                 scope: worker::ConflictScope::ThisFile,
             });
         }
@@ -1308,7 +1313,7 @@ impl Ui {
                     return;
                 }
                 if let Some(notice) = file_browser::skipped_notice(&listing) { events.error(notice); }
-                let arcnix_core::remote::DirectoryListing { path, entries, .. } = listing;
+                let arcnix_core::connection::remote::DirectoryListing { path, entries, .. } = listing;
                 state.revise(|s| {
                     file_browser::remote_listed(s, &path);
                     s.remote_path = path.clone();
@@ -1758,7 +1763,10 @@ impl Ui {
             );
         }
         let login = self.state.revise(|s| {
-            s.sync_scope = Some(arcnix_core::browser::profile_key(&profile, &fingerprint));
+            s.sync_scope = Some(arcnix_core::desktop::browser::profile_key(
+                &profile,
+                &fingerprint,
+            ));
             s.fingerprint = None;
             let secret = zeroize::Zeroizing::new(std::mem::take(&mut s.secret));
             s.remember_ssh_credential = false;
@@ -2209,7 +2217,7 @@ fn connect_prompt_needed(s: &State) -> bool {
 /// Only private keys recognised as unencrypted qualify; passwords, encrypted
 /// keys and keys that cannot be inspected keep the credential dialog.
 fn needs_no_credentials(profile: &ServerProfile) -> bool {
-    use arcnix_core::private_keys::{KeyProtection, key_protection};
+    use arcnix_core::connection::private_keys::{KeyProtection, key_protection};
     profile.auth == AuthMethod::PrivateKey
         && profile
             .private_key
@@ -2884,7 +2892,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             return Err("Invalid update startup acknowledgement path".into());
         }
     }
-    let arcnix_core::store::StartupConfig {
+    let arcnix_core::config::store::StartupConfig {
         config,
         diagnostic,
         writable,
@@ -3020,7 +3028,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                 #[cfg(windows)]
                 drag_host,
             ))),
-            assets: arcnix_core::desktop_theme::BUNDLED_WALLPAPERS.iter()
+            assets: arcnix_core::desktop::desktop_theme::BUNDLED_WALLPAPERS.iter()
             .map(|(name, bytes)| {
                 (
                     format!("/wallpapers/{name}.webp"),
@@ -3030,7 +3038,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                     },
                 )
             })
-            .chain(arcnix_core::desktop_theme::BUNDLED_WALLPAPER_THUMBNAILS.iter().map(|(name, bytes)| (
+            .chain(arcnix_core::desktop::desktop_theme::BUNDLED_WALLPAPER_THUMBNAILS.iter().map(|(name, bytes)| (
                 format!("/wallpapers/thumbnails/{name}.webp"),
                 glory::wry::shell::Asset { mime: "image/webp".into(), bytes: bytes.to_vec() },
             )))

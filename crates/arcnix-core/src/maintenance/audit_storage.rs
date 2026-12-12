@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{operations, remote_tasks};
 use crate::maintenance::record_maintenance;
-use crate::{operations, remote_tasks};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,7 +93,7 @@ pub fn execution(
     is_root: bool,
     sudo_available: bool,
     password: bool,
-) -> Result<crate::packages::Execution> {
+) -> Result<crate::software::packages::Execution> {
     request.validate()?;
     let (action, offset, ids) = match &request.action {
         Action::List(offset) => ("list", *offset, vec![]),

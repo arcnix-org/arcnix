@@ -18,12 +18,12 @@ use anyhow::{Result, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::administrator::{self, Access, Ran};
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote as q;
-use crate::scheduled_jobs::{
+use crate::automation::administrator::{self, Access, Ran};
+use crate::automation::remote_tasks::quote as q;
+use crate::automation::scheduled_jobs::{
     self, ARCNIX_TIMER, Account, DISABLED, Implementation, Line, OwnCrontab, Source,
 };
+use crate::connection::remote::RemoteSession;
 
 /// The first line of every unit file Arcnix writes for a schedule.
 pub const UNIT_MARK: &str = "# arcnix-schedule v1: created by the Arcnix Scheduled jobs app";
@@ -400,8 +400,11 @@ pub fn parse_calendar(output: &str) -> Result<Calendar> {
 /// Checks an `OnCalendar=` expression with the server's systemd.
 pub fn check_calendar(session: &RemoteSession, calendar: &str) -> Result<Calendar> {
     session.require_linux_capability("Scheduled jobs")?;
-    let output =
-        crate::server_apps::execute_lossy(session, &calendar_command(calendar)?, RESPONSE_LIMIT)?;
+    let output = crate::desktop::server_apps::execute_lossy(
+        session,
+        &calendar_command(calendar)?,
+        RESPONSE_LIMIT,
+    )?;
     if output.exit_code != 0 {
         let error = output.stderr.trim();
         bail!(
@@ -782,7 +785,8 @@ pub fn change(
         } => {
             let text = apply(&base.text, edit, *implementation)?;
             let command = crontab_command(&base.digest, &text)?;
-            let output = crate::server_apps::execute_lossy(session, &command, RESPONSE_LIMIT)?;
+            let output =
+                crate::desktop::server_apps::execute_lossy(session, &command, RESPONSE_LIMIT)?;
             ensure!(
                 output.exit_code == 0,
                 "Could not save the crontab (exit {}): {}",
@@ -824,7 +828,7 @@ pub fn change(
             Ran::Refused(access) => return Ok(access),
         }
     } else {
-        let output = crate::server_apps::execute_lossy(session, &command, RESPONSE_LIMIT)?;
+        let output = crate::desktop::server_apps::execute_lossy(session, &command, RESPONSE_LIMIT)?;
         ensure!(
             output.exit_code == 0,
             "The timer command failed (exit {}): {}",

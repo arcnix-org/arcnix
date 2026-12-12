@@ -51,15 +51,15 @@ impl Purpose {
                 label: "PDF documents",
                 empty: "No PDFs in this folder.",
                 includes: |path| {
-                    arcnix_core::file_associations::extension(path).as_deref() == Some("pdf")
+                    arcnix_core::files::file_associations::extension(path).as_deref() == Some("pdf")
                 },
                 extensions: || vec!["pdf"],
             },
             Self::Wallpaper => Formats {
                 label: "All supported images",
                 empty: "No images in this folder.",
-                includes: arcnix_core::wallpaper_cache::supports,
-                extensions: || arcnix_core::wallpaper_cache::EXTENSIONS.to_vec(),
+                includes: arcnix_core::desktop::wallpaper_cache::supports,
+                extensions: || arcnix_core::desktop::wallpaper_cache::EXTENSIONS.to_vec(),
             },
             Self::Image => Formats {
                 label: "All supported images",
@@ -304,7 +304,7 @@ fn submit_save(ui: &Ui, id: u64, path: &str) {
                 return None;
             }
         }
-        Some(entry.map(|e| arcnix_core::text_files::TextSnapshot {
+        Some(entry.map(|e| arcnix_core::files::text_files::TextSnapshot {
             size: e.size,
             modified: e.modified,
         }))
@@ -342,7 +342,7 @@ impl Filter {
     }
 
     fn includes(&self, entry: &FileEntry, formats: Formats) -> bool {
-        use arcnix_core::file_associations::extension;
+        use arcnix_core::files::file_associations::extension;
         entry.is_dir
             || match self {
                 Self::Supported => (formats.includes)(&entry.path),

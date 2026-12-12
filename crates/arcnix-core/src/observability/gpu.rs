@@ -1,7 +1,7 @@
 //! Optional host-side GPU telemetry. A missing counter is distinct from an idle engine.
 use serde::Deserialize;
 
-use crate::host::HostOs;
+use crate::connection::host::HostOs;
 
 pub(crate) const WINDOWS: &str = include_str!("gpu_windows.ps1");
 pub(crate) const LINUX: &str = include_str!("gpu_linux.sh");
@@ -11,7 +11,7 @@ pub(super) fn linux_remote_command() -> String {
     // Optional sysfs globs must reach the readability checks even when they match nothing.
     format!(
         "# arcnix:gpu:linux\nexec /bin/sh -c {}",
-        crate::remote_tasks::quote(LINUX)
+        crate::automation::remote_tasks::quote(LINUX)
     )
 }
 

@@ -146,7 +146,8 @@ impl View {
         let (chinese, dirty, remote, editable) = ui.state.with(|s| {
             let reader = &s.office.files[&id];
             (
-                desktop_system_settings::language(s) == arcnix_core::Language::SimplifiedChinese,
+                desktop_system_settings::language(s)
+                    == arcnix_core::config::model::Language::SimplifiedChinese,
                 reader.dirty,
                 reader.remote().is_some(),
                 office_reader::can_edit(s, reader),
@@ -311,8 +312,10 @@ impl Host {
                 .iter()
                 .filter_map(|(&id, doc)| {
                     let owner = s.office.groups.owner(id)?;
-                    let page =
-                        window_tabs::page(arcnix_core::server_apps::DesktopApp::Office, owner);
+                    let page = window_tabs::page(
+                        arcnix_core::desktop::server_apps::DesktopApp::Office,
+                        owner,
+                    );
                     let bounds = (s.office.groups.selected(owner) == Some(id)
                         && server_desktop::visible(s)
                         && s.workbench.window_visible(page)

@@ -83,7 +83,7 @@ pub fn parse(encoded: &str, task: &str, invocation: Option<&str>) -> Result<Evid
     let fields = line.split('\t').collect::<Vec<_>>();
     if fields.len() != 4
         || fields[0] != "ARCNIX_TASK_RESULT_V1"
-        || crate::remote_tasks::validate_id(fields[1]).is_err()
+        || crate::automation::remote_tasks::validate_id(fields[1]).is_err()
         || !valid_invocation(fields[2])
     {
         return Ok(issue(Issue::Invalid));
@@ -108,7 +108,7 @@ pub fn parse(encoded: &str, task: &str, invocation: Option<&str>) -> Result<Evid
     })
 }
 pub(crate) fn shell_suffix(id: &str, directory: &str) -> String {
-    use crate::remote_tasks::quote;
+    use crate::automation::remote_tasks::quote;
     format!(
         "\ncode=$?\nprintf '%s\\t%s\\t%s\\t%s\\n' 'ARCNIX_TASK_RESULT_V1' {} \"$arcnix_invocation\" \"$code\" > {}\nmv -f -- {} {}\nexit \"$code\"",
         quote(id),

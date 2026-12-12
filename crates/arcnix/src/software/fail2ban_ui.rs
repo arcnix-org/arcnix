@@ -4,7 +4,7 @@
 //! wants one, is typed for each request and cleared as soon as it is sent.
 use std::rc::Rc;
 
-use arcnix_core::fail2ban::{self, Access, Change, Jail, Reading};
+use arcnix_core::software::fail2ban::{self, Access, Change, Jail, Reading};
 use zeroize::Zeroizing;
 
 use crate::i18n::desktop as i18n;

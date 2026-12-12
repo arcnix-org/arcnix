@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
-use crate::remote::RemoteSession;
+use crate::connection::remote::RemoteSession;
 
 pub const MAX_LINES: usize = 500;
 

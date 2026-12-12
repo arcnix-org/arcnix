@@ -1,7 +1,7 @@
 //! File collision choices are supplied by the caller; credentials are never involved.
 use std::path::PathBuf;
 
-use crate::TransferDirection;
+use crate::config::model::TransferDirection;
 
 /// Where a relayed transfer reads from: a path on another connected server.
 /// A relay writes to its job's server like an upload, but never touches the
