@@ -87,7 +87,7 @@ class EditorMetricsTests(unittest.TestCase):
     def test_comparison_alternates_builds_and_keeps_samples_separate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            first, second = root / "first.exe", root / "second.exe"
+            first, second = root.resolve() / "first.exe", root.resolve() / "second.exe"
             first.write_bytes(b"a")
             second.write_bytes(b"bb")
             output = root / "results.json"
