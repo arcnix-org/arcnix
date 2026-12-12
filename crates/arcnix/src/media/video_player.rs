@@ -364,7 +364,7 @@ impl AssetProvider for Assets {
 pub(crate) struct Playback {
     pub(crate) serial: u64,
     pub(crate) title: String,
-    path: String,
+    pub(super) path: String,
     active: Arc<AtomicBool>,
     source: Option<Arc<Source>>,
     pub(crate) status: String,
@@ -473,11 +473,7 @@ impl Player {
                 .filter(|video| video.serial == serial)
                 .map(|video| video.path.clone())
         }) {
-            file_open::remember(
-                ui,
-                &path,
-                arcnix_core::files::file_associations::FileApp::Player,
-            );
+            remember_opened(ui, &path);
         }
     }
 
@@ -617,4 +613,25 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
             "Could not play this video. Check the connection and video codec.",
         )),
     ))
+}
+
+pub(super) fn remember_opened(ui: &Ui, path: &str) {
+    file_open::remember(
+        ui,
+        path,
+        arcnix_core::files::file_associations::FileApp::Player,
+    );
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn test_playback(serial: u64, path: &str) -> Playback {
+    Playback {
+        serial,
+        title: path.into(),
+        path: path.into(),
+        active: Arc::new(AtomicBool::new(true)),
+        source: None,
+        status: "opening".into(),
+        native: Some(Default::default()),
+    }
 }

@@ -283,22 +283,7 @@ impl Host {
             .scope
             .spawn(async move {
                 while let Ok(event) = reports.recv().await {
-                    if ui
-                        .state
-                        .with(|s| s.video.as_ref().is_some_and(|v| v.serial == serial))
-                    {
-                        receive(&ui, serial, event);
-                    } else if !matches!(event, Event::Focus | Event::Maximize) {
-                        let key = ui.state.with(|s| {
-                            s.parked
-                                .iter()
-                                .find(|(_, p)| p.video.as_ref().is_some_and(|v| v.serial == serial))
-                                .map(|(key, _)| key.clone())
-                        });
-                        if let Some(key) = key {
-                            ui.with_parked(&key, || receive(&ui, serial, event));
-                        }
-                    }
+                    receive(&ui, serial, event);
                 }
             })
             .context("Cannot attach playback events")?;
@@ -347,52 +332,84 @@ impl Host {
     }
 }
 fn receive(ui: &Ui, serial: u64, event: Event) {
-    if !ui
-        .state
-        .with(|s| s.video.as_ref().is_some_and(|v| v.serial == serial))
-    {
+    if matches!(event, Event::Focus | Event::Maximize) {
+        if ui.state.with(|s| {
+            s.video.as_ref().is_some_and(|v| v.serial == serial)
+                && server_desktop::visible(s)
+                && s.workbench.window_visible(WorkspacePage::Player)
+                && s.dialog.is_none()
+        }) {
+            ui.open_desktop_app(WorkspacePage::Player);
+            if matches!(event, Event::Maximize) {
+                ui.toggle_desktop_maximize();
+            }
+        }
         return;
     }
-    match event {
-        Event::Focus | Event::Maximize => {
-            if ui.state.with(|s| {
-                server_desktop::visible(s)
-                    && s.workbench.window_visible(WorkspacePage::Player)
-                    && s.dialog.is_none()
-            }) {
-                ui.open_desktop_app(WorkspacePage::Player);
-                if matches!(event, Event::Maximize) {
-                    ui.toggle_desktop_maximize();
-                }
-            }
-        }
-        event => {
-            let opened = ui.state.revise(|s| {
-                let Some(video) = &mut s.video else {
-                    return false;
-                };
-                let Some(p) = &mut video.native else {
-                    return false;
-                };
-                match event {
-                    Event::State(transport) => {
-                        let opened = !p.transport.loaded && transport.loaded;
-                        p.transport = transport;
-                        video.status.clear();
-                        opened
-                    }
-                    Event::Failed(error) => {
-                        p.commands = None;
-                        p.transport = Default::default();
-                        video.status = error;
-                        false
-                    }
-                    _ => false,
-                }
-            });
-            if opened {
-                ui.player.opened(ui, serial);
-            }
-        }
+    if let Some(path) = ui.state.revise(|s| apply_event(s, serial, event)) {
+        video_player::remember_opened(ui, &path);
     }
+}
+
+// Request serials are process-wide. A late report must never borrow another
+// workspace or select the currently displayed file for the association.
+fn apply_event(s: &mut State, serial: u64, event: Event) -> Option<String> {
+    let video = s
+        .video
+        .iter_mut()
+        .chain(
+            s.parked
+                .values_mut()
+                .filter_map(|session| session.video.as_mut()),
+        )
+        .find(|video| video.serial == serial)?;
+    let player = video.native.as_mut()?;
+    match event {
+        Event::State(transport) => {
+            let opened = !player.transport.loaded && transport.loaded;
+            player.transport = transport;
+            video.status.clear();
+            opened.then(|| video.path.clone())
+        }
+        Event::Failed(error) => {
+            player.commands = None;
+            player.transport = Default::default();
+            video.status = error;
+            None
+        }
+        Event::Focus | Event::Maximize => None,
+    }
+}
+
+#[test]
+fn parked_playback_reports_only_affect_the_matching_player() {
+    let mut state = State::new(AppConfig::default(), String::new(), String::new());
+    state.video = Some(video_player::test_playback(21, "visible.mkv"));
+    state.dialog = Some(Dialog::TextEditor);
+    let key = Some("background".to_owned());
+    let mut session = ServerSession::new(String::new());
+    session.video = Some(video_player::test_playback(11, "parked.mov"));
+    state.parked.insert(key.clone(), session);
+    let loaded = || {
+        Event::State(Transport {
+            loaded: true,
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        apply_event(&mut state, 11, loaded()).as_deref(),
+        Some("parked.mov")
+    );
+    assert_eq!(apply_event(&mut state, 11, loaded()), None);
+    apply_event(&mut state, 11, Event::Failed("ended".into()));
+    assert_eq!(state.parked[&key].video.as_ref().unwrap().status, "ended");
+    state.parked.remove(&key);
+    assert_eq!(apply_event(&mut state, 11, loaded()), None);
+    assert_eq!(state.video.as_ref().unwrap().status, "opening");
+    assert!(!native(&state).unwrap().transport.loaded);
+    assert!(matches!(state.dialog, Some(Dialog::TextEditor)));
+    assert_eq!(
+        apply_event(&mut state, 21, loaded()).as_deref(),
+        Some("visible.mkv")
+    );
 }
