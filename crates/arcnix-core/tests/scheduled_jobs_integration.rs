@@ -478,7 +478,7 @@ fn creates_runs_and_removes_arcnix_timers() -> Result<()> {
             "user timer left"
         );
         let _ = std::fs::remove_file(&marker);
-        println!("user timers checked");
+        println!("arcnix-fixture-ok user-timers");
     }
     Ok(())
 }

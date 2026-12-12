@@ -135,7 +135,7 @@ jobs:
           # Both sudos reset the environment unless told to keep these.
           if ! sudo --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST ip netns exec arcnixfw \
             sudo -n -u "$USER" --preserve-env=ARCNIX_TEST_FW_PASSWORD,ARCNIX_TEST_FW_HOST \
-            "$binary" --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/firewall.log"; then
+            "$binary" --ignored --test-threads=1 --color never --format pretty --show-output 2>&1 | tee "$RUNNER_TEMP/firewall.log"; then
             echo "::group::Firewall state after the failure"
             sudo ufw status verbose || true
             readlink -f "$(command -v iptables)" || true
@@ -148,10 +148,9 @@ jobs:
             echo "::endgroup::"
             exit 1
           fi
-          if grep -q 'not set' "$RUNNER_TEMP/firewall.log"; then
-            echo "The firewall SSH checks were skipped" >&2
-            exit 1
-          fi
+          python3 tools/check_integration_log.py "$RUNNER_TEMP/firewall.log" \
+            changes_ufw_behind_a_restore_timer changes_over_ssh_and_rolls_back_a_lockout \
+            --fixture firewall-ssh-restore --fixture firewall-ssh-lockout
       - name: Test the scheduled jobs reader and editor against real cron and timers
         run: |
           set -o pipefail
@@ -170,12 +169,11 @@ jobs:
             sudo loginctl disable-linger "$USER" || true
           }
           trap cleanup EXIT
-          ARCNIX_TEST_USER_TIMERS=1 ARCNIX_TEST_RHEL_IMAGE=rockylinux:9 cargo test --locked -p arcnix-core --test scheduled_jobs_integration -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/schedule.log"
-          grep -q 'test result: ok. 4 passed' "$RUNNER_TEMP/schedule.log"
-          if ! grep -q 'user timers checked' "$RUNNER_TEMP/schedule.log"; then
-            echo "The user timer checks were skipped" >&2
-            exit 1
-          fi
+          ARCNIX_TEST_USER_TIMERS=1 ARCNIX_TEST_RHEL_IMAGE=rockylinux:9 cargo test --locked -p arcnix-core --test scheduled_jobs_integration -- --ignored --test-threads=1 --color never --format pretty --show-output 2>&1 | tee "$RUNNER_TEMP/schedule.log"
+          python3 tools/check_integration_log.py "$RUNNER_TEMP/schedule.log" \
+            reads_timers_and_crontabs_on_ubuntu reads_a_rhel_family_layout \
+            edits_the_own_crontab_line_by_line creates_runs_and_removes_arcnix_timers \
+            --fixture user-timers
       - name: Test the Caddy reader and publisher against a real Caddy
         run: |
           set -o pipefail
@@ -199,8 +197,9 @@ jobs:
           trap cleanup EXIT
           docker run --detach --name arcnix-caddy-ci --publish 127.0.0.1:8092:80 --env ARCNIX_CI_PORT=80 \
             --mount "type=bind,src=$ARCNIX_TEST_CADDY_DIR/Caddyfile,dst=/etc/caddy/Caddyfile" caddy:2-alpine
-          cargo test --locked -p arcnix-core --test caddy_integration -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/caddy.log"
-          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/caddy.log"
+          cargo test --locked -p arcnix-core --test caddy_integration -- --ignored --color never --format pretty 2>&1 | tee "$RUNNER_TEMP/caddy.log"
+          python3 tools/check_integration_log.py "$RUNNER_TEMP/caddy.log" \
+            reads_validates_publishes_and_rolls_back_caddy
       - run: cargo doc -p arcnix-core --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
