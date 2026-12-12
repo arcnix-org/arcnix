@@ -1198,36 +1198,54 @@ pub(crate) fn skipped_notice(
     })
 }
 
+/// A child listing has exactly one consumer within the worker's session.
+/// Validate that consumer before publishing even skipped-name notices.
 pub(crate) fn accept_children(
-    ui: &Ui,
+    s: &mut SessionMut<'_>,
     remote: bool,
     parent: String,
     serial: u64,
     result: std::result::Result<arcnix_core::connection::remote::DirectoryListing, String>,
-) {
-    let notice = ui.state.revise(|s| {
-        let root = path(s, remote).to_owned();
+    show_hidden: bool,
+) -> Option<String> {
+    let notice = result.as_ref().ok().and_then(skipped_notice);
+    let entries = result.map(|listing| listing.entries);
+    if remote && s.images.directory_request == Some(serial) {
+        image_viewer::listed(s.images, entries.unwrap_or_default(), show_hidden);
+    } else if remote
+        && matches!(s.dialog, Some(Dialog::OpenDesktopFile(_)))
+        && let Some(directory) = s
+            .desktop_file_picker
+            .as_mut()
+            .filter(|d| d.awaiting(serial))
+    {
+        directory.listed(entries);
+    } else if remote && s.workbench.files.awaiting_refresh(serial) {
+        s.workbench.files.refreshed(serial, &parent, entries);
+    } else {
+        let root = if remote {
+            s.remote_path.as_str()
+        } else {
+            s.local_path.as_str()
+        };
         let pane = s.file_browser.pane_mut(remote);
         if pane.root != root || pane.pending.get(&parent) != Some(&serial) {
             return None;
         }
         pane.pending.remove(&parent);
-        match result {
-            Ok(listing) => {
-                let notice = skipped_notice(&listing);
-                pane.children.insert(parent, listing.entries);
-                notice
+        match entries {
+            Ok(entries) => {
+                pane.children.insert(parent, entries);
             }
             Err(error) => {
                 pane.expanded.remove(&parent);
-                Some(format!("读取目录失败：{error}"))
+                return Some(s.notify(format!("读取目录失败：{error}")));
             }
         }
-    });
-    if let Some(notice) = notice {
-        ui.error(notice);
     }
+    notice.map(|message| s.notify(message))
 }
+
 fn gesture(ui: &Ui, remote: bool, value: String) {
     if value.len() > 32_768 {
         return;
@@ -1893,6 +1911,75 @@ pub(crate) fn pathbar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parked_children_follow_the_request_owner_and_ignore_stale_tree_replies() {
+        use arcnix_core::connection::remote::DirectoryListing;
+        let key = Some("A".to_owned());
+        let mut state = State::new(AppConfig::default(), String::new(), "foreground".into());
+        state.selected = Some("B".into());
+        state.worker = Some((2, worker::request_channel().0));
+        state.images.directory_request = Some(3);
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.worker = Some((1, worker::request_channel().0));
+        parked.remote_path = "/".into();
+        parked.file_browser.remote.root = "/".into();
+        parked
+            .file_browser
+            .remote
+            .pending
+            .insert("/private".into(), 4);
+        parked.images.directory_request = Some(5);
+        parked.images.path = "/private/photo.png".into();
+        parked.secret = "private".into();
+        state.parked.insert(key.clone(), parked);
+
+        let replay = |s: &mut State, serial| {
+            let response = worker::Response {
+                epoch: 0,
+                serial,
+                update: Update::Children {
+                    remote: true,
+                    parent: "/private".into(),
+                    result: Ok(DirectoryListing {
+                        path: "/private".into(),
+                        entries: Vec::new(),
+                        skipped_unsupported: 1,
+                    }),
+                },
+            };
+            let (target, _) = s.route_reply(&key, 1, &response);
+            let Update::Children {
+                remote,
+                parent,
+                result,
+            } = response.update
+            else {
+                unreachable!()
+            };
+            accept_children(
+                &mut s.reply_session(&target, &key)?,
+                remote,
+                parent,
+                serial,
+                result,
+                false,
+            )
+        };
+        assert!(replay(&mut state, 3).is_none());
+        assert!(state.parked[&key].notice.is_empty());
+        assert!(replay(&mut state, 4).unwrap().contains("[redacted]"));
+        let parked = &state.parked[&key];
+        assert!(parked.file_browser.remote.children.contains_key("/private"));
+        assert_eq!(parked.images.directory_request, Some(5));
+        assert!(replay(&mut state, 4).is_none());
+        assert!(replay(&mut state, 5).unwrap().contains("[redacted]"));
+        assert!(state.parked[&key].images.directory_request.is_none());
+        assert_eq!(state.images.directory_request, Some(3));
+        assert_eq!(state.notice, "foreground");
+        assert!(state.file_browser.remote.children.is_empty());
+    }
+
     #[test]
     fn parked_listings_validate_serials_and_only_remember_their_own_paths() {
         use arcnix_core::connection::remote::DirectoryListing;
