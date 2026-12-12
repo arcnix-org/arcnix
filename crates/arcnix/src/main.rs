@@ -1104,6 +1104,14 @@ impl Ui {
         });
     }
     fn send(&self, action: Action) -> u64 {
+        self.submit_worker(action).unwrap_or_else(|serial| {
+            self.log("后台任务已停止");
+            serial
+        })
+    }
+
+    // The error carries the rejected serial for legacy fire-and-forget callers.
+    fn submit_worker(&self, action: Action) -> std::result::Result<u64, u64> {
         let (epoch, serial, worker, server) = self.state.revise(|s| {
             s.request_serial += 1;
             (
@@ -1127,23 +1135,18 @@ impl Ui {
                 })
                 .is_err()
             {
-                self.log("后台任务已停止");
-                return serial;
+                return Err(serial);
             }
             self.state.revise(|s| s.worker = Some((serial, tx.clone())));
             tx
         };
-        if tx
-            .send(Request {
-                epoch,
-                serial,
-                action,
-            })
-            .is_err()
-        {
-            self.log("后台任务已停止");
-        }
-        serial
+        tx.send(Request {
+            epoch,
+            serial,
+            action,
+        })
+        .map(|()| serial)
+        .map_err(|_| serial)
     }
 
     fn route_worker_response(

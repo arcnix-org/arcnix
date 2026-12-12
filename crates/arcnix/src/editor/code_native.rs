@@ -460,7 +460,11 @@ impl Host {
                                 | code_workbench::FileRequest::CountLines { .. }
                                 | code_workbench::FileRequest::CloseRange { .. }
                         );
-                        let serial = self.ui.send(Action::CodeFile(request));
+                        let Some(serial) =
+                            code_workbench::submit(&self.ui, id, Action::CodeFile(request))
+                        else {
+                            continue;
+                        };
                         self.ui.state.revise(|s| {
                             if background {
                                 s.code.background.insert(serial, id);
