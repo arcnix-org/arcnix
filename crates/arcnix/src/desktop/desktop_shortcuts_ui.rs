@@ -397,12 +397,11 @@ fn shortcut_controls(ui: Ui, terms: Bond<String>, search: impl Widget) -> impl W
                 settings::select(&ui, true, "Shortcut scheme",
                     [(Scheme::Auto, "Auto"), (Scheme::Windows, "Windows"), (Scheme::MacOs, "macOS")],
                     |s| s.config.settings.shortcut_scheme, |_| true, |ui, scheme| {
+                        ui.update_preferences(|settings| settings.shortcut_scheme = scheme);
                         ui.state.revise(|s| {
-                            s.config.settings.shortcut_scheme = scheme;
                             s.server_apps.recording_shortcut = false;
                             s.server_apps.shortcut_error.clear();
                         });
-                        ui.save();
                     }),
             ),
             when(state.map(|s| s.config.settings.shortcut_scheme == Scheme::Auto), move || {
@@ -420,8 +419,7 @@ fn shortcut_controls(ui: Ui, terms: Bond<String>, search: impl Widget) -> impl W
                     .label(i18n::bind("Use Windows shortcuts on the desktop"))
                     .checked(state.map(|s| s.config.settings.capture_desktop_shortcuts))
                     .on_checked_change(move |on| {
-                        state.revise(|s| s.config.settings.capture_desktop_shortcuts = on);
-                        capture.save();
+                        capture.update_preferences(|settings| settings.capture_desktop_shortcuts = on);
                     }),
                 text().class("subtle").content(i18n::bind("When the desktop is active, Win+D shows the desktop. Press it again to restore windows. Alt+F4 closes the active window and Ctrl+F4 closes the active tab. Alt+Tab and Alt+Shift+Tab switch apps, Win+E opens Files, and Win+Up / Win+Down maximize or minimize a window. Changing an action’s shortcut also releases its Windows shortcut.")),
             ))

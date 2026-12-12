@@ -846,18 +846,18 @@ fn server_policy(ui: Ui, direction: TransferDirection) -> impl Widget {
                 }))
                 .label(i18n::bind(label))
                 .on_press(move || {
-                    let result = change.state.revise(|s| {
+                    let result = change.edit_config(|s, config| {
                         let id = s
                             .selected
-                            .clone()
+                            .as_deref()
                             .ok_or_else(|| anyhow::anyhow!("Select a server first"))?;
-                        s.config.set_transfer_rule(&id, direction, action)?;
-                        s.session_rules.remove(&direction);
-                        s.queue_rules.retain(|(_, d), _| *d != direction);
-                        Ok::<_, anyhow::Error>(())
+                        config.set_transfer_rule(id, direction, action)
                     });
                     match result {
-                        Ok(()) => change.save(),
+                        Ok(()) => change.state.revise(|s| {
+                            s.session_rules.remove(&direction);
+                            s.queue_rules.retain(|(_, d), _| *d != direction);
+                        }),
                         Err(e) => change.state.revise(|s| s.dialog_error = e.to_string()),
                     }
                 })
