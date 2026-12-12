@@ -21,8 +21,14 @@ builds and mounts an Intel Mac disk image and saves it as a CI artifact for seve
 Each native runner tests the workspace, builds with Rust **1.100.0** in release
 mode, and packages the binary, READMEs and licenses. All five builds must succeed
 before the downloads and `SHA256SUMS` are attached to a GitHub Release. Tags containing
-a prerelease suffix produce a prerelease. Rerunning the release job replaces assets
-on the existing release.
+a prerelease suffix produce a prerelease.
+
+The workflow stages downloads in a draft, verifies the size and SHA-256 digest
+of every package and the checksum file, then publishes the release. A retry can
+fill missing files in a draft if all existing files match. If a draft contains
+unexpected or mismatched files, inspect it before retrying. A published release
+is immutable to the workflow. Identical retries perform no writes. Publish changed
+binaries under a new version.
 
 `tools/package_release.py` reads Cargo metadata to locate the actual workspace
 target directory. It does not change Cargo home, the build directory or TEMP.
