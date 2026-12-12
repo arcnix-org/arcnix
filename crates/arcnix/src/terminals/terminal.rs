@@ -217,7 +217,7 @@ fn quote_dropped_path(_s: &State, path: &str) -> Option<String> {
     }
     Some(arcnix_core::automation::remote_tasks::quote(path))
 }
-pub(crate) fn layout(s: &State) -> arcnix_core::desktop::server_apps::TerminalLayout {
+pub(crate) fn layout(s: &SessionMut<'_>) -> arcnix_core::desktop::server_apps::TerminalLayout {
     let groups = &s.terminal.groups;
     arcnix_core::desktop::server_apps::TerminalLayout {
         tabs: groups

@@ -1256,10 +1256,13 @@ impl Ui {
                 {
                     self.record_log(log);
                     if forget_shell {
-                        // The desktop preferences journal still needs the owning
-                        // workspace. Ordinary PTY traffic never enters this path.
                         if target == Target::Parked {
-                            self.with_parked(server, || self.remember_desktop_layout());
+                            if let Some(error) = self
+                                .state
+                                .revise(|s| s.remember_parked_layout(server, &self.store))
+                            {
+                                self.record_log(error);
+                            }
                         } else {
                             self.remember_desktop_layout();
                         }
