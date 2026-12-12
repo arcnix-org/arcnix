@@ -29,7 +29,25 @@ pub struct ConfigStore {
     path: PathBuf,
     // One writer per loaded application, shared with its worker handles.
     // A fresh handle may create a file, but must load before replacing one.
-    revision: Arc<Mutex<Option<[u8; 32]>>>,
+    revision: Arc<Mutex<Revision>>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Revision {
+    #[default]
+    Missing,
+    Loaded([u8; 32]),
+    // Only a failed load permits reviewed recovery of a malformed document.
+    Unreadable,
+}
+
+impl Revision {
+    fn of(bytes: Option<&[u8]>) -> Self {
+        match bytes {
+            None => Self::Missing,
+            Some(bytes) => Self::Loaded(Sha256::digest(bytes).into()),
+        }
+    }
 }
 
 pub struct StartupConfig {
@@ -136,13 +154,14 @@ impl ConfigStore {
     /// configuration remains untouched and is reported to the caller.
     pub fn load(&self) -> Result<AppConfig> {
         let mut revision = self.revision.lock().unwrap();
+        *revision = Revision::Unreadable;
         let bytes = self.read_document()?;
         let config = bytes
             .as_deref()
             .map(decoded)
             .transpose()?
             .unwrap_or_default();
-        *revision = bytes.map(|raw| Sha256::digest(raw).into());
+        *revision = Revision::of(bytes.as_deref());
         Ok(config)
     }
 
@@ -172,12 +191,12 @@ impl ConfigStore {
             let mut revision = self.revision.lock().unwrap();
             let _lock = self.write_lock()?;
             let Some(bytes) = self.read_document()? else {
-                *revision = None;
+                *revision = Revision::Missing;
                 return Ok((AppConfig::default(), None));
             };
             let original_error = match decoded(&bytes) {
                 Ok(config) => {
-                    *revision = Some(Sha256::digest(&bytes).into());
+                    *revision = Revision::of(Some(&bytes));
                     return Ok((config, None));
                 }
                 Err(error) => error,
@@ -235,9 +254,7 @@ impl ConfigStore {
         let bytes = encoded(config)?;
         let mut revision = self.revision.lock().unwrap();
         let _lock = self.write_lock()?;
-        let disk = self
-            .read_document()?
-            .map(|raw| <[u8; 32]>::from(Sha256::digest(raw)));
+        let disk = Revision::of(self.read_document()?.as_deref());
         ensure!(
             disk == *revision,
             "Configuration changed on disk. Reload it before saving."
@@ -250,19 +267,37 @@ impl ConfigStore {
     pub(crate) fn restore<T>(
         &self,
         config: &AppConfig,
+        reviewed: Option<&[u8]>,
         review: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let bytes = encoded(config)?;
         let mut revision = self.revision.lock().unwrap();
         let _lock = self.write_lock()?;
+        // A second application can change trust *before* the preview. The
+        // preview's byte check only covers changes made after that point.
+        let allowed = match (&*revision, reviewed) {
+            (Revision::Unreadable, Some(raw)) => {
+                config.trusted_hosts.is_empty() && decoded(raw).is_err()
+            }
+            (Revision::Loaded(_), Some(raw)) => {
+                Revision::of(reviewed) == *revision
+                    && decoded(raw)?.trusted_hosts == config.trusted_hosts
+            }
+            (Revision::Missing, None) => config.trusted_hosts.is_empty(),
+            _ => false,
+        };
+        ensure!(
+            allowed,
+            "Configuration or host trust changed. Reload before restoring."
+        );
         let previous = review()?;
         self.replace(&bytes, &mut revision)?;
         Ok(previous)
     }
 
-    fn replace(&self, bytes: &[u8], revision: &mut Option<[u8; 32]>) -> Result<()> {
+    fn replace(&self, bytes: &[u8], revision: &mut Revision) -> Result<()> {
         replace_document(&self.path, bytes)?;
-        *revision = Some(
+        *revision = Revision::Loaded(
             Sha256::new()
                 .chain_update(bytes)
                 .chain_update(b"\n")

@@ -235,7 +235,7 @@ impl RestorePlan {
             "Configuration backup changed; read and review it again"
         );
         config_bytes(&self.candidate)?;
-        let previous = store.restore(&self.candidate, || {
+        let previous = store.restore(&self.candidate, self.current.bytes.as_deref(), || {
             self.current.check()?;
             let previous = if let Some(bytes) = &self.current.bytes {
                 let parent = fs::canonicalize(
@@ -429,6 +429,69 @@ mod tests {
         assert_eq!(store.load().unwrap(), expected);
         assert_eq!(result.config, expected);
     }
+    #[test]
+    fn restore_rejects_trust_revoked_by_a_second_instance_before_preview() {
+        let root = Root::new();
+        let current = sample(&root);
+        let backup = prepare_export(&current, &root.0, "backup.json").unwrap();
+        backup.write().unwrap();
+        let source = read(&backup.destination).unwrap();
+        let first = ConfigStore::at(root.path("config.json"));
+        first.save(&current).unwrap();
+        let second = ConfigStore::at(root.path("config.json"));
+        let mut revoked = second.load().unwrap();
+        revoked.trusted_hosts.clear();
+        second.save(&revoked).unwrap();
+        let disk = fs::read(first.path()).unwrap();
+
+        let plan = prepare_restore(&source, &current, first.path()).unwrap();
+        assert!(plan.apply(&current, &first).is_err());
+        assert_eq!(fs::read(first.path()).unwrap(), disk);
+        // A worker handle refreshing the shared revision cannot authorize
+        // the stale candidate's trust list either.
+        let refreshed = first.clone().load().unwrap();
+        assert!(plan.apply(&current, &first).is_err());
+        let fresh = prepare_restore(&source, &refreshed, first.path()).unwrap();
+        let restored = fresh.apply(&refreshed, &first).unwrap();
+        assert!(restored.config.trusted_hosts.is_empty());
+        assert!(second.load().unwrap().trusted_hosts.is_empty());
+    }
+
+    #[test]
+    fn restore_rejects_a_changed_revision_even_when_trust_is_identical() {
+        let root = Root::new();
+        let current = sample(&root);
+        let backup = prepare_export(&current, &root.0, "backup.json").unwrap();
+        backup.write().unwrap();
+        let source = read(&backup.destination).unwrap();
+        let first = ConfigStore::at(root.path("config.json"));
+        first.save(&current).unwrap();
+        let second = ConfigStore::at(root.path("config.json"));
+        let mut changed = second.load().unwrap();
+        changed.settings.debug_mode = !changed.settings.debug_mode;
+        second.save(&changed).unwrap();
+        let plan = prepare_restore(&source, &current, first.path()).unwrap();
+        assert!(plan.apply(&current, &first).is_err());
+        assert_eq!(second.load().unwrap(), changed);
+    }
+
+    #[test]
+    fn recovery_cannot_replace_a_file_repaired_before_preview() {
+        let root = Root::new();
+        let repaired = sample(&root);
+        let backup = prepare_export(&repaired, &root.0, "backup.json").unwrap();
+        backup.write().unwrap();
+        let source = read(&backup.destination).unwrap();
+        let store = ConfigStore::at(root.path("config.json"));
+        fs::write(store.path(), b"broken").unwrap();
+        let startup = store.load_for_startup();
+        assert!(!startup.writable);
+        fs::copy(&source.path, store.path()).unwrap();
+        let plan = prepare_restore(&source, &startup.config, store.path()).unwrap();
+        assert!(plan.apply(&startup.config, &store).is_err());
+        assert_eq!(store.load().unwrap(), repaired);
+    }
+
     #[test]
     fn malformed_active_files_can_be_recovered_with_an_exact_preimage_and_missing_files_need_no_preimage()
      {
