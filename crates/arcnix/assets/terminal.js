@@ -53,7 +53,9 @@
         if(pending.epoch!==state.epoch||pending.session!==state.id)return;
         const input=document.querySelector(".terminal-input-bridge");
         if(!input)return;
-        input.value=JSON.stringify(pending);
+        // An input retry must not block output acknowledgements behind it.
+        const consumed=engine?.epoch===pending.epoch && engine.id===pending.session ? engine.ackPacket : undefined;
+        input.value=JSON.stringify({...pending,consumed});
         input.dispatchEvent(new Event("input",{bubbles:true}));
     }
     function emit(value) {

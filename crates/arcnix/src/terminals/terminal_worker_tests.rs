@@ -73,7 +73,7 @@ fn terminal_remains_responsive_during_sftp_and_rejects_old_epochs() -> anyhow::R
     let mut output = String::new();
     loop {
         match receive(&rx, 5)?.update {
-            Update::Terminal(Event::Started { id }) => assert_eq!(id, 9),
+            Update::Terminal(Event::Started { id, .. }) => assert_eq!(id, 9),
             Update::Terminal(Event::Output { id, bytes }) => {
                 output.push_str(&String::from_utf8_lossy(&bytes));
                 send(

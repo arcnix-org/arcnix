@@ -1,8 +1,8 @@
 //! Independent SSH transports keep interactive sessions responsive during SFTP
 //! and while another terminal connects.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use arcnix_core::ServerProfile;
@@ -70,6 +70,7 @@ pub enum Command {
 pub enum Event {
     Started {
         id: u64,
+        input: InputPort,
     },
     Output {
         id: u64,
@@ -106,13 +107,18 @@ struct Credentials {
 }
 
 pub(super) trait TerminalIo {
-    fn input(&mut self, bytes: Vec<u8>) -> anyhow::Result<()>;
+    /// Returns the intact packet for retry if the writer is backpressured.
+    fn try_input(&mut self, bytes: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>>;
     fn resize(&mut self, columns: u32, rows: u32) -> anyhow::Result<()>;
     fn poll(&mut self, budget: usize) -> anyhow::Result<arcnix_core::terminal::Output>;
 }
 impl TerminalIo for Pty {
-    fn input(&mut self, bytes: Vec<u8>) -> anyhow::Result<()> {
-        Pty::input(self, bytes)
+    fn try_input(&mut self, bytes: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
+        if bytes.len() > self.input_capacity() {
+            return Ok(Some(bytes));
+        }
+        Pty::input(self, bytes)?;
+        Ok(None)
     }
     fn resize(&mut self, columns: u32, rows: u32) -> anyhow::Result<()> {
         Pty::resize(self, columns, rows)
@@ -121,14 +127,93 @@ impl TerminalIo for Pty {
         Pty::poll(self, budget)
     }
 }
-struct SessionControl {
-    tx: mpsc::SyncSender<Action>,
+const INPUT_WINDOW: usize = 1024 * 1024;
+const PACKET: usize = 16_384;
+
+#[derive(Default)]
+struct Pending {
+    input: VecDeque<u8>,
+    resize: Option<(u32, u32)>,
+    consumed: usize,
+}
+
+/// A full wake channel already guarantees a poll. Only input needs a FIFO.
+#[derive(Clone)]
+pub struct InputPort {
+    pending: Arc<Mutex<Pending>>,
+    wake: mpsc::SyncSender<()>,
     stop: Arc<AtomicBool>,
+}
+impl InputPort {
+    fn new(stop: Arc<AtomicBool>) -> (Self, mpsc::Receiver<()>) {
+        let (wake, rx) = mpsc::sync_channel(1);
+        (
+            Self {
+                pending: Arc::default(),
+                wake,
+                stop,
+            },
+            rx,
+        )
+    }
+    pub(super) fn write(&self, bytes: &[u8]) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if self.stop.load(Ordering::Acquire) || bytes.len() > INPUT_WINDOW - pending.input.len() {
+            return false;
+        }
+        pending.input.extend(bytes);
+        self.notify();
+        true
+    }
+    fn resize(&self, columns: u32, rows: u32) {
+        self.pending.lock().unwrap().resize = Some((columns, rows));
+        self.notify();
+    }
+    fn consumed(&self, bytes: usize) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.consumed = pending.consumed.saturating_add(bytes).min(OUTPUT_WINDOW);
+        self.notify();
+    }
+    fn notify(&self) {
+        let _ = self.wake.try_send(());
+    }
+
+    fn flush(
+        &self,
+        terminal: &mut dyn TerminalIo,
+        retry: &mut Option<Vec<u8>>,
+        unconsumed: &mut usize,
+    ) -> anyhow::Result<()> {
+        let (resize, packet) = {
+            let mut pending = self.pending.lock().unwrap();
+            *unconsumed = unconsumed.saturating_sub(std::mem::take(&mut pending.consumed));
+            let packet = retry.take().or_else(|| {
+                let len = pending.input.len().min(PACKET);
+                (len > 0).then(|| pending.input.drain(..len).collect())
+            });
+            (pending.resize.take(), packet)
+        };
+        if let Some((columns, rows)) = resize {
+            terminal.resize(columns, rows)?;
+        }
+        if let Some(bytes) = packet {
+            *retry = terminal.try_input(bytes)?;
+            if retry.is_none() && !self.pending.lock().unwrap().input.is_empty() {
+                self.notify();
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SessionControl {
+    input: InputPort,
     alive: Arc<AtomicBool>,
 }
-impl SessionControl {
-    fn close(self) {
-        self.stop.store(true, Ordering::Release);
+impl Drop for SessionControl {
+    fn drop(&mut self) {
+        self.input.stop.store(true, Ordering::Release);
+        self.input.notify();
     }
 }
 struct Alive(Arc<AtomicBool>);
@@ -178,12 +263,11 @@ fn spawn_session(
         shell,
         serial,
     } = request;
-    let (tx, rx) = mpsc::sync_channel(64);
     let stop = Arc::new(AtomicBool::new(false));
+    let (input, rx) = InputPort::new(stop.clone());
     let alive = Arc::new(AtomicBool::new(true));
     let control = SessionControl {
-        tx,
-        stop: stop.clone(),
+        input: input.clone(),
         alive: alive.clone(),
     };
     std::thread::spawn(move || {
@@ -275,7 +359,15 @@ fn spawn_session(
                 return;
             }
         };
-        if !publish(&events, credentials.epoch, serial, Event::Started { id }) {
+        if !publish(
+            &events,
+            credentials.epoch,
+            serial,
+            Event::Started {
+                id,
+                input: input.clone(),
+            },
+        ) {
             return;
         }
         if let Some(notice) = notice
@@ -293,33 +385,14 @@ fn spawn_session(
             return;
         }
         let mut unconsumed = 0usize;
+        let mut retry = None;
         while current(&credentials, &generation, &stop) {
             let result: anyhow::Result<()> = (|| {
-                match rx.recv_timeout(Duration::from_millis(12)) {
-                    Ok(Action::Input { id: target, bytes }) if target == id => {
-                        terminal.input(bytes)?
-                    }
-                    Ok(Action::Resize {
-                        id: target,
-                        columns,
-                        rows,
-                    }) if target == id => terminal.resize(columns, rows)?,
-                    Ok(Action::Consumed { id: target, bytes }) if target == id => {
-                        unconsumed = unconsumed.saturating_sub(bytes)
-                    }
-                    Ok(Action::Close { id: target }) if target == id => {
-                        stop.store(true, Ordering::Release);
-                        return Ok(());
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        stop.store(true, Ordering::Release);
-                        return Ok(());
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) | Ok(_) => {}
-                }
+                let _ = rx.recv_timeout(Duration::from_millis(12));
                 if !current(&credentials, &generation, &stop) {
                     return Ok(());
                 }
+                input.flush(terminal.as_mut(), &mut retry, &mut unconsumed)?;
                 let output = terminal.poll(OUTPUT_WINDOW.saturating_sub(unconsumed).min(16_384))?;
                 if !output.bytes.is_empty() {
                     unconsumed += output.bytes.len();
@@ -369,9 +442,7 @@ fn spawn_session(
     control
 }
 fn close_all(sessions: &mut HashMap<u64, SessionControl>) {
-    for (_, session) in sessions.drain() {
-        session.close();
-    }
+    sessions.clear();
 }
 pub fn start(
     events: async_channel::Sender<Response>,
@@ -451,9 +522,7 @@ pub fn start(
                                     .ok_or_else(|| {
                                         anyhow::anyhow!("Reconnect SSH before opening a terminal")
                                     })?;
-                                if let Some(previous) = sessions.remove(&id) {
-                                    previous.close();
-                                }
+                                sessions.remove(&id);
                                 anyhow::ensure!(
                                     sessions.len() < SESSION_LIMIT,
                                     "At most {SESSION_LIMIT} terminal sessions can be open"
@@ -490,8 +559,7 @@ pub fn start(
                             }
                         }
                         Action::Close { id } => {
-                            if let Some(session) = sessions.remove(&id) {
-                                session.close();
+                            if sessions.remove(&id).is_some() {
                                 publish(&events, epoch, serial, Event::Exited { id, code: None });
                             }
                         }
@@ -499,27 +567,33 @@ pub fn start(
                             close_all(&mut sessions);
                             credentials = None;
                         }
-                        Action::Input { id, .. }
-                        | Action::Resize { id, .. }
-                        | Action::Consumed { id, .. } => {
+                        Action::Resize { id, columns, rows } => {
                             if let Some(session) = sessions.get(&id) {
-                                if session.stop.load(Ordering::Acquire) {
-                                    continue;
-                                }
-                                if let Err(mpsc::TrySendError::Full(_)) =
-                                    session.tx.try_send(action)
-                                {
-                                    session.stop.store(true, Ordering::Release);
-                                    publish(
-                                        &events,
-                                        epoch,
-                                        serial,
-                                        Event::Failed {
-                                            id,
-                                            message: "Terminal command queue is full".into(),
-                                        },
-                                    );
-                                }
+                                session.input.resize(columns, rows);
+                            }
+                        }
+                        Action::Consumed { id, bytes } => {
+                            if let Some(session) = sessions.get(&id) {
+                                session.input.consumed(bytes);
+                            }
+                        }
+                        Action::Input { id, bytes } => {
+                            // The Code terminal has no retransmission token. If it exceeds
+                            // the hard byte budget, never run a truncated input stream.
+                            if let Some(session) = sessions.get(&id)
+                                && !session.input.stop.load(Ordering::Acquire)
+                                && !session.input.write(&bytes)
+                            {
+                                session.input.stop.store(true, Ordering::Release);
+                                publish(
+                                    &events,
+                                    epoch,
+                                    serial,
+                                    Event::Failed {
+                                        id,
+                                        message: "Terminal input queue is full".into(),
+                                    },
+                                );
                             }
                         }
                     }
@@ -531,4 +605,93 @@ pub fn start(
         close_all(&mut sessions);
     });
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct FakePty {
+        blocked: bool,
+        received: Vec<u8>,
+        sizes: Vec<(u32, u32)>,
+    }
+    impl TerminalIo for FakePty {
+        fn try_input(&mut self, bytes: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
+            assert!(bytes.len() <= PACKET);
+            if self.blocked {
+                return Ok(Some(bytes));
+            }
+            self.received.extend(bytes);
+            Ok(None)
+        }
+        fn resize(&mut self, columns: u32, rows: u32) -> anyhow::Result<()> {
+            self.sizes.push((columns, rows));
+            Ok(())
+        }
+        fn poll(&mut self, _: usize) -> anyhow::Result<arcnix_core::terminal::Output> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_blocked_writer_preserves_input_order_and_drains_control_updates() -> anyhow::Result<()> {
+        let (port, wake) = InputPort::new(Arc::default());
+        let mut pty = FakePty {
+            blocked: true,
+            ..Default::default()
+        };
+        let mut retry = None;
+        let mut unconsumed = OUTPUT_WINDOW;
+        let text = "中文🙂".repeat(PACKET);
+        for bytes in text.as_bytes().chunks(257) {
+            assert!(port.write(bytes));
+            port.resize(80, 24);
+        }
+        port.resize(132, 40);
+        assert!(wake.try_recv().is_ok() && wake.try_recv().is_err());
+        port.flush(&mut pty, &mut retry, &mut unconsumed)?;
+        assert!(retry.is_some());
+        for n in 1..=256 {
+            port.resize(n, 36);
+            port.consumed(5);
+        }
+        port.flush(&mut pty, &mut retry, &mut unconsumed)?;
+        assert_eq!(unconsumed, OUTPUT_WINDOW - 256 * 5);
+        assert_eq!(pty.sizes, [(132, 40), (256, 36)]);
+        assert!(pty.received.is_empty());
+        assert!(port.write(b"end"));
+        pty.blocked = false;
+        for _ in 0..=text.len() / PACKET {
+            port.flush(&mut pty, &mut retry, &mut unconsumed)?;
+        }
+        assert_eq!(pty.received, format!("{text}end").as_bytes());
+        assert_eq!(unconsumed, OUTPUT_WINDOW - 256 * 5);
+        Ok(())
+    }
+
+    #[test]
+    fn full_input_rejects_whole_packets_and_close_bypasses_the_queue() -> anyhow::Result<()> {
+        let (input, _wake) = InputPort::new(Arc::default());
+        let session = SessionControl {
+            input: input.clone(),
+            alive: Arc::default(),
+        };
+        let mut pty = FakePty::default();
+        assert!(input.write(&vec![1; INPUT_WINDOW - 1]));
+        assert!(!input.write(&[2, 3]));
+        let mut retry = None;
+        let mut unconsumed = 0;
+        input.flush(&mut pty, &mut retry, &mut unconsumed)?;
+        assert!(input.write(&[2, 3]));
+        let pending = input.pending.lock().unwrap();
+        assert_eq!(pending.input.len(), INPUT_WINDOW - PACKET + 1);
+        assert!(pending.input.iter().rev().take(3).copied().eq([3, 2, 1]));
+        drop(pending);
+        drop(session);
+        assert!(input.stop.load(Ordering::Acquire));
+        assert!(!input.write(b"late"));
+        Ok(())
+    }
 }

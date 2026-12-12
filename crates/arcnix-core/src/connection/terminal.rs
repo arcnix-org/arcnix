@@ -177,9 +177,13 @@ impl Pty {
             resize: None,
         })
     }
+    /// Space for a single input packet before the next nonblocking poll.
+    pub fn input_capacity(&self) -> usize {
+        (INPUT_LIMIT - self.pending_bytes).min(16_384)
+    }
     pub fn input(&mut self, bytes: Vec<u8>) -> Result<()> {
         ensure!(
-            bytes.len() <= 16_384 && self.pending_bytes.saturating_add(bytes.len()) <= INPUT_LIMIT,
+            bytes.len() <= self.input_capacity(),
             "Terminal input queue is full"
         );
         if !bytes.is_empty() {
