@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "artifacts/python"))
 import editor_metrics as metrics
 
 
@@ -28,8 +29,8 @@ class EditorMetricsTests(unittest.TestCase):
         def read():
             if during_open.is_set():
                 sampled.set()
-                return 600, 1000
-            return 100, 1000
+                return 600, 1000, 100, 700, 2, 0
+            return 100, 1000, 800, 900, 3, 0
 
         def launch():
             during_open.set()
@@ -44,15 +45,19 @@ class EditorMetricsTests(unittest.TestCase):
         self.assertEqual(result["baseline_bytes"], 100)
         self.assertEqual(result["sampled_peak_bytes"], 600)
         self.assertEqual(result["process_peak_bytes"], 1000)
+        self.assertEqual(result["webview_peak_bytes"], 800)
+        self.assertEqual(result["tree_peak_bytes"], 900)
+        self.assertEqual(result["webview_count"], 3)
         self.assertGreaterEqual(result["samples"], 3)
 
     def test_failed_open_propagates_without_a_partial_measurement(self):
         with self.assertRaisesRegex(RuntimeError, "missing editor"):
-            metrics.measure(lambda: (10, 100), Mock(side_effect=RuntimeError("missing editor")))
+            metrics.measure(lambda: (10, 100, 0, 10, 0, 0), Mock(side_effect=RuntimeError("missing editor")))
 
     def test_reports_independent_medians_and_actual_package_bytes(self):
         def phase(ms):
-            return dict(ready_ms=ms, baseline_bytes=50, sampled_peak_bytes=100, process_peak_bytes=110)
+            return dict(ready_ms=ms, baseline_bytes=50, sampled_peak_bytes=100, process_peak_bytes=110,
+                        webview_peak_bytes=800, tree_peak_bytes=900)
 
         runs = [dict(first=phase(first), reopen=phase(reopen)) for first, reopen in
                 [(70, 20), (140, 10), (40, 25)]]
@@ -79,9 +84,48 @@ class EditorMetricsTests(unittest.TestCase):
             self.assertEqual(report["package"]["bytes"], len(b"final package"))
             self.assertEqual(report["package"]["sha256"], hashlib.sha256(b"final package").hexdigest())
 
+    def test_comparison_alternates_builds_and_keeps_samples_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "first.exe", root / "second.exe"
+            first.write_bytes(b"a")
+            second.write_bytes(b"bb")
+            output = root / "results.json"
+            argv = ["editor_metrics.py", "--binary", str(first), "--compare-binary", str(second),
+                    "--runs", "2", "--output", str(output)]
+            with (patch.object(sys, "platform", "win32"), patch.object(sys, "argv", argv),
+                  patch.dict(sys.modules, desktop_fixture=Mock(ROOT=root)),
+                  patch.object(metrics.platform, "platform", return_value="offline"),
+                  patch.object(metrics, "medians", return_value={}),
+                  patch.object(metrics, "run", side_effect=[1, 2, 3, 4]) as run, patch("builtins.print")):
+                metrics.main()
+            self.assertEqual([call.args[1] for call in run.call_args_list], [first, second] * 2)
+            self.assertEqual(len({call.args[0] for call in run.call_args_list}), 4)
+            report = json.loads(output.read_bytes())
+            self.assertEqual(report["runs"], [1, 3])
+            self.assertEqual(report["comparison"]["runs"], [2, 4])
+
+    def test_only_owned_webviews_contribute_and_missing_children_are_reported(self):
+        api = Mock(NoSuchProcess=ProcessLookupError, AccessDenied=PermissionError)
+        host = api.Process.return_value
+        host.memory_info.return_value = Mock(rss=10, peak_wset=50)
+        def child(name, size):
+            proc = Mock()
+            proc.name.return_value = name
+            proc.memory_info.return_value = Mock(rss=size)
+            return proc
+        gone, denied = Mock(), Mock()
+        gone.name.side_effect = ProcessLookupError
+        denied.memory_info.side_effect = PermissionError
+        denied.name.return_value = "msedgewebview2.exe"
+        host.children.return_value = [child("msedgewebview2.EXE", 100), child("other.exe", 7), gone, denied]
+        with patch.dict(sys.modules, psutil=api):
+            self.assertEqual(metrics.working_set(123)(), (10, 50, 100, 117, 1, 1))
+        host.children.assert_called_once_with(recursive=True)
+
     @unittest.skipUnless(sys.platform == "win32", "Windows host counters")
     def test_native_counter_for_this_process(self):
-        with metrics.working_set(os.getpid()) as read:
-            current, peak = read()
+        current, peak, _, tree, _, _ = metrics.working_set(os.getpid())()
+        self.assertGreaterEqual(tree, current)
         self.assertGreater(current, 0)
         self.assertGreaterEqual(peak, current)

@@ -400,6 +400,7 @@ The comprehensive script has been adapted to the current navigation: when nothin
 Use an interactive Windows desktop and the Playwright and Paramiko dependencies above. Run the same command on each build with matching packaging settings, hardware and WebView2 version.
 
 ```powershell
+python -m pip install --target artifacts/python psutil==7.2.2
 python tools/editor_metrics.py --binary .\dist\arcnix.exe --package .\dist\setup.exe --runs 3
 ```
 
@@ -407,7 +408,7 @@ Supply your own executable and installer paths. Omitting `--binary` selects the 
 
 Each run uses a fresh host, WebView2 profile and loopback SFTP server. Timing covers a remote Python file double-click through the first visible inserted marker in Monaco. The edit is discarded, then the same file is reopened in the same host. OS caches remain intact. Per-run measurements and medians are reported under `artifacts/editor-metrics`, or choose a new JSON file via `--output`.
 
-Only the Arcnix host PID is measured. WebView2 subprocesses are excluded. `sampled_peak_bytes` uses the current working set every 10 ms around each open and can miss short spikes. `process_peak_bytes` is the cumulative [Windows peak working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters) at the end of that phase, including earlier activity.
+The host fields retain their original meaning. Each sample sums the current working sets of WebView2 descendants and of the whole host tree separately. The reported peaks are the maxima of those sums. Shared pages may count more than once. Missing WebView2 processes or access errors invalidate the run. Add `--compare-binary` and `--compare-package` to run A then B in each round. `sampled_peak_bytes` uses the host working set with a 10 ms pause between samples during each open and can miss short spikes. `process_peak_bytes` is the cumulative [Windows peak working set](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters) at the end of that phase, including earlier activity.
 
 ## File tasks and properties
 
