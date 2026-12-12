@@ -4,7 +4,7 @@ use std::result::Result;
 use arcnix_core::file_capabilities::{
     DirectoryReader, DocumentReader, EntryKind, FileEntryCreator, TextPage, TextPageReader,
 };
-use arcnix_core::remote::RemoteSession;
+use arcnix_core::remote::RemoteEditor;
 use arcnix_core::text_files::{Document, TextSnapshot, Version};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -119,9 +119,8 @@ fn page_snapshot(
 }
 
 /// File capabilities shared by local and remote editor requests.
-pub(crate) trait EditorFiles:
-    DirectoryReader + FileEntryCreator + DocumentReader + TextPageReader
-{
+pub(crate) trait EditorFiles: TextPageReader {
+    fn storage(&self) -> &(impl DirectoryReader + FileEntryCreator + DocumentReader);
     fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::permissions::Metadata>;
     fn image(
         &self,
@@ -129,20 +128,28 @@ pub(crate) trait EditorFiles:
     ) -> anyhow::Result<arcnix_core::desktop_customization::WallpaperImage>;
 }
 
-impl EditorFiles for RemoteSession {
+impl EditorFiles for RemoteEditor<'_> {
+    fn storage(&self) -> &(impl DirectoryReader + FileEntryCreator + DocumentReader) {
+        self.remote()
+    }
+
     fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::permissions::Metadata> {
-        self.file_metadata(path)
+        self.remote().file_metadata(path)
     }
 
     fn image(
         &self,
         path: &str,
     ) -> anyhow::Result<arcnix_core::desktop_customization::WallpaperImage> {
-        arcnix_core::desktop_customization::read_wallpaper(self, path)
+        arcnix_core::desktop_customization::read_wallpaper(self.remote(), path)
     }
 }
 
 impl EditorFiles for arcnix_core::local_desktop::Target {
+    fn storage(&self) -> &(impl DirectoryReader + FileEntryCreator + DocumentReader) {
+        self
+    }
+
     fn stat(&self, path: &str) -> anyhow::Result<arcnix_core::permissions::Metadata> {
         self.metadata(path)
     }
@@ -165,11 +172,11 @@ impl FileRequest {
         check()?;
         match self {
             Self::Create { path } => {
-                files.create_entry(&path, EntryKind::File)?;
+                files.storage().create_entry(&path, EntryKind::File)?;
                 Ok(Value::Null)
             }
             Self::Mkdir { path } => {
-                files.create_entry(&path, EntryKind::Directory)?;
+                files.storage().create_entry(&path, EntryKind::Directory)?;
                 Ok(Value::Null)
             }
             Self::Stat { path } => {
@@ -181,7 +188,7 @@ impl FileRequest {
                 )
             }
             Self::List { path } => {
-                let listing = files.list_entries(&path)?;
+                let listing = files.storage().list_entries(&path)?;
                 let entries = listing
                     .entries
                     .into_iter()
@@ -205,7 +212,7 @@ impl FileRequest {
                 )))
             }
             Self::SearchDirectory { path, max_bytes } => {
-                let listing = files.list_entries(&path)?;
+                let listing = files.storage().list_entries(&path)?;
                 anyhow::ensure!(listing.path == path, "Search directory changed");
                 let entries = listing
                     .entries
@@ -231,7 +238,7 @@ impl FileRequest {
                 Ok(json!({"entries": entries, "skipped": listing.skipped_unsupported}))
             }
             Self::Read { path } => {
-                let d = files.read_document(&path, &check)?;
+                let d = files.storage().read_document(&path, &check)?;
                 Ok(json!({"content":d.content,"version":d.version,"bom":d.bom,"crlf":d.crlf}))
             }
             Self::ReadRange {

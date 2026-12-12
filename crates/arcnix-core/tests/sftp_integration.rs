@@ -11,7 +11,9 @@ use arcnix_core::file_capabilities::{
     DocumentDestinationWriter, DocumentReader, DocumentWriter, FileDeleter, FileRenamer,
     FileTransfers, FileTreeOperator, SeekableFileReader, TextPage, TextPageReader,
 };
-use arcnix_core::remote::{FileAction, PendingConnection, RemoteSession, TransferCancelled};
+use arcnix_core::remote::{
+    EditorSession, FileAction, PendingConnection, RemoteSession, TransferCancelled,
+};
 use arcnix_core::{AuthMethod, ServerProfile, new_id};
 use sha2::{Digest, Sha256};
 
@@ -539,7 +541,7 @@ fn roundtrip_unicode_listing_rename_and_no_overwrite() -> Result<()> {
 fn file_capabilities_seek_page_and_cancel_without_replacing_the_destination() -> Result<()> {
     use arcnix_core::text_files::{PAGE_BYTES, TextSnapshot};
 
-    let mut session = connect()?;
+    let session = connect()?;
     let path = format!("/pages-{}.txt", new_id());
     let mut bytes = vec![b'a'; PAGE_BYTES as usize - 1];
     bytes.extend_from_slice("\r\n下一行\r\n".as_bytes());
@@ -561,23 +563,58 @@ fn file_capabilities_seek_page_and_cancel_without_replacing_the_destination() ->
     assert_eq!(suffix, "下一行\r\n");
     drop(file);
 
-    let (initial, stamp) = session.sample_page_tail(page, None)?;
+    let mut editor = EditorSession::default();
+    let mut pages = editor.bind(&session);
+    let (initial, stamp) = pages.sample_page_tail(page, None)?;
     assert_eq!(initial, snapshot);
     assert_eq!(
-        session.sample_page_tail(page, Some(stamp))?,
+        pages.sample_page_tail(page, Some(stamp))?,
         (snapshot, stamp)
     );
-    let first = session.read_page(page, 0, Some(1), &|| Ok(()))?;
-    // Editor teardown releases the cached cursor without closing SSH.
-    session.close_editor();
-    session.keepalive()?;
-    let second = session.read_page(page, first.next, Some(1), &|| Ok(()))?;
+    let first = pages.read_page(page, 0, Some(1), &|| Ok(()))?;
+    // Only the open descriptor can serve a renamed path. Closing a different
+    // pane or cursor must leave the active search intact.
+    let moved = format!("{path}.moved");
+    session.rename(&path, &moved)?;
+    pages.close_reviewed_page(Some(2));
+    pages.close_page_cursor(Some(2));
+    let second = pages.read_page(page, first.next, Some(1), &|| Ok(()))?;
     assert_eq!(second.text, "\n下一行\n");
     assert_eq!(second.next, snapshot.size);
-    session.close_page_cursor(Some(1));
+    session.rename(&moved, &path)?;
+    for close_workbench in [false, true] {
+        let mut pages = editor.bind(&session);
+        pages.read_page(page, 0, Some(1), &|| Ok(()))?;
+        session.rename(&path, &moved)?;
+        if close_workbench {
+            pages.close_editor();
+        } else {
+            pages.close_page_cursor(Some(1));
+        }
+        session.keepalive()?;
+        assert!(
+            pages
+                .read_page(page, first.next, Some(1), &|| Ok(()))
+                .is_err()
+        );
+        session.rename(&moved, &path)?;
+    }
+    editor
+        .bind(&session)
+        .read_page(page, 0, Some(1), &|| Ok(()))?;
+    session.rename(&path, &moved)?;
+    let reconnected = connect()?;
+    assert!(
+        editor
+            .bind(&reconnected)
+            .read_page(page, first.next, Some(1), &|| Ok(()))
+            .is_err()
+    );
+    session.rename(&moved, &path)?;
 
     assert!(
-        session
+        editor
+            .bind(&session)
             .read_page(page, 0, Some(1), &|| anyhow::bail!("Canceled"))
             .is_err()
     );

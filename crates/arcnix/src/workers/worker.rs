@@ -16,7 +16,7 @@ use arcnix_core::observability::host_capabilities::{
 use arcnix_core::observability::metrics::{ResourceReader, ResourceReading};
 use arcnix_core::observability::system_logs::{LogCapabilities, LogQuery, LogSnapshot};
 use arcnix_core::packages::{self, SystemEnvironment};
-use arcnix_core::remote::{PendingConnection, RemoteSession};
+use arcnix_core::remote::{EditorSession, PendingConnection, RemoteSession};
 use arcnix_core::software_capabilities::PackageInventoryReader;
 use arcnix_core::{local, *};
 
@@ -798,7 +798,13 @@ pub(crate) fn start_with_limiter(
             crate::transfer_worker::Pool::with_limiter(events.clone(), generation.clone(), limiter);
         let mut local_desktop: Option<super::local_desktop_worker::Session> = None;
         let mut pending: Option<PendingConnection> = None;
-        let mut session: Option<RemoteSession> = None;
+        // Drop editor channels before the transport on every disconnect,
+        // replacement and worker shutdown.
+        struct Connected {
+            editor: EditorSession,
+            remote: RemoteSession,
+        }
+        let mut session: Option<Connected> = None;
         let mut saved_login: Option<(crate::ssh_credentials::Key, zeroize::Zeroizing<String>)> =
             None;
         let mut active_epoch = 0;
@@ -894,7 +900,10 @@ pub(crate) fn start_with_limiter(
                 };
                 let remote = || {
                     check()?;
-                    let ssh = session.as_ref().context("SSH is disconnected.")?;
+                    let ssh = session
+                        .as_ref()
+                        .map(|s| &s.remote)
+                        .context("SSH is disconnected.")?;
                     let profile = active_profile.as_ref().context("Missing server profile.")?;
                     let (fingerprint, _) =
                         session_access.as_ref().context("Missing SSH identity.")?;
@@ -1193,6 +1202,7 @@ pub(crate) fn start_with_limiter(
             if let Action::ReadHtml(path) = action {
                 let result = session
                     .as_ref()
+                    .map(|s| &s.remote)
                     .filter(|_| epoch == active_epoch)
                     .ok_or_else(|| anyhow::anyhow!("Connect a server first"))
                     .and_then(|remote| {
@@ -1211,7 +1221,7 @@ pub(crate) fn start_with_limiter(
             }
             #[cfg(any(windows, target_os = "linux"))]
             if let Action::RepairBrowserForwarding { sudo } = action {
-                let result = match session.as_ref().filter(|_| {
+                let result = match session.as_ref().map(|s| &s.remote).filter(|_| {
                     epoch == active_epoch && epoch == generation.load(Ordering::Acquire)
                 }) {
                     Some(remote) => arcnix_core::browser_proxy::repair_forwarding(remote, &sudo)
@@ -1480,6 +1490,7 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
                     match action {
                         AppAction::Firewall { sudo, cancel, .. } => {
@@ -1516,6 +1527,7 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
                     crate::operations_worker::handle(remote, action, |e| {
                         send(Update::Operations(e))
@@ -1547,6 +1559,7 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
                     match action {
                         Action::PortsRead {
@@ -1612,6 +1625,7 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("请先连接服务器"))?;
                     send(match action {
                         Action::MetricsSample(gpu) => {
@@ -1656,6 +1670,7 @@ pub(crate) fn start_with_limiter(
                     );
                     let remote = session
                         .as_ref()
+                        .map(|s| &s.remote)
                         .ok_or_else(|| anyhow::anyhow!("Connect a server first"))?;
                     if package_environment.is_none() || detect {
                         package_environment = Some(remote.read_package_environment()?);
@@ -1827,7 +1842,12 @@ pub(crate) fn start_with_limiter(
                             }
                         };
                         match connection.authenticate(&secret, &fingerprint) {
-                            Ok(remote) => session = Some(remote),
+                            Ok(remote) => {
+                                session = Some(Connected {
+                                    editor: EditorSession::default(),
+                                    remote,
+                                })
+                            }
                             Err(error) => {
                                 if let Some(key) = saved_key
                                     && crate::ssh_credentials::rejected(&error, &profile.auth)
@@ -1874,7 +1894,7 @@ pub(crate) fn start_with_limiter(
                             });
                         }
                         send(Update::Connected(
-                            session.as_ref().is_some_and(|s| s.sftp_available()),
+                            session.as_ref().is_some_and(|s| s.remote.sftp_available()),
                             profile.endpoint(),
                         ));
                     }
@@ -1893,7 +1913,7 @@ pub(crate) fn start_with_limiter(
                         if epoch != active_epoch {
                             anyhow::bail!("连接已切换，操作已忽略");
                         }
-                        let remote = session
+                        let Connected { remote, editor } = session
                             .as_mut()
                             .ok_or_else(|| anyhow::anyhow!("请先连接服务器"))?;
                         match action {
@@ -2008,11 +2028,12 @@ pub(crate) fn start_with_limiter(
                                     snapshot,
                                     reviewed_handle: handle,
                                 };
+                                let mut pages = editor.bind(remote);
                                 let result = match &sudo {
                                     Some((retry, password)) => {
-                                        remote.attach_reviewed_page(page, retry, password)
+                                        pages.attach_reviewed_page(page, retry, password)
                                     }
-                                    None => remote.sample_page_tail(page, None),
+                                    None => pages.sample_page_tail(page, None),
                                 };
                                 publish_text_result(
                                     result,
@@ -2028,7 +2049,7 @@ pub(crate) fn start_with_limiter(
                                 )?;
                             }
                             Action::CodeFile(request) => {
-                                let result = request.execute(remote, || {
+                                let result = request.execute(&mut editor.bind(remote), || {
                                     anyhow::ensure!(
                                         generation.load(Ordering::Acquire) == epoch,
                                         "Connection changed"
