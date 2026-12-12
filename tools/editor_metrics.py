@@ -23,7 +23,7 @@ def working_set(pid):
 
     host = psutil.Process(pid)
 
-    def read():
+    def read(*, webview_pids=None):
         webview = tree = count = missed = 0
         for child in host.children(recursive=True):
             try:
@@ -38,6 +38,8 @@ def working_set(pid):
             if is_webview:
                 webview += size
                 count += 1
+                if webview_pids is not None:
+                    webview_pids.append(child.pid)
         info = host.memory_info()
         return info.rss, info.peak_wset, webview, tree + info.rss, count, missed
 
@@ -108,17 +110,77 @@ def open_file(app, row):
     return code
 
 
-def close_editor(app, code):
+def close_editor(app):
     host = app.page.locator(".app-code .desktop-window-titlebar")
     host.get_by_role("button", name="Close application", exact=True).click()
     app.page.locator(".app-code .editor-discard").get_by_role(
         "button", name="Discard changes", exact=True).click()
     host.wait_for(state="detached")
-    if not code.is_closed():
-        code.wait_for_event("close", timeout=10000)
 
 
-def run(out, binary):
+def snapshot(app, read):
+    pids = []
+    host, _, webview, tree, count, missed = read(webview_pids=pids)
+    if missed or not count:
+        raise RuntimeError("Incomplete process tree during editor lifetime snapshot")
+    pages = [page for context in app.browser.contexts for page in context.pages if not page.is_closed()]
+    return {
+        "host_bytes": host, "webview_bytes": webview, "tree_bytes": tree,
+        "webview_count": count, "webview_pids": sorted(pids),
+        "pages": len(pages),
+        "editor_pages": sum(page.url.startswith("http://arcnixcode.localhost/") for page in pages),
+    }
+
+
+def difference(after, before):
+    return {key: after[key] - before[key] for key in ("host_bytes", "webview_bytes", "tree_bytes")}
+
+
+def editor_cycles(app, probe, read, *, cycles=None, idle_ms=1000):
+    result = {}
+    history = []
+    for index in range(cycles or len(PHASES)):
+        app.workspace("Transfer files")
+        row = app.file(probe.name)
+        row.wait_for()
+        if cycles and not history:
+            app.page.wait_for_timeout(idle_ms)
+            result["initial_idle"] = snapshot(app, read)
+
+        code, opening = measure(read, lambda: open_file(app, row))
+        if index < len(PHASES):
+            result[PHASES[index]] = opening
+        if not opening["webview_count"] or opening["inaccessible_samples"]:
+            raise RuntimeError(f"Incomplete process tree measurement during open {index + 1}")
+        if cycles:
+            ready = snapshot(app, read)
+        close_editor(app)
+        if cycles:
+            closed = snapshot(app, read)
+            app.workspace("Transfer files")
+            row.wait_for()
+            app.page.wait_for_timeout(idle_ms)
+            idle = snapshot(app, read)
+            first_idle = history[0]["idle"] if history else idle
+            history.append({
+                "cycle": index + 1, "opening": opening,
+                "ready": ready, "closed": closed, "idle": idle,
+                "editor_page_closed": code.is_closed(),
+                "released": difference(ready, idle),
+                "from_initial_idle": difference(idle, result["initial_idle"]),
+                "from_first_close": difference(idle, first_idle),
+            })
+        # Never mistake the previous editor page for a newly opened one.
+        if not code.is_closed():
+            code.wait_for_event("close", timeout=10000)
+        if probe.read_bytes() != SOURCE:
+            raise RuntimeError("The input file changed during the benchmark")
+    if history:
+        result["cycles"] = history
+    return result
+
+
+def run(out, binary, **settings):
     from desktop_fixture import Desktop, Peer
 
     with Peer(out / "ssh") as peer:
@@ -129,17 +191,7 @@ def run(out, binary):
         with Desktop(out / "app", config, binary=binary) as app:
             app.connect()
             result = {"pid": app.process.pid, "webview": app.browser.version}
-            read = working_set(app.process.pid)
-            for phase in PHASES:
-                app.workspace("Transfer files")
-                row = app.file(probe.name)
-                row.wait_for()
-                code, result[phase] = measure(read, lambda: open_file(app, row))
-                close_editor(app, code)
-                if not result[phase]["webview_count"] or result[phase]["inaccessible_samples"]:
-                    raise RuntimeError(f"Incomplete process tree measurement during {phase}")
-                if probe.read_bytes() != SOURCE:
-                    raise RuntimeError("The input file changed during the benchmark")
+            result.update(editor_cycles(app, probe, working_set(app.process.pid), **settings))
             return result
 
 
@@ -171,7 +223,7 @@ def summarize(result):
         }
 
 
-def benchmark(builds, rounds, out):
+def benchmark(builds, rounds, out, **settings):
     order = []
     for index in range(rounds):
         sequence = list(builds)
@@ -180,7 +232,7 @@ def benchmark(builds, rounds, out):
         order.append("".join(sequence))
         for position, label in enumerate(sequence, 1):
             path, result = builds[label]
-            sample = run(out / f"round-{index + 1}-{label}", path)
+            sample = run(out / f"round-{index + 1}-{label}", path, **settings)
             sample.update(round=index + 1, position=position, build=label)
             result.setdefault("runs", []).append(sample)
     for _, result in builds.values():
@@ -195,12 +247,18 @@ def main():
     parser.add_argument("--compare-binary", type=Path, help="Alternate which build starts each round")
     parser.add_argument("--compare-package", type=Path, help="Package for the second build")
     parser.add_argument("--runs", type=int, default=3, help="Rounds per build (use an even number for balanced order)")
+    parser.add_argument("--cycles", type=int, help="Track this many open/close cycles in each host (minimum 2)")
+    parser.add_argument("--idle-ms", type=int, help="Idle wait before the first open and after every close (default 1000 ms)")
     parser.add_argument("--output", type=Path, help="New JSON report path (default: inside the run directory)")
     args = parser.parse_args()
     if args.compare_package and not args.compare_binary:
         parser.error("--compare-package requires --compare-binary")
     if args.runs < 1:
         parser.error("--runs must be positive")
+    if args.cycles is not None and args.cycles < 2:
+        parser.error("--cycles must be at least 2")
+    if args.idle_ms is not None and (not args.cycles or args.idle_ms < 1):
+        parser.error("--idle-ms requires --cycles and a positive wait")
     if sys.platform != "win32":
         parser.error("Interactive Windows desktop required")
 
@@ -226,7 +284,11 @@ def main():
             "package": artifact(args.compare_package) if args.compare_package else None,
         }
         builds["B"] = (other, report["comparison"])
-    report["order"] = benchmark(builds, args.runs, out)
+    settings = {}
+    if args.cycles:
+        settings = {"cycles": args.cycles, "idle_ms": args.idle_ms or 1000}
+        report["retention"] = settings
+    report["order"] = benchmark(builds, args.runs, out, **settings)
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2)

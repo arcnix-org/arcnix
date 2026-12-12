@@ -149,6 +149,77 @@ class EditorMetricsTests(unittest.TestCase):
             self.assertEqual([pair[0] for pair in order], ["A", "B", "A"])
         self.assertEqual([len(result["runs"]) for _, result in builds.values()], [3, 3])
 
+    def test_same_host_cycles_preserve_the_first_two_opens_and_signed_idle_deltas(self):
+        app, probe, code = Mock(), Mock(), Mock()
+        probe.read_bytes.return_value = metrics.SOURCE
+        code.is_closed.return_value = True
+
+        def point(size):
+            return dict(host_bytes=size, webview_bytes=size * 2, tree_bytes=size * 3)
+
+        # Initial idle followed by ready, immediately closed, and settled for each open.
+        points = [point(size) for size in [10, 40, 32, 15, 30, 26, 17, 20, 25, 23]]
+        opens = [(code, dict(webview_count=2, inaccessible_samples=0, ready_ms=ms)) for ms in (15, 10, 8)]
+        with (patch.object(metrics, "snapshot", side_effect=points),
+              patch.object(metrics, "measure", side_effect=opens),
+              patch.object(metrics, "close_editor") as close):
+            report = metrics.editor_cycles(app, probe, Mock(), cycles=3, idle_ms=123)
+        self.assertEqual(report["initial_idle"], point(10))
+        self.assertEqual(report["first"]["ready_ms"], 15)
+        self.assertEqual(report["reopen"]["ready_ms"], 10)
+        self.assertEqual([row["cycle"] for row in report["cycles"]], [1, 2, 3])
+        self.assertEqual(report["cycles"][0]["from_first_close"], point(0))
+        final = report["cycles"][-1]
+        self.assertEqual(final["closed"], point(25))
+        self.assertEqual(final["idle"], point(23))
+        self.assertEqual(final["released"], point(-3))
+        self.assertEqual(final["from_initial_idle"], point(13))
+        self.assertEqual(final["from_first_close"], point(8))
+        self.assertTrue(final["editor_page_closed"])
+        self.assertEqual(close.call_count, 3)
+        self.assertEqual(probe.read_bytes.call_count, 3)
+        self.assertEqual([call.args[0] for call in app.page.wait_for_timeout.call_args_list], [123] * 4)
+
+    def test_snapshots_count_only_live_editor_pages_and_reject_incomplete_reads(self):
+        app = Mock()
+        app.browser.contexts = [
+            Mock(pages=[Mock(url="http://arcnixcode.localhost/", is_closed=lambda: False),
+                        Mock(url="http://arcnixcode.localhost/old", is_closed=lambda: True)]),
+            Mock(pages=[Mock(url="http://arcnix.localhost/", is_closed=lambda: False)]),
+        ]
+
+        def read(webview_pids):
+            webview_pids.extend([22, 10])
+            return 12, 90, 20, 32, 2, 0
+
+        result = metrics.snapshot(app, read)
+        self.assertEqual(result["pages"], 2)
+        self.assertEqual(result["editor_pages"], 1)
+        self.assertEqual(result["webview_pids"], [10, 22])
+        self.assertEqual(result["host_bytes"], 12)
+        with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+            metrics.snapshot(app, Mock(return_value=(12, 90, 20, 32, 2, 1)))
+
+    def test_idle_page_retention_is_recorded_before_waiting_for_final_close(self):
+        app, probe, code = Mock(), Mock(), Mock()
+        probe.read_bytes.return_value = metrics.SOURCE
+        code.is_closed.side_effect = [False, False, True, True]
+        row = dict(host_bytes=1, webview_bytes=2, tree_bytes=3)
+        opened = (code, dict(webview_count=2, inaccessible_samples=0))
+        with (patch.object(metrics, "snapshot", return_value=row),
+              patch.object(metrics, "measure", return_value=opened),
+              patch.object(metrics, "close_editor")):
+            report = metrics.editor_cycles(app, probe, Mock(), cycles=2)
+        self.assertEqual([item["editor_page_closed"] for item in report["cycles"]], [False, True])
+        code.wait_for_event.assert_called_once_with("close", timeout=10000)
+
+    def test_cli_rejects_invalid_retention_settings_before_starting_the_desktop(self):
+        for args in (["--cycles", "1"], ["--idle-ms", "20"], ["--cycles", "3", "--idle-ms", "0"]):
+            with (self.subTest(args=args), patch.object(sys, "argv", ["editor_metrics.py", *args]),
+                  patch.object(sys, "stderr"), self.assertRaises(SystemExit) as error):
+                metrics.main()
+            self.assertEqual(error.exception.code, 2)
+
     def test_only_owned_webviews_contribute_and_missing_children_are_reported(self):
         api = Mock(NoSuchProcess=ProcessLookupError, AccessDenied=PermissionError)
         host = api.Process.return_value
