@@ -563,18 +563,23 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         files_ui::item_opened(ui, result);
         return;
     }
-    let kind = ui.state.with(|s| {
-        if s.server_apps.discover_pending == Some(serial) {
-            0
-        } else if s.server_apps.preferences_pending == Some(serial) {
-            1
-        } else if s.server_apps.files_locations_pending == Some(serial) {
-            4
-        } else {
-            3
-        }
-    });
-    if kind == 3 {
+    if ui
+        .state
+        .with(|s| s.server_apps.files_locations_pending == Some(serial))
+    {
+        ui.state.revise(|s| {
+            s.server_apps.files_locations_pending = None;
+            s.server_apps.files_locations = Some(match result {
+                Ok(Reply::FileLocations(locations)) => locations,
+                _ => Vec::new(),
+            });
+        });
+        return;
+    }
+    if !ui
+        .state
+        .with(|s| s.server_apps.discover_pending == Some(serial))
+    {
         if let Some(result) = terminal_agent::event(ui, serial, result)
             && let Some(result) = software::server_reply(ui, serial, result)
             && let Some(result) = compose_ui::event(ui, serial, result)
@@ -594,146 +599,128 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         }
         return;
     }
-    let mut restore = None;
-    let mut save_local_geometry = false;
-    ui.state.revise(|s| match (kind, result) {
-        (0, reply) => {
-            s.server_apps.discover_pending = None;
-            match reply {
-                Ok(Reply::Applications(apps)) => {
-                    s.server_apps.applications = apps;
-                    if !s.server_apps.applications.docker {
-                        server_desktop::remove_window(s, WorkspacePage::Docker);
-                        s.docker = Default::default();
-                    }
-                    if !s.server_apps.applications.nginx {
-                        server_desktop::remove_window(s, WorkspacePage::Nginx);
-                        s.nginx = Default::default();
-                    }
-                    if !s.server_apps.applications.redis {
-                        server_desktop::remove_window(s, WorkspacePage::Redis);
-                        s.redis = Default::default();
-                    }
-                    if !s.server_apps.applications.fail2ban {
-                        server_desktop::remove_window(s, WorkspacePage::Fail2ban);
-                        fail2ban_ui::reset(s);
-                    }
-                    if !s.server_apps.applications.caddy {
-                        server_desktop::remove_window(s, WorkspacePage::Caddy);
-                        caddy_ui::reset(s);
-                    }
-                    if !s.server_apps.applications.ufw {
-                        server_desktop::remove_window(s, WorkspacePage::Firewall);
-                        firewall_ui::reset(s);
-                    }
-                    if !s.server_apps.applications.schedule {
-                        server_desktop::remove_window(s, WorkspacePage::Schedule);
-                        schedule_ui::reset(s);
-                    }
+    ui.state.revise(|s| {
+        s.server_apps.discover_pending = None;
+        match result {
+            Ok(Reply::Applications(apps)) => {
+                s.server_apps.applications = apps;
+                if !s.server_apps.applications.docker {
+                    server_desktop::remove_window(s, WorkspacePage::Docker);
+                    s.docker = Default::default();
                 }
-                Err(error) => s.server_apps.discover_error = error,
-                _ => s.server_apps.discover_error = "Invalid application detection response".into(),
-            }
-        }
-        (1, reply) => {
-            s.server_apps.preferences_pending = None;
-            match reply {
-                Ok(Reply::Preferences(prefs)) => {
-                    let prefs_for_layout = s
-                        .server_apps
-                        .pending
-                        .as_ref()
-                        .map_or(&prefs, |pending| &pending.desired);
-                    if !s.server_apps.preferences_loaded && !s.terminal_preview() {
-                        restore = Some(prefs_for_layout.terminal.clone());
-                    }
-                    let mut windows = prefs_for_layout.windows.clone();
-                    for app in [DesktopApp::Disks, DesktopApp::Services, DesktopApp::Logs] {
-                        if let Some(window) = windows.remove(&app) {
-                            windows.entry(DesktopApp::Monitor).or_insert(window);
-                        }
-                    }
-                    if prefs_for_layout.terminal.maximized {
-                        windows
-                            .entry(DesktopApp::Terminal)
-                            .or_insert(DesktopWindow {
-                                maximized: true,
-                                ..Default::default()
-                            });
-                    }
-                    if !s.server_apps.preferences_loaded && !s.workbench.windows.is_empty() {
-                        windows.append(&mut s.workbench.windows);
-                        save_local_geometry = true;
-                    }
-                    if s.server_apps.preferences_loaded {
-                        for app in s
-                            .workbench
-                            .apps
-                            .iter()
-                            .filter_map(|page| server_desktop::app_id(*page))
-                        {
-                            if let Some(window) = s.workbench.windows.get(&app) {
-                                windows.insert(app, *window);
-                            }
-                        }
-                    }
-                    s.workbench.windows = windows;
-                    s.server_apps.preferences = prefs;
-                    s.server_apps.preferences_loaded = true;
+                if !s.server_apps.applications.nginx {
+                    server_desktop::remove_window(s, WorkspacePage::Nginx);
+                    s.nginx = Default::default();
                 }
-                Err(error) => {
-                    if error.starts_with("Invalid desktop preferences") {
-                        s.server_apps.preferences_loaded = false;
-                    }
-                    s.server_apps.preferences_error = error;
+                if !s.server_apps.applications.redis {
+                    server_desktop::remove_window(s, WorkspacePage::Redis);
+                    s.redis = Default::default();
                 }
-                _ => {
-                    s.server_apps.preferences_error = "Invalid desktop preferences response".into()
+                if !s.server_apps.applications.fail2ban {
+                    server_desktop::remove_window(s, WorkspacePage::Fail2ban);
+                    fail2ban_ui::reset(s);
+                }
+                if !s.server_apps.applications.caddy {
+                    server_desktop::remove_window(s, WorkspacePage::Caddy);
+                    caddy_ui::reset(s);
+                }
+                if !s.server_apps.applications.ufw {
+                    server_desktop::remove_window(s, WorkspacePage::Firewall);
+                    firewall_ui::reset(s);
+                }
+                if !s.server_apps.applications.schedule {
+                    server_desktop::remove_window(s, WorkspacePage::Schedule);
+                    schedule_ui::reset(s);
                 }
             }
+            Err(error) => s.server_apps.discover_error = error,
+            _ => s.server_apps.discover_error = "Invalid application detection response".into(),
         }
-        (4, reply) => {
-            s.server_apps.files_locations_pending = None;
-            s.server_apps.files_locations = Some(match reply {
-                Ok(Reply::FileLocations(locations)) => locations,
-                _ => Vec::new(),
-            });
-        }
-        _ => {}
     });
-    if let Some(layout) = restore {
-        ui.state.revise(|s| {
-            terminal::restore(s, &layout);
-        });
-    }
-    if kind == 0 {
-        ui.docker_enter();
-        ui.nginx_enter();
-        ui.redis_enter();
-        ui.fail2ban_enter();
-        ui.caddy_enter();
-        ui.firewall_enter();
-        ui.schedule_enter();
-    }
-    if kind <= 1 {
-        ui.open_pending_local_shell();
-        ui.terminal_enter();
-    }
-    if save_local_geometry {
-        ui.remember_desktop_layout();
-    }
-    if kind == 1 {
-        ui.send_desktop_sync();
+    ui.docker_enter();
+    ui.nginx_enter();
+    ui.redis_enter();
+    ui.fail2ban_enter();
+    ui.caddy_enter();
+    ui.firewall_enter();
+    ui.schedule_enter();
+    ui.open_pending_local_shell();
+    ui.terminal_enter();
+}
+
+impl SessionMut<'_> {
+    fn apply_preferences(&mut self, result: std::result::Result<Reply, String>) -> bool {
+        let mut save_local_geometry = false;
+        self.server_apps.preferences_pending = None;
+        match result {
+            Ok(Reply::Preferences(prefs)) => {
+                let prefs_for_layout = self
+                    .server_apps
+                    .pending
+                    .as_ref()
+                    .map_or(&prefs, |pending| &pending.desired);
+                if !self.server_apps.preferences_loaded
+                    && *self.local_desktop != Some(local_desktop::Target::ReadOnlyHost)
+                {
+                    terminal::restore(self.terminal, &prefs_for_layout.terminal);
+                }
+                let mut windows = prefs_for_layout.windows.clone();
+                for app in [DesktopApp::Disks, DesktopApp::Services, DesktopApp::Logs] {
+                    if let Some(window) = windows.remove(&app) {
+                        windows.entry(DesktopApp::Monitor).or_insert(window);
+                    }
+                }
+                if prefs_for_layout.terminal.maximized {
+                    windows
+                        .entry(DesktopApp::Terminal)
+                        .or_insert(DesktopWindow {
+                            maximized: true,
+                            ..Default::default()
+                        });
+                }
+                if !self.server_apps.preferences_loaded && !self.workbench.windows.is_empty() {
+                    windows.append(&mut self.workbench.windows);
+                    save_local_geometry = true;
+                }
+                if self.server_apps.preferences_loaded {
+                    for app in self
+                        .workbench
+                        .apps
+                        .iter()
+                        .filter_map(|page| server_desktop::app_id(*page))
+                    {
+                        if let Some(window) = self.workbench.windows.get(&app) {
+                            windows.insert(app, *window);
+                        }
+                    }
+                }
+                self.workbench.windows = windows;
+                self.server_apps.preferences = prefs;
+                self.server_apps.preferences_loaded = true;
+            }
+            Err(error) => {
+                if error.starts_with("Invalid desktop preferences") {
+                    self.server_apps.preferences_loaded = false;
+                }
+                self.server_apps.preferences_error = error;
+            }
+            _ => self.server_apps.preferences_error = "Invalid desktop preferences response".into(),
+        }
+        save_local_geometry
     }
 }
 
 enum FollowUp {
+    Loaded {
+        shell: Option<String>,
+        save_local_geometry: bool,
+    },
     SendActive,
     Log(String),
 }
 
 impl Ui {
-    pub(crate) fn desktop_save_reply(
+    pub(crate) fn desktop_reply(
         &self,
         target: &Target,
         server: &Option<String>,
@@ -744,6 +731,33 @@ impl Ui {
             .state
             .revise(|s| s.finish_desktop_sync(target, server, serial, result, &self.store))
         {
+            Some(FollowUp::Loaded {
+                shell,
+                save_local_geometry,
+            }) => {
+                if *target == Target::Parked {
+                    // Only an explicitly requested native shell needs the UI's
+                    // existing tab creation and PTY launch sequence.
+                    if let Some(shell) = shell {
+                        self.with_parked(server, || self.terminal_open_shell(shell));
+                    }
+                    if let Some(log) = self
+                        .state
+                        .revise(|s| s.resume_parked_sync(server, &self.store, save_local_geometry))
+                    {
+                        self.record_log(log);
+                    }
+                } else {
+                    if let Some(shell) = shell {
+                        self.terminal_open_shell(shell);
+                    }
+                    self.terminal_enter();
+                    if save_local_geometry {
+                        self.remember_desktop_layout();
+                    }
+                    self.send_desktop_sync();
+                }
+            }
             Some(FollowUp::SendActive) => self.send_desktop_sync(),
             Some(FollowUp::Log(log)) => self.record_log(log),
             None => {}
@@ -752,24 +766,44 @@ impl Ui {
 }
 
 impl State {
-    pub(crate) fn is_desktop_save(
+    pub(crate) fn is_desktop_reply(
         &self,
         target: &Target,
         server: &Option<String>,
         serial: u64,
         result: &std::result::Result<Reply, String>,
     ) -> bool {
-        // A typed duplicate belongs here even after the next write starts.
-        // Errors share the generic ServerApps envelope and require a live serial.
-        matches!(result, Ok(Reply::SavedPreferences(_)))
-            || match target {
-                Target::Active => self.server_apps.save_pending == Some(serial),
-                Target::Parked => self
-                    .parked
-                    .get(server)
-                    .is_some_and(|s| s.server_apps.save_pending == Some(serial)),
-                Target::Handled => false,
-            }
+        // Consume duplicate typed replies even after the next read/write
+        // starts. Generic errors must match a live request serial.
+        if matches!(
+            result,
+            Ok(Reply::Preferences(_) | Reply::SavedPreferences(_))
+        ) {
+            return true;
+        }
+        let desktop = match target {
+            Target::Active => Some(&self.server_apps),
+            Target::Parked => self.parked.get(server).map(|s| &s.server_apps),
+            Target::Handled => None,
+        };
+        desktop.is_some_and(|d| {
+            d.preferences_pending == Some(serial) || d.save_pending == Some(serial)
+        })
+    }
+
+    fn resume_parked_sync(
+        &mut self,
+        server: &Option<String>,
+        store: &ConfigStore,
+        save_local_geometry: bool,
+    ) -> Option<String> {
+        if save_local_geometry {
+            self.parked
+                .get_mut(server)?
+                .session_mut()
+                .stage_layout(store);
+        }
+        self.send_parked_desktop_sync(server, store)
     }
 
     fn finish_desktop_sync(
@@ -782,6 +816,13 @@ impl State {
     ) -> Option<FollowUp> {
         let visible = *target == Target::Active && settings_visible(self);
         let mut session = self.reply_session(target, server)?;
+        if session.server_apps.preferences_pending == Some(serial) {
+            let save_local_geometry = session.apply_preferences(result);
+            return Some(FollowUp::Loaded {
+                shell: session.take_pending_local_shell(),
+                save_local_geometry,
+            });
+        }
         let desktop = &mut *session.server_apps;
         if desktop.save_pending != Some(serial) {
             return None;
@@ -1056,8 +1097,121 @@ mod layout_tests {
         let Update::ServerApps(result) = response.update else {
             unreachable!()
         };
-        assert!(state.is_desktop_save(&target, key, serial, &result));
+        assert!(state.is_desktop_reply(&target, key, serial, &result));
         state.finish_desktop_sync(&target, key, serial, *result, store)
+    }
+
+    #[test]
+    fn parked_read_restores_its_pending_layout_and_saves_only_its_own_geometry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let key = Some("A".to_owned());
+        let mut state = State::new(AppConfig::default(), String::new(), "foreground".into());
+        state.selected = Some("B".into());
+        state.sync_scope = Some("scope-b".into());
+        state.worker = Some((2, worker::request_channel().0));
+        state.request_serial = 3;
+        let (tx, rx) = worker::request_channel();
+        let mut session = ServerSession::new(String::new());
+        session.selected = key.clone();
+        session.epoch = 7;
+        session.worker = Some((1, tx));
+        session.sync_scope = Some("scope-a".into());
+        session.connected = true;
+        session.server_apps.preferences_pending = Some(3);
+        let mut desired = DesktopPreferences {
+            terminal: TerminalLayout {
+                tabs: vec![TerminalTab {
+                    id: "pending-tab".into(),
+                    name: None,
+                    directory: None,
+                    shell: None,
+                }],
+                active: "pending-tab".into(),
+                maximized: true,
+            },
+            ..Default::default()
+        };
+        desired
+            .windows
+            .insert(DesktopApp::Logs, DesktopWindow::default());
+        session.server_apps.pending = Some(Pending {
+            base: Default::default(),
+            desired,
+            attempted: None,
+        });
+        let local = DesktopWindow {
+            maximized: true,
+            ..Default::default()
+        };
+        session.workbench.windows.insert(DesktopApp::Editor, local);
+        state.parked.insert(key.clone(), session);
+        let reply = || {
+            Ok(Reply::Preferences(DesktopPreferences {
+                theme: Theme::Dark,
+                ..Default::default()
+            }))
+        };
+        assert!(replay(&mut state, &key, &store, 7, 2, reply()).is_none());
+        assert_eq!(state.parked[&key].server_apps.preferences_pending, Some(3));
+        let Some(FollowUp::Loaded {
+            shell: None,
+            save_local_geometry,
+        }) = replay(&mut state, &key, &store, 7, 3, reply())
+        else {
+            panic!("expected restored desktop")
+        };
+        assert!(save_local_geometry);
+        let session = &state.parked[&key];
+        assert!(session.server_apps.preferences_loaded);
+        assert_eq!(session.server_apps.preferences.theme, Theme::Dark);
+        assert_eq!(session.terminal.session_count(), 1);
+        assert!(session.workbench.windows.contains_key(&DesktopApp::Monitor));
+        assert!(session.workbench.windows[&DesktopApp::Terminal].maximized);
+        state.resume_parked_sync(&key, &store, save_local_geometry);
+        let request = rx.try_recv().unwrap().0;
+        assert_eq!((request.epoch, request.serial), (7, 4));
+        let Action::ServerApps(AppAction::WritePreferences(sent)) = request.action else {
+            panic!("expected layout replay")
+        };
+        assert_eq!(sent.desired.terminal.active, "pending-tab");
+        assert_eq!(sent.desired.windows[&DesktopApp::Editor], local);
+        assert!(replay(&mut state, &key, &store, 7, 3, reply()).is_none());
+        assert_eq!(state.parked[&key].server_apps.save_pending, Some(4));
+        assert_eq!(state.selected.as_deref(), Some("B"));
+        assert!(state.workbench.windows.is_empty() && !state.server_apps.preferences_loaded);
+        assert_eq!(state.terminal.session_count(), 0);
+        assert!(!desktop_sync_path(&store, Some("scope-b")).unwrap().exists());
+    }
+
+    #[test]
+    fn parked_read_error_releases_only_the_requested_local_shell_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("local".to_owned());
+        let mut session = ServerSession::new(String::new());
+        session.selected = key.clone();
+        session.local_desktop = Some(local_desktop::Target::Native);
+        session.pending_local_shell = Some("chosen".into());
+        session.connected = true;
+        session.epoch = 7;
+        session.worker = Some((1, worker::request_channel().0));
+        session.server_apps.preferences_loaded = true;
+        session.server_apps.preferences_pending = Some(3);
+        state.parked.insert(key.clone(), session);
+        let error = "Invalid desktop preferences: bad data";
+        assert!(
+            matches!(replay(&mut state,&key,&store,7,3,Err(error.into())),Some(FollowUp::Loaded{shell:Some(shell),save_local_geometry:false}) if shell == "chosen")
+        );
+        let parked = &state.parked[&key];
+        assert!(!parked.server_apps.preferences_loaded);
+        assert_eq!(parked.server_apps.preferences_error, error);
+        assert!(
+            parked.pending_local_shell.is_none()
+                && parked.server_apps.preferences_pending.is_none()
+        );
+        assert!(state.server_apps.preferences_error.is_empty());
     }
 
     #[test]
@@ -1179,7 +1333,7 @@ mod layout_tests {
             active: "tab-a".into(),
             maximized: false,
         };
-        terminal::restore(&mut state, &layout);
+        terminal::restore(&mut state.terminal, &layout);
         state.server_apps.preferences.terminal = layout;
         let (a, a_rx) = worker::request_channel();
         let (b, b_rx) = worker::request_channel();

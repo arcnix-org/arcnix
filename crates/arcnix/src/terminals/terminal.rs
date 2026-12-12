@@ -236,8 +236,11 @@ pub(crate) fn layout(s: &SessionMut<'_>) -> arcnix_core::desktop::server_apps::T
         maximized: s.workbench.window(WorkspacePage::Terminal).maximized,
     }
 }
-pub(crate) fn restore(s: &mut State, layout: &arcnix_core::desktop::server_apps::TerminalLayout) {
-    if s.terminal.session_count() > 0 {
+pub(crate) fn restore(
+    terminal: &mut TerminalState,
+    layout: &arcnix_core::desktop::server_apps::TerminalLayout,
+) {
+    if terminal.session_count() > 0 {
         return;
     }
     let mut sessions = layout
@@ -266,7 +269,7 @@ pub(crate) fn restore(s: &mut State, layout: &arcnix_core::desktop::server_apps:
     }
     let active = sessions.remove(index);
     groups.select(active.id);
-    s.terminal = TerminalState {
+    *terminal = TerminalState {
         active,
         background: sessions,
         next_id: layout.tabs.len() as u64,
@@ -367,7 +370,7 @@ impl Ui {
         if self.state.with(|s| s.terminal.id == 0) {
             self.state.revise(|s| {
                 let saved = server_apps_ui::desired(s).terminal;
-                restore(s, &saved);
+                restore(&mut s.terminal, &saved);
             });
         }
         if self
@@ -414,7 +417,7 @@ impl Ui {
         if self.state.with(|s| s.terminal.id == 0) {
             self.state.revise(|s| {
                 let saved = server_apps_ui::desired(s).terminal;
-                restore(s, &saved);
+                restore(&mut s.terminal, &saved);
             });
         }
         self.terminal_open_in(None, false, Some(shell));
@@ -461,7 +464,7 @@ impl Ui {
         if self.state.with(|s| s.terminal.id == 0) {
             self.state.revise(|s| {
                 let saved = server_apps_ui::desired(s).terminal;
-                restore(s, &saved);
+                restore(&mut s.terminal, &saved);
             });
         }
         if self

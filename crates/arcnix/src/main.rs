@@ -465,6 +465,22 @@ define_state! {
         background: bool = false,
     }
 }
+impl SessionMut<'_> {
+    fn take_pending_local_shell(&mut self) -> Option<String> {
+        if *self.connected
+            && *self.local_desktop == Some(local_desktop::Target::Native)
+            && self.server_apps.discover_pending.is_none()
+            && self.server_apps.preferences_pending.is_none()
+            && (self.server_apps.preferences_loaded
+                || !self.server_apps.preferences_error.is_empty())
+        {
+            self.pending_local_shell.take()
+        } else {
+            None
+        }
+    }
+}
+
 impl ServerSession {
     fn connection_active(&self) -> bool {
         #[cfg(windows)]
@@ -814,18 +830,9 @@ impl Ui {
     /// Open the requested local shell once the desktop and its saved layout
     /// have loaded, so the new tab joins the saved tabs instead of replacing them.
     pub(crate) fn open_pending_local_shell(&self) {
-        let shell = self.state.revise(|s| {
-            if s.connected
-                && s.local_desktop == Some(local_desktop::Target::Native)
-                && s.server_apps.discover_pending.is_none()
-                && s.server_apps.preferences_pending.is_none()
-                && (s.server_apps.preferences_loaded || !s.server_apps.preferences_error.is_empty())
-            {
-                s.pending_local_shell.take()
-            } else {
-                None
-            }
-        });
+        let shell = self
+            .state
+            .revise(|s| s.session_mut().take_pending_local_shell());
         if let Some(shell) = shell {
             self.terminal_open_shell(shell);
         }
@@ -1308,9 +1315,9 @@ impl Ui {
             (target, Update::ServerApps(result))
                 if self
                     .state
-                    .with(|s| s.is_desktop_save(&target, server, serial, &result)) =>
+                    .with(|s| s.is_desktop_reply(&target, server, serial, &result)) =>
             {
-                self.desktop_save_reply(&target, server, serial, *result);
+                self.desktop_reply(&target, server, serial, *result);
             }
             (target, Update::ConnectionLost(message)) => {
                 let logs = self
