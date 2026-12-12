@@ -1518,7 +1518,7 @@ fn header(ui: Ui) -> impl Widget {
                 text_action("Install software", Icon::Plus)
                     .class("button with-icon compact")
                     .enabled(state.map(|s| s.connected && !scripts_ui::busy(s)))
-                    .on_press(move || install.open_software_install(2, None))
+                    .on_press(move || install.open_app_center(true))
             }),
             icon_action("Refresh Docker", Icon::Refresh)
                 .class("icon-button")

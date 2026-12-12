@@ -422,7 +422,7 @@ fn package_table(ui: Ui) -> impl Widget {
     ))
 }
 
-fn software_source(s: &State) -> arcnix_core::software_install::Source {
+pub(super) fn software_source(s: &State) -> arcnix_core::software_install::Source {
     if s.software.source == 1 {
         arcnix_core::software_install::Source::Snap
     } else {

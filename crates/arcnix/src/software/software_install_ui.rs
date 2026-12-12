@@ -5,11 +5,57 @@ use arcnix_core::software_install::{self, Action as InstallAction, Source};
 use crate::scripts_ui::Submission;
 use crate::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InstallSource {
+    System,
+    Snap,
+    Compose,
+}
+
+impl InstallSource {
+    pub(super) const ALL: [Self; 3] = [Self::System, Self::Snap, Self::Compose];
+
+    pub(super) fn card(self) -> (Self, &'static str, Icon) {
+        match self {
+            Self::System => (self, "System packages", Icon::Server),
+            Self::Snap => (self, "Snap", Icon::Grid),
+            Self::Compose => (self, "Docker Compose", Icon::Docker),
+        }
+    }
+
+    fn choose(
+        preferred: Option<Self>,
+        used: &[Self],
+        available: impl Fn(Self) -> bool,
+    ) -> Option<Self> {
+        if let Some(source) = preferred.filter(|&source| available(source)) {
+            return Some(source);
+        }
+        let mut fallback = None;
+        for source in Self::ALL.into_iter().filter(|&source| available(source)) {
+            if !used.contains(&source) {
+                return Some(source);
+            }
+            fallback.get_or_insert(source);
+        }
+        fallback
+    }
+}
+
+impl From<Source> for InstallSource {
+    fn from(source: Source) -> Self {
+        match source {
+            Source::Native(_) => Self::System,
+            Source::Snap => Self::Snap,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct InstallState {
     pub task: Option<String>,
     catalog_id: Option<&'static str>,
-    source: u8,
+    source: Option<InstallSource>,
     names: String,
     channel: String,
     classic: bool,
@@ -24,8 +70,8 @@ impl Default for InstallState {
         Self {
             task: None,
             catalog_id: None,
-            source: 0,
-            names: "nginx".into(),
+            source: None,
+            names: String::new(),
             channel: "stable".into(),
             classic: false,
             compose: Default::default(),
@@ -53,17 +99,22 @@ pub(super) fn can_change_software(s: &State) -> bool {
         })
 }
 
-fn package_source(s: &State) -> Source {
-    if s.install.source == 1 {
-        Source::Snap
-    } else {
-        Source::Native(
-            s.software
+fn package_source(s: &State) -> anyhow::Result<Source> {
+    match s.install.source {
+        Some(InstallSource::System) => {
+            let inventory = s
+                .software
                 .app_center
                 .inventory
                 .as_ref()
-                .map_or(PackageManager::Unknown, |inv| inv.manager),
-        )
+                .ok_or_else(|| anyhow::anyhow!("Checking available installation sources…"))?;
+            Ok(Source::Native(inventory.manager))
+        }
+        Some(InstallSource::Snap) => Ok(Source::Snap),
+        Some(InstallSource::Compose) => {
+            anyhow::bail!("Compose installation requires background tasks")
+        }
+        None => anyhow::bail!("No available source"),
     }
 }
 
@@ -84,12 +135,8 @@ fn terminal_command(s: &State) -> anyhow::Result<String> {
             inv.is_root,
         );
     }
-    anyhow::ensure!(
-        s.install.source != 2,
-        "Compose installation requires background tasks"
-    );
     software_install::terminal_command(
-        package_source(s),
+        package_source(s)?,
         InstallAction::Install,
         &s.install
             .names
@@ -104,11 +151,13 @@ fn terminal_command(s: &State) -> anyhow::Result<String> {
 
 fn available(s: &State) -> bool {
     can_change_software(s)
-        && (!needs_terminal(s) || s.install.source != 2 && terminal_command(s).is_ok())
-        && source_available(s, s.install.source)
-        && !selected_app(s)
-            .and_then(|a| a.snap)
-            .is_some_and(|snap| s.install.source == 1 && snap.classic && !s.install.classic)
+        && s.install
+            .source
+            .is_some_and(|source| source_available(s, source))
+        && (!needs_terminal(s) || terminal_command(s).is_ok())
+        && !selected_app(s).and_then(|a| a.snap).is_some_and(|snap| {
+            s.install.source == Some(InstallSource::Snap) && snap.classic && !s.install.classic
+        })
 }
 fn selected_app(s: &State) -> Option<arcnix_core::software_catalog::App> {
     s.install
@@ -125,41 +174,39 @@ fn native_catalog_package(
         .as_ref()?
         .native_package(app)
 }
-pub(crate) fn catalog_source_available(
+pub(super) fn catalog_source_available(
     s: &State,
     app: arcnix_core::software_catalog::App,
-    source: u8,
+    source: InstallSource,
 ) -> bool {
     s.software
         .app_center
         .inventory
         .as_ref()
         .is_some_and(|inv| match source {
-            0 => inv.native_package(app).is_some(),
-            1 => inv.snap_available(app),
-            2 => inv.compose_ready && app.compose.is_some(),
-            _ => false,
+            InstallSource::System => inv.native_package(app).is_some(),
+            InstallSource::Snap => inv.snap_available(app),
+            InstallSource::Compose => inv.compose_ready && app.compose.is_some(),
         })
 }
-fn source_available(s: &State, source: u8) -> bool {
+fn source_available(s: &State, source: InstallSource) -> bool {
     if let Some(app) = selected_app(s) {
         return catalog_source_available(s, app, source);
     }
     match source {
-        0 => s
+        InstallSource::System => s
             .software
             .app_center
             .inventory
             .as_ref()
             .is_some_and(|inv| software_install::supported(inv.manager)),
-        1 => s.server_apps.applications.snap,
-        2 => s
+        InstallSource::Snap => s.server_apps.applications.snap,
+        InstallSource::Compose => s
             .software
             .app_center
             .inventory
             .as_ref()
             .is_some_and(|inv| inv.compose_ready),
-        _ => false,
     }
 }
 impl Ui {
@@ -167,7 +214,7 @@ impl Ui {
         self.install_catalog_app_avoiding(id, &[]);
     }
     /// Prefer sources other than `used`, which already provide an installation.
-    pub(crate) fn install_catalog_app_avoiding(&self, id: &'static str, used: &[u8]) {
+    pub(super) fn install_catalog_app_avoiding(&self, id: &'static str, used: &[InstallSource]) {
         let Some(app) = arcnix_core::software_catalog::get(id) else {
             return;
         };
@@ -177,15 +224,15 @@ impl Ui {
                 catalog_id: Some(id),
                 ..Default::default()
             };
-            let source = if s.software.app_center.compose_only && source_available(s, 2) {
-                2
-            } else {
-                (0..3)
-                    .find(|source| source_available(s, *source) && !used.contains(source))
-                    .or_else(|| (0..3).find(|source| source_available(s, *source)))
-                    .unwrap_or(0)
-            };
-            set_source(s, source);
+            let preferred = s
+                .software
+                .app_center
+                .compose_only
+                .then_some(InstallSource::Compose);
+            if let Some(source) = InstallSource::choose(preferred, used, |v| source_available(s, v))
+            {
+                set_source(s, source);
+            }
             if let Some(kind) = app.compose {
                 s.install.compose.kind = kind;
                 s.install.compose.name = app.id.into();
@@ -200,23 +247,15 @@ impl Ui {
         });
         self.open_dialog(Dialog::SoftwareInstall);
     }
-    pub(crate) fn open_software_install(&self, source: u8, package: Option<String>) {
-        if package.is_none() {
-            self.open_app_center(source == 2);
-            return;
-        }
+    pub(super) fn open_software_install(&self, preferred: InstallSource, names: String) {
         self.state.revise(|s| {
             s.scripts.credentials.clear();
             s.install = InstallState {
-                source,
-                names: package.unwrap_or_else(|| "nginx".into()),
+                names,
                 ..Default::default()
             };
-            if !source_available(s, source)
-                && let Some(other) = (0..3).find(|n| source_available(s, *n))
-            {
-                set_source(s, other);
-            }
+            s.install.source =
+                InstallSource::choose(Some(preferred), &[], |v| source_available(s, v));
         });
         if self
             .state
@@ -245,13 +284,13 @@ impl Ui {
                 .selected
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("Connect to the server again before continuing"))?;
-            let mut template = if s.install.source == 2 {
+            let mut template = if s.install.source == Some(InstallSource::Compose) {
                 let mut definition = s.install.compose.clone();
                 definition.port = s.install.port.parse()?;
                 definition.install()
             } else {
                 software_install::template(
-                    package_source(s),
+                    package_source(s)?,
                     InstallAction::Install,
                     s.install
                         .names
@@ -329,26 +368,16 @@ impl Ui {
         }
     }
     pub(crate) fn software_source_action(&self, names: Vec<String>, action: InstallAction) {
-        let source = self.state.with(|s| {
-            if s.software.source == 1 {
-                Source::Snap
-            } else {
-                Source::Native(
-                    s.software
-                        .environment
-                        .as_ref()
-                        .map(|e| e.manager)
-                        .unwrap_or(PackageManager::Unknown),
-                )
-            }
-        });
+        let source = self.state.with(super::package_browser::software_source);
         self.open_software_action(source, action, names);
     }
     pub(crate) fn native_package_preview(&self, action: PackageAction) {
         match action {
             PackageAction::Install(names) => self.open_software_install(
-                self.state.with(|s| s.software.source),
-                Some(names.join(" ")),
+                self.state
+                    .with(super::package_browser::software_source)
+                    .into(),
+                names.join(" "),
             ),
             PackageAction::RefreshIndex => {
                 self.software_source_action(vec![], InstallAction::RefreshIndex)
@@ -357,7 +386,7 @@ impl Ui {
     }
 }
 fn apt_install(s: &State) -> bool {
-    s.install.source == 0
+    s.install.source == Some(InstallSource::System)
         && s.software
             .environment
             .as_ref()
@@ -469,7 +498,7 @@ fn execution_options(ui: &Ui, install: bool) -> impl Widget {
         text().class("hint").content(i18n::bind("To change system software, connect with an account that can use sudo or log in as root."))
     }).otherwise(move || {
         when(state.map(needs_terminal), move || {
-            when(state.map(move |s| install && s.install.source == 2), || {
+            when(state.map(move |s| install && s.install.source == Some(InstallSource::Compose)), || {
                 text().class("hint").content(i18n::bind("Compose installation requires background tasks"))
             }).otherwise(move || col().class("form-stack").fill((
                 text().class("hint").content(i18n::bind("Background tasks are unavailable. Open this command in a new terminal, review it and press Enter to run it. Refresh App Center when finished.")),
@@ -481,13 +510,16 @@ fn execution_options(ui: &Ui, install: bool) -> impl Widget {
     })
 }
 
-fn set_source(s: &mut State, source: u8) {
-    s.install.source = source;
+fn set_source(s: &mut State, source: InstallSource) {
+    if !source_available(s, source) {
+        return;
+    }
+    s.install.source = Some(source);
     if let Some(app) = selected_app(s) {
         s.install.names = match source {
-            0 => native_catalog_package(s, app),
-            1 => app.snap.map(|v| v.name),
-            _ => None,
+            InstallSource::System => native_catalog_package(s, app),
+            InstallSource::Snap => app.snap.map(|v| v.name),
+            InstallSource::Compose => None,
         }
         .unwrap_or_default()
         .into();
@@ -515,9 +547,12 @@ fn conflict_note(s: &State) -> String {
         return String::new();
     };
     let (other, installed) = match s.install.source {
-        0 => (1, "Already installed from Snap."),
-        1 => (0, "Already installed from system packages."),
-        _ => return String::new(),
+        Some(InstallSource::System) => (InstallSource::Snap, "Already installed from Snap."),
+        Some(InstallSource::Snap) => (
+            InstallSource::System,
+            "Already installed from system packages.",
+        ),
+        Some(InstallSource::Compose) | None => return String::new(),
     };
     if !super::app_center_ui::source_in_use(s, app, other) {
         return String::new();
@@ -530,10 +565,10 @@ fn conflict_note(s: &State) -> String {
     )
 }
 /// Where `source` would install `app` from, or why it can't.
-pub(crate) fn source_note(
+pub(super) fn source_note(
     s: &State,
     app: Option<arcnix_core::software_catalog::App>,
-    source: u8,
+    source: InstallSource,
 ) -> String {
     // Availability comes from the inventory, so its package manager names the source.
     let manager = s
@@ -544,7 +579,7 @@ pub(crate) fn source_note(
         .map(|inv| inv.manager)
         .or_else(|| s.software.environment.as_ref().map(|e| e.manager));
     match source {
-        0 => manager
+        InstallSource::System => manager
             .map(|manager| {
                 format!(
                     "{} · {}",
@@ -561,12 +596,12 @@ pub(crate) fn source_note(
                 )
             })
             .unwrap_or_else(|| i18n::translate("Detecting system…")),
-        1 => {
+        InstallSource::Snap => {
             if app.is_some_and(|a| a.snap.is_none()) {
                 i18n::translate("Not provided for this app")
             } else if !s.server_apps.applications.snap {
                 i18n::translate("Requires Snap")
-            } else if app.is_some_and(|a| !catalog_source_available(s, a, 1)) {
+            } else if app.is_some_and(|a| !catalog_source_available(s, a, InstallSource::Snap)) {
                 i18n::translate("Unavailable in the Snap Store")
             } else {
                 app.and_then(|a| a.snap)
@@ -574,12 +609,12 @@ pub(crate) fn source_note(
                     .unwrap_or_else(|| "Snap Store".into())
             }
         }
-        _ => {
+        InstallSource::Compose => {
             if app.is_some_and(|a| a.compose.is_none()) {
                 i18n::translate("No Compose template")
             } else if !s.server_apps.applications.compose {
                 i18n::translate("Requires Docker Compose")
-            } else if app.is_some_and(|a| !catalog_source_available(s, a, 2)) {
+            } else if app.is_some_and(|a| !catalog_source_available(s, a, InstallSource::Compose)) {
                 i18n::translate("Requires access to the Docker daemon")
             } else {
                 app.and_then(|a| a.compose)
@@ -604,16 +639,16 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
                 let app=item.value.get();row().class("install-app-heading").fill((text().class(format!("app-center-app-icon app-center-color-{}",app.color)).content(app.mark),col().fill((text().class("install-app-name").content(app.name),text().class("subtle").content(i18n::bind(app.summary))))))
             }),
             text().class("install-method-heading").content(i18n::bind("Installation method")),
-            row().class("install-sources").fill([(0,"System packages",Icon::Server),(1,"Snap",Icon::Grid),(2,"Docker Compose",Icon::Docker)].into_iter().map(move|(source,label,icon)|sapid::button().class("button install-source-card").name(i18n::bind(label)).label("").pressed(state.map(move|s|s.install.source==source)).enabled(state.map(move|s|source_available(s,source))).fill((icons::glyph(icon),text().class("install-source-name").content(i18n::bind(label)),text().class("install-source-note").content(state.map(move|s|source_note(s,selected_app(s),source))))).on_press(move||state.revise(|s|set_source(s,source)))).collect::<Vec<_>>()),
-            text().class("install-provider subtle").content(i18n::bind(state.map(|s|match s.install.source{0=>s.software.environment.as_ref().map(|e|format!("{} · {}",e.distribution,e.manager.label())).unwrap_or_else(||"Detecting system…".into()),1=>"Snap Store".into(),_=>"Docker Compose v2".into()}))),
+            row().class("install-sources").fill(InstallSource::ALL.into_iter().map(InstallSource::card).map(move|(source,label,icon)|sapid::button().class("button install-source-card").name(i18n::bind(label)).label("").pressed(state.map(move|s|s.install.source==Some(source))).enabled(state.map(move|s|source_available(s,source))).fill((icons::glyph(icon),text().class("install-source-name").content(i18n::bind(label)),text().class("install-source-note").content(state.map(move|s|source_note(s,selected_app(s),source))))).on_press(move||state.revise(|s|set_source(s,source)))).collect::<Vec<_>>()),
+            text().class("install-provider subtle").content(i18n::bind(state.map(|s|match s.install.source{Some(InstallSource::System)=>s.software.environment.as_ref().map(|e|format!("{} · {}",e.distribution,e.manager.label())).unwrap_or_else(||"Detecting system…".into()),Some(InstallSource::Snap)=>"Snap Store".into(),Some(InstallSource::Compose)=>"Docker Compose v2".into(),None=>"No available source".into()}))),
             text().class("observability-warning install-conflict").content(state.map(conflict_note)),
-            when(state.map(|s|s.install.source==2),{let ui=ui.clone();move||compose_form(ui.clone())}).otherwise(move||col().class("native-install-fields").fill((
-                when(state.map(|s|s.install.catalog_id.is_none()),{let fields=fields.clone();move||field("Package names",&fields,|s|s.install.names.clone(),|s,v|s.install.names=v)}).otherwise(move||text().class("install-package-name").selectable(true).content(state.map(|s|selected_app(s).and_then(|a|if s.install.source==1{a.snap.map(|v|v.name)}else{native_catalog_package(s,a)}).unwrap_or_default().to_owned()))),
-                when(state.map(|s|s.install.source==1),{let fields=fields.clone();move||col().fill((field("Snap channel",&fields,|s|s.install.channel.clone(),|s,v|s.install.channel=v),sapid::checkbox().label(i18n::bind("Allow classic confinement")).checked(state.map(|s|s.install.classic)).on_checked_change(move|v|state.revise(|s|s.install.classic=v)),when(state.map(|s|selected_app(s).and_then(|a|a.snap).is_some_and(|v|v.classic)&&!s.install.classic),move||text().class("subtle").content(i18n::bind("This snap requires classic confinement"))),help_ui::tip("Snap confinement","Classic snaps have traditional host access. Enable only when the publisher requires it and you trust the package.")))}),
+            when(state.map(|s|s.install.source==Some(InstallSource::Compose)),{let ui=ui.clone();move||compose_form(ui.clone())}).otherwise(move||col().class("native-install-fields").fill((
+                when(state.map(|s|s.install.catalog_id.is_none()),{let fields=fields.clone();move||field("Package names",&fields,|s|s.install.names.clone(),|s,v|s.install.names=v)}).otherwise(move||text().class("install-package-name").selectable(true).content(state.map(|s|s.install.names.clone()))),
+                when(state.map(|s|s.install.source==Some(InstallSource::Snap)),{let fields=fields.clone();move||col().fill((field("Snap channel",&fields,|s|s.install.channel.clone(),|s,v|s.install.channel=v),sapid::checkbox().label(i18n::bind("Allow classic confinement")).checked(state.map(|s|s.install.classic)).on_checked_change(move|v|state.revise(|s|s.install.classic=v)),when(state.map(|s|selected_app(s).and_then(|a|a.snap).is_some_and(|v|v.classic)&&!s.install.classic),move||text().class("subtle").content(i18n::bind("This snap requires classic confinement"))),help_ui::tip("Snap confinement","Classic snaps have traditional host access. Enable only when the publisher requires it and you trust the package.")))}),
                 help_ui::tip("Installation source","System packages use enabled distribution repositories; package names and versions differ. Snap and Compose are separate installations. Updates, services and data remain with their original source."),
             ))),
             execution_options(&ui, true),
-        )),sapid::button().class("button primary").label(i18n::bind(state.map(|s| if needs_terminal(s) && s.install.source != 2 { "Open in terminal" } else if dependency_review(s) { "Review package changes…" } else { "Install" }.to_owned()))).enabled(state.map(available)).on_press(move||install.install_software()))
+        )),sapid::button().class("button primary").label(i18n::bind(state.map(|s| if needs_terminal(s) && s.install.source != Some(InstallSource::Compose) { "Open in terminal" } else if dependency_review(s) { "Review package changes…" } else { "Install" }.to_owned()))).enabled(state.map(available)).on_press(move||install.install_software()))
             },
         ),
         each(state.map(|s| match &s.dialog {
@@ -700,4 +735,54 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
             )
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use InstallSource::{Compose, Snap, System};
+
+    use super::*;
+
+    #[test]
+    fn installation_selection_honors_preferences_and_existing_copies() {
+        assert_eq!(InstallSource::choose(None, &[], |_| false), None);
+        assert_eq!(InstallSource::choose(Some(Compose), &[], |_| false), None);
+        assert_eq!(
+            InstallSource::choose(Some(Compose), &[Compose], |_| true),
+            Some(Compose)
+        );
+        assert_eq!(
+            InstallSource::choose(Some(Snap), &[], |v| v == System),
+            Some(System)
+        );
+        assert_eq!(InstallSource::choose(None, &[System], |_| true), Some(Snap));
+        assert_eq!(
+            InstallSource::choose(None, &[System, Snap], |_| true),
+            Some(Compose)
+        );
+        assert_eq!(
+            InstallSource::choose(None, &[Snap], |v| v == Snap),
+            Some(Snap)
+        );
+        assert_eq!(
+            InstallSource::from(Source::Native(PackageManager::Apt)),
+            System
+        );
+        assert_eq!(InstallSource::from(Source::Snap), Snap);
+    }
+
+    #[test]
+    fn unavailable_sources_do_not_turn_into_system_packages() {
+        let mut s = State::new(AppConfig::default(), String::new(), String::new());
+        for source in InstallSource::ALL {
+            set_source(&mut s, source);
+            assert_eq!(s.install.source, None);
+        }
+        assert!(!available(&s));
+        assert!(package_source(&s).is_err());
+        s.install.source = Some(Compose);
+        assert!(package_source(&s).is_err());
+        s.install.source = Some(Snap);
+        assert_eq!(package_source(&s).unwrap(), Source::Snap);
+    }
 }
