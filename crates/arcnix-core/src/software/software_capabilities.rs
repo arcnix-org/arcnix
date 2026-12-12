@@ -11,11 +11,21 @@ pub trait PackageInventoryReader {
     fn read_installed_packages(
         &self,
         environment: &packages::SystemEnvironment,
-    ) -> Result<Vec<packages::Package>>;
+    ) -> Result<Vec<packages::Package>> {
+        self.package_inventory_while(environment, None, &|| true)
+    }
     fn search_packages(
         &self,
         environment: &packages::SystemEnvironment,
         query: &str,
+    ) -> Result<Vec<packages::Package>> {
+        self.package_inventory_while(environment, Some(query), &|| true)
+    }
+    fn package_inventory_while(
+        &self,
+        environment: &packages::SystemEnvironment,
+        query: Option<&str>,
+        active: &dyn Fn() -> bool,
     ) -> Result<Vec<packages::Package>>;
 }
 
@@ -65,27 +75,17 @@ impl PackageInventoryReader for RemoteSession {
         }
     }
 
-    fn read_installed_packages(
+    fn package_inventory_while(
         &self,
         environment: &packages::SystemEnvironment,
+        query: Option<&str>,
+        active: &dyn Fn() -> bool,
     ) -> Result<Vec<packages::Package>> {
         if environment.manager.uses_native_terminal() {
-            return native_packages::query(self, environment.manager, None);
+            return native_packages::query(self, environment.manager, query);
         }
-        self.require_linux_capability("Installed packages")?;
-        packages::installed(self, environment)
-    }
-
-    fn search_packages(
-        &self,
-        environment: &packages::SystemEnvironment,
-        query: &str,
-    ) -> Result<Vec<packages::Package>> {
-        if environment.manager.uses_native_terminal() {
-            return native_packages::query(self, environment.manager, Some(query));
-        }
-        self.require_linux_capability("Package search")?;
-        packages::search(self, environment, query)
+        self.require_linux_capability("Package inventory")?;
+        packages::inventory_while(self, environment, query, active)
     }
 }
 
