@@ -442,10 +442,8 @@ define_state! {
         direct_copies: HashMap<String, bool> = HashMap::new(),
         // Direct copies that fell back to the relay, by job id.
         direct_relayed: HashSet<String> = HashSet::new(),
-        batch_ids: HashMap<String, String> = HashMap::new(),
         transfer_now: std::time::Instant = std::time::Instant::now(),
         transfer_meters: HashMap<String, transfer_progress::Meter> = HashMap::new(),
-        transfer_summaries: HashMap<String, arcnix_core::files::transfer::TransferSummary> = HashMap::new(),
         parked: HashMap<Option<String>, ServerSession> = HashMap::new(),
         next_epoch: u64 = 0,
         background: bool = false,
@@ -645,7 +643,7 @@ impl Ui {
         self.state.revise(|s| match decision.scope {
             worker::ConflictScope::ThisFile => {}
             worker::ConflictScope::ThisQueue => {
-                if let Some(batch) = s.batch_ids.get(job_id) {
+                if let Some(batch) = s.batch(job_id) {
                     s.queue_rules
                         .insert((batch.clone(), direction), decision.action);
                 }
@@ -1355,7 +1353,7 @@ impl Ui {
             Update::TransferPlan(id,plan)=>state.revise(|s|transfer_details::plan(s,&id,&plan)),
             Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
             Update::TransferNotice(id,message)=>{state.revise(|s|{s.direct_relayed.insert(id);});events.log(format!("直接复制不可用，改为经由 Arcnix 中转：{message}"));},
-            Update::TransferReport(id,summary)=>{events.log(format!("传输结果：写入 {} 个文件，跳过 {} 个文件",summary.transferred_files,summary.skipped_files));state.revise(|s|{s.transfer_summaries.insert(id,summary);});},
+            Update::TransferReport(id,summary)=>{events.log(format!("传输结果：写入 {} 个文件，跳过 {} 个文件",summary.transferred_files,summary.skipped_files));state.revise(|s|{s.transfer_details.entry(id).or_default().summary=Some(summary);});},
             Update::Finished(id,result)=>{
                 transfer_ui::finished(events,&id);
                 let desktop_drop = state.with(|s| s.desktop_uploads.contains(&id));
@@ -1419,30 +1417,15 @@ impl Ui {
             return;
         }
         self.state.revise(|s| {
+            // The job ID is stable. The reserved request serial distinguishes
+            // each attempt, including a late reply from a disconnected worker.
             let active = s.transfer_attempts.keys().cloned().collect();
-            let previous: Vec<_> = s.jobs.iter().map(|job| job.id.clone()).collect();
-            browser::retry(&mut s.jobs, &active, s.selected.as_deref(), include);
-            let changes: Vec<_> = previous
-                .into_iter()
-                .zip(s.jobs.iter().map(|job| job.id.clone()))
-                .filter(|(old, new)| old != new)
-                .collect();
-            for (old, new) in changes {
-                transfer_details::reset(s, &old, &new);
-                if let Some(batch) = s.batch_ids.remove(&old) {
-                    s.batch_ids.insert(new.clone(), batch);
-                }
-                if s.desktop_uploads.remove(&old) {
-                    s.desktop_uploads.insert(new.clone());
-                }
-                // A retry tries the direct copy again.
-                s.direct_relayed.remove(&old);
-                if let Some(replace) = s.direct_copies.remove(&old) {
-                    s.direct_copies.insert(new, replace);
-                }
+            for id in browser::retry(&mut s.jobs, &active, s.selected.as_deref(), include) {
+                s.transfer_details.entry(id.clone()).or_default().retry();
+                s.direct_relayed.remove(&id);
+                s.queued_pauses.remove(&id);
+                s.transfer_meters.remove(&id);
             }
-            s.transfer_meters
-                .retain(|id, _| s.jobs.iter().any(|j| &j.id == id));
         });
         self.schedule();
     }
@@ -2005,6 +1988,7 @@ impl Ui {
             while s.transfer_attempts.len() < usize::from(limit) {
                 let index = s.jobs.iter().position(|job| {
                     job.status == TransferStatus::Queued
+                        && !s.inflight_transfers.contains_key(&job.id)
                         && !workspace::transfer_paused(s, &job.id)
                         && Some(&job.server_id) == s.selected.as_ref()
                         && !s.jobs.iter().any(|active| {
@@ -2295,7 +2279,7 @@ fn field(
 fn enqueue_transfers(s: &mut State, jobs: Vec<TransferJob>) {
     let batch = new_id();
     for job in &jobs {
-        s.batch_ids.insert(job.id.clone(), batch.clone());
+        s.transfer_details.entry(job.id.clone()).or_default().batch = Some(batch.clone());
     }
     s.jobs.extend(jobs);
 }

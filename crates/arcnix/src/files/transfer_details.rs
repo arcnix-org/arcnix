@@ -5,6 +5,9 @@ use crate::*;
 
 #[derive(Clone, Default)]
 pub(crate) struct Details {
+    pub batch: Option<String>,
+    pub summary: Option<arcnix_core::files::transfer::TransferSummary>,
+    pub retries: u32,
     pub expanded: bool,
     pub is_directory: bool,
     pub merged_directory: bool,
@@ -119,16 +122,55 @@ pub(crate) fn finish(s: &mut State, id: &str, status: &TransferStatus) {
     }
 }
 
-pub(crate) fn reset(s: &mut State, old_id: &str, new_id: &str) {
-    let old = s.transfer_details.remove(old_id).unwrap_or_default();
-    s.transfer_details.insert(
-        new_id.to_owned(),
-        Details {
-            expanded: old.expanded,
-            is_directory: old.is_directory,
-            ..Default::default()
-        },
-    );
+impl Details {
+    pub(crate) fn retry(&mut self) {
+        self.retries = self.retries.saturating_add(1);
+        self.summary = None;
+        self.files = Vec::new();
+        self.planned = false;
+        self.merged_directory = false;
+    }
+}
+
+impl State {
+    pub(crate) fn batch(&self, id: &str) -> Option<&String> {
+        self.transfer_details.get(id)?.batch.as_ref()
+    }
+
+    pub(crate) fn retain_transfers(&mut self, keep: impl Fn(&TransferJob) -> bool) {
+        self.jobs.retain(|j| {
+            if keep(j) {
+                return true;
+            }
+            self.transfer_details.remove(&j.id);
+            self.transfer_meters.remove(&j.id);
+            self.desktop_uploads.remove(&j.id);
+            self.direct_relayed.remove(&j.id);
+            self.direct_copies.remove(&j.id);
+            self.queued_pauses.remove(&j.id);
+            false
+        });
+    }
+}
+
+#[test]
+fn retry_keeps_batch_and_view_but_drops_attempt_results() {
+    let mut details = Details {
+        expanded: true,
+        is_directory: true,
+        planned: true,
+        merged_directory: true,
+        batch: Some("batch".into()),
+        summary: Some(Default::default()),
+        ..Default::default()
+    };
+    details.retry();
+    details.retry();
+    assert_eq!(details.batch.as_deref(), Some("batch"));
+    assert!(details.expanded && details.is_directory);
+    assert!(!details.planned && !details.merged_directory);
+    assert!(details.summary.is_none());
+    assert_eq!(details.retries, 2);
 }
 
 fn percent(file: &DetailFile) -> f64 {

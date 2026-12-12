@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 pub use arcnix_core::config::model::FileSort as Sort;
-use arcnix_core::config::model::{FileEntry, TransferJob, TransferStatus, new_id};
+use arcnix_core::config::model::{FileEntry, TransferJob, TransferStatus};
 pub fn visible(entries: &[FileEntry], query: &str, sort: Sort, descending: bool) -> Vec<FileEntry> {
     let query = query.to_lowercase();
     let mut rows: Vec<_> = entries
@@ -27,7 +27,8 @@ pub fn retry(
     active: &HashSet<String>,
     server: Option<&str>,
     include: impl Fn(&TransferJob) -> bool,
-) {
+) -> Vec<String> {
+    let mut retried = Vec::new();
     for job in jobs {
         if Some(job.server_id.as_str()) == server
             && include(job)
@@ -37,11 +38,12 @@ pub fn retry(
                 TransferStatus::Cancelled | TransferStatus::Failed(_)
             )
         {
-            job.id = new_id();
+            retried.push(job.id.clone());
             job.status = TransferStatus::Queued;
             job.transferred_bytes = 0;
         }
     }
+    retried
 }
 pub fn queue_visible(status: &TransferStatus, filter: u8) -> bool {
     match filter {
@@ -98,7 +100,7 @@ mod tests {
         assert_eq!(rows[0].name, "中文.TXT");
     }
     #[test]
-    fn retry_changes_identity_and_excludes_in_flight_or_other_server() {
+    fn retry_preserves_identity_and_excludes_in_flight_or_other_server() {
         let make = |id: &str, server: &str| TransferJob {
             id: id.into(),
             server_id: server.into(),
@@ -111,10 +113,12 @@ mod tests {
             relay: None,
         };
         let mut jobs = vec![make("a", "one"), make("b", "one"), make("c", "two")];
-        retry(&mut jobs, &HashSet::from(["b".into()]), Some("one"), |_| {
+        let retried = retry(&mut jobs, &HashSet::from(["b".into()]), Some("one"), |_| {
             true
         });
-        assert_ne!(jobs[0].id, "a");
+        assert_eq!(retried, ["a"]);
+        assert_eq!(jobs[0].id, "a");
+        assert_eq!(jobs[0].transferred_bytes, 0);
         assert_eq!(jobs[0].status, TransferStatus::Queued);
         assert_eq!(jobs[1].id, "b");
         assert_eq!(jobs[2].id, "c");

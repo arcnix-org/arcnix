@@ -586,7 +586,10 @@ mod relay_tests {
             })
         );
         // One batch, so a conflict rule for "this transfer" covers both.
-        assert_eq!(s.batch_ids[&s.jobs[0].id], s.batch_ids[&s.jobs[1].id]);
+        assert_eq!(
+            s.batch(&s.jobs[0].id).unwrap(),
+            s.batch(&s.jobs[1].id).unwrap()
+        );
 
         for (source, paths, target, directory) in [
             ("a", vec!["/srv/site"], "a", "/backup"),
