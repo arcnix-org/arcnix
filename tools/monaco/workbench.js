@@ -1,3 +1,4 @@
+import { createRequests } from './requests.js';
 import {
   initialize,
   getService,
@@ -83,30 +84,15 @@ window.addEventListener('unhandledrejection', (event) => {
 const { root, zh, dark } = window.arcnixWorkspace;
 const resource = (path) => URI.from({ scheme: 'sftp', path });
 const send = (message) => window.ipc.postMessage(JSON.stringify(message));
-const pending = new Map();
-let sequence = 0;
-function request(op, path, fields = {}) {
-  const id = ++sequence;
-  return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    send({ id, op, path, ...fields });
-  });
-}
-window.arcnixReply = (replies) => {
-  for (const { id, value, error } of replies) {
-    const promise = pending.get(id);
-    pending.delete(id);
-    if (error) {
-      const failure = /not found|no such file|SFTP\(2\)/i.test(error)
-        ? createFileSystemProviderError(
-            error,
-            FileSystemProviderErrorCode.FileNotFound,
-          )
-        : new Error(error);
-      promise?.reject(failure);
-    } else promise?.resolve(value);
-  }
-};
+const { request, reply, close: closeRequests } = createRequests(
+  (raw) => window.ipc.postMessage(raw),
+  (error) => /not found|no such file|SFTP\(2\)/i.test(error)
+    ? createFileSystemProviderError(error, FileSystemProviderErrorCode.FileNotFound)
+    : new Error(error),
+  window.arcnixWorkspace,
+);
+window.arcnixReply = reply;
+window.addEventListener('pagehide', closeRequests);
 
 class RemoteFiles extends EmptyFileSystemProvider {
   versions = new Map();

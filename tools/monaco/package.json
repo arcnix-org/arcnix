@@ -2,7 +2,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build-workbench.js"
+    "build": "node build-workbench.js",
+    "test": "node --test requests.test.js"
   },
   "devDependencies": {
     "@codingame/monaco-vscode-api": "39.0.5",
