@@ -1,4 +1,4 @@
-use arcnix_core::recovery_drills::{self, Description};
+use arcnix_core::maintenance::recovery_drills::{self, Description};
 
 use crate::{formatting, i18n};
 

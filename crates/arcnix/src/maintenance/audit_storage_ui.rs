@@ -1,5 +1,6 @@
 //! Read-only audit storage view nested under cleanup report authentication.
-use arcnix_core::audit_storage::{self as audit, Action, Policy, Request, Scope};
+use arcnix_core::maintenance::audit_storage::{self as audit, Action, Policy, Request, Scope};
+use arcnix_core::maintenance::{audit_cleanup, audit_details};
 
 use super::*;
 
@@ -7,7 +8,7 @@ use super::*;
 pub(super) struct GroupState {
     pub(super) page: Option<Box<audit::View>>,
     pub(super) preview: Option<Box<audit::View>>,
-    pub(super) detail: Option<Box<arcnix_core::audit_details::Detail>>,
+    pub(super) detail: Option<Box<audit_details::Detail>>,
     pub(super) detail_id: Option<String>,
     pub(super) detail_pending: Option<u64>,
     selected: HashSet<String>,
@@ -121,17 +122,17 @@ fn review(ui: &Ui) {
                 peers.insert((bound.profile.host.to_lowercase(), bound.profile.port)),
                 "Choose each server endpoint only once"
             );
-            targets.push(arcnix_core::audit_cleanup::TargetPlan {
+            targets.push(audit_cleanup::TargetPlan {
                 id: bound.profile.id,
                 endpoint: format!(
                     "{}@{}:{}",
                     bound.profile.username, bound.profile.host, bound.profile.port
                 ),
                 fingerprint: bound.fingerprint,
-                plan: arcnix_core::audit_cleanup::Plan::new(preview)?,
+                plan: audit_cleanup::Plan::new(preview)?,
             });
         }
-        arcnix_core::audit_cleanup::Job { targets }.template()
+        audit_cleanup::Job { targets }.template()
     });
     match result {
         Err(error) => ui
@@ -567,7 +568,7 @@ fn group(ui: Ui, group: Cage<Group>) -> impl Widget {
     ))
 }
 
-fn detail_text(detail: &arcnix_core::audit_details::Detail) -> String {
+fn detail_text(detail: &audit_details::Detail) -> String {
     let mut lines = vec![detail.id.clone(), detail.report_path.clone()];
     if let Some(error) = &detail.error {
         lines.push(error.clone());

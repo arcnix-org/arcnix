@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
 use arcnix_core::caddy::{self, Instance};
-use arcnix_core::configurations::{self, Job, Preview};
+use arcnix_core::maintenance::configurations::{self, Job, Preview};
 
 fn sh(script: &str) -> Result<std::process::Output> {
     Ok(Command::new("sh").args(["-c", script]).output()?)

@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use arcnix_core::caddy::{self, Control, Instance};
 use arcnix_core::caddy_config::{self, Block, Simple, Site, Structure};
+use arcnix_core::maintenance::configurations;
 use arcnix_core::nginx::Certificates;
 
 use crate::i18n::desktop as i18n;
@@ -349,7 +350,7 @@ impl Ui {
                 || record
                     .configuration
                     .as_ref()
-                    .is_some_and(|c| c.spec.kind == arcnix_core::configurations::Kind::Caddy);
+                    .is_some_and(|c| c.spec.kind == configurations::Kind::Caddy);
             if !caddy {
                 return None;
             }
@@ -386,7 +387,7 @@ impl Ui {
                         "{}\n\n{detail}",
                         i18n::translate("The check failed, so nothing on the server changed.")
                     ),
-                    (true, None) => arcnix_core::configurations::outcome(&output)
+                    (true, None) => configurations::outcome(&output)
                         .map(i18n::translate)
                         .unwrap_or_else(|| tail(&output)),
                 };

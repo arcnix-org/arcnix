@@ -1235,7 +1235,7 @@ impl RemoteSession {
         ensure!(
             directory.starts_with('/')
                 && matches!(name, "runner.py" | "request.json" | "candidate")
-                && bytes.len() <= crate::configurations::LIMIT,
+                && bytes.len() <= crate::maintenance::configurations::LIMIT,
             "Invalid configuration task artifact"
         );
         let path = format!("{directory}/{name}");

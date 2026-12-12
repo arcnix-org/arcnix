@@ -8,7 +8,7 @@ fn finite_snapshots_keep_file_bytes_and_refuse_unstable_or_unsupported_sources()
     use std::process::{Command, Stdio};
 
     use anyhow::{Result, ensure};
-    use arcnix_core::configuration_compare as compare;
+    use arcnix_core::maintenance::configuration_compare as compare;
     use arcnix_core::remote_tasks::quote;
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> Result<String> {

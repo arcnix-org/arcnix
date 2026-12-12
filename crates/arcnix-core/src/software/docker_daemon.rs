@@ -9,12 +9,13 @@
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 
+use crate::docker;
 use crate::host::HostOs;
+use crate::maintenance::configurations;
 use crate::remote::RemoteSession;
 use crate::remote_tasks::quote;
 use crate::scripts::Template;
 use crate::server_apps::execute;
-use crate::{configurations, docker};
 
 pub const DEFAULT_CONFIG: &str = "/etc/docker/daemon.json";
 const KEY: &str = "registry-mirrors";

@@ -182,7 +182,7 @@ impl ConfigStore {
             let config = decoded(&fixed)?;
             let backup = self.path.canonicalize()?
                 .with_added_extension(format!("before-repair-{}.bak", new_id()));
-            crate::configuration_backups::publish(&backup, &bytes)?;
+            crate::maintenance::configuration_backups::publish(&backup, &bytes)?;
             self.replace(&fixed, &mut revision)?;
             let diagnostic = format!(
                 "Removed {removed} unsupported file association entries. Original configuration: {}\n{}",

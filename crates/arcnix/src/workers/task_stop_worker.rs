@@ -1,6 +1,7 @@
 //! Separate finite control flow; never occupies the operation being stopped.
+use arcnix_core::maintenance::record_maintenance as records;
 use arcnix_core::task_capabilities::HostedTaskStopInspector;
-use arcnix_core::{record_maintenance as records, remote_tasks as jobs, task_stops as stops};
+use arcnix_core::{remote_tasks as jobs, task_stops as stops};
 
 use super::*;
 

@@ -403,7 +403,7 @@ impl Ui {
                             "{}\n\n{detail}",
                             i18n::translate("The check failed, so nothing on the server changed.")
                         ),
-                        (true, None) => arcnix_core::configurations::outcome(&output)
+                        (true, None) => arcnix_core::maintenance::configurations::outcome(&output)
                             .map(i18n::translate)
                             .unwrap_or_else(|| tail(&output)),
                     };

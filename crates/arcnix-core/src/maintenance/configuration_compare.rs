@@ -4,7 +4,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-pub const LIMIT: usize = crate::configurations::LIMIT;
+pub const LIMIT: usize = crate::maintenance::configurations::LIMIT;
 pub const RESPONSE_LIMIT: usize = 256 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

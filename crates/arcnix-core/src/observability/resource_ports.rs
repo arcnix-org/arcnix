@@ -8,6 +8,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::maintenance::configuration_compare;
 use crate::remote::RemoteSession;
 
 pub const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
@@ -202,9 +203,8 @@ pub fn parse(value: &str, secrets: &[&str]) -> Result<Snapshot> {
                 (snapshot.unreadable + (count - row.holders.len()) as u32).min(500000);
         }
         for holder in &mut row.holders {
-            holder.command =
-                crate::configuration_compare::redact_text(&holder.command, secrets, 2048).0;
-            let redact = |v: &str| crate::configuration_compare::redact_text(v, secrets, 2048).0;
+            holder.command = configuration_compare::redact_text(&holder.command, secrets, 2048).0;
+            let redact = |v: &str| configuration_compare::redact_text(v, secrets, 2048).0;
             holder.executable = holder.executable.as_deref().map(redact);
             holder.unit = holder.unit.as_deref().map(redact);
         }
@@ -222,7 +222,7 @@ fn ss_owner(value: &str, secrets: &[&str]) -> Option<(u32, Option<String>)> {
         .filter(|pid| *pid > 0)?;
     let name = name.trim_matches('"');
     let program = (!name.is_empty() && visible(name, 64))
-        .then(|| crate::configuration_compare::redact_text(name, secrets, 2048).0);
+        .then(|| configuration_compare::redact_text(name, secrets, 2048).0);
     Some((pid, program))
 }
 
@@ -440,7 +440,7 @@ fn run(
 fn redact_result<T>(result: Result<T>, sudo: Option<&str>) -> Result<T> {
     result.map_err(|error| {
         let connection_lost = crate::transport_error::is_connection_error(&error);
-        let message = crate::configuration_compare::redact_text(
+        let message = configuration_compare::redact_text(
             &format!("{error:#}"),
             &[sudo.unwrap_or_default()],
             4096,
