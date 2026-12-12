@@ -32,6 +32,8 @@ pub(crate) struct Runtime {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum FileRequest {
+    #[serde(skip)]
+    CloseEditor,
     Stat {
         path: String,
     },
@@ -282,6 +284,10 @@ impl FileRequest {
                     &check,
                 )?;
                 Ok(json!({"next":page.next, "breaks":page.breaks}))
+            }
+            Self::CloseEditor => {
+                files.close_editor();
+                Ok(Value::Null)
             }
             Self::ClosePage { handle } => {
                 files.close_reviewed_page(handle);

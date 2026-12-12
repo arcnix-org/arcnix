@@ -85,7 +85,7 @@ impl RemoteSession {
             "Invalid administrator password"
         );
         ensure!(
-            !self.admin_pages.contains_key(&handle),
+            !self.editor.admin_pages.contains_key(&handle),
             "Page is already open"
         );
         let mut channel = self.start_page_reader(&retry.path, password)?;
@@ -98,7 +98,7 @@ impl RemoteSession {
         let (current, _) = reader.segment(0, &mut [])?;
         verify(current, snapshot)?;
         let initial = sample_tail(&mut reader, current, snapshot, None)?;
-        self.admin_pages.insert(handle, reader);
+        self.editor.admin_pages.insert(handle, reader);
         Ok(initial)
     }
 
@@ -171,7 +171,8 @@ impl RemoteSession {
     }
 
     fn admin_page(&mut self, handle: u64, path: &str) -> Result<&mut Reader> {
-        self.admin_pages
+        self.editor
+            .admin_pages
             .get_mut(&handle)
             .filter(|r| r.path == path)
             .context("File viewer closed")
@@ -217,9 +218,9 @@ impl RemoteSession {
 
     pub fn close_admin_pages(&mut self, handle: Option<u64>) {
         if let Some(id) = handle {
-            self.admin_pages.remove(&id);
+            self.editor.admin_pages.remove(&id);
         } else {
-            self.admin_pages.clear();
+            self.editor.admin_pages.clear();
         }
     }
 }

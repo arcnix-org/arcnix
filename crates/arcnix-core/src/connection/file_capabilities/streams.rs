@@ -31,6 +31,7 @@ pub trait TextPageReader {
         stamp: Option<[u8; 32]>,
     ) -> Result<(TextSnapshot, [u8; 32])>;
 
+    fn close_editor(&mut self) {}
     fn close_reviewed_page(&mut self, _handle: Option<u64>) {}
     fn close_page_cursor(&mut self, _cursor: Option<u64>) {}
 }
@@ -113,6 +114,10 @@ impl TextPageReader for RemoteSession {
         } else {
             self.poll_text_tail(page.path, page.snapshot, stamp)
         }
+    }
+
+    fn close_editor(&mut self) {
+        self.close_editor_readers();
     }
 
     fn close_reviewed_page(&mut self, handle: Option<u64>) {

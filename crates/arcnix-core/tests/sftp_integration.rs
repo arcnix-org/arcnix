@@ -566,6 +566,9 @@ fn file_capabilities_seek_page_and_cancel_without_replacing_the_destination() ->
         (snapshot, stamp)
     );
     let first = session.read_page(page, 0, Some(1), &|| Ok(()))?;
+    // Editor teardown releases the cached cursor without closing SSH.
+    session.close_editor();
+    session.keepalive()?;
     let second = session.read_page(page, first.next, Some(1), &|| Ok(()))?;
     assert_eq!(second.text, "\n下一行\n");
     assert_eq!(second.next, snapshot.size);
