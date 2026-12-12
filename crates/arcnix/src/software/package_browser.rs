@@ -1,4 +1,5 @@
-use arcnix_core::software::packages::{Package, PackageAction, SystemEnvironment};
+use arcnix_core::software::packages::{Package, PackageAction, PackageManager, SystemEnvironment};
+use arcnix_core::software::software_install::{Source, supported};
 
 use crate::*;
 
@@ -20,90 +21,84 @@ pub(crate) enum Event {
     Packages(std::result::Result<Vec<Package>, String>),
 }
 
-impl Ui {
-    fn software_available(&self, require_manager: bool) -> bool {
-        self.state.with(|s| {
-            s.connected
-                && !s.system_task_running
-                && s.software.pending.is_none()
-                && (!require_manager
-                    || s.software.source == 1
-                    || s.software.environment.as_ref().is_some_and(|e| {
-                        arcnix_core::software::software_install::supported(e.manager)
-                    }))
+#[derive(Clone, Copy)]
+enum PackageRead {
+    Detect,
+    Search,
+    Installed,
+}
+
+impl PackageRead {
+    fn action(self, source: Source, query: &str) -> std::result::Result<Action, &'static str> {
+        let query = match self {
+            Self::Detect => return Ok(Action::PackageDetect),
+            Self::Search if query.trim().is_empty() => {
+                return Err("请输入软件包名称，例如 nginx、git 或 curl");
+            }
+            Self::Search => Some(query.trim().to_owned()),
+            Self::Installed => None,
+        };
+        Ok(match (source, query) {
+            (Source::Native(PackageManager::Apt), Some(query)) => Action::PackageSearch(query),
+            (Source::Native(PackageManager::Apt), None) => Action::PackageInstalled,
+            (source, query) => {
+                Action::ServerApps(server_apps_worker::Action::SoftwareQuery { source, query })
+            }
         })
     }
-    pub(crate) fn software_detect(&self) {
-        if !self.software_available(false) {
+
+    fn submitted(self, state: &mut SoftwareState, result: std::result::Result<u64, &'static str>) {
+        state.pending = result.ok();
+        if let Err(message) = result {
+            // The existing rows still belong to the previous view. Only an
+            // accepted request can change which view a refresh should repeat.
+            state.error = message.into();
+            state.status.clear();
             return;
         }
-        let serial = self.send(Action::PackageDetect);
-        self.state.revise(|s| {
-            s.software.pending = Some(serial);
-            s.software.error.clear();
-            s.software.status = "正在识别系统和包管理器…".into();
-        });
+        state.error.clear();
+        state.status = match self {
+            Self::Detect => "正在识别系统和包管理器…",
+            Self::Search => {
+                state.installed_view = false;
+                "正在搜索软件包…"
+            }
+            Self::Installed => {
+                state.installed_view = true;
+                "正在读取已安装软件…"
+            }
+        }
+        .into();
+    }
+}
+
+impl Ui {
+    fn submit_package_read(&self, read: PackageRead) {
+        let available = match read {
+            PackageRead::Detect => self.state.with(can_detect),
+            PackageRead::Search | PackageRead::Installed => self.state.with(ready),
+        };
+        if !available {
+            return;
+        }
+        let result = self
+            .state
+            .with(|s| read.action(software_source(s), &s.software.query))
+            .and_then(|action| self.submit_worker(action).map_err(|(_, message)| message));
+        self.state
+            .revise(|s| read.submitted(&mut s.software, result));
+    }
+    pub(crate) fn software_detect(&self) {
+        self.submit_package_read(PackageRead::Detect);
     }
     pub(crate) fn software_search(&self) {
-        if !self.software_available(true) {
-            return;
-        }
-        let query = self.state.with(|s| s.software.query.trim().to_string());
-        if query.is_empty() {
-            self.state
-                .revise(|s| s.software.error = "请输入软件包名称，例如 nginx、git 或 curl".into());
-            return;
-        }
-        let source = self.state.with(software_source);
-        let serial = self.send(
-            if source
-                == arcnix_core::software::software_install::Source::Native(
-                    arcnix_core::software::packages::PackageManager::Apt,
-                )
-            {
-                Action::PackageSearch(query)
-            } else {
-                Action::ServerApps(server_apps_worker::Action::SoftwareQuery {
-                    source,
-                    query: Some(query),
-                })
-            },
-        );
-        self.state.revise(|s| {
-            s.software.pending = Some(serial);
-            s.software.installed_view = false;
-            s.software.error.clear();
-            s.software.status = "正在搜索软件包…".into();
-        });
+        self.submit_package_read(PackageRead::Search);
     }
     pub(crate) fn software_installed(&self) {
-        if !self.software_available(true) {
-            return;
-        }
-        let source = self.state.with(software_source);
-        let serial = self.send(
-            if source
-                == arcnix_core::software::software_install::Source::Native(
-                    arcnix_core::software::packages::PackageManager::Apt,
-                )
-            {
-                Action::PackageInstalled
-            } else {
-                Action::ServerApps(server_apps_worker::Action::SoftwareQuery {
-                    source,
-                    query: None,
-                })
-            },
-        );
-        self.state.revise(|s| {
-            s.software.pending = Some(serial);
-            s.software.installed_view = true;
-            s.software.error.clear();
-            s.software.status = "正在读取已安装软件…".into();
-        });
+        self.submit_package_read(PackageRead::Installed);
     }
     pub(crate) fn software_preview(&self, action: PackageAction) {
-        if !self.software_available(true) {
+        if !self.state.with(ready) {
             return;
         }
         self.native_package_preview(action);
@@ -177,17 +172,15 @@ pub(crate) fn on_connection_lost(ui: &Ui, _message: &str) {
     ui.state.revise(|s| s.software.pending = None);
 }
 
+fn can_detect(s: &State) -> bool {
+    s.connected && !s.system_task_running && s.software.pending.is_none()
+}
+
 fn ready(s: &State) -> bool {
-    s.connected
-        && !s.system_task_running
-        && s.software.pending.is_none()
-        && if s.software.source == 1 {
-            s.server_apps.applications.snap
-        } else {
-            s.software
-                .environment
-                .as_ref()
-                .is_some_and(|e| arcnix_core::software::software_install::supported(e.manager))
+    can_detect(s)
+        && match software_source(s) {
+            Source::Snap => s.server_apps.applications.snap,
+            Source::Native(manager) => supported(manager),
         }
 }
 
@@ -207,11 +200,7 @@ fn package_page(ui: Ui) -> impl Widget {
                     .content(i18n::bind("查询服务器软件，预览并执行软件安装。")),
             )),
             icon_action("重新识别系统", Icon::Refresh)
-                .enabled(
-                    state.map(|s| {
-                        s.connected && !s.system_task_running && s.software.pending.is_none()
-                    }),
-                )
+                .enabled(state.map(can_detect))
                 .on_press(move || detect.software_detect()),
         )),
         when(state.map(|s| !s.connected), move || {
@@ -421,16 +410,16 @@ fn package_table(ui: Ui) -> impl Widget {
     ))
 }
 
-pub(super) fn software_source(s: &State) -> arcnix_core::software::software_install::Source {
+pub(super) fn software_source(s: &State) -> Source {
     if s.software.source == 1 {
-        arcnix_core::software::software_install::Source::Snap
+        Source::Snap
     } else {
-        arcnix_core::software::software_install::Source::Native(
+        Source::Native(
             s.software
                 .environment
                 .as_ref()
                 .map(|e| e.manager)
-                .unwrap_or(arcnix_core::software::packages::PackageManager::Unknown),
+                .unwrap_or(PackageManager::Unknown),
         )
     }
 }
@@ -452,4 +441,73 @@ pub(crate) fn server_reply(
 }
 pub(crate) fn packages(ui: Ui) -> impl Widget {
     package_page(ui)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_worker_leaves_package_reads_retryable_and_preserves_the_view() {
+        let (sender, receiver) = worker::request_channel();
+        drop(receiver);
+        for (read, previous, next) in [
+            (PackageRead::Detect, true, true),
+            (PackageRead::Search, true, false),
+            (PackageRead::Installed, false, true),
+        ] {
+            let mut state = State::new(AppConfig::default(), String::new(), String::new());
+            state.connected = true;
+            state.software.source = 1;
+            state.server_apps.applications.snap = true;
+            state.software.installed_view = previous;
+            let action = read.action(software_source(&state), "curl").unwrap();
+            let Err(TrySendError::Disconnected(message)) = sender.send(Request {
+                epoch: 1,
+                serial: 7,
+                action,
+            }) else {
+                panic!("Expected a rejected worker request");
+            };
+            read.submitted(&mut state.software, Err(message));
+            assert!(ready(&state));
+            assert_eq!(state.software.error, message);
+            assert!(state.software.status.is_empty());
+            assert_eq!(state.software.installed_view, previous);
+            assert_eq!(software_source(&state), Source::Snap);
+
+            read.submitted(&mut state.software, Ok(8));
+            assert_eq!(state.software.pending, Some(8));
+            assert!(!ready(&state));
+            assert!(state.software.error.is_empty());
+            assert_eq!(state.software.installed_view, next);
+        }
+    }
+
+    #[test]
+    fn queries_match_the_source_and_only_search_uses_the_trimmed_input() {
+        let apt = Source::Native(PackageManager::Apt);
+        assert!(matches!(
+            PackageRead::Detect.action(apt, ""),
+            Ok(Action::PackageDetect)
+        ));
+        assert!(PackageRead::Search.action(apt, "  ").is_err());
+        assert!(
+            matches!(PackageRead::Search.action(apt, " curl "), Ok(Action::PackageSearch(query)) if query == "curl")
+        );
+        assert!(matches!(
+            PackageRead::Installed.action(apt, "curl"),
+            Ok(Action::PackageInstalled)
+        ));
+        for origin in [Source::Snap, Source::Native(PackageManager::Dnf)] {
+            for (read, expected) in [
+                (PackageRead::Search, Some("curl")),
+                (PackageRead::Installed, None),
+            ] {
+                assert!(matches!(read.action(origin, " curl "),
+                    Ok(Action::ServerApps(server_apps_worker::Action::SoftwareQuery { source, query }))
+                    if source == origin && query.as_deref() == expected));
+            }
+        }
+    }
 }
