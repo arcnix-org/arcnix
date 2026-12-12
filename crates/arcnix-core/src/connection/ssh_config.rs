@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{AuthMethod, ServerProfile};
+use crate::{AppConfig, AuthMethod, ServerProfile};
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_ALIASES: usize = 512;
@@ -25,6 +25,106 @@ impl ImportReport {
     pub fn warnings(&self) -> impl Iterator<Item = &String> {
         self.ignored_options_warning.iter().chain(&self.warnings)
     }
+}
+
+/// Rows in the OpenSSH preview. Equivalent aliases can be swapped, but only
+/// one of them can be imported. The first alias wins for noninteractive imports.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImportRow {
+    pub profile: ServerProfile,
+    pub existing: bool,
+    pub identical: bool,
+    pub first_alias: usize,
+    pub multiple_aliases: bool,
+}
+
+impl ImportRow {
+    pub fn can_import(&self, exclude_same_address: bool) -> bool {
+        !(self.identical || exclude_same_address && self.existing)
+    }
+}
+
+// Group similar addresses for the optional UI filter only. Exact identity
+// preserves a terminal DNS dot, just like the stored SSH trust endpoint.
+fn address(profile: &ServerProfile) -> String {
+    crate::store::host_key(profile.host.trim_end_matches('.'))
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct Login {
+    host: String,
+    port: u16,
+    username: String,
+    auth: AuthMethod,
+    private_key: Option<PathBuf>,
+}
+
+fn login(profile: &ServerProfile) -> Login {
+    Login {
+        host: crate::store::host_key(&profile.host),
+        port: profile.port,
+        username: profile.username.clone(),
+        auth: profile.auth.clone(),
+        private_key: profile.private_key.clone(),
+    }
+}
+
+pub fn import_rows(config: &AppConfig, profiles: Vec<ServerProfile>) -> Vec<ImportRow> {
+    let addresses: HashSet<_> = config.servers.iter().map(address).collect();
+    let saved: HashSet<_> = config.servers.iter().map(login).collect();
+    let mut groups = HashMap::new();
+    let mut rows = Vec::with_capacity(profiles.len());
+    for (index, profile) in profiles.into_iter().enumerate() {
+        let key = login(&profile);
+        let identical = saved.contains(&key);
+        let first_alias = *groups.entry(key).or_insert(index);
+        rows.push(ImportRow {
+            existing: addresses.contains(&address(&profile)),
+            identical,
+            first_alias,
+            multiple_aliases: first_alias != index,
+            profile,
+        });
+        if first_alias != index {
+            rows[first_alias].multiple_aliases = true;
+        }
+    }
+    rows
+}
+
+pub fn import_profiles(
+    existing: &AppConfig,
+    profiles: Vec<ServerProfile>,
+    exclude_same_address: bool,
+) -> Result<(AppConfig, usize, usize)> {
+    let mut config = existing.clone();
+    let mut imported = 0;
+    let mut skipped = 0;
+    for (index, row) in import_rows(existing, profiles).into_iter().enumerate() {
+        if !row.can_import(exclude_same_address) || row.first_alias != index {
+            skipped += 1;
+            continue;
+        }
+        let mut profile = row.profile;
+        let group = if let Some(g) = config
+            .groups
+            .iter()
+            .find(|g| g.name.eq_ignore_ascii_case("SSH Config"))
+        {
+            g.id.clone()
+        } else {
+            config.add_group("SSH Config")?
+        };
+        ensure!(
+            !config.servers.iter().any(|saved| saved.id == profile.id),
+            "Import would replace an existing server"
+        );
+        profile.group_id = Some(group);
+        config.upsert_server(profile)?;
+        imported += 1;
+    }
+    config.validate()?;
+    Ok((config, imported, skipped))
 }
 
 pub fn default_user_config_path() -> Option<PathBuf> {
@@ -389,6 +489,85 @@ fn tokenize(line: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_preserves_alternate_identities_and_reuses_group_case() {
+        let mut existing = AppConfig::default();
+        existing.add_group("ssh config").unwrap();
+        let first = ServerProfile {
+            name: "first".into(),
+            host: "localhost".into(),
+            username: "user".into(),
+            ..Default::default()
+        };
+        let mut alternate = first.clone();
+        alternate.id = crate::new_id();
+        alternate.name = "alternate".into();
+        alternate.auth = AuthMethod::PrivateKey;
+        alternate.private_key = Some("key.pem".into());
+        let (config, added, skipped) =
+            import_profiles(&existing, vec![first.clone(), first, alternate], false).unwrap();
+        assert_eq!((added, skipped), (2, 1));
+        assert_eq!(config.groups.len(), 1);
+        assert_eq!(config.servers.len(), 2);
+    }
+    #[test]
+    fn failed_import_leaves_original_untouched() {
+        let existing = AppConfig::default();
+        let good = ServerProfile {
+            name: "valid".into(),
+            host: "localhost".into(),
+            username: "user".into(),
+            ..Default::default()
+        };
+        assert!(import_profiles(&existing, vec![good, ServerProfile::default()], false).is_err());
+        assert!(existing.servers.is_empty());
+        assert!(existing.groups.is_empty());
+    }
+
+    #[test]
+    fn preview_and_commit_agree_on_aliases_without_merging_trust_endpoints() -> Result<()> {
+        let profiles = parse_config(
+            "Host one two\n HostName NODE\n User alice\nHost absolute\n HostName node.\n User alice\nHost alt\n HostName node\n Port 2200\n User alice\n",
+        )?.servers;
+        let empty = AppConfig::default();
+        let rows = import_rows(&empty, profiles.clone());
+        assert_eq!(
+            rows.iter().map(|r| r.first_alias).collect::<Vec<_>>(),
+            [0, 0, 2, 3]
+        );
+        assert!(rows[0].multiple_aliases && rows[1].multiple_aliases);
+        let (_, imported, skipped) = import_profiles(&empty, profiles.clone(), true)?;
+        assert_eq!((imported, skipped), (3, 1));
+
+        let (config, ..) = import_profiles(&empty, vec![profiles[1].clone()], true)?;
+        assert_eq!(config.servers[0].name, "two");
+        let rows = import_rows(&config, profiles.clone());
+        assert!(rows[0].identical && rows[1].identical);
+        assert!(rows[2].existing && !rows[2].identical);
+        assert!(rows[3].existing && !rows[3].identical);
+        assert_eq!(import_profiles(&config, profiles.clone(), true)?.1, 0);
+        assert_eq!(import_profiles(&config, profiles, false)?.1, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ipv6_spellings_share_an_endpoint_but_accounts_do_not() {
+        let mut config = AppConfig::default();
+        let profile = ServerProfile {
+            host: "[::1]".into(),
+            username: "alice".into(),
+            ..Default::default()
+        };
+        config.servers.push(profile.clone());
+        let mut same = profile;
+        same.host = "0:0:0:0:0:0:0:1".into();
+        let mut alternate = same.clone();
+        alternate.username = "bob".into();
+        let rows = import_rows(&config, vec![same, alternate]);
+        assert!(rows[0].identical);
+        assert!(rows[1].existing && !rows[1].identical);
+    }
 
     #[test]
     fn missing_hostname_and_port_use_the_alias_and_default_port() -> Result<()> {
