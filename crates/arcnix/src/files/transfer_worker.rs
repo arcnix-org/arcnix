@@ -291,6 +291,23 @@ impl Limiter {
         self.changed.notify_all();
     }
 
+    // Explorer may call GetData on the UI thread. Never queue behind a
+    // transfer that could itself be waiting for user interaction.
+    #[cfg(any(windows, test))]
+    pub(crate) fn try_stage_drag(&self) -> Result<impl Drop + '_> {
+        let mut state = self.state.lock().unwrap();
+        anyhow::ensure!(
+            state.active < state.limit,
+            "All transfer slots are busy. Retry the drag or use Download."
+        );
+        state.active += 1;
+        Ok(Permit {
+            limiter: self,
+            destination: None,
+            active: Cell::new(true),
+        })
+    }
+
     fn acquire(&self, run: &Run, destination: Option<String>) -> Result<Permit<'_>> {
         self.wait_for_slot(run, destination.as_deref())?;
         Ok(Permit {
@@ -1157,6 +1174,21 @@ mod tests {
                 path: path.into(),
             }),
         }
+    }
+
+    #[test]
+    fn drag_staging_shares_global_capacity_without_waiting() -> Result<()> {
+        let limiter = Limiter::default();
+        limiter.set_limit(1);
+        let (run, _events) = test_run("a");
+        let normal = limiter.acquire(&run, None)?;
+        assert!(limiter.try_stage_drag().is_err());
+        drop(normal);
+        let drag = limiter.try_stage_drag()?;
+        assert!(limiter.try_stage_drag().is_err());
+        drop(drag);
+        assert_eq!(limiter.state.lock().unwrap().active, 0);
+        Ok(())
     }
 
     #[test]

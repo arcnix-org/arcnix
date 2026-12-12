@@ -771,6 +771,8 @@ pub(crate) fn start_with_limiter(
         }
     });
     thread::spawn(move || {
+        #[cfg(windows)]
+        let drag_limiter = limiter.clone();
         let mut transfers =
             crate::transfer_worker::Pool::with_limiter(events.clone(), generation.clone(), limiter);
         let mut local_desktop: Option<super::local_desktop_worker::Session> = None;
@@ -1071,13 +1073,17 @@ pub(crate) fn start_with_limiter(
                     let fingerprint = fingerprint.clone();
                     let secret = secret.clone();
                     let generation = generation.clone();
+                    let limiter = drag_limiter.clone();
                     thread::spawn(move || {
                         if start.recv_blocking().is_err() {
                             return;
                         }
                         let result = (|| {
-                            let current = || generation.load(Ordering::Acquire) == epoch;
+                            let current = || {
+                                generation.load(Ordering::Acquire) == epoch && !reply.is_closed()
+                            };
                             anyhow::ensure!(current(), "SSH session changed");
+                            let _slot = limiter.try_stage_drag()?;
                             let session =
                                 PendingConnection::open_for_known_host(&profile, &fingerprint)?
                                     .authenticate(&secret, &fingerprint)?;
@@ -1093,10 +1099,7 @@ pub(crate) fn start_with_limiter(
                                     &parent.join(&file.name),
                                     &cancel,
                                     |_, _| {
-                                        cancel.store(
-                                            !current() || reply.is_closed(),
-                                            Ordering::Relaxed,
-                                        );
+                                        cancel.store(!current(), Ordering::Relaxed);
                                     },
                                 )?;
                             }
