@@ -116,11 +116,11 @@ mod tests {
         state.selected = key.clone();
         state.epoch = 1;
         state.keepalive_pending = true;
-        state.worker = Some((1, std::sync::mpsc::channel().0));
+        state.worker = Some((1, crate::worker::request_channel().0));
         let mut other = ServerSession::new(String::new());
         other.selected = Some("B".to_owned());
         other.epoch = 2;
-        other.worker = Some((2, std::sync::mpsc::channel().0));
+        other.worker = Some((2, crate::worker::request_channel().0));
         other.keepalive_pending = true;
         other.dialog = Some(Dialog::TextEditor);
         state.swap_session(&mut other);
@@ -144,7 +144,7 @@ mod tests {
         parked.keepalive_pending = true;
         state.route_reply(&key, 1, &heartbeat);
         assert!(state.parked[&key].keepalive_pending);
-        state.parked.get_mut(&key).unwrap().worker = Some((4, std::sync::mpsc::channel().0));
+        state.parked.get_mut(&key).unwrap().worker = Some((4, crate::worker::request_channel().0));
         state.route_reply(
             &key,
             1,
@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn only_the_pending_remote_operation_can_settle_after_disconnect() {
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
-        state.worker = Some((1, std::sync::mpsc::channel().0));
+        state.worker = Some((1, crate::worker::request_channel().0));
         state.epoch = 2;
         state.file_pending = Some(7);
         let mut reply = Response {
