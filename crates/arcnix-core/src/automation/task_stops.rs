@@ -413,14 +413,7 @@ pub fn report(
     Ok(Some(report))
 }
 pub fn source() -> String {
-    format!(
-        "{}\n{}\n{}\n{}",
-        include_str!("configuration_records.py"),
-        include_str!("record_maintenance.py"),
-        include_str!("record_cleanup.py"),
-        include_str!("task_stops.py")
-    )
-    .replace("\r\n", "\n")
+    crate::maintenance::programs::Program::TaskStops.source()
 }
 pub fn revision() -> String {
     hash(source().as_bytes())[..16].into()

@@ -11,6 +11,7 @@ pub mod configuration_templates;
 pub mod configurations;
 pub mod database_backups;
 pub mod export_download;
+pub(crate) mod programs;
 pub mod record_cleanup;
 pub mod record_maintenance;
 pub mod record_recovery;

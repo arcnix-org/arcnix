@@ -14,15 +14,7 @@ pub fn execution(
     password: bool,
 ) -> Result<crate::packages::Execution> {
     remote_tasks::validate_id(id)?;
-    let source = format!(
-        "{}\n{}\n{}\n{}\n{}",
-        include_str!("../automation/configuration_records.py"),
-        include_str!("../automation/record_maintenance.py"),
-        include_str!("cleanup_records.py"),
-        include_str!("audit_storage.py"),
-        include_str!("audit_details.py")
-    )
-    .replace("\r\n", "\n");
+    let source = crate::maintenance::programs::Program::AuditDetails.source();
     let bootstrap = format!(
         "import base64,sys,zlib\nns={{'__name__':'arcnix_audit_details'}}\nexec(compile(zlib.decompress(base64.b64decode('{}')),'<arcnix-audit-details>','exec'),ns)\ntry:ns['audit_details_main'](sys.argv[1])\nexcept BaseException as error:\n print('Cannot read audit cleanup details: '+str(error),file=sys.stderr);sys.exit(2)",
         record_maintenance::compressed(source.as_bytes())?

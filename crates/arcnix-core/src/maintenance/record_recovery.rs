@@ -236,15 +236,7 @@ impl Job {
     }
 }
 pub fn source() -> String {
-    format!(
-        "{}\n{}\n{}\n{}\n{}",
-        include_str!("../automation/configuration_records.py"),
-        include_str!("../automation/record_maintenance.py"),
-        include_str!("../automation/record_cleanup.py"),
-        include_str!("cleanup_records.py"),
-        include_str!("record_recovery.py")
-    )
-    .replace("\r\n", "\n")
+    crate::maintenance::programs::Program::Recovery.source()
 }
 
 #[cfg(test)]
