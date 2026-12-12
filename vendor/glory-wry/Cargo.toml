@@ -29,6 +29,8 @@ repository = "https://github.com/glory-rs/glory"
 [features]
 css = ["glory-html/css"]
 default = []
+# Avoid linking four opt-in native test binaries during headless workspace tests.
+window-tests = ["shell"]
 shell = [
     "dep:glory-core",
     "dep:glory-ui",
@@ -45,25 +47,25 @@ path = "src/lib.rs"
 name = "browser_window"
 path = "tests/browser_window.rs"
 harness = false
-required-features = ["shell"]
+required-features = ["window-tests"]
 
 [[test]]
 name = "clipboard_window"
 path = "tests/clipboard_window.rs"
 harness = false
-required-features = ["shell"]
+required-features = ["window-tests"]
 
 [[test]]
 name = "media_window"
 path = "tests/media_window.rs"
 harness = false
-required-features = ["shell"]
+required-features = ["window-tests"]
 
 [[test]]
 name = "window"
 path = "tests/window.rs"
 harness = false
-required-features = ["shell"]
+required-features = ["window-tests"]
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies.glory-core]
 workspace = true

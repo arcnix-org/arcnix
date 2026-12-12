@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/arcnix-core", "crates/arcnix"]
+members = ["crates/arcnix-core", "crates/arcnix", "vendor/glory-wry"]
+default-members = ["crates/arcnix-core", "crates/arcnix"]
 resolver = "3"
 
 [workspace.package]

@@ -18,7 +18,8 @@ def main():
     if args.tag != f"v{version}":
         parser.error(f"Tag {args.tag} does not match workspace version {version}")
     packages = {}
-    for member in workspace["members"]:
+    # The default members are the product packages. Workspace-only patches keep upstream versions.
+    for member in workspace["default-members"]:
         package = tomllib.loads((root / member / "Cargo.toml").read_text(encoding="utf-8"))["package"]
         actual = version if package.get("version") == {"workspace": True} else package.get("version")
         if actual != version:
