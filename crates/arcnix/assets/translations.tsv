@@ -261,6 +261,8 @@ SSH 配置文件路径	SSH configuration file
 {} · {} 项	{} · {} items
 已安装软件	Installed packages
 搜索结果	Search results
+已安装软件 · 仅显示前 {} 项	Installed packages · Showing only the first {} items
+搜索结果 · 仅显示前 {} 项，请缩小搜索范围	Search results · Showing only the first {} items. Narrow your search.
 软件包查询失败	Package query failed
 操作预览已就绪，尚未执行	Preview ready; nothing has run yet
 无法生成操作预览	Could not prepare the operation preview

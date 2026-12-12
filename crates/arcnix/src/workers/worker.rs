@@ -437,7 +437,7 @@ pub enum Update {
     },
     ConnectionLost(String),
     PackageEnvironment(Result<SystemEnvironment, String>),
-    PackageList(Result<Vec<packages::Package>, String>),
+    PackageList(Result<packages::PackagePage, String>),
     Metrics(Result<ResourceReading, String>),
     Ports(Result<arcnix_core::observability::resource_ports::Inventory, String>),
     PortTerminated(Result<(), String>),
@@ -3009,7 +3009,7 @@ mod tests {
         ));
         send(4, Action::PackageSearch("nginx".into()))?;
         match receive(&rx)?.update {
-            Update::PackageList(Ok(items)) => assert!(items.iter().any(|p| p.name == "nginx")),
+            Update::PackageList(Ok(items)) => assert!(items.rows.iter().any(|p| p.name == "nginx")),
             _ => anyhow::bail!("expected package search results"),
         }
         send(5, Action::PackageInstalled)?;

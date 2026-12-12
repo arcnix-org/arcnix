@@ -1,4 +1,6 @@
-use arcnix_core::software::packages::{Package, PackageAction, PackageManager, SystemEnvironment};
+use arcnix_core::software::packages::{
+    Package, PackageAction, PackageManager, PackagePage, SystemEnvironment,
+};
 use arcnix_core::software::software_install::{Source, supported};
 
 use crate::*;
@@ -18,7 +20,7 @@ pub(crate) struct SoftwareState {
 
 pub(crate) enum Event {
     Environment(std::result::Result<SystemEnvironment, String>),
-    Packages(std::result::Result<Vec<Package>, String>),
+    Packages(std::result::Result<PackagePage, String>),
 }
 
 #[derive(Clone, Copy)]
@@ -145,17 +147,24 @@ pub(crate) fn event(ui: &Ui, serial: u64, event: Event) {
             ui.state.revise(|s| {
                 s.software.pending = None;
                 match result {
-                    Ok(packages) => {
-                        s.software.status = format!(
-                            "{} · {} 项",
-                            if s.software.installed_view {
-                                "已安装软件"
-                            } else {
-                                "搜索结果"
-                            },
-                            packages.len()
-                        );
-                        s.software.packages = packages;
+                    Ok(page) => {
+                        s.software.status = match (s.software.installed_view, page.truncated) {
+                            (true, true) => format!("已安装软件 · 仅显示前 {} 项", page.rows.len()),
+                            (false, true) => format!(
+                                "搜索结果 · 仅显示前 {} 项，请缩小搜索范围",
+                                page.rows.len()
+                            ),
+                            (installed, false) => format!(
+                                "{} · {} 项",
+                                if installed {
+                                    "已安装软件"
+                                } else {
+                                    "搜索结果"
+                                },
+                                page.rows.len()
+                            ),
+                        };
+                        s.software.packages = page.rows;
                         s.software.error.clear();
                     }
                     Err(e) => {
@@ -432,7 +441,10 @@ pub(crate) fn server_reply(
         return app_center_ui::event(ui, serial, result);
     }
     let result = match result {
-        Ok(server_apps_worker::Reply::SoftwarePackages(rows)) => Ok(rows),
+        Ok(server_apps_worker::Reply::SoftwarePackages(rows)) => Ok(PackagePage {
+            rows,
+            truncated: false,
+        }),
         Err(e) => Err(e),
         _ => Err("Invalid software query response".into()),
     };

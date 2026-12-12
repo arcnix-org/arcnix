@@ -12,21 +12,25 @@ pub trait PackageInventoryReader {
         &self,
         environment: &packages::SystemEnvironment,
     ) -> Result<Vec<packages::Package>> {
-        self.package_inventory_while(environment, None, &|| true)
+        Ok(self
+            .package_inventory_while(environment, None, &|| true)?
+            .rows)
     }
     fn search_packages(
         &self,
         environment: &packages::SystemEnvironment,
         query: &str,
     ) -> Result<Vec<packages::Package>> {
-        self.package_inventory_while(environment, Some(query), &|| true)
+        Ok(self
+            .package_inventory_while(environment, Some(query), &|| true)?
+            .rows)
     }
     fn package_inventory_while(
         &self,
         environment: &packages::SystemEnvironment,
         query: Option<&str>,
         active: &dyn Fn() -> bool,
-    ) -> Result<Vec<packages::Package>>;
+    ) -> Result<packages::PackagePage>;
 }
 
 pub trait PackageChangePlanner {
@@ -80,9 +84,12 @@ impl PackageInventoryReader for RemoteSession {
         environment: &packages::SystemEnvironment,
         query: Option<&str>,
         active: &dyn Fn() -> bool,
-    ) -> Result<Vec<packages::Package>> {
+    ) -> Result<packages::PackagePage> {
         if environment.manager.uses_native_terminal() {
-            return native_packages::query(self, environment.manager, query);
+            return Ok(packages::PackagePage {
+                rows: native_packages::query(self, environment.manager, query)?,
+                truncated: false,
+            });
         }
         self.require_linux_capability("Package inventory")?;
         packages::inventory_while(self, environment, query, active)
