@@ -630,7 +630,9 @@ fn dense_pdf_page_preserves_every_row_and_releases_all_strips() {
     let mut pixels = Pixmap::new(2048, 1025);
     for (i, p) in pixels
         .data_as_u8_slice_mut()
-        .chunks_exact_mut(4)
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
         .enumerate()
     {
         let y = (i / 2048) as u16;
@@ -646,7 +648,7 @@ fn dense_pdf_page_preserves_every_row_and_releases_all_strips() {
         let bytes = file.read_range(0, file.len() as usize).unwrap();
         let decoded = Pixmap::from_png(std::io::Cursor::new(bytes)).unwrap();
         assert_eq!(decoded.width(), 2048);
-        for row in decoded.data_as_u8_slice().chunks_exact(2048 * 4) {
+        for row in decoded.data_as_u8_slice().as_chunks::<{ 2048 * 4 }>().0 {
             assert_eq!(&row[..4], &[y as u8, (y >> 8) as u8, 42, 255]);
             y += 1;
         }
@@ -655,6 +657,7 @@ fn dense_pdf_page_preserves_every_row_and_releases_all_strips() {
     drop(page);
     assert_eq!(budget.usage().2, 0);
 }
+
 #[test]
 fn pdf_reports_rendered_page_bytes_and_skips_abandoned_documents() {
     let pdf = pdf_fixture(0);
