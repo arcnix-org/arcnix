@@ -1305,6 +1305,13 @@ impl Ui {
                     self.record_log(log);
                 }
             }
+            (target, Update::ServerApps(result))
+                if self
+                    .state
+                    .with(|s| s.is_desktop_save(&target, server, serial, &result)) =>
+            {
+                self.desktop_save_reply(&target, server, serial, *result);
+            }
             (target, Update::ConnectionLost(message)) => {
                 let logs = self
                     .state
