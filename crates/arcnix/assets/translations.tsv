@@ -198,6 +198,9 @@ CPU 使用率	CPU usage
 排除同地址条目	Exclude same-address entries
 未找到可导入的服务器。	No importable servers found.
 完全重复	Exact match
+同地址，别名择一	Same address, choose one alias
+别名择一	Choose one alias
+服务器列表已更改，请重新打开导入预览。	The server list changed. Reopen the import preview.
 同地址	Same address
 导入所选服务器	Import selected servers
 SSH / SFTP · 凭据不写入配置	SSH / SFTP · Credentials are not stored

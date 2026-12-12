@@ -1981,60 +1981,6 @@ fn rename_action(
         ))
     }
 }
-fn same_ssh_host(left: &str, right: &str) -> bool {
-    use std::net::IpAddr;
-    fn normalize(host: &str) -> &str {
-        let host = host.trim().trim_end_matches('.');
-        host.strip_prefix('[')
-            .and_then(|ip| ip.strip_suffix(']'))
-            .unwrap_or(host)
-    }
-    let left = normalize(left);
-    let right = normalize(right);
-    left.eq_ignore_ascii_case(right)
-        || matches!((left.parse::<IpAddr>(), right.parse::<IpAddr>()), (Ok(a), Ok(b)) if a == b)
-}
-
-fn same_ssh_identity(left: &ServerProfile, right: &ServerProfile) -> bool {
-    same_ssh_host(&left.host, &right.host)
-        && left.port == right.port
-        && left.username == right.username
-        && left.auth == right.auth
-        && left.private_key == right.private_key
-}
-
-fn import_profiles(
-    existing: &AppConfig,
-    profiles: Vec<ServerProfile>,
-) -> anyhow::Result<(AppConfig, usize, usize)> {
-    let mut config = existing.clone();
-    let mut imported = 0;
-    let mut skipped = 0;
-    for mut profile in profiles {
-        if config
-            .servers
-            .iter()
-            .any(|p| same_ssh_identity(p, &profile))
-        {
-            skipped += 1;
-            continue;
-        }
-        let group = if let Some(g) = config
-            .groups
-            .iter()
-            .find(|g| g.name.eq_ignore_ascii_case("SSH Config"))
-        {
-            g.id.clone()
-        } else {
-            config.add_group("SSH Config")?
-        };
-        profile.group_id = Some(group);
-        config.upsert_server(profile)?;
-        imported += 1;
-    }
-    config.validate()?;
-    Ok((config, imported, skipped))
-}
 fn pane_entries(s: &State, remote: bool) -> Vec<FileEntry> {
     file_browser::entries(s, remote)
 }
@@ -3136,40 +3082,6 @@ mod tests {
             ..Default::default()
         };
         assert!(!needs_no_credentials(&password));
-    }
-    #[test]
-    fn import_preserves_alternate_identities_and_reuses_group_case() {
-        let mut existing = AppConfig::default();
-        existing.add_group("ssh config").unwrap();
-        let first = ServerProfile {
-            name: "first".into(),
-            host: "localhost".into(),
-            username: "user".into(),
-            ..Default::default()
-        };
-        let mut alternate = first.clone();
-        alternate.id = new_id();
-        alternate.name = "alternate".into();
-        alternate.auth = AuthMethod::PrivateKey;
-        alternate.private_key = Some("key.pem".into());
-        let (config, added, skipped) =
-            import_profiles(&existing, vec![first.clone(), first, alternate]).unwrap();
-        assert_eq!((added, skipped), (2, 1));
-        assert_eq!(config.groups.len(), 1);
-        assert_eq!(config.servers.len(), 2);
-    }
-    #[test]
-    fn failed_import_leaves_original_untouched() {
-        let existing = AppConfig::default();
-        let good = ServerProfile {
-            name: "valid".into(),
-            host: "localhost".into(),
-            username: "user".into(),
-            ..Default::default()
-        };
-        assert!(import_profiles(&existing, vec![good, ServerProfile::default()]).is_err());
-        assert!(existing.servers.is_empty());
-        assert!(existing.groups.is_empty());
     }
     #[test]
     fn directory_response_cannot_restore_invalidated_draft() {
