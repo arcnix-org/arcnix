@@ -214,6 +214,20 @@ pub(crate) fn bridge(ui: Ui) -> impl Widget {
     ))
 }
 
+pub(crate) const UPLOAD_PREFIX: &str = "glory:native:upload:";
+
+pub(crate) fn file_events_script() -> String {
+    include_str!("../../assets/file-list-events.js")
+        .replace("__ARCNIX_UPLOAD_PREFIX__", UPLOAD_PREFIX)
+}
+
+#[test]
+fn only_uploads_use_the_registered_native_route() {
+    let script = file_events_script();
+    assert_eq!(script.matches(UPLOAD_PREFIX).count(), 1);
+    assert!(!"glory:native:other:".starts_with(UPLOAD_PREFIX));
+}
+
 #[cfg(windows)]
 pub(crate) fn windows_drop(
     view: &wry::WebView,
@@ -241,7 +255,7 @@ pub(crate) fn windows_drop(
         let mut text = PWSTR::null();
         args.TryGetWebMessageAsString(&mut text)?;
         let text = CoTaskMemPWSTR::from(text).to_string();
-        let Some(target) = text.strip_prefix("glory:native:upload:") else {
+        let Some(target) = text.strip_prefix(UPLOAD_PREFIX) else {
             return Ok(());
         };
         let drop = (|| -> Result<_> {

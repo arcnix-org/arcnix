@@ -70,7 +70,10 @@ pub use tao::platform::windows::WindowExtWindows as NativeWindowExtWindows;
 pub use tao::window::{Fullscreen, Window as NativeWindow};
 pub struct Config {
     /// Install platform integrations on the main application WebView.
-    /// String messages prefixed with `glory:native:` are reserved for these integrations.
+    /// Reserve only the IPC prefix handled by a separate WebView2 listener.
+    #[cfg(windows)]
+    pub native_ipc_prefix: Option<&'static str>,
+    /// Called once after creation. Does not change IPC routing.
     #[cfg(windows)]
     pub webview_created: Option<Box<dyn FnOnce(&wry::WebView) -> Result<(), ShellError>>>,
     /// Observe filesystem drops without replacing WebKit's own HTML drag handling.
@@ -97,6 +100,8 @@ impl Default for Config {
         Self {
             webview_data_directory: None,
             native: None,
+            #[cfg(windows)]
+            native_ipc_prefix: None,
             #[cfg(windows)]
             webview_created: None,
             #[cfg(not(windows))]
@@ -364,7 +369,7 @@ impl Shell {
             None => WebViewBuilder::new(),
         };
         #[cfg(windows)]
-        let native_messages = config.webview_created.is_some();
+        let native_prefix = config.native_ipc_prefix.filter(|p| !p.is_empty());
         let builder = builder
             .with_asynchronous_custom_protocol("glory".into(), move |_, request, responder| {
                 let path = request.uri().path();
@@ -435,7 +440,7 @@ impl Shell {
             .with_ipc_handler(move |request| {
                 // Callbacks never borrow UI or invoke user closures.
                 #[cfg(windows)]
-                if native_messages && request.body().starts_with("glory:native:") {
+                if native_prefix.is_some_and(|prefix| request.body().starts_with(prefix)) {
                     return;
                 }
                 let _ = ipc.post(request.into_body());
