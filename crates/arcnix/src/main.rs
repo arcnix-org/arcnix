@@ -1193,7 +1193,24 @@ impl Ui {
                 if state.with(|s| server_desktop::launcher_running(s, WorkspacePage::Browser)) { events.open_web_browser(); }
                 events.log("SSH 认证成功");events.server_apps_connected();events.auto_start_port_forwards();if sftp{events.send(Action::ResumeOffice(events.store.as_ref().clone()));events.refresh(true);events.files_enter();}else{events.log("服务器未启用 SFTP；SSH 系统软件管理仍可使用。");}events.terminal_enter();events.pgadmin_enter();events.observability_enter();if state.with(|s|s.workspace_page==WorkspacePage::AppCenter){events.software_detect();}}
             Update::Disconnected=>events.log("连接已断开"),
-            Update::Local(path,entries)=>{if !accepts_listing(state.with(|s|s.local_request),response.serial){return;}state.revise(|s|{s.local_path=local_display(&path);s.local_ready=true;s.local=entries;file_browser::listed(s,false);if !s.background{s.config.local_directory=Some(path.clone());};if let Some(profile)=s.config.servers.iter_mut().find(|p|Some(&p.id)==s.selected.as_ref())&& profile.locations.remember_paths{profile.locations.last_local=Some(path);}});events.save();}
+            Update::Local(path,entries)=>{if !accepts_listing(state.with(|s|s.local_request),response.serial){return;}let changed = state.revise(|s| {
+                    s.local_path = local_display(&path);
+                    s.local_ready = true;
+                    s.local = entries;
+                    file_browser::listed(s, false);
+                    let mut changed = !s.background && s.config.local_directory.as_ref() != Some(&path);
+                    if changed {
+                        s.config.local_directory = Some(path.clone());
+                    }
+                    if let Some(profile) = s.config.servers.iter_mut().find(|p| Some(&p.id) == s.selected.as_ref())
+                        && profile.locations.remember_paths && profile.locations.last_local.as_ref() != Some(&path) {
+                        profile.locations.last_local = Some(path);
+                        changed = true;
+                    }
+                    changed
+                });
+                if changed { events.save(); }
+            }
             Update::Remote(path, entries, skipped) => {
                 if !accepts_listing(state.with(|s| s.remote_request), response.serial) {
                     return;
@@ -1201,18 +1218,21 @@ impl Ui {
                 if skipped > 0 {
                     events.error(format!("已跳过 {skipped} 个名称不是 UTF-8 的项目，目录：{path}"));
                 }
-                state.revise(|s| {
+                let changed = state.revise(|s| {
+                    let mut changed = false;
                     file_browser::remote_listed(s, &path);
                     s.remote_path = path.clone();
                     if let Some(profile) = s.config.servers.iter_mut().find(|p| Some(&p.id) == s.selected.as_ref())
-                        && profile.locations.remember_paths {
+                        && profile.locations.remember_paths && profile.locations.last_remote.as_ref() != Some(&path) {
                         profile.locations.last_remote = Some(path);
+                        changed = true;
                     }
                     s.remote_ready = true;
                     s.remote = entries;
                     file_browser::listed(s, true);
+                    changed
                 });
-                events.save();
+                if changed { events.save(); }
             },
             Update::Children{remote:true,result,..} if state.with(|s|s.images.directory_request == Some(response.serial)) =>
                 state.revise(|s|image_viewer::listed(s,result.unwrap_or_default())),
@@ -1347,8 +1367,7 @@ impl Ui {
             self.log("配置读取失败，已禁止覆盖。请修复配置文件后重新启动。");
             return;
         }
-        let config = self.state.with(|s| s.config.clone());
-        if let Err(e) = self.store.save(&config) {
+        if let Err(e) = self.state.with(|s| self.store.save(&s.config)) {
             self.log(format!("保存失败: {e:#}"));
         }
     }
