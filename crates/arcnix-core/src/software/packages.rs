@@ -237,33 +237,76 @@ fn literal_query(query: &str) -> Result<String> {
         })
         .collect())
 }
+// Search already has summaries from apt-cache. Keep dpkg output below the
+// SSH command limit for large inventories by asking only for version and status.
+const VERSION_COMMAND: &str = "# arcnix:packages:installed\nLC_ALL=C dpkg-query -W -f='${binary:Package}\\t${Version}\\t${db:Status-Abbrev}\\n'";
+
+fn installed_rows(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    text.lines().filter_map(|line| {
+        let mut fields = line.splitn(4, '\t');
+        let name = fields.next()?;
+        let version = fields.next()?;
+        let status = fields.next()?;
+        if validate_package(name).is_err()
+            || status.as_bytes().get(1) != Some(&b'i')
+            || status.as_bytes().get(2).is_some_and(|c| *c != b' ')
+        {
+            return None;
+        }
+        Some((name, version, fields.next().unwrap_or("")))
+    })
+}
 pub fn parse_installed(text: &str) -> Vec<Package> {
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.splitn(4, '\t');
-            let name = fields.next()?;
-            let version = fields.next()?;
-            let status = fields.next()?;
-            if validate_package(name).is_err()
-                || status.as_bytes().get(1) != Some(&b'i')
-                || status.as_bytes().get(2).is_some_and(|c| *c != b' ')
-            {
-                return None;
-            }
-            Some(Package {
-                name: name.into(),
-                version: version.into(),
-                summary: fields.next().unwrap_or("").into(),
-                installed: true,
-            })
+    installed_rows(text)
+        .map(|(name, version, summary)| Package {
+            name: name.into(),
+            version: version.into(),
+            summary: summary.into(),
+            installed: true,
         })
         .collect()
 }
 pub fn installed(session: &RemoteSession, env: &SystemEnvironment) -> Result<Vec<Package>> {
     require_apt(env)?;
-    let mut rows = parse_installed(&output(session, INSTALLED_COMMAND)?);
+    installed_page(&output(session, VERSION_COMMAND)?, |command| {
+        output(session, command)
+    })
+}
+
+fn installed_page(
+    inventory: &str,
+    mut fetch: impl FnMut(&str) -> Result<String>,
+) -> Result<Vec<Package>> {
+    let mut names: Vec<_> = installed_rows(inventory).map(|(name, ..)| name).collect();
+    names.sort_unstable();
+    names.dedup();
+    names.truncate(INSTALLED_LIMIT);
+    let mut rows = Vec::new();
+    let mut remaining = names.as_slice();
+    // Only request descriptions for visible packages. Keep each SSH request
+    // below 32 KiB even for long architecture-qualified names.
+    while !remaining.is_empty() {
+        let mut command = format!("{INSTALLED_COMMAND} --");
+        let mut count = 0;
+        for name in remaining {
+            if command.len() + name.len() + 3 > 30 * 1024 {
+                break;
+            }
+            command.push(' ');
+            command.push_str(&quote(name));
+            count += 1;
+        }
+        ensure!(count > 0, "Package name exceeds command limit");
+        let (batch, rest) = remaining.split_at(count);
+        rows.extend(
+            parse_installed(&fetch(&command)?)
+                .into_iter()
+                .filter(|p| batch.binary_search(&p.name.as_str()).is_ok()),
+        );
+        remaining = rest;
+    }
     rows.sort_by(|a, b| a.name.cmp(&b.name));
-    rows.truncate(INSTALLED_LIMIT);
+    rows.dedup_by(|a, b| a.name == b.name);
     Ok(rows)
 }
 pub fn search(
@@ -278,30 +321,45 @@ pub fn search(
         quote(&query)
     );
     let results = output(session, &command)?;
-    let installed = parse_installed(&output(session, INSTALLED_COMMAND)?);
-    let index: HashMap<_, _> = installed.iter().map(|p| (p.name.as_str(), p)).collect();
+    search_rows(&results, || output(session, VERSION_COMMAND))
+}
+
+fn search_rows(results: &str, versions: impl FnOnce() -> Result<String>) -> Result<Vec<Package>> {
     let mut rows = Vec::new();
-    let mut seen = HashSet::new();
+    let mut index = HashMap::new();
     for line in results.lines() {
         let Some((name, summary)) = line.split_once(" - ") else {
             continue;
         };
-        if validate_package(name).is_err() || !seen.insert(name.to_owned()) {
+        if validate_package(name).is_err() || index.contains_key(name) {
             continue;
         }
-        let previous = index.get(name).copied().or_else(|| {
-            installed
-                .iter()
-                .find(|p| p.name.split(':').next() == Some(name))
-        });
+        index.insert(name, rows.len());
         rows.push(Package {
             name: name.into(),
             summary: summary.into(),
-            version: previous.map(|p| p.version.clone()).unwrap_or_default(),
-            installed: previous.is_some(),
+            version: String::new(),
+            installed: false,
         });
         if rows.len() == SEARCH_LIMIT {
             break;
+        }
+    }
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+    for (name, version, _) in installed_rows(&versions()?) {
+        if let Some(&i) = index.get(name) {
+            rows[i].installed = true;
+            rows[i].version = version.into();
+        }
+        // Use the first architecture match until an exact match is available.
+        if let Some((base, _)) = name.split_once(':')
+            && let Some(&i) = index.get(base)
+            && !rows[i].installed
+        {
+            rows[i].installed = true;
+            rows[i].version = version.into();
         }
     }
     Ok(rows)
@@ -493,6 +551,77 @@ mod tests {
         info.sudo_available = false;
         assert!(build_execution(&info, &plan, false).is_err());
     }
+    #[test]
+    fn installed_page_fetches_only_the_sorted_visible_names() {
+        let mut inventory = String::from("invalid*\t8\tii \nremoved\t8\trc \n");
+        for i in (0..=INSTALLED_LIMIT).rev() {
+            inventory.push_str(&format!("pkg{i:04}\t8\tii \n"));
+        }
+        let rows = installed_page(&inventory, |command| {
+            let args = command.strip_prefix(INSTALLED_COMMAND).unwrap();
+            assert!(args.starts_with(" -- 'pkg0000'"));
+            assert!(args.ends_with("'pkg0999'"));
+            assert_eq!(args.split_whitespace().count(), INSTALLED_LIMIT + 1);
+            Ok("pkg0999\t8\tii \nother\t8\tii \npkg0000\t9\tii \ttext\n".into())
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].summary, "text");
+        assert!(
+            installed_page("", |_| panic!("unbounded query"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn long_package_names_split_into_bounded_commands() {
+        let inventory = (0..INSTALLED_LIMIT)
+            .map(|i| format!("pkg{i:04}{}\t8\tii \n", "a".repeat(120)))
+            .collect::<String>();
+        let mut seen = Vec::new();
+        installed_page(&inventory, |command| {
+            assert!(command.len() <= 30 * 1024);
+            let args = command
+                .strip_prefix(INSTALLED_COMMAND)
+                .unwrap()
+                .strip_prefix(" -- ")
+                .unwrap();
+            seen.extend(
+                args.split_whitespace()
+                    .map(|s| s.trim_matches('\'').to_owned()),
+            );
+            Ok(String::new())
+        })
+        .unwrap();
+        assert!(
+            seen.iter()
+                .map(String::as_str)
+                .eq(installed_rows(&inventory).map(|(name, ..)| name))
+        );
+    }
+
+    #[test]
+    fn search_joins_only_matching_versions_and_prefers_exact_names() {
+        let rows = search_rows(
+            "libxy - main\nlibxy - duplicate\nlibxy:amd64 - arch\ncurl - transfer\nold - gone",
+            || Ok("libxy:amd64\t1\tii \nlibxy\t2\tii \ncurl:arm64\t3\thi \nold\t4\trc \n".into()),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].summary, "main");
+        assert_eq!(
+            rows.iter().map(|p| p.version.as_str()).collect::<Vec<_>>(),
+            ["2", "1", "3", ""]
+        );
+        assert!(!rows[3].installed);
+        assert!(
+            search_rows("bad", || panic!("unexpected dpkg query"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn only_truly_installed_dpkg_states_are_listed() {
         let packages = parse_installed(
