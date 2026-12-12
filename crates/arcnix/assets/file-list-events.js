@@ -339,7 +339,7 @@
                     const files = Array.from(event.dataTransfer.files);
                     if (!files.length) throw new Error('Empty drop');
                     window.chrome.webview.postMessageWithAdditionalObjects(
-                        'glory:native:upload:' + JSON.stringify(uploadDestination(upload)), files);
+                        '__ARCNIX_UPLOAD_PREFIX__' + JSON.stringify(uploadDestination(upload)), files);
                 } catch {
                     document.querySelector('.files-upload-error')?.click();
                 }

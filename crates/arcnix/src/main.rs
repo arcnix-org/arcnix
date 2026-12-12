@@ -2940,6 +2940,8 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             #[cfg(windows)]
             webview_data_directory: Some(ui.webview_data_root.join("shell")),
             #[cfg(windows)]
+            native_ipc_prefix: Some(files_transfer::UPLOAD_PREFIX),
+            #[cfg(windows)]
             webview_created: Some(Box::new(move |view| {
                 files_transfer::windows_drop(view, dropped)?;
                 file_drag_export::install(view, &drag_webview)
@@ -2978,7 +2980,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                     include_str!("../assets/system-theme.js"),
                     include_str!("../assets/desktop-frame.js"),
                     include_str!("../assets/shortcut-chords.js"),
-                    include_str!("../assets/file-list-events.js"),
+                    &files_transfer::file_events_script(),
                     include_str!("../assets/file-sidebar.js"),
                     include_str!("../assets/desktop-customization.js"),
                     include_str!("../assets/settings-controls.js"),
