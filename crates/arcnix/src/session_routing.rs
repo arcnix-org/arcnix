@@ -1,6 +1,7 @@
 //! Resolve worker instances before borrowing a workspace. Request serials are
 //! process-wide and the first one sent to each worker identifies its lifetime.
-use crate::{State, Update, accepts_response, worker::Response};
+use crate::worker::Response;
+use crate::{State, Update, accepts_response};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Target {
