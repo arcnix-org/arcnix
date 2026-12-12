@@ -1,7 +1,7 @@
 //! Running a container from an image: a Compose project in
 //! `~/.arcnix/apps/<name>`, written and started by the same server task as
 //! App Center's Compose installs, and managed afterwards in Projects.
-use arcnix_core::container_app::{self, ContainerApp, Port, Protocol, Restart, Volume};
+use arcnix_core::software::container_app::{self, ContainerApp, Port, Protocol, Restart, Volume};
 
 use super::*;
 

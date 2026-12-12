@@ -1,9 +1,9 @@
 use anyhow::{Result, ensure};
 
-use crate::operations::Snippet;
-use crate::packages::{self, PackageManager, SystemEnvironment};
-use crate::remote::RemoteSession;
-use crate::scripts::Template;
+use crate::automation::operations::Snippet;
+use crate::automation::scripts::Template;
+use crate::connection::remote::RemoteSession;
+use crate::software::packages::{self, PackageManager, SystemEnvironment};
 
 pub const SCRIPT_ID: &str = "builtin:system-update";
 
@@ -90,7 +90,7 @@ pub fn read(remote: &RemoteSession) -> Result<Snapshot> {
             archive_notice = "Could not read the APT source configuration.";
         }
     }
-    let hosted = provider.is_some() && crate::remote_tasks::preflight(remote).is_ok();
+    let hosted = provider.is_some() && crate::automation::remote_tasks::preflight(remote).is_ok();
     Ok(Snapshot {
         environment,
         provider,

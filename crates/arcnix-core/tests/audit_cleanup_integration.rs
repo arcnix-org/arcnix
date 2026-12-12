@@ -9,9 +9,9 @@ fn audit_cleanup_survives_submission_and_preserves_protected_and_partial_evidenc
     use std::time::{Duration, Instant};
 
     use anyhow::ensure;
+    use arcnix_core::automation::remote_tasks as jobs;
     use arcnix_core::maintenance::record_maintenance::Account;
     use arcnix_core::maintenance::{audit_cleanup as cleanup, audit_storage as audit};
-    use arcnix_core::remote_tasks as jobs;
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {
         let mut child = Command::new("wsl.exe")
@@ -34,7 +34,7 @@ fn audit_cleanup_survives_submission_and_preserves_protected_and_partial_evidenc
         );
         Ok(String::from_utf8(out.stdout)?)
     };
-    let token = arcnix_core::new_id();
+    let token = arcnix_core::config::model::new_id();
     let base = format!("/tmp/arcnix-audit-storage-{token}-cleanup");
     let description = format!("Arcnix audit cleanup fixture {token}");
     let mut units = Vec::<String>::new();

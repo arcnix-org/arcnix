@@ -1,7 +1,7 @@
 //! An in-memory editor. Remote contents are never put in configuration or logs.
 use std::collections::BTreeMap;
 
-use arcnix_core::text_files::Document;
+use arcnix_core::files::text_files::Document;
 use pulldown_cmark::{Event as MarkdownEvent, Options, Parser, Tag, TagEnd, html};
 
 use crate::*;
@@ -166,7 +166,7 @@ impl Editor {
     fn encode(&self) -> anyhow::Result<Vec<u8>> {
         match &self.document {
             Some(doc) => doc.encode(&self.draft),
-            None => arcnix_core::text_files::encode(&self.draft, false, false),
+            None => arcnix_core::files::text_files::encode(&self.draft, false, false),
         }
     }
 
@@ -210,7 +210,10 @@ pub(crate) fn open(ui: &Ui, path: &str) {
 }
 
 pub(crate) fn window_page(window: u32) -> WorkspacePage {
-    window_tabs::page(arcnix_core::server_apps::DesktopApp::Editor, window)
+    window_tabs::page(
+        arcnix_core::desktop::server_apps::DesktopApp::Editor,
+        window,
+    )
 }
 
 pub(crate) fn accepts_drop(s: &State, window: u32) -> bool {
@@ -490,7 +493,7 @@ pub(crate) fn save_as(
     ui: &Ui,
     id: u64,
     path: String,
-    replace: Option<arcnix_core::text_files::TextSnapshot>,
+    replace: Option<arcnix_core::files::text_files::TextSnapshot>,
 ) {
     let surface = Surface::Desktop(id);
     if ui
@@ -599,7 +602,7 @@ pub(crate) fn event(
             file_open::remember(
                 ui,
                 &path,
-                arcnix_core::file_associations::FileApp::TextEditor,
+                arcnix_core::files::file_associations::FileApp::TextEditor,
             );
         }
     }
@@ -802,7 +805,7 @@ fn body(ui: Ui, surface: Surface) -> impl Widget {
                                     .editor_mut(s)
                                     .filter(|e| e.pending.is_none() && !e.preview)
                                 {
-                                    if value.len() <= arcnix_core::text_files::LIMIT {
+                                    if value.len() <= arcnix_core::files::text_files::LIMIT {
                                         editor.dirty = editor
                                             .document
                                             .as_ref()

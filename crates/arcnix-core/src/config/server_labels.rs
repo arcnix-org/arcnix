@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use anyhow::{Result, ensure};
 
-use crate::ServerProfile;
+use crate::config::model::ServerProfile;
 
 fn label(value: &str) -> bool {
     !value.is_empty()

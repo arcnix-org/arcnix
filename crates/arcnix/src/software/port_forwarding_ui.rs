@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::browser_proxy::Diagnosis;
-use arcnix_core::port_forwarding::{
+use arcnix_core::connection::browser_proxy::Diagnosis;
+use arcnix_core::connection::port_forwarding::{
     BindScope, ForwardKind, MAX_RULES_PER_SERVER, PortForwardRule, TunnelEvent, validate_rules,
 };
 
@@ -134,7 +134,10 @@ impl RuleForm {
             (host, port)
         };
         let rule = PortForwardRule {
-            id: self.editing_id.clone().unwrap_or_else(arcnix_core::new_id),
+            id: self
+                .editing_id
+                .clone()
+                .unwrap_or_else(arcnix_core::config::model::new_id),
             name: self.name.trim().to_owned(),
             kind: self.kind,
             bind_scope: self.bind_scope,

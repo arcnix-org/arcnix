@@ -7,7 +7,7 @@ fn records_survive_clients_paginate_and_never_follow_log_links() -> anyhow::Resu
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use arcnix_core::{remote_tasks as jobs, task_records as records};
+    use arcnix_core::automation::{remote_tasks as jobs, task_records as records};
     let distribution = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {
         let mut child = Command::new("wsl.exe")
@@ -31,10 +31,13 @@ fn records_survive_clients_paginate_and_never_follow_log_links() -> anyhow::Resu
             jobs::quote(script)
         ))
     };
-    let base = format!("/tmp/arcnix-records-{}", arcnix_core::new_id());
+    let base = format!(
+        "/tmp/arcnix-records-{}",
+        arcnix_core::config::model::new_id()
+    );
     let home = format!("{base}/home 中文 '$");
     let root = format!("{home}/.local/state/arcnix/tasks");
-    let live = arcnix_core::new_id();
+    let live = arcnix_core::config::model::new_id();
     let result = (|| -> anyhow::Result<()> {
         run(&format!("mkdir -p -- {}", jobs::quote(&home)))?;
         let empty = records::parse_page(&read(&records::list_command(&home, 0)?)?, 0)?;

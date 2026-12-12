@@ -1,5 +1,5 @@
 //! Docker networks, and a shell in a running container.
-use arcnix_core::docker::Network;
+use arcnix_core::software::docker::Network;
 
 use super::*;
 
@@ -50,8 +50,11 @@ impl Ui {
     pub(super) fn docker_shell(&self) {
         let command = self.state.with(|s| {
             let container = selected(s)?;
-            arcnix_core::docker::shell_command(&container.id, s.docker.snapshot.as_ref()?.platform?)
-                .ok()
+            arcnix_core::software::docker::shell_command(
+                &container.id,
+                s.docker.snapshot.as_ref()?.platform?,
+            )
+            .ok()
         });
         if let Some(command) = command {
             self.terminal_with_command(command);
@@ -65,7 +68,7 @@ pub(super) fn can_shell(s: &State) -> bool {
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.platform)
-            .is_some_and(|os| os != arcnix_core::host::HostOs::Unknown)
+            .is_some_and(|os| os != arcnix_core::connection::host::HostOs::Unknown)
         && selected(s).is_some_and(|c| c.state == "running")
 }
 

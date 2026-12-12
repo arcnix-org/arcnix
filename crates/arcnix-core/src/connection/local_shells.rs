@@ -60,9 +60,9 @@ impl WindowsProfile {
 const WINDOWS_PROFILE_LOCATIONS: &str = include_str!("windows_terminal_profiles.ps1");
 
 pub fn remote_windows_profiles(
-    remote: &crate::remote::RemoteSession,
+    remote: &crate::connection::remote::RemoteSession,
 ) -> Result<Vec<WindowsProfile>> {
-    crate::host::powershell_json(
+    crate::connection::host::powershell_json(
         remote,
         &format!("{WINDOWS_PROFILE_LOCATIONS}\n$result = @($profiles.Keys)"),
         "terminal profile detection",
@@ -74,7 +74,7 @@ pub(crate) fn remote_windows_profile_command(
     directory: Option<&str>,
 ) -> Result<String> {
     let directory = if let Some(directory) = directory {
-        crate::terminal::validate_directory(directory)?;
+        crate::connection::terminal::validate_directory(directory)?;
         // SFTP exposes Windows drive paths with a leading slash.
         let path = if directory.as_bytes().get(2) == Some(&b':') {
             &directory[1..]
@@ -83,7 +83,7 @@ pub(crate) fn remote_windows_profile_command(
         };
         format!(
             "Set-Location -LiteralPath ({}) -ErrorAction Stop\n",
-            crate::host::powershell_literal(path)
+            crate::connection::host::powershell_literal(path)
         )
     } else {
         String::new()
@@ -100,7 +100,7 @@ pub(crate) fn remote_windows_profile_command(
          if (!$program) {{ throw 'Terminal profile is unavailable' }}\n\
          {directory}{environment}\n& $program {args}\nexit $LASTEXITCODE"
     );
-    let command = crate::host::powershell_command(&script);
+    let command = crate::connection::host::powershell_command(&script);
     ensure!(
         command.len() < 8191,
         "Windows terminal command exceeds the shell limit"

@@ -72,7 +72,7 @@ pub enum Source {
 
 /// The repository part of a reference, without its tag or digest.
 pub fn repository(reference: &str) -> Result<String> {
-    let reference = crate::docker_pull::checked_reference(reference)?;
+    let reference = crate::software::docker_pull::checked_reference(reference)?;
     let name = reference.split('@').next().unwrap_or(&reference);
     Ok(match name.rsplit_once(':') {
         Some((name, tag)) if !tag.contains('/') => name,
@@ -496,7 +496,7 @@ pub fn current_digest(reference: &str) -> Result<Option<String>> {
 }
 
 fn current_digest_until(reference: &str, deadline: Instant) -> Result<Option<String>> {
-    let reference = crate::docker_pull::checked_reference(reference)?;
+    let reference = crate::software::docker_pull::checked_reference(reference)?;
     if reference.contains('@') {
         return Ok(None);
     }

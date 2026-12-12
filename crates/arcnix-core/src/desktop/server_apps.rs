@@ -5,9 +5,9 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::desktop_shortcuts::Shortcuts;
-use crate::remote::{CommandStream, RemoteSession};
-use crate::{CommandOutput, Theme};
+use crate::config::model::{CommandOutput, Theme};
+use crate::connection::remote::{CommandStream, RemoteSession};
+use crate::desktop::desktop_shortcuts::Shortcuts;
 
 pub const TERMINAL_TAB_LIMIT: usize = 32;
 const TERMINAL_TAB_NAME_LIMIT: usize = 128;
@@ -19,15 +19,15 @@ pub(crate) const DESKTOP_JSON_READ_LIMIT: usize = 6
     * (FilesPreferences::PATHS_LIMIT
         + FilesPreferences::MAX_FOLDER_ICONS * FilesPreferences::ICON_ID_LIMIT
         + TERMINAL_TAB_LIMIT
-            * (crate::terminal::DIRECTORY_LIMIT
-                + crate::terminal::SESSION_ID_LIMIT
+            * (crate::connection::terminal::DIRECTORY_LIMIT
+                + crate::connection::terminal::SESSION_ID_LIMIT
                 + TERMINAL_TAB_NAME_LIMIT)
-        + crate::terminal::SESSION_ID_LIMIT
-        + crate::browser::BOOKMARK_LIMIT
-            * (crate::browser::BOOKMARK_TITLE_LIMIT + crate::browser::URL_LIMIT)
-        + crate::desktop_customization::MAX_ICONS
-            * crate::desktop_customization::DESKTOP_NAME_LIMIT
-        + crate::desktop_customization::WALLPAPER_PATH_LIMIT)
+        + crate::connection::terminal::SESSION_ID_LIMIT
+        + crate::desktop::browser::BOOKMARK_LIMIT
+            * (crate::desktop::browser::BOOKMARK_TITLE_LIMIT + crate::desktop::browser::URL_LIMIT)
+        + crate::desktop::desktop_customization::MAX_ICONS
+            * crate::desktop::desktop_customization::DESKTOP_NAME_LIMIT
+        + crate::desktop::desktop_customization::WALLPAPER_PATH_LIMIT)
     + 64 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,7 +43,7 @@ pub struct Applications {
     pub ufw: bool,
     /// cron or systemd, whose schedule the Scheduled jobs app shows.
     pub schedule: bool,
-    pub windows_profiles: Option<Vec<crate::local_shells::WindowsProfile>>,
+    pub windows_profiles: Option<Vec<crate::connection::local_shells::WindowsProfile>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +52,7 @@ pub struct DesktopPreferences {
     pub version: u8,
     pub theme: Theme,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub language: Option<crate::Language>,
+    pub language: Option<crate::config::model::Language>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
     #[serde(skip_serializing_if = "DesktopClock::is_default")]
@@ -71,9 +71,9 @@ pub struct DesktopPreferences {
     )]
     pub files: FilesPreferences,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub browser_bookmarks: Vec<crate::browser::Bookmark>,
-    #[serde(skip_serializing_if = "crate::desktop_customization::Appearance::is_default")]
-    pub appearance: crate::desktop_customization::Appearance,
+    pub browser_bookmarks: Vec<crate::desktop::browser::Bookmark>,
+    #[serde(skip_serializing_if = "crate::desktop::desktop_customization::Appearance::is_default")]
+    pub appearance: crate::desktop::desktop_customization::Appearance,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +94,7 @@ pub struct TerminalAppearance {
     #[serde(skip_serializing_if = "is_default")]
     pub new_tab_position: NewTabPosition,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_profile: Option<crate::local_shells::WindowsProfile>,
+    pub default_profile: Option<crate::connection::local_shells::WindowsProfile>,
     pub font_size: u8,
     pub font_family: TerminalFont,
     pub cursor_style: CursorStyle,
@@ -474,7 +474,7 @@ impl TerminalLayout {
         );
         let mut ids = std::collections::HashSet::new();
         for tab in &self.tabs {
-            crate::terminal::validate_session(&tab.id)?;
+            crate::connection::terminal::validate_session(&tab.id)?;
             ensure!(ids.insert(tab.id.clone()), "Duplicate terminal session");
             if let Some(name) = &tab.name {
                 ensure!(
@@ -483,10 +483,10 @@ impl TerminalLayout {
                 );
             }
             if let Some(directory) = &tab.directory {
-                crate::terminal::validate_directory(directory)?;
+                crate::connection::terminal::validate_directory(directory)?;
             }
             if let Some(shell) = &tab.shell {
-                crate::local_shells::validate_id(shell)?;
+                crate::connection::local_shells::validate_id(shell)?;
             }
         }
         ensure!(
@@ -521,20 +521,21 @@ impl DesktopPreferences {
         ensure!(
             self.time_zone
                 .as_deref()
-                .is_none_or(crate::desktop_time_zone::valid_name),
+                .is_none_or(crate::desktop::desktop_time_zone::valid_name),
             "Invalid desktop time zone"
         );
         ensure!(self.version == 1, "Unsupported desktop preferences version");
         ensure!(
-            self.resource_interval_seconds
-                .is_none_or(|seconds| crate::AppSettings::RESOURCE_INTERVALS.contains(&seconds)),
+            self.resource_interval_seconds.is_none_or(|seconds| {
+                crate::config::model::AppSettings::RESOURCE_INTERVALS.contains(&seconds)
+            }),
             "Invalid desktop resource refresh interval"
         );
         self.app_settings.validate()?;
         self.terminal.validate()?;
         self.shortcuts.validate()?;
         self.files.validate()?;
-        crate::browser::validate_bookmarks(&self.browser_bookmarks)?;
+        crate::desktop::browser::validate_bookmarks(&self.browser_bookmarks)?;
         self.appearance.validate()?;
         for bounds in self.windows.values().filter_map(|window| window.bounds) {
             bounds.validate()?;
@@ -659,15 +660,16 @@ pub fn discover_command() -> &'static str {
     "# arcnix:apps:discover\nprintf 'ARCNIX_APPS_V1\\n'; if ! command -v docker >/dev/null 2>&1 && test -x /snap/bin/docker; then export PATH=\"$PATH:/snap/bin\"; fi; if command -v docker >/dev/null 2>&1; then printf 'docker\\n'; if command -v timeout >/dev/null 2>&1 && timeout -k 1s 5s docker compose version --short >/dev/null 2>&1; then printf 'compose\\n'; fi; fi; if command -v snap >/dev/null 2>&1; then printf 'snap\\n'; fi; if command -v tmux >/dev/null 2>&1; then printf 'tmux\\n'; fi; arcnix_containers() { if [ -z \"${arcnix_listed+x}\" ]; then arcnix_listed=; if command -v docker >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then arcnix_listed=$(timeout -k 1s 5s docker ps -a --no-trunc --format '{{.Image}} {{.Command}}' 2>/dev/null); fi; fi; }; arcnix_nginx=; if command -v nginx >/dev/null 2>&1 || test -x /usr/sbin/nginx; then arcnix_nginx=1; else arcnix_containers; if printf '%s\\n' \"$arcnix_listed\" | grep -qi nginx; then arcnix_nginx=1; fi; fi; if [ -n \"$arcnix_nginx\" ]; then printf 'nginx\\n'; fi; arcnix_redis=; if command -v redis-server >/dev/null 2>&1 || test -x /usr/bin/redis-server || test -x /usr/sbin/redis-server || command -v valkey-server >/dev/null 2>&1 || test -x /usr/bin/valkey-server || test -x /usr/sbin/valkey-server; then arcnix_redis=1; elif command -v docker >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 && unset DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH && timeout -k 1s 5s docker ps -a --no-trunc --format '{{.Image}} {{.Command}}' 2>/dev/null | grep -viE '(exporter|commander|insight|redis-cli)' | grep -qiE '(^|[/:_\" -])(redis|valkey)([:_\" -]|$)'; then arcnix_redis=1; fi; if [ -n \"$arcnix_redis\" ]; then printf 'redis\\n'; fi; if command -v fail2ban-client >/dev/null 2>&1 || test -x /usr/bin/fail2ban-client || test -x /usr/local/bin/fail2ban-client; then printf 'fail2ban\\n'; fi; arcnix_caddy=; if command -v caddy >/dev/null 2>&1 || test -x /usr/bin/caddy || test -x /snap/bin/caddy; then arcnix_caddy=1; else arcnix_containers; if printf '%s\\n' \"$arcnix_listed\" | grep -qi caddy; then arcnix_caddy=1; fi; fi; if [ -n \"$arcnix_caddy\" ]; then printf 'caddy\\n'; fi; if command -v crontab >/dev/null 2>&1 || command -v systemctl >/dev/null 2>&1; then printf 'schedule\\n'; fi; if command -v ufw >/dev/null 2>&1 || test -x /usr/sbin/ufw || test -x /sbin/ufw; then printf 'ufw\\n'; fi"
 }
 pub fn discover(session: &RemoteSession) -> Result<Applications> {
-    use crate::host::HostOs;
+    use crate::connection::host::HostOs;
 
     let darwin_command;
     let command = match session.host_os()? {
         HostOs::Windows => {
             return Ok(Applications {
-                docker: crate::docker::windows_available(session)?,
+                docker: crate::software::docker::windows_available(session)?,
                 windows_profiles: Some(
-                    crate::local_shells::remote_windows_profiles(session).unwrap_or_default(),
+                    crate::connection::local_shells::remote_windows_profiles(session)
+                        .unwrap_or_default(),
                 ),
                 ..Default::default()
             });
@@ -675,7 +677,7 @@ pub fn discover(session: &RemoteSession) -> Result<Applications> {
         HostOs::MacOs => {
             darwin_command = format!(
                 "# arcnix:apps:darwin-discover\n{}\nprintf 'ARCNIX_APPS_V1\\n'; if command -v docker >/dev/null 2>&1; then printf 'docker\\n'; fi; if command -v tmux >/dev/null 2>&1; then printf 'tmux\\n'; fi",
-                crate::docker::DARWIN_CLI_PATH
+                crate::software::docker::DARWIN_CLI_PATH
             );
             &darwin_command
         }
@@ -722,7 +724,7 @@ pub fn parse_preferences(text: &str) -> Result<DesktopPreferences> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop_customization::DockItem;
+    use crate::desktop::desktop_customization::DockItem;
 
     #[test]
     fn desktop_app_count_matches_all_variants() {
@@ -786,7 +788,7 @@ mod tests {
 
     #[test]
     fn settings_naming_newer_apps_still_load() -> Result<()> {
-        use crate::desktop_customization::{Shortcut, SystemIcon};
+        use crate::desktop::desktop_customization::{Shortcut, SystemIcon};
         // Saved by a newer Arcnix with an app this version does not have.
         let prefs = parse_preferences(
             r#"{"version":1,"appearance":{
@@ -817,12 +819,15 @@ mod tests {
         assert!(appearance.dock.unpinned.is_empty());
         assert_eq!(appearance.dock.extra_pins, [DesktopApp::Editor]);
         // The per-file format reads the desktop file separately.
-        let packet = crate::desktop_storage::encode(&DesktopPreferences::default())?;
+        let packet = crate::desktop::desktop_storage::encode(&DesktopPreferences::default())?;
         let shell = br#"{"order":[{"kind":"app","id":"later_app"}],"hidden":["later_app"]}"#;
-        let packet =
-            crate::desktop_storage::replace_for_test(&packet, "preferences/desktop.json", shell)?;
+        let packet = crate::desktop::desktop_storage::replace_for_test(
+            &packet,
+            "preferences/desktop.json",
+            shell,
+        )?;
         assert_eq!(
-            crate::desktop_storage::decode(&packet)?,
+            crate::desktop::desktop_storage::decode(&packet)?,
             DesktopPreferences::default()
         );
         // Other unreadable entries are still errors.
@@ -858,8 +863,8 @@ mod tests {
         prefs.app_settings.editor.line_numbers = false;
         prefs.app_settings.player.volume = 40;
         prefs.app_settings.player.speed = 150;
-        let packet = crate::desktop_storage::encode(&prefs)?;
-        assert_eq!(crate::desktop_storage::decode(&packet)?, prefs);
+        let packet = crate::desktop::desktop_storage::encode(&prefs)?;
+        assert_eq!(crate::desktop::desktop_storage::decode(&packet)?, prefs);
         prefs.app_settings.player.speed = 0;
         assert!(prefs.validate().is_err());
         Ok(())
@@ -881,8 +886,8 @@ mod tests {
             show_date: false,
             show_seconds: Some(false),
         };
-        let packet = crate::desktop_storage::encode(&prefs)?;
-        assert_eq!(crate::desktop_storage::decode(&packet)?, prefs);
+        let packet = crate::desktop::desktop_storage::encode(&prefs)?;
+        assert_eq!(crate::desktop::desktop_storage::decode(&packet)?, prefs);
         Ok(())
     }
 
@@ -961,7 +966,9 @@ mod tests {
         let legacy = parse_preferences(&serde_json::to_string(&prefs)?)?;
         assert_eq!(legacy, prefs);
         assert_eq!(
-            crate::desktop_storage::decode(&crate::desktop_storage::encode(&prefs)?)?,
+            crate::desktop::desktop_storage::decode(&crate::desktop::desktop_storage::encode(
+                &prefs
+            )?)?,
             prefs
         );
         Ok(())
@@ -978,7 +985,9 @@ mod tests {
             serde_json::json!(["files", {"system":"home"}, "editor", {"system":"trash"}])
         );
         assert_eq!(
-            crate::desktop_storage::decode(&crate::desktop_storage::encode(&prefs)?)?,
+            crate::desktop::desktop_storage::decode(&crate::desktop::desktop_storage::encode(
+                &prefs
+            )?)?,
             prefs
         );
         assert!(
@@ -1017,7 +1026,9 @@ mod tests {
         assert_eq!(prefs.appearance.dock.icon_pixels(), 32);
         assert_eq!(prefs.appearance.layout.icon_pixels(), 64);
         assert_eq!(
-            crate::desktop_storage::decode(&crate::desktop_storage::encode(&prefs)?)?,
+            crate::desktop::desktop_storage::decode(&crate::desktop::desktop_storage::encode(
+                &prefs
+            )?)?,
             prefs
         );
         prefs.appearance.dock.set_icon_pixels(20);
@@ -1026,11 +1037,11 @@ mod tests {
         assert_eq!(prefs.appearance.layout.icon_size, None);
         assert_eq!(
             prefs.appearance.dock.size,
-            crate::desktop_customization::DockSize::Small
+            crate::desktop::desktop_customization::DockSize::Small
         );
         assert_eq!(
             prefs.appearance.layout.size,
-            crate::desktop_customization::DesktopIconSize::Large
+            crate::desktop::desktop_customization::DesktopIconSize::Large
         );
         Ok(())
     }

@@ -1,9 +1,9 @@
 use std::time::{Duration, Instant};
 
-use arcnix_core::server_apps::{
+use arcnix_core::desktop::server_apps::{
     Applications, ClockSample, DesktopApp, DesktopPreferences, DesktopWindow,
 };
-use arcnix_core::sync::{self, DesktopResult, Pending};
+use arcnix_core::desktop::sync::{self, DesktopResult, Pending};
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::text_action;
@@ -21,7 +21,7 @@ pub(crate) struct DesktopState {
     pub time_zone: desktop_system_settings::TimeZoneState,
     pub device: device_info_ui::Runtime,
     pub system_update: system_update_ui::Runtime,
-    pub power_pending: Option<(u64, arcnix_core::host::PowerAction)>,
+    pub power_pending: Option<(u64, arcnix_core::connection::host::PowerAction)>,
     pub connected_address: String,
     pub discover_pending: Option<u64>,
     pub discover_error: String,
@@ -37,7 +37,7 @@ pub(crate) struct DesktopState {
     conflict: Option<(DesktopPreferences, Vec<String>)>,
     sync_after: Option<Instant>,
     journal_error: bool,
-    pub files_locations: Option<Vec<arcnix_core::remote::FileLocation>>,
+    pub files_locations: Option<Vec<arcnix_core::connection::remote::FileLocation>>,
     pub files_locations_pending: Option<u64>,
     pub files_tag: Option<files_ui::TagFilter>,
     pub files_open_pending: Option<files_ui::ItemRequest>,
@@ -379,8 +379,8 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         ui.state.revise(|s| s.server_apps.power_pending = None);
         match result {
             Ok(Reply::Operated) => ui.log(i18n::translate(match action {
-                arcnix_core::host::PowerAction::Restart => "System restart requested",
-                arcnix_core::host::PowerAction::ShutDown => "System shutdown requested",
+                arcnix_core::connection::host::PowerAction::Restart => "System restart requested",
+                arcnix_core::connection::host::PowerAction::ShutDown => "System shutdown requested",
             })),
             Err(error) => ui.error(error),
             _ => ui.error(i18n::translate("Unexpected power response")),

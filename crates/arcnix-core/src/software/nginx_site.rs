@@ -3,7 +3,7 @@
 //! stays exactly as written, and every edit is parsed again before it is used.
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::nginx_config::{self as config, Directive, Edits, parse};
+use crate::software::nginx_config::{self as config, Directive, Edits, parse};
 
 /// A directive by its position in the parsed file: child indices from the top
 /// level down. A path is only valid for the text it was read from.

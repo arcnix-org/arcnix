@@ -4,7 +4,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
-use crate::remote_tasks::{quote, validate_id};
+use crate::automation::remote_tasks::{quote, validate_id};
 
 pub const PAGE_SIZE: usize = 100;
 const MAX_OFFSET: u32 = 1_000_000;
@@ -60,7 +60,7 @@ pub struct Metadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drill: Option<Box<crate::maintenance::recovery_drills::SavedRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stops: Option<crate::task_stops::Description>,
+    pub stops: Option<crate::automation::task_stops::Description>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // Older server records can carry a diagnostic request. It is never executed.
     pub diagnostic: Option<serde_json::Value>,
@@ -141,7 +141,7 @@ pub fn initialize_metadata_command(directory: &str, metadata: &Metadata) -> Resu
     let prefix = json.strip_suffix('}').unwrap();
     Ok(format!(
         "{}\n# arcnix:tasks:metadata\nprintf '%s,\"created\":%s}}\\n' {} \"$(date +%s)\" > {}",
-        crate::remote_tasks::initialize_command(directory)?,
+        crate::automation::remote_tasks::initialize_command(directory)?,
         quote(prefix),
         quote(&format!("{directory}/record.json"))
     ))
@@ -176,8 +176,8 @@ impl ServiceState {
             _ => anyhow::bail!("Invalid server task service state"),
         })
     }
-    pub fn status(&self, exit_code: Option<i32>) -> crate::tasks::Status {
-        use crate::tasks::Status;
+    pub fn status(&self, exit_code: Option<i32>) -> crate::automation::tasks::Status {
+        use crate::automation::tasks::Status;
         if *self == Self::Failed && exit_code == Some(0) {
             return Status::Unknown;
         }
@@ -227,7 +227,7 @@ pub struct Record {
     pub exit_code: Option<i32>,
     pub metadata: Option<Metadata>,
     pub invalid_metadata: bool,
-    pub result_reason: Option<crate::task_result::Issue>,
+    pub result_reason: Option<crate::automation::task_result::Issue>,
 }
 impl Record {
     pub fn label(&self) -> &'static str {
@@ -238,14 +238,14 @@ impl Record {
             .metadata
             .as_ref()
             .is_some_and(|m| m.kind == Kind::TaskStop)
-            && self.service.status(self.exit_code) == crate::tasks::Status::Succeeded
+            && self.service.status(self.exit_code) == crate::automation::tasks::Status::Succeeded
         {
             return "Read stop report";
         }
         self.service.status(self.exit_code).label()
     }
     pub fn reason(&self) -> &'static str {
-        if self.service.status(self.exit_code) == crate::tasks::Status::Unknown
+        if self.service.status(self.exit_code) == crate::automation::tasks::Status::Unknown
             && self.service != ServiceState::Unavailable
             && let Some(issue) = self.result_reason
         {
@@ -349,7 +349,7 @@ fn row(line: &str) -> Result<Record> {
         let after = ServiceState::parse(fields[6])?;
         for invocation in [fields[5], fields[7]] {
             ensure!(
-                invocation == "-" || crate::task_result::valid_invocation(invocation),
+                invocation == "-" || crate::automation::task_result::valid_invocation(invocation),
                 "Invalid server task invocation identity"
             );
         }
@@ -369,7 +369,7 @@ fn row(line: &str) -> Result<Record> {
             false,
         )
     };
-    let evidence = crate::task_result::parse(encoded, fields[1], expected)?;
+    let evidence = crate::automation::task_result::parse(encoded, fields[1], expected)?;
     let exit_code = evidence.code;
     let mut result_reason = evidence.issue;
     if changed
@@ -382,7 +382,7 @@ fn row(line: &str) -> Result<Record> {
         )
     {
         service = ServiceState::Unknown;
-        result_reason = Some(crate::task_result::Issue::ObservationChanged);
+        result_reason = Some(crate::automation::task_result::Issue::ObservationChanged);
     }
     let metadata = if metadata_field == "-" || metadata_field == "!" {
         None

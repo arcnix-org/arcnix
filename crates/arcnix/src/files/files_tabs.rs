@@ -199,7 +199,7 @@ pub(crate) fn dragged_entries(
     s: &State,
     id: u32,
     path: &str,
-) -> Vec<arcnix_core::deletion::Target> {
+) -> Vec<arcnix_core::files::deletion::Target> {
     if showing_apps(s, id) {
         return Vec::new();
     }
@@ -217,7 +217,7 @@ pub(crate) fn dragged_entries(
     if s.remote_selection.contains(path) {
         file_context::targets(s, true)
     } else {
-        vec![arcnix_core::deletion::Target::from(&entry)]
+        vec![arcnix_core::files::deletion::Target::from(&entry)]
     }
 }
 

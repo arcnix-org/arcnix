@@ -3,9 +3,9 @@ use anyhow::{Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::operations::Snippet;
-use crate::remote_tasks::quote as q;
-use crate::scripts::Template;
+use crate::automation::operations::Snippet;
+use crate::automation::remote_tasks::quote as q;
+use crate::automation::scripts::Template;
 
 #[derive(Clone, Debug, Default)]
 pub struct Definition {
@@ -91,7 +91,7 @@ printf 'ARCNIX_STARTUP_CREATED_V1\n'
             write = q(&write),
             unit = q(&STANDARD.encode(unit))
         );
-        crate::operations::validate_command(&command)?;
+        crate::automation::operations::validate_command(&command)?;
         Ok(Template::custom(Snippet {
             parameters: vec![],
             id: format!("builtin:startup:{name}"),

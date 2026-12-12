@@ -12,12 +12,12 @@
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::caddy_config::{self, Structure};
+use crate::automation::operations::Snippet;
+use crate::automation::remote_tasks::quote;
+use crate::automation::scripts::Template;
+use crate::connection::remote::RemoteSession;
 use crate::maintenance::configurations;
-use crate::operations::Snippet;
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote;
-use crate::scripts::Template;
+use crate::software::caddy_config::{self, Structure};
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const INSTANCE_LIMIT: usize = 21;
@@ -194,7 +194,7 @@ fn checked(instance: &Instance) -> Result<()> {
         checked_container(container)?;
     }
     if let Some(service) = &instance.service {
-        crate::operations::validate_unit(&service.unit)?;
+        crate::automation::operations::validate_unit(&service.unit)?;
     }
     ensure!(
         instance
@@ -241,7 +241,7 @@ pub fn read_command() -> String {
 
 pub fn read(session: &RemoteSession) -> Result<Reading> {
     session.require_linux_capability("Caddy")?;
-    let output = crate::server_apps::execute(session, &read_command(), RESPONSE_LIMIT)?;
+    let output = crate::desktop::server_apps::execute(session, &read_command(), RESPONSE_LIMIT)?;
     ensure!(
         output.exit_code != 127,
         "Reading Caddy needs Python 3 on the server"
@@ -438,9 +438,9 @@ pub fn caddyfile_mount(instance: &Instance) -> Option<Result<Template>> {
     if container.mounted || container.manifest.is_empty() {
         return None;
     }
-    let definition: crate::compose_apps::Definition =
+    let definition: crate::software::compose_apps::Definition =
         serde_json::from_str(&container.manifest).ok()?;
-    if definition.kind != crate::compose_apps::Kind::Caddy
+    if definition.kind != crate::software::compose_apps::Kind::Caddy
         || container.project != format!("arcnix-{}", definition.name)
     {
         return None;
@@ -509,7 +509,7 @@ pub fn format(session: &RemoteSession, instance: &Instance, text: &str) -> Resul
     let upload = format!("{folder}/candidate");
     let result = (|| {
         session.put_private_task_file(&folder, "candidate", text.as_bytes())?;
-        let output = crate::server_apps::execute(
+        let output = crate::desktop::server_apps::execute(
             session,
             &format_command(instance, &upload)?,
             configurations::LIMIT * 2,
@@ -530,7 +530,7 @@ pub fn format(session: &RemoteSession, instance: &Instance, text: &str) -> Resul
 /// The HTTPS sites of an instance whose served certificate can be checked
 /// from the server: names Caddy manages a certificate for, on port 443 or a
 /// container's published 443.
-pub fn certificate_probes(instance: &Instance) -> Vec<crate::nginx::Probe> {
+pub fn certificate_probes(instance: &Instance) -> Vec<crate::software::nginx::Probe> {
     let port = match &instance.docker {
         None => Some(443),
         Some(container) => container.ports.iter().find_map(|p| {
@@ -557,7 +557,7 @@ pub fn certificate_probes(instance: &Instance) -> Vec<crate::nginx::Probe> {
             if name.contains('.')
                 && name.parse::<std::net::IpAddr>().is_err()
                 && explicit.is_none_or(|p| p == "443")
-                && crate::nginx_config::check_names(name).is_ok()
+                && crate::software::nginx_config::check_names(name).is_ok()
                 && !names.contains(&name.to_owned())
             {
                 names.push(name.to_owned());
@@ -567,7 +567,7 @@ pub fn certificate_probes(instance: &Instance) -> Vec<crate::nginx::Probe> {
     names
         .into_iter()
         .take(50)
-        .map(|name| crate::nginx::Probe { name, port })
+        .map(|name| crate::software::nginx::Probe { name, port })
         .collect()
 }
 
@@ -626,7 +626,7 @@ mod tests {
         assert_eq!(health_address(web, ":80 {\n}\n"), "");
         assert_eq!(
             certificate_probes(web),
-            [crate::nginx::Probe {
+            [crate::software::nginx::Probe {
                 name: "app.example.com".into(),
                 port: 8443
             }]
@@ -666,9 +666,9 @@ mod tests {
 
     #[test]
     fn offers_the_caddyfile_mount_only_for_untouched_projects() {
-        let definition = crate::compose_apps::Definition {
+        let definition = crate::software::compose_apps::Definition {
             name: "web".into(),
-            kind: crate::compose_apps::Kind::Caddy,
+            kind: crate::software::compose_apps::Kind::Caddy,
             image: "caddy:2-alpine".into(),
             ..Default::default()
         };

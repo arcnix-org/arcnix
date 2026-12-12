@@ -169,23 +169,23 @@ pub(crate) struct SessionIo<'a, T> {
 
 impl<T: Read> Read for SessionIo<'_, T> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.inner
-            .read(buffer)
-            .map_err(|error| crate::transport_error::stream_io_error(self.session, error))
+        self.inner.read(buffer).map_err(|error| {
+            crate::connection::transport_error::stream_io_error(self.session, error)
+        })
     }
 }
 
 impl<T: Write> Write for SessionIo<'_, T> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.inner
-            .write(buffer)
-            .map_err(|error| crate::transport_error::stream_io_error(self.session, error))
+        self.inner.write(buffer).map_err(|error| {
+            crate::connection::transport_error::stream_io_error(self.session, error)
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner
-            .flush()
-            .map_err(|error| crate::transport_error::stream_io_error(self.session, error))
+        self.inner.flush().map_err(|error| {
+            crate::connection::transport_error::stream_io_error(self.session, error)
+        })
     }
 }
 
@@ -200,7 +200,8 @@ impl<T: Seek> Seek for SessionIo<'_, T> {
 /// source would only leave a hidden file behind, so those remove it.
 pub(crate) fn keep_partial<T>(result: &Result<T>) -> bool {
     result.as_ref().is_err_and(|error| {
-        error.is::<TransferCancelled>() || crate::transport_error::is_connection_error(error)
+        error.is::<TransferCancelled>()
+            || crate::connection::transport_error::is_connection_error(error)
     })
 }
 
@@ -656,7 +657,7 @@ mod tests {
             remote_path: "/srv/data/disk.img".into(),
             size: RESUME_MIN_BYTES,
             source_modified: Some(10),
-            relay: Some(crate::transfer::RelaySource {
+            relay: Some(crate::files::transfer::RelaySource {
                 server_id: server.into(),
                 path: "/home/me/disk.img".into(),
             }),

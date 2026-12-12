@@ -16,10 +16,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::operations::Snippet;
-use crate::remote::{CommandStream, RemoteSession};
-use crate::remote_tasks::quote;
-use crate::scripts::Template;
+use crate::automation::operations::Snippet;
+use crate::automation::remote_tasks::quote;
+use crate::automation::scripts::Template;
+use crate::connection::remote::{CommandStream, RemoteSession};
 
 const HELPER: &str = include_str!("redis_helper.py");
 const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;

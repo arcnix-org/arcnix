@@ -4,7 +4,7 @@ use base64::Engine;
 use serde::de::DeserializeOwned;
 
 use super::remote::RemoteSession;
-use crate::CommandOutput;
+use crate::config::model::CommandOutput;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOs {
@@ -93,7 +93,7 @@ exit $LASTEXITCODE"#,
             format!(
                 "# arcnix:desktop:{}\n/bin/sh -c {}",
                 action.key(),
-                crate::remote_tasks::quote(&action.unix_command(os)?)
+                crate::automation::remote_tasks::quote(&action.unix_command(os)?)
             )
         };
         checked_host_command(self, &command, action.key())?;
@@ -135,7 +135,7 @@ exit $LASTEXITCODE"#,
 fn probe(session: &RemoteSession, command: &str) -> Result<Option<String>> {
     match session.exec(command) {
         Ok(output) if output.exit_code == 0 => Ok(Some(output.stdout.trim().to_owned())),
-        Err(error) if crate::transport_error::is_connection_error(&error) => Err(error),
+        Err(error) if crate::connection::transport_error::is_connection_error(&error) => Err(error),
         _ => Ok(None),
     }
 }
@@ -162,7 +162,7 @@ pub(crate) fn checked_host_command(
     command: &str,
     capability: &'static str,
 ) -> Result<CommandOutput> {
-    let output = crate::server_apps::execute_lossy(remote, command, 4 * 1024 * 1024)?;
+    let output = crate::desktop::server_apps::execute_lossy(remote, command, 4 * 1024 * 1024)?;
     ensure!(
         output.exit_code == 0,
         "{capability} failed (exit {}). {}",

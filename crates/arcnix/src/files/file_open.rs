@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-use arcnix_core::file_associations::{self, Association, FileApp, extension, filename, normalize};
+use arcnix_core::files::file_associations::{
+    self, Association, FileApp, extension, filename, normalize,
+};
 
 use crate::*;
 
@@ -278,7 +280,7 @@ pub(crate) fn menu(
                     if file_list && default.get() == app {
                         file_context::shortcut_hint(
                             s,
-                            arcnix_core::desktop_shortcuts::Action::FilesOpen,
+                            arcnix_core::desktop::desktop_shortcuts::Action::FilesOpen,
                         )
                     } else {
                         String::new()

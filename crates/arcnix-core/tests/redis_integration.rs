@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
-use arcnix_core::redis::{self, Auth, AuthStatus, Control, WriteMode, WriteOp};
-use arcnix_core::remote::{PendingConnection, RemoteSession};
-use arcnix_core::{AuthMethod, ServerProfile, server_apps};
+use arcnix_core::config::model::{AuthMethod, ServerProfile};
+use arcnix_core::connection::remote::{PendingConnection, RemoteSession};
+use arcnix_core::desktop::server_apps;
+use arcnix_core::software::redis::{self, Auth, AuthStatus, Control, WriteMode, WriteOp};
 use zeroize::Zeroizing;
 
 fn connect() -> Result<RemoteSession> {

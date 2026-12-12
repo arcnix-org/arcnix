@@ -9,10 +9,10 @@ use std::time::Duration;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::administrator::{self, Access, Ran};
-use crate::host::HostOs;
-use crate::remote::{CommandStream, RemoteSession};
-use crate::remote_tasks::quote;
+use crate::automation::administrator::{self, Access, Ran};
+use crate::automation::remote_tasks::quote;
+use crate::connection::host::HostOs;
+use crate::connection::remote::{CommandStream, RemoteSession};
 
 const HELPER: &str = include_str!("process_actions.py");
 const RESPONSE_LIMIT: usize = 64 * 1024;
@@ -235,8 +235,12 @@ pub fn send(
     if !administrator {
         return receipt(&run(remote, &script, cancel)?, target).map(Outcome::Signalled);
     }
-    let identity = run(remote, crate::operations::IDENTITY_COMMAND, cancel)?;
-    let (root, sudo) = crate::operations::parse_identity(&identity)?;
+    let identity = run(
+        remote,
+        crate::automation::operations::IDENTITY_COMMAND,
+        cancel,
+    )?;
+    let (root, sudo) = crate::automation::operations::parse_identity(&identity)?;
     ensure!(!cancel.load(Ordering::Acquire), "Process action cancelled");
     let ran = administrator::run(
         remote,

@@ -1,8 +1,8 @@
 //! Open documents belong to tabs; moving a tab changes only its window ownership.
 use std::collections::BTreeMap;
 
-use arcnix_core::file_associations::filename;
-use arcnix_core::server_apps::DesktopApp;
+use arcnix_core::desktop::server_apps::DesktopApp;
+use arcnix_core::files::file_associations::filename;
 
 use crate::*;
 

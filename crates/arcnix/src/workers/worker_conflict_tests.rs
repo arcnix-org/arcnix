@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use anyhow::{Context, Result, bail, ensure};
-use arcnix_core::transfer::{ConflictAction, TransferConflict, TransferSummary};
-use arcnix_core::{ServerProfile, TransferDirection, TransferJob, TransferStatus, new_id};
+use arcnix_core::config::model::{
+    ServerProfile, TransferDirection, TransferJob, TransferStatus, new_id,
+};
+use arcnix_core::files::transfer::{ConflictAction, TransferConflict, TransferSummary};
 
 use crate::worker::{self, Action, ConflictDecision, ConflictScope, Request, Response, Update};
 

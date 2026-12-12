@@ -448,7 +448,7 @@ mod tests {
         ] {
             assert!(profile_host(invalid).is_err());
         }
-        let mut profile = crate::ServerProfile {
+        let mut profile = crate::config::model::ServerProfile {
             name: "Local".into(),
             username: "user".into(),
             host,

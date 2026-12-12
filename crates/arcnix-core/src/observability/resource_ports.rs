@@ -8,8 +8,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::connection::remote::RemoteSession;
 use crate::maintenance::configuration_compare;
-use crate::remote::RemoteSession;
 
 pub const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 pub const ROW_LIMIT: usize = 4096;
@@ -309,7 +309,7 @@ pub fn execution(
     root: bool,
     sudo_available: bool,
     password: bool,
-) -> Result<crate::packages::Execution> {
+) -> Result<crate::software::packages::Execution> {
     let source = include_str!("resource_ports.py").replace("\r\n", "\n");
     let (label, marker, source, argument) = if let Some(target) = target {
         target.validate()?;
@@ -326,7 +326,7 @@ pub fn execution(
             ),
             format!(
                 " {}",
-                crate::remote_tasks::quote(&serde_json::to_string(target)?)
+                crate::automation::remote_tasks::quote(&serde_json::to_string(target)?)
             ),
         )
     } else {
@@ -334,7 +334,7 @@ pub fn execution(
     };
     let python = format!(
         "exec timeout --kill-after=2 15 python3 -I -c {}{argument}",
-        crate::remote_tasks::quote(&source)
+        crate::automation::remote_tasks::quote(&source)
     );
     let script = if target.is_some() {
         python
@@ -353,8 +353,8 @@ pub fn execution(
             SS_IPV6.trim()
         )
     };
-    crate::operations::shell_execution(
-        &crate::operations::Plan {
+    crate::automation::operations::shell_execution(
+        &crate::automation::operations::Plan {
             label: label.into(),
             script: format!("# arcnix:resource-ports:{marker}\ncd /\n{script}"),
             administrator,
@@ -380,7 +380,7 @@ fn run(
             );
         }
         let (root, sudo_available) = if administrator {
-            crate::operations::identity(remote)?
+            crate::automation::operations::identity(remote)?
         } else {
             (false, false)
         };
@@ -402,18 +402,19 @@ fn run(
             Some(cancel),
             false,
             |stream, bytes| {
-                let (buffer, limit) = if matches!(stream, crate::remote::CommandStream::Stdout) {
-                    (
-                        &mut stdout,
-                        if target.is_some() {
-                            4096
-                        } else {
-                            RESPONSE_LIMIT
-                        },
-                    )
-                } else {
-                    (&mut stderr, 4096)
-                };
+                let (buffer, limit) =
+                    if matches!(stream, crate::connection::remote::CommandStream::Stdout) {
+                        (
+                            &mut stdout,
+                            if target.is_some() {
+                                4096
+                            } else {
+                                RESPONSE_LIMIT
+                            },
+                        )
+                    } else {
+                        (&mut stderr, 4096)
+                    };
                 ensure!(
                     buffer.len() + bytes.len() <= limit,
                     "Port operation response exceeded its limit"
@@ -439,7 +440,7 @@ fn run(
 }
 fn redact_result<T>(result: Result<T>, sudo: Option<&str>) -> Result<T> {
     result.map_err(|error| {
-        let connection_lost = crate::transport_error::is_connection_error(&error);
+        let connection_lost = crate::connection::transport_error::is_connection_error(&error);
         let message = configuration_compare::redact_text(
             &format!("{error:#}"),
             &[sudo.unwrap_or_default()],
@@ -514,7 +515,9 @@ mod tests {
         let original = anyhow::Error::new(ssh2::Error::from_errno(ssh2::ErrorCode::Session(-43)))
             .context("administrator credential fixture-admin-secret");
         let error = redact_result::<()>(Err(original), Some("fixture-admin-secret")).unwrap_err();
-        assert!(crate::transport_error::is_connection_error(&error));
+        assert!(crate::connection::transport_error::is_connection_error(
+            &error
+        ));
         assert!(
             error
                 .chain()
@@ -525,7 +528,9 @@ mod tests {
             Some("fixture-admin-secret"),
         )
         .unwrap_err();
-        assert!(!crate::transport_error::is_connection_error(&denied));
+        assert!(!crate::connection::transport_error::is_connection_error(
+            &denied
+        ));
         assert!(!denied.to_string().contains("fixture-admin-secret"));
     }
     #[test]

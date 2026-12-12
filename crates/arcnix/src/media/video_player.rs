@@ -36,7 +36,7 @@ const NATIVE_AVAILABLE: bool = cfg!(all(windows, target_arch = "x86_64"));
 type ReadResult = Result<Vec<u8>, String>;
 
 fn web_format(path: &str) -> Option<(&'static str, &'static str)> {
-    let extension = arcnix_core::file_associations::extension(path)?;
+    let extension = arcnix_core::files::file_associations::extension(path)?;
     WEB_FORMATS
         .iter()
         .copied()
@@ -44,7 +44,7 @@ fn web_format(path: &str) -> Option<(&'static str, &'static str)> {
 }
 
 fn native_demuxer(path: &str) -> Option<&'static str> {
-    let extension = arcnix_core::file_associations::extension(path)?;
+    let extension = arcnix_core::files::file_associations::extension(path)?;
     NATIVE_FORMATS
         .iter()
         .find_map(|(ext, demuxer)| (*ext == extension).then_some(*demuxer))
@@ -473,7 +473,11 @@ impl Player {
                 .filter(|video| video.serial == serial)
                 .map(|video| video.path.clone())
         }) {
-            file_open::remember(ui, &path, arcnix_core::file_associations::FileApp::Player);
+            file_open::remember(
+                ui,
+                &path,
+                arcnix_core::files::file_associations::FileApp::Player,
+            );
         }
     }
 

@@ -1,11 +1,11 @@
 //! Package operations for server-owned tasks and interactive terminal commands.
 use anyhow::{Result, ensure};
 
-use crate::operations::Snippet;
-use crate::packages::{Package, PackageAction, PackageManager as Manager};
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote as q;
-use crate::scripts::Template;
+use crate::automation::operations::Snippet;
+use crate::automation::remote_tasks::quote as q;
+use crate::automation::scripts::Template;
+use crate::connection::remote::RemoteSession;
+use crate::software::packages::{Package, PackageAction, PackageManager as Manager};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -63,14 +63,14 @@ pub(crate) fn repository_candidates(
         "# arcnix:software:candidates\nset -- {names}\ncommand -v timeout >/dev/null || exit 125\nfor name do\n  if LC_ALL=C timeout -k 1s 5s sh -c {} sh \"$name\" 2>/dev/null; then printf '%s\\n' \"$name\"; fi\ndone",
         q(&format!("name=$1; {probe}")),
     );
-    let result = crate::server_apps::execute(remote, &command, 4096)?;
+    let result = crate::desktop::server_apps::execute(remote, &command, 4096)?;
     ensure!(result.exit_code == 0, "Cannot check software repositories");
     Ok(result.stdout.lines().map(str::to_owned).collect())
 }
 
 fn package_name(source: Source, name: &str) -> Result<()> {
     if source == Source::Native(Manager::Apt) {
-        return crate::packages::validate_package(name);
+        return crate::software::packages::validate_package(name);
     }
     ensure!(
         !name.is_empty()
@@ -385,11 +385,11 @@ pub fn template(
 
 pub fn query(remote: &RemoteSession, source: Source, query: Option<&str>) -> Result<Vec<Package>> {
     if let Source::Native(Manager::Apt) = source {
-        let env = crate::packages::detect(remote)?;
+        let env = crate::software::packages::detect(remote)?;
         return if let Some(query) = query {
-            crate::packages::search(remote, &env, query)
+            crate::software::packages::search(remote, &env, query)
         } else {
-            crate::packages::installed(remote, &env)
+            crate::software::packages::installed(remote, &env)
         };
     }
     if let Some(query) = query {
@@ -405,7 +405,7 @@ pub fn query(remote: &RemoteSession, source: Source, query: Option<&str>) -> Res
         Source::Native(Manager::Apk)=>format!("# arcnix:software:query\nLC_ALL=C apk {}",query.map(|v|format!("search -v -- {}",q(v))).unwrap_or_else(||"info -v".into())),
         _=>anyhow::bail!("Package queries are not supported for this manager"),
     };
-    let output = crate::server_apps::execute(remote, &command, 2 * 1024 * 1024)?;
+    let output = crate::desktop::server_apps::execute(remote, &command, 2 * 1024 * 1024)?;
     ensure!(
         output.exit_code == 0,
         "Package query failed: {}",

@@ -8,11 +8,12 @@ fn hosted_task_capabilities_submit_observe_and_restore_records_after_reconnect()
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, ensure};
-    use arcnix_core::remote::PendingConnection;
-    use arcnix_core::task_capabilities::{
+    use arcnix_core::automation::task_capabilities::{
         HostedTaskObserver, HostedTaskRecordReader, HostedTaskSubmitter,
     };
-    use arcnix_core::{ServerProfile, operations, remote_tasks, task_records, tasks};
+    use arcnix_core::automation::{operations, remote_tasks, task_records, tasks};
+    use arcnix_core::config::model::ServerProfile;
+    use arcnix_core::connection::remote::PendingConnection;
 
     let address: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")?.parse()?;
     ensure!(address.ip().is_loopback(), "fixture must be loopback");
@@ -28,7 +29,7 @@ fn hosted_task_capabilities_submit_observe_and_restore_records_after_reconnect()
     assert!(!remote.sftp_available());
     let home = remote.hosted_task_home()?;
     remote.check_exclusive_task_slot()?;
-    let id = arcnix_core::new_id();
+    let id = arcnix_core::config::model::new_id();
     let directory = remote_tasks::directory(&home, &id)?;
     remote.initialize_task_record(
         &directory,
@@ -99,7 +100,7 @@ fn service_survives_the_submitting_process_and_retains_results() -> anyhow::Resu
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use arcnix_core::remote_tasks as jobs;
+    use arcnix_core::automation::remote_tasks as jobs;
     let distribution = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {
         let mut child = Command::new("wsl.exe")
@@ -117,7 +118,7 @@ fn service_survives_the_submitting_process_and_retains_results() -> anyhow::Resu
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let id = arcnix_core::new_id();
+    let id = arcnix_core::config::model::new_id();
     let directory = format!("/tmp/arcnix-hosted-test-{id}");
     run(&jobs::initialize_command(&directory)?)?;
     let launch = jobs::launch(
@@ -163,7 +164,7 @@ fn service_survives_the_submitting_process_and_retains_results() -> anyhow::Resu
         "systemctl reset-failed {}",
         jobs::quote(&format!("arcnix-{id}.service"))
     ));
-    let id = arcnix_core::new_id();
+    let id = arcnix_core::config::model::new_id();
     let directory = format!("/tmp/arcnix-hosted-test-{id}");
     run(&jobs::initialize_command(&directory)?)?;
     // Production initializes the directory as the SSH user before elevation.
@@ -209,7 +210,7 @@ fn verify_cross_client_operation_lock(distribution: &str) -> anyhow::Result<()> 
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    use arcnix_core::remote_tasks as jobs;
+    use arcnix_core::automation::remote_tasks as jobs;
     let run = |script: &str| -> anyhow::Result<String> {
         let mut child = Command::new("wsl.exe")
             .args(["-d", distribution, "-u", "root", "--exec", "/bin/sh", "-s"])
@@ -226,10 +227,13 @@ fn verify_cross_client_operation_lock(distribution: &str) -> anyhow::Result<()> 
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let base = format!("/tmp/arcnix-lock-test-{}", arcnix_core::new_id());
+    let base = format!(
+        "/tmp/arcnix-lock-test-{}",
+        arcnix_core::config::model::new_id()
+    );
     let records: Vec<_> = (0..6)
         .map(|_| {
-            let id = arcnix_core::new_id();
+            let id = arcnix_core::config::model::new_id();
             let directory = format!("{base}/{id}");
             (id, directory)
         })
@@ -403,17 +407,23 @@ fn verify_cross_client_operation_lock(distribution: &str) -> anyhow::Result<()> 
     cleaned?;
     // Exercise the same typed service command and shell payload used by the
     // desktop, against a private transient service rather than a system service.
-    let service_unit = format!("arcnix-service-fixture-{}", arcnix_core::new_id());
-    let service_root = format!("/tmp/arcnix-service-test-{}", arcnix_core::new_id());
+    let service_unit = format!(
+        "arcnix-service-fixture-{}",
+        arcnix_core::config::model::new_id()
+    );
+    let service_root = format!(
+        "/tmp/arcnix-service-test-{}",
+        arcnix_core::config::model::new_id()
+    );
     let service_records: Vec<_> = (0..3)
         .map(|_| {
-            let id = arcnix_core::new_id();
+            let id = arcnix_core::config::model::new_id();
             let directory = format!("{service_root}/{id}");
             (id, directory)
         })
         .collect();
     let checked = (|| -> anyhow::Result<()> {
-        use arcnix_core::operations::{self, Intent, ServiceAction};
+        use arcnix_core::automation::operations::{self, Intent, ServiceAction};
         run(&format!(
             "mkdir -m 700 -- {}\nsystemd-run --quiet --unit={} --property=Type=exec --property=RuntimeMaxSec=45 /bin/sleep 45",
             jobs::quote(&service_root),
@@ -436,8 +446,10 @@ fn verify_cross_client_operation_lock(distribution: &str) -> anyhow::Result<()> 
             ServiceAction::Stop,
         ]) {
             run(&jobs::initialize_command(directory)?)?;
-            let template =
-                arcnix_core::scripts::Template::service(format!("{service_unit}.service"), action)?;
+            let template = arcnix_core::automation::scripts::Template::service(
+                format!("{service_unit}.service"),
+                action,
+            )?;
             let snippet = template.render(&Default::default())?;
             let payload = operations::execution(
                 &operations::plan(Intent::Command(snippet), true, false)?,

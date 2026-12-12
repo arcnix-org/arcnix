@@ -1,7 +1,7 @@
 //! Window ownership is separate from the application payload (PTY, WebView or document).
 use std::collections::BTreeMap;
 
-use arcnix_core::server_apps::DesktopApp;
+use arcnix_core::desktop::server_apps::DesktopApp;
 
 use crate::*;
 

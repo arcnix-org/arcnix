@@ -1,5 +1,5 @@
 //! Application-owned terminal menus; actions remain bound to their session.
-use arcnix_core::desktop_shortcuts::Action as Shortcut;
+use arcnix_core::desktop::desktop_shortcuts::Action as Shortcut;
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::btn;

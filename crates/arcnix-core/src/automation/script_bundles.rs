@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::operations::Snippet;
+use crate::automation::operations::Snippet;
 
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SCRIPTS: usize = 200;
@@ -18,7 +18,7 @@ const KIND: &str = "arcnix-scripts";
 #[serde(deny_unknown_fields)]
 pub struct Script {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parameters: Vec<crate::script_parameters::Parameter>,
+    pub parameters: Vec<crate::automation::script_parameters::Parameter>,
     pub name: String,
     pub description: String,
     pub command: String,
@@ -46,7 +46,7 @@ impl Script {
             administrator: self.administrator,
         };
         snippet.validate()?;
-        crate::scripts::parameters(&snippet.command)?;
+        crate::automation::scripts::parameters(&snippet.command)?;
         Ok(snippet)
     }
     pub fn digest(&self) -> Result<String> {
@@ -256,7 +256,7 @@ pub fn plan(
         let id = before
             .as_ref()
             .map(|s| s.id.clone())
-            .unwrap_or_else(crate::new_id);
+            .unwrap_or_else(crate::config::model::new_id);
         let mut result = script.snippet(id)?;
         result.name = name;
         changes.push(Change {
@@ -377,7 +377,10 @@ impl ExportPlan {
             fs::canonicalize(parent)? == parent,
             "Export folder changed; review the bundle again"
         );
-        let temporary = parent.join(format!(".arcnix-scripts-{}.tmp", crate::new_id()));
+        let temporary = parent.join(format!(
+            ".arcnix-scripts-{}.tmp",
+            crate::config::model::new_id()
+        ));
         let result = (|| -> Result<()> {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -390,7 +393,7 @@ impl ExportPlan {
             file.write_all(&self.bytes)?;
             file.sync_all()?;
             drop(file);
-            crate::local::rename(&temporary, &self.destination)?;
+            crate::files::local::rename(&temporary, &self.destination)?;
             #[cfg(unix)]
             {
                 fs::File::open(parent)?
@@ -480,7 +483,7 @@ mod tests {
                 .len(),
             3
         );
-        let template = crate::scripts::Template::custom(merged[0].clone());
+        let template = crate::automation::scripts::Template::custom(merged[0].clone());
         assert!(template.installation.is_none() && template.drill.is_none());
         Ok(())
     }
@@ -508,7 +511,7 @@ mod tests {
     }
     #[test]
     fn configuration_capacity_is_checked_before_import_can_be_committed() -> Result<()> {
-        let config = crate::AppConfig {
+        let config = crate::config::model::AppConfig {
             snippets: (0..MAX_SCRIPTS)
                 .map(|i| {
                     script(&format!("Script {i}"), &"\u{1}".repeat(8192)).snippet(format!("id-{i}"))
@@ -517,12 +520,15 @@ mod tests {
             ..Default::default()
         };
         config.validate()?;
-        assert!(crate::store::ConfigStore::check(&config).is_err());
+        assert!(crate::config::store::ConfigStore::check(&config).is_err());
         Ok(())
     }
     #[test]
     fn export_is_complete_no_replace_and_frozen_import_uses_reviewed_bytes() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("arcnix-script-bundle-{}", crate::new_id()));
+        let root = std::env::temp_dir().join(format!(
+            "arcnix-script-bundle-{}",
+            crate::config::model::new_id()
+        ));
         fs::create_dir(&root)?;
         let bundle = Bundle::new(vec![script("Script", "printf '%s' {{message}}")])?;
         for name in [

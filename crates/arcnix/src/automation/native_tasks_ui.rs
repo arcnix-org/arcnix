@@ -1,6 +1,6 @@
 use anyhow::Context;
-use arcnix_core::native_tasks::FileVerification;
-use arcnix_core::task_records::Record;
+use arcnix_core::automation::native_tasks::FileVerification;
+use arcnix_core::automation::task_records::Record;
 
 use super::*;
 

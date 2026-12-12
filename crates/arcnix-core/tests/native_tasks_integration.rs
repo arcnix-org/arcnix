@@ -5,13 +5,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use arcnix_core::native_tasks::FileVerification;
-use arcnix_core::remote::{PendingConnection, RemoteSession};
-use arcnix_core::task_capabilities::{
+use arcnix_core::automation::native_tasks::FileVerification;
+use arcnix_core::automation::task_capabilities::{
     FileVerificationSubmitter, HostedTaskObserver, HostedTaskRecordReader, NativeHostedTaskStopper,
 };
-use arcnix_core::tasks::Status;
-use arcnix_core::{AuthMethod, ServerProfile};
+use arcnix_core::automation::tasks::Status;
+use arcnix_core::config::model::{AuthMethod, ServerProfile};
+use arcnix_core::connection::remote::{PendingConnection, RemoteSession};
 
 #[derive(serde::Deserialize)]
 struct Fixture {

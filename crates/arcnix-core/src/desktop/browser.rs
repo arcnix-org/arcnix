@@ -6,7 +6,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ServerProfile;
+use crate::config::model::ServerProfile;
 
 pub const URL_LIMIT: usize = 4096;
 pub const DATA_URL_LIMIT: usize = 16 * 1024 * 1024;

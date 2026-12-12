@@ -7,8 +7,8 @@ fn audit_inventory_and_preview_preserve_bytes_and_protect_evidence() -> anyhow::
     use std::process::{Command, Stdio};
 
     use anyhow::ensure;
+    use arcnix_core::automation::remote_tasks::quote;
     use arcnix_core::maintenance::audit_storage::{self as audit, Action, Policy, Request, Scope};
-    use arcnix_core::remote_tasks::quote;
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let run = |script: &str| -> anyhow::Result<String> {
         let mut child = Command::new("wsl.exe")
@@ -31,7 +31,7 @@ fn audit_inventory_and_preview_preserve_bytes_and_protect_evidence() -> anyhow::
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let token = arcnix_core::new_id();
+    let token = arcnix_core::config::model::new_id();
     let base = format!("/tmp/arcnix-audit-storage-{token}");
     run(&format!(
         "test -d /var/lib/arcnix\numask 077\nmkdir -- {}",

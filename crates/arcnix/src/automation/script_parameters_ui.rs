@@ -1,6 +1,6 @@
 //! Typed form definitions, literal run values and explicitly saved local presets.
-use arcnix_core::operations::Snippet;
-use arcnix_core::script_parameters::{self as params, Kind, Parameter};
+use arcnix_core::automation::operations::Snippet;
+use arcnix_core::automation::script_parameters::{self as params, Kind, Parameter};
 
 use crate::*;
 
@@ -160,7 +160,7 @@ pub(crate) fn editor(ui: Ui, owner: Owner) -> impl Widget {
     col().class("parameter-definition-editor form-stack").fill((
         row().class("script-actions").fill((crate::help_ui::group("Configure parameters",&["Configure unquoted {{name}} arguments after editing the command. Defaults are saved and shared with the script; use server credential-file paths instead of secrets.","An optional empty value is passed as one empty argument. Changing the script or its parameter rules makes older presets stale; values that are no longer permitted are removed."]),
         btn("Configure parameters",move||state.revise(|s|{
-            let result=sync_owner.snippet(s).ok_or_else(||anyhow::anyhow!("Choose a script")).and_then(|v|Ok((arcnix_core::scripts::parameters(&v.command)?,v.parameters)));
+            let result=sync_owner.snippet(s).ok_or_else(||anyhow::anyhow!("Choose a script")).and_then(|v|Ok((arcnix_core::automation::scripts::parameters(&v.command)?,v.parameters)));
             match result{Ok((names,old))=>{sync_owner.change(s,|defs|*defs=names.into_iter().map(|name|old.iter().find(|p|p.name==name).cloned().unwrap_or_else(||Parameter::text(name))).collect());s.scripts.parameter_editor.bounds.retain(|(key,_,_),_|key!=&sync_owner.key());s.dialog_error.clear();},Err(e)=>s.dialog_error=e.to_string()}
         })))),
         col().class("parameter-definition-list").fill(each(state.map(move|s|list_owner.snippet(s).map(|v|v.parameters.iter().map(|p|p.name.clone()).collect::<Vec<_>>()).unwrap_or_default())).key(|v|v.clone()).children(move|item|{

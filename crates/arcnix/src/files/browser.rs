@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
-pub use arcnix_core::FileSort as Sort;
-use arcnix_core::{FileEntry, TransferJob, TransferStatus, new_id};
+pub use arcnix_core::config::model::FileSort as Sort;
+use arcnix_core::config::model::{FileEntry, TransferJob, TransferStatus, new_id};
 pub fn visible(entries: &[FileEntry], query: &str, sort: Sort, descending: bool) -> Vec<FileEntry> {
     let query = query.to_lowercase();
     let mut rows: Vec<_> = entries
@@ -102,7 +102,7 @@ mod tests {
         let make = |id: &str, server: &str| TransferJob {
             id: id.into(),
             server_id: server.into(),
-            direction: arcnix_core::TransferDirection::Upload,
+            direction: arcnix_core::config::model::TransferDirection::Upload,
             local_path: "file".into(),
             remote_path: "/file".into(),
             total_bytes: 10,

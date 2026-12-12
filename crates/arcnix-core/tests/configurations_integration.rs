@@ -8,12 +8,12 @@ fn server_publication_restores_and_rejects_concurrent_edits() -> anyhow::Result<
     use std::time::{Duration, Instant};
 
     use anyhow::ensure;
+    use arcnix_core::automation::remote_tasks as tasks;
     use arcnix_core::maintenance::configurations::{self, Job, Kind, Preview, Spec};
-    use arcnix_core::remote_tasks as tasks;
     let distro = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let tools = std::env::var("ARCNIX_TEST_DIAGNOSTIC_TOOL_DIRECTORY")?;
     let nginx = format!("{tools}/nginx");
-    let fixture = arcnix_core::new_id();
+    let fixture = arcnix_core::config::model::new_id();
     let root = format!("/tmp/arcnix-publish-{fixture}");
     let path = format!("{root}/站点 ' configuration.conf");
     let service = format!("arcnix-publish-nginx-{fixture}.service");
@@ -89,7 +89,7 @@ fn server_publication_restores_and_rejects_concurrent_edits() -> anyhow::Result<
             ..Default::default()
         };
         let mut stage = |job: &Job| -> anyhow::Result<(String, Preview)> {
-            let id = arcnix_core::new_id();
+            let id = arcnix_core::config::model::new_id();
             identifiers.push(id.clone());
             let incoming = format!("{root}/stage-{id}");
             let mut script = format!(

@@ -2,7 +2,7 @@
 //! images and the build cache, and removing one image. Volumes and stopped
 //! containers are never cleaned up here, since their data can't be pulled
 //! again.
-use arcnix_core::docker::{Image, Prune, Usage};
+use arcnix_core::software::docker::{Image, Prune, Usage};
 
 use super::*;
 

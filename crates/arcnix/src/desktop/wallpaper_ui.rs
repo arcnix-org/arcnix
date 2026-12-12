@@ -1,7 +1,7 @@
 use std::result::Result;
 
-use arcnix_core::desktop_customization::Wallpaper;
-use arcnix_core::wallpaper_cache::{Cached, Request};
+use arcnix_core::desktop::desktop_customization::Wallpaper;
+use arcnix_core::desktop::wallpaper_cache::{Cached, Request};
 
 use crate::server_apps_worker::{Action as AppAction, Reply};
 use crate::*;
@@ -252,6 +252,6 @@ impl glory::wry::shell::AssetSource for Asset {
 }
 
 pub(crate) fn asset(root: &Path, path: &str) -> Option<Arc<dyn glory::wry::shell::AssetSource>> {
-    let (mime, bytes) = arcnix_core::wallpaper_cache::asset(root, path)?;
+    let (mime, bytes) = arcnix_core::desktop::wallpaper_cache::asset(root, path)?;
     Some(Arc::new(Asset { mime, bytes }))
 }

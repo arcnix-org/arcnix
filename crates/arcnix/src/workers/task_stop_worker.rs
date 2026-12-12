@@ -1,7 +1,7 @@
 //! Separate finite control flow; never occupies the operation being stopped.
+use arcnix_core::automation::task_capabilities::HostedTaskStopInspector;
+use arcnix_core::automation::{remote_tasks as jobs, task_stops as stops};
 use arcnix_core::maintenance::record_maintenance as records;
-use arcnix_core::task_capabilities::HostedTaskStopInspector;
-use arcnix_core::{remote_tasks as jobs, task_stops as stops};
 
 use super::*;
 
@@ -125,13 +125,13 @@ pub fn execute_stops(
                             let directory = jobs::directory(&account.home, &task)?;
                             remote.initialize_task_record(
                                 &directory,
-                                &arcnix_core::task_records::Metadata {
+                                &arcnix_core::automation::task_records::Metadata {
                                     diagnostic: None,
                                     version: 1,
                                     id: task.clone(),
                                     name: "Stop server tasks".into(),
                                     revision: stops::revision(),
-                                    kind: arcnix_core::task_records::Kind::TaskStop,
+                                    kind: arcnix_core::automation::task_records::Kind::TaskStop,
                                     created: 0,
                                     drill: None,
                                     stops: Some(plan.selection.description()?),

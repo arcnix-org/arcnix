@@ -1,8 +1,8 @@
 //! The terminal's AI assistant bar: describe a task to get a command, or
 //! explain selected text. A suggested command is only ever typed, never run:
 //! the person reads it and presses Enter themselves.
-use arcnix_core::ai::{self, CommandRequest, GeneratedCommand};
-use arcnix_core::host::HostOs;
+use arcnix_core::automation::ai::{self, CommandRequest, GeneratedCommand};
+use arcnix_core::connection::host::HostOs;
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::icon_action;

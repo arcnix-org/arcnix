@@ -77,10 +77,10 @@ fn payload(s: &State, section: monitor_ui::Section) -> String {
             "receive":label("Receive"),"transmit":label("Transmit"),"missing":label("Unavailable"),
             "empty":label("Waiting for samples"),"latest":label("Latest read"),"seconds":label("s"),"minutes":label("min"),
         },
-        "base":if s.config.settings.display.units==arcnix_core::preferences::SizeUnits::Decimal{1000}else{1024},
+        "base":if s.config.settings.display.units==arcnix_core::config::preferences::SizeUnits::Decimal{1000}else{1024},
         "decimals":s.config.settings.display.decimals,
         "grouping":s.config.settings.display.group_digits,
-        "locale":if desktop_system_settings::language(s)==arcnix_core::Language::SimplifiedChinese{"zh-CN"}else{"en-US"},
+        "locale":if desktop_system_settings::language(s)==arcnix_core::config::model::Language::SimplifiedChinese{"zh-CN"}else{"en-US"},
     }).to_string()
 }
 pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {

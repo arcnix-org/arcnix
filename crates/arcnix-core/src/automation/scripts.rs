@@ -3,16 +3,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
 
+use crate::automation::operations::{self, ServiceAction, Snippet};
 use crate::maintenance::configurations;
-use crate::operations::{self, ServiceAction, Snippet};
-use crate::packages::{self, PackageAction};
+use crate::software::packages::{self, PackageAction};
 
 #[derive(Clone, Debug)]
 pub struct Template {
-    source: crate::script_parameters::Source,
+    source: crate::automation::script_parameters::Source,
     external_recovery_targets: bool,
     pub drill: Option<crate::maintenance::recovery_drills::Job>,
-    pub installation: Option<crate::installers::Definition>,
+    pub installation: Option<crate::software::installers::Definition>,
     pub recovery: Option<crate::maintenance::record_recovery::Job>,
     pub cleanup: Option<crate::maintenance::record_cleanup::Job>,
     pub audit_cleanup: Option<crate::maintenance::audit_cleanup::Job>,
@@ -67,7 +67,7 @@ impl Template {
     }
     pub fn custom(snippet: Snippet) -> Self {
         Self {
-            source: crate::script_parameters::Source::User,
+            source: crate::automation::script_parameters::Source::User,
             external_recovery_targets: false,
             drill: None,
             installation: None,
@@ -78,7 +78,7 @@ impl Template {
             configuration: None,
             configuration_targets: BTreeMap::new(),
             backup: None,
-            revision: crate::script_parameters::digest(&snippet)[..16].to_owned(),
+            revision: crate::automation::script_parameters::digest(&snippet)[..16].to_owned(),
             package_action: None,
             snippet,
         }
@@ -98,7 +98,7 @@ impl Template {
             administrator: true,
         });
         if let PackageAction::Install(names) = &action {
-            let definition = crate::installers::Definition::packages(names.clone())?;
+            let definition = crate::software::installers::Definition::packages(names.clone())?;
             template.revision = definition.revision();
             template.installation = Some(definition);
         }
@@ -139,12 +139,14 @@ impl Template {
         {
             return Ok(vec![]);
         }
-        Ok(crate::script_parameters::definitions(&self.snippet)?
-            .into_iter()
-            .map(|p| p.name)
-            .collect())
+        Ok(
+            crate::automation::script_parameters::definitions(&self.snippet)?
+                .into_iter()
+                .map(|p| p.name)
+                .collect(),
+        )
     }
-    pub fn source(&self) -> crate::script_parameters::Source {
+    pub fn source(&self) -> crate::automation::script_parameters::Source {
         self.source
     }
     pub fn with_configuration_targets(
@@ -212,7 +214,10 @@ impl Template {
         }
         Ok(template)
     }
-    pub fn set_installation_policy(&mut self, policy: crate::installers::Policy) -> Result<()> {
+    pub fn set_installation_policy(
+        &mut self,
+        policy: crate::software::installers::Policy,
+    ) -> Result<()> {
         let definition = self
             .installation
             .as_mut()
@@ -226,7 +231,7 @@ impl Template {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Installation action is missing"))?,
         )?;
-        self.snippet.command = if policy == crate::installers::Policy::PreserveInstalled {
+        self.snippet.command = if policy == crate::software::installers::Policy::PreserveInstalled {
             command.replace(" install --", " --no-upgrade install --")
         } else {
             command
@@ -267,11 +272,9 @@ impl Template {
                 service_plan(self.service.as_ref().unwrap())?.script
             };
             snippet.administrator = true;
-            if self
-                .installation
-                .as_ref()
-                .is_some_and(|d| d.policy == Some(crate::installers::Policy::PreserveInstalled))
-            {
+            if self.installation.as_ref().is_some_and(|d| {
+                d.policy == Some(crate::software::installers::Policy::PreserveInstalled)
+            }) {
                 snippet.command = snippet
                     .command
                     .replace(" install --", " --no-upgrade install --");
@@ -288,7 +291,7 @@ impl Template {
         }
         self.snippet.validate()?;
         let mut result = self.snippet.clone();
-        let optional = crate::script_parameters::validate_values(&result, values)?;
+        let optional = crate::automation::script_parameters::validate_values(&result, values)?;
         result.command = render_with_empty(&result.command, values, &optional)?;
         result.parameters.clear();
         result.validate()?;
@@ -477,13 +480,13 @@ pub fn catalog() -> Vec<Template> {
             vec!["default-mysql-client"],
         ),
     ] {
-        let definition = crate::installers::Definition::official(
+        let definition = crate::software::installers::Definition::official(
             id,
             packages.iter().map(|p| (*p).to_owned()).collect(),
         )
         .expect("Official installation definition is fixed");
         items.push(Template {
-            source: crate::script_parameters::Source::Official,
+            source: crate::automation::script_parameters::Source::Official,
             external_recovery_targets: false,
             drill: None,
             installation: Some(definition.clone()),
@@ -535,7 +538,7 @@ pub fn catalog() -> Vec<Template> {
         ),
     ] {
         items.push(Template {
-            source: crate::script_parameters::Source::Official,
+            source: crate::automation::script_parameters::Source::Official,
             external_recovery_targets: false,
             drill: None,
             installation: None,
@@ -548,8 +551,9 @@ pub fn catalog() -> Vec<Template> {
             backup: None,
             snippet: Snippet {
                 parameters: if id == "directory" {
-                    let mut p = crate::script_parameters::Parameter::text("directory".into());
-                    p.kind = crate::script_parameters::Kind::Path;
+                    let mut p =
+                        crate::automation::script_parameters::Parameter::text("directory".into());
+                    p.kind = crate::automation::script_parameters::Kind::Path;
                     p.allow_preset = true;
                     vec![p]
                 } else {

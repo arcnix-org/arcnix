@@ -7,8 +7,8 @@ fn backup_restore_verify_and_retention_use_real_server_tools() -> anyhow::Result
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    use arcnix_core::automation::remote_tasks as jobs;
     use arcnix_core::maintenance::backups::{Action, Job, Policy, parse_snapshots};
-    use arcnix_core::remote_tasks as jobs;
     let distribution = std::env::var("ARCNIX_TEST_SYSTEMD_DISTRIBUTION")?;
     let tools = std::env::var("ARCNIX_TEST_RESTIC_BIN_DIRECTORY")?;
     let run = |script: &str| -> anyhow::Result<String> {
@@ -28,7 +28,10 @@ fn backup_restore_verify_and_retention_use_real_server_tools() -> anyhow::Result
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let root = format!("/tmp/arcnix-backup-test-{}", arcnix_core::new_id());
+    let root = format!(
+        "/tmp/arcnix-backup-test-{}",
+        arcnix_core::config::model::new_id()
+    );
     println!("backup fixture: {root}");
     run(&format!(
         "set -eu\nmkdir {root}\nmkdir {root}/source\nprintf '%s' 'isolated test repository secret' > {root}/password\nchmod 600 {root}/password\nprintf '%s' 'original 中文 content' > {root}/source/content.txt"
@@ -53,7 +56,7 @@ fn backup_restore_verify_and_retention_use_real_server_tools() -> anyhow::Result
         action: Action::Initialize,
     }
     .command("one")?)?;
-    let task = arcnix_core::new_id();
+    let task = arcnix_core::config::model::new_id();
     let directory = format!("{root}/job");
     run(&jobs::initialize_command(&directory)?)?;
     let payload = format!(
@@ -119,7 +122,7 @@ fn backup_restore_verify_and_retention_use_real_server_tools() -> anyhow::Result
         },
     };
     selected.validate_preflight(&run(&selected.preflight("one")?)?)?;
-    let selected_task = arcnix_core::new_id();
+    let selected_task = arcnix_core::config::model::new_id();
     let selected_directory = format!("{root}/selected-job");
     run(&jobs::initialize_command(&selected_directory)?)?;
     let payload = format!(

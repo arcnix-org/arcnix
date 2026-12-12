@@ -629,7 +629,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
     let create = ui.clone();
     let install = ui.clone();
     col().class("backup-page page-scroll").fill((
-        row().class("global-toolbar").fill((row().class("global-toolbar").fill((text_action("New backup policy",Icon::Plus).class("button with-icon primary").on_press(move||create.edit_backup(None)),btn("Install restic…",move||{if let Some(t)=arcnix_core::scripts::catalog().into_iter().find(|t|t.snippet.id=="builtin:restic"){install.choose_script(t);}}).enabled(state.map(|s|!scripts_ui::busy(s))))),btn("Database client installers…",{let ui=ui.clone();move||{ui.state.revise(|s|{s.scripts.library=0;s.scripts.search="clients".into();});ui.navigate(navigation::Page::Scripts);}}),btn("Install Python 3…",{let ui=ui.clone();move||{if let Some(t)=arcnix_core::scripts::catalog().into_iter().find(|t|t.snippet.id=="builtin:python3"){ui.choose_script(t);}}}).enabled(state.map(|s|!scripts_ui::busy(s))))),
+        row().class("global-toolbar").fill((row().class("global-toolbar").fill((text_action("New backup policy",Icon::Plus).class("button with-icon primary").on_press(move||create.edit_backup(None)),btn("Install restic…",move||{if let Some(t)=arcnix_core::automation::scripts::catalog().into_iter().find(|t|t.snippet.id=="builtin:restic"){install.choose_script(t);}}).enabled(state.map(|s|!scripts_ui::busy(s))))),btn("Database client installers…",{let ui=ui.clone();move||{ui.state.revise(|s|{s.scripts.library=0;s.scripts.search="clients".into();});ui.navigate(navigation::Page::Scripts);}}),btn("Install Python 3…",{let ui=ui.clone();move||{if let Some(t)=arcnix_core::automation::scripts::catalog().into_iter().find(|t|t.snippet.id=="builtin:python3"){ui.choose_script(t);}}}).enabled(state.map(|s|!scripts_ui::busy(s))))),
         text().class(state.map(|s|if s.backups.error.is_empty(){"hidden"}else{"form-error"}.to_owned())).content(state.map(|s|s.backups.error.clone())),
         text().class("context-hint").content(i18n::bind("This page creates on-demand server jobs. A file backup does not guarantee consistency for a running database.")),
         text().class("context-hint").content(i18n::bind("Local repositories share the server failure risk. Use separate storage for disaster recovery.")),
@@ -748,10 +748,10 @@ fn recovery_access_picker(ui: Ui) -> impl Widget {
                 .unwrap_or_else(||i18n::translate("Choose a repository access server"))
         })),
         col().class("recovery-access-choices").fill(each(state.map(|s|{
-            let template=arcnix_core::scripts::Template::custom(arcnix_core::operations::Snippet { parameters: vec![],
+            let template=arcnix_core::automation::scripts::Template::custom(arcnix_core::automation::operations::Snippet { parameters: vec![],
                 id:"repository-access".into(),name:"Repository access".into(),description:String::new(),command:"true".into(),administrator:false,
             });
-            arcnix_core::target_selection::Filter {search:s.backups.access_search.clone(),..Default::default()}
+            arcnix_core::automation::target_selection::Filter {search:s.backups.access_search.clone(),..Default::default()}
                 .visible(&s.config,&template,&Default::default()).into_iter().cloned().collect::<Vec<_>>()
         })).key(|p|p.id.clone()).children(move|item|{
             let profile=item.value.get();let id=profile.id.clone();let selected=id.clone();let host=profile.host.clone();let port=profile.port;

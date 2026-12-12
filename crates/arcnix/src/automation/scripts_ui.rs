@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
+use arcnix_core::automation::script_favorites::{self, Favorite};
+use arcnix_core::automation::script_parameters::Source;
+use arcnix_core::automation::scripts::{self, Template};
+use arcnix_core::automation::tasks::{self, Status, Task};
 use arcnix_core::maintenance::{backup_evidence, backups, configurations, recovery_drills};
-use arcnix_core::script_favorites::{self, Favorite};
-use arcnix_core::script_parameters::Source;
-use arcnix_core::scripts::{self, Template};
-use arcnix_core::tasks::{self, Status, Task};
+use arcnix_core::software::system_update;
 use zeroize::Zeroizing;
 
 use crate::*;
@@ -20,7 +21,7 @@ pub(crate) struct ScriptsState {
     pub template: Option<Template>,
     pub values: BTreeMap<String, String>,
     pub targets: HashSet<String>,
-    pub target_filter: arcnix_core::target_selection::Filter,
+    pub target_filter: arcnix_core::automation::target_selection::Filter,
     pub credentials: HashMap<String, (String, String)>,
     pub concurrency: usize,
     pub tasks: Vec<Task>,
@@ -171,8 +172,8 @@ impl Ui {
         if let Some(policy) = template.installation.as_ref().and_then(|d| d.policy) {
             template.set_installation_policy(policy)?;
         }
-        let defaults =
-            arcnix_core::script_parameters::defaults(&template.snippet).unwrap_or_default();
+        let defaults = arcnix_core::automation::script_parameters::defaults(&template.snippet)
+            .unwrap_or_default();
         let values = template
             .parameters()?
             .into_iter()
@@ -213,7 +214,7 @@ impl Ui {
                 }
                 let mut template = s.scripts.template.clone().ok_or_else(|| anyhow::anyhow!("Choose a script"))?;
                 anyhow::ensure!(task_target_picker::hidden(s)==0,"Review hidden selected servers before checking targets");
-                arcnix_core::target_selection::validate(&s.config,&template,&s.scripts.targets)?;
+                arcnix_core::automation::target_selection::validate(&s.config,&template,&s.scripts.targets)?;
                 template.snippet = template.render(&s.scripts.values)?;
                 if let Some(job)=&template.backup
                     && matches!(job.action,backups::Action::Initialize)
@@ -233,7 +234,7 @@ impl Ui {
                     anyhow::ensure!([&secret, &sudo].iter().all(|value| value.len() <= 1024 && !value.contains(['\0','\r','\n'])), "Invalid credential");
                     // Tasks never reuse the connection's password, and an empty
                     // one only comes back from the server as a generic refusal.
-                    anyhow::ensure!(profile.auth != arcnix_core::AuthMethod::Password || !secret.is_empty(), "Enter the SSH password for {} in SSH password or key passphrase", profile.name);
+                    anyhow::ensure!(profile.auth != arcnix_core::config::model::AuthMethod::Password || !secret.is_empty(), "Enter the SSH password for {} in SSH password or key passphrase", profile.name);
                     let mut profile = profile.clone(); if profile.connection.is_none() { profile.connection=Some(s.config.settings.connection); }
                     records.push(tasks::Target { id: profile.id.clone(), name: profile.name.clone(), endpoint: format!("{}@{}:{}", profile.username, profile.host, profile.port), fingerprint: fingerprint.clone(), status: Status::Checking, preview: String::new(), output: String::new(), exit_code: None, remote_directory: String::new(), result_read_at: None });
                     targets.push(batch_worker::Target { profile, fingerprint, secret: Zeroizing::new(secret), sudo: Zeroizing::new(sudo) });
@@ -550,7 +551,7 @@ fn apply_refresh(
 fn apply_observation(
     record: &mut Task,
     id: &str,
-    observation: &arcnix_core::remote_tasks::Observation,
+    observation: &arcnix_core::automation::remote_tasks::Observation,
     received_at: Option<u64>,
 ) {
     if let Some(target) = record.targets.iter_mut().find(|target| target.id == id) {
@@ -841,7 +842,7 @@ fn recent_tasks(ui: Ui) -> impl Widget {
                             fragment((text().class("script-code task-stop-report").selectable(true).content(t.map(move|t|task_records_ui::stop_report(&t.output,&stop_id,&stop_revision,stop_description.as_ref()))),
                             text().class("script-code drill-report").selectable(true).content(t.map(move|t|if has_drill {crate::recovery_ui::summary(&t.output,&drill_id,&drill_revision,Some(&t.id),drill_description.as_ref(),t.exit_code,matches!(t.status,Status::Succeeded|Status::Failed))}else{String::new()})))),
 
-                            crate::log_text::output_view("script-code task-output",t.map(move|t|crate::log_text::shown(if has_stops {arcnix_core::task_stops::human_log(&t.output)}else if has_installation {arcnix_core::installers::human_log(&t.output)}else if has_drill {recovery_drills::human_log(&t.output)}else{t.output.clone()}))),
+                            crate::log_text::output_view("script-code task-output",t.map(move|t|crate::log_text::shown(if has_stops {arcnix_core::automation::task_stops::human_log(&t.output)}else if has_installation {arcnix_core::software::installers::human_log(&t.output)}else if has_drill {recovery_drills::human_log(&t.output)}else{t.output.clone()}))),
                             text().class("subtle").content(t.map(|t|t.exit_code.map(|code|format!("Exit code: {code}")).unwrap_or_default())),
                         ))
                     }))
@@ -1111,7 +1112,7 @@ fn desktop_output(target: &tasks::Target) -> String {
                 "Installation requires changes to installed packages. Open Installation options and select Review dependency upgrades to see the changes.",
             )
         }
-        _ => arcnix_core::installers::human_log(&target.output),
+        _ => arcnix_core::software::installers::human_log(&target.output),
     }
 }
 
@@ -1206,7 +1207,7 @@ mod observation_tests {
             ("failed", Status::Unknown),
             ("inactive", Status::Succeeded),
         ] {
-            let observation = arcnix_core::remote_tasks::parse_observation(&format!(
+            let observation = arcnix_core::automation::remote_tasks::parse_observation(&format!(
                 "ARCNIX_TASK_QUERY_V2\tjob-1\t{service}\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t{service}\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tQVJDTklYX1RBU0tfUkVTVUxUX1YxCWpvYi0xCWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhCTAK\nARCNIX_TASK_OUTPUT\nfresh output"
             ))?;
             apply_refresh(
@@ -1230,11 +1231,11 @@ mod observation_tests {
             assert!(task.targets[0].output.starts_with("fresh output"));
             assert!(!task.targets[0].output.contains("stale output"));
         }
-        task.installation = Some(arcnix_core::installers::Definition::official(
+        task.installation = Some(arcnix_core::software::installers::Definition::official(
             "nginx",
             vec!["nginx".into()],
         )?);
-        let completed = arcnix_core::remote_tasks::parse_observation(
+        let completed = arcnix_core::automation::remote_tasks::parse_observation(
             "ARCNIX_TASK_QUERY_V2\tjob-1\tinactive\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tinactive\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tQVJDTklYX1RBU0tfUkVTVUxUX1YxCWpvYi0xCWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhCTAK\nARCNIX_TASK_OUTPUT\nMissing the required installation report",
         )?;
         apply_refresh(

@@ -6,12 +6,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use arcnix_core::file_capabilities::FileTransfers;
-use arcnix_core::remote::{DirectCopy, PendingConnection, RemoteSession, TransferCancelled};
-use arcnix_core::transfer::{
+use arcnix_core::config::model::{ServerProfile, TransferDirection, TransferJob};
+use arcnix_core::connection::file_capabilities::FileTransfers;
+use arcnix_core::connection::remote::{
+    DirectCopy, PendingConnection, RemoteSession, TransferCancelled,
+};
+use arcnix_core::files::transfer::{
     ConflictAction, FileProgress, FileStatus, RelaySource, TransferPlan, TransferSummary,
 };
-use arcnix_core::{ServerProfile, TransferDirection, TransferJob};
 use zeroize::Zeroizing;
 
 use crate::worker::{ConflictScope, Response, Update};
@@ -107,14 +109,14 @@ fn open_session(
     let pending = PendingConnection::open_for_known_host(&access.profile, &access.fingerprint)
         .map_err(|error| ConnectFailure {
             retry: error.chain().any(|cause| cause.is::<std::io::Error>())
-                || arcnix_core::transport_error::is_connection_error(&error),
+                || arcnix_core::connection::transport_error::is_connection_error(&error),
             error,
         })?;
     check().map_err(permanent)?;
     let remote = pending
         .authenticate(&access.secret, &access.fingerprint)
         .map_err(|error| ConnectFailure {
-            retry: arcnix_core::transport_error::is_connection_error(&error),
+            retry: arcnix_core::connection::transport_error::is_connection_error(&error),
             error,
         })?;
     if !remote.sftp_available() {
@@ -516,7 +518,7 @@ impl Run {
     fn resolve(
         &self,
         index: usize,
-        conflict: &arcnix_core::transfer::TransferConflict,
+        conflict: &arcnix_core::files::transfer::TransferConflict,
         permit: &Permit<'_>,
     ) -> Result<ConflictAction> {
         self.check()?;
@@ -727,7 +729,9 @@ impl Pool {
                                 Ok(DirectCopy::Copied) => false,
                                 Ok(DirectCopy::Unavailable(_)) => true,
                                 Err(error) => {
-                                    arcnix_core::transport_error::is_connection_error(error)
+                                    arcnix_core::connection::transport_error::is_connection_error(
+                                        error,
+                                    )
                                 }
                             } {
                                 sessions.lost();
@@ -788,7 +792,7 @@ impl Pool {
                                 };
                                 let Err(error) = &result else { break result };
                                 if run.stop.load(Ordering::Relaxed)
-                                    || !arcnix_core::transport_error::is_connection_error(error)
+                                    || !arcnix_core::connection::transport_error::is_connection_error(error)
                                 {
                                     break result;
                                 }
@@ -1161,14 +1165,14 @@ mod tests {
 
     fn job(server: &str, local: &str, remote: &str, relay: Option<(&str, &str)>) -> TransferJob {
         TransferJob {
-            id: arcnix_core::new_id(),
+            id: arcnix_core::config::model::new_id(),
             server_id: server.into(),
             direction: TransferDirection::Upload,
             local_path: local.into(),
             remote_path: remote.into(),
             total_bytes: 0,
             transferred_bytes: 0,
-            status: arcnix_core::TransferStatus::Queued,
+            status: arcnix_core::config::model::TransferStatus::Queued,
             relay: relay.map(|(server_id, path)| RelaySource {
                 server_id: server_id.into(),
                 path: path.into(),
@@ -1208,7 +1212,7 @@ mod tests {
                             permit.checkpoint(first)
                         }
                         "conflict" => {
-                            let conflict = arcnix_core::transfer::TransferConflict {
+                            let conflict = arcnix_core::files::transfer::TransferConflict {
                                 direction: TransferDirection::Upload,
                                 source_path: "file".into(),
                                 destination_path: "/file".into(),
@@ -1265,7 +1269,7 @@ mod tests {
     fn test_run(server: &str) -> (Arc<Run>, async_channel::Receiver<Response>) {
         let (events, rx) = async_channel::bounded(16);
         let plan = TransferPlan {
-            files: vec![arcnix_core::transfer::PlannedFile {
+            files: vec![arcnix_core::files::transfer::PlannedFile {
                 relative_path: "file".into(),
                 local_path: "file".into(),
                 remote_path: "/file".into(),

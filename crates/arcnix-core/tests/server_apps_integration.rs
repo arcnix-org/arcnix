@@ -8,13 +8,15 @@ fn remote_preferences_are_atomic_private_and_docker_uses_bounded_local_commands(
     use std::process::{Command, Output, Stdio};
 
     use anyhow::{Result, ensure};
-    use arcnix_core::Theme;
-    use arcnix_core::browser::{BOOKMARK_LIMIT, Bookmark, URL_LIMIT};
-    use arcnix_core::desktop_theme::{Preset, Selection};
-    use arcnix_core::docker::{self, Operation};
-    use arcnix_core::remote_tasks::quote as q;
-    use arcnix_core::server_apps::{DesktopApp, DesktopPreferences, DesktopWindow, FolderColor};
-    use arcnix_core::sync::{Document, Snapshot, decode_desktop, desktop_commit_command};
+    use arcnix_core::automation::remote_tasks::quote as q;
+    use arcnix_core::config::model::Theme;
+    use arcnix_core::desktop::browser::{BOOKMARK_LIMIT, Bookmark, URL_LIMIT};
+    use arcnix_core::desktop::desktop_theme::{Preset, Selection};
+    use arcnix_core::desktop::server_apps::{
+        DesktopApp, DesktopPreferences, DesktopWindow, FolderColor,
+    };
+    use arcnix_core::desktop::sync::{Document, Snapshot, decode_desktop, desktop_commit_command};
+    use arcnix_core::software::docker::{self, Operation};
 
     #[cfg(windows)]
     let distro = std::env::var("ARCNIX_TEST_SHELL_DISTRIBUTION")?;
@@ -47,7 +49,10 @@ fn remote_preferences_are_atomic_private_and_docker_uses_bounded_local_commands(
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let root = format!("/tmp/arcnix-server-apps-{}", arcnix_core::new_id());
+    let root = format!(
+        "/tmp/arcnix-server-apps-{}",
+        arcnix_core::config::model::new_id()
+    );
     ensure!(
         root.starts_with("/tmp/arcnix-server-apps-") && !root.contains(' '),
         "Invalid test root"

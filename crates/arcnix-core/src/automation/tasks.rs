@@ -79,11 +79,12 @@ impl Target {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stops: Option<std::collections::BTreeMap<String, crate::task_stops::Description>>,
+    pub stops:
+        Option<std::collections::BTreeMap<String, crate::automation::task_stops::Description>>,
     #[serde(default)]
     pub drill: Option<recovery_drills::Description>,
     #[serde(default)]
-    pub installation: Option<crate::installers::Definition>,
+    pub installation: Option<crate::software::installers::Definition>,
     #[serde(default)]
     pub configuration: Option<configurations::Record>,
     /// Exact per-server candidates for a parameterized publication; no values.
@@ -129,7 +130,7 @@ impl Task {
                 if target.status == Status::Succeeded
                     && !(target.exit_code == Some(0)
                         && descriptions.get(&target.id).is_some_and(|description| {
-                            crate::task_stops::report(
+                            crate::automation::task_stops::report(
                                 &target.output,
                                 &self.id,
                                 &self.revision,
@@ -166,7 +167,7 @@ impl Task {
         };
         for target in &mut self.targets {
             if target.status == Status::Succeeded
-                && !crate::installers::report(
+                && !crate::software::installers::report(
                     &target.output,
                     &self.id,
                     &self.revision,
@@ -242,7 +243,10 @@ impl History {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
-        let temporary = parent.join(format!(".arcnix-tasks-{}.tmp", crate::new_id()));
+        let temporary = parent.join(format!(
+            ".arcnix-tasks-{}.tmp",
+            crate::config::model::new_id()
+        ));
         let result = (|| -> Result<()> {
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
@@ -311,14 +315,14 @@ pub fn redact_log(output: &str, secrets: &[&str]) -> String {
                 return format!("{safe}{newline}");
             }
             if body.len() <= 32 * 1024
-                && let Some(safe) = crate::installers::redact_line(body, secrets)
+                && let Some(safe) = crate::software::installers::redact_line(body, secrets)
             {
                 return format!("{safe}{newline}");
             }
             if let Some((_, id)) = body
                 .strip_prefix("ARCNIX_CONFIG_V1\t")
                 .and_then(|v| v.split_once('\t'))
-                && crate::remote_tasks::validate_id(id).is_ok()
+                && crate::automation::remote_tasks::validate_id(id).is_ok()
                 && configurations::phase(body, id).is_some()
             {
                 return line.to_owned();
@@ -341,8 +345,10 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         use std::time::Duration;
 
-        let directory =
-            std::env::temp_dir().join(format!("arcnix-history-sharing-{}", crate::new_id()));
+        let directory = std::env::temp_dir().join(format!(
+            "arcnix-history-sharing-{}",
+            crate::config::model::new_id()
+        ));
         fs::create_dir(&directory)?;
         let history = History::for_config(&directory.join("config.json"));
         let result = (|| -> Result<()> {
@@ -392,7 +398,10 @@ mod tests {
 
     #[test]
     fn restart_preserves_results_and_never_assumes_queued_jobs_did_not_start() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("arcnix-history-{}.json", crate::new_id()));
+        let path = std::env::temp_dir().join(format!(
+            "arcnix-history-{}.json",
+            crate::config::model::new_id()
+        ));
         let history = History { path: path.clone() };
         let targets = [
             Status::Ready,

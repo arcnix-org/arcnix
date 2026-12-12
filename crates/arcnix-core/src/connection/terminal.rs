@@ -25,7 +25,7 @@ pub enum TerminalMode<'a> {
     Interactive,
     Directory(&'a str),
     WindowsProfile {
-        profile: crate::local_shells::WindowsProfile,
+        profile: crate::connection::local_shells::WindowsProfile,
         directory: Option<&'a str>,
     },
     Persistent {
@@ -38,7 +38,7 @@ pub trait TerminalSessionOpener {
     fn open_terminal(self, columns: u32, rows: u32, mode: TerminalMode<'_>) -> Result<Pty>;
 }
 
-impl TerminalSessionOpener for crate::remote::RemoteSession {
+impl TerminalSessionOpener for crate::connection::remote::RemoteSession {
     fn open_terminal(self, columns: u32, rows: u32, mode: TerminalMode<'_>) -> Result<Pty> {
         match mode {
             TerminalMode::Interactive => self.into_terminal(columns, rows),
@@ -80,7 +80,7 @@ fn directory_command(directory: &str) -> Result<String> {
     validate_directory(directory)?;
     Ok(format!(
         "# arcnix:terminal:here\ncd -- {} && exec \"${{SHELL:-/bin/sh}}\" -i",
-        crate::remote_tasks::quote(directory)
+        crate::automation::remote_tasks::quote(directory)
     ))
 }
 
@@ -102,9 +102,9 @@ pub fn resume_command(session: &str, directory: Option<&str>) -> Result<String> 
         "# arcnix:terminal:resume\nexec tmux -L arcnix new-session -A -s {}{} \\; \
          set-option mouse on \\; set-window-option -q pane-scrollbars on \\; \
          set-window-option -q pane-scrollbars-position right",
-        crate::remote_tasks::quote(&format!("terminal-{session}")),
+        crate::automation::remote_tasks::quote(&format!("terminal-{session}")),
         directory
-            .map(|d| format!(" -c {}", crate::remote_tasks::quote(d)))
+            .map(|d| format!(" -c {}", crate::automation::remote_tasks::quote(d)))
             .unwrap_or_default()
     ))
 }

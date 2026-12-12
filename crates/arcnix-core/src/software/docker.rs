@@ -3,9 +3,9 @@ use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::host::{HostOs, UnsupportedHostCapability, powershell_command};
-use crate::remote::RemoteSession;
-use crate::server_apps::{execute, execute_lossy};
+use crate::connection::host::{HostOs, UnsupportedHostCapability, powershell_command};
+use crate::connection::remote::RemoteSession;
+use crate::desktop::server_apps::{execute, execute_lossy};
 
 const LIMIT: usize = 2 * 1024 * 1024;
 const ROW_LIMIT: usize = 1000;
@@ -39,7 +39,7 @@ fi
 "#;
 
 pub(crate) fn windows_available(session: &RemoteSession) -> Result<bool> {
-    crate::host::powershell_json(
+    crate::connection::host::powershell_json(
         session,
         r#"
 $cli=Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -204,7 +204,7 @@ fn shell_arg(arg: &str) -> String {
     {
         arg.into()
     } else {
-        crate::remote_tasks::quote(arg)
+        crate::automation::remote_tasks::quote(arg)
     }
 }
 
@@ -338,7 +338,7 @@ impl DockerRequest {
         }
     }
 
-    fn run(&self, session: &RemoteSession) -> Result<crate::CommandOutput> {
+    fn run(&self, session: &RemoteSession) -> Result<crate::config::model::CommandOutput> {
         check(
             execute(session, &self.command(session)?, LIMIT)?,
             |output| output.stderr.trim(),
@@ -347,9 +347,9 @@ impl DockerRequest {
 }
 
 fn check(
-    output: crate::CommandOutput,
-    failure_message: fn(&crate::CommandOutput) -> &str,
-) -> Result<crate::CommandOutput> {
+    output: crate::config::model::CommandOutput,
+    failure_message: fn(&crate::config::model::CommandOutput) -> &str,
+) -> Result<crate::config::model::CommandOutput> {
     ensure!(
         !matches!(output.exit_code, 124 | 137),
         "Docker command timed out; refresh to check the current container state"
@@ -367,7 +367,7 @@ fn check(
 /// A prefix check fails before the redirection, so its message is on stderr.
 /// Otherwise the CLI's error is its last output line, bounded because a CLI
 /// that fails without a message leaves a container log line there instead.
-fn merged_failure(output: &crate::CommandOutput) -> &str {
+fn merged_failure(output: &crate::config::model::CommandOutput) -> &str {
     const MESSAGE_LIMIT: usize = 500;
     match output.stderr.trim() {
         "" => {
@@ -547,7 +547,10 @@ pub fn shell_command(id: &str, os: HostOs) -> Result<String> {
     let script = format!(
         r#"unset DOCKER_CONTEXT DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH; export PATH="$PATH:{path}"; sock="{preferred_socket}"; [ -S "$sock" ] || sock=/var/run/docker.sock; exec docker --host "unix://$sock" exec -it {id} sh -c 'command -v bash >/dev/null 2>&1 && exec bash || exec sh'"#
     );
-    Ok(format!("sh -c {}", crate::remote_tasks::quote(&script)))
+    Ok(format!(
+        "sh -c {}",
+        crate::automation::remote_tasks::quote(&script)
+    ))
 }
 
 /// A Docker network and the subnets it hands out.
@@ -735,7 +738,7 @@ pub fn checked_registry(registry: &str) -> Result<String> {
         .unwrap_or(registry);
     ensure!(
         registry == "index.docker.io/v1"
-            || crate::docker_pull::checked_reference(&format!("{registry}/x"))
+            || crate::software::docker_pull::checked_reference(&format!("{registry}/x"))
                 .is_ok_and(|_| registry.contains(['.', ':']) || registry == "localhost")
                 && !registry.contains('/'),
         "Enter a registry such as ghcr.io or registry.example.com:5000, or leave it empty for Docker Hub"
@@ -801,16 +804,16 @@ pub fn login(
         Some(password.as_bytes()),
         std::time::Duration::from_secs(60),
         |stream, bytes| match stream {
-            crate::remote::CommandStream::Stdout if stdout.len() < LIMIT => {
+            crate::connection::remote::CommandStream::Stdout if stdout.len() < LIMIT => {
                 stdout.extend_from_slice(bytes)
             }
-            crate::remote::CommandStream::Stderr if stderr.len() < LIMIT => {
+            crate::connection::remote::CommandStream::Stderr if stderr.len() < LIMIT => {
                 stderr.extend_from_slice(bytes)
             }
             _ => {}
         },
     )?;
-    let output = crate::CommandOutput {
+    let output = crate::config::model::CommandOutput {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
         exit_code: output.exit_code,
@@ -895,7 +898,7 @@ fn image_target_valid(target: &str) -> bool {
         && hex
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || crate::docker_pull::checked_reference(target).is_ok()
+        || crate::software::docker_pull::checked_reference(target).is_ok()
 }
 
 fn remove_image_request(target: &str) -> Result<DockerRequest> {
@@ -977,7 +980,7 @@ pub fn prune(session: &RemoteSession, prune: Prune) -> Result<String> {
 /// `80/tcp`, and the paths it keeps data in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageConfig {
-    pub ports: Vec<(u16, crate::container_app::Protocol)>,
+    pub ports: Vec<(u16, crate::software::container_app::Protocol)>,
     pub volumes: Vec<String>,
 }
 pub fn parse_image_config(text: &str) -> Result<ImageConfig> {
@@ -996,15 +999,20 @@ pub fn parse_image_config(text: &str) -> Result<ImageConfig> {
         .filter_map(|key| {
             let (port, protocol) = key.split_once('/').unwrap_or((key, "tcp"));
             let protocol = match protocol {
-                "tcp" => crate::container_app::Protocol::Tcp,
-                "udp" => crate::container_app::Protocol::Udp,
+                "tcp" => crate::software::container_app::Protocol::Tcp,
+                "udp" => crate::software::container_app::Protocol::Udp,
                 _ => return None,
             };
             Some((port.parse::<u16>().ok().filter(|p| *p > 0)?, protocol))
         })
         .collect();
     // Sorted by number before the cap, so 80 isn't dropped for 10000.
-    ports.sort_by_key(|(port, protocol)| (*port, *protocol == crate::container_app::Protocol::Udp));
+    ports.sort_by_key(|(port, protocol)| {
+        (
+            *port,
+            *protocol == crate::software::container_app::Protocol::Udp,
+        )
+    });
     ports.truncate(16);
     let volumes = raw
         .volumes
@@ -1018,7 +1026,7 @@ pub fn parse_image_config(text: &str) -> Result<ImageConfig> {
     Ok(ImageConfig { ports, volumes })
 }
 pub fn image_config(session: &RemoteSession, reference: &str) -> Result<ImageConfig> {
-    let reference = crate::docker_pull::checked_reference(reference)?;
+    let reference = crate::software::docker_pull::checked_reference(reference)?;
     let request = DockerRequest::single(
         "image-config",
         &[
@@ -1333,7 +1341,7 @@ mod tests {
         for lines in [0, 199, 1001, u16::MAX] {
             assert!(logs_command_with_tail(&id, lines).is_err());
         }
-        let output = |stdout: &str, stderr: &str| crate::CommandOutput {
+        let output = |stdout: &str, stderr: &str| crate::config::model::CommandOutput {
             stdout: stdout.into(),
             stderr: stderr.into(),
             exit_code: 1,
@@ -1357,7 +1365,7 @@ mod tests {
     }
     #[test]
     fn other_commands_report_only_stderr() {
-        let output = crate::CommandOutput {
+        let output = crate::config::model::CommandOutput {
             stdout: format!("{}\n", "a".repeat(64)),
             stderr: String::new(),
             exit_code: 1,
@@ -1372,7 +1380,7 @@ mod tests {
 
     #[test]
     fn image_settings_are_read_for_running_a_container() {
-        use crate::container_app::Protocol::{Tcp, Udp};
+        use crate::software::container_app::Protocol::{Tcp, Udp};
         assert_eq!(
             parse_image_config(r#"{"ports":{"80/tcp":{},"53/udp":{},"443":{},"x/sctp":{}},"volumes":{"/data":{},"relative":{}}}"#).unwrap(),
             ImageConfig {
@@ -1470,7 +1478,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn login_inventory_returns_only_registry_and_helper_names() {
-        let dir = std::env::temp_dir().join(crate::new_id());
+        let dir = std::env::temp_dir().join(crate::config::model::new_id());
         std::fs::create_dir(&dir).unwrap();
         let config = dir.join("config.json");
         std::fs::write(

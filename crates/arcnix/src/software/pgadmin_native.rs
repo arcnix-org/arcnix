@@ -612,8 +612,10 @@ mod tests {
 
     #[test]
     fn downloads_stay_in_the_folder_and_keep_existing_files() {
-        let folder =
-            std::env::temp_dir().join(format!("arcnix-downloads-{}", arcnix_core::new_id()));
+        let folder = std::env::temp_dir().join(format!(
+            "arcnix-downloads-{}",
+            arcnix_core::config::model::new_id()
+        ));
         std::fs::create_dir(&folder).unwrap();
         let first = destination(&folder, Path::new("/elsewhere/orders.csv")).unwrap();
         assert_eq!(first, folder.join("orders.csv"));
@@ -662,7 +664,10 @@ mod tests {
 
     #[test]
     fn finished_downloads_move_to_the_chosen_file() {
-        let root = std::env::temp_dir().join(format!("arcnix-move-{}", arcnix_core::new_id()));
+        let root = std::env::temp_dir().join(format!(
+            "arcnix-move-{}",
+            arcnix_core::config::model::new_id()
+        ));
         let staged = root.join("staging/orders.csv");
         std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
         std::fs::create_dir_all(root.join("chosen")).unwrap();

@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::host::{HostOs, checked_host_command as checked_command, powershell_json as json};
-use crate::operations::{Service, ServiceAction};
-use crate::remote::RemoteSession;
+use crate::automation::operations::{Service, ServiceAction};
+use crate::connection::host::{
+    HostOs, checked_host_command as checked_command, powershell_json as json,
+};
+use crate::connection::remote::RemoteSession;
 
 pub(super) const DARWIN_LIST: &str = r#"set -eu
 export LC_ALL=C
@@ -173,7 +175,7 @@ fn windows_literal(id: &str) -> Result<String> {
         !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control),
         "Invalid Windows service name"
     );
-    Ok(crate::host::powershell_literal(id))
+    Ok(crate::connection::host::powershell_literal(id))
 }
 
 fn windows_job(remote: &RemoteSession, id: &str) -> Result<WindowsService> {
@@ -259,7 +261,7 @@ pub(super) fn prepare(
             (job.state, job.startup)
         }
         _ => {
-            return Err(crate::host::UnsupportedHostCapability {
+            return Err(crate::connection::host::UnsupportedHostCapability {
                 os,
                 capability: "Native service control",
             }

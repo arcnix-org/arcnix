@@ -962,7 +962,7 @@ fn parse_command(reply: &str) -> Result<GeneratedCommand> {
         bail!("{explanation}");
     }
     let command = command.replace("\r\n", "\n");
-    crate::operations::validate_command(&command)?;
+    crate::automation::operations::validate_command(&command)?;
     Ok(GeneratedCommand {
         command,
         explanation,

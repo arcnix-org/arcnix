@@ -1,5 +1,5 @@
 //! Session-only remote task inspection, separate from durable local confirmations.
-use arcnix_core::task_records::{self as records, Page};
+use arcnix_core::automation::task_records::{self as records, Page};
 use zeroize::Zeroizing;
 
 use crate::*;
@@ -437,7 +437,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
     let forget_ui = ui.clone();
     let install = ui.clone();
     col().class("server-records-page").fill((
-        row().class("global-toolbar").fill((stops_ui::toolbar(ui.clone()),btn("Connect to server records…",move||connect.connect_records()).class("button primary"),btn("Forget record credentials",move||forget_ui.state.revise(forget)),btn("Install record tools…",move||{if let Some(template)=arcnix_core::scripts::catalog().into_iter().find(|t|t.snippet.id=="builtin:tools"){install.choose_script(template);}}).enabled(state.map(|s|!scripts_ui::busy(s))))),
+        row().class("global-toolbar").fill((stops_ui::toolbar(ui.clone()),btn("Connect to server records…",move||connect.connect_records()).class("button primary"),btn("Forget record credentials",move||forget_ui.state.revise(forget)),btn("Install record tools…",move||{if let Some(template)=arcnix_core::automation::scripts::catalog().into_iter().find(|t|t.snippet.id=="builtin:tools"){install.choose_script(template);}}).enabled(state.map(|s|!scripts_ui::busy(s))))),
         row().class("help-heading").fill((text().class("field-label").content(i18n::bind("Server records")),crate::help_ui::group("Server records",&["Browse this SSH account's saved tasks without relying on local history. Queries do not submit or repeat work. Records and full logs remain on the server.","Credentials stay in memory while this page is open. Leave Tasks or forget credentials to prevent new queries; an in-flight read may finish before disconnecting. Results are snapshots.","New exit receipts bind the task and service invocation. Legacy results without this binding remain unconfirmed. A completed task does not prove that a backup can be restored or an application is healthy."]))),
         text().class(state.map(|s|if s.task_records.error.is_empty(){"hidden"}else{"form-error"}.to_owned())).content(state.map(|s|s.task_records.error.clone())),
         each(state.map(|s|s.task_records.groups.clone())).key(|g|g.profile.id.clone()).children({let ui=ui.clone();move|item|{
@@ -516,7 +516,7 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
                 text().class("script-code installation-report").selectable(true).content(state.map(|s|s.task_records.viewer.as_ref().and_then(|v|v.detail.as_ref()).map(crate::installation_ui::saved).unwrap_or_default())),
                 text().class("script-code task-stop-report").selectable(true).content(state.map(|s|s.task_records.viewer.as_ref().and_then(|v|v.detail.as_ref()).map(|d|d.record.metadata.as_ref().map(|m|stop_report(&d.output,&d.record.id,&m.revision,m.stops.as_ref())).unwrap_or_default()).unwrap_or_default())),
                 text().class("script-code drill-report").selectable(true).content(state.map(|s|s.task_records.viewer.as_ref().and_then(|v|v.detail.as_ref()).map(crate::recovery_ui::saved).unwrap_or_default())),
-                crate::log_text::output_view("script-code record-saved-output",state.map(|s|crate::log_text::shown(s.task_records.viewer.as_ref().and_then(|v|v.detail.as_ref()).map(|d|if d.record.log_bytes.is_none(){i18n::translate("Log unavailable")}else if d.record.metadata.as_ref().is_some_and(|m|m.kind==arcnix_core::task_records::Kind::Package){arcnix_core::installers::human_log(&d.output)}else if d.record.metadata.as_ref().is_some_and(|m|m.kind==arcnix_core::task_records::Kind::RecoveryDrill){arcnix_core::maintenance::recovery_drills::human_log(&d.output)}else if d.record.metadata.as_ref().is_some_and(|m|m.stops.is_some()){arcnix_core::task_stops::human_log(&d.output)}else{d.output.clone()}).unwrap_or_default()))),
+                crate::log_text::output_view("script-code record-saved-output",state.map(|s|crate::log_text::shown(s.task_records.viewer.as_ref().and_then(|v|v.detail.as_ref()).map(|d|if d.record.log_bytes.is_none(){i18n::translate("Log unavailable")}else if d.record.metadata.as_ref().is_some_and(|m|m.kind==arcnix_core::automation::task_records::Kind::Package){arcnix_core::software::installers::human_log(&d.output)}else if d.record.metadata.as_ref().is_some_and(|m|m.kind==arcnix_core::automation::task_records::Kind::RecoveryDrill){arcnix_core::maintenance::recovery_drills::human_log(&d.output)}else if d.record.metadata.as_ref().is_some_and(|m|m.stops.is_some()){arcnix_core::automation::task_stops::human_log(&d.output)}else{d.output.clone()}).unwrap_or_default()))),
                     text().class("hint").content(i18n::bind("This is a bounded tail of the saved server log. No job is started by viewing it; an unknown result remains unknown.")),
             )),(btn("Close",move||close.close_dialog()),btn("Refresh saved log",move||{if let Some((server,id))=state.with(|s|s.task_records.viewer.as_ref().map(|v|(v.server.clone(),v.record.clone()))) {refresh.read_record(server,id);}}).enabled(state.map(|s|s.task_records.viewer.as_ref().is_some_and(|v|v.pending.is_none())))))
             },
@@ -528,12 +528,12 @@ pub(crate) fn stop_report(
     output: &str,
     id: &str,
     revision: &str,
-    expected: Option<&arcnix_core::task_stops::Description>,
+    expected: Option<&arcnix_core::automation::task_stops::Description>,
 ) -> String {
     if expected.is_none() {
         return String::new();
     }
-    match arcnix_core::task_stops::report(output, id, revision, expected) {
+    match arcnix_core::automation::task_stops::report(output, id, revision, expected) {
         Ok(Some(report)) => report
             .rows
             .iter()
@@ -552,7 +552,9 @@ pub(crate) fn stop_report(
                     } else {
                         format!(
                             " · {}",
-                            i18n::translate(arcnix_core::task_stops::reason_label(&row.reason))
+                            i18n::translate(arcnix_core::automation::task_stops::reason_label(
+                                &row.reason
+                            ))
                         )
                     }
                 )

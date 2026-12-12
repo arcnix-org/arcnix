@@ -1,4 +1,4 @@
-use arcnix_core::compose_apps::{self, Project, Projects};
+use arcnix_core::software::compose_apps::{self, Project, Projects};
 
 use crate::*;
 

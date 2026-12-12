@@ -1,9 +1,9 @@
 //! Client observations of separate operations, never a substitute for server data.
 use serde::{Deserialize, Serialize};
 
+use crate::automation::tasks::{Status, Target, Task};
 use crate::maintenance::backups::{Action, Job};
 use crate::maintenance::{backups, recovery_drills};
-use crate::tasks::{Status, Target, Task};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Kind {

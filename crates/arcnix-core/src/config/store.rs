@@ -12,7 +12,9 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{AppConfig, AuthMethod, ServerGroup, ServerProfile, TrustedHost, new_id};
+use crate::config::model::{
+    AppConfig, AuthMethod, ServerGroup, ServerProfile, TrustedHost, new_id,
+};
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
@@ -300,7 +302,7 @@ fn repair_file_preferences(bytes: &[u8], debug_mode: &mut bool) -> Option<(Vec<u
         .is_some_and(|v| v.get() == "true");
     let original_rules = settings.get("file_associations")?.get();
     let mut rules = serde_json::from_str(original_rules).ok()?;
-    let removed = crate::file_associations::repair_handlers(&mut rules);
+    let removed = crate::files::file_associations::repair_handlers(&mut rules);
     if removed == 0 {
         return None;
     }
@@ -420,14 +422,14 @@ fn validate_fingerprint(fingerprint: &str) -> Result<()> {
 
 impl ServerProfile {
     pub fn validate(&self) -> Result<()> {
-        crate::server_labels::validate(&self.environment, &self.tags)?;
+        crate::config::server_labels::validate(&self.environment, &self.tags)?;
         nonempty(&self.id, "服务器标识", 256)?;
         nonempty(&self.name, "服务器名称", 256)?;
         validate_host(&self.host)?;
         #[cfg(windows)]
         if let Some(name) = &self.wsl_distribution {
             ensure!(
-                self.host == crate::wsl::profile_host(name)?,
+                self.host == crate::connection::wsl::profile_host(name)?,
                 "Invalid WSL profile address"
             );
         }
@@ -435,7 +437,7 @@ impl ServerProfile {
         if let Some(connection) = self.connection {
             connection.validate()?;
         }
-        crate::port_forwarding::validate_rules(&self.port_forwards)?;
+        crate::connection::port_forwarding::validate_rules(&self.port_forwards)?;
         for path in [&self.locations.local_directory, &self.locations.last_local]
             .into_iter()
             .flatten()
@@ -474,7 +476,7 @@ impl ServerProfile {
 impl AppConfig {
     pub fn validate(&self) -> Result<()> {
         self.settings.connection.validate()?;
-        crate::file_associations::validate(&self.settings.file_associations)?;
+        crate::files::file_associations::validate(&self.settings.file_associations)?;
         ensure!(
             self.backup_evidence.len() <= 512,
             "Too many backup confirmation records"
@@ -494,7 +496,8 @@ impl AppConfig {
         self.settings.logging.validate()?;
         self.settings.ai.validate()?;
         ensure!(
-            self.settings.display.decimals <= crate::preferences::DisplaySettings::MAX_DECIMALS,
+            self.settings.display.decimals
+                <= crate::config::preferences::DisplaySettings::MAX_DECIMALS,
             "Use 0–2 decimal places"
         );
         ensure!(
@@ -502,7 +505,7 @@ impl AppConfig {
             "Invalid update check interval"
         );
         ensure!(
-            crate::AppSettings::RESOURCE_INTERVALS
+            crate::config::model::AppSettings::RESOURCE_INTERVALS
                 .contains(&self.settings.resource_interval_seconds),
             "资源采样间隔应为 3、5、10 或 30 秒"
         );
@@ -522,8 +525,8 @@ impl AppConfig {
                 "Duplicate command identifier"
             );
         }
-        crate::script_parameters::validate_presets(self)?;
-        crate::script_favorites::validate(&self.script_favorites)?;
+        crate::automation::script_parameters::validate_presets(self)?;
+        crate::automation::script_favorites::validate(&self.script_favorites)?;
         let mut group_ids = HashSet::new();
         let mut group_names = HashSet::new();
         for group in &self.groups {
@@ -632,8 +635,8 @@ impl AppConfig {
     pub fn set_transfer_rule(
         &mut self,
         server_id: &str,
-        direction: crate::TransferDirection,
-        action: Option<crate::ExistingFileAction>,
+        direction: crate::config::model::TransferDirection,
+        action: Option<crate::config::model::ExistingFileAction>,
     ) -> Result<()> {
         ensure!(
             self.servers.iter().any(|server| server.id == server_id),
@@ -642,11 +645,12 @@ impl AppConfig {
         self.transfer_rules
             .retain(|rule| rule.server_id != server_id || rule.direction != direction);
         if let Some(action) = action {
-            self.transfer_rules.push(crate::TransferRule {
-                server_id: server_id.to_owned(),
-                direction,
-                action,
-            });
+            self.transfer_rules
+                .push(crate::config::model::TransferRule {
+                    server_id: server_id.to_owned(),
+                    direction,
+                    action,
+                });
         }
         Ok(())
     }
@@ -893,7 +897,7 @@ mod tests {
             #[cfg(not(windows))]
             {
                 assert!(loaded.available_servers().all(|p| p.id == ssh.id));
-                let error = crate::remote::PendingConnection::open(&local)
+                let error = crate::connection::remote::PendingConnection::open(&local)
                     .err()
                     .unwrap();
                 assert_eq!(error.to_string(), "Local WSL connections require Windows");
@@ -914,7 +918,7 @@ mod tests {
 
     #[test]
     fn application_preferences_default_to_english_and_survive_reload() {
-        use crate::{Language, Theme};
+        use crate::config::model::{Language, Theme};
         let mut config: AppConfig = serde_json::from_str(
             r#"{"groups":[],"servers":[],"trusted_hosts":[],"local_directory":null}"#,
         )
@@ -937,7 +941,7 @@ mod tests {
 
     #[test]
     fn theme_modes_resolve_without_overwriting_saved_preferences() {
-        use crate::{AppSettings, Theme};
+        use crate::config::model::{AppSettings, Theme};
         assert_eq!(Theme::default(), Theme::System);
         let missing_theme: AppSettings = serde_json::from_str(
             r#"{"language":"English","show_hidden_files":true,"resource_interval_seconds":3}"#,
@@ -984,7 +988,7 @@ mod tests {
 
     #[test]
     fn per_server_layout_and_conflict_rules_roundtrip_and_keep_identity_boundaries() {
-        use crate::{ExistingFileAction, TransferDirection};
+        use crate::config::model::{ExistingFileAction, TransferDirection};
         let dir = TestDir::new();
         let store = dir.store();
         let mut config = AppConfig::default();
@@ -1034,7 +1038,7 @@ mod tests {
         config.delete_server(&second.id);
         assert!(config.transfer_rules.is_empty());
         assert!(config.validate().is_ok());
-        let old: crate::ServerProfile =
+        let old: crate::config::model::ServerProfile =
             serde_json::from_value(serde_json::to_value(server()).unwrap()).unwrap();
         assert_eq!(old.file_pane_ratio, None);
     }
@@ -1172,13 +1176,16 @@ mod tests {
         assert_eq!(restored.servers[0].file_columns, first.file_columns);
         assert_eq!(
             restored.servers[1].file_columns,
-            crate::FileColumnSettings::default()
+            crate::config::model::FileColumnSettings::default()
         );
         assert!(restored.servers[0].file_columns.local.size);
         let mut old = serde_json::to_value(first).unwrap();
         old.as_object_mut().unwrap().remove("file_columns");
-        let old: crate::ServerProfile = serde_json::from_value(old).unwrap();
-        assert_eq!(old.file_columns, crate::FileColumnSettings::default());
+        let old: crate::config::model::ServerProfile = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            old.file_columns,
+            crate::config::model::FileColumnSettings::default()
+        );
     }
 
     #[test]
@@ -1240,7 +1247,7 @@ mod tests {
 
     #[test]
     fn deleting_group_profiles_cleans_rules_and_preserves_other_servers() {
-        use crate::{ExistingFileAction, TransferDirection};
+        use crate::config::model::{ExistingFileAction, TransferDirection};
         let mut config = AppConfig::default();
         let group = config.add_group("delete").unwrap();
         let other = config.add_group("keep").unwrap();
@@ -1465,7 +1472,7 @@ mod tests {
     }
     #[test]
     fn retired_file_size_options_migrate_when_loading_a_configuration() {
-        use crate::preferences::SizeUnits;
+        use crate::config::preferences::SizeUnits;
         let mut document: serde_json::Value =
             serde_json::from_slice(&encoded(&AppConfig::default()).unwrap()).unwrap();
         let display = &mut document["config"]["settings"]["display"];
@@ -1484,7 +1491,7 @@ mod tests {
 
     #[test]
     fn workstation_preferences_and_locations_roundtrip_without_leaking_between_servers() {
-        use crate::preferences::*;
+        use crate::config::preferences::*;
         let dir = TestDir::new();
         let store = dir.store();
         let mut config = AppConfig::default();
@@ -1507,7 +1514,7 @@ mod tests {
         config.settings.logging.timestamps = false;
         config.settings.logging.max_size_mib = 50;
         config.settings.updates.interval_hours = 168;
-        config.settings.upload_conflict = Some(crate::ExistingFileAction::Skip);
+        config.settings.upload_conflict = Some(crate::config::model::ExistingFileAction::Skip);
         store.save(&config).unwrap();
         let loaded = store.load().unwrap();
         assert_eq!(loaded, config);

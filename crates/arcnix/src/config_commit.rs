@@ -74,7 +74,10 @@ mod tests {
 
     #[test]
     fn failed_edits_do_not_leak_into_the_next_save() {
-        let root = std::env::temp_dir().join(format!("arcnix-edits-{}", arcnix_core::new_id()));
+        let root = std::env::temp_dir().join(format!(
+            "arcnix-edits-{}",
+            arcnix_core::config::model::new_id()
+        ));
         let store = ConfigStore::at(root.join("config.json"));
         let mut state = State::new(store.load().unwrap(), String::new(), String::new());
         let concurrency = state.config.settings.transfer_concurrency;

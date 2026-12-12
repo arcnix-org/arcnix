@@ -1,4 +1,4 @@
-use arcnix_core::host::HostOs;
+use arcnix_core::connection::host::HostOs;
 use arcnix_core::observability::network::Snapshot;
 
 use crate::desktop_customization_ui::{SettingsPage, settings_page};

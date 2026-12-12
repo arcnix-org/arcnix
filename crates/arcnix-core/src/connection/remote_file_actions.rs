@@ -418,7 +418,7 @@ impl RemoteSession {
         }
         let targets: Vec<_> = roots
             .iter()
-            .map(|(path, _, _, stat)| crate::deletion::Target {
+            .map(|(path, _, _, stat)| crate::files::deletion::Target {
                 path: (*path).to_owned(),
                 directory: stat.is_dir(),
                 symlink: false,

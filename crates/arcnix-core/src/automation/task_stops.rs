@@ -9,11 +9,11 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{operations, remote_tasks};
+use crate::connection::private_program::Purpose;
 use crate::maintenance::audit_cleanup;
 use crate::maintenance::configurations::hash;
 use crate::maintenance::record_maintenance::Account;
-use crate::private_program::Purpose;
-use crate::{operations, remote_tasks};
 
 pub const ROOT: &str = "/var/lib/arcnix/task-stops";
 const FRAME: &str = "ARCNIX_TASK_STOP_V1\t";
@@ -264,7 +264,7 @@ impl Plan {
         is_root: bool,
         sudo: bool,
         password: bool,
-    ) -> Result<crate::packages::Execution> {
+    ) -> Result<crate::software::packages::Execution> {
         Purpose::TaskStop.prepare(
             actor,
             id,
@@ -301,7 +301,7 @@ pub fn inspect_execution(
     is_root: bool,
     sudo: bool,
     password: bool,
-) -> Result<crate::packages::Execution> {
+) -> Result<crate::software::packages::Execution> {
     selection.validate()?;
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
     encoder.write_all(source().as_bytes())?;
@@ -569,11 +569,14 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = value;
             assert!(report(&frame(&bad), "stop-job", &revision(), Some(&description)).is_err());
         }
-        let mut task: crate::tasks::Task = serde_json::from_value(
+        let mut task: crate::automation::tasks::Task = serde_json::from_value(
             serde_json::json!({"stops":{"peer":description},"id":"stop-job","name":"Stop","script_id":"builtin:task-stop","revision":revision(),"created":0,"targets":[{"id":"peer","name":"Peer","endpoint":"root@host:22","fingerprint":"trusted","status":"Succeeded","preview":"","output":"no report","exit_code":0}]}),
         )?;
         task.confirm_required_checks();
-        assert_eq!(task.targets[0].status, crate::tasks::Status::Unknown);
+        assert_eq!(
+            task.targets[0].status,
+            crate::automation::tasks::Status::Unknown
+        );
         Ok(())
     }
 }

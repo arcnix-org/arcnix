@@ -2,9 +2,9 @@
 use anyhow::Result;
 
 use super::native_packages;
-use crate::host::HostOs;
-use crate::remote::RemoteSession;
-use crate::{compose_apps, docker, packages, software_catalog, software_install};
+use crate::connection::host::HostOs;
+use crate::connection::remote::RemoteSession;
+use crate::software::{compose_apps, docker, packages, software_catalog, software_install};
 
 pub trait PackageInventoryReader {
     fn read_package_environment(&self) -> Result<packages::SystemEnvironment>;

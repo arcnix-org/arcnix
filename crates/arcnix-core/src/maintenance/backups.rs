@@ -4,10 +4,10 @@ use std::collections::HashSet;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::automation::operations::Snippet;
+use crate::automation::remote_tasks::quote;
+use crate::automation::scripts::Template;
 use crate::maintenance::{database_backups, snapshot_files};
-use crate::operations::Snippet;
-use crate::remote_tasks::quote;
-use crate::scripts::Template;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Policy {
@@ -33,7 +33,7 @@ fn default_keep() -> u32 {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            id: crate::new_id(),
+            id: crate::config::model::new_id(),
             name: String::new(),
             repository: String::new(),
             password_file: String::new(),
@@ -82,7 +82,7 @@ impl Policy {
             .unwrap_or_else(|| self.source.clone())
     }
     pub fn validate(&self) -> Result<()> {
-        crate::remote_tasks::validate_id(&self.id)?;
+        crate::automation::remote_tasks::validate_id(&self.id)?;
         ensure!(
             !self.name.trim().is_empty()
                 && self.name.len() <= 128
@@ -559,7 +559,7 @@ impl Job {
             }
         };
         let command = format!("# arcnix:backups:execute\n{}{operation}", p.setup());
-        crate::operations::validate_command(&command)?;
+        crate::automation::operations::validate_command(&command)?;
         Ok(command)
     }
     pub fn validate_preflight(&self, text: &str) -> Result<()> {

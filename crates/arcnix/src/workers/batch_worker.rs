@@ -4,20 +4,22 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use anyhow::Result;
+use arcnix_core::automation::operations;
+use arcnix_core::automation::scripts::Template;
+use arcnix_core::automation::task_capabilities::{
+    FileVerificationSubmitter, HostedTaskObserver, HostedTaskRecordReader, HostedTaskSubmitter,
+    NativeHostedTaskStopper, record_response,
+};
+use arcnix_core::automation::tasks::Status;
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::connection::remote::{PendingConnection, RemoteSession};
 use arcnix_core::maintenance::{
     audit_details, audit_storage, backups, cleanup_records, configurations, record_maintenance,
     snapshot_files,
 };
 use arcnix_core::observability::host_capabilities::ServiceChangePlanner;
-use arcnix_core::remote::{PendingConnection, RemoteSession};
-use arcnix_core::scripts::Template;
-use arcnix_core::software_capabilities::{PackageChangePlanner, PackageInventoryReader};
-use arcnix_core::task_capabilities::{
-    FileVerificationSubmitter, HostedTaskObserver, HostedTaskRecordReader, HostedTaskSubmitter,
-    NativeHostedTaskStopper, record_response,
-};
-use arcnix_core::tasks::Status;
-use arcnix_core::{ServerProfile, operations, packages};
+use arcnix_core::software::packages;
+use arcnix_core::software::software_capabilities::{PackageChangePlanner, PackageInventoryReader};
 use zeroize::Zeroizing;
 #[path = "export_download_worker.rs"]
 mod export_download;
@@ -34,11 +36,11 @@ pub struct Target {
     pub sudo: Zeroizing<String>,
 }
 pub struct Snapshot {
-    pub observation: arcnix_core::remote_tasks::Observation,
+    pub observation: arcnix_core::automation::remote_tasks::Observation,
     pub received_at: Option<u64>,
 }
 impl Snapshot {
-    fn received(observation: arcnix_core::remote_tasks::Observation) -> Self {
+    fn received(observation: arcnix_core::automation::remote_tasks::Observation) -> Self {
         Self {
             observation,
             received_at: std::time::SystemTime::now()
@@ -49,7 +51,7 @@ impl Snapshot {
     }
 }
 pub enum NativeTaskAction {
-    Verify(arcnix_core::native_tasks::FileVerification),
+    Verify(arcnix_core::automation::native_tasks::FileVerification),
     Stop(String),
 }
 
@@ -78,7 +80,7 @@ pub enum Event {
     RecordPage {
         serial: u64,
         id: String,
-        result: Result<(String, arcnix_core::task_records::Page, bool), String>,
+        result: Result<(String, arcnix_core::automation::task_records::Page, bool), String>,
     },
     NativeTask {
         serial: u64,
@@ -88,7 +90,7 @@ pub enum Event {
     RecordDetail {
         serial: u64,
         id: String,
-        result: Result<arcnix_core::task_records::Detail, String>,
+        result: Result<arcnix_core::automation::task_records::Detail, String>,
     },
     ConfigurationPreview {
         task: String,
@@ -174,7 +176,7 @@ pub fn cleanup_records(
                 records::Query::AuditDetail(id) => {
                     let mut detail = audit_details::parse(&text, &id)?;
                     if let Some(error) = &mut detail.error {
-                        *error = arcnix_core::tasks::redact_log(
+                        *error = arcnix_core::automation::tasks::redact_log(
                             error,
                             &[target.secret.as_str(), target.sudo.as_str()],
                         );
@@ -190,7 +192,7 @@ pub fn cleanup_records(
                 records::Query::Detail(id) => {
                     let mut detail = records::parse_detail(&text, &id)?;
                     if let Some(error) = &mut detail.error {
-                        *error = arcnix_core::tasks::redact_log(
+                        *error = arcnix_core::automation::tasks::redact_log(
                             error,
                             &[target.secret.as_str(), target.sudo.as_str()],
                         );
@@ -249,7 +251,7 @@ pub fn record_storage(
             let redact = |rows: &mut Vec<storage::Record>| {
                 if request.scope == storage::Scope::Task {
                     for row in rows {
-                        row.title = arcnix_core::tasks::redact_log(
+                        row.title = arcnix_core::automation::tasks::redact_log(
                             &row.title,
                             &[target.secret.as_str(), target.sudo.as_str()],
                         );
@@ -292,7 +294,7 @@ fn record_upload(remote: &RemoteSession, command: &str, input: &[u8]) -> Result<
     record_response(remote, command, Some(input), Duration::from_secs(30), true)
 }
 fn configuration_record_error(error: anyhow::Error, target: &Target) -> String {
-    arcnix_core::tasks::redact_log(
+    arcnix_core::automation::tasks::redact_log(
         &format!("{error:#}"),
         &[target.secret.as_str(), target.sudo.as_str()],
     )
@@ -305,7 +307,7 @@ fn record_error(error: anyhow::Error, target: &Target) -> String {
         value.replace(target.secret.as_str(), "[redacted]")
     }
 }
-fn redact_record(record: &mut arcnix_core::task_records::Record, target: &Target) {
+fn redact_record(record: &mut arcnix_core::automation::task_records::Record, target: &Target) {
     if let Some(metadata) = &mut record.metadata {
         for value in [&mut metadata.name, &mut metadata.revision] {
             if !target.secret.is_empty() {
@@ -335,7 +337,7 @@ pub fn record_page(
             Ok((
                 home,
                 page,
-                arcnix_core::native_tasks::supported(remote.host_os()?),
+                arcnix_core::automation::native_tasks::supported(remote.host_os()?),
             ))
         })()
         .map_err(|error| record_error(error, &target));
@@ -387,8 +389,10 @@ pub fn record_detail(
                     .authenticate(&target.secret, &target.fingerprint)?;
             let mut detail = remote.read_task_detail(&home, &root, &id)?;
             redact_record(&mut detail.record, &target);
-            detail.output =
-                arcnix_core::tasks::redact_log(&detail.output, &[target.secret.as_str()]);
+            detail.output = arcnix_core::automation::tasks::redact_log(
+                &detail.output,
+                &[target.secret.as_str()],
+            );
             Ok(detail)
         })()
         .map_err(|error| record_error(error, &target));
@@ -450,8 +454,10 @@ fn refresh_one(task: &str, request: Refresh, events: &async_channel::Sender<Even
         let pending = PendingConnection::open_for_known_host(&target.profile, &target.fingerprint)?;
         let remote = pending.authenticate(&target.secret, &target.fingerprint)?;
         let mut snapshot = Snapshot::received(remote.observe_hosted_task(task, &directory)?);
-        snapshot.observation.output =
-            arcnix_core::tasks::redact_log(&snapshot.observation.output, &[target.secret.as_str()]);
+        snapshot.observation.output = arcnix_core::automation::tasks::redact_log(
+            &snapshot.observation.output,
+            &[target.secret.as_str()],
+        );
         Ok(snapshot)
     })()
     .map_err(|e| configuration_record_error(e, &target));
@@ -486,8 +492,8 @@ pub fn read_command(
         Duration::from_secs(60),
         |stream, bytes| {
             let destination = match stream {
-                arcnix_core::remote::CommandStream::Stdout => &mut text,
-                arcnix_core::remote::CommandStream::Stderr => &mut error,
+                arcnix_core::connection::remote::CommandStream::Stdout => &mut text,
+                arcnix_core::connection::remote::CommandStream::Stderr => &mut error,
             };
             if destination.len() + bytes.len() <= 2 * 1024 * 1024 {
                 destination.extend_from_slice(bytes);
@@ -589,10 +595,10 @@ enum Plan {
     },
     Installation {
         environment: packages::SystemEnvironment,
-        definition: arcnix_core::installers::Definition,
+        definition: arcnix_core::software::installers::Definition,
         packages: packages::PackagePlan,
-        before: Vec<arcnix_core::installers::Existing>,
-        transaction: arcnix_core::installation_plan::Transaction,
+        before: Vec<arcnix_core::software::installers::Existing>,
+        transaction: arcnix_core::software::installation_plan::Transaction,
     },
     Recovery(operations::Plan, String),
     Cleanup(operations::Plan, String),
@@ -602,7 +608,7 @@ enum Plan {
     Backup(operations::Plan, String),
 }
 struct Prepared {
-    metadata: arcnix_core::task_records::Metadata,
+    metadata: arcnix_core::automation::task_records::Metadata,
     target: Target,
     remote: RemoteSession,
     plan: Plan,
@@ -667,7 +673,7 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
     let pending = PendingConnection::open_for_known_host(&target.profile, &target.fingerprint)?;
     let remote = pending.authenticate(&target.secret, &target.fingerprint)?;
     let home = remote.hosted_task_home()?;
-    let directory = arcnix_core::remote_tasks::directory(&home, task)?;
+    let directory = arcnix_core::automation::remote_tasks::directory(&home, task)?;
     remote.check_exclusive_task_slot()?;
     let (root, sudo_available) = operations::identity(&remote)?;
     anyhow::ensure!(
@@ -789,8 +795,8 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
         let parent = staging.rsplit_once('/').unwrap().0;
         let result = remote.exec(&format!(
             "# arcnix:configurations:stage\nset -eu\numask 077\nmkdir -p -- {}\nmkdir -- {}",
-            arcnix_core::remote_tasks::quote(parent),
-            arcnix_core::remote_tasks::quote(&staging)
+            arcnix_core::automation::remote_tasks::quote(parent),
+            arcnix_core::automation::remote_tasks::quote(&staging)
         ))?;
         anyhow::ensure!(
             result.exit_code == 0,
@@ -818,7 +824,10 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
             execution.use_stdin_password.then_some(input.as_bytes()),
             Duration::from_secs(90),
             |stream, bytes| {
-                if matches!(stream, arcnix_core::remote::CommandStream::Stdout) {
+                if matches!(
+                    stream,
+                    arcnix_core::connection::remote::CommandStream::Stdout
+                ) {
                     if response.len() + bytes.len() <= 1024 * 1024 {
                         response.extend_from_slice(bytes);
                     } else {
@@ -905,11 +914,15 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
             remote.verify_install_candidates(&definition.packages)?;
             let text = read_command(
                 &remote,
-                &arcnix_core::installation_plan::Snapshot::command(definition, &environment)?,
+                &arcnix_core::software::installation_plan::Snapshot::command(
+                    definition,
+                    &environment,
+                )?,
                 true,
                 &target.sudo,
             )?;
-            let snapshot = arcnix_core::installation_plan::Snapshot::parse(definition, &text)?;
+            let snapshot =
+                arcnix_core::software::installation_plan::Snapshot::parse(definition, &text)?;
             if let Some(command) = snapshot.transaction.version_check()? {
                 let output = remote.exec(&command)?;
                 anyhow::ensure!(
@@ -919,7 +932,7 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
             }
             let plan = packages::PackagePlan {
                 action: action.clone(),
-                command: arcnix_core::installers::apt_command(definition, &environment)?,
+                command: arcnix_core::software::installers::apt_command(definition, &environment)?,
                 preview: snapshot.simulation,
             };
             Plan::Installation {
@@ -942,7 +955,7 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
         )?)
     };
     let prepared = Prepared {
-        metadata: arcnix_core::task_records::Metadata {
+        metadata: arcnix_core::automation::task_records::Metadata {
             diagnostic: None,
             stops: None,
             version: 1,
@@ -963,21 +976,21 @@ fn prepare(target: Target, template: &Template, task: &str) -> Result<Prepared> 
                 })
                 .transpose()?,
             kind: if template.drill.is_some() {
-                arcnix_core::task_records::Kind::RecoveryDrill
+                arcnix_core::automation::task_records::Kind::RecoveryDrill
             } else if template.recovery.is_some() {
-                arcnix_core::task_records::Kind::Recovery
+                arcnix_core::automation::task_records::Kind::Recovery
             } else if template.cleanup.is_some() || template.audit_cleanup.is_some() {
-                arcnix_core::task_records::Kind::Cleanup
+                arcnix_core::automation::task_records::Kind::Cleanup
             } else if template.configuration.is_some() {
-                arcnix_core::task_records::Kind::Configuration
+                arcnix_core::automation::task_records::Kind::Configuration
             } else if template.backup.is_some() {
-                arcnix_core::task_records::Kind::Backup
+                arcnix_core::automation::task_records::Kind::Backup
             } else if template.service.is_some() {
-                arcnix_core::task_records::Kind::Service
+                arcnix_core::automation::task_records::Kind::Service
             } else if template.package_action.is_some() {
-                arcnix_core::task_records::Kind::Package
+                arcnix_core::automation::task_records::Kind::Package
             } else {
-                arcnix_core::task_records::Kind::Script
+                arcnix_core::automation::task_records::Kind::Script
             },
         },
         target,
@@ -1005,7 +1018,7 @@ fn payload(prepared: &Prepared) -> Result<String> {
             definition,
             transaction,
             ..
-        } => arcnix_core::installers::command(
+        } => arcnix_core::software::installers::command(
             definition,
             environment,
             &prepared.metadata.id,
@@ -1028,7 +1041,7 @@ fn payload(prepared: &Prepared) -> Result<String> {
                 packages::PackageAction::Install(names) => {
                     let names = names
                         .iter()
-                        .map(|n| arcnix_core::remote_tasks::quote(n))
+                        .map(|n| arcnix_core::automation::remote_tasks::quote(n))
                         .collect::<Vec<_>>()
                         .join(" ");
                     format!(
@@ -1050,7 +1063,7 @@ fn execution(prepared: &Prepared, task: &str) -> Result<packages::Execution> {
         | Plan::Recovery(p, _) => p.administrator,
         Plan::Packages(..) | Plan::Installation { .. } => true,
     };
-    let script = arcnix_core::remote_tasks::launch(
+    let script = arcnix_core::automation::remote_tasks::launch(
         task,
         &prepared.directory,
         &payload(prepared)?,
@@ -1198,7 +1211,7 @@ fn execute(
                     .remote
                     .observe_hosted_task(task, &prepared.directory)?,
             );
-            snapshot.observation.output = arcnix_core::tasks::redact_log(
+            snapshot.observation.output = arcnix_core::automation::tasks::redact_log(
                 &snapshot.observation.output,
                 &[
                     prepared.target.secret.as_str(),

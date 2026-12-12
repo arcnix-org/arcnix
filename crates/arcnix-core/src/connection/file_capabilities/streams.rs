@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
 
-use crate::local_desktop::{ReadSeek, Target};
-use crate::remote::{AdminTextRetry, RemoteEditor, RemoteSession};
-use crate::text_files::{TextRange, TextSnapshot};
+use crate::connection::local_desktop::{ReadSeek, Target};
+use crate::connection::remote::{AdminTextRetry, RemoteEditor, RemoteSession};
+use crate::files::text_files::{TextRange, TextSnapshot};
 
 pub trait SeekableFileReader {
     /// Size and bytes refer to the same open handle throughout playback.

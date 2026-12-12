@@ -5,7 +5,7 @@
 //! timers with their last result, the account's crontab, `/etc/crontab`,
 //! `/etc/cron.d`, the periodic folders and anacron. Other users' crontabs
 //! are read through sudo, only when asked for. Nothing is written here;
-//! [`crate::schedule_changes`] edits the only two places Arcnix may change.
+//! [`crate::automation::schedule_changes`] edits the only two places Arcnix may change.
 //!
 //! Cron runs jobs by the wall clock of the server's time zone (or of
 //! `CRON_TZ` where the implementation supports it), so next runs are computed
@@ -21,8 +21,8 @@ use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
 use time::{Date, Month, PrimitiveDateTime, Time};
 
-use crate::administrator::{self, Access, Ran};
-use crate::remote::RemoteSession;
+use crate::automation::administrator::{self, Access, Ran};
+use crate::connection::remote::RemoteSession;
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const FILE_LIMIT: usize = 64 * 1024;
@@ -355,7 +355,7 @@ impl Timer {
     /// distribution unit with a similar name is not one.
     pub fn arcnix_name(&self) -> Option<&str> {
         let name = self.id.strip_prefix(ARCNIX_TIMER)?.strip_suffix(".timer")?;
-        crate::schedule_changes::validate_name(name).ok()?;
+        crate::automation::schedule_changes::validate_name(name).ok()?;
         let expected = if self.user {
             self.path
                 .strip_suffix(&format!("/.config/systemd/user/{}", self.id))
@@ -1203,7 +1203,7 @@ pub fn parse(output: &str) -> Result<Reading> {
 
 pub fn read(session: &RemoteSession) -> Result<Reading> {
     session.require_linux_capability("Scheduled jobs")?;
-    let output = crate::server_apps::execute(session, &read_command(), RESPONSE_LIMIT)?;
+    let output = crate::desktop::server_apps::execute(session, &read_command(), RESPONSE_LIMIT)?;
     ensure!(
         output.exit_code == 0,
         "Could not read the schedule (exit {}): {}",

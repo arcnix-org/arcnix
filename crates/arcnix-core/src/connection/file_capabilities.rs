@@ -1,9 +1,9 @@
 //! File operations shared by the desktop's file browser and editor.
 use anyhow::{Context, Result, ensure};
 
-use crate::local_desktop::{Target, join};
-use crate::remote::{DirectoryListing, RemoteSession};
-use crate::text_files::{Document, TextSnapshot};
+use crate::connection::local_desktop::{Target, join};
+use crate::connection::remote::{DirectoryListing, RemoteSession};
+use crate::files::text_files::{Document, TextSnapshot};
 
 mod mutations;
 mod streams;
@@ -33,11 +33,11 @@ impl std::error::Error for VersionConflict {}
 
 impl FileErrorKind {
     pub fn classify(error: &anyhow::Error) -> Self {
-        if crate::transport_error::is_connection_error(error) {
+        if crate::connection::transport_error::is_connection_error(error) {
             Self::Disconnected
         } else if error.is::<VersionConflict>() {
             Self::Conflict
-        } else if crate::remote::file_permission_denied(error) {
+        } else if crate::connection::remote::file_permission_denied(error) {
             Self::PermissionDenied
         } else if error.chain().any(|cause| {
             cause

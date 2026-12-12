@@ -1,7 +1,7 @@
 //! Certificates: what the HTTPS sites serve and when it expires, whether
 //! Certbot renews certificates, and getting one from Let's Encrypt.
-use arcnix_core::nginx::Certificates;
-use arcnix_core::nginx_site::Change;
+use arcnix_core::software::nginx::Certificates;
+use arcnix_core::software::nginx_site::Change;
 
 use super::*;
 

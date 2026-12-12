@@ -1,7 +1,7 @@
 //! The Settings view of the site editor: domains, HTTPS, locations, access,
 //! the upload limit and every other directive, each change written straight
 //! into the file text by `nginx_site`.
-use arcnix_core::nginx_site::{
+use arcnix_core::software::nginx_site::{
     self, Change, Header, Kind as Serve, Location, MainField, NewKind, Path, Row, Site,
 };
 

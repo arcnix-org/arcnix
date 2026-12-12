@@ -7,8 +7,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::store::{self, ConfigStore};
-use crate::{AppConfig, new_id};
+use crate::config::model::{AppConfig, new_id};
+use crate::config::store::{self, ConfigStore};
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PREVIOUS_BYTES: usize = 16 * 1024 * 1024;
 fn hash(bytes: &[u8]) -> String {
@@ -123,7 +123,7 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        crate::local::rename(&temporary, path)?;
+        crate::files::local::rename(&temporary, path)?;
         #[cfg(unix)]
         fs::File::open(parent)?.sync_all()?;
         Ok(())
@@ -267,7 +267,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD_NO_PAD;
 
     use super::*;
-    use crate::{AuthMethod, ServerGroup, ServerProfile, TrustedHost};
+    use crate::config::model::{AuthMethod, ServerGroup, ServerProfile, TrustedHost};
     struct Root(PathBuf);
     impl Root {
         fn new() -> Self {
@@ -312,18 +312,20 @@ mod tests {
             }],
             ..Default::default()
         };
-        config.snippets.push(crate::operations::Snippet {
-            id: "script".into(),
-            name: "Example".into(),
-            description: "Saved definition".into(),
-            command: "printf '%s' {{message}}".into(),
-            administrator: false,
-            parameters: vec![],
-        });
+        config
+            .snippets
+            .push(crate::automation::operations::Snippet {
+                id: "script".into(),
+                name: "Example".into(),
+                description: "Saved definition".into(),
+                command: "printf '%s' {{message}}".into(),
+                administrator: false,
+                parameters: vec![],
+            });
         config
             .script_favorites
-            .push(crate::script_favorites::Favorite::new(
-                crate::script_parameters::Source::User,
+            .push(crate::automation::script_favorites::Favorite::new(
+                crate::automation::script_parameters::Source::User,
                 "script",
             ));
         config

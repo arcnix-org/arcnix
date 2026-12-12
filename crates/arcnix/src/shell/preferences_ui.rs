@@ -1,4 +1,4 @@
-use arcnix_core::preferences::*;
+use arcnix_core::config::preferences::*;
 
 use crate::*;
 

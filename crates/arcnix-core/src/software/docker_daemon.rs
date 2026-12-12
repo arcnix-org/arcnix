@@ -9,13 +9,13 @@
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 
-use crate::docker;
-use crate::host::HostOs;
+use crate::automation::remote_tasks::quote;
+use crate::automation::scripts::Template;
+use crate::connection::host::HostOs;
+use crate::connection::remote::RemoteSession;
+use crate::desktop::server_apps::execute;
 use crate::maintenance::configurations;
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote;
-use crate::scripts::Template;
-use crate::server_apps::execute;
+use crate::software::docker;
 
 pub const DEFAULT_CONFIG: &str = "/etc/docker/daemon.json";
 const KEY: &str = "registry-mirrors";
@@ -748,7 +748,7 @@ pub fn test_command(mirror: &str) -> Result<String> {
     ))
 }
 
-pub fn parse_test(output: &crate::CommandOutput) -> MirrorTest {
+pub fn parse_test(output: &crate::config::model::CommandOutput) -> MirrorTest {
     if output.stdout.contains("ARCNIX_NO_TOOL") {
         return MirrorTest::NoTool;
     }
@@ -1113,7 +1113,7 @@ mod tests {
 
     #[test]
     fn a_mirror_test_reads_the_registry_answer() {
-        let out = |stdout: &str, stderr: &str| crate::CommandOutput {
+        let out = |stdout: &str, stderr: &str| crate::config::model::CommandOutput {
             stdout: stdout.into(),
             stderr: stderr.into(),
             exit_code: 0,

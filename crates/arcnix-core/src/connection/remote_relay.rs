@@ -5,7 +5,7 @@
 use std::io::{Seek, SeekFrom};
 
 use super::*;
-use crate::transfer::RelaySource;
+use crate::files::transfer::RelaySource;
 
 /// Where an upload reads from.
 pub(super) enum UploadSource<'a> {

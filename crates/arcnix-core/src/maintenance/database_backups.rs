@@ -2,8 +2,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::automation::remote_tasks::quote;
 use crate::maintenance::backups::absolute_path;
-use crate::remote_tasks::quote;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Engine {
@@ -164,7 +164,7 @@ impl Database {
     pub fn export(&self, staging: &str, policy: &str, restic: &str, tag: &str) -> Result<String> {
         self.validate()?;
         absolute_path(staging)?;
-        crate::remote_tasks::validate_id(policy)?;
+        crate::automation::remote_tasks::validate_id(policy)?;
         let work = format!("{}/arcnix-db-{policy}", staging.trim_end_matches('/'));
         let c = &self.connection;
         let file = self.engine.filename();

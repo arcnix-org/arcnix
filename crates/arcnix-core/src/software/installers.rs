@@ -5,9 +5,9 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::packages::{self, PackageAction, SystemEnvironment};
-use crate::remote::RemoteSession;
-use crate::remote_tasks::{quote, validate_id};
+use crate::automation::remote_tasks::{quote, validate_id};
+use crate::connection::remote::RemoteSession;
+use crate::software::packages::{self, PackageAction, SystemEnvironment};
 
 const RUNNER: &str = include_str!("installers.sh");
 const PREFIX: &str = "ARCNIX_INSTALL_";
@@ -211,8 +211,8 @@ impl Definition {
         let mut hash = Sha256::new();
         hash.update(serde_json::to_vec(self).expect("Installation serialization is infallible"));
         hash.update(RUNNER);
-        hash.update(crate::installation_plan::GUARD);
-        hash.update(crate::installation_plan::STATUS);
+        hash.update(crate::software::installation_plan::GUARD);
+        hash.update(crate::software::installation_plan::STATUS);
         for probe in self.probes() {
             hash.update(probe.key);
             hash.update(probe.command);
@@ -344,7 +344,7 @@ pub fn command(
     definition: &Definition,
     environment: &SystemEnvironment,
     id: &str,
-    transaction: &crate::installation_plan::Transaction,
+    transaction: &crate::software::installation_plan::Transaction,
 ) -> Result<String> {
     definition.validate()?;
     applicability(environment)?;
@@ -401,10 +401,10 @@ pub fn command(
             .replace("@CHECKS@", &checks)
             .replace(
                 "@GUARD@",
-                &crate::installation_plan::GUARD
-                    .replace("@STATUS@", crate::installation_plan::STATUS)
+                &crate::software::installation_plan::GUARD
+                    .replace("@STATUS@", crate::software::installation_plan::STATUS)
             )
-            .replace("@STATUS@", crate::installation_plan::STATUS)
+            .replace("@STATUS@", crate::software::installation_plan::STATUS)
     );
     ensure!(
         command.len() <= 32 * 1024,
@@ -757,7 +757,7 @@ mod tests {
         assert!(report("ARCNIX_INSTALL_STEP_V1\t", "job", &revision, Some(&d)).is_err());
         assert!(report("old APT log", "job", &revision, Some(&d))?.is_none());
         assert!(!human_log(&format!("APT completed\n{text}")).contains(PREFIX));
-        let mut task: crate::tasks::Task = serde_json::from_value(serde_json::json!({
+        let mut task: crate::automation::tasks::Task = serde_json::from_value(serde_json::json!({
             "id":"job", "name":"Install", "script_id":"typed", "revision":revision,
             "created":1, "installation":d, "targets":[{
                 "id":"server", "name":"Server", "endpoint":"user@host:22", "fingerprint":"known",
@@ -765,10 +765,16 @@ mod tests {
             }]
         }))?;
         task.confirm_installation();
-        assert_eq!(task.targets[0].status, crate::tasks::Status::Succeeded);
+        assert_eq!(
+            task.targets[0].status,
+            crate::automation::tasks::Status::Succeeded
+        );
         task.targets[0].output = "APT exited 0 but the required report is missing".into();
         task.confirm_installation();
-        assert_eq!(task.targets[0].status, crate::tasks::Status::Unknown);
+        assert_eq!(
+            task.targets[0].status,
+            crate::automation::tasks::Status::Unknown
+        );
         Ok(())
     }
     #[test]
@@ -813,7 +819,7 @@ mod tests {
             is_root: true,
             sudo_available: false,
         };
-        let transaction = crate::installation_plan::Transaction::parse(
+        let transaction = crate::software::installation_plan::Transaction::parse(
             &d,
             &"a".repeat(64),
             "Inst nginx (1.24 Ubuntu [amd64])\nConf nginx (1.24 Ubuntu [amd64])\n",
@@ -860,7 +866,7 @@ mod tests {
     fn decoded_details_are_redacted_without_corrupting_public_protocol_fields() -> Result<()> {
         let definition = Definition::official("nginx", vec!["nginx".into()])?;
         let output = format!("Plain version password\n{}", packet(&definition, "passed"));
-        let safe = crate::tasks::redact_log(
+        let safe = crate::automation::tasks::redact_log(
             &output,
             &["passed", "job", "1", "version", "password", "nginx"],
         );

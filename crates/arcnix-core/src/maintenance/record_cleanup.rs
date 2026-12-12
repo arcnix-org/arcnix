@@ -2,9 +2,9 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::automation::remote_tasks::{quote, validate_id};
 use crate::maintenance::configurations;
 use crate::maintenance::record_maintenance::{self as storage, Action, Preview, Request};
-use crate::remote_tasks::{quote, validate_id};
 
 pub const ROOT: &str = "/var/lib/arcnix/record-cleanups";
 
@@ -20,7 +20,7 @@ pub struct Job {
     pub targets: Vec<TargetPlan>,
 }
 impl Job {
-    pub fn template(&self) -> Result<crate::scripts::Template> {
+    pub fn template(&self) -> Result<crate::automation::scripts::Template> {
         ensure!(
             !self.targets.is_empty() && self.targets.len() <= 32,
             "Choose 1 to 32 verified server previews"
@@ -42,14 +42,15 @@ impl Job {
             "{} server previews. Only their verified candidates will be removed after another server check. Reauthenticate, inspect every exact file plan, then submit. Changed or protected records stop the task. Partial cleanup stays quarantined with a private server report; there is no automatic replay or undo.",
             self.targets.len()
         );
-        let mut template = crate::scripts::Template::custom(crate::operations::Snippet {
-            parameters: vec![],
-            id: "builtin:record-cleanup".into(),
-            name: "Clean up server records".into(),
-            description: "Review exact record files before server-owned cleanup.".into(),
-            command: summary,
-            administrator: true,
-        });
+        let mut template =
+            crate::automation::scripts::Template::custom(crate::automation::operations::Snippet {
+                parameters: vec![],
+                id: "builtin:record-cleanup".into(),
+                name: "Clean up server records".into(),
+                description: "Review exact record files before server-owned cleanup.".into(),
+                command: summary,
+                administrator: true,
+            });
         let mut digest = Vec::new();
         for target in &self.targets {
             digest.extend_from_slice(target.id.as_bytes());
@@ -59,7 +60,11 @@ impl Job {
         template.cleanup = Some(self.clone());
         Ok(template)
     }
-    pub fn target(&self, profile: &crate::ServerProfile, fingerprint: &str) -> Result<&Plan> {
+    pub fn target(
+        &self,
+        profile: &crate::config::model::ServerProfile,
+        fingerprint: &str,
+    ) -> Result<&Plan> {
         let target = self
             .targets
             .iter()
@@ -161,7 +166,7 @@ impl Plan {
         is_root: bool,
         sudo: bool,
         password: bool,
-    ) -> Result<crate::packages::Execution> {
+    ) -> Result<crate::software::packages::Execution> {
         validate_id(id)?;
         let source = source();
         let bootstrap = format!(
@@ -176,8 +181,8 @@ impl Plan {
             quote(&configurations::hash(&self.request()?)),
             self.account().uid
         );
-        let execution = crate::operations::shell_execution(
-            &crate::operations::Plan {
+        let execution = crate::automation::operations::shell_execution(
+            &crate::automation::operations::Plan {
                 label: "Prepare reviewed record cleanup".into(),
                 script,
                 administrator: true,
@@ -297,7 +302,7 @@ mod tests {
         let mut incomplete = original;
         incomplete.references_complete = false;
         assert!(Plan::new(&incomplete).is_err());
-        let profile:crate::ServerProfile=serde_json::from_value(serde_json::json!({"id":"server-a","name":"Alpha","host":"localhost","port":22,"username":"test","auth":"PrivateKey","private_key":null,"initial_remote_path":"/"})).unwrap();
+        let profile:crate::config::model::ServerProfile=serde_json::from_value(serde_json::json!({"id":"server-a","name":"Alpha","host":"localhost","port":22,"username":"test","auth":"PrivateKey","private_key":null,"initial_remote_path":"/"})).unwrap();
         let job = Job {
             targets: vec![TargetPlan {
                 id: profile.id.clone(),

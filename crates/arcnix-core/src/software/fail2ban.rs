@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote;
+use crate::automation::remote_tasks::quote;
+use crate::connection::remote::RemoteSession;
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const JAIL_LIMIT: usize = 256;
@@ -25,9 +25,9 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const PROBE: &str = "# arcnix:fail2ban:probe\nexport LC_ALL=C\nprintf 'ARCNIX_UID\\t%s\\n' \"$(id -u)\"\nprintf 'ARCNIX_CLIENT\\t%s\\n' \"${SSH_CLIENT%% *}\"\nif command -v sudo >/dev/null 2>&1; then printf 'ARCNIX_SUDO\\t1\\n'; else printf 'ARCNIX_SUDO\\t0\\n'; fi\nif command -v systemctl >/dev/null 2>&1; then LC_ALL=C SYSTEMD_COLORS=0 systemctl --no-pager --no-ask-password show --property=LoadState,ActiveState,SubState,UnitFileState -- fail2ban.service </dev/null 2>/dev/null; fi\nexit 0";
 
 /// How the account reaches the Fail2ban socket.
-pub use crate::administrator::Access;
+pub use crate::automation::administrator::Access;
 /// Whether a typed sudo password can be sent on one line of standard input.
-pub use crate::administrator::password_valid;
+pub use crate::automation::administrator::password_valid;
 
 /// The systemd unit `fail2ban.service`, when systemd knows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -87,7 +87,7 @@ impl Jail {
     }
 }
 
-pub use crate::docker::Published;
+pub use crate::software::docker::Published;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Server {
@@ -423,7 +423,7 @@ pub fn parse(output: &str) -> Result<Server> {
         if line == "ARCNIX_END" {
             ended = true;
         } else if docker {
-            crate::docker::parse_published(line, &mut published);
+            crate::software::docker::parse_published(line, &mut published);
         } else if line == "ARCNIX_DOCKER" {
             docker = true;
         } else if let Some(value) = line.strip_prefix("ARCNIX_VERSION\t") {
@@ -495,9 +495,9 @@ pub fn read(
         );
         return Ok(reading);
     }
-    let ran = crate::administrator::run(
+    let ran = crate::automation::administrator::run(
         session,
-        crate::administrator::Request {
+        crate::automation::administrator::Request {
             label: "Fail2ban",
             script: script(change)?,
             root: probe.root,
@@ -509,8 +509,8 @@ pub fn read(
         cancel,
     )?;
     let stdout = match ran {
-        crate::administrator::Ran::Output(stdout) => stdout,
-        crate::administrator::Ran::Refused(access) => {
+        crate::automation::administrator::Ran::Output(stdout) => stdout,
+        crate::automation::administrator::Ran::Refused(access) => {
             reading.access = access;
             return Ok(reading);
         }

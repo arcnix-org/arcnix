@@ -1,9 +1,9 @@
 //! The remote system's time zone and its installed IANA time zones.
 use anyhow::{Result, ensure};
 
-use crate::remote::RemoteSession;
-use crate::remote_tasks::quote;
-use crate::server_apps::execute;
+use crate::automation::remote_tasks::quote;
+use crate::connection::remote::RemoteSession;
+use crate::desktop::server_apps::execute;
 
 const DETECT: &str = r#"set -eu
 export LC_ALL=C

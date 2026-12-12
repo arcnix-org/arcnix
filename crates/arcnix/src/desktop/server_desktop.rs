@@ -1,7 +1,7 @@
 //! Browser-style server tabs and the desktop application shell.
 use std::collections::{BTreeMap, BTreeSet};
 
-use arcnix_core::server_apps::{DesktopApp, DesktopWindow, WindowBounds};
+use arcnix_core::desktop::server_apps::{DesktopApp, DesktopWindow, WindowBounds};
 
 use crate::*;
 
@@ -1469,15 +1469,15 @@ pub(super) fn window_title(s: &State, page: WorkspacePage) -> Option<String> {
                     t.title.clone()
                 }
             }),
-        WorkspacePage::Office => {
-            Some(arcnix_core::file_associations::filename(&s.office.selected(window).path).into())
-        }
+        WorkspacePage::Office => Some(
+            arcnix_core::files::file_associations::filename(&s.office.selected(window).path).into(),
+        ),
         WorkspacePage::Code => Some(s.code.folder.clone()),
         WorkspacePage::ImageViewer => {
-            Some(arcnix_core::file_associations::filename(&s.images.path).into())
+            Some(arcnix_core::files::file_associations::filename(&s.images.path).into())
         }
         WorkspacePage::PdfReader => Some(
-            arcnix_core::file_associations::filename(crate::document_tabs::FileTab::path(
+            arcnix_core::files::file_associations::filename(crate::document_tabs::FileTab::path(
                 s.pdf.selected(window),
             ))
             .to_owned(),

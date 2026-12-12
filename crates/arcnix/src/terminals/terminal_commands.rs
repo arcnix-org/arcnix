@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use arcnix_core::operations::Snippet;
-use arcnix_core::scripts::Template;
+use arcnix_core::automation::operations::Snippet;
+use arcnix_core::automation::scripts::Template;
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{icon_action, text_action};
@@ -99,7 +99,7 @@ fn insertable(snippet: &Snippet, root: bool) -> Option<String> {
     let values = if snippet.parameters.is_empty() && template.parameters().ok()?.is_empty() {
         BTreeMap::new()
     } else {
-        arcnix_core::script_parameters::defaults(snippet).ok()?
+        arcnix_core::automation::script_parameters::defaults(snippet).ok()?
     };
     let command = template.render(&values).ok()?.command.replace("\r\n", "\n");
     let command = command.trim();
@@ -123,7 +123,10 @@ fn insertable(snippet: &Snippet, root: bool) -> Option<String> {
             "{shell} -c 's={encoded}; c=$(printf %s \"$s\" | base64 -d 2>/dev/null || printf %s \"$s\" | base64 -D) && [ -n \"$c\" ] || exit 1; eval \"$c\"'"
         )
     } else {
-        format!("{shell} -c {}", arcnix_core::remote_tasks::quote(command))
+        format!(
+            "{shell} -c {}",
+            arcnix_core::automation::remote_tasks::quote(command)
+        )
     })
 }
 
@@ -610,7 +613,7 @@ mod tests {
         assert!(typeable("a\tb\nc"));
         assert!(!typeable("a\u{1b}[201~b"));
         let mut with_default = snippet("journalctl -u {{unit}}");
-        let mut unit = arcnix_core::script_parameters::Parameter::text("unit".into());
+        let mut unit = arcnix_core::automation::script_parameters::Parameter::text("unit".into());
         unit.default_value = "nginx.service".into();
         with_default.parameters = vec![unit];
         assert_eq!(

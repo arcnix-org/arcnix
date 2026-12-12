@@ -1,6 +1,6 @@
 //! The process details dialog in Monitor → Processes: one Linux process read
 //! on demand, with End process (SIGTERM) and Force end (SIGKILL).
-use arcnix_core::administrator::Access;
+use arcnix_core::automation::administrator::Access;
 use arcnix_core::observability::process_actions::{Details, Outcome, Signal};
 use zeroize::Zeroizing;
 
@@ -135,7 +135,9 @@ fn signal(ui: &Ui, signal: Signal) {
             return None;
         }
         let view = view_mut(s);
-        if view.administrator && !arcnix_core::administrator::password_valid(&view.password) {
+        if view.administrator
+            && !arcnix_core::automation::administrator::password_valid(&view.password)
+        {
             s.dialog_error = i18n::translate("Invalid administrator password");
             return None;
         }
