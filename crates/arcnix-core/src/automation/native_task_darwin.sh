@@ -94,7 +94,7 @@ case "$op" in
             valid_record || continue
             count=$((count + 1))
             [ "$count" -gt "$offset" ] || continue
-            if [ "$count" -gt "$((offset + 100))" ]; then more=1; break; fi
+            if [ "$count" -gt "$((offset + page_size))" ]; then more=1; break; fi
             row "$name"
         done
         printf 'END\t%s\n' "$more"

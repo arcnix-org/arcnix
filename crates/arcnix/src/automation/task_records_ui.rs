@@ -408,6 +408,29 @@ pub(crate) fn navigation(ui: Ui) -> impl Widget {
         cleanup_records_ui::tab(ui.clone()),
     ))
 }
+fn page_button(
+    ui: Ui,
+    id: String,
+    label: &'static str,
+    offset: fn(Option<&Page>) -> Option<u32>,
+) -> impl Widget {
+    let target = move |s: &State, id: &str| {
+        let group = s.task_records.groups.iter().find(|g| g.profile.id == id)?;
+        if group.secret.is_none() || group.pending.is_some() {
+            return None;
+        }
+        offset(group.page.as_ref())
+    };
+    let enabled_id = id.clone();
+    let enabled = ui.state.map(move |s| target(s, &enabled_id).is_some());
+    btn(label, move || {
+        if let Some(offset) = ui.state.with(|s| target(s, &id)) {
+            ui.record_page(&id, offset);
+        }
+    })
+    .enabled(enabled)
+}
+
 pub(crate) fn page(ui: Ui) -> impl Widget {
     let state = ui.state;
     let connect = ui.clone();
@@ -418,7 +441,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
         row().class("help-heading").fill((text().class("field-label").content(i18n::bind("Server records")),crate::help_ui::group("Server records",&["Browse this SSH account's saved tasks without relying on local history. Queries do not submit or repeat work. Records and full logs remain on the server.","Credentials stay in memory while this page is open. Leave Tasks or forget credentials to prevent new queries; an in-flight read may finish before disconnecting. Results are snapshots.","New exit receipts bind the task and service invocation. Legacy results without this binding remain unconfirmed. A completed task does not prove that a backup can be restored or an application is healthy."]))),
         text().class(state.map(|s|if s.task_records.error.is_empty(){"hidden"}else{"form-error"}.to_owned())).content(state.map(|s|s.task_records.error.clone())),
         each(state.map(|s|s.task_records.groups.clone())).key(|g|g.profile.id.clone()).children({let ui=ui.clone();move|item|{
-            let group=item.value; let id=group.get().profile.id;let rows_id=id.clone();let previous=ui.clone();let refresh=ui.clone();let next=ui.clone();let prev_id=id.clone();let refresh_id=id.clone();let next_id=id.clone();let enabled_id=id.clone();let prev_enabled_id=id.clone();let next_enabled_id=id.clone();let row_ui=ui.clone();
+            let group=item.value; let id=group.get().profile.id;let rows_id=id.clone();let row_ui=ui.clone();
             col().class("server-record-group").fill((
                 text().class("section-title").content(group.map(|g|g.profile.name.clone())),
                 text().class("subtle").content(group.map(|g|format!("{}@{}:{} · {}",g.profile.username,g.profile.host,g.profile.port,g.fingerprint))),
@@ -427,9 +450,9 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
                 text().class(group.map(|g|if g.error.is_empty(){"hidden"}else{"form-error"}.to_owned())).content(group.map(|g|g.error.clone())),
                 row().class("script-actions").fill((
                     native_tasks_ui::start_button(ui.clone(), group, id.clone()),
-                    btn("Previous records",move||{let offset=state.with(|s|s.task_records.groups.iter().find(|g|g.profile.id==prev_id).and_then(|g|g.page.as_ref()).map(|p|p.offset.saturating_sub(100)).unwrap_or(0));previous.record_page(&prev_id,offset);}).enabled(state.map(move|s|s.task_records.groups.iter().find(|g|g.profile.id==prev_enabled_id).is_some_and(|g|g.secret.is_some()&&g.pending.is_none()&&g.page.as_ref().is_some_and(|p|p.offset>0)))),
-                    btn("Refresh records",move||{let offset=state.with(|s|s.task_records.groups.iter().find(|g|g.profile.id==refresh_id).and_then(|g|g.page.as_ref()).map(|p|p.offset).unwrap_or(0));refresh.record_page(&refresh_id,offset);}).enabled(state.map(move|s|s.task_records.groups.iter().find(|g|g.profile.id==enabled_id).is_some_and(|g|g.secret.is_some()&&g.pending.is_none()))),
-                    btn("Older records",move||{let offset=state.with(|s|s.task_records.groups.iter().find(|g|g.profile.id==next_id).and_then(|g|g.page.as_ref()).map(|p|p.offset+100).unwrap_or(0));next.record_page(&next_id,offset);}).enabled(state.map(move|s|s.task_records.groups.iter().find(|g|g.profile.id==next_enabled_id).is_some_and(|g|g.secret.is_some()&&g.pending.is_none()&&g.page.as_ref().is_some_and(|p|p.more)))),
+                    page_button(ui.clone(), id.clone(), "Previous records", |page| page.and_then(Page::previous_offset)),
+                    page_button(ui.clone(), id.clone(), "Refresh records", |page| Some(page.map_or(0, |p| p.offset))),
+                    page_button(ui.clone(), id.clone(), "Older records", |page| page.and_then(Page::next_offset)),
                 )),
                 when(group.map(|g|g.page.as_ref().is_some_and(|p|p.records.is_empty())),||text().class("context-hint").content(i18n::bind("No saved server tasks on this page"))),
                 col().class("server-record-list").fill(each(state.map(move|s|s.task_records.groups.iter().find(|g|g.profile.id==rows_id).and_then(|g|g.page.as_ref()).map(|p|p.records.clone()).unwrap_or_default())).key(|r|r.id.clone()).children(move|item|{
