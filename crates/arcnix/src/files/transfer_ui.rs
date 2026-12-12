@@ -13,21 +13,26 @@ pub(crate) struct PendingConflict {
     pub scope: ConflictScope,
 }
 
-pub(crate) fn policy(
+pub(super) fn policy(
     s: &State,
+    parked: Option<&ServerSession>,
     job_id: &str,
     direction: TransferDirection,
 ) -> Option<ConflictAction> {
+    let (selected, queue, session) = match parked {
+        Some(p) => (&p.selected, &p.queue_rules, &p.session_rules),
+        None => (&s.selected, &s.queue_rules, &s.session_rules),
+    };
     s.batch(job_id)
-        .and_then(|batch| s.queue_rules.get(&(batch.clone(), direction)))
+        .and_then(|batch| queue.get(&(batch.clone(), direction)))
         .copied()
-        .or_else(|| s.session_rules.get(&direction).copied())
+        .or_else(|| session.get(&direction).copied())
         .or_else(|| {
             s.config
                 .transfer_rules
                 .iter()
                 .find(|rule| {
-                    Some(&rule.server_id) == s.selected.as_ref() && rule.direction == direction
+                    Some(&rule.server_id) == selected.as_ref() && rule.direction == direction
                 })
                 .map(|rule| rule.action)
                 .or(if direction == TransferDirection::Upload {
@@ -60,7 +65,7 @@ pub(crate) fn show(
         {
             Some(ConflictAction::Cancel)
         } else {
-            policy(s, &job_id, info.direction)
+            policy(s, None, &job_id, info.direction)
         }
     });
     if let Some(action) = action {
@@ -134,7 +139,7 @@ impl Ui {
         self.state.revise(|s| {
             let waiting = std::mem::take(&mut s.transfer_conflicts);
             for pending in waiting {
-                if let Some(action) = policy(s, &pending.job_id, pending.info.direction) {
+                if let Some(action) = policy(s, None, &pending.job_id, pending.info.direction) {
                     let _ = pending.reply.send(ConflictDecision {
                         action,
                         scope: ConflictScope::ThisFile,

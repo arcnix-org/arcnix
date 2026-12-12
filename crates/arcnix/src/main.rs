@@ -1143,14 +1143,6 @@ impl Ui {
     // The error carries the rejected serial for legacy fire-and-forget callers.
     fn submit_worker(&self, action: Action) -> std::result::Result<u64, (u64, &'static str)> {
         let serial = self.state.revise(State::reserve_request);
-        self.send_reserved(serial, action)
-    }
-
-    fn send_reserved(
-        &self,
-        serial: u64,
-        action: Action,
-    ) -> std::result::Result<u64, (u64, &'static str)> {
         let (epoch, worker, server) = self
             .state
             .with(|s| (s.epoch, s.worker.clone(), s.selected.clone()));
@@ -1219,28 +1211,43 @@ impl Ui {
         let (target, finished) = self
             .state
             .revise(|s| s.route_reply(server, worker_id, &response));
-        match target {
-            Target::Active => self.worker_response(response),
-            Target::Parked => match response.update {
-                Update::LogCapabilities(result) => self.state.revise(|s| {
-                    if let Some(session) = s.parked.get_mut(server) {
-                        // Re-entering Logs will read the selected source. No
-                        // follow-up work should run against the foreground.
-                        session
-                            .system_logs
-                            .capabilities_received(response.serial, result);
-                    }
-                }),
-                Update::SystemLogs(result) => self.state.revise(|s| {
-                    if let Some(session) = s.parked.get_mut(server) {
-                        session
-                            .system_logs
-                            .snapshot_received(response.serial, result);
-                    }
-                }),
-                _ => self.with_parked(server, || self.worker_response(response)),
-            },
-            Target::Handled => {}
+        // Shared progress needs no foreground binding. Keep these effects
+        // behind the same worker, epoch and attempt checks as session replies.
+        let worker::Response {
+            epoch,
+            serial,
+            update,
+        } = response;
+        let deliver = |update| {
+            self.worker_response(worker::Response {
+                epoch,
+                serial,
+                update,
+            })
+        };
+        match (target, update) {
+            (Target::Handled, _) => {}
+            (_, Update::TransferPlan(id, plan)) => {
+                self.state.revise(|s| transfer_details::plan(s, &id, &plan))
+            }
+            (_, Update::TransferFile(id, progress)) => self
+                .state
+                .revise(|s| transfer_details::file_progress(s, &id, progress)),
+            (_, Update::Disconnected) => self.log("连接已断开"),
+            (Target::Parked, Update::LogCapabilities(result)) => self.state.revise(|s| {
+                if let Some(session) = s.parked.get_mut(server) {
+                    // Re-entering Logs will read the selected source. No
+                    // follow-up work should run against the foreground.
+                    session.system_logs.capabilities_received(serial, result);
+                }
+            }),
+            (Target::Parked, Update::SystemLogs(result)) => self.state.revise(|s| {
+                if let Some(session) = s.parked.get_mut(server) {
+                    session.system_logs.snapshot_received(serial, result);
+                }
+            }),
+            (Target::Active, update) => deliver(update),
+            (Target::Parked, update) => self.with_parked(server, || deliver(update)),
         }
         if finished {
             self.schedule();
@@ -1283,7 +1290,7 @@ impl Ui {
                 #[cfg(any(windows, target_os = "linux"))]
                 if state.with(|s| server_desktop::launcher_running(s, WorkspacePage::Browser)) { events.open_web_browser(); }
                 events.log("SSH 认证成功");events.server_apps_connected();events.auto_start_port_forwards();if sftp{events.send(Action::ResumeOffice(events.store.as_ref().clone()));events.refresh(true);events.files_enter();}else{events.log("服务器未启用 SFTP；SSH 系统软件管理仍可使用。");}events.terminal_enter();events.pgadmin_enter();events.observability_enter();if state.with(|s|s.workspace_page==WorkspacePage::AppCenter){events.software_detect();}}
-            Update::Disconnected=>events.log("连接已断开"),
+            Update::Disconnected | Update::TransferPlan(..) | Update::TransferFile(..) => unreachable!("shared updates handled during routing"),
             Update::Local(path, entries) => {
                 if !accepts_listing(state.with(|s| s.local_request), response.serial) {
                     return;
@@ -1350,8 +1357,6 @@ impl Ui {
                 #[cfg(any(windows, target_os = "linux"))]
                 events.close_web_browser();operations::connection_lost(events);terminal::disconnected(events);software::on_connection_lost(events,&message);state.revise(|s|{s.metrics=Default::default();resource_ports_ui::reset(s);process_details_ui::reset(s);s.system_logs=Default::default();s.session_rules.clear();s.queue_rules.clear();/* Running transfers retain their sessions and pending conflict replies. */s.connected=false;s.trash[1]=Default::default();s.file_browser.reset(true);s.code=Default::default();s.sync_scope=None;s.server_apps=Default::default();s.docker=Default::default();s.redis=Default::default();fail2ban_ui::reset(s);schedule_ui::reset(s);firewall_ui::reset(s);port_forwarding_ui::reset(s);caddy_ui::reset(s);pgadmin_ui::reset(s);s.disks=Default::default();s.compose=Default::default();s.install=Default::default();s.workbench.fullscreen=false;s.connecting=false;s.remote_ready=false;s.remote.clear();s.remote_selection.clear();s.remote_request=0;s.fingerprint=None;for j in &mut s.jobs {if Some(&j.server_id)==s.selected.as_ref() && j.status==TransferStatus::Queued{j.status=TransferStatus::Cancelled;}}});events.log(format!("SSH 连接已断开：{message}"));},
             Update::TransferConflict(id,info,reply)=>transfer_ui::show(events,id,info,reply),
-            Update::TransferPlan(id,plan)=>state.revise(|s|transfer_details::plan(s,&id,&plan)),
-            Update::TransferFile(id,progress)=>state.revise(|s|{transfer_details::update(s,&id,progress);s.transfer_now=std::time::Instant::now();let waiting=transfer_details::waiting(s,&id)||transfer_details::reconnecting(s,&id).is_some()||workspace::transfer_paused(s,&id);if let Some(m)=s.transfer_meters.get_mut(&id){if waiting{m.pause(s.transfer_now);}else{m.resume(s.transfer_now);}}}),
             Update::TransferNotice(id,message)=>{state.revise(|s|{s.direct_relayed.insert(id);});events.log(format!("直接复制不可用，改为经由 Arcnix 中转：{message}"));},
             Update::TransferReport(id,summary)=>{events.log(format!("传输结果：写入 {} 个文件，跳过 {} 个文件",summary.transferred_files,summary.skipped_files));state.revise(|s|{s.transfer_details.entry(id).or_default().summary=Some(summary);});},
             Update::Finished(id,result)=>{
@@ -1950,106 +1955,8 @@ impl Ui {
     fn schedule(&self) {
         let limit = self.state.with(|s| s.config.settings.transfer_concurrency);
         self.transfer_limiter.set_limit(limit);
-        self.schedule_session(limit);
-        let parked = self.state.with(|s| {
-            if s.background {
-                return Vec::new();
-            }
-            s.parked
-                .iter()
-                .filter(|(key, session)| {
-                    session.connected
-                        && !session.queue_paused
-                        && s.jobs.iter().any(|job| {
-                            job.status == TransferStatus::Queued
-                                && Some(&job.server_id) == key.as_ref()
-                        })
-                })
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>()
-        });
-        for key in parked {
-            self.with_parked(&key, || self.schedule_session(limit));
-        }
-    }
-
-    fn schedule_session(&self, limit: u8) {
-        let next = self.state.revise(|s| {
-            let mut next = Vec::new();
-            if s.system_task_running
-                || s.deletion.is_some()
-                || !s.code.pending.is_empty()
-                || s.properties.as_ref().is_some_and(|p| p.is_running())
-                || !s.connected
-                || s.queue_paused
-            {
-                return next;
-            }
-            while s.transfer_attempts.len() < usize::from(limit) {
-                let index = s.jobs.iter().position(|job| {
-                    job.status == TransferStatus::Queued
-                        && !s.inflight_transfers.contains_key(&job.id)
-                        && !workspace::transfer_paused(s, &job.id)
-                        && Some(&job.server_id) == s.selected.as_ref()
-                        && !s.jobs.iter().any(|active| {
-                            s.inflight_transfers.contains_key(&active.id)
-                                && transfer_worker::overlap(job, active)
-                        })
-                });
-                let Some(index) = index else {
-                    break;
-                };
-                let serial = s.reserve_request();
-                let job = &mut s.jobs[index];
-                job.status = TransferStatus::Running;
-                s.inflight_transfers.insert(job.id.clone(), serial);
-                s.transfer_now = std::time::Instant::now();
-                s.transfer_meters.insert(
-                    job.id.clone(),
-                    transfer_progress::Meter::new(s.transfer_now),
-                );
-                let attempt = TransferAttempt::default();
-                s.transfer_attempts.insert(job.id.clone(), attempt.clone());
-                next.push((
-                    serial,
-                    job.clone(),
-                    attempt.cancel,
-                    attempt.discard,
-                    attempt.paused,
-                ));
-            }
-            next
-        });
-        for (serial, job, cancel, discard, paused) in next {
-            let options = self.state.with(|s| transfer_worker::Options {
-                policy: transfer_ui::policy(s, &job.id, job.direction),
-                desktop_upload: s.desktop_uploads.contains(&job.id),
-                direct: s.direct_copies.get(&job.id).copied(),
-            });
-            let id = job.id.clone();
-            if self
-                .send_reserved(
-                    serial,
-                    Action::TransferInteractive {
-                        job,
-                        cancel,
-                        discard,
-                        paused,
-                        options,
-                    },
-                )
-                .is_err()
-            {
-                self.state.revise(|s| {
-                    s.inflight_transfers.remove(&id);
-                    s.transfer_attempts.remove(&id);
-                    s.transfer_meters.remove(&id);
-                    if let Some(job) = s.jobs.iter_mut().find(|j| j.id == id) {
-                        job.status = TransferStatus::Failed("Worker stopped".into());
-                    }
-                });
-            }
-        }
+        self.state
+            .revise(|s| s.dispatch_transfers(usize::from(limit)));
     }
 }
 fn rename_action(

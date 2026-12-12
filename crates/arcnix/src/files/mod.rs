@@ -18,6 +18,7 @@ pub(crate) mod files_view;
 pub(crate) mod folder_icons;
 pub(crate) mod transfer_details;
 pub(crate) mod transfer_progress;
+mod transfer_scheduler;
 pub(crate) mod transfer_ui;
 pub(crate) mod transfer_worker;
 #[cfg(test)]
