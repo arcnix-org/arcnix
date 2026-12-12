@@ -2010,7 +2010,7 @@ pub(crate) fn start_with_limiter(
                                 send(Update::Remote(
                                     listing.path,
                                     listing.entries,
-                                    listing.skipped_non_utf8,
+                                    listing.skipped_unsupported,
                                 ));
                             }
                             Action::Children { remote: true, path } => {

@@ -444,7 +444,7 @@ fn non_utf8_names_allow_partial_browsing_but_require_complete_tree_listings() ->
     session.create_file(&valid)?;
     let listing = session.browse_dir(&path)?;
     assert_eq!(listing.path, path);
-    assert_eq!(listing.skipped_non_utf8, 2);
+    assert_eq!(listing.skipped_unsupported, 3);
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].path, valid);
     let temp = Temp::new()?;
@@ -458,7 +458,7 @@ fn non_utf8_names_allow_partial_browsing_but_require_complete_tree_listings() ->
         .browse_dir("/__fixture_non_utf8_canonical__")
         .unwrap_err();
     assert!(error.to_string().contains("实际路径不是 UTF-8"));
-    assert_eq!(session.browse_dir("/")?.skipped_non_utf8, 0);
+    assert_eq!(session.browse_dir("/")?.skipped_unsupported, 0);
     Ok(())
 }
 

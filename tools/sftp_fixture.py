@@ -1607,7 +1607,7 @@ class Files(paramiko.SFTPServerInterface):
                 item.filename = name
                 rows.append(item)
             if path.startswith("/__fixture_non_utf8_names__-"):
-                for name in (b"bad-\xff", b"bad-\xfe"):
+                for name in (b"bad-\xff", b"bad-\xfe", br"bad\name"):
                     item = self.attributes(self.path(path))
                     item.filename = name
                     rows.append(item)

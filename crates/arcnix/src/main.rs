@@ -1199,7 +1199,7 @@ impl Ui {
                     return;
                 }
                 if skipped > 0 {
-                    events.error(format!("已跳过 {skipped} 个名称不是 UTF-8 的项目，目录：{path}"));
+                    events.error(format!("已跳过 {skipped} 个非 UTF-8 或名称含反斜杠的项目，目录：{path}"));
                 }
                 state.revise(|s| {
                     file_browser::remote_listed(s, &path);
