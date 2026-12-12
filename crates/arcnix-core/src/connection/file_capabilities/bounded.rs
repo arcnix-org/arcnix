@@ -4,7 +4,7 @@ const CHUNK: usize = 64 * 1024;
 
 /// A canceled consumer can leave one blocking read in progress. Do not
 /// schedule another read or publish a partial document once it has gone.
-pub(super) fn read(
+pub fn read(
     mut file: impl Read,
     size: u64,
     limit: usize,

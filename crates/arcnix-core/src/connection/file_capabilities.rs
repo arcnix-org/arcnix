@@ -8,6 +8,7 @@ use crate::files::text_files::{Document, TextSnapshot};
 mod bounded;
 mod mutations;
 mod streams;
+pub use bounded::read as read_bounded_while;
 pub use mutations::*;
 pub use streams::*;
 

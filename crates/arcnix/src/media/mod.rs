@@ -22,6 +22,47 @@ pub(crate) mod web_browser_native;
 
 use crate::*;
 
+/// Only the current viewer or Office tab keeps its read alive. Queued actions
+/// must never own the tab, including while waiting behind an unrelated read.
+#[derive(Clone)]
+pub(crate) struct PendingRead {
+    pub serial: u64,
+    _owner: Arc<()>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ReadInterest(std::sync::Weak<()>);
+
+impl PendingRead {
+    fn submit(
+        submit: impl FnOnce(ReadInterest) -> std::result::Result<u64, &'static str>,
+    ) -> std::result::Result<Self, &'static str> {
+        let owner = Arc::new(());
+        let serial = submit(ReadInterest(Arc::downgrade(&owner)))?;
+        Ok(Self {
+            serial,
+            _owner: owner,
+        })
+    }
+}
+
+impl ReadInterest {
+    pub fn active(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+#[cfg(test)]
+fn test_read(serial: u64) -> (PendingRead, ReadInterest) {
+    let mut interest = ReadInterest::default();
+    let pending = PendingRead::submit(|ticket| {
+        interest = ticket;
+        Ok(serial)
+    })
+    .unwrap();
+    (pending, interest)
+}
+
 pub(crate) fn reader_control(label: &'static str, class: &str, icon: Icon) -> sapid::Button {
     sapid::button()
         .class(format!("icon-button viewer-{class}"))

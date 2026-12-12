@@ -102,6 +102,7 @@ pub enum Action {
         String,
         arcnix_core::config::store::ConfigStore,
         Option<crate::office_cache::Record>,
+        crate::media::ReadInterest,
     ),
     PendingOffice(arcnix_core::config::store::ConfigStore),
     ResumeOffice(arcnix_core::config::store::ConfigStore),
@@ -1019,7 +1020,12 @@ pub(crate) fn start_with_limiter(
                         });
                         send(Update::OfficePending(result.map_err(|e| format!("{e:#}"))));
                     }
-                    Action::OpenOffice(path, store, replace) => {
+                    Action::OpenOffice(path, store, replace, interest) => {
+                        let active =
+                            || interest.active() && generation.load(Ordering::Acquire) == epoch;
+                        if !active() {
+                            continue;
+                        }
                         let result = check().and_then(|()| {
                             if let Some(desktop) = &local_desktop {
                                 anyhow::ensure!(
@@ -1029,16 +1035,21 @@ pub(crate) fn start_with_limiter(
                                 let bytes = desktop.target.read_file_while(
                                     &path,
                                     crate::office_reader::LIMIT,
-                                    &|| generation.load(Ordering::Acquire) == epoch,
+                                    &active,
                                 )?;
+                                anyhow::ensure!(active(), "File read canceled");
                                 crate::office_reader::render(&path, &bytes)
                                     .map_err(anyhow::Error::msg)
                             } else {
                                 let (ssh, server) = remote()?;
                                 let cache =
                                     crate::office_cache::Cache::lock(&store, &server, &path)?;
-                                let doc = cache.open(ssh, replace.as_ref(), &|| {
-                                    generation.load(Ordering::Acquire) == epoch
+                                let doc = cache.open(replace.as_ref(), &active, |path| {
+                                    ssh.read_versioned_file(
+                                        path,
+                                        crate::office_reader::LIMIT,
+                                        &active,
+                                    )
                                 })?;
                                 if let Some(record) = &replace {
                                     status(record, Stage::Preserved);
@@ -1046,7 +1057,9 @@ pub(crate) fn start_with_limiter(
                                 Ok(doc)
                             }
                         });
-                        send(Update::Office(result.map_err(|e| format!("{e:#}"))));
+                        if active() {
+                            send(Update::Office(result.map_err(|e| format!("{e:#}"))));
+                        }
                     }
                     Action::SyncOffice(store, expected, model) => {
                         // Persist the edit even if a disconnect invalidated this request's SSH
@@ -1066,6 +1079,21 @@ pub(crate) fn start_with_limiter(
                     transfers.release();
                     send(Update::ConnectionLost(message));
                 }
+                continue;
+            }
+            let image = match &action {
+                Action::ServerApps(crate::server_apps_worker::Action::ReadImage(_, interest)) => {
+                    Some(interest.clone())
+                }
+                _ => None,
+            };
+            let read_active = || {
+                generation.load(Ordering::Acquire) == epoch
+                    && image
+                        .as_ref()
+                        .is_none_or(crate::media::ReadInterest::active)
+            };
+            if image.is_some() && !read_active() {
                 continue;
             }
             let action = if let Some(desktop) = &mut local_desktop {
@@ -1092,9 +1120,11 @@ pub(crate) fn start_with_limiter(
                     }
                     continue;
                 }
-                match desktop.dispatch(action) {
+                match desktop.dispatch(action, &read_active) {
                     std::ops::ControlFlow::Break(update) => {
-                        send(update);
+                        if image.is_none() || read_active() {
+                            send(update);
+                        }
                         continue;
                     }
                     std::ops::ControlFlow::Continue(action) => action,
@@ -1524,9 +1554,7 @@ pub(crate) fn start_with_limiter(
                                 &cancel,
                             )
                         }
-                        action => crate::server_apps_worker::handle(remote, action, &|| {
-                            generation.load(Ordering::Acquire) == epoch
-                        }),
+                        action => crate::server_apps_worker::handle(remote, action, &read_active),
                     }
                 })();
                 if let Err(error) = &outcome
@@ -1538,9 +1566,11 @@ pub(crate) fn start_with_limiter(
                     package_environment = None;
                     send(Update::ConnectionLost(format!("{error:#}")));
                 }
-                send(Update::ServerApps(Box::new(
-                    outcome.map_err(|e| format!("{e:#}")),
-                )));
+                if image.is_none() || read_active() {
+                    send(Update::ServerApps(Box::new(
+                        outcome.map_err(|e| format!("{e:#}")),
+                    )));
+                }
                 continue;
             }
             if let Action::Operations(action) = action {

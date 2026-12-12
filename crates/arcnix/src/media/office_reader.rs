@@ -67,7 +67,7 @@ pub(crate) struct Reader {
     pub draft: Option<Arc<str>>,
     pub dirty: bool,
     saving: Option<u64>,
-    request: Option<u64>,
+    request: Option<PendingRead>,
     list_request: Option<u64>,
     pending_paths: Vec<String>,
     pub(crate) path: String,
@@ -126,19 +126,23 @@ fn load(ui: &Ui, path: &str, replace: Option<office_cache::Record>) {
         ui.error("Supported formats are DOCX, XLSX and PPTX.");
         return;
     }
-    let Ok(serial) = ui.submit_read(Action::OpenOffice(
-        path.into(),
-        ui.store.as_ref().clone(),
-        replace,
-    )) else {
+    let Ok(request) = PendingRead::submit(|interest| {
+        ui.submit_read(Action::OpenOffice(
+            path.into(),
+            ui.store.as_ref().clone(),
+            replace,
+            interest,
+        ))
+    }) else {
         return;
     };
     if existing.is_none() {
         ui.open_desktop_app(WorkspacePage::Office);
     }
     ui.state.revise(|s| {
+        let serial = request.serial;
         let reader = Reader {
-            request: Some(serial),
+            request: Some(request),
             path: path.into(),
             ..Default::default()
         };
@@ -156,7 +160,7 @@ pub(crate) fn received(ui: &Ui, serial: u64, result: Result<Document, String>) {
             .office
             .files
             .values_mut()
-            .find(|r| r.request == Some(serial))?;
+            .find(|r| r.request.as_ref().is_some_and(|read| read.serial == serial))?;
         reader.request = None;
         match result {
             Ok(document) => {
@@ -411,6 +415,31 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
         )),
         pending_uploads(pending_files, window),
     ))
+}
+
+#[test]
+fn closing_office_tab_cancels_only_its_queued_read() {
+    use arcnix_core::connection::file_capabilities::read_bounded_while;
+    let mut tabs = document_tabs::Documents::<Reader>::default();
+    let (first, closed) = super::test_read(1);
+    let (second, open) = super::test_read(2);
+    for request in [first, second] {
+        tabs.insert(
+            request.serial,
+            Reader {
+                request: Some(request),
+                ..Default::default()
+            },
+        );
+    }
+    tabs.remove(1);
+    let mut source = std::io::Cursor::new([0u8; 128]);
+    let error = read_bounded_while(&mut source, 128, LIMIT, &|| closed.active()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(source.position(), 0);
+    assert!(open.active());
+    tabs.remove_window(tabs.groups.current);
+    assert!(!open.active());
 }
 
 pub(crate) fn can_close_tab(ui: &Ui, id: u64) -> bool {
