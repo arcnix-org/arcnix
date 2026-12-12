@@ -146,6 +146,30 @@ fn matching_servers<'a>(
     })
 }
 
+// Profile changes and deletion must pass the same guard as disconnect
+// before committing a configuration that would invalidate a live session.
+fn busy_servers(s: &State) -> impl Iterator<Item = &str> {
+    s.selected
+        .as_deref()
+        .filter(|_| s.system_task_running)
+        .into_iter()
+        .chain(
+            s.parked
+                .values()
+                .filter(|session| session.system_task_running)
+                .filter_map(|session| session.selected.as_deref()),
+        )
+}
+
+fn busy_group(s: &State, group: &str) -> bool {
+    busy_servers(s).any(|id| {
+        s.config
+            .servers
+            .iter()
+            .any(|p| p.id == id && p.group_id.as_deref() == Some(group))
+    })
+}
+
 fn group_menu(ui: Ui, id: String) -> impl Widget {
     let state = ui.state;
     let add = ui.clone();
@@ -209,12 +233,7 @@ fn group_menu(ui: Ui, id: String) -> impl Widget {
         .class("menu-item danger")
         .enabled(state.map({
             let id = guarded_id.clone();
-            move |s| {
-                !s.system_task_running
-                    || !s.config.available_servers().any(|p| {
-                        s.selected.as_deref() == Some(&p.id) && p.group_id.as_deref() == Some(&id)
-                    })
-            }
+            move |s| !busy_group(s, &id)
         })),
     ))
 }
@@ -1033,9 +1052,7 @@ fn server_dialog(ui: Ui) -> impl Widget {
                                     )
                                 });
                             anyhow::ensure!(
-                                labels_only
-                                    || !s.system_task_running
-                                    || s.selected.as_ref() != Some(&profile.id),
+                                labels_only || !busy_servers(s).any(|id| id == profile.id),
                                 "系统软件任务正在执行，完成后才能修改当前服务器"
                             );
                             if labels_only {
@@ -1873,19 +1890,12 @@ fn delete_dialog(ui: Ui, kind: DeleteKind) -> impl Widget {
             cancel(ui),
             btn(title, move || {
                 let result = state.with(|s| -> anyhow::Result<AppConfig> {
-                    let affects_active = kind != DeleteKind::DissolveGroup
-                        && s.config.available_servers().any(|p| {
-                            s.selected.as_deref() == Some(&p.id)
-                                && if group {
-                                    p.group_id.as_deref() == Some(&target)
-                                } else {
-                                    p.id == target
-                                }
-                        });
-                    anyhow::ensure!(
-                        !s.system_task_running || !affects_active,
-                        "系统软件任务正在执行，完成后才能删除当前服务器"
-                    );
+                    let busy = match kind {
+                        DeleteKind::Server => busy_servers(s).any(|id| id == target),
+                        DeleteKind::GroupAndServers => busy_group(s, &target),
+                        DeleteKind::DissolveGroup => false,
+                    };
+                    anyhow::ensure!(!busy, "系统软件任务正在执行，完成后才能删除当前服务器");
                     let mut config = s.config.clone();
                     let removed = match kind {
                         DeleteKind::Server => config.delete_server(&target),
@@ -2152,6 +2162,26 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_changes_guard_only_the_servers_that_would_be_disconnected() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        state.selected = Some("foreground".into());
+        state.config.servers.push(ServerProfile {
+            id: "parked".into(),
+            group_id: Some("production".into()),
+            ..Default::default()
+        });
+        let mut session = ServerSession::new(String::new());
+        session.selected = Some("parked".into());
+        session.system_task_running = true;
+        state.parked.insert(session.selected.clone(), session);
+        assert!(busy_group(&state, "production"));
+        assert!(!busy_group(&state, "other"));
+        assert!(!busy_servers(&state).any(|id| id == "foreground"));
+        state.system_task_running = true;
+        assert!(busy_servers(&state).any(|id| id == "foreground"));
+    }
 
     #[test]
     fn preview_selects_one_alias_per_login_and_honors_the_address_filter() {

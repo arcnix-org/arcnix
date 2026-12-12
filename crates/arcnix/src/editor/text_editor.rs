@@ -315,17 +315,15 @@ pub(crate) fn read_with(ui: &Ui, surface: Surface, sudo: Option<worker::TextAuth
         });
     }
 }
-pub(crate) fn cancel(ui: &Ui) {
-    ui.state.with(|s| {
-        for e in s
-            .desktop_editor
-            .documents
-            .values()
-            .chain(s.remote_editor.iter())
-        {
-            e.cancel.store(true, Ordering::Relaxed);
-        }
-    });
+pub(crate) fn cancel(s: &SessionMut<'_>) {
+    for e in s
+        .desktop_editor
+        .documents
+        .values()
+        .chain(s.remote_editor.iter())
+    {
+        e.cancel.store(true, Ordering::Relaxed);
+    }
 }
 pub(crate) fn dismiss(ui: &Ui) -> bool {
     if !ui.state.with(|s| s.dialog == Some(Dialog::TextEditor)) {
@@ -404,14 +402,19 @@ fn prune_empty(s: &mut State) {
     }
 }
 
-pub(crate) fn disconnect(s: &mut State) {
-    if busy(s) {
-        s.file_pending = None;
+pub(crate) fn disconnect(s: &mut SessionMut<'_>) {
+    if s.desktop_editor
+        .documents
+        .values()
+        .chain(s.remote_editor.iter())
+        .any(|e| e.pending.is_some())
+    {
+        *s.file_pending = None;
     }
-    s.desktop_editor = Tabs::default();
-    s.remote_editor = None;
-    if s.dialog == Some(Dialog::TextEditor) {
-        s.dialog = None;
+    *s.desktop_editor = Tabs::default();
+    *s.remote_editor = None;
+    if *s.dialog == Some(Dialog::TextEditor) {
+        *s.dialog = None;
     }
 }
 

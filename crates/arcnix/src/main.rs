@@ -7,6 +7,7 @@ mod files;
 mod maintenance;
 mod media;
 mod monitoring;
+mod session_disconnect;
 mod session_routing;
 mod shared;
 mod shell;
@@ -275,7 +276,18 @@ macro_rules! define_state {
             $($(#[$session_attr])* $field: $ty,)*
         }
 
+        // Borrow the same session fields in either storage location. The
+        // projection deliberately excludes the registry and all shared state.
+        #[allow(dead_code)]
+        struct SessionMut<'a> {
+            $($(#[$session_attr])* $field: &'a mut $ty,)*
+        }
+
         impl State {
+            fn session_mut(&mut self) -> SessionMut<'_> {
+                SessionMut { $($(#[$session_attr])* $field: &mut self.$field,)* }
+            }
+
             fn new($config: AppConfig, $local_path: String, $notice: String) -> Self {
                 Self {
                     $($(#[$session_attr])* $field: $value,)*
@@ -289,6 +301,10 @@ macro_rules! define_state {
         }
 
         impl ServerSession {
+            fn session_mut(&mut self) -> SessionMut<'_> {
+                SessionMut { $($(#[$session_attr])* $field: &mut self.$field,)* }
+            }
+
             fn new($local_path: String) -> Self {
                 let $notice = String::new();
                 Self { $($(#[$session_attr])* $field: $value,)* }
@@ -481,47 +497,15 @@ impl State {
         }
     }
 
-    // Common to reconnect, explicit disconnect and connection loss. Each
-    // caller keeps its own editor, transfer and terminal cleanup policy.
     fn reset_connection_apps(&mut self) {
-        self.server_apps.processes.details.cancel();
-        self.server_apps = Default::default();
-        self.ports.reset();
-        self.docker = Default::default();
-        self.redis = Default::default();
-        fail2ban_ui::reset(self);
-        caddy_ui::reset(self);
-        firewall_ui::reset(self);
-        schedule_ui::reset(self);
-        self.port_forwards.reset();
-        self.pgadmin.reset();
-        self.disks = Default::default();
-        self.compose = Default::default();
-        self.install = Default::default();
-        if matches!(
-            self.dialog,
-            Some(
-                Dialog::ProcessDetails
-                    | Dialog::TerminatePortProcess
-                    | Dialog::PortForwardRule
-                    | Dialog::PortForwardDelete
-            )
-        ) {
-            self.dialog = None;
-            self.dialog_error.clear();
-        }
+        self.session_mut().reset_connection_apps();
     }
 
     fn advance_epoch(&mut self) {
-        self.suspended_transfer_progress = None;
-        if matches!(self.dialog, Some(Dialog::TransferProgress(_))) {
-            self.dialog = None;
-        }
-        file_elevation::reset(self);
-        // A shell chosen for the previous connection isn't opened by the next one.
-        self.pending_local_shell = None;
         self.next_epoch += 1;
-        self.epoch = self.next_epoch;
+        let epoch = self.next_epoch;
+        let language = i18n::workspace_language(self);
+        self.session_mut().advance_epoch(epoch, language);
     }
 
     fn connected_epochs(&self) -> Vec<u64> {
@@ -926,23 +910,24 @@ impl Ui {
         });
     }
 
-    fn discard_parked(&self, key: &Option<String>) {
-        if self
-            .state
-            .with(|s| s.parked.get(key).is_some_and(|p| p.worker.is_some()))
-        {
-            self.with_parked(key, || self.disconnect());
+    fn disconnect_parked(&self, key: &Option<String>, discard: bool) {
+        if let Err(message) = self.state.revise(|s| s.disconnect_parked(key, discard)) {
+            self.log(message);
         }
-        self.state.revise(|s| s.parked.remove(key));
+    }
+
+    fn discard_parked(&self, key: &Option<String>) {
+        self.disconnect_parked(key, true);
     }
 
     fn disconnect_server(&self, id: String) {
         if self.state.with(|s| s.selected.as_ref() == Some(&id)) {
             self.disconnect();
         } else {
-            self.with_parked(&Some(id), || self.disconnect());
+            self.disconnect_parked(&Some(id), false);
         }
     }
+
     fn save_file_split(&self, ratio: f64) {
         let ratio = if ratio.is_finite() {
             ratio.clamp(0.2, 0.8)
@@ -1609,123 +1594,29 @@ impl Ui {
         }
     }
     fn disconnect(&self) {
-        text_editor::cancel(self);
-        file_context::cancel_deletion(self);
-        file_properties::cancel(self);
-        if self.state.with(|s| s.system_task_running) {
-            self.error("系统软件任务正在执行，请等待完成后断开连接");
+        if let Err(message) = self.state.revise(|s| s.session_mut().begin_disconnect()) {
+            self.error(message);
             return;
         }
         self.cancel_all(false);
-        self.player.close(self);
-        #[cfg(any(windows, target_os = "linux"))]
-        self.close_web_browser();
-        if self.state.with(|s| {
-            matches!(
-                s.dialog,
-                Some(
-                    Dialog::TransferConflict
-                        | Dialog::ConfirmOfficeSave(_)
-                        | Dialog::DesktopTimeZone
-                        | Dialog::DesktopIcons
-                        | Dialog::DockShortcuts
-                        | Dialog::RedisNewKey
-                        | Dialog::RedisDeleteKey
-                        | Dialog::Fail2banChange
-                        | Dialog::ScheduleChange
-                        | Dialog::CaddySite
-                        | Dialog::FirewallChange
-                        | Dialog::PortForwardRule
-                        | Dialog::PortForwardDelete
-                )
-            )
-        }) {
+        if self
+            .state
+            .with(|s| session_disconnect::closes_dialog(&s.dialog))
+        {
             self.close_dialog();
         }
         self.state.revise(|s| {
-            desktop_file_picker::dismiss(s);
-            #[cfg(windows)]
-            {
-                s.wsl.cancel();
-                s.wsl = Default::default();
-            }
             s.advance_epoch();
-            s.terminal = Default::default();
-            s.transfer_attempts.clear();
-            s.connected = false;
-            s.sftp_available = false;
-            s.sync_scope = None;
-            s.connecting = false;
-            s.keepalive_pending = false;
-            s.fingerprint = None;
-            s.secret.clear();
-            s.remember_ssh_credential = false;
-            s.connecting_with_saved_credential = false;
-            s.remote_ready = false;
-            s.remote.clear();
-            s.remote_selection.clear();
-            s.remote_request = 0;
-            s.file_browser.reset_session();
-            s.trash[1] = Default::default();
-            s.software = Default::default();
-            s.reset_connection_apps();
-            s.code = Default::default();
-            s.images = Default::default();
-            s.pdf = Default::default();
-            s.office = Default::default();
-            s.office_viewports.clear();
-            text_editor::disconnect(s);
-            s.operations = Default::default();
-            s.metrics = Default::default();
-            s.system_logs = Default::default();
-            s.session_rules.clear();
-            s.queue_rules.clear();
-            s.workbench.reset_open_windows();
-            s.workbench.fullscreen = false;
-            s.workspace_page = match s.workbench.active {
-                server_desktop::Tab::TransferFiles => WorkspacePage::TransferFiles,
-                server_desktop::Tab::PortForwarding => WorkspacePage::PortForwarding,
-                _ => WorkspacePage::Desktop,
-            };
+            s.session_mut().finish_disconnect();
         });
         self.send(Action::Disconnect);
     }
-    /// `discard` is true when the user cancels: interrupted files lose their
-    /// resume partials. Connecting or disconnecting keeps them for a retry.
-    fn cancel_all(&self, discard: bool) {
-        self.state.revise(|s| {
-            s.transfer_now = std::time::Instant::now();
 
-            for (id, attempt) in &s.transfer_attempts {
-                attempt.stop(discard);
-                if let Some(meter) = s.transfer_meters.get_mut(id) {
-                    meter.finish(s.transfer_now);
-                }
-            }
-            for j in &mut s.jobs {
-                if Some(&j.server_id) == s.selected.as_ref()
-                    && matches!(j.status, TransferStatus::Queued | TransferStatus::Running)
-                {
-                    j.status = TransferStatus::Cancelled;
-                }
-            }
-            let cancelled: Vec<_> = s
-                .jobs
-                .iter()
-                .filter(|job| {
-                    Some(&job.server_id) == s.selected.as_ref()
-                        && job.status == TransferStatus::Cancelled
-                })
-                .map(|job| job.id.clone())
-                .collect();
-            for id in cancelled {
-                s.queued_pauses.remove(&id);
-                transfer_details::finish(s, &id, &TransferStatus::Cancelled);
-            }
-            s.transfer_conflict = None;
-            s.transfer_conflicts.clear();
-        });
+    fn cancel_all(&self, discard: bool) {
+        self.state
+            .revise(|s| s.cancel_transfers(&s.selected.clone(), discard));
     }
+
     fn authenticate(&self, save_trust: bool) {
         let details = self.state.with(|s| {
             let profile = selected_profile(s)?.clone();

@@ -89,19 +89,19 @@ pub(crate) fn running(s: &State) -> bool {
     s.properties.as_ref().is_some_and(|p| p.pending.is_some())
         && s.dialog == Some(Dialog::FileProperties)
 }
-pub(crate) fn cancel(ui: &Ui) {
-    ui.state.with(|s| {
-        if let Some(cancel) = s.properties.as_ref().and_then(|p| p.cancel.as_ref()) {
-            cancel.store(true, Ordering::Relaxed);
-        }
-    });
+pub(crate) fn cancel(properties: Option<&Editor>) {
+    if let Some(cancel) = properties.and_then(|p| p.cancel.as_ref()) {
+        cancel.store(true, Ordering::Relaxed);
+    }
 }
 pub(crate) fn dismiss(ui: &Ui) -> bool {
     if !ui.state.with(running) {
         return false;
     }
-    cancel(ui);
-    ui.state.revise(|s| s.dialog = None);
+    ui.state.revise(|s| {
+        cancel(s.properties.as_ref());
+        s.dialog = None;
+    });
     true
 }
 pub(crate) fn metadata(ui: &Ui, serial: u64, result: std::result::Result<Metadata, String>) {
@@ -799,6 +799,22 @@ mod tests {
             group: String::new(),
             preview: None,
         }
+    }
+
+    #[test]
+    fn refused_disconnect_does_not_cancel_a_pending_permissions_change() {
+        let mut session = ServerSession::new(String::new());
+        let mut properties = editor("755", true, true, "owner");
+        let cancel = Arc::new(AtomicBool::new(false));
+        properties.cancel = Some(cancel.clone());
+        properties.pending = Some(1);
+        session.properties = Some(properties);
+        session.system_task_running = true;
+        assert!(session.session_mut().begin_disconnect().is_err());
+        assert!(!cancel.load(Ordering::Relaxed));
+        session.system_task_running = false;
+        session.session_mut().begin_disconnect().unwrap();
+        assert!(cancel.load(Ordering::Relaxed));
     }
 
     #[test]

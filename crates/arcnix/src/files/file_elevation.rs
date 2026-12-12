@@ -56,14 +56,17 @@ pub(crate) fn show(s: &mut State, retry: Retry) {
 }
 
 pub(crate) fn reset(s: &mut State) {
+    let language = i18n::workspace_language(s);
+    reset_session(&mut s.session_mut(), language);
+}
+
+pub(crate) fn reset_session(s: &mut SessionMut<'_>, language: Language) {
     match s.file_elevation.take().map(|p| p.retry) {
         Some(Retry::CodeRead(serial, _)) => {
-            let message = i18n::translate_for(
-                "You do not have permission to read this file.",
-                i18n::workspace_language(s),
-            );
-            code_workbench::reply(
-                s,
+            let message =
+                i18n::translate_for("You do not have permission to read this file.", language);
+            code_workbench::reply_to(
+                s.code,
                 serial,
                 Err(crate::worker::FileFailure::new(
                     arcnix_core::connection::file_capabilities::FileErrorKind::PermissionDenied,
@@ -71,8 +74,8 @@ pub(crate) fn reset(s: &mut State) {
                 )),
             );
         }
-        Some(Retry::CodeSave(serial, _)) => code_workbench::reply(
-            s,
+        Some(Retry::CodeSave(serial, _)) => code_workbench::reply_to(
+            s.code,
             serial,
             Err(crate::worker::FileFailure::new(
                 arcnix_core::connection::file_capabilities::FileErrorKind::Unknown,
@@ -81,8 +84,8 @@ pub(crate) fn reset(s: &mut State) {
         ),
         _ => {}
     }
-    if s.dialog == Some(Dialog::FileElevation) {
-        s.dialog = None;
+    if *s.dialog == Some(Dialog::FileElevation) {
+        *s.dialog = None;
     }
 }
 
