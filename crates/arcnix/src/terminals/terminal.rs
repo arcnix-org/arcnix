@@ -72,6 +72,7 @@ pub struct SessionState {
     submit: bool,
     selected: bool,
     input_ack: u64,
+    input_port: Option<terminal_worker::InputPort>,
     copied: bool,
     directory: Option<String>,
     /// The explicit shell this tab runs; `None` uses the target's default shell.
@@ -856,7 +857,7 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
     let mut notice = None;
     let forgot_shell = ui.state.revise(|s| {
         let id = match &event {
-            TerminalEvent::Started { id }
+            TerminalEvent::Started { id, .. }
             | TerminalEvent::Output { id, .. }
             | TerminalEvent::Exited { id, .. }
             | TerminalEvent::Failed { id, .. }
@@ -867,7 +868,8 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
             return false;
         };
         match event {
-            TerminalEvent::Started { .. } if session.status == Status::Starting => {
+            TerminalEvent::Started { input, .. } if session.status == Status::Starting => {
+                session.input_port = Some(input);
                 session.status = Status::Running;
                 if !session.paste.is_empty() {
                     session.paste_revision += 1;
@@ -882,10 +884,12 @@ pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
                 });
             }
             TerminalEvent::Exited { code, .. } => {
+                session.input_port = None;
                 session.status = Status::Exited;
                 session.exit_code = code;
             }
             TerminalEvent::Failed { message, .. } => {
+                session.input_port = None;
                 session.status = Status::Failed;
                 session.error = message;
             }
@@ -950,12 +954,45 @@ fn handle_input(ui: &Ui, json: String) {
     }) {
         return;
     }
+    let consumed = envelope["consumed"].as_u64();
     let Ok(event) = serde_json::from_value::<Input>(envelope) else {
         return;
     };
     let (current, running) = ui
         .state
         .with(|s| (s.terminal.id, s.terminal.status == Status::Running));
+    if running {
+        // Retries can carry the latest rendered output acknowledgement. Let
+        // the PTY drain output even while this input is waiting for space.
+        if let Some(packet) = consumed
+            && ui
+                .state
+                .with(|s| s.terminal.packets.front().is_some_and(|p| p.id <= packet))
+        {
+            consume(ui, current, packet);
+        }
+        let accepted = ui.state.with(|s| {
+            let write = |bytes: &[u8]| {
+                s.terminal
+                    .input_port
+                    .as_ref()
+                    .is_some_and(|port| port.write(bytes))
+            };
+            match &event {
+                Input::Data { id, data } if *id == current && data.len() <= 16_384 => {
+                    write(data.as_bytes())
+                }
+                Input::Binary { id, data } if *id == current && data.len() <= 16_384 => {
+                    STANDARD.decode(data).map_or(true, |bytes| write(&bytes))
+                }
+                _ => true,
+            }
+        });
+        if !accepted {
+            // The bridge retries the same token until its entire packet fits.
+            return;
+        }
+    }
     // A control action may switch or close the active tab. Acknowledge the
     // originating session before that change so it cannot replay on return.
     ui.state.revise(|s| {
@@ -1013,17 +1050,6 @@ fn handle_input(ui: &Ui, json: String) {
                     columns: columns.clamp(2, 500),
                     rows: rows.clamp(1, 300),
                 }));
-            }
-        }
-        Input::Data { id, data } if id == current && running && data.len() <= 16_384 => {
-            ui.send(Action::Terminal(TerminalAction::Input {
-                id,
-                bytes: data.into_bytes(),
-            }));
-        }
-        Input::Binary { id, data } if id == current && running && data.len() <= 16_384 => {
-            if let Ok(bytes) = STANDARD.decode(data) {
-                ui.send(Action::Terminal(TerminalAction::Input { id, bytes }));
             }
         }
         Input::Resize { id, columns, rows } if id == current && running => {

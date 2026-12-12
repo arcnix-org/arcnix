@@ -1,7 +1,9 @@
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 use arcnix_core::local_desktop::Target;
 use arcnix_core::local_shells;
 use arcnix_core::terminal::Output;
@@ -224,10 +226,14 @@ fn size(columns: u32, rows: u32) -> PtySize {
 }
 
 impl super::terminal_worker::TerminalIo for LocalTerminal {
-    fn input(&mut self, bytes: Vec<u8>) -> Result<()> {
-        self.input
-            .try_send(bytes)
-            .context("Terminal input queue is unavailable")
+    fn try_input(&mut self, bytes: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        match self.input.try_send(bytes) {
+            Ok(()) => Ok(None),
+            Err(mpsc::TrySendError::Full(bytes)) => Ok(Some(bytes)),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                anyhow::bail!("Terminal input queue is unavailable")
+            }
+        }
     }
     fn resize(&mut self, columns: u32, rows: u32) -> Result<()> {
         if let Some(master) = &self.master {
@@ -290,7 +296,7 @@ mod tests {
             let now = Instant::now();
             anyhow::ensure!(now < deadline, "Local terminal command did not finish");
             if now >= next_probe && !folder.join(file).exists() {
-                pty.input(probe.to_vec())?;
+                assert!(pty.try_input(probe.to_vec())?.is_none());
                 next_probe = now + Duration::from_millis(500);
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -381,9 +387,12 @@ mod tests {
                 let now = Instant::now();
                 anyhow::ensure!(now < deadline, "Native terminal command did not finish");
                 if now >= next_probe && !folder.join("size").exists() {
-                    pty.input(
-                        b"HISTFILE=/dev/null; pwd -P > cwd; stty size > size; exit\r".to_vec(),
-                    )?;
+                    assert!(
+                        pty.try_input(
+                            b"HISTFILE=/dev/null; pwd -P > cwd; stty size > size; exit\r".to_vec(),
+                        )?
+                        .is_none()
+                    );
                     next_probe = now + Duration::from_millis(500);
                 }
                 std::thread::sleep(Duration::from_millis(10));
