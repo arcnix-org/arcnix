@@ -6,6 +6,7 @@ terminated. The real desktop installation and user configuration are untouched.
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib, io, json, os, zipfile, shutil, subprocess, threading, time
+from release_targets import BY_TRIPLE
 from desktop_fixture import ROOT, Desktop, Peer, executable, eventually, expect
 
 
@@ -37,14 +38,27 @@ class ReleaseServer:
                         if owner.mode == 'none':
                             self.send_error(404); return
                         version = owner.current if owner.mode == 'current' else '9.9.9'
-                        digest = '0' * 64 if owner.mode == 'corrupt' else hashlib.sha256(owner.payload).hexdigest()
-                        assets = [] if owner.mode == 'missing' else [dict(name=f'arcnix-v{version}-windows-amd64.zip', state='uploaded', size=len(owner.payload), digest='sha256:'+digest, browser_download_url=owner.base+'/candidate.zip')]
-                        if owner.setup is not None:
-                            assets.append(dict(name=f'arcnix-v{version}-windows-amd64-setup.exe', state='uploaded',
-                                               size=len(owner.setup), digest='sha256:'+hashlib.sha256(owner.setup).hexdigest(),
-                                               browser_download_url=owner.base+'/setup.exe'))
+                        target = BY_TRIPLE["x86_64-pc-windows-msvc"]
+                        assets, packages = [], []
+                        for kind, payload, route in [("portable", owner.payload, "/candidate.zip"),
+                                                     ("installer", owner.setup, "/setup.exe")]:
+                            if payload is None or owner.mode == 'missing':
+                                continue
+                            name = target.filename("v" + version, kind)
+                            digest = '0' * 64 if owner.mode == 'corrupt' else hashlib.sha256(payload).hexdigest()
+                            packages.append(dict(name=name, platform=target.platform, target=target.target, kind=kind,
+                                                 size=len(payload), sha256=digest))
+                            assets.append(dict(name=name, state='uploaded', size=len(payload),
+                                               digest='sha256:'+digest, browser_download_url=owner.base+route))
+                        owner.manifest = json.dumps(dict(schema=1, version=version, commit='a'*40, packages=packages)).encode()
+                        assets.append(dict(name='release-manifest.json', state='uploaded', size=len(owner.manifest),
+                                           digest='sha256:'+hashlib.sha256(owner.manifest).hexdigest(),
+                                           browser_download_url=owner.base+'/release-manifest.json'))
                         data = json.dumps(dict(tag_name='v'+version, html_url=owner.base+'/release', body='Owned update fixture', assets=assets)).encode()
                         self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
+                    elif self.path == '/release-manifest.json':
+                        self.send_response(200); self.send_header('Content-Length', str(len(owner.manifest))); self.end_headers()
+                        self.wfile.write(owner.manifest)
                     elif self.path == '/setup.exe' and owner.setup is not None:
                         self.send_response(200); self.send_header('Content-Length', str(len(owner.setup))); self.end_headers()
                         self.wfile.write(owner.setup)

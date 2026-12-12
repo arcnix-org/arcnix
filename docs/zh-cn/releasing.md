@@ -58,10 +58,12 @@ for development or replacement. To stage it for a developer build, run
 
 ## Desktop update channel
 
-Windows x64 updates in writable application directories use the portable ZIP.
-The updater selects the exact `arcnix-vVERSION-windows-amd64.zip` asset from
-the pinned stable GitHub release and verifies its size and GitHub API SHA-256
-digest before opening it. Only `arcnix-vVERSION-windows-amd64/arcnix.exe` is
+Windows x64 更新器先使用 GitHub 发布 API 提供的字节数和 SHA-256 摘要验证
+`release-manifest.json`，再按安装目录的写入权限选取唯一匹配的 Windows x64
+便携 ZIP 或安装器，并核对同一份 API 响应中的文件名、下载地址、上传状态、字节数和摘要。
+清单缺失或校验失败时仅提供发布页链接。安装前会再次验证实际下载的内容。
+
+Only `arcnix-vVERSION-windows-amd64/arcnix.exe` is
 read into the private update stage. The extracted executable has its own
 digest for installation, architecture and version checks, replacement and rollback.
 The ZIP and staged binary are revalidated before cache reuse.
