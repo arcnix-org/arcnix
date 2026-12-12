@@ -387,7 +387,7 @@ impl Ui {
                 }
                 validate_rules(&server.port_forwards)?;
                 config.validate()?;
-                self.store.save(&config)?;
+                self.persist_config(&config)?;
                 Ok((config, rule, form.start_now && s.connected))
             });
         match outcome {
@@ -445,7 +445,7 @@ impl Ui {
                 .context("Select a server first")?;
             server.port_forwards.retain(|r| r.id != id);
             config.validate()?;
-            self.store.save(&config)?;
+            self.persist_config(&config)?;
             Ok((config, id))
         });
         match outcome {

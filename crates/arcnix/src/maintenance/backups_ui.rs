@@ -176,7 +176,6 @@ impl Ui {
     }
     fn save_backup(&self) {
         let result = (|| -> anyhow::Result<_> {
-            anyhow::ensure!(self.writable.get(), "Configuration is read-only");
             let (mut config, mut policy, keep) = self.state.with(|s| {
                 (
                     s.config.clone(),
@@ -202,7 +201,7 @@ impl Ui {
             );
             config.backup_policies.retain(|p| p.id != policy.id);
             config.backup_policies.push(policy.clone());
-            self.store.save(&config)?;
+            self.persist_config(&config)?;
             Ok(config)
         })();
         match result {
@@ -216,11 +215,7 @@ impl Ui {
     fn delete_backup(&self, id: &str) {
         let mut config = self.state.with(|s| s.config.clone());
         config.backup_policies.retain(|p| p.id != id);
-        match if self.writable.get() {
-            self.store.save(&config)
-        } else {
-            Err(anyhow::anyhow!("Configuration is read-only"))
-        } {
+        match self.persist_config(&config) {
             Ok(()) => {
                 self.state.revise(|s| s.config = config);
                 self.close_dialog();
@@ -542,7 +537,7 @@ pub(crate) fn record_confirmations(ui: &Ui) {
     if !changed {
         return;
     }
-    match ui.store.save(&config) {
+    match ui.persist_config(&config) {
         Ok(()) => ui.state.revise(|s| s.config = config),
         Err(e) => ui
             .state

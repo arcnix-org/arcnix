@@ -243,13 +243,7 @@ impl Ui {
         let previous_language = config.settings.language;
         let previous_hidden = config.settings.show_hidden_files;
         change(&mut config.settings);
-        let result = if self.writable.get() {
-            self.store.save(&config)
-        } else {
-            Err(anyhow::anyhow!(
-                "Configuration could not be loaded. Repair it before saving settings."
-            ))
-        };
+        let result = self.persist_config(&config);
         match result {
             Ok(()) => {
                 let language = config.settings.language;

@@ -122,7 +122,7 @@ impl Ui {
             let plan = plan.ok_or_else(|| anyhow::anyhow!("Review script changes first"))?;
             config.snippets = plan.apply(&config.snippets)?;
             arcnix_core::script_parameters::reconcile(&mut config);
-            self.store.save(&config)?;
+            self.persist_config(&config)?;
             Ok((config, plan.changes.len()))
         })();
         match result {

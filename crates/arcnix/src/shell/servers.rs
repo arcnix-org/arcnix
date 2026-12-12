@@ -96,7 +96,7 @@ fn apply_tree_drop(ui: &Ui, value: &str) {
         if !changed {
             return Ok(None);
         }
-        persist(ui, &config)?;
+        ui.persist_config(&config)?;
         Ok(Some(config))
     });
     match result {
@@ -758,14 +758,6 @@ fn cancel(ui: Ui) -> sapid::Button {
         .enabled(state.map(|s| s.file_pending.is_none() && s.import_pending.is_none()))
 }
 
-fn persist(ui: &Ui, config: &AppConfig) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        ui.writable.get(),
-        "当前配置读取失败，不能覆盖。请修复配置后重启。"
-    );
-    ui.store.save(config)
-}
-
 fn save_editor_credential(ui: &Ui, profile: &ServerProfile) {
     let forget = ui.state.with(|s| {
         (!s.server_editor_remember)
@@ -1057,7 +1049,7 @@ fn server_dialog(ui: Ui) -> impl Widget {
                             }
                             let mut config = s.config.clone();
                             config.upsert_server(profile.clone())?;
-                            persist(&save, &config)?;
+                            save.persist_config(&config)?;
                             Ok((config, profile, labels_only))
                         });
                 match result {
@@ -1141,7 +1133,7 @@ fn group_dialog(ui: Ui) -> impl Widget {
                     } else {
                         config.add_group(s.group_name.clone())?
                     };
-                    persist(&save, &config)?;
+                    save.persist_config(&config)?;
                     Ok((config, group_id))
                 });
                 match result {
@@ -1273,7 +1265,7 @@ pub(crate) fn dismiss_default_ssh_import(ui: &Ui) {
     if startup {
         let mut config = ui.state.with(|s| s.config.clone());
         config.settings.default_ssh_import_prompt_seen = true;
-        match persist(ui, &config) {
+        match ui.persist_config(&config) {
             Ok(()) => ui.state.revise(|s| s.config = config),
             Err(error) => ui.error(format!("保存配置失败：{error:#}")),
         }
@@ -1372,7 +1364,7 @@ fn commit_ssh_import(
             anyhow::ensure!(skipped == 0, "服务器列表已更改，请重新打开导入预览。");
             config.settings.default_ssh_import_prompt_seen |= startup;
         }
-        persist(ui, &config)?;
+        ui.persist_config(&config)?;
         Ok::<_, anyhow::Error>((config, imported, skipped))
     });
     match result {
@@ -1892,7 +1884,7 @@ fn delete_dialog(ui: Ui, kind: DeleteKind) -> impl Widget {
                         DeleteKind::GroupAndServers => config.delete_group_and_servers(&target),
                     };
                     anyhow::ensure!(removed, "目标已不存在，请关闭对话框后重试。");
-                    persist(&confirm, &config)?;
+                    confirm.persist_config(&config)?;
                     Ok(config)
                 });
                 match result {
@@ -2060,7 +2052,7 @@ fn replace_host_key_dialog(ui: Ui) -> impl Widget {
                     );
                     let mut config = s.config.clone();
                     config.trust_host(&profile.host, profile.port, &observed)?;
-                    persist(&confirm, &config)?;
+                    confirm.persist_config(&config)?;
                     Ok(config)
                 });
                 match result {

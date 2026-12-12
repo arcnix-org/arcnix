@@ -196,8 +196,7 @@ fn eligible(s: &State) -> bool {
 impl Ui {
     fn save_parameter_preset(&self, update: bool) {
         let result = (|| -> anyhow::Result<_> {
-            anyhow::ensure!(self.writable.get(), "Configuration is read-only");
-            let mut config = self.state.with(|s| -> anyhow::Result<_> {
+            let config = self.state.with(|s| -> anyhow::Result<_> {
                 let snippet = current(s)
                     .ok_or_else(|| anyhow::anyhow!("The script definition changed; reopen it"))?;
                 let template = s.scripts.template.as_ref().unwrap();
@@ -226,9 +225,8 @@ impl Ui {
                 config.script_presets.push(preset);
                 Ok(config)
             })?;
-            ConfigStore::check(&config)?;
-            self.store.save(&config)?;
-            Ok(std::mem::take(&mut config))
+            self.persist_config(&config)?;
+            Ok(config)
         })();
         self.state.revise(|s| match result {
             Ok(config) => {
@@ -280,7 +278,7 @@ impl Ui {
             return;
         }
         config.script_presets.retain(|p| p.id != selected);
-        match self.store.save(&config) {
+        match self.persist_config(&config) {
             Ok(()) => self.state.revise(|s| {
                 s.config = config;
                 s.scripts.preset_selected.clear();
