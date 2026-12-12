@@ -4,11 +4,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{AppConfig, AuthMethod, ServerGroup, ServerProfile, TrustedHost, new_id};
 
@@ -17,14 +19,35 @@ const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct Document<T> {
     version: u32,
-    config: AppConfig,
+    config: T,
 }
 
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: PathBuf,
+    // One writer per loaded application, shared with its worker handles.
+    // A fresh handle may create a file, but must load before replacing one.
+    revision: Arc<Mutex<Revision>>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Revision {
+    #[default]
+    Missing,
+    Loaded([u8; 32]),
+    // Only a failed load permits reviewed recovery of a malformed document.
+    Unreadable,
+}
+
+impl Revision {
+    fn of(bytes: Option<&[u8]>) -> Self {
+        match bytes {
+            None => Self::Missing,
+            Some(bytes) => Self::Loaded(Sha256::digest(bytes).into()),
+        }
+    }
 }
 
 pub struct StartupConfig {
@@ -92,7 +115,10 @@ impl ConfigStore {
     }
 
     pub fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            revision: Default::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -102,12 +128,16 @@ impl ConfigStore {
     /// Only a missing file is treated as first launch. Invalid or unreadable
     /// configuration remains untouched and is reported to the caller.
     pub fn load(&self) -> Result<AppConfig> {
-        Ok(self
-            .read_document()?
+        let mut revision = self.revision.lock().unwrap();
+        *revision = Revision::Unreadable;
+        let bytes = self.read_document()?;
+        let config = bytes
             .as_deref()
             .map(decoded)
             .transpose()?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        *revision = Revision::of(bytes.as_deref());
+        Ok(config)
     }
 
     fn read_document(&self) -> Result<Option<Vec<u8>>> {
@@ -133,12 +163,17 @@ impl ConfigStore {
                 return Err(error);
             }
             // Re-read under the same lock used by save before repairing anything.
+            let mut revision = self.revision.lock().unwrap();
             let _lock = self.write_lock()?;
             let Some(bytes) = self.read_document()? else {
+                *revision = Revision::Missing;
                 return Ok((AppConfig::default(), None));
             };
             let original_error = match decoded(&bytes) {
-                Ok(config) => return Ok((config, None)),
+                Ok(config) => {
+                    *revision = Revision::of(Some(&bytes));
+                    return Ok((config, None));
+                }
                 Err(error) => error,
             };
             let Some((fixed, removed)) = repair_file_preferences(&bytes, &mut debug_mode) else {
@@ -148,7 +183,7 @@ impl ConfigStore {
             let backup = self.path.canonicalize()?
                 .with_added_extension(format!("before-repair-{}.bak", new_id()));
             crate::configuration_backups::publish(&backup, &bytes)?;
-            replace_document(&self.path, &fixed)?;
+            self.replace(&fixed, &mut revision)?;
             let diagnostic = format!(
                 "Removed {removed} unsupported file association entries. Original configuration: {}\n{}",
                 backup.display(), original_error.root_cause()
@@ -192,8 +227,59 @@ impl ConfigStore {
     /// over the destination. A failed write never truncates the old config.
     pub fn save(&self, config: &AppConfig) -> Result<()> {
         let bytes = encoded(config)?;
+        let mut revision = self.revision.lock().unwrap();
         let _lock = self.write_lock()?;
-        replace_document(&self.path, &bytes)
+        let disk = Revision::of(self.read_document()?.as_deref());
+        ensure!(
+            disk == *revision,
+            "Configuration changed on disk. Reload it before saving."
+        );
+        self.replace(&bytes, &mut revision)
+    }
+
+    // A reviewed restore may replace malformed bytes that ordinary load rejects.
+    // Check the exact reviewed preimage and publish its backup under the writer lock.
+    pub(crate) fn restore<T>(
+        &self,
+        config: &AppConfig,
+        reviewed: Option<&[u8]>,
+        review: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let bytes = encoded(config)?;
+        let mut revision = self.revision.lock().unwrap();
+        let _lock = self.write_lock()?;
+        // A second application can change trust *before* the preview. The
+        // preview's byte check only covers changes made after that point.
+        let allowed = match (&*revision, reviewed) {
+            (Revision::Unreadable, Some(raw)) => {
+                config.trusted_hosts.is_empty() && decoded(raw).is_err()
+            }
+            (Revision::Loaded(_), Some(raw)) => {
+                Revision::of(reviewed) == *revision
+                    && decoded(raw)?.trusted_hosts == config.trusted_hosts
+            }
+            (Revision::Missing, None) => config.trusted_hosts.is_empty(),
+            _ => false,
+        };
+        ensure!(
+            allowed,
+            "Configuration or host trust changed. Reload before restoring."
+        );
+        let previous = review()?;
+        self.replace(&bytes, &mut revision)?;
+        Ok(previous)
+    }
+
+    fn replace(&self, bytes: &[u8], revision: &mut Revision) -> Result<()> {
+        replace_document(&self.path, bytes)?;
+        *revision = Revision::Loaded(
+            Sha256::new()
+                .chain_update(bytes)
+                .chain_update(b"\n")
+                .finalize()
+                .into(),
+        );
+        Ok(())
     }
 
     /// Check the same schema and serialized limit used by save, without I/O.
@@ -258,7 +344,7 @@ pub(crate) fn replace_document(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub(crate) fn decoded(bytes: &[u8]) -> Result<AppConfig> {
     ensure!(bytes.len() as u64 <= MAX_CONFIG_BYTES, "配置文件过大");
-    let document: Document =
+    let document: Document<AppConfig> =
         serde_json::from_slice(bytes).context("配置文件格式错误，原文件已保留")?;
     ensure!(
         document.version == SCHEMA_VERSION,
@@ -273,7 +359,7 @@ pub(crate) fn encoded(config: &AppConfig) -> Result<Vec<u8>> {
     config.validate()?;
     let document = Document {
         version: SCHEMA_VERSION,
-        config: config.clone(),
+        config,
     };
     let bytes = serde_json::to_vec_pretty(&document)?;
     ensure!((bytes.len() as u64) < MAX_CONFIG_BYTES, "配置文件过大");
@@ -758,6 +844,25 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn independent_writers_reject_stale_replacements_and_deletions() {
+        let dir = TestDir::new();
+        let a = dir.store();
+        let b = dir.store();
+        let mut current = a.load().unwrap();
+        let stale = b.load().unwrap();
+        current.settings.debug_mode = !current.settings.debug_mode;
+        a.save(&current).unwrap();
+        assert!(b.save(&stale).is_err());
+        assert_eq!(b.load().unwrap(), current);
+        b.save(&stale).unwrap();
+        assert!(a.save(&current).is_err());
+        assert_eq!(a.load().unwrap(), stale);
+        fs::remove_file(a.path()).unwrap();
+        assert!(a.save(&current).is_err());
+        assert!(!a.path().exists());
+    }
+
     #[test]
     fn foreign_local_profiles_round_trip_without_becoming_ssh_targets() {
         let ssh = server();

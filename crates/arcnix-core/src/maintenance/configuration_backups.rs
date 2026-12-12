@@ -221,7 +221,11 @@ pub fn prepare_restore(source: &Loaded, current: &AppConfig, path: &Path) -> Res
     })
 }
 impl RestorePlan {
-    pub fn apply(&self, current: &AppConfig) -> Result<Restored> {
+    pub fn apply(&self, current: &AppConfig, store: &ConfigStore) -> Result<Restored> {
+        ensure!(
+            std::path::absolute(store.path())? == self.current.path,
+            "Restore target changed"
+        );
         ensure!(
             hash(&store::encoded(current)?) == self.current_digest,
             "Saved settings changed; review the restore again"
@@ -231,23 +235,25 @@ impl RestorePlan {
             "Configuration backup changed; read and review it again"
         );
         config_bytes(&self.candidate)?;
-        self.current.check()?;
-        let previous = if let Some(bytes) = &self.current.bytes {
-            let parent = fs::canonicalize(
-                self.current
-                    .path
-                    .parent()
-                    .context("Current configuration folder is missing")?,
-            )?;
-            let path = parent.join(format!("arcnix-config-before-restore-{}.json", new_id()));
-            publish(&path, bytes)?;
-            Some(path)
-        } else {
-            None
-        };
-        // This detects edits up to the final check; it is not a cross-editor CAS.
-        self.current.check()?;
-        ConfigStore::at(self.current.path.clone()).save(&self.candidate)?;
+        let previous = store.restore(&self.candidate, self.current.bytes.as_deref(), || {
+            self.current.check()?;
+            let previous = if let Some(bytes) = &self.current.bytes {
+                let parent = fs::canonicalize(
+                    self.current
+                        .path
+                        .parent()
+                        .context("Current configuration folder is missing")?,
+                )?;
+                let path = parent.join(format!("arcnix-config-before-restore-{}.json", new_id()));
+                publish(&path, bytes)?;
+                Some(path)
+            } else {
+                None
+            };
+            // This detects edits up to the final check; it is not a cross-editor CAS.
+            self.current.check()?;
+            Ok(previous)
+        })?;
         Ok(Restored {
             config: (*self.candidate).clone(),
             previous,
@@ -405,23 +411,87 @@ mod tests {
         assert!(plan.candidate.trusted_hosts.is_empty());
         let mut changed = current.clone();
         changed.settings.show_hidden_files = !changed.settings.show_hidden_files;
-        assert!(plan.apply(&changed).is_err());
+        assert!(plan.apply(&changed, &store).is_err());
         assert_eq!(fs::read(store.path()).unwrap(), original);
         fs::write(&source.path, b"changed file").unwrap();
-        assert!(plan.apply(&current).is_err());
+        assert!(plan.apply(&current, &store).is_err());
         assert_eq!(fs::read(store.path()).unwrap(), original);
         fs::remove_file(&source.path).unwrap();
         backup.write().unwrap();
         fs::write(store.path(), b"external edit").unwrap();
-        assert!(plan.apply(&current).is_err());
+        assert!(plan.apply(&current, &store).is_err());
         assert_eq!(fs::read(store.path()).unwrap(), b"external edit");
         fs::write(store.path(), &original).unwrap();
-        let result = plan.apply(&current).unwrap();
+        let result = plan.apply(&current, &store).unwrap();
         assert_eq!(fs::read(result.previous.unwrap()).unwrap(), original);
         let expected = (*plan.candidate).clone();
+        store.save(&expected).unwrap();
         assert_eq!(store.load().unwrap(), expected);
         assert_eq!(result.config, expected);
     }
+    #[test]
+    fn restore_rejects_trust_revoked_by_a_second_instance_before_preview() {
+        let root = Root::new();
+        let current = sample(&root);
+        let backup = prepare_export(&current, &root.0, "backup.json").unwrap();
+        backup.write().unwrap();
+        let source = read(&backup.destination).unwrap();
+        let first = ConfigStore::at(root.path("config.json"));
+        first.save(&current).unwrap();
+        let second = ConfigStore::at(root.path("config.json"));
+        let mut revoked = second.load().unwrap();
+        revoked.trusted_hosts.clear();
+        second.save(&revoked).unwrap();
+        let disk = fs::read(first.path()).unwrap();
+
+        let plan = prepare_restore(&source, &current, first.path()).unwrap();
+        assert!(plan.apply(&current, &first).is_err());
+        assert_eq!(fs::read(first.path()).unwrap(), disk);
+        // A worker handle refreshing the shared revision cannot authorize
+        // the stale candidate's trust list either.
+        let refreshed = first.clone().load().unwrap();
+        assert!(plan.apply(&current, &first).is_err());
+        let fresh = prepare_restore(&source, &refreshed, first.path()).unwrap();
+        let restored = fresh.apply(&refreshed, &first).unwrap();
+        assert!(restored.config.trusted_hosts.is_empty());
+        assert!(second.load().unwrap().trusted_hosts.is_empty());
+    }
+
+    #[test]
+    fn restore_rejects_a_changed_revision_even_when_trust_is_identical() {
+        let root = Root::new();
+        let current = sample(&root);
+        let backup = prepare_export(&current, &root.0, "backup.json").unwrap();
+        backup.write().unwrap();
+        let source = read(&backup.destination).unwrap();
+        let first = ConfigStore::at(root.path("config.json"));
+        first.save(&current).unwrap();
+        let second = ConfigStore::at(root.path("config.json"));
+        let mut changed = second.load().unwrap();
+        changed.settings.debug_mode = !changed.settings.debug_mode;
+        second.save(&changed).unwrap();
+        let plan = prepare_restore(&source, &current, first.path()).unwrap();
+        assert!(plan.apply(&current, &first).is_err());
+        assert_eq!(second.load().unwrap(), changed);
+    }
+
+    #[test]
+    fn recovery_cannot_replace_a_file_repaired_before_preview() {
+        let root = Root::new();
+        let repaired = sample(&root);
+        let backup = prepare_export(&repaired, &root.0, "backup.json").unwrap();
+        backup.write().unwrap();
+        let source = read(&backup.destination).unwrap();
+        let store = ConfigStore::at(root.path("config.json"));
+        fs::write(store.path(), b"broken").unwrap();
+        let startup = store.load_for_startup();
+        assert!(!startup.writable);
+        fs::copy(&source.path, store.path()).unwrap();
+        let plan = prepare_restore(&source, &startup.config, store.path()).unwrap();
+        assert!(plan.apply(&startup.config, &store).is_err());
+        assert_eq!(store.load().unwrap(), repaired);
+    }
+
     #[test]
     fn malformed_active_files_can_be_recovered_with_an_exact_preimage_and_missing_files_need_no_preimage()
      {
@@ -434,7 +504,7 @@ mod tests {
         fs::write(store.path(), b"{ broken original \x00").unwrap();
         assert!(store.load().is_err());
         let plan = prepare_restore(&source, &AppConfig::default(), store.path()).unwrap();
-        let restored = plan.apply(&AppConfig::default()).unwrap();
+        let restored = plan.apply(&AppConfig::default(), &store).unwrap();
         assert_eq!(
             fs::read(restored.previous.unwrap()).unwrap(),
             b"{ broken original \x00"
@@ -445,14 +515,14 @@ mod tests {
         assert!(store.load().is_err());
         let recovered = prepare_restore(&source, &AppConfig::default(), store.path())
             .unwrap()
-            .apply(&AppConfig::default())
+            .apply(&AppConfig::default(), &store)
             .unwrap();
         assert_eq!(fs::read(recovered.previous.unwrap()).unwrap(), oversized);
         assert!(store.load().is_ok());
         let missing = ConfigStore::at(root.path("new-folder/config.json"));
         let restored = prepare_restore(&source, &AppConfig::default(), missing.path())
             .unwrap()
-            .apply(&AppConfig::default())
+            .apply(&AppConfig::default(), &missing)
             .unwrap();
         assert!(restored.previous.is_none());
         assert_eq!(missing.load().unwrap(), restored.config);
@@ -516,7 +586,7 @@ mod tests {
             .share_mode(3)
             .open(store.path())
             .unwrap();
-        assert!(plan.apply(&current).is_err());
+        assert!(plan.apply(&current, &store).is_err());
         assert_eq!(fs::read(store.path()).unwrap(), old);
         drop(guard);
         let previous = fs::read_dir(&root.0)

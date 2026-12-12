@@ -187,7 +187,7 @@ impl Ui {
                 .restore
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("Review configuration replacement first"))?
-                .apply(&s.config)
+                .apply(&s.config, &self.store)
         });
         match result {
             Ok(restored) => {
