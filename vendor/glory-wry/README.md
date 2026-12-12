@@ -140,6 +140,11 @@ code, not IPC commands.
 
 ## Verification
 
+Arcnix includes the headless library tests in `cargo test --workspace --locked`.
+Use `cargo test --locked -p glory-wry --lib` to run them separately.
+The native test binaries require the `window-tests` feature and their respective
+environment variables. The commands below enable that feature via `--all-features`.
+
 ```sh
 cargo test --locked -p glory-wry --all-features
 cargo clippy --locked -p glory-wry --all-features --all-targets -- -D warnings
