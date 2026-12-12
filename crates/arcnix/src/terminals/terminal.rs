@@ -853,74 +853,67 @@ pub(crate) fn disconnected(s: &mut SessionMut<'_>) {
         *s.dialog = None;
     }
 }
-pub(crate) fn update(ui: &Ui, event: TerminalEvent) {
-    let mut notice = None;
-    let forgot_shell = ui.state.revise(|s| {
-        let id = match &event {
-            TerminalEvent::Started { id, .. }
-            | TerminalEvent::Output { id, .. }
-            | TerminalEvent::Exited { id, .. }
-            | TerminalEvent::Failed { id, .. }
-            | TerminalEvent::Notice { id, .. } => *id,
-        };
-        let Some(session) = s.terminal.session_mut(id) else {
-            s.code.terminals.receive(id, event);
-            return false;
-        };
-        match event {
-            TerminalEvent::Started { input, .. } if session.status == Status::Starting => {
-                session.input_port = Some(input);
-                session.status = Status::Running;
-                if !session.paste.is_empty() {
-                    session.paste_revision += 1;
-                }
+/// Apply packets in place. Only a shell fallback can require a notification
+/// or a follow-up write of the saved desktop layout.
+pub(crate) fn update(s: &mut SessionMut<'_>, event: TerminalEvent) -> Option<(String, bool)> {
+    let id = match &event {
+        TerminalEvent::Started { id, .. }
+        | TerminalEvent::Output { id, .. }
+        | TerminalEvent::Exited { id, .. }
+        | TerminalEvent::Failed { id, .. }
+        | TerminalEvent::Notice { id, .. } => *id,
+    };
+    let Some(session) = s.terminal.session_mut(id) else {
+        s.code.terminals.receive(id, event);
+        return None;
+    };
+    match event {
+        TerminalEvent::Started { input, .. } if session.status == Status::Starting => {
+            session.input_port = Some(input);
+            session.status = Status::Running;
+            if !session.paste.is_empty() {
+                session.paste_revision += 1;
             }
-            TerminalEvent::Output { bytes, .. } => {
-                session.sequence += 1;
-                session.packets.push_back(Packet {
-                    id: session.sequence,
-                    data: STANDARD.encode(&bytes),
-                    bytes: bytes.len(),
-                });
-            }
-            TerminalEvent::Exited { code, .. } => {
-                session.input_port = None;
-                session.status = Status::Exited;
-                session.exit_code = code;
-            }
-            TerminalEvent::Failed { message, .. } => {
-                session.input_port = None;
-                session.status = Status::Failed;
-                session.error = message;
-            }
-            TerminalEvent::Notice {
-                message, forget, ..
-            } => {
-                // Shown in the notice bar, not as terminal text: the shell's
-                // first screen (ConPTY clears it on Windows) would erase it.
-                notice = Some(format!(
-                    "{} {}",
-                    i18n::translate(&message),
-                    i18n::translate("Started the default shell instead.")
-                ));
-                // A shell whose file is gone is forgotten, so new tabs and the
-                // next restore start the default shell without this notice.
-                if forget {
-                    session.shell = None;
-                }
-                session.fell_back = true;
-                return forget;
-            }
-            _ => {}
         }
-        false
-    });
-    if let Some(notice) = notice {
-        ui.error(notice);
+        TerminalEvent::Output { bytes, .. } => {
+            session.sequence += 1;
+            session.packets.push_back(Packet {
+                id: session.sequence,
+                data: STANDARD.encode(&bytes),
+                bytes: bytes.len(),
+            });
+        }
+        TerminalEvent::Exited { code, .. } => {
+            session.input_port = None;
+            session.status = Status::Exited;
+            session.exit_code = code;
+        }
+        TerminalEvent::Failed { message, .. } => {
+            session.input_port = None;
+            session.status = Status::Failed;
+            session.error = message;
+        }
+        TerminalEvent::Notice {
+            message, forget, ..
+        } => {
+            // Shown in the notice bar, not as terminal text: the shell's
+            // first screen (ConPTY clears it on Windows) would erase it.
+            let notice = format!(
+                "{} {}",
+                i18n::translate(&message),
+                i18n::translate("Started the default shell instead.")
+            );
+            // A shell whose file is gone is forgotten, so new tabs and the
+            // next restore start the default shell without this notice.
+            if forget {
+                session.shell = None;
+            }
+            session.fell_back = true;
+            return Some((s.notify(notice), forget));
+        }
+        _ => {}
     }
-    if forgot_shell {
-        ui.remember_desktop_layout();
-    }
+    None
 }
 
 fn consume(ui: &Ui, id: u64, packet: u64) {
@@ -1462,4 +1455,81 @@ fn page(ui: Ui, window: u32) -> impl Widget {
                 terminal_assistant::bar_widget(assistant.clone())
             }),
         ))
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_packets_and_fallback_notices_belong_to_the_worker_session() {
+        let key = Some("A".to_owned());
+        let mut state = State::new(AppConfig::default(), String::new(), "foreground".into());
+        state.selected = Some("B".into());
+        state.worker = Some((2, worker::request_channel().0));
+        state.terminal.id = 7;
+        state.terminal.status = Status::Running;
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.worker = Some((1, worker::request_channel().0));
+        parked.epoch = 1;
+        parked.secret = "private-shell".into();
+        parked.terminal.id = 7;
+        parked.terminal.status = Status::Running;
+        parked.terminal.shell = Some("missing".into());
+        state.parked.insert(key.clone(), parked);
+        let mut replay = |epoch, event| {
+            let response = worker::Response {
+                epoch,
+                serial: 3,
+                update: Update::Terminal(event),
+            };
+            let (target, _) = state.route_reply(&key, 1, &response);
+            let Update::Terminal(event) = response.update else {
+                unreachable!()
+            };
+            update(&mut state.reply_session(&target, &key)?, event)
+        };
+        replay(
+            0,
+            TerminalEvent::Output {
+                id: 7,
+                bytes: vec![0],
+            },
+        );
+        replay(
+            1,
+            TerminalEvent::Output {
+                id: 7,
+                bytes: b"bytes".to_vec(),
+            },
+        );
+        let (log, forget) = replay(
+            1,
+            TerminalEvent::Notice {
+                id: 7,
+                message: "missing private-shell".into(),
+                forget: true,
+            },
+        )
+        .unwrap();
+        assert!(forget && !log.contains("private-shell"));
+        replay(
+            1,
+            TerminalEvent::Exited {
+                id: 7,
+                code: Some(1),
+            },
+        );
+        let parked = &state.parked[&key];
+        assert_eq!(parked.terminal.packets.len(), 1);
+        assert_eq!(parked.terminal.packets[0].data, STANDARD.encode(b"bytes"));
+        assert_eq!(parked.terminal.exit_code, Some(1));
+        assert!(parked.terminal.shell.is_none() && parked.terminal.fell_back);
+        assert!(parked.notice.contains("private-shell"));
+        assert_eq!(state.notice, "foreground");
+        assert_eq!(state.selected.as_deref(), Some("B"));
+        assert!(state.terminal.packets.is_empty());
+        assert!(state.terminal.status == Status::Running);
+    }
 }

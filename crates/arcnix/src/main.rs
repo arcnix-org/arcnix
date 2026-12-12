@@ -1249,6 +1249,36 @@ impl Ui {
                 .state
                 .revise(|s| transfer_details::file_progress(s, &id, progress)),
             (_, Update::Disconnected) => self.log("连接已断开"),
+            (target, Update::Terminal(event)) => {
+                if let Some((log, forget_shell)) = self
+                    .state
+                    .revise(|s| terminal::update(&mut s.reply_session(&target, server)?, event))
+                {
+                    self.record_log(log);
+                    if forget_shell {
+                        // The desktop preferences journal still needs the owning
+                        // workspace. Ordinary PTY traffic never enters this path.
+                        if target == Target::Parked {
+                            self.with_parked(server, || self.remember_desktop_layout());
+                        } else {
+                            self.remember_desktop_layout();
+                        }
+                    }
+                }
+            }
+            (
+                target,
+                reply @ (Update::Local(..) | Update::Remote(_) | Update::BrowseError { .. }),
+            ) => {
+                let logs = self.state.revise(|s| {
+                    s.directory_reply(&target, server, serial, reply, |config| {
+                        self.persist_config(config)
+                    })
+                });
+                for log in logs {
+                    self.record_log(log);
+                }
+            }
             (target, Update::ConnectionLost(message)) => {
                 let logs = self
                     .state
@@ -1297,7 +1327,7 @@ impl Ui {
             Update::Alive | Update::Progress(..) => unreachable!("handled by route_reply"),
             Update::ServerApps(result)=>server_apps_ui::event(events,response.serial,*result),
             Update::Operations(event)=>operations::event(events,response.serial,event),
-            Update::Terminal(event)=>terminal::update(events,event),
+            Update::Terminal(_) => unreachable!("terminal events handled during routing"),
             Update::Fingerprint(fingerprint)=>{
                 let known=state.with(|s|s.config.servers.iter().find(|p|Some(&p.id)==s.selected.as_ref()).and_then(|p|s.config.trusted_fingerprint(&p.host,p.port)).map(str::to_owned));
                 if let Some(saved)=known.clone().filter(|f|f!=&fingerprint){
@@ -1314,33 +1344,7 @@ impl Ui {
                 if state.with(|s| server_desktop::launcher_running(s, WorkspacePage::Browser)) { events.open_web_browser(); }
                 events.log("SSH 认证成功");events.server_apps_connected();events.auto_start_port_forwards();if sftp{events.send(Action::ResumeOffice(events.store.as_ref().clone()));events.refresh(true);events.files_enter();}else{events.log("服务器未启用 SFTP；SSH 系统软件管理仍可使用。");}events.terminal_enter();events.pgadmin_enter();events.observability_enter();if state.with(|s|s.workspace_page==WorkspacePage::AppCenter){events.software_detect();}}
             Update::ConnectionLost(_) | Update::Disconnected | Update::TransferPlan(..) | Update::TransferFile(..) => unreachable!("shared updates handled during routing"),
-            Update::Local(path, entries) => {
-                if !accepts_listing(state.with(|s| s.local_request), response.serial) {
-                    return;
-                }
-                state.revise(|s| {
-                    s.local_path = local_display(&path);
-                    s.local_ready = true;
-                    s.local = entries;
-                    file_browser::listed(s, false);
-                });
-                events.remember_directory(Some(path), None);
-            }
-            Update::Remote(listing) => {
-                if !accepts_listing(state.with(|s| s.remote_request), response.serial) {
-                    return;
-                }
-                if let Some(notice) = file_browser::skipped_notice(&listing) { events.error(notice); }
-                let arcnix_core::connection::remote::DirectoryListing { path, entries, .. } = listing;
-                state.revise(|s| {
-                    file_browser::remote_listed(s, &path);
-                    s.remote_path = path.clone();
-                    s.remote_ready = true;
-                    s.remote = entries;
-                    file_browser::listed(s, true);
-                });
-                events.remember_directory(None, Some(path));
-            },
+            Update::Local(..) | Update::Remote(_) | Update::BrowseError{..} => unreachable!("directory replies handled during routing"),
             Update::Children{remote,parent,result} => {
                 let entries = |listing| {
                     if let Some(notice) = file_browser::skipped_notice(&listing) { events.error(notice); }
@@ -1357,7 +1361,6 @@ impl Ui {
                     file_browser::accept_children(events,remote,parent,response.serial,result);
                 }
             },
-            Update::BrowseError{remote,message}=>{let latest=state.with(|s|if remote{s.remote_request}else{s.local_request});if accepts_listing(latest,response.serial){if remote{state.revise(file_browser::remote_browse_failed);}events.error(format!("读取目录失败：{message}"));}},
             #[cfg(any(windows, target_os = "linux"))]
             Update::BrowserProxy(result)=>web_browser::proxy_event(events,response.serial,result),
             #[cfg(any(windows, target_os = "linux"))]
@@ -1772,7 +1775,7 @@ impl Ui {
             if remote {
                 s.remote_request = result.unwrap_or(0);
                 if result.is_err() {
-                    file_browser::remote_browse_failed(s);
+                    file_browser::remote_browse_failed(&mut s.session_mut());
                 }
             } else {
                 s.local_request = result.unwrap_or(0);
