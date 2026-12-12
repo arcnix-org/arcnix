@@ -1077,7 +1077,7 @@ fn server_dialog(ui: Ui) -> impl Widget {
                             s.search.clear();
                             s.connected_servers_only = false;
                             if !labels_only {
-                                s.jobs.retain(|j| {
+                                s.retain_transfers(|j| {
                                     j.server_id != profile.id
                                         || j.status == TransferStatus::Completed
                                 });
@@ -1914,7 +1914,7 @@ fn delete_dialog(ui: Ui, kind: DeleteKind) -> impl Widget {
                                     s.group = None;
                                 }
                             }
-                            s.jobs.retain(|j| !removed.contains(&j.server_id));
+                            s.retain_transfers(|j| !removed.contains(&j.server_id));
                             s.dialog = None;
                             s.notice.clear();
                         });

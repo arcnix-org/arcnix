@@ -18,8 +18,7 @@ pub(crate) fn policy(
     job_id: &str,
     direction: TransferDirection,
 ) -> Option<ConflictAction> {
-    s.batch_ids
-        .get(job_id)
+    s.batch(job_id)
         .and_then(|batch| s.queue_rules.get(&(batch.clone(), direction)))
         .copied()
         .or_else(|| s.session_rules.get(&direction).copied())

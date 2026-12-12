@@ -515,7 +515,7 @@ pub(crate) fn server_name(s: &State, id: &str) -> String {
 
 /// A queue row's title: the item's name, and for a relay "source → destination".
 fn job_name(s: &State, job: &TransferJob) -> String {
-    match &job.relay {
+    let name = match &job.relay {
         Some(relay) => format!(
             "⇄ {}  {} → {}{}",
             relay.path.rsplit('/').next().unwrap_or(&relay.path),
@@ -539,6 +539,14 @@ fn job_name(s: &State, job: &TransferJob) -> String {
                 .unwrap_or_default()
                 .to_string_lossy()
         ),
+    };
+    match s
+        .transfer_details
+        .get(&job.id)
+        .map(|details| details.retries)
+    {
+        Some(retries) if retries > 0 => format!("{name} · ↻ {retries}"),
+        _ => name,
     }
 }
 
@@ -588,19 +596,7 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                         .on_press(move || retry.retry(|_| true)),
                     icon_action("清除已结束的传输", Icon::Clear).on_press(move || {
                         clear.state.revise(|s| {
-                            s.jobs.retain(|j| {
-                                matches!(j.status, TransferStatus::Running | TransferStatus::Queued)
-                            });
-                            s.desktop_uploads
-                                .retain(|id| s.jobs.iter().any(|job| &job.id == id));
-                            s.direct_copies
-                                .retain(|id, _| s.jobs.iter().any(|job| &job.id == id));
-                            s.direct_relayed
-                                .retain(|id| s.jobs.iter().any(|job| &job.id == id));
-                            s.transfer_meters
-                                .retain(|id, _| s.jobs.iter().any(|j| &j.id == id));
-                            s.transfer_details
-                                .retain(|id, _| s.jobs.iter().any(|j| &j.id == id));
+                            s.retain_transfers(active_job);
                         })
                     }),
                 ))
@@ -666,7 +662,9 @@ fn queue(ui: Ui, direction: Option<TransferDirection>) -> impl Widget {
                                                     transfer_progress::bytes(j.total_bytes)
                                                 ),
                                                 TransferStatus::Completed => {
-                                                    match s.transfer_summaries.get(&j.id) {
+                                                    match s.transfer_details.get(&j.id).and_then(
+                                                        |details| details.summary.as_ref(),
+                                                    ) {
                                                         Some(report)
                                                             if report.transferred_files == 0
                                                                 && report.skipped_files > 0 =>
@@ -872,11 +870,10 @@ fn direction_progress(s: &State, direction: TransferDirection) -> TransferIndica
     let active_jobs = jobs.clone().filter(|job| active_job(job));
     let active = active_jobs.clone().count();
     if active == 0 {
-        let latest_batch = s.batch_ids.get(&latest.id);
+        let latest_batch = s.batch(&latest.id);
         let mut phase = TransferPhase::Completed;
         for job in jobs.filter(|job| {
-            job.id == latest.id
-                || (latest_batch.is_some() && s.batch_ids.get(&job.id) == latest_batch)
+            job.id == latest.id || (latest_batch.is_some() && s.batch(&job.id) == latest_batch)
         }) {
             match job.status {
                 TransferStatus::Failed(_) => {
@@ -892,9 +889,7 @@ fn direction_progress(s: &State, direction: TransferDirection) -> TransferIndica
             ..Default::default()
         };
     }
-    let batches: HashSet<_> = active_jobs
-        .filter_map(|job| s.batch_ids.get(&job.id))
-        .collect();
+    let batches: HashSet<_> = active_jobs.filter_map(|job| s.batch(&job.id)).collect();
     let mut total = 0u128;
     let mut done = 0u128;
     let mut unknown = false;
@@ -916,8 +911,7 @@ fn direction_progress(s: &State, direction: TransferDirection) -> TransferIndica
             }
             done += u128::from(job.transferred_bytes.min(job.total_bytes));
         } else if job.status == TransferStatus::Completed
-            && s.batch_ids
-                .get(&job.id)
+            && s.batch(&job.id)
                 .is_some_and(|batch| batches.contains(batch))
         {
             done += u128::from(job.total_bytes);
@@ -1081,18 +1075,11 @@ fn transfer_header(ui: Ui, direction: TransferDirection) -> impl Widget {
             }))
             .on_press(move || {
                 state.revise(|s| {
-                    s.jobs.retain(|j| {
-                        if j.direction != direction
-                            || Some(&j.server_id) != s.selected.as_ref()
+                    let server = s.selected.clone();
+                    s.retain_transfers(|j| {
+                        j.direction != direction
+                            || Some(&j.server_id) != server.as_ref()
                             || j.status != TransferStatus::Completed
-                        {
-                            return true;
-                        }
-                        s.transfer_meters.remove(&j.id);
-                        s.transfer_details.remove(&j.id);
-                        s.transfer_summaries.remove(&j.id);
-                        s.batch_ids.remove(&j.id);
-                        false
                     });
                 })
             }),
