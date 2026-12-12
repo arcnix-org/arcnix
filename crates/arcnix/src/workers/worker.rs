@@ -340,7 +340,7 @@ pub enum Update {
         result: Result<Vec<FileEntry>, String>,
     },
     Progress(String, u64, u64, u64),
-    TransferPlan(String, arcnix_core::transfer::TransferPlan),
+    TransferPlan(String, Arc<arcnix_core::transfer::TransferPlan>),
     TransferFile(String, arcnix_core::transfer::FileProgress),
     Finished(String, Result<(), String>),
     Renamed {
