@@ -194,13 +194,13 @@ pub(crate) fn live_tab_title(s: &State) -> String {
     )
 }
 
-pub(crate) fn capture_tab(s: &State) -> TabSnapshot {
+pub(crate) fn capture_tab(s: &SessionMut<'_>) -> TabSnapshot {
     let mut pane = s.file_browser.remote.clone();
     pane.pending.clear();
     pane.editing = false;
     TabSnapshot {
         path: s.remote_path.clone(),
-        ready: s.remote_ready,
+        ready: *s.remote_ready,
         entries: s.remote.clone(),
         selection: s.remote_selection.clone(),
         pane,
@@ -211,9 +211,9 @@ pub(crate) fn capture_tab(s: &State) -> TabSnapshot {
     }
 }
 
-pub(crate) fn restore_tab(s: &mut State, tab: &TabSnapshot) {
+pub(crate) fn restore_tab(s: &mut SessionMut<'_>, tab: &TabSnapshot) {
     s.remote_path.clone_from(&tab.path);
-    s.remote_ready = tab.ready;
+    *s.remote_ready = tab.ready;
     s.remote.clone_from(&tab.entries);
     s.remote_selection.clone_from(&tab.selection);
     s.file_browser.remote.clone_from(&tab.pane);
@@ -222,7 +222,7 @@ pub(crate) fn restore_tab(s: &mut State, tab: &TabSnapshot) {
     s.server_apps.files_search.clone_from(&tab.search);
     s.server_apps.files_open_pending = None;
     s.workbench.files.location = tab.view;
-    s.remote_request = 0;
+    *s.remote_request = 0;
     s.file_browser.cancel_drag();
 }
 

@@ -542,15 +542,15 @@ pub(crate) fn select_app(s: &mut State, page: WorkspacePage) {
     }
     select_tab(s, Tab::Desktop);
     if let Some(id) = page.files_window_id() {
-        files_tabs::focus(s, id);
+        files_tabs::focus(&mut s.session_mut(), id);
     }
-    window_tabs::focus(s, page);
+    window_tabs::focus(&mut s.session_mut(), page);
     s.workbench.open_window(page);
     s.workspace_page = page;
     s.workbench.desktop_page = page;
 }
 
-fn front_window(s: &mut State) {
+fn front_window(s: &mut SessionMut<'_>) {
     let page = s.workbench.stack.last().copied().unwrap_or_default();
     if page == s.workbench.desktop_page {
         return;
@@ -560,13 +560,13 @@ fn front_window(s: &mut State) {
         if let Some(id) = page.files_window_id() {
             files_tabs::focus(s, id);
         }
-        observability::metrics_leave(s);
+        observability::interrupt_metrics(s.metrics);
         s.terminal.menu = None;
-        s.file_context = None;
-        s.file_menu = None;
+        *s.file_context = None;
+        *s.file_menu = None;
         s.file_browser.cancel_drag();
         window_tabs::focus(s, page);
-        s.workspace_page = page;
+        *s.workspace_page = page;
     }
 }
 
@@ -581,6 +581,10 @@ pub(crate) fn remove_window(s: &mut State, page: WorkspacePage) {
     if page == WorkspacePage::Settings {
         desktop_customization_ui::close_settings_search(s);
     }
+    remove_session_window(&mut s.session_mut(), page);
+}
+
+pub(crate) fn remove_session_window(s: &mut SessionMut<'_>, page: WorkspacePage) {
     s.workbench.settings_drawers.remove(&page);
     s.workbench.apps.retain(|&open| open != page);
     if let Some(app) = s.workbench.overview
@@ -610,7 +614,7 @@ impl Ui {
             } else {
                 workbench.stack = std::mem::take(&mut workbench.desktop_restore);
             }
-            front_window(s);
+            front_window(&mut s.session_mut());
             hiding
         });
         self.desktop_enter();
@@ -790,7 +794,7 @@ impl Ui {
         let changed = self.state.revise(|s| {
             let previous = s.workspace_page;
             s.workbench.stack.retain(|&open| open != page);
-            front_window(s);
+            front_window(&mut s.session_mut());
             s.workspace_page != previous
         });
         if changed {

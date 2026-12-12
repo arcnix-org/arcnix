@@ -1106,13 +1106,14 @@ impl Ui {
         self.log(message);
     }
     fn log(&self, message: impl AsRef<str>) {
-        let mut message = i18n::translate(message.as_ref());
-        let settings = self.state.with(|s| {
-            if !s.secret.is_empty() {
-                message = message.replace(s.secret.as_str(), "[redacted]");
-            }
-            s.config.settings.logging.clone()
-        });
+        let message = self
+            .state
+            .with(|s| prepare_log(message.as_ref(), &s.secret));
+        self.record_log(message);
+    }
+
+    fn record_log(&self, mut message: String) {
+        let settings = self.state.with(|s| s.config.settings.logging.clone());
         if settings.timestamps {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1250,6 +1251,14 @@ impl Ui {
                 .state
                 .revise(|s| transfer_details::file_progress(s, &id, progress)),
             (_, Update::Disconnected) => self.log("连接已断开"),
+            (target, Update::ConnectionLost(message)) => {
+                let logs = self
+                    .state
+                    .revise(|s| s.connection_lost(target, server, &message));
+                for log in logs {
+                    self.record_log(log);
+                }
+            }
             (Target::Parked, Update::LogCapabilities(result)) => self.state.revise(|s| {
                 if let Some(session) = s.parked.get_mut(server) {
                     // Re-entering Logs will read the selected source. No
@@ -1306,7 +1315,7 @@ impl Ui {
                 #[cfg(any(windows, target_os = "linux"))]
                 if state.with(|s| server_desktop::launcher_running(s, WorkspacePage::Browser)) { events.open_web_browser(); }
                 events.log("SSH 认证成功");events.server_apps_connected();events.auto_start_port_forwards();if sftp{events.send(Action::ResumeOffice(events.store.as_ref().clone()));events.refresh(true);events.files_enter();}else{events.log("服务器未启用 SFTP；SSH 系统软件管理仍可使用。");}events.terminal_enter();events.pgadmin_enter();events.observability_enter();if state.with(|s|s.workspace_page==WorkspacePage::AppCenter){events.software_detect();}}
-            Update::Disconnected | Update::TransferPlan(..) | Update::TransferFile(..) => unreachable!("shared updates handled during routing"),
+            Update::ConnectionLost(_) | Update::Disconnected | Update::TransferPlan(..) | Update::TransferFile(..) => unreachable!("shared updates handled during routing"),
             Update::Local(path, entries) => {
                 if !accepts_listing(state.with(|s| s.local_request), response.serial) {
                     return;
@@ -1357,51 +1366,6 @@ impl Ui {
             Update::BrowserDiagnosis(diagnosis)=>web_browser::diagnosis_event(events,response.serial,diagnosis),
             #[cfg(any(windows, target_os = "linux"))]
             Update::BrowserForwardingRepaired(result)=>web_browser::forwarding_repaired(events,response.serial,result),
-            Update::ConnectionLost(message)=>{
-                state.revise(|s| {
-                    s.images = Default::default();
-                    s.pdf = Default::default();
-                    s.office = Default::default();
-                    s.office_viewports.clear();
-                    desktop_file_picker::dismiss(s);
-                    file_elevation::reset(s);
-                    if matches!(s.dialog, Some(Dialog::DesktopTimeZone | Dialog::DesktopIcons | Dialog::DockShortcuts | Dialog::Launcher | Dialog::SystemPower(..) | Dialog::ConfirmOfficeSave(_) | Dialog::RedisNewKey | Dialog::RedisDeleteKey | Dialog::Fail2banChange | Dialog::ScheduleChange | Dialog::FirewallChange | Dialog::PortForwardRule | Dialog::PortForwardDelete | Dialog::CaddySite)) {
-                        s.dialog = None;
-                    }
-                });
-                events.player.close(events);
-                #[cfg(any(windows, target_os = "linux"))]
-                events.close_web_browser();
-                operations::connection_lost(events);
-                terminal::disconnected(events);
-                software::on_connection_lost(events, &message);
-                state.revise(|s| {
-                    s.metrics = Default::default();
-                    s.system_logs = Default::default();
-                    s.session_rules.clear();
-                    s.queue_rules.clear();
-                    s.connected = false;
-                    s.trash[1] = Default::default();
-                    s.file_browser.reset(true);
-                    s.code = Default::default();
-                    s.sync_scope = None;
-                    s.reset_connection_apps();
-                    s.workbench.fullscreen = false;
-                    s.connecting = false;
-                    s.remote_ready = false;
-                    s.remote.clear();
-                    s.remote_selection.clear();
-                    s.remote_request = 0;
-                    s.fingerprint = None;
-                    // Running transfers retain their sessions and pending conflict replies.
-                    for job in &mut s.jobs {
-                        if Some(&job.server_id) == s.selected.as_ref() && job.status == TransferStatus::Queued {
-                            job.status = TransferStatus::Cancelled;
-                        }
-                    }
-                });
-                events.log(format!("SSH 连接已断开：{message}"));
-            },
             Update::TransferConflict(id,info,reply)=>transfer_ui::show(events,id,info,reply),
             Update::TransferNotice(id,message)=>{state.revise(|s|{s.direct_relayed.insert(id);});events.log(format!("直接复制不可用，改为经由 Arcnix 中转：{message}"));},
             Update::TransferReport(id,summary)=>{events.log(format!("传输结果：写入 {} 个文件，跳过 {} 个文件",summary.transferred_files,summary.skipped_files));state.revise(|s|{s.transfer_details.entry(id).or_default().summary=Some(summary);});},
@@ -2029,6 +1993,15 @@ fn needs_no_credentials(profile: &ServerProfile) -> bool {
             .as_deref()
             .is_some_and(|key| key_protection(key) == KeyProtection::Unencrypted)
 }
+fn prepare_log(message: &str, secret: &str) -> String {
+    let message = i18n::translate(message);
+    if secret.is_empty() {
+        message
+    } else {
+        message.replace(secret, "[redacted]")
+    }
+}
+
 fn accepts_response(current: u64, received: u64) -> bool {
     current == received
 }

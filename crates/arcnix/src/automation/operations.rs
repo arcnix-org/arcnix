@@ -283,14 +283,12 @@ pub(crate) fn event(ui: &Ui, serial: u64, event: OpEvent) {
         }
     }
 }
-pub(crate) fn connection_lost(ui: &Ui) {
-    ui.state.revise(|s| {
-        s.operations = OperationsState::default();
-        if s.dialog == Some(Dialog::NativeServiceConfirm) {
-            s.dialog = None;
-            s.dialog_error.clear();
-        }
-    });
+pub(crate) fn connection_lost(s: &mut SessionMut<'_>) {
+    *s.operations = OperationsState::default();
+    if *s.dialog == Some(Dialog::NativeServiceConfirm) {
+        *s.dialog = None;
+        s.dialog_error.clear();
+    }
 }
 fn service_button(
     state: Cage<State>,
