@@ -7,8 +7,15 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 conflict() { printf '%s\n' "$*" >&2; exit 42; }
 check_path() {
     [ -e "$1" ] || [ -L "$1" ] || {
+        # Only an existing, unsearchable ancestor implies permission denial.
         parent=${1%/*}
-        [ -x "${parent:-/}" ] || exit 41
+        while [ -n "$parent" ] && [ ! -e "$parent" ]; do
+            case "$parent" in
+                /*) parent=${parent%/*} ;;
+                *) break ;;
+            esac
+        done
+        if [ -d "${parent:-/}" ] && [ ! -x "${parent:-/}" ]; then exit 41; fi
         exit 40
     }
 }

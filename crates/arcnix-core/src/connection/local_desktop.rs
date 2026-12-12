@@ -705,11 +705,12 @@ mod tests {
             let name = "test 'desk' λ.md";
             let path = join(directory, name);
             use crate::file_capabilities::FileErrorKind;
-            let missing = target
-                .metadata(&path)
-                .err()
-                .context("missing file resolved")?;
-            assert_eq!(FileErrorKind::classify(&missing), FileErrorKind::NotFound);
+            for missing in [&path, &join(directory, "absent/parent/missing.md")] {
+                for error in [target.metadata(missing).err(), target.read(missing).err()] {
+                    let error = error.context("missing file resolved")?;
+                    assert_eq!(FileErrorKind::classify(&error), FileErrorKind::NotFound);
+                }
+            }
             assert!(target.try_create(directory, name, false)?);
             assert!(!target.try_create(directory, name, false)?);
             assert_eq!(target.list(directory)?.1[0].name, name);
