@@ -1864,19 +1864,19 @@ TLS 端口	TLS port
 请先审核配置备份	Review the configuration backup first
 请先读取配置备份	Read a configuration backup first
 请先审核配置替换	Review configuration replacement first
-请先完成正在处理的操作，再恢复配置	Finish active operations before restoring configuration
+请先保存或关闭所有工作区中编辑过的文档，并完成正在处理的操作，再恢复配置。	Save or close edited documents and finish active operations in all workspaces before restoring configuration.
 已保存配置备份：{path}	Saved configuration backup: {path}
 已恢复配置，原文件保存在：{path}	Restored configuration. Previous file: {path}
 已恢复配置	Restored configuration
 替换已保存配置；保留本机 SSH 信任。	Replace saved configuration; keep this computer's SSH trust.
-恢复后将断开当前工作区连接。	Restoring disconnects the current workspace.
+恢复后将断开所有工作区连接。	Restoring disconnects all workspaces.
 忽略导入的信任条目：{}	Imported trust entries ignored: {}
 选择配置备份目录	Choose configuration backup folder
 选择配置备份	Select configuration backup
 预览最多显示 64 KiB；完整配置请查看备份文件。	Preview truncated at 64 KiB; inspect the backup file for the complete configuration.
 导出会固定审核时显示的配置。JSON 中的脚本和已存参数可能含敏感文字，请妥善保管。本地路径仅为引用，备份不复制密钥、文件或服务器数据；已有目标文件会保留。	The export freezes the configuration shown at review time. Keep private JSON files safe: saved scripts and arguments may contain sensitive text. Local paths are references; copying the backup does not copy keys, files or server data. Existing destination files are preserved.
 将服务器、分组、标签、脚本及已存参数、备份策略与确认记录、偏好和文件路径引用保存到私有的可读 JSON。密钥文件、会话密码、任务日志、配置草稿及服务器数据单独保管。已存文字和预设可能含敏感值，请勿随意分享。	Save servers, groups, labels, scripts and stored arguments, backup policies and confirmations, preferences and file-path references in a private readable JSON file. Key files, session passwords, task logs, configuration drafts and server data are stored separately. Saved text and presets can contain sensitive values; keep this backup private.
-恢复会替换已保存配置，并在文件保存成功后断开当前工作区。本机 SSH 信任保留，导入信任不会自动授权。最近任务历史仍单独保存，恢复的确认记录仍为历史观察；内存中的配置草稿保留。	Restoring replaces saved configuration and disconnects the current workspace after the file is saved. This computer's existing SSH trust stays in place; imported trust entries do not grant trust. Recent local task history stays separate and restored confirmations remain historical observations. Configuration drafts remain in memory.
+恢复会替换已保存配置，并在文件保存成功后断开所有工作区。本机 SSH 信任保留，导入信任不会自动授权。最近任务历史仍单独保存，恢复的确认记录仍为历史观察；内存中的配置草稿保留。	Restoring replaces saved configuration and disconnects all workspaces after the file is saved. This computer's existing SSH trust stays in place; imported trust entries do not grant trust. Recent local task history stays separate and restored confirmations remain historical observations. Configuration drafts remain in memory.
 先审核文件和数量；源文件或当前设置变化后须重新审核。替换前会在活动配置旁保留原文件，包括其损坏字节。请关闭其他配置编辑器；提交前检查不提供跨应用事务。	Review the file and counts first. Changed source files or current settings require a new review. The previous configuration file, including corrupt bytes, is preserved beside the active file before replacement. Close other configuration editors; the final checks do not provide a transaction across unrelated applications.
 读取配置文件失败	Cannot read configuration file
 请选择普通配置文件	Choose a regular configuration file

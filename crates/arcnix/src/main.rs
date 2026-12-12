@@ -483,6 +483,54 @@ impl State {
                 .count()
     }
 
+    // Restoring settings and restarting both discard the active and parked workspaces.
+    // A saved Office copy awaiting upload can be recovered from disk.
+    fn workspace_idle(&self) -> bool {
+        fn editing(
+            code: &code_workbench::Runtime,
+            office: &document_tabs::Documents<office_reader::Reader>,
+            tabs: &text_editor::Tabs,
+            remote: Option<&text_editor::Editor>,
+        ) -> bool {
+            code.dirty
+                || !code.pending.is_empty()
+                || office
+                    .files
+                    .values()
+                    .any(|doc| doc.dirty || doc.is_saving())
+                || text_editor::has_pending_work(tabs, remote)
+        }
+
+        !self.connecting
+            && !self.system_task_running
+            && self.file_pending.is_none()
+            && !editing(
+                &self.code,
+                &self.office,
+                &self.desktop_editor,
+                self.remote_editor.as_ref(),
+            )
+            && !self.parked.values().any(|p| {
+                p.connecting
+                    || p.system_task_running
+                    || p.file_pending.is_some()
+                    || editing(
+                        &p.code,
+                        &p.office,
+                        &p.desktop_editor,
+                        p.remote_editor.as_ref(),
+                    )
+            })
+            && !scripts_ui::busy(self)
+            && self.scripts.refreshing.is_empty()
+            && self.inflight_transfers.is_empty()
+            && self.cancels.is_empty()
+            && !self
+                .jobs
+                .iter()
+                .any(|j| matches!(j.status, TransferStatus::Queued | TransferStatus::Running))
+    }
+
     fn transfer_cancel(&self, id: &str) -> Option<&Arc<AtomicBool>> {
         self.cancels.get(id).or_else(|| {
             self.parked
