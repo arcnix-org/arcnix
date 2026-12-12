@@ -802,6 +802,22 @@ mod tests {
     }
 
     #[test]
+    fn refused_disconnect_does_not_cancel_a_pending_permissions_change() {
+        let mut session = ServerSession::new(String::new());
+        let mut properties = editor("755", true, true, "owner");
+        let cancel = Arc::new(AtomicBool::new(false));
+        properties.cancel = Some(cancel.clone());
+        properties.pending = Some(1);
+        session.properties = Some(properties);
+        session.system_task_running = true;
+        assert!(session.session_mut().begin_disconnect().is_err());
+        assert!(!cancel.load(Ordering::Relaxed));
+        session.system_task_running = false;
+        session.session_mut().begin_disconnect().unwrap();
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn ownership_only_changes_keep_modes_even_recursively() {
         let change = change(&editor("0755", false, true, "www-data")).unwrap();
         assert_eq!(change.modes, ModeChange::Keep);

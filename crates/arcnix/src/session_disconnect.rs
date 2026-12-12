@@ -27,12 +27,12 @@ pub(super) fn closes_dialog(dialog: &Option<Dialog>) -> bool {
 
 impl SessionMut<'_> {
     pub(super) fn begin_disconnect(&mut self) -> Result<(), &'static str> {
-        text_editor::cancel(self);
-        file_context::cancel_deletion(self.deletion.as_ref());
-        file_properties::cancel(self.properties.as_ref());
         if *self.system_task_running {
             return Err("系统软件任务正在执行，请等待完成后断开连接");
         }
+        text_editor::cancel(self);
+        file_context::cancel_deletion(self.deletion.as_ref());
+        file_properties::cancel(self.properties.as_ref());
         Ok(())
     }
 
