@@ -572,45 +572,37 @@ fn file_capabilities_seek_page_and_cancel_without_replacing_the_destination() ->
         (snapshot, stamp)
     );
     let first = pages.read_page(page, 0, Some(1), &|| Ok(()))?;
-    // Only the open descriptor can serve a renamed path. Closing a different
-    // pane or cursor must leave the active search intact.
-    let moved = format!("{path}.moved");
-    session.rename(&path, &moved)?;
+    // Check ownership directly. Some SFTP servers lock open files against rename.
+    assert_eq!(pages.open_reader_count(), 1);
     pages.close_reviewed_page(Some(2));
     pages.close_page_cursor(Some(2));
+    assert_eq!(pages.open_reader_count(), 1);
     let second = pages.read_page(page, first.next, Some(1), &|| Ok(()))?;
     assert_eq!(second.text, "\n下一行\n");
     assert_eq!(second.next, snapshot.size);
-    session.rename(&moved, &path)?;
+    assert_eq!(pages.open_reader_count(), 0);
     for close_workbench in [false, true] {
         let mut pages = editor.bind(&session);
         pages.read_page(page, 0, Some(1), &|| Ok(()))?;
-        session.rename(&path, &moved)?;
+        assert_eq!(pages.open_reader_count(), 1);
         if close_workbench {
             pages.close_editor();
         } else {
             pages.close_page_cursor(Some(1));
         }
+        assert_eq!(pages.open_reader_count(), 0);
         session.keepalive()?;
-        assert!(
-            pages
-                .read_page(page, first.next, Some(1), &|| Ok(()))
-                .is_err()
-        );
-        session.rename(&moved, &path)?;
+        let reopened = pages.read_page(page, first.next, Some(1), &|| Ok(()))?;
+        assert_eq!(reopened.text, second.text);
     }
-    editor
-        .bind(&session)
-        .read_page(page, 0, Some(1), &|| Ok(()))?;
-    session.rename(&path, &moved)?;
+    let mut pages = editor.bind(&session);
+    pages.read_page(page, 0, Some(1), &|| Ok(()))?;
+    assert_eq!(pages.open_reader_count(), 1);
     let reconnected = connect()?;
-    assert!(
-        editor
-            .bind(&reconnected)
-            .read_page(page, first.next, Some(1), &|| Ok(()))
-            .is_err()
-    );
-    session.rename(&moved, &path)?;
+    let mut pages = editor.bind(&reconnected);
+    assert_eq!(pages.open_reader_count(), 0);
+    let fresh = pages.read_page(page, first.next, Some(1), &|| Ok(()))?;
+    assert_eq!(fresh.text, second.text);
 
     assert!(
         editor

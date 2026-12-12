@@ -93,22 +93,22 @@ fn reviewed_capabilities_keep_read_write_and_page_authorization_scoped() -> Resu
     };
     pages.attach_reviewed_page(page, &review, "arcnix-test")?;
     pages.attach_reviewed_page(other, &review, "arcnix-test")?;
+    assert_eq!(pages.open_reader_count(), 2);
     pages.close_reviewed_page(page.reviewed_handle);
+    assert_eq!(pages.open_reader_count(), 1);
     assert!(pages.read_page(page, 0, None, &check).is_err());
     assert_eq!(pages.read_page(other, 0, None, &check)?.text, content);
     pages.close_editor();
+    assert_eq!(pages.open_reader_count(), 0);
     assert!(pages.read_page(other, 0, None, &check).is_err());
     session.keepalive()?;
     editor
         .bind(&session)
         .attach_reviewed_page(page, &review, "arcnix-test")?;
     let reconnected = connect()?;
-    assert!(
-        editor
-            .bind(&reconnected)
-            .read_page(page, 0, None, &check)
-            .is_err()
-    );
+    let mut pages = editor.bind(&reconnected);
+    assert_eq!(pages.open_reader_count(), 0);
+    assert!(pages.read_page(page, 0, None, &check).is_err());
 
     let directory = "/home/arcnix/review-fixture";
     let copy = session.prepare_managed_retry(FileAction::Copy(None), vec![path.into()])?;

@@ -118,6 +118,11 @@ impl RemoteEditor<'_> {
         self.remote
     }
 
+    /// Number of open search descriptors and authorized page channels.
+    pub fn open_reader_count(&self) -> usize {
+        self.editor.admin_pages.len() + usize::from(self.editor.search_reader.is_some())
+    }
+
     pub(crate) fn close_editor_readers(&mut self) {
         *self.editor = EditorSession::default();
     }
