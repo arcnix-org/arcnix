@@ -295,19 +295,61 @@ impl FileRequest {
     }
 }
 
+const MAX_IN_FLIGHT: usize = 128;
+
+impl Runtime {
+    fn admit(&mut self, id: u64, cleanup: bool) -> bool {
+        if cleanup || self.pending.len() + self.background.len() < MAX_IN_FLIGHT {
+            return true;
+        }
+        self.replies
+            .push(json!({"id":id,"error":"Too many pending editor requests"}));
+        false
+    }
+}
+
+/// Only accepted work may enter the reply maps. Close operations must
+/// remain available even when reads have filled the window.
+pub(crate) fn submit(ui: &Ui, id: u64, action: Action) -> Option<u64> {
+    let cleanup = matches!(
+        &action,
+        Action::CodeFile(FileRequest::ClosePage { .. } | FileRequest::CloseRange { .. })
+    );
+    if !ui.state.revise(|s| s.code.admit(id, cleanup)) {
+        return None;
+    }
+    match ui.submit_worker(action) {
+        Ok(serial) => Some(serial),
+        Err(_) => {
+            ui.state.revise(|s| {
+                s.code
+                    .replies
+                    .push(json!({"id":id,"error":"Worker stopped"}))
+            });
+            None
+        }
+    }
+}
+
 pub(crate) fn save(ui: &Ui, id: u64, write: Arc<Write>, sudo: Option<worker::TextAuthorization>) {
-    let serial = ui.send(Action::TextSave {
-        document: Document {
-            path: write.path.clone(),
-            version: write.version.clone(),
-            bom: write.bom,
-            crlf: write.crlf,
-            content: String::new(),
+    let Some(serial) = submit(
+        ui,
+        id,
+        Action::TextSave {
+            document: Document {
+                path: write.path.clone(),
+                version: write.version.clone(),
+                bom: write.bom,
+                crlf: write.crlf,
+                content: String::new(),
+            },
+            content: write.content.clone(),
+            cancel: write.cancel.clone(),
+            sudo,
         },
-        content: write.content.clone(),
-        cancel: write.cancel.clone(),
-        sudo,
-    });
+    ) else {
+        return;
+    };
     ui.state
         .revise(|s| s.code.pending.insert(serial, Pending::Save { id, write }));
 }
@@ -320,11 +362,17 @@ pub(crate) fn retry_save(ui: &Ui, serial: u64, authorization: worker::TextAuthor
 
 pub(crate) fn read(ui: &Ui, id: u64, path: String, sudo: Option<worker::TextAuthorization>) {
     let elevated = sudo.is_some();
-    let serial = ui.send(Action::TextRead {
-        path,
-        cancel: Arc::new(AtomicBool::new(false)),
-        sudo,
-    });
+    let Some(serial) = submit(
+        ui,
+        id,
+        Action::TextRead {
+            path,
+            cancel: Arc::new(AtomicBool::new(false)),
+            sudo,
+        },
+    ) else {
+        return;
+    };
     ui.state.revise(|s| {
         s.code
             .pending
@@ -339,11 +387,17 @@ pub(crate) fn attach_page(
     snapshot: TextSnapshot,
     sudo: Option<worker::TextAuthorization>,
 ) {
-    let serial = ui.send(Action::AttachCodePage {
-        path,
-        snapshot,
-        sudo,
-    });
+    let Some(serial) = submit(
+        ui,
+        id,
+        Action::AttachCodePage {
+            path,
+            snapshot,
+            sudo,
+        },
+    ) else {
+        return;
+    };
     ui.state.revise(|s| {
         s.code
             .pending
@@ -522,6 +576,20 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
 
 #[cfg(test)]
 mod file_tests {
+    #[test]
+    fn full_window_rejects_reads_without_losing_close_requests() {
+        let mut code = Runtime::default();
+        for id in 0..MAX_IN_FLIGHT as u64 {
+            code.background.insert(id, id);
+        }
+        assert!(!code.admit(200, false));
+        assert_eq!(code.replies[0]["id"], 200);
+        assert!(code.admit(201, true));
+        code.background.remove(&0);
+        assert!(code.admit(202, false));
+        assert_eq!(code.replies.len(), 1);
+    }
+
     use arcnix_core::local_desktop::Target;
 
     use super::*;
