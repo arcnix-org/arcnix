@@ -18,6 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - run: python3 tools/check_release.py
+      - run: python3 -m unittest discover -s tools -p test_publish_release.py
 
   checks:
     needs: validate
@@ -119,6 +120,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/publish_release.py
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: arcnix-*
@@ -128,27 +134,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          cd dist
-          tag="$GITHUB_REF_NAME"
-          stem="arcnix-$tag-windows-amd64"
-          setup="$stem-setup.exe"
-          portable="$stem.zip"
-          apple_dmg="arcnix-$tag-macos-arm64.dmg"
-          intel_dmg="arcnix-$tag-macos-amd64.dmg"
-          linux=("arcnix-$tag-linux-amd64.tar.gz" "arcnix-$tag-linux-arm64.tar.gz")
-          sha256sum "$setup" "$portable" "$apple_dmg" "$intel_dmg" "${linux[@]}" > SHA256SUMS
-          assets=("$setup#Windows x64 installer ($tag)" "$portable#Windows x64 portable ZIP ($tag)"
-                  "$apple_dmg#macOS Apple Silicon disk image ($tag)" "$intel_dmg#macOS Intel disk image ($tag)"
-                  "${linux[@]}" SHA256SUMS)
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${assets[@]}" --clobber
-          else
-            flags=(--verify-tag --title "Arcnix $tag" --generate-notes)
-            if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
-            gh release create "$tag" "${assets[@]}" "${flags[@]}"
-          fi
+        run: python3 tools/publish_release.py
 
   website-sync:
     name: Trigger website release sync
