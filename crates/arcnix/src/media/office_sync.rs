@@ -125,18 +125,23 @@ pub(crate) fn restore(ui: &Ui) -> Result<()> {
     ui.scope.spawn(async move {
         while let Ok((profile, result)) = rx.recv().await {
             match result {
-                Ok(records) => events.state.revise(|s| {
-                    for r in records {
-                        record(
-                            s,
-                            &profile,
-                            r.server,
-                            r.path,
-                            0,
-                            Stage::WaitingForConnection,
-                        );
+                Ok(scan) => {
+                    if let Some(warning) = scan.warning {
+                        events.log(warning);
                     }
-                }),
+                    events.state.revise(|s| {
+                        for r in scan.records {
+                            record(
+                                s,
+                                &profile,
+                                r.server,
+                                r.path,
+                                0,
+                                Stage::WaitingForConnection,
+                            );
+                        }
+                    });
+                }
                 Err(error) => events.log(format!(
                     "Could not read pending Office uploads ({profile}): {error:#}"
                 )),

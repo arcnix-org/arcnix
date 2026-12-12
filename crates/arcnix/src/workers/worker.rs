@@ -297,7 +297,7 @@ pub enum Update {
         path: String,
         stage: crate::office_sync::Stage,
     },
-    OfficePending(Result<Vec<String>, String>),
+    OfficePending(Result<crate::office_cache::PendingScan, String>),
     OfficeSaved(Result<(String, crate::office_reader::Document), String>),
     PgAdmin(crate::pgadmin_ui::Reply),
     PortForward {
@@ -910,7 +910,11 @@ pub(crate) fn start_with_limiter(
                             crate::office_cache::pending_records(&store, &server)
                         });
                         match result {
-                            Ok(records) => {
+                            Ok(scan) => {
+                                if let Some(warning) = scan.warning {
+                                    send(Update::Error(warning));
+                                }
+                                let records = scan.records;
                                 for record in &records {
                                     status(record, Stage::Queued);
                                 }
@@ -933,7 +937,6 @@ pub(crate) fn start_with_limiter(
                     Action::PendingOffice(store) => {
                         let result = remote().and_then(|(_, server)| {
                             crate::office_cache::pending_records(&store, &server)
-                                .map(|records| records.into_iter().map(|r| r.path).collect())
                         });
                         send(Update::OfficePending(result.map_err(|e| format!("{e:#}"))));
                     }
