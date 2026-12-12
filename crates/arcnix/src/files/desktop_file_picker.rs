@@ -433,15 +433,34 @@ fn load(ui: &Ui, serial: u64, path: Option<String>, collection: Option<Collectio
     });
 }
 
+impl Directory {
+    pub(crate) fn awaiting(&self, serial: u64) -> bool {
+        self.request == Some(serial)
+    }
+
+    pub(crate) fn listed(&mut self, result: Result<Vec<FileEntry>, String>) {
+        self.request = None;
+        match result {
+            Ok(mut entries) => {
+                entries.retain(|e| !e.is_symlink);
+                self.entries = entries;
+            }
+            Err(error) => self.error = error,
+        }
+    }
+}
+
 pub(crate) fn awaiting_directory(ui: &Ui, serial: u64) -> bool {
     ui.state.with(|s| {
         current(s).is_some()
             && s.desktop_file_picker
                 .as_ref()
-                .is_some_and(|d| d.request == Some(serial))
+                .is_some_and(|d| d.awaiting(serial))
     })
 }
 
+// Favorites arrive as ServerApps::PickerEntries. A directory found there
+// starts a separate Children request with its own serial and no collection.
 pub(crate) fn listed(ui: &Ui, result: Result<Vec<FileEntry>, String>) {
     let favorite = ui
         .state
@@ -455,16 +474,8 @@ pub(crate) fn listed(ui: &Ui, result: Result<Vec<FileEntry>, String>) {
         return;
     }
     ui.state.revise(|s| {
-        let Some(directory) = &mut s.desktop_file_picker else {
-            return;
-        };
-        directory.request = None;
-        match result {
-            Ok(mut entries) => {
-                entries.retain(|e| !e.is_symlink);
-                directory.entries = entries;
-            }
-            Err(error) => directory.error = error,
+        if let Some(directory) = &mut s.desktop_file_picker {
+            directory.listed(result);
         }
     });
 }
@@ -845,4 +856,62 @@ fn listing(ui: Ui, formats: Formats) -> impl Widget {
                 }))),
         )),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_listings_require_a_live_picker_and_filter_symbolic_links() {
+        let mut session = ServerSession::new(String::new());
+        session.desktop_file_picker = Some(Directory {
+            request: Some(4),
+            ..Default::default()
+        });
+        let listing = || {
+            Ok(arcnix_core::connection::remote::DirectoryListing {
+                path: "/".into(),
+                entries: [false, true]
+                    .into_iter()
+                    .map(|is_symlink| FileEntry {
+                        name: "item".into(),
+                        path: "/item".into(),
+                        is_symlink,
+                        hidden_attribute: false,
+                        is_dir: false,
+                        size: 1,
+                        modified: None,
+                        permissions: None,
+                    })
+                    .collect(),
+                skipped_unsupported: 0,
+            })
+        };
+        file_browser::accept_children(
+            &mut session.session_mut(),
+            true,
+            "/".into(),
+            4,
+            listing(),
+            false,
+        );
+        assert_eq!(
+            session.desktop_file_picker.as_ref().unwrap().request,
+            Some(4)
+        );
+        session.dialog = Some(Dialog::OpenDesktopFile(Purpose::Image));
+        file_browser::accept_children(
+            &mut session.session_mut(),
+            true,
+            "/".into(),
+            4,
+            listing(),
+            false,
+        );
+        let picker = session.desktop_file_picker.unwrap();
+        assert!(picker.request.is_none());
+        assert_eq!(picker.entries.len(), 1);
+        assert!(!picker.entries[0].is_symlink);
+    }
 }

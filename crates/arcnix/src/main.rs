@@ -1279,6 +1279,29 @@ impl Ui {
                     self.record_log(log);
                 }
             }
+            (
+                target,
+                Update::Children {
+                    remote,
+                    parent,
+                    result,
+                },
+            ) => {
+                if let Some(log) = self.state.revise(|s| {
+                    let show_hidden = s.config.settings.show_hidden_files;
+                    let mut session = s.reply_session(&target, server)?;
+                    file_browser::accept_children(
+                        &mut session,
+                        remote,
+                        parent,
+                        serial,
+                        result,
+                        show_hidden,
+                    )
+                }) {
+                    self.record_log(log);
+                }
+            }
             (target, Update::ConnectionLost(message)) => {
                 let logs = self
                     .state
@@ -1345,22 +1368,7 @@ impl Ui {
                 events.log("SSH 认证成功");events.server_apps_connected();events.auto_start_port_forwards();if sftp{events.send(Action::ResumeOffice(events.store.as_ref().clone()));events.refresh(true);events.files_enter();}else{events.log("服务器未启用 SFTP；SSH 系统软件管理仍可使用。");}events.terminal_enter();events.pgadmin_enter();events.observability_enter();if state.with(|s|s.workspace_page==WorkspacePage::AppCenter){events.software_detect();}}
             Update::ConnectionLost(_) | Update::Disconnected | Update::TransferPlan(..) | Update::TransferFile(..) => unreachable!("shared updates handled during routing"),
             Update::Local(..) | Update::Remote(_) | Update::BrowseError{..} => unreachable!("directory replies handled during routing"),
-            Update::Children{remote,parent,result} => {
-                let entries = |listing| {
-                    if let Some(notice) = file_browser::skipped_notice(&listing) { events.error(notice); }
-                    listing.entries
-                };
-                if remote && state.with(|s|s.images.directory_request == Some(response.serial)) {
-                    let files = result.map(entries).unwrap_or_default();
-                    state.revise(|s|image_viewer::listed(s,files));
-                } else if remote && desktop_file_picker::awaiting_directory(events, response.serial) {
-                    desktop_file_picker::listed(events,result.map(entries));
-                } else if remote && files_tabs::awaiting_refresh(events, response.serial) {
-                    files_tabs::refreshed(events, response.serial, &parent, result.map(entries));
-                } else {
-                    file_browser::accept_children(events,remote,parent,response.serial,result);
-                }
-            },
+            Update::Children { .. } => unreachable!("child listings handled during routing"),
             #[cfg(any(windows, target_os = "linux"))]
             Update::BrowserProxy(result)=>web_browser::proxy_event(events,response.serial,result),
             #[cfg(any(windows, target_os = "linux"))]

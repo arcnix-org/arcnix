@@ -243,24 +243,28 @@ pub(crate) fn refresh_windows(ui: &Ui) {
     }
 }
 
-pub(crate) fn awaiting_refresh(ui: &Ui, serial: u64) -> bool {
-    ui.state
-        .with(|s| s.workbench.files.refreshes.contains_key(&serial))
-}
+impl Windows {
+    pub(crate) fn awaiting_refresh(&self, serial: u64) -> bool {
+        self.refreshes.contains_key(&serial)
+    }
 
-pub(crate) fn refreshed(ui: &Ui, serial: u64, path: &str, result: Result<Vec<FileEntry>, String>) {
-    ui.state.revise(|s| {
-        if s.workbench.files.refreshes.remove(&serial).as_deref() != Some(path) {
+    pub(crate) fn refreshed(
+        &mut self,
+        serial: u64,
+        path: &str,
+        result: Result<Vec<FileEntry>, String>,
+    ) {
+        if self.refreshes.remove(&serial).as_deref() != Some(path) {
             return;
         }
         if let Ok(entries) = result {
-            for saved in s.workbench.files.saved.values_mut() {
+            for saved in self.saved.values_mut() {
                 if saved.directory() == Some(path) {
                     Arc::make_mut(saved).refresh_entries(&entries);
                 }
             }
         }
-    });
+    }
 }
 
 pub(crate) fn available(s: &State) -> bool {

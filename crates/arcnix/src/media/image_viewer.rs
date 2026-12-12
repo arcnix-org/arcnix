@@ -84,16 +84,12 @@ fn read(ui: &Ui, path: &str) -> std::result::Result<u64, &'static str> {
     ui.submit_read(Action::ServerApps(AppAction::ReadImage(path.to_owned())))
 }
 
-pub(crate) fn listed(s: &mut State, entries: Vec<FileEntry>) {
-    let viewer = &mut s.images;
+pub(crate) fn listed(viewer: &mut Viewer, entries: Vec<FileEntry>, show_hidden: bool) {
     viewer.directory_request = None;
     let mut paths: Vec<_> = entries
         .into_iter()
         .filter(|e| {
-            !e.is_dir
-                && !e.is_symlink
-                && supports(&e.path)
-                && (s.config.settings.show_hidden_files || !e.is_hidden())
+            !e.is_dir && !e.is_symlink && supports(&e.path) && (show_hidden || !e.is_hidden())
         })
         .map(|e| e.path)
         .collect();
