@@ -438,23 +438,27 @@ pub(crate) fn app_icon(page: WorkspacePage) -> Icon {
 }
 
 pub(crate) fn select_tab(s: &mut State, tab: Tab) {
+    select_session_tab(&mut s.session_mut(), tab);
+}
+
+fn select_session_tab(s: &mut SessionMut<'_>, tab: Tab) {
     s.workbench.overview = None;
     if tab != Tab::Desktop {
         s.workbench.fullscreen = false;
     }
-    observability::metrics_leave(s);
+    observability::interrupt_metrics(s.metrics);
     s.terminal.menu = None;
-    s.file_context = None;
-    s.file_menu = None;
+    *s.file_context = None;
+    *s.file_menu = None;
     s.file_browser.cancel_drag();
     if s.workbench.active == Tab::Desktop {
-        s.workbench.desktop_page = s.workspace_page;
+        s.workbench.desktop_page = *s.workspace_page;
     }
     if !s.workbench.tabs.contains(&tab) {
         s.workbench.tabs.push(tab);
     }
     s.workbench.active = tab;
-    s.workspace_page = match tab {
+    *s.workspace_page = match tab {
         Tab::Home => WorkspacePage::Desktop,
         Tab::Desktop => s.workbench.desktop_page,
         Tab::TransferFiles => WorkspacePage::TransferFiles,
@@ -537,16 +541,20 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
 
 /// Also used by Terminal here and service-log links so they open the right tab.
 pub(crate) fn select_app(s: &mut State, page: WorkspacePage) {
+    select_session_app(&mut s.session_mut(), page);
+}
+
+pub(crate) fn select_session_app(s: &mut SessionMut<'_>, page: WorkspacePage) {
     if app_id(page).is_none() {
         return;
     }
-    select_tab(s, Tab::Desktop);
+    select_session_tab(s, Tab::Desktop);
     if let Some(id) = page.files_window_id() {
-        files_tabs::focus(&mut s.session_mut(), id);
+        files_tabs::focus(s, id);
     }
-    window_tabs::focus(&mut s.session_mut(), page);
+    window_tabs::focus(s, page);
     s.workbench.open_window(page);
-    s.workspace_page = page;
+    *s.workspace_page = page;
     s.workbench.desktop_page = page;
 }
 

@@ -351,6 +351,130 @@ struct Metadata<'a> {
     sessions: Vec<u64>,
     command: &'a Option<UiCommand>,
 }
+impl TerminalState {
+    fn begin_tab(
+        &mut self,
+        position: NewTabPosition,
+        directory: Option<String>,
+        shell: Option<String>,
+        keep_active: bool,
+    ) -> Option<u64> {
+        self.menu = None;
+        let name = if keep_active { None } else { self.name.clone() };
+        let persistent_id = if !keep_active && !self.persistent_id.is_empty() {
+            self.persistent_id.clone()
+        } else {
+            new_id()
+        };
+        let previous = (!keep_active && self.id > 0).then_some(self.id);
+        if keep_active && self.id > 0 {
+            self.background.push(std::mem::take(&mut self.active));
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let groups = &mut self.groups;
+        let window = groups.current;
+        // Reconnecting replaces a tab in place. Only new tabs use the insertion preference.
+        let before = previous.or_else(|| {
+            if position != NewTabPosition::AfterCurrent {
+                return None;
+            }
+            let selected = groups.selected(window)?;
+            groups
+                .tabs(window)
+                .windows(2)
+                .find(|pair| pair[0] == selected)
+                .map(|pair| pair[1])
+        });
+        groups.insert_before(window, id, before);
+        if let Some(old) = previous {
+            groups.remove(old);
+        }
+        self.active = SessionState {
+            id,
+            persistent_id,
+            status: Status::Starting,
+            directory,
+            shell,
+            name,
+            ..Default::default()
+        };
+
+        previous
+    }
+
+    fn launch(&self, tmux: bool, columns: u32, rows: u32) -> Action {
+        let id = self.id;
+        let directory = self.directory.clone();
+        let shell = self.shell.clone();
+        let columns = columns.clamp(2, 500);
+        let rows = rows.clamp(1, 300);
+        Action::Terminal(if tmux {
+            TerminalAction::Resume {
+                id,
+                columns,
+                rows,
+                session: self.persistent_id.clone(),
+                directory,
+            }
+        } else if let Some(directory) = directory {
+            TerminalAction::OpenHere {
+                id,
+                columns,
+                rows,
+                directory,
+                shell,
+            }
+        } else {
+            TerminalAction::Open {
+                id,
+                columns,
+                rows,
+                shell,
+            }
+        })
+    }
+}
+
+impl SessionMut<'_> {
+    pub(crate) fn open_parked_shell(
+        &mut self,
+        serial: u64,
+        shell: String,
+    ) -> std::result::Result<bool, String> {
+        if !*self.local_terminal_supported {
+            return Ok(false);
+        }
+        if self.terminal.id == 0 {
+            restore(self.terminal, &self.server_apps.current().terminal);
+        }
+        if self.terminal.session_count() >= terminal_worker::SESSION_LIMIT {
+            return Err(self.notify(tab_limit_message()));
+        }
+        let page = window_tabs::page(
+            arcnix_core::desktop::server_apps::DesktopApp::Terminal,
+            self.terminal.groups.current,
+        );
+        server_desktop::select_session_app(self, page);
+        let position = self
+            .server_apps
+            .current()
+            .app_settings
+            .terminal
+            .new_tab_position;
+        self.terminal.begin_tab(position, None, Some(shell), true);
+        let action = self
+            .terminal
+            .launch(self.server_apps.applications.tmux, 100, 30);
+        if let Err(message) = self.submit_existing(serial, action) {
+            self.terminal.status = Status::Failed;
+            self.terminal.error = message.into();
+            return Err(self.notify(message.into()));
+        }
+        Ok(true)
+    }
+}
+
 impl Ui {
     pub(crate) fn terminal_enter(&self) {
         if self.state.with(|s| {
@@ -503,7 +627,7 @@ impl Ui {
             self.error(tab_limit_message());
             return;
         }
-        let (id, previous) = self.state.revise(|s| {
+        let previous = self.state.revise(|s| {
             let position = server_apps_ui::current(s)
                 .app_settings
                 .terminal
@@ -512,100 +636,21 @@ impl Ui {
                 s.local_desktop == Some(local_desktop::Target::Native)
                     || (windows_terminal(s) && WindowsProfile::from_id(id).is_some())
             });
-            let terminal = &mut s.terminal;
-            terminal.menu = None;
-            let name = if keep_active {
-                None
-            } else {
-                terminal.name.clone()
-            };
-            let persistent_id = if !keep_active && !terminal.persistent_id.is_empty() {
-                terminal.persistent_id.clone()
-            } else {
-                new_id()
-            };
-            let previous = (!keep_active && terminal.id > 0).then_some(terminal.id);
-            if keep_active && terminal.id > 0 {
-                terminal
-                    .background
-                    .push(std::mem::take(&mut terminal.active));
-            }
-            terminal.next_id += 1;
-            let id = terminal.next_id;
-            let groups = &mut terminal.groups;
-            let window = groups.current;
-            // Reconnecting replaces a tab in place. Only new tabs use the insertion preference.
-            let before = previous.or_else(|| {
-                if position != NewTabPosition::AfterCurrent {
-                    return None;
-                }
-                let selected = groups.selected(window)?;
-                groups
-                    .tabs(window)
-                    .windows(2)
-                    .find(|pair| pair[0] == selected)
-                    .map(|pair| pair[1])
-            });
-            groups.insert_before(window, id, before);
-            if let Some(old) = previous {
-                groups.remove(old);
-            }
-            terminal.active = SessionState {
-                id,
-                persistent_id,
-                status: Status::Starting,
-                directory: directory.clone(),
-                shell,
-                name,
-                ..Default::default()
-            };
-            (id, previous)
+            s.terminal
+                .begin_tab(position, directory, shell, keep_active)
         });
         if let Some(id) = previous {
             self.send(Action::Terminal(TerminalAction::Close { id }));
         }
-        let _ = id;
         self.remember_desktop_layout();
         self.terminal_launch(columns, rows);
     }
     fn terminal_launch(&self, columns: u32, rows: u32) {
-        let (id, directory, shell, persistent) = self.state.with(|s| {
-            (
-                s.terminal.id,
-                s.terminal.directory.clone(),
-                s.terminal.shell.clone(),
-                s.server_apps
-                    .applications
-                    .tmux
-                    .then(|| s.terminal.persistent_id.clone()),
-            )
+        let action = self.state.with(|s| {
+            s.terminal
+                .launch(s.server_apps.applications.tmux, columns, rows)
         });
-        let columns = columns.clamp(2, 500);
-        let rows = rows.clamp(1, 300);
-        self.send(Action::Terminal(if let Some(session) = persistent {
-            TerminalAction::Resume {
-                id,
-                columns,
-                rows,
-                session,
-                directory,
-            }
-        } else if let Some(directory) = directory {
-            TerminalAction::OpenHere {
-                id,
-                columns,
-                rows,
-                directory,
-                shell,
-            }
-        } else {
-            TerminalAction::Open {
-                id,
-                columns,
-                rows,
-                shell,
-            }
-        }));
+        self.send(action);
     }
     fn terminal_switch(&self, id: u64) {
         self.state.revise(|s| {
