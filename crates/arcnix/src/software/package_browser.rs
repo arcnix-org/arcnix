@@ -1,5 +1,5 @@
 use arcnix_core::software::packages::{
-    Package, PackageAction, PackageManager, PackagePage, SystemEnvironment,
+    Package, PackageAction, PackageManager, PackagePage, PageCursor, SystemEnvironment,
 };
 use arcnix_core::software::software_install::{Source, supported};
 
@@ -13,6 +13,8 @@ pub(crate) struct SoftwareState {
     pub packages: Vec<Package>,
     pub query: String,
     pub installed_view: bool,
+    cursor: Option<PageCursor>,
+    has_next: bool,
     pub pending: Option<u64>,
     pub status: String,
     pub error: String,
@@ -59,6 +61,7 @@ impl PackageRead {
             return;
         }
         state.error.clear();
+        state.cursor = None;
         state.status = match self {
             Self::Detect => "正在识别系统和包管理器…",
             Self::Search => {
@@ -98,6 +101,20 @@ impl Ui {
     }
     pub(crate) fn software_installed(&self) {
         self.submit_package_read(PackageRead::Installed);
+    }
+    fn software_turn_page(&self, forward: bool) {
+        let Some(cursor) = self.state.with(|s| adjacent(s, forward)) else {
+            return;
+        };
+        let result = self.submit_worker(Action::PackageContinue(cursor));
+        self.state.revise(|s| match result {
+            Ok(serial) => {
+                s.software.pending = Some(serial);
+                s.software.status = "正在加载…".into();
+                s.software.error.clear();
+            }
+            Err((_, message)) => s.software.error = message.into(),
+        });
     }
     pub(crate) fn software_preview(&self, action: PackageAction) {
         if !self.state.with(ready) {
@@ -148,21 +165,29 @@ pub(crate) fn event(ui: &Ui, serial: u64, event: Event) {
                 s.software.pending = None;
                 match result {
                     Ok(page) => {
-                        s.software.status = match (s.software.installed_view, page.truncated) {
-                            (true, true) => format!("已安装软件 · 仅显示前 {} 项", page.rows.len()),
-                            (false, true) => format!(
-                                "搜索结果 · 仅显示前 {} 项，请缩小搜索范围",
-                                page.rows.len()
-                            ),
-                            (installed, false) => format!(
-                                "{} · {} 项",
-                                if installed {
-                                    "已安装软件"
-                                } else {
-                                    "搜索结果"
-                                },
-                                page.rows.len()
-                            ),
+                        s.software.cursor = page.cursor;
+                        s.software.has_next = page.truncated;
+                        s.software.status = if let Some(cursor) = &s.software.cursor {
+                            format!("第 {} 页 · {} 项", cursor.number(), page.rows.len())
+                        } else {
+                            match (s.software.installed_view, page.truncated) {
+                                (true, true) => {
+                                    format!("已安装软件 · 仅显示前 {} 项", page.rows.len())
+                                }
+                                (false, true) => format!(
+                                    "搜索结果 · 仅显示前 {} 项，请缩小搜索范围",
+                                    page.rows.len()
+                                ),
+                                (installed, false) => format!(
+                                    "{} · {} 项",
+                                    if installed {
+                                        "已安装软件"
+                                    } else {
+                                        "搜索结果"
+                                    },
+                                    page.rows.len()
+                                ),
+                            }
                         };
                         s.software.packages = page.rows;
                         s.software.error.clear();
@@ -179,6 +204,7 @@ pub(crate) fn event(ui: &Ui, serial: u64, event: Event) {
 
 pub(crate) fn on_connection_lost(software: &mut SoftwareState) {
     software.pending = None;
+    software.cursor = None;
 }
 
 fn can_detect(s: &State) -> bool {
@@ -191,6 +217,45 @@ fn ready(s: &State) -> bool {
             Source::Snap => s.server_apps.applications.snap,
             Source::Native(manager) => supported(manager),
         }
+}
+
+fn adjacent(s: &State, forward: bool) -> Option<PageCursor> {
+    let cursor = s.software.cursor.as_ref()?;
+    if !ready(s)
+        || software_source(s) != Source::Native(PackageManager::Apt)
+        || (forward && !s.software.has_next)
+        || cursor.query().is_some_and(|q| q != s.software.query.trim())
+    {
+        return None;
+    }
+    cursor.adjacent(forward)
+}
+
+fn pager(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let back = ui.clone();
+    row()
+        .class(state.map(|s| {
+            if s.software.cursor.is_some()
+                && software_source(s) == Source::Native(PackageManager::Apt)
+            {
+                "software-toolbar".to_string()
+            } else {
+                "hidden".to_string()
+            }
+        }))
+        .fill((
+            sapid::button()
+                .class("button")
+                .label(i18n::bind("上一页"))
+                .enabled(state.map(|s| adjacent(s, false).is_some()))
+                .on_press(move || back.software_turn_page(false)),
+            sapid::button()
+                .class("button")
+                .label(i18n::bind("下一页"))
+                .enabled(state.map(|s| adjacent(s, true).is_some()))
+                .on_press(move || ui.software_turn_page(true)),
+        ))
 }
 
 fn package_page(ui: Ui) -> impl Widget {
@@ -306,6 +371,7 @@ fn package_page(ui: Ui) -> impl Widget {
                         .to_string()
                     }))
                     .content(i18n::bind(state.map(|s| s.software.error.clone()))),
+                pager(table_ui.clone()),
                 package_table(table_ui),
             ))
         }),
@@ -444,6 +510,7 @@ pub(crate) fn server_reply(
         Ok(server_apps_worker::Reply::SoftwarePackages(rows)) => Ok(PackagePage {
             rows,
             truncated: false,
+            cursor: None,
         }),
         Err(e) => Err(e),
         _ => Err("Invalid software query response".into()),

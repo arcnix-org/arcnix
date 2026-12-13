@@ -2038,6 +2038,7 @@ CPU 为进程启动以来的平均占用，内存为常驻集大小（RSS）。�
 正在读取进程…	Reading processes…
 显示上一次的进程快照	Showing the previous process snapshot
 没有匹配的进程	No matching processes
+第 {} 页 · {} 项	Page {} · {} items
 上一页	Previous page
 下一页	Next page
 无法读取进程列表：{}	Could not list processes: {}

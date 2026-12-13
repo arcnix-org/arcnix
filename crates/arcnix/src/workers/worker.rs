@@ -243,6 +243,7 @@ pub enum Action {
     PackageDetect,
     PackageSearch(String),
     PackageInstalled,
+    PackageContinue(packages::PageCursor),
     MetricsSample(bool),
     PortsRead {
         administrator: bool,
@@ -1715,7 +1716,10 @@ pub(crate) fn start_with_limiter(
             }
             if matches!(
                 action,
-                Action::PackageDetect | Action::PackageSearch(_) | Action::PackageInstalled
+                Action::PackageDetect
+                    | Action::PackageSearch(_)
+                    | Action::PackageInstalled
+                    | Action::PackageContinue(_)
             ) {
                 let detect = matches!(action, Action::PackageDetect);
                 let outcome: anyhow::Result<()> = (|| {
@@ -1735,15 +1739,18 @@ pub(crate) fn start_with_limiter(
                         Action::PackageDetect => {
                             Update::PackageEnvironment(Ok(environment.clone()))
                         }
-                        Action::PackageSearch(_) | Action::PackageInstalled => {
-                            let query = if let Action::PackageSearch(ref query) = action {
-                                Some(query.as_str())
-                            } else {
-                                None
+                        Action::PackageSearch(_)
+                        | Action::PackageInstalled
+                        | Action::PackageContinue(_) => {
+                            let (query, cursor) = match &action {
+                                Action::PackageSearch(q) => (Some(q.as_str()), None),
+                                Action::PackageContinue(c) => (c.query(), Some(c)),
+                                _ => (None, None),
                             };
                             Update::PackageList(Ok(remote.package_inventory_while(
                                 environment,
                                 query,
+                                cursor,
                                 &|| generation.load(Ordering::Acquire) == epoch,
                             )?))
                         }
