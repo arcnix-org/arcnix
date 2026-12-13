@@ -557,79 +557,64 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         files_ui::item_opened(ui, result);
         return;
     }
-    if !ui
-        .state
-        .with(|s| s.server_apps.discover_pending == Some(serial))
+    if let Some(result) = terminal_agent::event(ui, serial, result)
+        && let Some(result) = software::server_reply(ui, serial, result)
+        && let Some(result) = compose_ui::event(ui, serial, result)
+        && let Some(result) = disks_ui::event(ui, serial, result)
+        && let Some(result) = network_ui::event(ui, serial, result)
+        && let Some(result) = processes_ui::event(ui, serial, result)
+        && let Some(result) = terminal_commands::event(ui, serial, result)
+        && let Some(result) = process_details_ui::event(ui, serial, result)
+        && let Some(result) = nginx_ui::event(ui, serial, result)
+        && let Some(result) = redis_ui::event(ui, serial, result)
+        && let Some(result) = fail2ban_ui::event(ui, serial, result)
+        && let Some(result) = caddy_ui::event(ui, serial, result)
+        && let Some(result) = firewall_ui::event(ui, serial, result)
+        && let Some(result) = schedule_ui::event(ui, serial, result)
     {
-        if let Some(result) = terminal_agent::event(ui, serial, result)
-            && let Some(result) = software::server_reply(ui, serial, result)
-            && let Some(result) = compose_ui::event(ui, serial, result)
-            && let Some(result) = disks_ui::event(ui, serial, result)
-            && let Some(result) = network_ui::event(ui, serial, result)
-            && let Some(result) = processes_ui::event(ui, serial, result)
-            && let Some(result) = terminal_commands::event(ui, serial, result)
-            && let Some(result) = process_details_ui::event(ui, serial, result)
-            && let Some(result) = nginx_ui::event(ui, serial, result)
-            && let Some(result) = redis_ui::event(ui, serial, result)
-            && let Some(result) = fail2ban_ui::event(ui, serial, result)
-            && let Some(result) = caddy_ui::event(ui, serial, result)
-            && let Some(result) = firewall_ui::event(ui, serial, result)
-            && let Some(result) = schedule_ui::event(ui, serial, result)
-        {
-            docker_ui::event(ui, serial, result);
-        }
-        return;
+        docker_ui::event(ui, serial, result);
     }
-    ui.state.revise(|s| {
-        s.server_apps.discover_pending = None;
-        match result {
-            Ok(Reply::Applications(apps)) => {
-                s.server_apps.applications = apps;
-                if !s.server_apps.applications.docker {
-                    server_desktop::remove_window(s, WorkspacePage::Docker);
-                    s.docker = Default::default();
-                }
-                if !s.server_apps.applications.nginx {
-                    server_desktop::remove_window(s, WorkspacePage::Nginx);
-                    s.nginx = Default::default();
-                }
-                if !s.server_apps.applications.redis {
-                    server_desktop::remove_window(s, WorkspacePage::Redis);
-                    s.redis = Default::default();
-                }
-                if !s.server_apps.applications.fail2ban {
-                    server_desktop::remove_window(s, WorkspacePage::Fail2ban);
-                    fail2ban_ui::reset(s);
-                }
-                if !s.server_apps.applications.caddy {
-                    server_desktop::remove_window(s, WorkspacePage::Caddy);
-                    caddy_ui::reset(s);
-                }
-                if !s.server_apps.applications.ufw {
-                    server_desktop::remove_window(s, WorkspacePage::Firewall);
-                    firewall_ui::reset(s);
-                }
-                if !s.server_apps.applications.schedule {
-                    server_desktop::remove_window(s, WorkspacePage::Schedule);
-                    schedule_ui::reset(s);
-                }
-            }
-            Err(error) => s.server_apps.discover_error = error,
-            _ => s.server_apps.discover_error = "Invalid application detection response".into(),
-        }
-    });
-    ui.docker_enter();
-    ui.nginx_enter();
-    ui.redis_enter();
-    ui.fail2ban_enter();
-    ui.caddy_enter();
-    ui.firewall_enter();
-    ui.schedule_enter();
-    ui.open_pending_local_shell();
-    ui.terminal_enter();
 }
 
 impl SessionMut<'_> {
+    fn apply_discovery(&mut self, result: std::result::Result<Reply, String>) {
+        self.server_apps.discover_pending = None;
+        let apps = match result {
+            Ok(Reply::Applications(apps)) => apps,
+            Err(error) => {
+                self.server_apps.discover_error = error;
+                return;
+            }
+            _ => {
+                self.server_apps.discover_error = "Invalid application detection response".into();
+                return;
+            }
+        };
+        for (available, page) in [
+            (apps.docker, WorkspacePage::Docker),
+            (apps.nginx, WorkspacePage::Nginx),
+            (apps.redis, WorkspacePage::Redis),
+            (apps.fail2ban, WorkspacePage::Fail2ban),
+            (apps.caddy, WorkspacePage::Caddy),
+            (apps.ufw, WorkspacePage::Firewall),
+            (apps.schedule, WorkspacePage::Schedule),
+        ] {
+            if !available {
+                server_desktop::remove_session_window(self, page);
+            }
+        }
+        if !apps.docker {
+            *self.docker = Default::default();
+        }
+        if !apps.nginx {
+            *self.nginx = Default::default();
+        }
+        if !apps.redis {
+            *self.redis = Default::default();
+        }
+        self.server_apps.applications = apps;
+    }
+
     fn apply_preferences(&mut self, result: std::result::Result<Reply, String>) -> bool {
         let mut save_local_geometry = false;
         self.server_apps.preferences_pending = None;
@@ -692,6 +677,7 @@ impl SessionMut<'_> {
 }
 
 enum FollowUp {
+    Discovered,
     Loaded {
         shell: Option<String>,
         save_local_geometry: bool,
@@ -733,6 +719,11 @@ impl Ui {
                     self.send_desktop_sync();
                 }
             }
+            Some(FollowUp::Discovered) => {
+                self.enter_discovered_apps();
+                self.open_pending_local_shell();
+                self.terminal_enter();
+            }
             Some(FollowUp::SendActive) => self.send_desktop_sync(),
             Some(FollowUp::Log(log)) => self.record_log(log),
             None => {}
@@ -754,6 +745,7 @@ impl State {
             result,
             Ok(Reply::Preferences(_)
                 | Reply::SavedPreferences(_)
+                | Reply::Applications(_)
                 | Reply::Clock(_)
                 | Reply::FileLocations(_))
         ) {
@@ -769,6 +761,7 @@ impl State {
                 d.preferences_pending,
                 d.save_pending,
                 d.clock_pending,
+                d.discover_pending,
                 d.files_locations_pending,
             ]
             .contains(&Some(serial))
@@ -809,6 +802,20 @@ impl State {
     ) -> Option<FollowUp> {
         let visible = *target == Target::Active && settings_visible(self);
         let mut session = self.reply_session(target, server)?;
+        if session.server_apps.discover_pending == Some(serial) {
+            session.apply_discovery(result);
+            // Background desktops run their visible app hooks on activation.
+            // Only an explicitly requested local shell should start now.
+            if *target == Target::Active {
+                return Some(FollowUp::Discovered);
+            }
+            return session
+                .take_pending_local_shell()
+                .map(|shell| FollowUp::Loaded {
+                    shell: Some(shell),
+                    save_local_geometry: false,
+                });
+        }
         if session.server_apps.preferences_pending == Some(serial) {
             let save_local_geometry = session.apply_preferences(result);
             return Some(FollowUp::Loaded {
@@ -1108,6 +1115,115 @@ mod layout_tests {
         };
         assert!(state.is_desktop_reply(&target, key, serial, &result));
         state.finish_desktop_reply(&target, key, serial, *result, store)
+    }
+
+    #[test]
+    fn parked_discovery_reconciles_only_owner_windows_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let key = Some("A".into());
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        state.selected = Some("B".into());
+        state.workbench.apps = vec![WorkspacePage::Caddy];
+        state.dialog = Some(Dialog::CaddySite);
+        state.dialog_error = "foreground".into();
+        let mut session = ServerSession::new(String::new());
+        session.worker = Some((1, worker::request_channel().0));
+        session.epoch = 7;
+        session.server_apps.discover_pending = Some(3);
+        session.workbench.apps = vec![WorkspacePage::Caddy, WorkspacePage::Docker];
+        session.dialog = Some(Dialog::CaddySite);
+        session.dialog_error = "background".into();
+        state.parked.insert(key.clone(), session);
+
+        let empty = || Ok(Reply::Applications(Applications::default()));
+        assert!(replay(&mut state, &key, &store, 6, 3, empty()).is_none());
+        assert!(replay(&mut state, &key, &store, 7, 2, empty()).is_none());
+        assert_eq!(state.parked[&key].workbench.apps.len(), 2);
+        let apps = Applications {
+            docker: true,
+            ..Default::default()
+        };
+        assert!(
+            replay(
+                &mut state,
+                &key,
+                &store,
+                7,
+                3,
+                Ok(Reply::Applications(apps))
+            )
+            .is_none()
+        );
+        assert!(replay(&mut state, &key, &store, 7, 3, empty()).is_none());
+        let parked = &state.parked[&key];
+        assert!(parked.server_apps.discover_pending.is_none());
+        assert!(parked.server_apps.applications.docker);
+        assert_eq!(parked.workbench.apps, [WorkspacePage::Docker]);
+        assert!(parked.dialog.is_none() && parked.dialog_error.is_empty());
+        assert_eq!(state.selected.as_deref(), Some("B"));
+        assert_eq!(state.workbench.apps, [WorkspacePage::Caddy]);
+        assert!(state.dialog == Some(Dialog::CaddySite));
+        assert_eq!(state.dialog_error, "foreground");
+        assert!(!state.server_apps.applications.docker);
+        state.parked.remove(&key);
+        assert!(replay(&mut state, &key, &store, 7, 3, empty()).is_none());
+    }
+
+    #[test]
+    fn discovery_finishing_after_preferences_releases_the_chosen_shell_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("local".to_owned());
+        let mut session = ServerSession::new(String::new());
+        session.local_desktop = Some(local_desktop::Target::Native);
+        session.pending_local_shell = Some("chosen".into());
+        session.connected = true;
+        session.epoch = 7;
+        session.worker = Some((1, worker::request_channel().0));
+        session.server_apps.preferences_loaded = true;
+        session.server_apps.discover_pending = Some(3);
+        session.server_apps.applications.docker = true;
+        state.parked.insert(key.clone(), session);
+        let Some(FollowUp::Loaded {
+            shell: Some(shell), ..
+        }) = replay(&mut state, &key, &store, 7, 3, Err("unavailable".into()))
+        else {
+            panic!("expected a shell follow-up")
+        };
+        assert_eq!(shell, "chosen");
+        let parked = &state.parked[&key];
+        assert_eq!(parked.server_apps.discover_error, "unavailable");
+        assert!(parked.server_apps.applications.docker);
+        assert!(parked.pending_local_shell.is_none());
+        assert!(state.server_apps.discover_error.is_empty());
+        assert!(
+            replay(
+                &mut state,
+                &key,
+                &store,
+                7,
+                3,
+                Ok(Reply::Applications(Default::default()))
+            )
+            .is_none()
+        );
+
+        state.epoch = 7;
+        state.worker = Some((1, worker::request_channel().0));
+        state.server_apps.discover_pending = Some(4);
+        assert!(matches!(
+            replay(
+                &mut state,
+                &key,
+                &store,
+                7,
+                4,
+                Ok(Reply::Applications(Default::default()))
+            ),
+            Some(FollowUp::Discovered)
+        ));
     }
 
     #[test]

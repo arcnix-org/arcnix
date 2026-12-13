@@ -593,6 +593,31 @@ pub(crate) fn remove_window(s: &mut State, page: WorkspacePage) {
 }
 
 pub(crate) fn remove_session_window(s: &mut SessionMut<'_>, page: WorkspacePage) {
+    // Explicit close and losing a capability during discovery invalidate the
+    // same pending actions and their session-owned dialogs.
+    let dialog = match page {
+        WorkspacePage::Fail2ban => {
+            s.fail2ban.reset();
+            Some(Dialog::Fail2banChange)
+        }
+        WorkspacePage::Caddy => {
+            *s.caddy = Default::default();
+            Some(Dialog::CaddySite)
+        }
+        WorkspacePage::Firewall => {
+            s.firewall.reset();
+            Some(Dialog::FirewallChange)
+        }
+        WorkspacePage::Schedule => {
+            s.schedule.reset();
+            Some(Dialog::ScheduleChange)
+        }
+        _ => None,
+    };
+    if dialog.is_some() && *s.dialog == dialog {
+        *s.dialog = None;
+        s.dialog_error.clear();
+    }
     s.workbench.settings_drawers.remove(&page);
     s.workbench.apps.retain(|&open| open != page);
     if let Some(app) = s.workbench.overview
@@ -685,11 +710,7 @@ impl Ui {
         self.desktop_enter();
     }
 
-    pub(crate) fn desktop_enter(&self) {
-        self.close_desktop_menu();
-        if self.state.with(visible) {
-            self.refresh_desktop_items(false);
-        }
+    pub(crate) fn enter_discovered_apps(&self) {
         self.docker_enter();
         self.nginx_enter();
         self.redis_enter();
@@ -697,6 +718,14 @@ impl Ui {
         self.caddy_enter();
         self.firewall_enter();
         self.schedule_enter();
+    }
+
+    pub(crate) fn desktop_enter(&self) {
+        self.close_desktop_menu();
+        if self.state.with(visible) {
+            self.refresh_desktop_items(false);
+        }
+        self.enter_discovered_apps();
         self.pgadmin_enter();
         self.terminal_enter();
         self.observability_enter();
@@ -915,18 +944,6 @@ impl Ui {
         }
         if page == WorkspacePage::PgAdmin {
             self.state.revise(|s| s.pgadmin.reset());
-        }
-        if page == WorkspacePage::Fail2ban {
-            self.state.revise(fail2ban_ui::reset);
-        }
-        if page == WorkspacePage::Caddy {
-            self.state.revise(caddy_ui::reset);
-        }
-        if page == WorkspacePage::Firewall {
-            self.state.revise(firewall_ui::reset);
-        }
-        if page == WorkspacePage::Schedule {
-            self.state.revise(schedule_ui::reset);
         }
         if page == WorkspacePage::ImageViewer {
             self.state.revise(|s| s.images = Default::default());

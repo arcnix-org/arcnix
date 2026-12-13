@@ -101,14 +101,6 @@ impl ScheduleState {
     }
 }
 
-pub(crate) fn reset(s: &mut State) {
-    s.schedule.reset();
-    if s.dialog == Some(Dialog::ScheduleChange) {
-        s.dialog = None;
-        s.dialog_error.clear();
-    }
-}
-
 /// Forgets the form and its password when its dialog closes.
 pub(crate) fn dismiss(s: &mut State) {
     if s.dialog == Some(Dialog::ScheduleChange) {

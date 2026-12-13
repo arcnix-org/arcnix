@@ -85,14 +85,6 @@ impl FirewallState {
     }
 }
 
-pub(crate) fn reset(s: &mut State) {
-    s.firewall.reset();
-    if s.dialog == Some(Dialog::FirewallChange) {
-        s.dialog = None;
-        s.dialog_error.clear();
-    }
-}
-
 pub(crate) fn dismiss(s: &mut State) {
     if s.dialog == Some(Dialog::FirewallChange) {
         s.firewall.confirmation = None;
