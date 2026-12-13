@@ -56,7 +56,7 @@ def rendered(app, filename):
     from desktop_fixture import expect
 
     app.file(filename).dblclick()
-    image = app.page.locator(".desktop-window.app-document.active .pdf-reader .pdf-sheet img").first
+    image = app.page.locator(".desktop-window.app-document.active .pdf-reader .pdf-sheet .pdf-strips img").first
     try:
         expect(image).to_have_attribute("alt", f"{filename} · 1", timeout=60000)
     except AssertionError:
@@ -69,7 +69,7 @@ def rendered(app, filename):
         raise
     # Decode before sampling. An empty page or missing raster must not count as ready.
     return image.evaluate("""async img => {
-        const strips = [...img.closest('.pdf-sheet').querySelectorAll('img')];
+        const strips = [...img.closest('.pdf-sheet').querySelectorAll('.pdf-strips img')];
         await Promise.all(strips.map(strip => strip.decode()));
         const height = strips.reduce((sum, strip) => sum + strip.naturalHeight, 0);
         const c = document.createElement('canvas');
@@ -109,7 +109,93 @@ def recovery(baseline, opening, samples):
     return result
 
 
-def cycle(app, name, read, observe_ms):
+def set_zoom(app, win, percent):
+    zoom = win.locator(".pdf-zoom-input")
+    zoom.fill(str(percent))
+    zoom.press("Enter")
+    app.page.wait_for_function("""scale => {
+        const sheet = document.querySelector('.app-document.active .pdf-sheet');
+        return sheet && Math.abs(sheet.getBoundingClientRect().width -
+            Number(sheet.querySelector('.pdf-page-width').textContent) * scale) < 2;
+    }""", arg=percent / 100, timeout=10000)
+
+
+def zoom_probe(app, win):
+    start = time.perf_counter()
+    set_zoom(app, win, 400)
+    return win.locator(".pdf-reader").evaluate("""async (reader, zoomMs) => {
+        const sheet = reader.querySelector('.pdf-sheet');
+        const stage = reader.querySelector('.pdf-stage');
+        const detail = !!reader.querySelector('.pdf-region-command');
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        async function overlay() {
+            const start = performance.now();
+            while (performance.now() - start < 20000) {
+                await frame();
+                const img = sheet.querySelector('img.pdf-detail');
+                if (!img?.complete || !img.naturalWidth) continue;
+                const r = img.getBoundingClientRect(), s = sheet.getBoundingClientRect();
+                const v = stage.getBoundingClientRect();
+                const x = v.left + stage.clientLeft, y = v.top + stage.clientTop;
+                if (r.left > Math.max(x, s.left) + 3 || r.top > Math.max(y, s.top) + 3 ||
+                    r.right < Math.min(x + stage.clientWidth, s.right) - 3 ||
+                    r.bottom < Math.min(y + stage.clientHeight, s.bottom) - 3) continue;
+                const src = img.currentSrc;
+                try { await img.decode(); } catch { continue; }
+                if (img.isConnected && img.currentSrc === src) return img;
+            }
+            throw Error("Missing decoded overlay at current PDF viewport");
+        }
+        stage.scrollTo(0, 0);
+        const start = performance.now();
+        const top = detail ? await overlay() : null;
+        const result = {};
+        if (top) result.zoom_to_detail_ms = zoomMs + performance.now() - start;
+        // Sample identical CSS pixels around the first Vera line, in PDF points.
+        const page = sheet.getBoundingClientRect();
+        const x = page.width / 1080, y = page.height / 840;
+        const c = document.createElement('canvas');
+        c.width = Math.round(90 * x);
+        c.height = Math.round(26 * y);
+        const ctx = c.getContext('2d', {willReadFrequently: true});
+        function sample(img) {
+            const r = img.getBoundingClientRect();
+            const left = r.left - page.left - 38 * x, above = r.top - page.top - 24 * y;
+            if (left > 0 || above > 0 || left + r.width < c.width || above + r.height < c.height)
+                throw Error("PDF sample outside raster");
+            ctx.fillStyle = 'white';
+            ctx.fillRect(0, 0, c.width, c.height);
+            ctx.drawImage(img, left, above, r.width, r.height);
+            const pixels = ctx.getImageData(0, 0, c.width, c.height).data;
+            let gray = 0, black = 0;
+            for (let i = 0; i < pixels.length; i += 4) {
+                if (pixels[i] === 0) black++;
+                else if (pixels[i] < 255) gray++;
+            }
+            if (!gray && !black) throw Error("Blank zoomed text");
+            return {gray, black};
+        }
+        result.sample_pixels = [c.width, c.height];
+        result.base = sample(sheet.querySelector('.pdf-strips img'));
+        if (top) result.detail = sample(top);
+        const scrolling = performance.now();
+        const distance = stage.scrollHeight - stage.clientHeight;
+        if (distance <= 0) throw Error("PDF stage cannot scroll");
+        for (let i = 1; i <= 30; i++) {
+            await frame();
+            stage.scrollTop = distance * i / 30;
+        }
+        const stopped = performance.now();
+        result.scroll_ms = stopped - scrolling;
+        if (detail) {
+            await overlay();
+            result.scroll_to_detail_ms = performance.now() - stopped;
+        }
+        return result;
+    }""", (time.perf_counter() - start) * 1000)
+
+
+def cycle(app, name, read, observe_ms, probe_zoom=False):
     app.workspace("Transfer files")
     app.file(name).wait_for()
     app.page.wait_for_timeout(1000)
@@ -119,20 +205,23 @@ def cycle(app, name, read, observe_ms):
         raise RuntimeError("Incomplete PDF reader opening measurement")
     after = snapshot(read)
     win = app.page.locator(".desktop-window.app-document.active")
-    zoom = win.locator(".pdf-zoom-input")
-    zoom.fill("400")
-    zoom.press("Enter")
-    app.page.wait_for_function("""() => {
-        const sheet = document.querySelector('.app-document.active .pdf-sheet');
-        return sheet && Math.abs(sheet.getBoundingClientRect().width -
-            Number(sheet.querySelector('.pdf-page-width').textContent) * 4) < 2;
-    }""", timeout=10000)
-    strips = win.locator(".pdf-sheet img").evaluate_all("""images => images.map((img, i) => {
+    extra = {}
+    if probe_zoom:
+        probe, peak = measure(read, lambda: zoom_probe(app, win))
+        if peak["inaccessible_samples"] or not peak["webview_count"]:
+            raise RuntimeError("Incomplete PDF zoom measurement")
+        extra["zoom_probe"] = dict(probe, measurement=peak)
+    else:
+        set_zoom(app, win, 400)
+    strips = win.locator(".pdf-sheet .pdf-strips img").evaluate_all("""images => images.map((img, i) => {
         const rect = img.getBoundingClientRect();
         if (i && Math.abs(rect.top - images[i-1].getBoundingClientRect().bottom) > 0.5)
             throw Error("Gap between zoomed PDF strips");
         return [img.naturalWidth, img.naturalHeight];
     })""")
+    if probe_zoom:
+        set_zoom(app, win, 100)
+        win.locator(".pdf-sheet img.pdf-detail").wait_for(state="detached", timeout=10000)
     started = time.perf_counter_ns()
     win.locator(".window-close").click()
     app.page.locator(".desktop-window.app-document").wait_for(state="detached")
@@ -148,7 +237,7 @@ def cycle(app, name, read, observe_ms):
         if elapsed >= observe_ms:
             break
         app.page.wait_for_timeout(RECOVERY_INTERVAL_MS)
-    return dict(before=before, opening=opening, rendered_pixels=dimensions, rendered=after, zoom_400_strips=strips,
+    return dict(**extra, before=before, opening=opening, rendered_pixels=dimensions, rendered=after, zoom_400_strips=strips,
                 close_ms=round((closed - started) / 1_000_000, 3), closed=immediate,
                 after_close=samples, recovery=recovery(before, opening, samples))
 
@@ -160,6 +249,7 @@ def main():
     parser.add_argument("--observe-ms", type=int, default=10000, help="Post-close observation window")
     parser.add_argument("--image-width-pt", type=int, default=720, choices=[720, 1000],
                         help="Width of the 4K image on the page in PDF points")
+    parser.add_argument("--probe-zoom", action="store_true", help="Sample zoomed text and scroll to the final detail")
     args = parser.parse_args()
     if args.cycles < 1 or args.observe_ms < 1000:
         parser.error("Use at least one cycle and at least 1000 ms of post-close observation")
@@ -185,7 +275,7 @@ def main():
             read = working_set(app.process.pid)
             try:
                 for _ in range(args.cycles):
-                    report["cycles"].append(cycle(app, pdf.name, read, args.observe_ms))
+                    report["cycles"].append(cycle(app, pdf.name, read, args.observe_ms, args.probe_zoom))
             finally:
                 (out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"report": str(out / "results.json"), "cycles": len(report["cycles"])}))

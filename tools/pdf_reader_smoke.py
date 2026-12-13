@@ -58,7 +58,7 @@ def main():
             win = p.locator('.desktop-window.app-document.active')
             reader = win.locator('.pdf-reader')
             page = reader.get_by_role('textbox', name='Page number')
-            image = reader.locator('.pdf-sheet img')
+            image = reader.locator('.pdf-strips img')
 
             def rendered(number):
                 expect(page).to_have_value(str(number))
@@ -228,9 +228,9 @@ def main():
             app.file(Path(d).name).dblclick()
             app.file(name).dblclick()
             reader = p.locator('.pdf-reader')
-            expect(reader.locator('.pdf-sheet img')).to_have_attribute('alt', name + ' · 1', timeout=30000)
+            expect(reader.locator('.pdf-strips img')).to_have_attribute('alt', name + ' · 1', timeout=30000)
             reader.get_by_role('button', name='Next page').click()
-            expect(reader.locator('.pdf-sheet img')).to_have_attribute('alt', name + ' · 2', timeout=30000)
+            expect(reader.locator('.pdf-strips img')).to_have_attribute('alt', name + ' · 2', timeout=30000)
 
             p.locator('.app-document.active .pdf-open').click()
             picker = p.get_by_role('dialog', name='Open PDF')

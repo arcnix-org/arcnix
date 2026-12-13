@@ -1,4 +1,5 @@
 //! A read-only PDF window. A document's renderer lives until its command sender is dropped.
+mod region;
 mod resources;
 
 use std::sync::LazyLock;
@@ -6,6 +7,7 @@ use std::sync::LazyLock;
 use arcnix_core::files::file_associations::{FileApp, filename};
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 use hayro::{PixmapSettings, RenderCache};
+use region::Region;
 use zeroize::Zeroizing;
 
 use super::preview;
@@ -21,6 +23,7 @@ static BUDGET: LazyLock<resources::Budget> = LazyLock::new(resources::Budget::de
 
 pub enum Command {
     Page(usize),
+    Detail(Option<Region>),
     Password(Zeroizing<String>),
 }
 
@@ -29,12 +32,14 @@ pub enum Reply {
     Opened(usize),
     Page(std::result::Result<RenderedPage, String>),
     Failed(String),
+    Detail(Region, preview::Preview<resources::Lease>),
 }
 
 pub struct RenderedPage {
     strips: Vec<preview::Preview<resources::Lease>>,
     width: f32,
     height: f32,
+    raster_width: usize,
 }
 
 // Encode adjacent rows of one raster. Even noisy RGBA data leaves room for
@@ -73,6 +78,7 @@ fn encode_page(
         strips,
         width,
         height: width * rows as f32 / cols as f32,
+        raster_width: cols,
     })
 }
 
@@ -141,7 +147,28 @@ fn serve(
         return;
     }
     publish(Reply::Opened(pages.len()));
-    while let Ok(Command::Page(number)) = commands.recv_blocking() {
+    while let Ok(command) = commands.recv_blocking() {
+        let number = match command {
+            Command::Page(number) => number,
+            Command::Detail(Some(region)) => {
+                let active = || !commands.is_closed() && commands.is_empty();
+                if !active() {
+                    continue;
+                }
+                let rendering = budget.render();
+                if active()
+                    && let Some(page) = pages.get(region.page - 1)
+                    && let Some(strip) = region.render(page, budget, active)
+                    && active()
+                {
+                    drop(rendering);
+                    publish(Reply::Detail(region, strip));
+                }
+                continue;
+            }
+            Command::Detail(None) => continue,
+            Command::Password(_) => break,
+        };
         if commands.is_closed() {
             break;
         }
@@ -220,6 +247,8 @@ pub(crate) struct Document {
     locked: bool,
     password: Zeroizing<String>,
     rendered: Option<Arc<RenderedPage>>,
+    region: Option<Region>,
+    detail: Option<Arc<preview::Preview<resources::Lease>>>,
     error: String,
 }
 
@@ -230,11 +259,31 @@ impl document_tabs::FileTab for Document {
 }
 
 impl Document {
+    fn request_detail(&mut self, value: &str) {
+        let Some(base) = self.rendered.as_ref() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let region =
+            Region::parse(value).filter(|r| r.page == self.page && r.improves(base.raster_width));
+        if self.region == region {
+            return;
+        }
+        self.region = region;
+        self.detail = None;
+        // The one-slot queue only holds optional work while a page is visible.
+        if let Some(tx) = &self.commands {
+            let _ = tx.force_send(Command::Detail(region));
+        }
+    }
+
     fn send(&mut self, command: Command) {
         self.busy = self
             .commands
             .as_ref()
-            .is_some_and(|tx| tx.try_send(command).is_ok());
+            .is_some_and(|tx| tx.force_send(command).is_ok());
         self.error = if self.busy {
             String::new()
         } else {
@@ -244,6 +293,8 @@ impl Document {
 
     fn show(&mut self, number: usize) {
         if (1..=self.total).contains(&number) && !self.busy {
+            self.region = None;
+            self.detail = None;
             self.page = number;
             self.rendered = None;
             self.send(Command::Page(number));
@@ -307,7 +358,9 @@ pub(crate) fn open(ui: &Ui, path: &str) {
 pub(crate) fn received(ui: &Ui, serial: u64, reply: Reply) {
     let path = ui.state.revise(|s| {
         let r = s.pdf.files.get_mut(&serial)?;
-        r.busy = false;
+        if !matches!(reply, Reply::Detail(..)) {
+            r.busy = false;
+        }
         match reply {
             Reply::Password(wrong) => {
                 r.locked = true;
@@ -322,6 +375,11 @@ pub(crate) fn received(ui: &Ui, serial: u64, reply: Reply) {
                 r.locked = false;
                 r.show(1);
                 return Some(r.path.clone());
+            }
+            Reply::Detail(region, strip) => {
+                if r.region == Some(region) {
+                    r.detail = Some(Arc::new(strip));
+                }
             }
             Reply::Page(Ok(page)) => r.rendered = Some(Arc::new(page)),
             Reply::Page(Err(error)) => r.error = error,
@@ -482,6 +540,9 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                     )
                 });
                 col().class("pdf-sheet").fill((
+                    text()
+                        .class("hidden pdf-region-page")
+                        .content(state.with(|s| s.pdf.selected(window).page.to_string())),
                     text().class("hidden pdf-page-width").content(width),
                     text().class("hidden pdf-page-height").content(height),
                     col().class("pdf-strips").fill(
@@ -497,6 +558,24 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                             })
                             .collect::<Vec<_>>(),
                     ),
+                    each(state.map(move |s| {
+                        let doc = s.pdf.selected(window);
+                        doc.detail
+                            .as_ref()
+                            .zip(doc.region)
+                            .map(|(img, region)| (img.path().to_owned(), region))
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    }))
+                    .key(|(path, _)| path.clone())
+                    .children(move |item| {
+                        let (path, region) = item.value.get();
+                        glory::ui::image()
+                            .class("pdf-detail")
+                            .style(region.style())
+                            .source(path)
+                            .alt("")
+                    }),
                 ))
             }),
             when(
@@ -566,6 +645,20 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
             text()
                 .class("hidden pdf-zoom-mode")
                 .content(state.map(move |s| s.pdf.selected(window).zoom.clone())),
+            input()
+                .class("hidden pdf-region-command")
+                .on(value_changed, move |event| {
+                    if let Event::ValueChanged { value, .. } = event
+                        && let Some((serial, region)) = value.split_once(':')
+                        && let Ok(serial) = serial.parse::<u64>()
+                    {
+                        state.revise(|s| {
+                            if s.pdf.groups.selected(window) == Some(serial) {
+                                s.pdf.selected_mut(window).request_detail(region);
+                            }
+                        });
+                    }
+                }),
             input()
                 .class("hidden pdf-zoom-command")
                 .on(value_changed, move |event| {
@@ -757,4 +850,45 @@ fn pdf_large_documents_release_sources_and_cached_pages() {
     assert_eq!(BUDGET.usage(), (0, 0, retained));
     drop(pages);
     assert_eq!(BUDGET.usage(), (0, 0, 0));
+}
+
+#[test]
+fn detail_uses_page_coordinates_and_releases_its_lease() {
+    use hayro::vello_cpu::Pixmap;
+    let budget = resources::Budget::default();
+    let pdf = Pdf::new_with_password(PdfData::from(pdf_fixture(0)), "").unwrap();
+    let page = &pdf.pages()[0];
+    for (y, white) in [(50, false), (910, true)] {
+        let region = Region::parse(&format!("1:1440:1920:100:{y}:180:160")).unwrap();
+        assert!(region.render(page, &budget, || false).is_none());
+        let preview = region.render(page, &budget, || true).unwrap();
+        let file = asset(preview.path()).unwrap();
+        let bytes = file.read_range(0, file.len() as usize).unwrap();
+        let decoded = Pixmap::from_png(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded.data_as_u8_slice()[0] == 255, white);
+    }
+    assert_eq!(budget.usage().2, 0);
+}
+#[test]
+fn navigation_supersedes_pending_detail() {
+    let (tx, rx) = async_channel::bounded(1);
+    let budget = resources::Budget::default();
+    let mut doc = Document {
+        commands: Some(tx),
+        page: 1,
+        total: 2,
+        rendered: Some(Arc::new(
+            encode_page(hayro::vello_cpu::Pixmap::new(90, 120), 480., &budget).unwrap(),
+        )),
+        ..Default::default()
+    };
+    doc.request_detail("1:1440:1920:100:50:180:160");
+    let last = "1:1440:1920:100:900:180:160";
+    doc.request_detail(last);
+    assert!(matches!(rx.try_recv(), Ok(Command::Detail(r)) if r==Region::parse(last)));
+    doc.request_detail("1:1440:1920:100:50:180:160");
+    doc.show(2);
+    doc.request_detail(last);
+    assert!(matches!(rx.try_recv(), Ok(Command::Page(2))));
+    assert!(doc.region.is_none());
 }

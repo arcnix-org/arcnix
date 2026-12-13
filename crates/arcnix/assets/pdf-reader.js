@@ -2,6 +2,25 @@
 (() => {
     function reader(panel) {
         let stage, sheet, documentId, savedZoom, mode = 'page', scale = 1;
+        // The full page remains usable while a single viewport is refined.
+        let timer;
+        function refine() {
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+                if (!sheet?.isConnected || !stage.clientWidth || !stage.clientHeight) return;
+                const box = sheet.getBoundingClientRect(), view = stage.getBoundingClientRect();
+                const w = Math.round(box.width), h = Math.round(box.height);
+                const left = view.left + stage.clientLeft, top = view.top + stage.clientTop;
+                const x = Math.max(0, Math.floor(left - box.left));
+                const y = Math.max(0, Math.floor(top - box.top));
+                const right = Math.min(w, Math.ceil(left + stage.clientWidth - box.left));
+                const bottom = Math.min(h, Math.ceil(top + stage.clientHeight - box.top));
+                const page = sheet.querySelector('.pdf-region-page').textContent;
+                const bridge = panel.querySelector('.pdf-region-command');
+                bridge.value = [documentId, page, w, h, x, y, right-x, bottom-y].join(':');
+                bridge.dispatchEvent(new Event('input', {bubbles: true}));
+            }, 160);
+        }
         function layout() {
             if (!sheet || !stage.clientWidth || !stage.clientHeight) return;
             const base = Number(sheet.querySelector('.pdf-page-width').textContent);
@@ -13,6 +32,7 @@
             if (mode === 'page') scale = Math.min(widthSpace / base, heightSpace / height);
             const width = Math.max(1, Math.floor(base * scale)) + 'px';
             if (sheet.style.width !== width) sheet.style.width = width;
+            refine();
             const label = Number((scale * 100).toFixed(1)) + '%';
             const field = panel.querySelector('.pdf-zoom-input');
             if (field !== document.activeElement) field.value = label;
@@ -38,6 +58,8 @@
             mode = nextZoom === 'page' || nextZoom === 'width' ? nextZoom : 'scale';
             if (mode === 'scale') scale = Number(nextZoom) / 100;
             if (!newDocument && !newSheet) { layout(); return; }
+            clearTimeout(timer);
+            stage?.removeEventListener('scroll', refine);
             resize.disconnect();
             documentId = nextId;
             sheet = nextSheet;
@@ -45,7 +67,9 @@
             if (!stage) return;
             stage.scrollTop = stage.scrollLeft = 0;
             if (sheet) {
+                stage.addEventListener('scroll', refine, {passive:true});
                 resize.observe(stage);
+                resize.observe(sheet);
                 layout();
             } else {
                 panel.querySelector('.pdf-scale').textContent = '';
@@ -101,6 +125,8 @@
             zoom(e.deltaY < 0 ? 1.25 : 0.8);
         }, {passive: false});
         return {sync, dispose() {
+            clearTimeout(timer);
+            stage?.removeEventListener('scroll', refine);
             resize.disconnect();
             cancelAnimationFrame(frame);
         }};
