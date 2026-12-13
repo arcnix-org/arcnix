@@ -4,11 +4,13 @@ mod resources;
 use std::sync::LazyLock;
 
 use arcnix_core::files::file_associations::{FileApp, filename};
-use glory::wry::shell::AssetSource;
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
 use hayro::{PixmapSettings, RenderCache};
 use zeroize::Zeroizing;
 
+use super::preview;
+#[cfg(test)]
+use super::preview::asset;
 use crate::i18n::desktop as i18n;
 use crate::*;
 
@@ -29,52 +31,13 @@ pub enum Reply {
     Failed(String),
 }
 
-// Send only an opaque path through Wry. Inlining a page as a data URL
-// can exhaust the shared 8 MiB pending-command budget in a single update.
-static PAGES: LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<PagePng>>>,
-> = LazyLock::new(Default::default);
 // The shell serves whole assets up to 8 MiB. Downsample dense pages if needed.
-const MAX_PNG: usize = 8 * 1024 * 1024;
-
-struct PagePng {
-    bytes: Box<[u8]>,
-    _storage: resources::Lease,
-    open: std::sync::atomic::AtomicBool,
-}
-
-impl AssetSource for PagePng {
-    fn len(&self) -> u64 {
-        self.bytes.len() as u64
-    }
-    fn mime(&self) -> &str {
-        "image/png"
-    }
-    fn current(&self) -> bool {
-        self.open.load(std::sync::atomic::Ordering::Acquire)
-    }
-    fn read_range(&self, offset: u64, length: usize) -> std::result::Result<Vec<u8>, String> {
-        if !self.current() {
-            return Err("PDF page closed".into());
-        }
-        let start = usize::try_from(offset).map_err(|_| "Invalid PDF range")?;
-        let end = start.checked_add(length).ok_or("Invalid PDF range")?;
-        self.bytes
-            .get(start..end)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| "Invalid PDF range".into())
-    }
-}
-
-pub(super) fn asset(path: &str) -> Option<Arc<dyn AssetSource>> {
-    let png = PAGES.lock().ok()?.get(path)?.upgrade()?;
-    Some(png)
-}
+const MAX_PNG: usize = preview::MAX_BYTES;
 
 pub struct RenderedPage {
     source: String,
     width: f32,
-    png: Arc<PagePng>,
+    _png: preview::Preview<resources::Lease>,
 }
 
 impl RenderedPage {
@@ -83,26 +46,12 @@ impl RenderedPage {
         let storage = budget.page(bytes.len()).ok_or_else(|| {
             anyhow::anyhow!("PDF page cache is full. Close another PDF and try again.")
         })?;
-        let source = format!("/pdf/{}.png", new_id());
-        let png = Arc::new(PagePng {
-            bytes: bytes.into_boxed_slice(),
-            _storage: storage,
-            open: true.into(),
-        });
-        PAGES
-            .lock()
-            .unwrap()
-            .insert(source.clone(), Arc::downgrade(&png));
-        Ok(Self { source, width, png })
-    }
-}
-
-impl Drop for RenderedPage {
-    fn drop(&mut self) {
-        self.png
-            .open
-            .store(false, std::sync::atomic::Ordering::Release);
-        PAGES.lock().unwrap().remove(&self.source);
+        let png = preview::Preview::register(bytes, "image/png", storage)?;
+        Ok(Self {
+            source: png.path().to_owned(),
+            width,
+            _png: png,
+        })
     }
 }
 
@@ -739,7 +688,10 @@ fn pdf_large_documents_release_sources_and_cached_pages() {
         };
         pages.push(Arc::new(page));
     }
-    let retained = pages.iter().map(|page| page.png.bytes.len()).sum::<usize>();
+    let retained = pages
+        .iter()
+        .map(|page| page._png.len() as usize)
+        .sum::<usize>();
     eprintln!(
         "PDF readers, source capacity and encoded page bytes: {:?}",
         BUDGET.usage()
