@@ -110,6 +110,7 @@ impl Ui {
         self.state.revise(|s| match result {
             Ok(serial) => {
                 s.software.pending = Some(serial);
+                s.software.status = "正在加载…".into();
                 s.software.error.clear();
             }
             Err((_, message)) => s.software.error = message.into(),
@@ -235,7 +236,9 @@ fn pager(ui: Ui) -> impl Widget {
     let back = ui.clone();
     row()
         .class(state.map(|s| {
-            if s.software.cursor.is_some() {
+            if s.software.cursor.is_some()
+                && software_source(s) == Source::Native(PackageManager::Apt)
+            {
                 "software-toolbar".to_string()
             } else {
                 "hidden".to_string()
