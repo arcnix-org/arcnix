@@ -60,6 +60,11 @@ pub struct Package {
     pub installed: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagePage {
+    pub rows: Vec<Package>,
+    pub truncated: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageAction {
     Install(Vec<String>),
     RefreshIndex,
@@ -237,9 +242,19 @@ fn literal_query(query: &str) -> Result<String> {
         })
         .collect())
 }
-// Search already has summaries from apt-cache. Keep dpkg output below the
-// SSH command limit for large inventories by asking only for version and status.
-const VERSION_COMMAND: &str = "# arcnix:packages:installed\nLC_ALL=C dpkg-query -W -f='${binary:Package}\\t${Version}\\t${db:Status-Abbrev}\\n'";
+// Only the visible names cross the wire for the version lookup. Search and
+// installed requests ask for one extra valid name to distinguish an exact fit.
+fn page_command(mode: &str, limit: usize, arguments: &str) -> String {
+    let marker = if mode == "search" {
+        "search"
+    } else {
+        "installed"
+    };
+    format!(
+        "# arcnix:packages:{marker}\nbash -c {} arcnix {mode} {limit} {arguments}",
+        quote(include_str!("apt_page.sh"))
+    )
+}
 
 fn installed_rows(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
     text.lines().filter_map(|line| {
@@ -267,7 +282,7 @@ pub fn parse_installed(text: &str) -> Vec<Package> {
         .collect()
 }
 pub fn installed(session: &RemoteSession, env: &SystemEnvironment) -> Result<Vec<Package>> {
-    inventory_while(session, env, None, &|| true)
+    Ok(inventory_while(session, env, None, &|| true)?.rows)
 }
 
 pub fn search(
@@ -275,7 +290,7 @@ pub fn search(
     env: &SystemEnvironment,
     query: &str,
 ) -> Result<Vec<Package>> {
-    inventory_while(session, env, Some(query), &|| true)
+    Ok(inventory_while(session, env, Some(query), &|| true)?.rows)
 }
 
 #[derive(Default)]
@@ -309,7 +324,7 @@ pub(crate) fn inventory_while(
     env: &SystemEnvironment,
     query: Option<&str>,
     active: &dyn Fn() -> bool,
-) -> Result<Vec<Package>> {
+) -> Result<PackagePage> {
     require_apt(env)?;
     inventory(query, |command, consume| {
         let mut lines = Lines::default();
@@ -321,21 +336,22 @@ pub(crate) fn inventory_while(
 fn inventory(
     query: Option<&str>,
     mut read: impl FnMut(&str, &mut dyn FnMut(&str) -> Result<()>) -> Result<()>,
-) -> Result<Vec<Package>> {
+) -> Result<PackagePage> {
     if let Some(query) = query {
         let query = literal_query(query.trim())?;
-        let command = format!(
-            "# arcnix:packages:search\nLC_ALL=C apt-cache --names-only search -- {}",
-            quote(&query)
-        );
+        let command = page_command("search", SEARCH_LIMIT + 1, &quote(&query));
+        let mut truncated = false;
         let mut rows = Vec::new();
         let mut index = HashMap::new();
         read(&command, &mut |line| {
-            if rows.len() < SEARCH_LIMIT
-                && let Some((name, summary)) = line.split_once(" - ")
+            if let Some((name, summary)) = line.split_once(" - ")
                 && validate_package(name).is_ok()
                 && !index.contains_key(name)
             {
+                if rows.len() == SEARCH_LIMIT {
+                    truncated = true;
+                    return Ok(());
+                }
                 index.insert(name.to_owned(), rows.len());
                 rows.push(Package {
                     name: name.into(),
@@ -347,9 +363,15 @@ fn inventory(
             Ok(())
         })?;
         if rows.is_empty() {
-            return Ok(rows);
+            return Ok(PackagePage { rows, truncated });
         }
-        read(VERSION_COMMAND, &mut |line| {
+        let names = rows
+            .iter()
+            .map(|p| quote(&p.name))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let versions = page_command("versions", SEARCH_LIMIT, &names);
+        read(&versions, &mut |line| {
             if let Some((name, version, _)) = installed_rows(line).next() {
                 if let Some(&i) = index.get(name) {
                     rows[i].installed = true;
@@ -365,16 +387,19 @@ fn inventory(
             }
             Ok(())
         })?;
-        return Ok(rows);
+        return Ok(PackagePage { rows, truncated });
     }
 
     // Keep only the first page in lexical order, even for unsorted output.
     let mut page = BTreeMap::new();
-    read(VERSION_COMMAND, &mut |line| {
+    let mut truncated = false;
+    let versions = page_command("installed", INSTALLED_LIMIT + 1, "");
+    read(&versions, &mut |line| {
         if let Some((name, version, _)) = installed_rows(line).next() {
             page.insert(name.to_owned(), version.to_owned());
             if page.len() > INSTALLED_LIMIT {
                 page.pop_last();
+                truncated = true;
             }
         }
         Ok(())
@@ -413,7 +438,10 @@ fn inventory(
         rows.len() == page.len(),
         "Package inventory changed. Refresh the list."
     );
-    Ok(rows.into_values().collect())
+    Ok(PackagePage {
+        rows: rows.into_values().collect(),
+        truncated,
+    })
 }
 
 fn verify_exact_packages(text: &str, names: &[String]) -> Result<()> {
@@ -606,8 +634,8 @@ mod tests {
     #[test]
     fn bounded_inventory_sorts_and_batches_only_visible_names() -> Result<()> {
         let mut batches = 0;
-        let rows = inventory(None, |command, line| {
-            if command == VERSION_COMMAND {
+        let page = inventory(None, |command, line| {
+            if command == page_command("installed", INSTALLED_LIMIT + 1, "") {
                 line("invalid*\t8\tii ")?;
                 line("removed\t8\trc ")?;
                 for i in (0..10000).rev() {
@@ -627,6 +655,8 @@ mod tests {
             }
             Ok(())
         })?;
+        assert!(page.truncated);
+        let rows = page.rows;
         assert!(batches > 1);
         assert_eq!(rows.len(), INSTALLED_LIMIT);
         assert!(rows[0].name.starts_with("pkg00000"));
@@ -639,11 +669,13 @@ mod tests {
     fn changed_or_missing_descriptions_require_a_refresh() {
         for changed in ["curl\t9\tii \tupdated", "curl\t8\trc \tremoved"] {
             assert!(
-                inventory(None, |cmd, line| line(if cmd == VERSION_COMMAND {
-                    "curl\t8\tii "
-                } else {
-                    changed
-                }))
+                inventory(None, |cmd, line| line(
+                    if cmd == page_command("installed", INSTALLED_LIMIT + 1, "") {
+                        "curl\t8\tii "
+                    } else {
+                        changed
+                    }
+                ))
                 .is_err()
             );
         }
@@ -652,7 +684,7 @@ mod tests {
     #[test]
     fn search_joins_only_matching_versions_and_prefers_exact_names() -> Result<()> {
         let rows = inventory(Some("libxy"), |cmd, line| {
-            let text = if cmd == VERSION_COMMAND {
+            let text = if cmd.starts_with("# arcnix:packages:installed") {
                 "libxy:amd64\t1\tii \nlibxy\t2\tii \ncurl:arm64\t3\thi \nold\t4\trc \n"
             } else {
                 "libxy - main\nlibxy - duplicate\nlibxy:amd64 - arch\ncurl - transfer\nold - gone"
@@ -662,6 +694,8 @@ mod tests {
             }
             Ok(())
         })?;
+        assert!(!rows.truncated);
+        let rows = rows.rows;
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].summary, "main");
         assert_eq!(
@@ -671,11 +705,70 @@ mod tests {
         assert!(!rows[3].installed);
         assert!(
             inventory(Some("none"), |cmd, _| {
-                assert_ne!(cmd, VERSION_COMMAND);
+                assert!(cmd.starts_with("# arcnix:packages:search"));
                 Ok(())
             })?
+            .rows
             .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_new_valid_name_beyond_the_page_marks_search_truncated() -> Result<()> {
+        for extra in [false, true] {
+            let page = inventory(Some("pkg"), |cmd, line| {
+                if cmd.starts_with("# arcnix:packages:search") {
+                    for i in 0..SEARCH_LIMIT {
+                        line(&format!("pkg{i} - result"))?;
+                    }
+                    line("pkg0 - duplicate")?;
+                    line("bad* - invalid")?;
+                    if extra {
+                        line("overflow - valid")?;
+                    }
+                } else {
+                    assert!(cmd.len() <= 30 * 1024);
+                    assert!(!cmd.contains("overflow"));
+                }
+                Ok(())
+            })?;
+            assert_eq!(page.rows.len(), SEARCH_LIMIT);
+            assert_eq!(page.truncated, extra);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_pages_preserve_order_architectures_and_late_failures() -> Result<()> {
+        // Exercise the exact command sent to the login shell without touching system APT.
+        let run = |mode: &str, args: &str, code: &str| -> Result<String> {
+            let fixture = r#"
+apt-cache() { printf '%s\n' 'bad* - ignored' 'zz - first' 'zz - duplicate' 'ab - second' 'xx - third'; return "$status"; }
+dpkg-query() { printf 'zz\t1\tii \nab:arm64\t1\thi \naa\t2\trc \nac\t9\tiiR\nab\t3\tii \n'; return "$status"; }
+export -f apt-cache dpkg-query
+"#;
+            let command = format!("{fixture}\n{}", page_command(mode, 2, args));
+            let result = std::process::Command::new("bash")
+                .args(["-c", &command])
+                .env("status", code)
+                .output()?;
+            assert_eq!(result.status.code(), Some(code.parse()?));
+            Ok(String::from_utf8(result.stdout)?)
+        };
+        for status in ["0", "17"] {
+            assert_eq!(run("search", "'zz'", status)?, "zz - first\nab - second\n");
+            assert_eq!(
+                run("installed", "", status)?,
+                "ab\t3\tii \nab:arm64\t1\thi \n"
+            );
+            assert_eq!(
+                run("versions", "'ab'", status)?,
+                "ab:arm64\t1\thi \nab\t3\tii \n"
+            );
+            assert_eq!(run("versions", "'ab:arm64'", status)?, "ab:arm64\t1\thi \n");
+        }
         Ok(())
     }
 
