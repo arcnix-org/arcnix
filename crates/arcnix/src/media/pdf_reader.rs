@@ -156,12 +156,17 @@ fn serve(
                     continue;
                 }
                 let rendering = budget.render();
-                if active()
-                    && let Some(page) = pages.get(region.page - 1)
-                    && let Some(strip) = region.render(page, budget, active)
+                let Some(page) = pages.get(region.page - 1).filter(|_| active()) else {
+                    continue;
+                };
+                // Optional refinement must not take down the document worker.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    region.render(page, budget, active)
+                }));
+                drop(rendering);
+                if let Ok(Some(strip)) = result
                     && active()
                 {
-                    drop(rendering);
                     publish(Reply::Detail(region, strip));
                 }
                 continue;
@@ -266,8 +271,10 @@ impl Document {
         if self.busy {
             return;
         }
-        let region =
-            Region::parse(value).filter(|r| r.page == self.page && r.improves(base.raster_width));
+        let Some(view) = Region::parse(value).filter(|r| r.page == self.page) else {
+            return;
+        };
+        let region = view.improves(base.raster_width).then_some(view);
         if self.region == region {
             return;
         }
@@ -885,6 +892,8 @@ fn navigation_supersedes_pending_detail() {
     doc.request_detail("1:1440:1920:100:50:180:160");
     let last = "1:1440:1920:100:900:180:160";
     doc.request_detail(last);
+    doc.request_detail("2:1440:1920:100:50:180:160");
+    assert_eq!(doc.region, Region::parse(last));
     assert!(matches!(rx.try_recv(), Ok(Command::Detail(r)) if r==Region::parse(last)));
     doc.request_detail("1:1440:1920:100:50:180:160");
     doc.show(2);
