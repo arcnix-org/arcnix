@@ -203,7 +203,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=Path.home()) as d:
         fixture(Path(d) / name)
         cfg = dict(version=1, config=dict(servers=[], groups=[], trusted_hosts=[],
-                                          settings=dict(language='English', show_hidden_files=True, resource_interval_seconds=3)))
+                                          settings=dict(language='English', show_hidden_files=True,
+                                                        default_ssh_import_prompt_seen=True, resource_interval_seconds=3)))
         with Desktop(out / 'local', cfg) as app:
             p = app.page
             p.get_by_role('button', name='Try the local desktop', exact=True).click()
