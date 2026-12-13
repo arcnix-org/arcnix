@@ -4,7 +4,8 @@ set -o pipefail
 export LC_ALL=C
 mode=$1
 limit=$2
-shift 2
+offset=$3
+shift 3
 
 versions() {
     dpkg-query -W -f='${binary:Package}\t${Version}\t${db:Status-Abbrev}\n'
@@ -21,11 +22,15 @@ records() {
 
 names=
 if [[ "$mode" == versions ]]; then names="$*"; fi
-records "$@" | awk -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" '
+records "$@" | awk -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -v offset="$offset" '
     BEGIN {
+        printf "%s", "" | "sha256sum"
         n = split(names, list, " ")
         for (i = 1; i <= n; i++) wanted[list[i]] = 1
     }
+    # Hash the entire ordered producer, including rows outside the window.
+    # The digest is emitted after flushing the page, with no server-side state.
+    { print $0 | "sha256sum" }
     length($0) >= 65536 { print "Package record exceeds 64 KiB" > "/dev/stderr"; exit 1 }
     {
         if (mode == "search") {
@@ -43,12 +48,14 @@ records "$@" | awk -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" '
             sub(/:.*/, "", base)
             if (name in wanted || base in wanted) print
         } else if (name in seen) {
-            # Preserve last-version-wins for duplicate dpkg records.
-            if (mode == "installed") print
-        } else if (count < limit) {
-            seen[name] = 1
-            count++
-            print
+            if (mode == "installed" && seen[name] > offset) print
+        } else if (count < offset + limit) {
+            seen[name] = ++count
+            if (count > offset) print
         }
+    }
+    END {
+        fflush()
+        if (close("sha256sum")) exit 1
     }
 '

@@ -102,7 +102,7 @@ fn stale_package_request_stops_even_without_stdout() -> Result<()> {
     let env = session.read_package_environment()?;
     let start = std::time::Instant::now();
     let error = session
-        .package_inventory_while(&env, Some("arcnix-silent-list-fixture"), &|| {
+        .package_inventory_while(&env, Some("arcnix-silent-list-fixture"), None, &|| {
             start.elapsed() < std::time::Duration::from_millis(100)
         })
         .unwrap_err();
