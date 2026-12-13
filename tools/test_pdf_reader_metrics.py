@@ -22,6 +22,13 @@ class PdfMetricsTests(unittest.TestCase):
             self.assertEqual(large["image_width_pt"], 1000)
             self.assertNotEqual(large["sha256"], first["sha256"])
 
+    def test_interrupt_fixture_adds_a_small_navigation_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "turn.pdf"
+            first = fixture(path, size=(96, 54), second_page=True)
+            self.assertEqual(path.read_bytes().count(b"/Type /Page\n"), 2)
+            self.assertEqual(first["sha256"], fixture(path, size=(96, 54), second_page=True)["sha256"])
+
     def test_incomplete_tree_is_rejected(self):
         for count, missed in ((0, 0), (4, 1)):
             with self.assertRaises(RuntimeError):

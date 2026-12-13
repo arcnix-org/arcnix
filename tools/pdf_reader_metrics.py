@@ -17,8 +17,8 @@ PEAK_KEYS = {"host_bytes": "sampled_peak_bytes", "webview_bytes": "webview_peak_
 RECOVERY_INTERVAL_MS = 100
 
 
-def fixture(path, size=IMAGE_SIZE, width=720):
-    """Incompressible RGB data plus four embedded TrueType subsets on one page."""
+def fixture(path, size=IMAGE_SIZE, width=720, *, second_page=False):
+    """Image-heavy opening page and optional lightweight navigation target."""
     import reportlab
     import PIL
     from PIL import Image
@@ -40,6 +40,11 @@ def fixture(path, size=IMAGE_SIZE, width=720):
     height = width * 9 / 16
     pdf.drawImage(ImageReader(image), (1080 - width) / 2, 40 if width == 1000 else 130, width, height)
     pdf.showPage()
+    if second_page:
+        pdf.setPageSize((360, 480))
+        pdf.setFont(FONTS[0], 18)
+        pdf.drawString(30, 430, "Navigation target")
+        pdf.showPage()
     pdf.save()
     return dict(image_size=size, image_width_pt=width, embedded_fonts=FONTS, reportlab=reportlab.Version,
                 pillow=PIL.__version__, **artifact(path))
@@ -195,7 +200,49 @@ def zoom_probe(app, win):
     }""", (time.perf_counter() - start) * 1000)
 
 
-def cycle(app, name, read, observe_ms, probe_zoom=False):
+def interrupt_probe(win, action):
+    """Time a UI action after a new image-region request, not after its completion."""
+    button = (win.get_by_role("button", name="Next page", exact=True)
+              if action == "turn" else win.locator(".window-close"))
+    return button.evaluate("""async (button, action) => {
+        const win = button.closest('.desktop-window');
+        const stage = win.querySelector('.pdf-stage');
+        const bridge = win.querySelector('.pdf-region-command');
+        if (!bridge || stage.scrollHeight <= stage.clientHeight)
+            throw Error("A scrollable PDF with viewport refinement is required");
+        const issued = await new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(Error("No bottom viewport request")), 5000);
+            bridge.addEventListener('input', function observe() {
+                const [, page, , height, , top, , rows] = bridge.value.split(':').map(Number);
+                if (page !== 1 || !top || top + rows !== height) return;
+                clearTimeout(timeout);
+                bridge.removeEventListener('input', observe);
+                resolve(performance.now());
+            });
+            stage.scrollTop = stage.scrollHeight;
+        });
+        // Allow the bridge to deliver the command. The worker may still be queued.
+        await new Promise(resolve => setTimeout(resolve, 15));
+        const started = performance.now();
+        button.click();
+        while (performance.now() - started < 15000) {
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            if (action === 'close') {
+                if (win.isConnected) continue;
+            } else {
+                const page = win.querySelector('.pdf-region-page');
+                const img = win.querySelector('.pdf-strips img');
+                if (page?.textContent !== '2' || !img?.naturalWidth) continue;
+                await img.decode();
+                if (!img.isConnected) throw Error("Stale page after navigation");
+            }
+            return {action, dispatch_ms: started - issued, ready_ms: performance.now() - started};
+        }
+        throw Error("PDF interrupt timed out");
+    }""", action)
+
+
+def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None):
     app.workspace("Transfer files")
     app.file(name).wait_for()
     app.page.wait_for_timeout(1000)
@@ -222,9 +269,15 @@ def cycle(app, name, read, observe_ms, probe_zoom=False):
     if probe_zoom:
         set_zoom(app, win, 100)
         win.locator(".pdf-sheet img.pdf-detail").wait_for(state="detached", timeout=10000)
-    started = time.perf_counter_ns()
-    win.locator(".window-close").click()
-    app.page.locator(".desktop-window.app-document").wait_for(state="detached")
+    if interrupt:
+        extra["interrupt"] = interrupt_probe(win, interrupt)
+    if interrupt == "close":
+        close_ms = extra["interrupt"]["ready_ms"]
+    else:
+        started = time.perf_counter_ns()
+        win.locator(".window-close").click()
+        app.page.locator(".desktop-window.app-document").wait_for(state="detached")
+        close_ms = (time.perf_counter_ns() - started) / 1_000_000
     closed = time.perf_counter_ns()
     immediate = snapshot(read)
     app.workspace("Transfer files")
@@ -238,7 +291,7 @@ def cycle(app, name, read, observe_ms, probe_zoom=False):
             break
         app.page.wait_for_timeout(RECOVERY_INTERVAL_MS)
     return dict(**extra, before=before, opening=opening, rendered_pixels=dimensions, rendered=after, zoom_400_strips=strips,
-                close_ms=round((closed - started) / 1_000_000, 3), closed=immediate,
+                close_ms=round(close_ms, 3), closed=immediate,
                 after_close=samples, recovery=recovery(before, opening, samples))
 
 
@@ -249,7 +302,10 @@ def main():
     parser.add_argument("--observe-ms", type=int, default=10000, help="Post-close observation window")
     parser.add_argument("--image-width-pt", type=int, default=720, choices=[720, 1000],
                         help="Width of the 4K image on the page in PDF points")
-    parser.add_argument("--probe-zoom", action="store_true", help="Sample zoomed text and scroll to the final detail")
+    probes = parser.add_mutually_exclusive_group()
+    probes.add_argument("--interrupt", choices=["turn", "close"],
+                        help="Turn or close just after requesting an image-heavy viewport")
+    probes.add_argument("--probe-zoom", action="store_true", help="Sample zoomed text and scroll to the final detail")
     args = parser.parse_args()
     if args.cycles < 1 or args.observe_ms < 1000:
         parser.error("Use at least one cycle and at least 1000 ms of post-close observation")
@@ -265,7 +321,7 @@ def main():
                   observe_ms=args.observe_ms, requested_cycles=args.cycles, cycles=[])
     with Peer(out / "peer") as peer:
         pdf = peer.root / "image-fonts.pdf"
-        report["fixture"] = fixture(pdf, width=args.image_width_pt)
+        report["fixture"] = fixture(pdf, width=args.image_width_pt, second_page=bool(args.interrupt))
         report["fixture"].pop("path")
         print(f"PDF metrics directory: {out}", flush=True, file=sys.stderr)
         config = peer.config([peer.profile("PDF metrics")], out)
@@ -275,7 +331,8 @@ def main():
             read = working_set(app.process.pid)
             try:
                 for _ in range(args.cycles):
-                    report["cycles"].append(cycle(app, pdf.name, read, args.observe_ms, args.probe_zoom))
+                    report["cycles"].append(cycle(app, pdf.name, read, args.observe_ms,
+                                                  args.probe_zoom, args.interrupt))
             finally:
                 (out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"report": str(out / "results.json"), "cycles": len(report["cycles"])}))
