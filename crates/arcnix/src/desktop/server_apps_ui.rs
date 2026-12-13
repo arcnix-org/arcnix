@@ -294,7 +294,7 @@ impl DesktopState {
         connected && self.preferences_loaded && !self.journal_error
     }
 
-    fn current(&self) -> &DesktopPreferences {
+    pub(crate) fn current(&self) -> &DesktopPreferences {
         self.pending
             .as_ref()
             .map_or(&self.preferences, |pending| &pending.desired)
@@ -318,6 +318,27 @@ impl DesktopState {
 }
 
 impl SessionMut<'_> {
+    pub(crate) fn submit_existing(
+        &self,
+        serial: u64,
+        action: Action,
+    ) -> std::result::Result<u64, &'static str> {
+        self.worker
+            .as_ref()
+            .ok_or("后台任务已停止")
+            .and_then(|(_, tx)| {
+                tx.send(Request {
+                    epoch: *self.epoch,
+                    serial,
+                    action,
+                })
+                .map(|()| serial)
+                .map_err(|error| match error {
+                    TrySendError::Full(message) | TrySendError::Disconnected(message) => message,
+                })
+            })
+    }
+
     fn stage_layout(&mut self, store: &ConfigStore) -> bool {
         let mut prefs = self.server_apps.current().clone();
         if *self.local_desktop != Some(local_desktop::Target::ReadOnlyHost) {
@@ -411,21 +432,7 @@ impl State {
             .prepare_desktop_sync(store)?;
         let serial = self.reserve_request();
         let session = self.parked.get_mut(server)?;
-        let result = session
-            .worker
-            .as_ref()
-            .ok_or("后台任务已停止")
-            .and_then(|(_, tx)| {
-                tx.send(Request {
-                    epoch: session.epoch,
-                    serial,
-                    action,
-                })
-                .map(|()| serial)
-                .map_err(|error| match error {
-                    TrySendError::Full(message) | TrySendError::Disconnected(message) => message,
-                })
-            });
+        let result = session.session_mut().submit_existing(serial, action);
         session.server_apps.desktop_submitted(result);
         result
             .err()
@@ -736,15 +743,9 @@ impl Ui {
                 save_local_geometry,
             }) => {
                 if *target == Target::Parked {
-                    // Only an explicitly requested native shell needs the UI's
-                    // existing tab creation and PTY launch sequence.
-                    if let Some(shell) = shell {
-                        self.with_parked(server, || self.terminal_open_shell(shell));
-                    }
-                    if let Some(log) = self
-                        .state
-                        .revise(|s| s.resume_parked_sync(server, &self.store, save_local_geometry))
-                    {
+                    for log in self.state.revise(|s| {
+                        s.resume_parked_sync(server, &self.store, save_local_geometry, shell)
+                    }) {
                         self.record_log(log);
                     }
                 } else {
@@ -795,15 +796,24 @@ impl State {
         &mut self,
         server: &Option<String>,
         store: &ConfigStore,
-        save_local_geometry: bool,
-    ) -> Option<String> {
-        if save_local_geometry {
-            self.parked
-                .get_mut(server)?
-                .session_mut()
-                .stage_layout(store);
+        mut save_local_geometry: bool,
+        shell: Option<String>,
+    ) -> Vec<String> {
+        let mut logs = Vec::new();
+        if let Some(shell) = shell {
+            let serial = self.reserve_request();
+            if let Some(session) = self.parked.get_mut(server) {
+                match session.session_mut().open_parked_shell(serial, shell) {
+                    Ok(opened) => save_local_geometry |= opened,
+                    Err(log) => logs.push(log),
+                }
+            }
         }
-        self.send_parked_desktop_sync(server, store)
+        if save_local_geometry && let Some(session) = self.parked.get_mut(server) {
+            session.session_mut().stage_layout(store);
+        }
+        logs.extend(self.send_parked_desktop_sync(server, store));
+        logs
     }
 
     fn finish_desktop_sync(
@@ -1168,7 +1178,7 @@ mod layout_tests {
         assert_eq!(session.terminal.session_count(), 1);
         assert!(session.workbench.windows.contains_key(&DesktopApp::Monitor));
         assert!(session.workbench.windows[&DesktopApp::Terminal].maximized);
-        state.resume_parked_sync(&key, &store, save_local_geometry);
+        state.resume_parked_sync(&key, &store, save_local_geometry, None);
         let request = rx.try_recv().unwrap().0;
         assert_eq!((request.epoch, request.serial), (7, 4));
         let Action::ServerApps(AppAction::WritePreferences(sent)) = request.action else {
@@ -1196,14 +1206,38 @@ mod layout_tests {
         session.pending_local_shell = Some("chosen".into());
         session.connected = true;
         session.epoch = 7;
-        session.worker = Some((1, worker::request_channel().0));
+        state.selected = Some("B".into());
+        state.request_serial = 3;
+        session.local_terminal_supported = true;
+        let (tx, rx) = worker::request_channel();
+        session.worker = Some((1, tx));
         session.server_apps.preferences_loaded = true;
         session.server_apps.preferences_pending = Some(3);
         state.parked.insert(key.clone(), session);
         let error = "Invalid desktop preferences: bad data";
+        assert!(replay(&mut state, &key, &store, 6, 3, Err(error.into())).is_none());
+        assert!(rx.try_recv().is_err());
+        let Some(FollowUp::Loaded {
+            shell,
+            save_local_geometry,
+        }) = replay(&mut state, &key, &store, 7, 3, Err(error.into()))
+        else {
+            panic!("expected local shell")
+        };
+        assert!(!save_local_geometry);
         assert!(
-            matches!(replay(&mut state,&key,&store,7,3,Err(error.into())),Some(FollowUp::Loaded{shell:Some(shell),save_local_geometry:false}) if shell == "chosen")
+            state
+                .resume_parked_sync(&key, &store, save_local_geometry, shell)
+                .is_empty()
         );
+        let request = rx.try_recv().unwrap().0;
+        assert_eq!((request.epoch, request.serial), (7, 4));
+        assert!(
+            matches!(request.action,Action::Terminal(terminal_worker::Action::Open{shell:Some(shell),..}) if shell=="chosen")
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(state.selected.as_deref(), Some("B"));
+        assert_eq!(state.terminal.session_count(), 0);
         let parked = &state.parked[&key];
         assert!(!parked.server_apps.preferences_loaded);
         assert_eq!(parked.server_apps.preferences_error, error);
@@ -1212,6 +1246,27 @@ mod layout_tests {
                 && parked.server_apps.preferences_pending.is_none()
         );
         assert!(state.server_apps.preferences_error.is_empty());
+    }
+
+    #[test]
+    fn parked_shell_send_failure_is_confined_to_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("local".to_owned());
+        let mut session = ServerSession::new(String::new());
+        session.local_desktop = Some(local_desktop::Target::Native);
+        session.connected = true;
+        session.local_terminal_supported = true;
+        session.worker = Some((1, worker::request_channel().0));
+        state.parked.insert(key.clone(), session);
+        let logs = state.resume_parked_sync(&key, &store, false, Some("chosen".into()));
+        assert_eq!(logs.len(), 1);
+        let parked = &state.parked[&key];
+        assert!(matches!(parked.terminal.status, terminal::Status::Failed));
+        assert!(!parked.notice.is_empty());
+        assert!(state.notice.is_empty());
+        assert_eq!(state.terminal.session_count(), 0);
     }
 
     #[test]
