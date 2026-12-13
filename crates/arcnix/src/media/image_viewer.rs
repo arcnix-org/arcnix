@@ -38,6 +38,7 @@ impl TryFrom<WallpaperImage> for Picture {
                 bytes: image.bytes.len() as u64,
             });
         }
+        arcnix_core::desktop::image_preview::check(&image)?;
         Ok(Self::Raster(Arc::new(Preview::image(
             image.bytes,
             image.mime,
@@ -193,10 +194,16 @@ fn step(ui: &Ui, direction: isize) {
 #[test]
 fn image_preview_expires_after_the_last_view_and_bounds_whole_assets() {
     use super::preview::{MAX_BYTES, asset};
-    let image = |size| WallpaperImage {
-        path: "/private/holiday.png".into(),
-        mime: "image/png",
-        bytes: vec![42; size],
+    let image = |size| {
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
+            .unwrap();
+        bytes.resize(size, 42);
+        WallpaperImage {
+            path: "/private/holiday.png".into(),
+            mime: "image/png",
+            bytes,
+        }
     };
     let picture = Picture::try_from(image(MAX_BYTES)).unwrap();
     let path = picture.source().to_owned();
@@ -212,7 +219,7 @@ fn image_preview_expires_after_the_last_view_and_bounds_whole_assets() {
     let parked = picture.clone();
     drop(picture);
     assert!(asset(&path).is_some());
-    let next = Picture::try_from(image(16)).unwrap();
+    let next = Picture::try_from(image(128)).unwrap();
     assert_ne!(path, next.source());
     drop(parked);
     assert!(asset(&path).is_none());
