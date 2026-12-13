@@ -63,14 +63,6 @@ impl Fail2banState {
     }
 }
 
-pub(crate) fn reset(s: &mut State) {
-    s.fail2ban.reset();
-    if s.dialog == Some(Dialog::Fail2banChange) {
-        s.dialog = None;
-        s.dialog_error.clear();
-    }
-}
-
 pub(crate) fn dismiss(s: &mut State) {
     if s.dialog == Some(Dialog::Fail2banChange) {
         s.fail2ban.confirmation = None;

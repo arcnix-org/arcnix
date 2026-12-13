@@ -122,14 +122,6 @@ pub(crate) struct CaddyState {
     certificates_error: String,
 }
 
-pub(crate) fn reset(s: &mut State) {
-    s.caddy = Default::default();
-    if s.dialog == Some(Dialog::CaddySite) {
-        s.dialog = None;
-        s.dialog_error.clear();
-    }
-}
-
 pub(crate) fn ready(s: &State) -> bool {
     s.connected && s.server_apps.applications.caddy
 }
