@@ -540,19 +540,6 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         browser_cookies::event(ui, result);
         return;
     }
-    if ui
-        .state
-        .with(|s| s.server_apps.clock_pending == Some(serial))
-    {
-        ui.state.revise(|s| {
-            s.server_apps.clock_pending = None;
-            s.server_apps.clock_checked_at = Some(Instant::now());
-            if let Ok(Reply::Clock(sample)) = result {
-                s.server_apps.clock = Some((serial, sample));
-            }
-        });
-        return;
-    }
     if desktop_customization_ui::pending(ui, serial) {
         desktop_customization_ui::event(ui, result);
         return;
@@ -568,19 +555,6 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
             .is_some_and(|pending| pending.serial == serial)
     }) {
         files_ui::item_opened(ui, result);
-        return;
-    }
-    if ui
-        .state
-        .with(|s| s.server_apps.files_locations_pending == Some(serial))
-    {
-        ui.state.revise(|s| {
-            s.server_apps.files_locations_pending = None;
-            s.server_apps.files_locations = Some(match result {
-                Ok(Reply::FileLocations(locations)) => locations,
-                _ => Vec::new(),
-            });
-        });
         return;
     }
     if !ui
@@ -736,7 +710,7 @@ impl Ui {
     ) {
         match self
             .state
-            .revise(|s| s.finish_desktop_sync(target, server, serial, result, &self.store))
+            .revise(|s| s.finish_desktop_reply(target, server, serial, result, &self.store))
         {
             Some(FollowUp::Loaded {
                 shell,
@@ -778,7 +752,10 @@ impl State {
         // starts. Generic errors must match a live request serial.
         if matches!(
             result,
-            Ok(Reply::Preferences(_) | Reply::SavedPreferences(_))
+            Ok(Reply::Preferences(_)
+                | Reply::SavedPreferences(_)
+                | Reply::Clock(_)
+                | Reply::FileLocations(_))
         ) {
             return true;
         }
@@ -788,7 +765,13 @@ impl State {
             Target::Handled => None,
         };
         desktop.is_some_and(|d| {
-            d.preferences_pending == Some(serial) || d.save_pending == Some(serial)
+            [
+                d.preferences_pending,
+                d.save_pending,
+                d.clock_pending,
+                d.files_locations_pending,
+            ]
+            .contains(&Some(serial))
         })
     }
 
@@ -816,7 +799,7 @@ impl State {
         logs
     }
 
-    fn finish_desktop_sync(
+    fn finish_desktop_reply(
         &mut self,
         target: &Target,
         server: &Option<String>,
@@ -834,6 +817,22 @@ impl State {
             });
         }
         let desktop = &mut *session.server_apps;
+        if desktop.clock_pending == Some(serial) {
+            desktop.clock_pending = None;
+            desktop.clock_checked_at = Some(Instant::now());
+            if let Ok(Reply::Clock(sample)) = result {
+                desktop.clock = Some((serial, sample));
+            }
+            return None;
+        }
+        if desktop.files_locations_pending == Some(serial) {
+            desktop.files_locations_pending = None;
+            desktop.files_locations = Some(match result {
+                Ok(Reply::FileLocations(locations)) => locations,
+                _ => Vec::new(),
+            });
+            return None;
+        }
         if desktop.save_pending != Some(serial) {
             return None;
         }
@@ -1108,7 +1107,40 @@ mod layout_tests {
             unreachable!()
         };
         assert!(state.is_desktop_reply(&target, key, serial, &result));
-        state.finish_desktop_sync(&target, key, serial, *result, store)
+        state.finish_desktop_reply(&target, key, serial, *result, store)
+    }
+
+    #[test]
+    fn parked_clock_and_locations_only_settle_matching_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("A".into());
+        let mut session = ServerSession::new(String::new());
+        session.epoch = 7;
+        session.worker = Some((1, worker::request_channel().0));
+        session.server_apps.clock_pending = Some(3);
+        session.server_apps.files_locations_pending = Some(4);
+        state.parked.insert(key.clone(), session);
+        state.selected = Some("B".into());
+        let clock = |unix_seconds| {
+            Ok(Reply::Clock(ClockSample {
+                unix_seconds,
+                offset_minutes: 0,
+                zone: None,
+            }))
+        };
+        for (epoch, serial, time) in [(6, 3, 10), (7, 2, 20), (7, 3, 30), (7, 3, 40)] {
+            assert!(replay(&mut state, &key, &store, epoch, serial, clock(time)).is_none());
+        }
+        assert!(replay(&mut state, &key, &store, 7, 4, Err("unavailable".into())).is_none());
+        let desktop = &state.parked[&key].server_apps;
+        assert_eq!(desktop.clock.as_ref().unwrap().1.unix_seconds, 30);
+        assert!(desktop.clock_pending.is_none() && desktop.clock_checked_at.is_some());
+        assert!(desktop.files_locations_pending.is_none());
+        assert!(desktop.files_locations.as_ref().unwrap().is_empty());
+        assert!(state.server_apps.clock.is_none() && state.server_apps.files_locations.is_none());
+        assert_eq!(state.selected.as_deref(), Some("B"));
     }
 
     #[test]
