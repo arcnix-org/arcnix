@@ -58,7 +58,7 @@ def main():
             win = p.locator('.desktop-window.app-document.active')
             reader = win.locator('.pdf-reader')
             page = reader.get_by_role('textbox', name='Page number')
-            image = reader.locator('.pdf-sheet img')
+            image = reader.locator('.pdf-strips img')
 
             def rendered(number):
                 expect(page).to_have_value(str(number))
@@ -203,7 +203,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=Path.home()) as d:
         fixture(Path(d) / name)
         cfg = dict(version=1, config=dict(servers=[], groups=[], trusted_hosts=[],
-                                          settings=dict(language='English', show_hidden_files=True, resource_interval_seconds=3)))
+                                          settings=dict(language='English', show_hidden_files=True,
+                                                        default_ssh_import_prompt_seen=True, resource_interval_seconds=3)))
         with Desktop(out / 'local', cfg) as app:
             p = app.page
             p.get_by_role('button', name='Try the local desktop', exact=True).click()
@@ -228,9 +229,9 @@ def main():
             app.file(Path(d).name).dblclick()
             app.file(name).dblclick()
             reader = p.locator('.pdf-reader')
-            expect(reader.locator('.pdf-sheet img')).to_have_attribute('alt', name + ' · 1', timeout=30000)
+            expect(reader.locator('.pdf-strips img')).to_have_attribute('alt', name + ' · 1', timeout=30000)
             reader.get_by_role('button', name='Next page').click()
-            expect(reader.locator('.pdf-sheet img')).to_have_attribute('alt', name + ' · 2', timeout=30000)
+            expect(reader.locator('.pdf-strips img')).to_have_attribute('alt', name + ' · 2', timeout=30000)
 
             p.locator('.app-document.active .pdf-open').click()
             picker = p.get_by_role('dialog', name='Open PDF')

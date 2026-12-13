@@ -17,7 +17,7 @@ pub(super) struct Budget {
     renderer: Mutex<()>,
 }
 
-pub(super) struct Lease {
+pub(crate) struct Lease {
     used: Arc<AtomicUsize>,
     bytes: usize,
 }
