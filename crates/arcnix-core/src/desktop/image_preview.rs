@@ -213,6 +213,44 @@ mod tests {
     }
 
     #[test]
+    fn encoded_animations_count_frames_not_tracks_or_repetitions() {
+        use super::super::desktop_customization::read_image;
+
+        // Both loop forever. AVIF carries a second track for alpha, but each
+        // pair of samples produces only one composited frame.
+        let fixtures: [(&str, &[u8], &[u8]); 2] = [
+            (
+                "/alpha.avif",
+                include_bytes!("../../tests/fixtures/animation/alpha-512.avif"),
+                include_bytes!("../../tests/fixtures/animation/alpha-513.avif"),
+            ),
+            (
+                "/alpha.webp",
+                include_bytes!("../../tests/fixtures/animation/alpha-512.webp"),
+                include_bytes!("../../tests/fixtures/animation/alpha-513.webp"),
+            ),
+        ];
+        for (path, allowed, excess) in fixtures {
+            for (data, frames) in [(allowed, 512), (excess, 513)] {
+                let image = read_image(path, |_| Ok(data.to_vec())).unwrap();
+                assert_eq!(
+                    metadata(data, image.mime).unwrap(),
+                    (16, 8, frames),
+                    "{path}"
+                );
+                if frames == 512 {
+                    check(&image).unwrap();
+                } else {
+                    assert_eq!(
+                        check(&image).unwrap_err().to_string(),
+                        "Animation too large to preview (513 frames at 16 x 8)."
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn avif_bounds_nested_properties_and_sample_tables() {
         fn atom(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
             [&((8 + body.len()) as u32).to_be_bytes()[..], tag, body].concat()
