@@ -34,6 +34,9 @@ records "$@" | awk -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -
     length($0) >= 65536 { print "Package record exceeds 64 KiB" > "/dev/stderr"; exit 1 }
     {
         if (mode == "search") {
+            # The first occurrence wins in search. Keep hashing and validating
+            # record lengths, but skip parsing names after the lookahead row.
+            if (count >= offset + limit) next
             pos = index($0, " - ")
             if (!pos) next
             name = substr($0, 1, pos - 1)
