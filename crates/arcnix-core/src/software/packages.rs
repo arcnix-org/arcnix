@@ -66,6 +66,17 @@ pub struct PackagePage {
     pub cursor: Option<PageCursor>,
 }
 
+#[derive(Debug)]
+pub struct InventoryChanged;
+
+impl std::fmt::Display for InventoryChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Package inventory changed. Refresh the list.")
+    }
+}
+
+impl std::error::Error for InventoryChanged {}
+
 /// Bound to the submitted query and the full ordered output of each producer.
 /// Replaying either direction rejects a changed inventory before publishing rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +93,14 @@ impl PageCursor {
     pub fn query(&self) -> Option<&str> {
         self.query.as_deref()
     }
+    /// Retain the visible page and its query so the user can reload from the start.
+    pub fn invalidate(&mut self) {
+        self.revision.clear();
+    }
     pub fn adjacent(&self, forward: bool) -> Option<Self> {
+        if self.revision.is_empty() {
+            return None;
+        }
         let index = if forward {
             self.index.checked_add(1)?
         } else {
@@ -399,7 +417,7 @@ fn inventory(
     if let Some(cursor) = cursor {
         ensure!(
             cursor.query() == query && revision == cursor.revision && !page.rows.is_empty(),
-            "Package inventory changed. Refresh the list."
+            InventoryChanged
         );
     }
     if (page.truncated || cursor.is_some())
@@ -507,10 +525,7 @@ fn read_page(
             if let Some((name, version, summary)) = installed_rows(line).next()
                 && let Some(expected) = page.get(name)
             {
-                ensure!(
-                    expected == version,
-                    "Package inventory changed. Refresh the list."
-                );
+                ensure!(expected == version, InventoryChanged);
                 rows.insert(
                     name.to_owned(),
                     Package {
@@ -524,10 +539,7 @@ fn read_page(
             Ok(())
         })?;
     }
-    ensure!(
-        rows.len() == page.len(),
-        "Package inventory changed. Refresh the list."
-    );
+    ensure!(rows.len() == page.len(), InventoryChanged);
     Ok(PackagePage {
         rows: rows.into_values().collect(),
         cursor: None,
@@ -750,8 +762,29 @@ mod tests {
         assert_eq!(last.rows[0].name, "pkg0200");
         let back = last.cursor.unwrap().adjacent(false);
         assert_eq!(fetch(back.as_ref(), "a", "b")?.rows, first.rows);
-        assert!(fetch(next.as_ref(), "c", "b").is_err());
-        assert!(fetch(next.as_ref(), "a", "c").is_err());
+        assert!(
+            fetch(next.as_ref(), "c", "b")
+                .unwrap_err()
+                .is::<InventoryChanged>()
+        );
+        assert!(
+            fetch(next.as_ref(), "a", "c")
+                .unwrap_err()
+                .is::<InventoryChanged>()
+        );
+        let mut stale = next.unwrap();
+        stale.invalidate();
+        assert_eq!(stale.number(), 2);
+        assert_eq!(stale.query(), Some("pkg"));
+        assert!(stale.adjacent(false).is_none());
+        assert!(stale.adjacent(true).is_none());
+        assert!(
+            fetch(None, "c", "b")?
+                .cursor
+                .unwrap()
+                .adjacent(true)
+                .is_some()
+        );
         Ok(())
     }
 

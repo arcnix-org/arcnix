@@ -438,7 +438,7 @@ pub enum Update {
     },
     ConnectionLost(String),
     PackageEnvironment(Result<SystemEnvironment, String>),
-    PackageList(Result<packages::PackagePage, String>),
+    PackageList(anyhow::Result<packages::PackagePage>),
     Metrics(Result<ResourceReading, String>),
     Ports(Result<arcnix_core::observability::resource_ports::Inventory, String>),
     PortTerminated(Result<(), String>),
@@ -1766,11 +1766,10 @@ pub(crate) fn start_with_limiter(
                         package_environment = None;
                         send(Update::ConnectionLost(format!("{error:#}")));
                     }
-                    let message = format!("{error:#}");
                     send(if detect {
-                        Update::PackageEnvironment(Err(message))
+                        Update::PackageEnvironment(Err(format!("{error:#}")))
                     } else {
-                        Update::PackageList(Err(message))
+                        Update::PackageList(Err(error))
                     });
                 }
                 continue;
