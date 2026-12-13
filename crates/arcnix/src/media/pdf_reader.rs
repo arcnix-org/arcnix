@@ -31,28 +31,49 @@ pub enum Reply {
     Failed(String),
 }
 
-// The shell serves whole assets up to 8 MiB. Downsample dense pages if needed.
-const MAX_PNG: usize = preview::MAX_BYTES;
-
 pub struct RenderedPage {
-    source: String,
+    strips: Vec<preview::Preview<resources::Lease>>,
     width: f32,
-    _png: preview::Preview<resources::Lease>,
+    height: f32,
 }
 
-impl RenderedPage {
-    fn register(bytes: Vec<u8>, width: f32, budget: &resources::Budget) -> anyhow::Result<Self> {
-        anyhow::ensure!(bytes.len() <= MAX_PNG, "PDF page is too large.");
-        let storage = budget.page(bytes.len()).ok_or_else(|| {
+// Encode adjacent rows of one raster. Even noisy RGBA data leaves room for
+// PNG framing below the shell's 8 MiB whole-asset limit. Each strip retains
+// its own lease while an outstanding WebView request still owns its bytes.
+fn encode_page(
+    pixels: hayro::vello_cpu::Pixmap,
+    width: f32,
+    budget: &resources::Budget,
+) -> anyhow::Result<RenderedPage> {
+    use hayro::vello_cpu::Pixmap;
+    const STRIP_PIXELS: usize = preview::MAX_BYTES * 7 / 8 / 4;
+    let cols = usize::from(pixels.width());
+    let rows = usize::from(pixels.height());
+    anyhow::ensure!(cols > 0 && rows > 0, "Invalid PDF page dimensions.");
+    let mut strips = Vec::new();
+    let mut encode = |strip: Pixmap| -> anyhow::Result<()> {
+        let png = strip.into_png()?;
+        let storage = budget.page(png.len()).ok_or_else(|| {
             anyhow::anyhow!("PDF page cache is full. Close another PDF and try again.")
         })?;
-        let png = preview::Preview::register(bytes, "image/png", storage)?;
-        Ok(Self {
-            source: png.path().to_owned(),
-            width,
-            _png: png,
-        })
+        strips.push(preview::Preview::register(png, "image/png", storage)?);
+        Ok(())
+    };
+    if rows * cols <= STRIP_PIXELS {
+        encode(pixels)?;
+    } else {
+        let stride = (STRIP_PIXELS / cols) * cols;
+        for chunk in pixels.data().chunks(stride) {
+            let mut strip = Pixmap::new(pixels.width(), u16::try_from(chunk.len() / cols)?);
+            strip.data_mut().copy_from_slice(chunk);
+            encode(strip)?;
+        }
     }
+    Ok(RenderedPage {
+        strips,
+        width,
+        height: width * rows as f32 / cols as f32,
+    })
 }
 
 fn render<'a>(
@@ -71,29 +92,19 @@ fn render<'a>(
         width * scale >= 1.0 && height * scale >= 1.0,
         "Invalid PDF page dimensions."
     );
-    let rasterize = |scale| {
-        hayro::render(
-            page,
-            // Hayro cannot clear an existing cache. Keep it for one page only.
-            &RenderCache::new(),
-            &Default::default(),
-            &Default::default(),
-            &PixmapSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-            },
-        )
-        .into_png()
-    };
-    let png = rasterize(scale)?;
-    let png = if png.len() > MAX_PNG {
-        drop(png);
-        rasterize(scale * 0.5)?
-    } else {
-        png
-    };
-    RenderedPage::register(png, width * (96.0 / 72.0), budget)
+    let pixels = hayro::render(
+        page,
+        // Hayro cannot clear an existing cache. Keep it for one page only.
+        &RenderCache::new(),
+        &Default::default(),
+        &Default::default(),
+        &PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        },
+    );
+    encode_page(pixels, width * (96.0 / 72.0), budget)
 }
 
 fn serve(
@@ -457,18 +468,35 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
             }))
             .key(|key| *key)
             .children(move |_| {
-                let (src, width, alt) = state.with(|s| {
+                let (strips, width, height, alt) = state.with(|s| {
                     let r = s.pdf.selected(window);
                     let p = r.rendered.as_ref().unwrap();
                     (
-                        p.source.clone(),
+                        p.strips
+                            .iter()
+                            .map(|strip| strip.path().to_owned())
+                            .collect::<Vec<_>>(),
                         p.width.to_string(),
+                        p.height.to_string(),
                         format!("{} · {}", filename(&r.path), r.page),
                     )
                 });
                 col().class("pdf-sheet").fill((
                     text().class("hidden pdf-page-width").content(width),
-                    glory::ui::image().source(src).alt(alt),
+                    text().class("hidden pdf-page-height").content(height),
+                    col().class("pdf-strips").fill(
+                        strips
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, src)| {
+                                glory::ui::image().source(src).alt(if i == 0 {
+                                    alt.clone()
+                                } else {
+                                    String::new()
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
                 ))
             }),
             when(
@@ -596,12 +624,36 @@ fn pdf_fixture(size: usize) -> Vec<u8> {
 }
 
 #[test]
-fn large_pdf_page_uses_a_small_url_and_releases_its_lease() {
+fn dense_pdf_page_preserves_every_row_and_releases_all_strips() {
+    use hayro::vello_cpu::Pixmap;
     let budget = resources::Budget::default();
-    let page = RenderedPage::register(vec![42; MAX_PNG], 300.0, &budget).unwrap();
-    assert!(page.source.len() < 128);
-    assert_eq!(asset(&page.source).unwrap().len(), MAX_PNG as u64);
-    assert!(RenderedPage::register(vec![0; MAX_PNG + 1], 300.0, &budget).is_err());
+    let mut pixels = Pixmap::new(2048, 1025);
+    for (i, p) in pixels
+        .data_as_u8_slice_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let y = (i / 2048) as u16;
+        p.copy_from_slice(&[y as u8, (y >> 8) as u8, 42, 255]);
+    }
+    let page = encode_page(pixels, 2048.0, &budget).unwrap();
+    assert_eq!(page.strips.len(), 2);
+    assert_eq!(page.height, 1025.0);
+    let mut y = 0u16;
+    for strip in &page.strips {
+        let file = asset(strip.path()).unwrap();
+        assert!(strip.path().len() < 128 && file.len() <= 8 * 1024 * 1024);
+        let bytes = file.read_range(0, file.len() as usize).unwrap();
+        let decoded = Pixmap::from_png(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded.width(), 2048);
+        for row in decoded.data_as_u8_slice().as_chunks::<{ 2048 * 4 }>().0 {
+            assert_eq!(&row[..4], &[y as u8, (y >> 8) as u8, 42, 255]);
+            y += 1;
+        }
+    }
+    assert_eq!(y, 1025);
     drop(page);
     assert_eq!(budget.usage().2, 0);
 }
@@ -618,7 +670,7 @@ fn pdf_reports_rendered_page_bytes_and_skips_abandoned_documents() {
         &|reply| match reply {
             Reply::Opened(1) => commands.try_send(Command::Page(1)).unwrap(),
             Reply::Page(Ok(page)) => {
-                let path = page.source.clone();
+                let path = page.strips[0].path().to_owned();
                 let file = asset(&path).unwrap();
                 assert!(path.starts_with("/pdf/") && path.len() < 128);
                 assert_eq!(file.mime(), "image/png");
@@ -690,7 +742,8 @@ fn pdf_large_documents_release_sources_and_cached_pages() {
     }
     let retained = pages
         .iter()
-        .map(|page| page._png.len() as usize)
+        .flat_map(|page| &page.strips)
+        .map(|strip| strip.len() as usize)
         .sum::<usize>();
     eprintln!(
         "PDF readers, source capacity and encoded page bytes: {:?}",
