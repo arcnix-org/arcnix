@@ -1,5 +1,6 @@
 use arcnix_core::software::packages::{
-    Package, PackageAction, PackageManager, PackagePage, PageCursor, SystemEnvironment,
+    InventoryChanged, Package, PackageAction, PackageManager, PackagePage, PageCursor,
+    SystemEnvironment,
 };
 use arcnix_core::software::software_install::{Source, supported};
 
@@ -22,7 +23,7 @@ pub(crate) struct SoftwareState {
 
 pub(crate) enum Event {
     Environment(std::result::Result<SystemEnvironment, String>),
-    Packages(std::result::Result<PackagePage, String>),
+    Packages(anyhow::Result<PackagePage>),
 }
 
 #[derive(Clone, Copy)]
@@ -43,8 +44,7 @@ impl PackageRead {
             Self::Installed => None,
         };
         Ok(match (source, query) {
-            (Source::Native(PackageManager::Apt), Some(query)) => Action::PackageSearch(query),
-            (Source::Native(PackageManager::Apt), None) => Action::PackageInstalled,
+            (Source::Native(PackageManager::Apt), query) => apt_read(query),
             (source, query) => {
                 Action::ServerApps(server_apps_worker::Action::SoftwareQuery { source, query })
             }
@@ -57,7 +57,9 @@ impl PackageRead {
             // The existing rows still belong to the previous view. Only an
             // accepted request can change which view a refresh should repeat.
             state.error = message.into();
-            state.status.clear();
+            if state.cursor.is_none() {
+                state.status.clear();
+            }
             return;
         }
         state.error.clear();
@@ -102,15 +104,14 @@ impl Ui {
     pub(crate) fn software_installed(&self) {
         self.submit_package_read(PackageRead::Installed);
     }
-    fn software_turn_page(&self, forward: bool) {
-        let Some(cursor) = self.state.with(|s| adjacent(s, forward)) else {
+    fn software_turn_page(&self, request: PageRequest) {
+        let Some(action) = self.state.with(|s| page_action(s, request)) else {
             return;
         };
-        let result = self.submit_worker(Action::PackageContinue(cursor));
+        let result = self.submit_worker(action);
         self.state.revise(|s| match result {
             Ok(serial) => {
                 s.software.pending = Some(serial);
-                s.software.status = "正在加载…".into();
                 s.software.error.clear();
             }
             Err((_, message)) => s.software.error = message.into(),
@@ -192,9 +193,18 @@ pub(crate) fn event(ui: &Ui, serial: u64, event: Event) {
                         s.software.packages = page.rows;
                         s.software.error.clear();
                     }
-                    Err(e) => {
-                        s.software.error = e;
-                        s.software.status = "软件包查询失败".into();
+                    Err(error) => {
+                        if error.is::<InventoryChanged>()
+                            && let Some(cursor) = &mut s.software.cursor
+                        {
+                            cursor.invalidate();
+                            s.software.error = "软件包清单已变化，请重新加载列表。".into();
+                        } else {
+                            s.software.error = format!("{error:#}");
+                        }
+                        if s.software.cursor.is_none() {
+                            s.software.status = "软件包查询失败".into();
+                        }
                     }
                 }
             });
@@ -219,21 +229,42 @@ fn ready(s: &State) -> bool {
         }
 }
 
-fn adjacent(s: &State, forward: bool) -> Option<PageCursor> {
+#[derive(Clone, Copy)]
+enum PageRequest {
+    Previous,
+    Next,
+    Reload,
+}
+
+fn page_action(s: &State, request: PageRequest) -> Option<Action> {
     let cursor = s.software.cursor.as_ref()?;
     if !ready(s)
         || software_source(s) != Source::Native(PackageManager::Apt)
-        || (forward && !s.software.has_next)
         || cursor.query().is_some_and(|q| q != s.software.query.trim())
     {
         return None;
     }
-    cursor.adjacent(forward)
+    match request {
+        PageRequest::Reload => Some(apt_read(cursor.query().map(str::to_owned))),
+        PageRequest::Next if !s.software.has_next => None,
+        _ => cursor
+            .adjacent(matches!(request, PageRequest::Next))
+            .map(Action::PackageContinue),
+    }
+}
+
+// Read the first page again without scheduling an update of the APT index.
+fn apt_read(query: Option<String>) -> Action {
+    match query {
+        Some(query) => Action::PackageSearch(query),
+        None => Action::PackageInstalled,
+    }
 }
 
 fn pager(ui: Ui) -> impl Widget {
     let state = ui.state;
     let back = ui.clone();
+    let next = ui.clone();
     row()
         .class(state.map(|s| {
             if s.software.cursor.is_some()
@@ -248,13 +279,18 @@ fn pager(ui: Ui) -> impl Widget {
             sapid::button()
                 .class("button")
                 .label(i18n::bind("上一页"))
-                .enabled(state.map(|s| adjacent(s, false).is_some()))
-                .on_press(move || back.software_turn_page(false)),
+                .enabled(state.map(|s| page_action(s, PageRequest::Previous).is_some()))
+                .on_press(move || back.software_turn_page(PageRequest::Previous)),
             sapid::button()
                 .class("button")
                 .label(i18n::bind("下一页"))
-                .enabled(state.map(|s| adjacent(s, true).is_some()))
-                .on_press(move || ui.software_turn_page(true)),
+                .enabled(state.map(|s| page_action(s, PageRequest::Next).is_some()))
+                .on_press(move || next.software_turn_page(PageRequest::Next)),
+            sapid::button()
+                .class("button")
+                .label(i18n::bind("重新加载列表"))
+                .enabled(state.map(|s| page_action(s, PageRequest::Reload).is_some()))
+                .on_press(move || ui.software_turn_page(PageRequest::Reload)),
         ))
 }
 
@@ -360,7 +396,13 @@ fn package_page(ui: Ui) -> impl Widget {
                 )),
                 text()
                     .class("software-status")
-                    .content(i18n::bind(state.map(|s| s.software.status.clone()))),
+                    .content(i18n::bind(state.map(|s| {
+                        if s.software.pending.is_some() && s.software.cursor.is_some() {
+                            "正在加载…".into()
+                        } else {
+                            s.software.status.clone()
+                        }
+                    }))),
                 text()
                     .class(state.map(|s| {
                         if s.software.error.is_empty() {
@@ -512,8 +554,8 @@ pub(crate) fn server_reply(
             truncated: false,
             cursor: None,
         }),
-        Err(e) => Err(e),
-        _ => Err("Invalid software query response".into()),
+        Err(e) => Err(anyhow::Error::msg(e)),
+        _ => Err(anyhow::anyhow!("Invalid software query response")),
     };
     event(ui, serial, Event::Packages(result));
     None
@@ -525,6 +567,12 @@ pub(crate) fn packages(ui: Ui) -> impl Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloading_the_list_only_submits_reads() {
+        assert!(matches!(apt_read(None), Action::PackageInstalled));
+        assert!(matches!(apt_read(Some("curl".into())), Action::PackageSearch(q) if q=="curl"));
+    }
 
     #[test]
     fn closed_worker_leaves_package_reads_retryable_and_preserves_the_view() {
