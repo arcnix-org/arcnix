@@ -1,5 +1,10 @@
 name: Cargo cache
 description: Cache normal Cargo registry and workspace build directories.
+inputs:
+  target:
+    description: Explicit Cargo target triple when building with --target.
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -12,5 +17,9 @@ runs:
           ~/.cargo/git
           target/debug
           target/release
-        key: ${{ runner.os }}-${{ runner.arch }}-rust-1.100-v2-${{ hashFiles('Cargo.lock') }}
-        restore-keys: ${{ runner.os }}-${{ runner.arch }}-rust-1.100-v2-
+          target/*-*-*/debug
+          target/*-*-*/release
+        key: ${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}-rust-1.100-v3-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-${{ inputs.target || 'host' }}-rust-1.100-v3-
+          ${{ runner.os }}-${{ runner.arch }}-rust-1.100-v2-
