@@ -260,6 +260,8 @@ mod tests {
 
     #[test]
     fn parked_compose_reply_and_duplicate_error_stay_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
         let key = Some("A".to_owned());
         state.selected = Some("B".into());
@@ -276,6 +278,7 @@ mod tests {
                 &key,
                 10,
                 Err("compose failed".into()),
+                &store,
             ),
             Ok(server_apps_ui::SessionFollowUp::None)
         ));
@@ -294,6 +297,7 @@ mod tests {
                     &key,
                     10,
                     Err("duplicate".into()),
+                    &store,
                 )
                 .is_err()
         );

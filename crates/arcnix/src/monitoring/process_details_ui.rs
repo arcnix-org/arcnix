@@ -537,6 +537,8 @@ mod teardown_tests {
 
     #[test]
     fn parked_process_details_and_signal_replies_stay_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
         let mut s = State::new(AppConfig::default(), String::new(), String::new());
         let key = Some("A".to_owned());
         s.selected = Some("B".into());
@@ -560,6 +562,7 @@ mod teardown_tests {
                 &key,
                 9,
                 Err("stale".into()),
+                &store,
             )
             .is_err()
         );
@@ -583,6 +586,7 @@ mod teardown_tests {
                 &key,
                 10,
                 Err("read failed".into()),
+                &store,
             ),
             Ok(server_apps_ui::SessionFollowUp::None)
         ));
@@ -621,6 +625,7 @@ mod teardown_tests {
                 &key,
                 10,
                 Err("duplicate".into()),
+                &store,
             )
             .is_err()
         );
@@ -650,6 +655,7 @@ mod teardown_tests {
                         exited: true,
                     }
                 ))),
+                &store,
             ),
             Ok(server_apps_ui::SessionFollowUp::None)
         ));

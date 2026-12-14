@@ -238,9 +238,9 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
 pub(crate) struct Directory {
     path: String,
     collection: Option<Collection>,
-    request: Option<u64>,
+    pub(crate) request: Option<u64>,
     entries: Vec<FileEntry>,
-    error: String,
+    pub(crate) error: String,
     filter: Filter,
     selected: Option<String>,
     name: String,
@@ -394,14 +394,18 @@ pub(crate) fn parent(path: &str) -> Option<String> {
     }
 }
 
-fn read_directory(ui: &Ui, path: String) {
+pub(crate) fn read_directory(ui: &Ui, path: String) {
     let result = ui.submit_read(Action::Children {
         remote: true,
         path: path.clone(),
     });
     load(ui, result.unwrap_or(0), Some(path), None);
     if let Err(message) = result {
-        listed(ui, Err(message.into()));
+        ui.state.revise(|s| {
+            if let Some(directory) = &mut s.desktop_file_picker {
+                directory.listed(Err(message.into()));
+            }
+        });
     }
 }
 
@@ -450,34 +454,51 @@ impl Directory {
     }
 }
 
-pub(crate) fn awaiting_directory(ui: &Ui, serial: u64) -> bool {
-    ui.state.with(|s| {
-        current(s).is_some()
-            && s.desktop_file_picker
-                .as_ref()
-                .is_some_and(|d| d.awaiting(serial))
-    })
-}
-
 // Favorites arrive as ServerApps::PickerEntries. A directory found there
 // starts a separate Children request with its own serial and no collection.
-pub(crate) fn listed(ui: &Ui, result: Result<Vec<FileEntry>, String>) {
-    let favorite = ui
-        .state
-        .with(|s| matches!(collection(s), Some(Collection::Favorite(_))));
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
+    serial: u64,
+    result: std::result::Result<server_apps_worker::Reply, String>,
+) -> std::result::Result<Option<String>, Box<std::result::Result<server_apps_worker::Reply, String>>>
+{
+    let awaiting = matches!(*session.dialog, Some(Dialog::OpenDesktopFile(_)))
+        && session
+            .desktop_file_picker
+            .as_ref()
+            .is_some_and(|d| d.awaiting(serial));
+    if !awaiting {
+        return match result {
+            Ok(server_apps_worker::Reply::PickerEntries(_)) => Ok(None),
+            other => Err(Box::new(other)),
+        };
+    }
+    let result = result.and_then(|reply| match reply {
+        server_apps_worker::Reply::PickerEntries(entries) => Ok(entries),
+        _ => Err("Invalid file picker response".into()),
+    });
+    let favorite = session
+        .desktop_file_picker
+        .as_ref()
+        .is_some_and(|d| matches!(d.collection, Some(Collection::Favorite(_))));
     if favorite
         && let Ok(entries) = &result
         && let [entry] = entries.as_slice()
         && entry.is_dir
     {
-        read_directory(ui, entry.path.clone());
-        return;
-    }
-    ui.state.revise(|s| {
-        if let Some(directory) = &mut s.desktop_file_picker {
-            directory.listed(result);
+        if *target == session_routing::Target::Active {
+            return Ok(Some(entry.path.clone()));
         }
-    });
+        if let Some(directory) = &mut *session.desktop_file_picker {
+            directory.request = None;
+        }
+        return Ok(None);
+    }
+    if let Some(directory) = &mut *session.desktop_file_picker {
+        directory.listed(result);
+    }
+    Ok(None)
 }
 
 fn selected_path(s: &State) -> Option<&str> {
