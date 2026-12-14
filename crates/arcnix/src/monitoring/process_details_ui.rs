@@ -637,7 +637,8 @@ mod teardown_tests {
                 .is_empty()
         );
 
-        // Exited signal closes parked dialog and marks parked process list stale without touching foreground.
+        // Exited signal closes parked dialog and marks parked process list stale without touching
+        // foreground.
         assert!(matches!(
             s.apply_session_server_app_reply(
                 &session_routing::Target::Parked,

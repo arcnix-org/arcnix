@@ -332,15 +332,25 @@ pub(crate) fn apply(
     result: std::result::Result<Reply, String>,
 ) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
     let pending = session.terminal.agent.pending;
+    let can_continue = *target == session_routing::Target::Active
+        && session.local_desktop.is_none()
+        && *session.connected
+        && session.selected.is_some()
+        && *session.selected == session.terminal.agent.server;
+    let stopped = if *session.connected {
+        "The server changed; ask again."
+    } else {
+        "The connection was lost; ask again."
+    };
     if pending == Some(Pending::System(serial)) {
         let agent = &mut session.terminal.agent;
         return match result {
             Ok(Reply::AgentSystem(os)) => {
-                agent.system = ai_agent::system_name(os).to_owned();
-                if *target == session_routing::Target::Active {
+                if can_continue {
+                    agent.system = ai_agent::system_name(os).to_owned();
                     Ok(true)
                 } else {
-                    halt(agent, "The server changed; ask again.");
+                    halt(agent, stopped);
                     Ok(false)
                 }
             }
@@ -380,17 +390,8 @@ pub(crate) fn apply(
     }
     // A result that arrives after the server changed or while parked needs no
     // model follow-up. (A lost connection resets the terminal and conversation.)
-    let same = session.local_desktop.is_none()
-        && *session.connected
-        && session.selected.is_some()
-        && *session.selected == agent.server;
-    if *target != session_routing::Target::Active || !same {
-        let error = if *session.connected {
-            "The server changed; ask again."
-        } else {
-            "The connection was lost; ask again."
-        };
-        agent.error = error.into();
+    if !can_continue {
+        agent.error = stopped.into();
         return Ok(false);
     }
     Ok(true)
@@ -597,6 +598,28 @@ mod tests {
         ));
         release.send(()).unwrap();
         finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn system_reply_cannot_start_model_for_a_different_server() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        state.selected = Some("B".into());
+        state.connected = true;
+        state.terminal.agent.server = Some("A".into());
+        state.terminal.agent.pending = Some(Pending::System(42));
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &session_routing::Target::Active,
+                &Some("B".into()),
+                42,
+                Ok(Reply::AgentSystem(
+                    arcnix_core::connection::host::HostOs::Linux
+                )),
+            ),
+            Ok(server_apps_ui::SessionFollowUp::None)
+        ));
+        assert!(state.terminal.agent.pending.is_none());
+        assert!(state.terminal.agent.system.is_empty());
     }
 
     #[test]
