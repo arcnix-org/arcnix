@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 from release_targets import TARGETS
 
@@ -103,7 +104,12 @@ def publish(repo, tag, directory, commit):
         flags = ["--prerelease"] if "-" in tag else []
         gh("release", "create", tag, "--repo", repo, "--draft", "--verify-tag",
            "--title", f"Arcnix {tag}", "--generate-notes", *flags)
-        release = find_release(repo, tag)
+        for delay in (0, 1, 2, 4, 8):
+            if delay:
+                time.sleep(delay)
+            release = find_release(repo, tag)
+            if release is not None:
+                break
         if release is None:
             raise SystemExit(f"Cannot locate the new draft for {tag}")
 

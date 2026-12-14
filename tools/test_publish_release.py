@@ -140,3 +140,20 @@ class PublishTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.run_release()
             gh.assert_called_once()
+
+    def test_waits_for_new_draft_to_appear_in_release_listing(self):
+        perform = self.gh
+        lagging_reads = 2
+
+        def eventually_consistent(*args):
+            nonlocal lagging_reads
+            if args[:2] == ("api", "--paginate") and self.release is not None and lagging_reads > 0:
+                lagging_reads -= 1
+                return json.dumps([[]])
+            return perform(*args)
+
+        with patch.object(publish, "gh", eventually_consistent), patch.object(publish.time, "sleep") as sleep:
+            self.run_release()
+        self.assertFalse(self.release["draft"])
+        self.assertEqual([call[0][0] for call in sleep.call_args_list], [1, 2])
+        self.assertEqual([w[:2] for w in self.writes], [("release", "create"), ("release", "upload"), ("api", "--method")])
