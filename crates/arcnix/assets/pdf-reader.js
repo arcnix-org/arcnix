@@ -3,6 +3,8 @@
     function reader(panel) {
         let stage, sheet, documentId, savedZoom, mode = 'page', scale = 1;
         // The full page remains usable while a single viewport is refined.
+        // 120 ms absorbs brief mid-scroll pauses (~100 ms) so Hayro does not
+        // start an uninterruptible interpretation pass unnecessarily.
         let timer;
         function refine() {
             clearTimeout(timer);
@@ -19,7 +21,7 @@
                 const bridge = panel.querySelector('.pdf-region-command');
                 bridge.value = [documentId, page, w, h, x, y, right-x, bottom-y].join(':');
                 bridge.dispatchEvent(new Event('input', {bubbles: true}));
-            }, 160);
+            }, 120);
         }
         function layout() {
             if (!sheet || !stage.clientWidth || !stage.clientHeight) return;
