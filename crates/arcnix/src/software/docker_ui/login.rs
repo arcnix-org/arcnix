@@ -101,32 +101,35 @@ impl Ui {
 }
 
 /// Takes login replies and passes on the rest.
-pub(super) fn event(
-    ui: &Ui,
+pub(super) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
-    if !ui.state.with(|s| s.docker.login.pending == Some(serial)) {
-        return Some(result);
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
+    if session.docker.login.pending != Some(serial) {
+        return match result {
+            Ok(Reply::Logins(_) | Reply::LoggedIn(_)) => Ok(false),
+            other => Err(Box::new(other)),
+        };
     }
+    let l = &mut session.docker.login;
+    l.pending = None;
     let mut reread = false;
-    ui.state.revise(|s| {
-        let l = &mut s.docker.login;
-        l.pending = None;
-        match result {
-            Ok(Reply::Logins(logins)) => l.logins = Some(logins),
-            Ok(Reply::LoggedIn(message)) => {
-                l.message = message;
-                reread = true;
-            }
-            Err(error) => l.error = error,
-            _ => l.error = "Invalid Docker response".into(),
+    match result {
+        Ok(Reply::Logins(logins)) => l.logins = Some(logins),
+        Ok(Reply::LoggedIn(message)) => {
+            l.message = message;
+            reread = true;
         }
-    });
-    if reread {
-        ui.docker_login_send(AppAction::DockerLogins);
+        Err(error) => l.error = error,
+        _ => l.error = "Invalid Docker response".into(),
     }
-    None
+    Ok(reread && *target == session_routing::Target::Active)
+}
+
+pub(super) fn reread(ui: &Ui) {
+    ui.docker_login_send(AppAction::DockerLogins);
 }
 
 pub(super) fn dialog(ui: Ui) -> impl Widget {

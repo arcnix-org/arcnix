@@ -14,5 +14,5 @@ pub(crate) mod redis_ui;
 pub(crate) mod software_install_ui;
 
 pub(crate) use package_browser::{
-    Event, SoftwareState, event, on_connection_lost, packages, server_reply,
+    Event, SoftwareState, apply_server_reply, event, on_connection_lost, packages,
 };

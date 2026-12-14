@@ -60,7 +60,7 @@ pub(crate) struct RedisState {
     auth: BTreeMap<String, Auth>,
     auth_username: String,
     auth_password: Zeroizing<String>,
-    pending: Option<u64>,
+    pub(crate) pending: Option<u64>,
     keys_pending: Option<PendingData>,
     key_pending: Option<PendingData>,
     diag_pending: Option<PendingData>,
@@ -808,20 +808,28 @@ impl Ui {
     }
 }
 
-pub(crate) fn event(
-    ui: &Ui,
+#[derive(Default)]
+pub(crate) struct FollowUp {
+    scan: bool,
+    diag: bool,
+    key: Option<String>,
+}
+
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
-    let matched = ui.state.with(|s| {
-        if s.redis.pending == Some(serial) {
-            return Some((1u8, None));
-        }
+) -> std::result::Result<FollowUp, Box<std::result::Result<Reply, String>>> {
+    let redis = &mut *session.redis;
+    let matched = if redis.pending == Some(serial) {
+        Some((1u8, None))
+    } else {
         [
-            (2u8, &s.redis.keys_pending),
-            (3u8, &s.redis.key_pending),
-            (4u8, &s.redis.diag_pending),
-            (5u8, &s.redis.write_pending),
+            (2u8, &redis.keys_pending),
+            (3u8, &redis.key_pending),
+            (4u8, &redis.diag_pending),
+            (5u8, &redis.write_pending),
         ]
         .into_iter()
         .find_map(|(kind, slot)| {
@@ -829,175 +837,174 @@ pub(crate) fn event(
                 .filter(|p| p.serial == serial)
                 .map(|p| (kind, Some(p.clone())))
         })
-    });
+    };
     let Some((kind, pending_data)) = matched else {
-        return Some(result);
+        return match result {
+            Ok(
+                Reply::Redis(_)
+                | Reply::RedisKeys(_)
+                | Reply::RedisKeyValue(_)
+                | Reply::RedisDiagnostics(_)
+                | Reply::RedisWritten,
+            ) => Ok(FollowUp::default()),
+            other => Err(Box::new(other)),
+        };
     };
 
-    let mut follow_scan = false;
-    let mut follow_diag = false;
-    let mut follow_key: Option<String> = None;
+    let mut follow = FollowUp::default();
+    let matches_instance = pending_data
+        .as_ref()
+        .is_some_and(|p| p.instance == redis.instance);
+    let matches_db = pending_data
+        .as_ref()
+        .is_some_and(|p| p.instance == redis.instance && p.db == redis.db);
 
-    let matches_instance = |s: &State| {
-        pending_data
-            .as_ref()
-            .is_some_and(|p| p.instance == s.redis.instance)
-    };
-    let matches_db = |s: &State| {
-        pending_data
-            .as_ref()
-            .is_some_and(|p| p.instance == s.redis.instance && p.db == s.redis.db)
-    };
-
-    ui.state.revise(|s| match (kind, result) {
+    match (kind, result) {
         (1, Ok(Reply::Redis(reading))) => {
-            s.redis.pending = None;
+            redis.pending = None;
             let instances: Vec<Rc<Instance>> = reading.instances.into_iter().map(Rc::new).collect();
-            let prev = s.redis.instance.clone();
+            let prev = redis.instance.clone();
             let selected = instances
                 .iter()
-                .find(|i| i.key == s.redis.instance)
+                .find(|i| i.key == redis.instance)
                 .or(instances.first())
                 .cloned();
-            s.redis.instance = selected.as_ref().map(|i| i.key.clone()).unwrap_or_default();
-            if s.redis.instance != prev {
-                s.redis.clear_instance_views();
+            redis.instance = selected.as_ref().map(|i| i.key.clone()).unwrap_or_default();
+            if redis.instance != prev {
+                redis.clear_instance_views();
             }
-            s.redis.snapshot = selected;
-            s.redis.instances = instances;
-            s.redis.docker_error = reading.docker_error;
-            if s.redis
-                .snapshot
-                .as_ref()
-                .is_some_and(|i| i.ready_for_data())
-            {
-                if s.redis.view == View::Keys && !s.redis.keys_loaded {
-                    follow_scan = true;
-                } else if s.redis.view == View::Diagnostics && s.redis.diagnostics.is_none() {
-                    follow_diag = true;
+            redis.snapshot = selected;
+            redis.instances = instances;
+            redis.docker_error = reading.docker_error;
+            if redis.snapshot.as_ref().is_some_and(|i| i.ready_for_data()) {
+                if redis.view == View::Keys && !redis.keys_loaded {
+                    follow.scan = true;
+                } else if redis.view == View::Diagnostics && redis.diagnostics.is_none() {
+                    follow.diag = true;
                 }
             }
         }
         (1, Err(error)) => {
-            s.redis.pending = None;
-            s.redis.error = i18n::translate(&error);
+            redis.pending = None;
+            redis.error = i18n::translate(&error);
         }
         (2, Ok(Reply::RedisKeys(page))) => {
-            s.redis.keys_pending = None;
-            if matches_db(s) && page.db == s.redis.db {
-                if s.redis.scan_append {
+            redis.keys_pending = None;
+            if matches_db && page.db == redis.db {
+                if redis.scan_append {
                     for key in page.keys {
-                        if !s
-                            .redis
-                            .keys
-                            .iter()
-                            .any(|existing| existing.name == key.name)
-                        {
-                            s.redis.keys.push(key);
+                        if !redis.keys.iter().any(|existing| existing.name == key.name) {
+                            redis.keys.push(key);
                         }
                     }
                 } else {
-                    s.redis.keys = page.keys;
+                    redis.keys = page.keys;
                 }
-                s.redis.cursor = page.cursor;
-                s.redis.keys_truncated = page.truncated;
-                s.redis.keys_loaded = true;
+                redis.cursor = page.cursor;
+                redis.keys_truncated = page.truncated;
+                redis.keys_loaded = true;
             }
         }
         (2, Err(error)) => {
-            s.redis.keys_pending = None;
-            if matches_db(s) {
-                s.redis.error = i18n::translate(&error);
+            redis.keys_pending = None;
+            if matches_db {
+                redis.error = i18n::translate(&error);
             }
         }
         (3, Ok(Reply::RedisKeyValue(kv))) => {
-            s.redis.key_pending = None;
-            if matches_db(s) {
-                s.redis.edit_value = kv.string_value.clone().unwrap_or_default();
-                s.redis.edit_ttl = if kv.ttl >= 0 {
+            redis.key_pending = None;
+            if matches_db {
+                redis.edit_value = kv.string_value.clone().unwrap_or_default();
+                redis.edit_ttl = if kv.ttl >= 0 {
                     kv.ttl.to_string()
                 } else {
                     String::new()
                 };
-                s.redis.pretty_json = false;
-                s.redis.selected_key = Some(Rc::new(kv));
+                redis.pretty_json = false;
+                redis.selected_key = Some(Rc::new(kv));
             }
         }
         (3, Err(error)) => {
-            s.redis.key_pending = None;
-            if matches_db(s) {
-                s.redis.error = i18n::translate(&error);
+            redis.key_pending = None;
+            if matches_db {
+                redis.error = i18n::translate(&error);
             }
         }
         (4, Ok(Reply::RedisDiagnostics(diag))) => {
-            s.redis.diag_pending = None;
-            if matches_instance(s) {
-                s.redis.diagnostics = Some(Rc::new(diag));
+            redis.diag_pending = None;
+            if matches_instance {
+                redis.diagnostics = Some(Rc::new(diag));
             }
         }
         (4, Err(error)) => {
-            s.redis.diag_pending = None;
-            if matches_instance(s) {
-                s.redis.error = i18n::translate(&error);
+            redis.diag_pending = None;
+            if matches_instance {
+                redis.error = i18n::translate(&error);
             }
         }
         (5, Ok(Reply::RedisWritten)) => {
-            s.redis.write_pending = None;
-            let key = s.redis.after_write_key.take();
-            if matches_db(s) {
+            redis.write_pending = None;
+            let key = redis.after_write_key.take();
+            if matches_db {
                 if key.is_none() {
-                    s.redis.selected_key = None;
-                    s.redis.edit_value.clear();
-                    s.redis.edit_ttl.clear();
-                    s.redis.info = i18n::translate("Key deleted");
+                    redis.selected_key = None;
+                    redis.edit_value.clear();
+                    redis.edit_ttl.clear();
+                    redis.info = i18n::translate("Key deleted");
                 } else {
-                    s.redis.info = i18n::translate("Saved");
+                    redis.info = i18n::translate("Saved");
                 }
                 // Cancel any stale in-flight scan so the post-write refresh is never dropped.
-                s.redis.keys_pending = None;
-                follow_key = key;
-                follow_scan = true;
+                redis.keys_pending = None;
+                follow.key = key;
+                follow.scan = true;
             }
         }
         (5, Err(error)) => {
-            s.redis.write_pending = None;
-            s.redis.after_write_key = None;
-            if matches_db(s) {
-                s.redis.error = i18n::translate(&error);
+            redis.write_pending = None;
+            redis.after_write_key = None;
+            if matches_db {
+                redis.error = i18n::translate(&error);
             }
         }
         (1, _) => {
-            s.redis.pending = None;
-            s.redis.error = i18n::translate("Invalid Redis response");
+            redis.pending = None;
+            redis.error = i18n::translate("Invalid Redis response");
         }
         (2, _) => {
-            s.redis.keys_pending = None;
-            s.redis.error = i18n::translate("Invalid Redis key list response");
+            redis.keys_pending = None;
+            redis.error = i18n::translate("Invalid Redis key list response");
         }
         (3, _) => {
-            s.redis.key_pending = None;
-            s.redis.error = i18n::translate("Invalid Redis key value response");
+            redis.key_pending = None;
+            redis.error = i18n::translate("Invalid Redis key value response");
         }
         (4, _) => {
-            s.redis.diag_pending = None;
-            s.redis.error = i18n::translate("Invalid Redis diagnostics response");
+            redis.diag_pending = None;
+            redis.error = i18n::translate("Invalid Redis diagnostics response");
         }
         _ => {
-            s.redis.write_pending = None;
-            s.redis.error = i18n::translate("Invalid Redis response");
+            redis.write_pending = None;
+            redis.error = i18n::translate("Invalid Redis response");
         }
-    });
+    }
 
-    if follow_scan {
+    if *target == session_routing::Target::Parked {
+        return Ok(FollowUp::default());
+    }
+    Ok(follow)
+}
+
+pub(crate) fn run_follow_up(ui: &Ui, follow: FollowUp) {
+    if follow.scan {
         ui.redis_scan(false, false);
     }
-    if let Some(key) = follow_key {
+    if let Some(key) = follow.key {
         ui.redis_select_key(key, false);
     }
-    if follow_diag {
+    if follow.diag {
         ui.redis_diagnostics();
     }
-    None
 }
 
 fn navigation(ui: Ui) -> impl Widget {
@@ -2410,8 +2417,17 @@ mod tests {
                 if let Action::ServerApps(action) = req.action {
                     let res = server_apps_worker::handle(&session, action, &|| true)
                         .map_err(|e| format!("{e:#}"));
-                    let unhandled = event(&ui, req.serial, res);
-                    assert!(unhandled.is_none(), "Redis UI must handle its own replies");
+                    let outcome = ui.state.revise(|s| {
+                        let mut session = s.session_mut();
+                        apply(
+                            &mut session,
+                            &session_routing::Target::Active,
+                            req.serial,
+                            res,
+                        )
+                    });
+                    let follow = outcome.ok().expect("Redis UI must handle its own replies");
+                    run_follow_up(&ui, follow);
                     renderer
                         .flush()
                         .map_err(|e| anyhow::anyhow!("Flush failed: {e:?}"))?;

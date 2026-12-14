@@ -32,7 +32,7 @@ pub(crate) struct DockerState {
     selected_volume: String,
     details: Option<ContainerDetails>,
     volume: Option<VolumeDetails>,
-    pending: Option<u64>,
+    pub(crate) pending: Option<u64>,
     pub(crate) view: u8,
     filter: String,
     running_only: bool,
@@ -354,93 +354,151 @@ fn parse_cpu(text: &str) -> anyhow::Result<u32> {
         .ok_or_else(|| anyhow::anyhow!("CPU limit is too large"))
 }
 
-pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, String>) {
-    let Some(result) = mirrors::event(ui, serial, result) else {
-        return;
+pub(crate) enum FollowUp {
+    None,
+    Log(String),
+    Cleanup(cleanup::FollowUp),
+    RereadLogins,
+    Operated {
+        close_dialog: bool,
+        refresh_inventory: bool,
+    },
+    Select(String),
+}
+
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
+    serial: u64,
+    result: std::result::Result<Reply, String>,
+) -> std::result::Result<FollowUp, Box<std::result::Result<Reply, String>>> {
+    let Some(result) = mirrors::apply(session, serial, result) else {
+        return Ok(FollowUp::None);
     };
-    let Some(result) = pull::event(ui, serial, result) else {
-        return;
+    let Some(result) = pull::apply(session, serial, result) else {
+        return Ok(FollowUp::None);
     };
-    let Some(result) = run::event(ui, serial, result) else {
-        return;
+    let Some(result) = run::apply(session, serial, result) else {
+        return Ok(FollowUp::None);
     };
-    let Some(result) = cleanup::event(ui, serial, result) else {
-        return;
+    let result = match cleanup::apply(session, target, serial, result) {
+        Ok(cleanup::FollowUp::None) => return Ok(FollowUp::None),
+        Ok(follow) => return Ok(FollowUp::Cleanup(follow)),
+        Err(remaining) => *remaining,
     };
-    let Some(result) = login::event(ui, serial, result) else {
-        return;
+    let result = match login::apply(session, target, serial, result) {
+        Ok(true) => return Ok(FollowUp::RereadLogins),
+        Ok(false) => return Ok(FollowUp::None),
+        Err(remaining) => *remaining,
     };
-    let Some(result) = networks::event(ui, serial, result) else {
-        return;
+    let Some(result) = networks::apply(session, serial, result) else {
+        return Ok(FollowUp::None);
     };
-    if !ui.state.with(|s| s.docker.pending == Some(serial)) {
-        return;
+    if session.docker.pending != Some(serial) {
+        return match result {
+            Ok(
+                Reply::Snapshot(_)
+                | Reply::Container(_)
+                | Reply::Images(_)
+                | Reply::ContainerStats(_)
+                | Reply::Volume(_)
+                | Reply::Logs(_),
+            ) => Ok(FollowUp::None),
+            other => Err(Box::new(other)),
+        };
     }
     let mut select_after = None;
-    let mut refresh = false;
-    let mut close = false;
-    ui.state.revise(|s| {
-        s.docker.pending = None;
-        match result {
-            Ok(Reply::Snapshot(snapshot)) => {
-                let still_present = snapshot
-                    .containers
-                    .iter()
-                    .any(|c| c.id == s.docker.selected);
-                if !still_present {
-                    s.docker.selected.clear();
-                    s.docker.detail_open = false;
-                }
-                s.docker.details = None;
-                s.docker.volume = None;
-                s.docker.logs = None;
-                if s.docker.view == 0 && s.docker.detail_open {
-                    select_after = Some(s.docker.selected.clone());
-                }
-                s.docker.snapshot = Some(snapshot);
+    let mut operated = false;
+    session.docker.pending = None;
+    match result {
+        Ok(Reply::Snapshot(snapshot)) => {
+            let still_present = snapshot
+                .containers
+                .iter()
+                .any(|c| c.id == session.docker.selected);
+            if !still_present {
+                session.docker.selected.clear();
+                session.docker.detail_open = false;
             }
-            Ok(Reply::Container(details)) if details.id == s.docker.selected => {
-                s.docker.details = Some(details)
+            session.docker.details = None;
+            session.docker.volume = None;
+            session.docker.logs = None;
+            if session.docker.view == 0 && session.docker.detail_open {
+                select_after = Some(session.docker.selected.clone());
             }
-            Ok(Reply::Images(images)) => s.docker.images = images,
-            Ok(Reply::ContainerStats(stats)) => s.docker.stats = Some(stats),
-            Ok(Reply::Volume(volume)) if volume.name == s.docker.selected_volume => {
-                s.docker.volume = Some(volume)
-            }
-            Ok(Reply::Logs(logs)) => {
-                s.docker.logs = Some(LogView {
-                    reply: serial,
-                    text: logs.into(),
-                })
-            }
-            Ok(Reply::Operated) => {
-                refresh = true;
-                close = true;
-                s.docker.status = "Docker operation completed".into();
-            }
-            Err(error) => s.docker.error = error,
-            _ => s.docker.error = "Invalid Docker response".into(),
+            session.docker.snapshot = Some(snapshot);
         }
-    });
-    if close {
-        if ui.state.with(|s| {
-            matches!(
-                s.dialog,
-                Some(Dialog::DockerAction | Dialog::DockerConfigure)
-            )
-        }) {
-            ui.close_dialog();
+        Ok(Reply::Container(details)) if details.id == session.docker.selected => {
+            session.docker.details = Some(details)
         }
-        ui.state.revise(|s| s.docker.target = None);
-        ui.log("Docker operation completed");
+        Ok(Reply::Images(images)) => session.docker.images = images,
+        Ok(Reply::ContainerStats(stats)) => session.docker.stats = Some(stats),
+        Ok(Reply::Volume(volume)) if volume.name == session.docker.selected_volume => {
+            session.docker.volume = Some(volume)
+        }
+        Ok(Reply::Logs(logs)) => {
+            session.docker.logs = Some(LogView {
+                reply: serial,
+                text: logs.into(),
+            })
+        }
+        Ok(Reply::Operated) => {
+            operated = true;
+            session.docker.status = "Docker operation completed".into();
+        }
+        Err(error) => session.docker.error = error,
+        _ => session.docker.error = "Invalid Docker response".into(),
     }
-    if refresh {
-        ui.docker_refresh();
-        if ui.state.with(|s| s.software.app_center.inventory.is_some()) {
-            ui.refresh_software_inventory();
+    if operated {
+        session.docker.target = None;
+        let close_dialog = matches!(
+            *session.dialog,
+            Some(Dialog::DockerAction | Dialog::DockerConfigure)
+        );
+        if *target == session_routing::Target::Parked {
+            if close_dialog {
+                *session.dialog = None;
+                session.dialog_error.clear();
+            }
+            return Ok(FollowUp::Log(prepare_log(
+                "Docker operation completed",
+                session.secret,
+            )));
         }
-    } else if let Some(id) = select_after {
-        ui.docker_select(id);
+        let refresh_inventory = session.software.app_center.inventory.is_some();
+        return Ok(FollowUp::Operated {
+            close_dialog,
+            refresh_inventory,
+        });
+    }
+    if *target == session_routing::Target::Active
+        && let Some(id) = select_after
+    {
+        return Ok(FollowUp::Select(id));
+    }
+    Ok(FollowUp::None)
+}
+
+pub(crate) fn run_follow_up(ui: &Ui, follow: FollowUp) {
+    match follow {
+        FollowUp::None => {}
+        FollowUp::Log(log) => ui.record_log(log),
+        FollowUp::Cleanup(follow) => cleanup::run_follow_up(ui, follow),
+        FollowUp::RereadLogins => login::reread(ui),
+        FollowUp::Operated {
+            close_dialog,
+            refresh_inventory,
+        } => {
+            if close_dialog {
+                ui.close_dialog();
+            }
+            ui.log("Docker operation completed");
+            ui.docker_refresh();
+            if refresh_inventory {
+                ui.refresh_software_inventory();
+            }
+        }
+        FollowUp::Select(id) => ui.docker_select(id),
     }
 }
 

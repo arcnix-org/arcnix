@@ -151,50 +151,43 @@ impl Ui {
 }
 
 /// Handles replies for the mirrors dialog and passes on the rest.
-pub(super) fn event(
-    ui: &Ui,
+pub(super) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    let (read, test) = ui.state.with(|s| {
-        let m = &s.docker.mirrors;
-        (
-            m.pending == Some(serial),
-            m.tests
-                .iter()
-                .find(|(id, _)| *id == serial)
-                .map(|(_, mirror)| mirror.clone()),
-        )
-    });
-    if read {
-        ui.state.revise(|s| {
-            let m = &mut s.docker.mirrors;
-            m.pending = None;
-            match result {
-                Ok(Reply::DockerDaemon(daemon)) => {
-                    m.list = daemon.configured();
-                    m.daemon = Some(daemon);
-                }
-                Err(error) => m.error = error,
-                _ => m.error = i18n::translate("Invalid Docker response"),
+    let m = &mut session.docker.mirrors;
+    if m.pending == Some(serial) {
+        m.pending = None;
+        match result {
+            Ok(Reply::DockerDaemon(daemon)) => {
+                m.list = daemon.configured();
+                m.daemon = Some(daemon);
             }
-        });
+            Err(error) => m.error = error,
+            _ => m.error = i18n::translate("Invalid Docker response"),
+        }
         return None;
     }
+    let test = m
+        .tests
+        .iter()
+        .find(|(id, _)| *id == serial)
+        .map(|(_, mirror)| mirror.clone());
     let Some(mirror) = test else {
-        return Some(result);
-    };
-    ui.state.revise(|s| {
-        let m = &mut s.docker.mirrors;
-        m.tests.retain(|(id, _)| *id != serial);
-        let (text, tone) = match result {
-            Ok(Reply::MirrorTest(test)) => result_text(&test),
-            Err(error) => (error, "failed"),
-            _ => (i18n::translate("Invalid Docker response"), "failed"),
+        return match result {
+            Ok(Reply::DockerDaemon(_) | Reply::MirrorTest(_)) => None,
+            other => Some(other),
         };
-        m.results.retain(|(address, ..)| *address != mirror);
-        m.results.push((mirror, text, tone));
-    });
+    };
+    m.tests.retain(|(id, _)| *id != serial);
+    let (text, tone) = match result {
+        Ok(Reply::MirrorTest(test)) => result_text(&test),
+        Err(error) => (error, "failed"),
+        _ => (i18n::translate("Invalid Docker response"), "failed"),
+    };
+    m.results.retain(|(address, ..)| *address != mirror);
+    m.results.push((mirror, text, tone));
     None
 }
 

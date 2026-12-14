@@ -325,28 +325,26 @@ impl Ui {
         }
     }
 }
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<server_apps_worker::Reply, String>,
 ) -> Option<std::result::Result<server_apps_worker::Reply, String>> {
-    if !ui
-        .state
-        .with(|s| s.software.app_center.pending == Some(serial))
-    {
-        return Some(result);
+    if session.software.app_center.pending != Some(serial) {
+        return match result {
+            Ok(server_apps_worker::Reply::SoftwareInventory(_)) => None,
+            other => Some(other),
+        };
     }
-    ui.state.revise(|s| {
-        s.software.app_center.pending = None;
-        match result {
-            Ok(server_apps_worker::Reply::SoftwareInventory(inv)) => {
-                s.software.app_center.error = inv.errors.join("\n");
-                s.software.app_center.inventory = Some(inv)
-            }
-            Err(e) => s.software.app_center.error = e,
-            _ => s.software.app_center.error = "Invalid software inventory response".into(),
+    session.software.app_center.pending = None;
+    match result {
+        Ok(server_apps_worker::Reply::SoftwareInventory(inv)) => {
+            session.software.app_center.error = inv.errors.join("\n");
+            session.software.app_center.inventory = Some(inv)
         }
-    });
+        Err(e) => session.software.app_center.error = e,
+        _ => session.software.app_center.error = "Invalid software inventory response".into(),
+    }
     None
 }
 fn primary_button(ui: Ui, app: App, class: &'static str) -> sapid::Button {

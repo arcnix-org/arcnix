@@ -175,50 +175,73 @@ impl Ui {
     }
 }
 
+pub(crate) enum FollowUp {
+    None,
+    RefreshImages,
+    Cleaned { close_dialog: bool },
+}
+
 /// Takes cleanup replies and passes on the rest.
-pub(super) fn event(
-    ui: &Ui,
+pub(super) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
-    if !ui.state.with(|s| s.docker.cleanup.pending == Some(serial)) {
-        return Some(result);
+) -> std::result::Result<FollowUp, Box<std::result::Result<Reply, String>>> {
+    if session.docker.cleanup.pending != Some(serial) {
+        return match result {
+            Ok(Reply::DiskUsage(_) | Reply::Cleaned(_)) => Ok(FollowUp::None),
+            other => Err(Box::new(other)),
+        };
     }
+    let c = &mut session.docker.cleanup;
+    c.pending = None;
     let mut cleaned = false;
     let mut failed = false;
-    ui.state.revise(|s| {
-        let c = &mut s.docker.cleanup;
-        c.pending = None;
-        match result {
-            Ok(Reply::DiskUsage(usage)) => c.usage = Some(usage),
-            Ok(Reply::Cleaned(summary)) => {
-                c.result = summary;
-                cleaned = true;
-            }
-            Err(error) => {
-                // A cleanup that timed out may still have removed some images.
-                failed = c.usage.is_some() || c.target.is_some();
-                c.error = error;
-            }
-            _ => c.error = "Invalid Docker response".into(),
+    match result {
+        Ok(Reply::DiskUsage(usage)) => c.usage = Some(usage),
+        Ok(Reply::Cleaned(summary)) => {
+            c.result = summary;
+            cleaned = true;
         }
-    });
-    if failed {
-        ui.docker_send(AppAction::DockerImages);
+        Err(error) => {
+            // A cleanup that timed out may still have removed some images.
+            failed = c.usage.is_some() || c.target.is_some();
+            c.error = error;
+        }
+        _ => c.error = "Invalid Docker response".into(),
+    }
+    if *target == session_routing::Target::Parked {
+        if cleaned && *session.dialog == Some(Dialog::DockerRemoveImage) {
+            *session.dialog = None;
+            session.dialog_error.clear();
+        }
+        return Ok(FollowUp::None);
     }
     if cleaned {
-        if ui
-            .state
-            .with(|s| s.dialog == Some(Dialog::DockerRemoveImage))
-        {
-            ui.close_dialog();
-        } else {
-            ui.docker_cleanup_send(AppAction::DockerDiskUsage);
-        }
-        // The list shown behind the dialog has changed.
-        ui.docker_send(AppAction::DockerImages);
+        let close_dialog = *session.dialog == Some(Dialog::DockerRemoveImage);
+        return Ok(FollowUp::Cleaned { close_dialog });
     }
-    None
+    if failed {
+        return Ok(FollowUp::RefreshImages);
+    }
+    Ok(FollowUp::None)
+}
+
+pub(super) fn run_follow_up(ui: &Ui, follow: FollowUp) {
+    match follow {
+        FollowUp::None => {}
+        FollowUp::RefreshImages => ui.docker_send(AppAction::DockerImages),
+        FollowUp::Cleaned { close_dialog } => {
+            if close_dialog {
+                ui.close_dialog();
+            } else {
+                ui.docker_cleanup_send(AppAction::DockerDiskUsage);
+            }
+            // The list shown behind the dialog has changed.
+            ui.docker_send(AppAction::DockerImages);
+        }
+    }
 }
 
 fn usage_label(kind: &str) -> &'static str {
