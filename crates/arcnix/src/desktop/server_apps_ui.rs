@@ -484,13 +484,6 @@ pub(crate) fn resource_interval(s: &State) -> u64 {
 pub(crate) fn settings_visible(s: &State) -> bool {
     server_desktop::visible(s) && s.workspace_page == WorkspacePage::Settings
 }
-pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, String>) {
-    if let Some(result) = software::server_reply(ui, serial, result)
-        && let Some(result) = redis_ui::event(ui, serial, result)
-    {
-        docker_ui::event(ui, serial, result);
-    }
-}
 
 pub(crate) enum SessionFollowUp {
     None,
@@ -511,6 +504,8 @@ pub(crate) enum SessionFollowUp {
     CaddyCertificates,
     ScheduleReopenDialog,
     ScheduleRefreshKeepingError,
+    Redis(redis_ui::FollowUp),
+    Docker(docker_ui::FollowUp),
 }
 
 impl Ui {
@@ -520,34 +515,29 @@ impl Ui {
         server: &Option<String>,
         serial: u64,
         result: std::result::Result<Reply, String>,
-    ) -> Option<Box<std::result::Result<Reply, String>>> {
+    ) {
         match self.state.revise(|s| {
             s.apply_session_server_app_reply(target, server, serial, result, &self.store)
         }) {
-            Ok(SessionFollowUp::None) => None,
+            // Stale and duplicate replies need no further delivery.
+            Ok(SessionFollowUp::None) | Err(_) => {}
             Ok(SessionFollowUp::Log(log)) => {
                 self.record_log(log);
-                None
             }
             Ok(SessionFollowUp::SendDesktopSync) => {
                 self.send_desktop_sync();
-                None
             }
             Ok(SessionFollowUp::RefreshClock) => {
                 self.refresh_desktop_clock();
-                None
             }
             Ok(SessionFollowUp::RefreshProcesses) => {
                 processes_ui::finish_stale_refresh(self);
-                None
             }
             Ok(SessionFollowUp::RefreshAfterProcessSignal) => {
                 processes_ui::refresh_after_signal(self);
-                None
             }
             Ok(SessionFollowUp::AgentThink) => {
                 self.agent_think();
-                None
             }
             Ok(SessionFollowUp::RememberImageOpen(path)) => {
                 file_open::remember(
@@ -555,48 +545,43 @@ impl Ui {
                     &path,
                     arcnix_core::files::file_associations::FileApp::ImageViewer,
                 );
-                None
             }
             Ok(SessionFollowUp::PickerReadDirectory(path)) => {
                 desktop_file_picker::read_directory(self, path);
-                None
             }
             #[cfg(windows)]
             Ok(SessionFollowUp::BrowserCookiesTick) => {
                 browser_cookies::tick(self);
-                None
             }
             Ok(SessionFollowUp::RefreshDesktopItems) => {
                 self.refresh_desktop_items(true);
-                None
             }
             Ok(SessionFollowUp::NavigateFiles(path)) => {
                 file_browser::navigate(self, true, path);
-                None
             }
             Ok(SessionFollowUp::OpenRemoteFile(path)) => {
                 file_browser::open_remote_file(self, &path);
-                None
             }
             Ok(SessionFollowUp::NginxCertificates) => {
                 self.nginx_certificates();
-                None
             }
             Ok(SessionFollowUp::CaddyCertificates) => {
                 self.caddy_certificates();
-                None
             }
             Ok(SessionFollowUp::ScheduleReopenDialog) => {
                 let error = self.state.with(|s| s.dialog_error.clone());
                 self.open_dialog(Dialog::ScheduleChange);
                 self.state.revise(|s| s.dialog_error = error);
-                None
             }
             Ok(SessionFollowUp::ScheduleRefreshKeepingError) => {
                 schedule_ui::refresh_keeping_error(self);
-                None
             }
-            Err(remaining) => Some(remaining),
+            Ok(SessionFollowUp::Redis(follow)) => {
+                redis_ui::run_follow_up(self, follow);
+            }
+            Ok(SessionFollowUp::Docker(follow)) => {
+                docker_ui::run_follow_up(self, follow);
+            }
         }
     }
 }
@@ -749,12 +734,25 @@ impl State {
         let Some(result) = firewall_ui::apply(&mut session, serial, result) else {
             return Ok(SessionFollowUp::None);
         };
-        match schedule_ui::apply(&mut session, target, serial, result) {
-            Ok(schedule_ui::FollowUp::None) => Ok(SessionFollowUp::None),
-            Ok(schedule_ui::FollowUp::ReopenDialog) => Ok(SessionFollowUp::ScheduleReopenDialog),
-            Ok(schedule_ui::FollowUp::RefreshKeepingError) => {
-                Ok(SessionFollowUp::ScheduleRefreshKeepingError)
+        let result = match schedule_ui::apply(&mut session, target, serial, result) {
+            Ok(schedule_ui::FollowUp::None) => return Ok(SessionFollowUp::None),
+            Ok(schedule_ui::FollowUp::ReopenDialog) => {
+                return Ok(SessionFollowUp::ScheduleReopenDialog);
             }
+            Ok(schedule_ui::FollowUp::RefreshKeepingError) => {
+                return Ok(SessionFollowUp::ScheduleRefreshKeepingError);
+            }
+            Err(remaining) => *remaining,
+        };
+        let Some(result) = software::apply_server_reply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let result = match redis_ui::apply(&mut session, target, serial, result) {
+            Ok(follow) => return Ok(SessionFollowUp::Redis(follow)),
+            Err(remaining) => *remaining,
+        };
+        match docker_ui::apply(&mut session, target, serial, result) {
+            Ok(follow) => Ok(SessionFollowUp::Docker(follow)),
             Err(remaining) => Err(remaining),
         }
     }
@@ -1939,6 +1937,71 @@ mod layout_tests {
         );
         assert_eq!(state.parked[&key].server_apps.device.pending, Some(20));
         assert!(state.parked[&key].server_apps.device.error.is_empty());
+    }
+
+    #[test]
+    fn parked_software_redis_and_docker_replies_stay_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("A".to_owned());
+        state.selected = Some("B".into());
+        state.software.pending = Some(50);
+        state.redis.pending = Some(51);
+        state.docker.pending = Some(52);
+        state.dialog = Some(Dialog::DockerAction);
+
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.software.pending = Some(10);
+        parked.redis.pending = Some(11);
+        parked.docker.pending = Some(12);
+        parked.dialog = Some(Dialog::DockerAction);
+        state.parked.insert(key.clone(), parked);
+
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                10,
+                Err("pkg err".into()),
+                &store
+            ),
+            Ok(SessionFollowUp::None)
+        ));
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                11,
+                Err("redis err".into()),
+                &store,
+            ),
+            Ok(SessionFollowUp::Redis(_))
+        ));
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                12,
+                Ok(Reply::Operated),
+                &store
+            ),
+            Ok(SessionFollowUp::Docker(docker_ui::FollowUp::Log(_)))
+        ));
+
+        let owner = &state.parked[&key];
+        assert!(owner.software.pending.is_none());
+        assert_eq!(owner.software.error, "pkg err");
+        assert!(owner.redis.pending.is_none());
+        assert!(owner.docker.pending.is_none());
+        assert!(owner.dialog.is_none());
+
+        assert_eq!(state.software.pending, Some(50));
+        assert!(state.software.error.is_empty());
+        assert_eq!(state.redis.pending, Some(51));
+        assert_eq!(state.docker.pending, Some(52));
+        assert!(state.dialog == Some(Dialog::DockerAction));
     }
 
     #[test]

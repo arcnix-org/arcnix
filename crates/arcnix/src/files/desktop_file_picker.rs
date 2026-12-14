@@ -482,18 +482,16 @@ pub(crate) fn apply(
         .desktop_file_picker
         .as_ref()
         .is_some_and(|d| matches!(d.collection, Some(Collection::Favorite(_))));
-    if favorite
+    // Only the active picker can submit a Children request. Keep the folder
+    // selectable in a parked picker so it can be opened on return.
+    if *target == session_routing::Target::Active
+        && favorite
         && let Ok(entries) = &result
         && let [entry] = entries.as_slice()
         && entry.is_dir
+        && !entry.is_symlink
     {
-        if *target == session_routing::Target::Active {
-            return Ok(Some(entry.path.clone()));
-        }
-        if let Some(directory) = &mut *session.desktop_file_picker {
-            directory.request = None;
-        }
-        return Ok(None);
+        return Ok(Some(entry.path.clone()));
     }
     if let Some(directory) = &mut *session.desktop_file_picker {
         directory.listed(result);
@@ -882,6 +880,44 @@ fn listing(ui: Ui, formats: Formats) -> impl Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_favorite_keeps_the_folder_without_requesting_children() {
+        use session_routing::Target;
+        for target in [Target::Parked, Target::Active] {
+            let mut session = ServerSession::new(String::new());
+            session.dialog = Some(Dialog::OpenDesktopFile(Purpose::Image));
+            session.desktop_file_picker = Some(Directory {
+                collection: Some(Collection::Favorite("/photos".into())),
+                request: Some(8),
+                ..Default::default()
+            });
+            let folder = FileEntry {
+                name: "photos".into(),
+                path: "/photos".into(),
+                is_symlink: false,
+                hidden_attribute: false,
+                is_dir: true,
+                size: 0,
+                modified: None,
+                permissions: None,
+            };
+            let follow = apply(
+                &mut session.session_mut(),
+                &target,
+                8,
+                Ok(server_apps_worker::Reply::PickerEntries(vec![folder])),
+            );
+            if target == Target::Active {
+                assert!(matches!(follow, Ok(Some(path)) if path == "/photos"));
+            } else {
+                assert!(matches!(follow, Ok(None)));
+                let picker = session.desktop_file_picker.unwrap();
+                assert!(picker.request.is_none());
+                assert_eq!(picker.entries[0].path, "/photos");
+            }
+        }
+    }
 
     #[test]
     fn child_listings_require_a_live_picker_and_filter_symbolic_links() {

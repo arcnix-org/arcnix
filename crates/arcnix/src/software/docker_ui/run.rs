@@ -161,50 +161,51 @@ impl Ui {
 }
 
 /// Takes the image's ports and volumes and passes on other replies.
-pub(super) fn event(
-    ui: &Ui,
+pub(super) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    if !ui.state.with(|s| s.docker.run.config == Some(serial)) {
-        return Some(result);
+    if session.docker.run.config != Some(serial) {
+        return match result {
+            Ok(Reply::ImageConfig(_)) => None,
+            other => Some(other),
+        };
     }
-    ui.state.revise(|s| {
-        let run = &mut s.docker.run;
-        run.config = None;
-        // Without the image's settings the dialog still works; the user adds
-        // ports and volumes by hand.
-        if let Ok(Reply::ImageConfig(config)) = result {
-            if run.ports.is_empty() {
-                run.ports = config
-                    .ports
-                    .iter()
-                    .map(|(port, protocol)| PortRow {
-                        address: "127.0.0.1".into(),
-                        host: port.to_string(),
-                        container: port.to_string(),
-                        udp: *protocol == Protocol::Udp,
-                    })
-                    .collect();
-            }
-            if run.volumes.is_empty() {
-                run.volumes = config
-                    .volumes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, path)| VolumeRow {
-                        source: if config.volumes.len() == 1 {
-                            "data".into()
-                        } else {
-                            format!("data-{}", i + 1)
-                        },
-                        target: path.clone(),
-                        read_only: false,
-                    })
-                    .collect();
-            }
+    let run = &mut session.docker.run;
+    run.config = None;
+    // Without the image's settings the dialog still works; the user adds
+    // ports and volumes by hand.
+    if let Ok(Reply::ImageConfig(config)) = result {
+        if run.ports.is_empty() {
+            run.ports = config
+                .ports
+                .iter()
+                .map(|(port, protocol)| PortRow {
+                    address: "127.0.0.1".into(),
+                    host: port.to_string(),
+                    container: port.to_string(),
+                    udp: *protocol == Protocol::Udp,
+                })
+                .collect();
         }
-    });
+        if run.volumes.is_empty() {
+            run.volumes = config
+                .volumes
+                .iter()
+                .enumerate()
+                .map(|(i, path)| VolumeRow {
+                    source: if config.volumes.len() == 1 {
+                        "data".into()
+                    } else {
+                        format!("data-{}", i + 1)
+                    },
+                    target: path.clone(),
+                    read_only: false,
+                })
+                .collect();
+        }
+    }
     None
 }
 

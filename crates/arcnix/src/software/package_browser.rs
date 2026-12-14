@@ -162,52 +162,53 @@ pub(crate) fn event(ui: &Ui, serial: u64, event: Event) {
             if !ui.state.with(|s| s.software.pending == Some(serial)) {
                 return;
             }
-            ui.state.revise(|s| {
-                s.software.pending = None;
-                match result {
-                    Ok(page) => {
-                        s.software.cursor = page.cursor;
-                        s.software.has_next = page.truncated;
-                        s.software.status = if let Some(cursor) = &s.software.cursor {
-                            format!("第 {} 页 · {} 项", cursor.number(), page.rows.len())
-                        } else {
-                            match (s.software.installed_view, page.truncated) {
-                                (true, true) => {
-                                    format!("已安装软件 · 仅显示前 {} 项", page.rows.len())
-                                }
-                                (false, true) => format!(
-                                    "搜索结果 · 仅显示前 {} 项，请缩小搜索范围",
-                                    page.rows.len()
-                                ),
-                                (installed, false) => format!(
-                                    "{} · {} 项",
-                                    if installed {
-                                        "已安装软件"
-                                    } else {
-                                        "搜索结果"
-                                    },
-                                    page.rows.len()
-                                ),
-                            }
-                        };
-                        s.software.packages = page.rows;
-                        s.software.error.clear();
+            ui.state.revise(|s| apply_packages(&mut s.software, result));
+        }
+    }
+}
+
+fn apply_packages(software: &mut SoftwareState, result: anyhow::Result<PackagePage>) {
+    software.pending = None;
+    match result {
+        Ok(page) => {
+            software.cursor = page.cursor;
+            software.has_next = page.truncated;
+            software.status = if let Some(cursor) = &software.cursor {
+                format!("第 {} 页 · {} 项", cursor.number(), page.rows.len())
+            } else {
+                match (software.installed_view, page.truncated) {
+                    (true, true) => {
+                        format!("已安装软件 · 仅显示前 {} 项", page.rows.len())
                     }
-                    Err(error) => {
-                        if error.is::<InventoryChanged>()
-                            && let Some(cursor) = &mut s.software.cursor
-                        {
-                            cursor.invalidate();
-                            s.software.error = "软件包清单已变化，请重新加载列表。".into();
-                        } else {
-                            s.software.error = format!("{error:#}");
-                        }
-                        if s.software.cursor.is_none() {
-                            s.software.status = "软件包查询失败".into();
-                        }
+                    (false, true) => {
+                        format!("搜索结果 · 仅显示前 {} 项，请缩小搜索范围", page.rows.len())
                     }
+                    (installed, false) => format!(
+                        "{} · {} 项",
+                        if installed {
+                            "已安装软件"
+                        } else {
+                            "搜索结果"
+                        },
+                        page.rows.len()
+                    ),
                 }
-            });
+            };
+            software.packages = page.rows;
+            software.error.clear();
+        }
+        Err(error) => {
+            if error.is::<InventoryChanged>()
+                && let Some(cursor) = &mut software.cursor
+            {
+                cursor.invalidate();
+                software.error = "软件包清单已变化，请重新加载列表。".into();
+            } else {
+                software.error = format!("{error:#}");
+            }
+            if software.cursor.is_none() {
+                software.status = "软件包查询失败".into();
+            }
         }
     }
 }
@@ -540,13 +541,16 @@ pub(super) fn software_source(s: &State) -> Source {
         )
     }
 }
-pub(crate) fn server_reply(
-    ui: &Ui,
+pub(crate) fn apply_server_reply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<server_apps_worker::Reply, String>,
 ) -> Option<std::result::Result<server_apps_worker::Reply, String>> {
-    if !ui.state.with(|s| s.software.pending == Some(serial)) {
-        return app_center_ui::event(ui, serial, result);
+    if session.software.pending != Some(serial) {
+        if matches!(result, Ok(server_apps_worker::Reply::SoftwarePackages(_))) {
+            return None;
+        }
+        return app_center_ui::apply(session, serial, result);
     }
     let result = match result {
         Ok(server_apps_worker::Reply::SoftwarePackages(rows)) => Ok(PackagePage {
@@ -557,7 +561,7 @@ pub(crate) fn server_reply(
         Err(e) => Err(anyhow::Error::msg(e)),
         _ => Err(anyhow::anyhow!("Invalid software query response")),
     };
-    event(ui, serial, Event::Packages(result));
+    apply_packages(session.software, result);
     None
 }
 pub(crate) fn packages(ui: Ui) -> impl Widget {

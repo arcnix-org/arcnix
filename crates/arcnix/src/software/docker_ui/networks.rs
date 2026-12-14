@@ -73,23 +73,24 @@ pub(super) fn can_shell(s: &State) -> bool {
 }
 
 /// Takes the network list and passes on other replies.
-pub(super) fn event(
-    ui: &Ui,
+pub(super) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    if !ui.state.with(|s| s.docker.networks.pending == Some(serial)) {
-        return Some(result);
+    if session.docker.networks.pending != Some(serial) {
+        return match result {
+            Ok(Reply::Networks(_)) => None,
+            other => Some(other),
+        };
     }
-    ui.state.revise(|s| {
-        let n = &mut s.docker.networks;
-        n.pending = None;
-        match result {
-            Ok(Reply::Networks(list)) => n.list = Some(list),
-            Err(error) => n.error = error,
-            _ => n.error = "Invalid Docker response".into(),
-        }
-    });
+    let n = &mut session.docker.networks;
+    n.pending = None;
+    match result {
+        Ok(Reply::Networks(list)) => n.list = Some(list),
+        Err(error) => n.error = error,
+        _ => n.error = "Invalid Docker response".into(),
+    }
     None
 }
 

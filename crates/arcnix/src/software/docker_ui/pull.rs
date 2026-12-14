@@ -78,21 +78,19 @@ impl Ui {
 }
 
 /// Takes the image list sent after a pull and passes on other replies.
-pub(super) fn event(
-    ui: &Ui,
+pub(super) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    if !ui.state.with(|s| s.docker.pull.refresh == Some(serial)) {
+    if session.docker.pull.refresh != Some(serial) {
         return Some(result);
     }
-    ui.state.revise(|s| {
-        s.docker.pull.refresh = None;
-        // A failed refresh leaves the list as it was; Refresh shows the error.
-        if let Ok(Reply::Images(images)) = result {
-            s.docker.images = images;
-        }
-    });
+    session.docker.pull.refresh = None;
+    // A failed refresh leaves the list as it was; Refresh shows the error.
+    if let Ok(Reply::Images(images)) = result {
+        session.docker.images = images;
+    }
     None
 }
 
