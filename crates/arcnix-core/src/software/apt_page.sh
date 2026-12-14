@@ -20,22 +20,25 @@ records() {
     esac
 }
 
+awk_bin=awk
+if command -v mawk >/dev/null 2>&1; then
+    awk_bin=mawk
+fi
+
 names=
 if [[ "$mode" == versions ]]; then names="$*"; fi
-records "$@" | awk -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -v offset="$offset" '
+
+page() {
+    "$awk_bin" -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -v offset="$offset" '
     BEGIN {
-        printf "%s", "" | "sha256sum"
         n = split(names, list, " ")
         for (i = 1; i <= n; i++) wanted[list[i]] = 1
     }
-    # Hash the entire ordered producer, including rows outside the window.
-    # The digest is emitted after flushing the page, with no server-side state.
-    { print $0 | "sha256sum" }
     length($0) >= 65536 { print "Package record exceeds 64 KiB" > "/dev/stderr"; exit 1 }
     {
         if (mode == "search") {
-            # The first occurrence wins in search. Keep hashing and validating
-            # record lengths, but skip parsing names after the lookahead row.
+            # The first occurrence wins in search. Keep validating record
+            # lengths, but skip parsing names after the lookahead row.
             if (count >= offset + limit) next
             pos = index($0, " - ")
             if (!pos) next
@@ -57,8 +60,22 @@ records "$@" | awk -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -
             if (count > offset) print
         }
     }
-    END {
-        fflush()
-        if (close("sha256sum")) exit 1
-    }
 '
+}
+
+# Keep page rows streaming to the caller. Capture just the digest in memory
+# and emit it last, even when the producer fails after a full page.
+exec {rows_fd}>&1 || exit 1
+digest=$(
+    exec {hash_fd}> >(sha256sum) || exit 1
+    hash_pid=$!
+    records "$@" | tee "/dev/fd/$hash_fd" | page >&"$rows_fd"
+    status=$?
+    exec {hash_fd}>&-
+    wait "$hash_pid" || exit 1
+    exit "$status"
+)
+status=$?
+[[ $digest =~ ^[0-9a-f]{64}"  -"$ ]] || exit 1
+printf '%s\n' "$digest" || exit 1
+exit "$status"

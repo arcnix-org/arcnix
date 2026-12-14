@@ -910,6 +910,8 @@ export -f apt-cache dpkg-query
             let result = std::process::Command::new("bash")
                 .args(["-c", &command])
                 .env("status", code)
+                // A read-only inventory must not need a writable remote temp directory.
+                .env("TMPDIR", "/dev/null")
                 .output()?;
             assert_eq!(result.status.code(), Some(code.parse()?));
             let output = String::from_utf8(result.stdout)?;
