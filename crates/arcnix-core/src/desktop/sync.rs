@@ -243,15 +243,6 @@ fn commit_response(output: &[u8]) -> Result<bool> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum DesktopResult {
-    Saved(DesktopPreferences),
-    Conflict {
-        remote: DesktopPreferences,
-        paths: Vec<String>,
-    },
-}
-
 pub fn read_desktop(session: &RemoteSession) -> Result<DesktopPreferences> {
     decode_desktop(&Document::Desktop.read(session)?)
 }
@@ -301,20 +292,20 @@ fn prepare_desktop_commit(
 pub fn sync_desktop(
     session: &RemoteSession,
     pending: &Pending<DesktopPreferences>,
-) -> Result<DesktopResult> {
+) -> Result<DesktopPreferences> {
     for _ in 0..4 {
         let snapshot = Document::Desktop.read(session)?;
         let remote = decode_desktop(&snapshot)?;
-        let (merged, paths) = resolve_desktop(pending, &remote, true)?;
-        if !paths.is_empty() {
-            return Ok(DesktopResult::Conflict { remote, paths });
-        }
+        // Always resolve same-field conflicts automatically in commit order
+        // (local wins for conflicting leaves while preserving non-conflicting
+        // remote edits) so users are never prompted to resolve settings manually.
+        let (merged, _) = resolve_desktop(pending, &remote, true)?;
         let legacy = snapshot
             .0
             .as_deref()
             .is_some_and(|bytes| !bytes.starts_with(desktop_storage::HEADER));
         if merged == remote && !legacy {
-            return Ok(DesktopResult::Saved(merged));
+            return Ok(merged);
         }
         let committed = if session.host_os()? == HostOs::Windows {
             Document::Desktop.commit(session, &snapshot.revision(), &encode_desktop(&merged)?)?
@@ -323,7 +314,7 @@ pub fn sync_desktop(
             Document::Desktop.send_commit(session, &command, &bytes)?
         };
         if committed {
-            return Ok(DesktopResult::Saved(merged));
+            return Ok(merged);
         }
     }
     anyhow::bail!("Desktop settings changed during sync; retrying")
@@ -368,18 +359,15 @@ fn lock_local_desktop(path: &Path) -> Result<File> {
 pub fn save_local_desktop(
     path: &Path,
     pending: &Pending<DesktopPreferences>,
-) -> Result<DesktopResult> {
+) -> Result<DesktopPreferences> {
     let _lock = lock_local_desktop(path)?;
     let remote = read_local_desktop(path)?;
-    let (merged, paths) = resolve_desktop(pending, &remote, true)?;
-    if !paths.is_empty() {
-        return Ok(DesktopResult::Conflict { remote, paths });
-    }
+    let (merged, _) = resolve_desktop(pending, &remote, true)?;
     merged.validate()?;
     if merged != remote {
         crate::config::store::replace_document(path, &serde_json::to_vec(&merged)?)?;
     }
-    Ok(DesktopResult::Saved(merged))
+    Ok(merged)
 }
 
 /// Three-way merge. The selected side applies only to conflicting values.
@@ -431,8 +419,22 @@ fn merge(
     );
     let prefs: DesktopPreferences =
         serde_json::from_value(value.context("Missing merged settings")?)?;
-    prefs.validate()?;
-    Ok((prefs, conflicts))
+    if prefs.validate().is_ok() {
+        return Ok((prefs, conflicts));
+    }
+    // If combining concurrent edits broke a cross-field invariant (such as
+    // duplicate shortcut bindings across actions), fall back deterministically
+    // to the preferred valid snapshot so sync still converges automatically.
+    let (primary, secondary) = if keep_local {
+        (local, remote)
+    } else {
+        (remote, local)
+    };
+    if primary.validate().is_ok() {
+        return Ok((primary.clone(), conflicts));
+    }
+    secondary.validate()?;
+    Ok((secondary.clone(), conflicts))
 }
 
 struct Merge<'a> {
@@ -849,6 +851,64 @@ mod tests {
         assert_eq!(merged.theme, Theme::Light);
         assert_eq!(merged.browser_bookmarks, vec![bookmark("original")]);
         assert_eq!(merged.resource_interval_seconds, Some(5));
+        Ok(())
+    }
+
+    #[test]
+    fn local_desktop_save_auto_resolves_same_field_conflict_with_local_wins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop.json");
+        let base = DesktopPreferences::default();
+        let mut remote = base.clone();
+        remote.theme = Theme::Dark;
+        remote.resource_interval_seconds = Some(5);
+        save_local_desktop(
+            &path,
+            &Pending {
+                base: base.clone(),
+                desired: remote.clone(),
+                attempted: None,
+            },
+        )?;
+
+        let mut local = base.clone();
+        local.theme = Theme::Light;
+        local.browser_bookmarks = vec![bookmark("local")];
+        let saved = save_local_desktop(
+            &path,
+            &Pending {
+                base,
+                desired: local,
+                attempted: None,
+            },
+        )?;
+        assert_eq!(saved.theme, Theme::Light);
+        assert_eq!(saved.resource_interval_seconds, Some(5));
+        assert_eq!(saved.browser_bookmarks, vec![bookmark("local")]);
+        assert_eq!(read_local_desktop(&path)?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_field_validation_failure_falls_back_to_preferred_valid_snapshot() -> Result<()> {
+        use crate::desktop::desktop_shortcuts::{Action, Preset};
+
+        let base = DesktopPreferences::default();
+        let mut local = base.clone();
+        local.shortcuts.profile_mut(Preset::Windows).add(
+            Preset::Windows,
+            Action::OpenFiles,
+            "F7".into(),
+        )?;
+        let mut remote = base.clone();
+        remote.shortcuts.profile_mut(Preset::Windows).add(
+            Preset::Windows,
+            Action::ShowDesktop,
+            "F7".into(),
+        )?;
+        let (merged, _) = merge_desktop(&base, &local, &remote, true)?;
+        assert!(merged.validate().is_ok());
+        assert_eq!(merged, local);
         Ok(())
     }
 }

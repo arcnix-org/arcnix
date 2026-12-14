@@ -192,7 +192,7 @@ pub enum Reply {
     Cookies(sync::Snapshot),
     #[cfg(windows)]
     CookiesSaved(bool),
-    SavedPreferences(sync::DesktopResult),
+    SavedPreferences(server_apps::DesktopPreferences),
     Snapshot(docker::Snapshot),
     Images(Vec<docker::Image>),
     ContainerStats(docker::Stats),

@@ -319,7 +319,7 @@ fn windows_host_capabilities_over_encoded_ssh_commands() -> Result<()> {
         DesktopPreferencesReader, DesktopPreferencesWriter, HostClockReader, SystemTimeZoneReader,
         SystemTimeZoneWriter,
     };
-    use arcnix_core::desktop::sync::{DesktopResult, Document, Pending};
+    use arcnix_core::desktop::sync::{Document, Pending};
     use arcnix_core::observability::host_capabilities::{
         NativeServiceController, PortInventoryReader, ServiceReader,
     };
@@ -474,24 +474,21 @@ fn windows_host_capabilities_over_encoded_ssh_commands() -> Result<()> {
     theme.theme = Theme::Dark;
     let mut language = base.clone();
     language.language = Some(Language::SimplifiedChinese);
-    assert!(matches!(
+    assert_eq!(
         session.save_desktop_preferences(&Pending {
             base: base.clone(),
-            desired: theme,
+            desired: theme.clone(),
             attempted: None,
         })?,
-        DesktopResult::Saved(_)
-    ));
+        theme
+    );
     let document = Document::Desktop;
     let previous = document.read(&session)?;
-    let DesktopResult::Saved(merged) = other.save_desktop_preferences(&Pending {
+    let merged = other.save_desktop_preferences(&Pending {
         base: base.clone(),
         desired: language,
         attempted: None,
-    })?
-    else {
-        anyhow::bail!("Nonoverlapping desktop edits should merge");
-    };
+    })?;
     assert_eq!(merged.theme, Theme::Dark);
     assert_eq!(merged.language, Some(Language::SimplifiedChinese));
     let current = document
@@ -506,15 +503,14 @@ fn windows_host_capabilities_over_encoded_ssh_commands() -> Result<()> {
     assert!(!document.commit(&session, &previous.revision(), &old)?);
     let mut light = base.clone();
     light.theme = Theme::Light;
-    assert!(matches!(
-        session.save_desktop_preferences(&Pending {
-            base,
-            desired: light,
-            attempted: None,
-        })?,
-        DesktopResult::Conflict { .. }
-    ));
-    assert_eq!(session.read_desktop_preferences()?, merged);
+    let resolved = session.save_desktop_preferences(&Pending {
+        base,
+        desired: light,
+        attempted: None,
+    })?;
+    assert_eq!(resolved.theme, Theme::Light);
+    assert_eq!(resolved.language, Some(Language::SimplifiedChinese));
+    assert_eq!(session.read_desktop_preferences()?, resolved);
     Ok(())
 }
 

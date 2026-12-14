@@ -99,7 +99,7 @@ def main():
             eventually(lambda: any(p.read_bytes() != old for p, old in before.items()))
             assert sum(p.read_bytes() != old for p, old in before.items()) == 1
 
-            # Same-field edits require a selection while distinct changes survive.
+            # Same-field edits converge automatically without user conflict prompts while distinct changes survive.
             expect(b.page.locator('.server-desktop')).to_have_class('server-desktop theme-dark desktop-dark', timeout=25000)
             dropped.touch()
             set_desktop_mode(a_settings, 'Light')
@@ -107,10 +107,10 @@ def main():
             expect(a_settings.get_by_text('Pending sync', exact=True)).to_be_visible()
             expect(b_settings.get_by_text('Pending sync', exact=True)).to_be_visible()
             dropped.unlink()
-            conflict = eventually(lambda: next((view for view in (a_settings, b_settings)
-                if view.get_by_role('button', name='Keep local changes', exact=True).is_visible()), None), timeout=30)
-            conflict.get_by_role('button', name='Keep server changes', exact=True).click()
-            eventually(lambda: pending(a, 'desktop.json') is None and pending(b, 'desktop.json') is None)
+            eventually(lambda: pending(a, 'desktop.json') is None and pending(b, 'desktop.json') is None, timeout=30)
+            assert desktop_mode(remote()) in ('Light', 'Auto')
+            assert not a_settings.get_by_text('Desktop sync conflict', exact=True).is_visible()
+            assert not b_settings.get_by_text('Desktop sync conflict', exact=True).is_visible()
             assert remote()['resource_interval_seconds'] == 5
             assert any(v['url'].endswith('/sync/start') for v in remote()['browser_bookmarks'])
             assert all(bookmark in remote()['browser_bookmarks'] for bookmark in long_bookmarks)

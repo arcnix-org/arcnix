@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use arcnix_core::desktop::server_apps::{
     Applications, ClockSample, DesktopApp, DesktopPreferences, DesktopWindow,
 };
-use arcnix_core::desktop::sync::{self, DesktopResult, Pending};
+use arcnix_core::desktop::sync::{self, Pending};
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::text_action;
@@ -35,7 +35,6 @@ pub(crate) struct DesktopState {
     pub preferences_error: String,
     writing: Option<DesktopPreferences>,
     pending: Option<Pending<DesktopPreferences>>,
-    conflict: Option<(DesktopPreferences, Vec<String>)>,
     sync_after: Option<Instant>,
     journal_error: bool,
     pub files_locations: Option<Vec<arcnix_core::connection::remote::FileLocation>>,
@@ -141,7 +140,6 @@ impl Ui {
             s.connected
                 && s.server_apps.preferences_pending.is_none()
                 && s.server_apps.save_pending.is_none()
-                && s.server_apps.conflict.is_none()
         }) {
             return;
         }
@@ -161,13 +159,6 @@ impl Ui {
             self.queue_desktop_preferences(prefs);
         }
     }
-    fn persist_desktop_sync(
-        &self,
-        pending: Option<&Pending<DesktopPreferences>>,
-    ) -> anyhow::Result<()> {
-        self.state
-            .with(|s| persist_desktop_sync(&self.store, s.sync_scope.as_deref(), pending))
-    }
     pub(crate) fn tick_desktop_sync(&self) {
         let update = self.state.with(|s| {
             let show = slow_settings_save(s);
@@ -181,7 +172,6 @@ impl Ui {
             s.connected
                 && desktop.preferences_pending.is_none()
                 && desktop.save_pending.is_none()
-                && desktop.conflict.is_none()
                 && desktop.sync_after.is_none_or(|due| Instant::now() >= due)
         }) {
             return;
@@ -215,41 +205,6 @@ impl Ui {
             .revise(|s| s.session_mut().stage_preferences(&self.store, prefs))
         {
             self.send_desktop_sync();
-        }
-    }
-    fn resolve_desktop_sync(&self, keep_local: bool) {
-        let input = self.state.with(|s| {
-            Some((
-                s.server_apps.pending.clone()?,
-                s.server_apps.conflict.clone()?.0,
-            ))
-        });
-        if let Some((pending, remote)) = input {
-            match sync::resolve_desktop(&pending, &remote, keep_local) {
-                Ok((desired, _)) => {
-                    let pending = Pending {
-                        base: remote,
-                        desired,
-                        attempted: None,
-                    };
-                    match self.persist_desktop_sync(Some(&pending)) {
-                        Ok(()) => {
-                            self.state.revise(|s| {
-                                s.server_apps.conflict = None;
-                                s.server_apps.pending = Some(pending);
-                                s.server_apps.preferences_error.clear();
-                            });
-                            self.send_desktop_sync();
-                        }
-                        Err(error) => self
-                            .state
-                            .revise(|s| s.server_apps.preferences_error = error.to_string()),
-                    }
-                }
-                Err(error) => self
-                    .state
-                    .revise(|s| s.server_apps.preferences_error = error.to_string()),
-            }
         }
     }
     pub(crate) fn remember_desktop_layout(&self) {
@@ -393,7 +348,6 @@ impl SessionMut<'_> {
         if !desktop.ready(*self.connected)
             || desktop.preferences_pending.is_some()
             || desktop.save_pending.is_some()
-            || desktop.conflict.is_some()
         {
             return None;
         }
@@ -982,7 +936,6 @@ impl State {
         result: std::result::Result<Reply, String>,
         store: &ConfigStore,
     ) -> Option<FollowUp> {
-        let visible = *target == Target::Active && settings_visible(self);
         let mut session = self.reply_session(target, server)?;
         if session.server_apps.discover_pending == Some(serial) {
             session.apply_discovery(result);
@@ -1031,7 +984,7 @@ impl State {
         let sent = desktop.writing.take()?;
         let pending = desktop.pending.as_ref()?;
         match result {
-            Ok(Reply::SavedPreferences(DesktopResult::Saved(saved))) => {
+            Ok(Reply::SavedPreferences(saved)) => {
                 let outcome = (|| -> anyhow::Result<_> {
                     let newer = if pending.desired != sent {
                         let (desired, _) =
@@ -1065,14 +1018,6 @@ impl State {
                 } else {
                     Some(FollowUp::SendActive)
                 }
-            }
-            Ok(Reply::SavedPreferences(DesktopResult::Conflict { remote, paths })) => {
-                desktop.conflict = Some((remote, paths));
-                (!visible).then(|| {
-                    FollowUp::Log(session.notify(i18n::translate(
-                        "Desktop sync conflict. Open Settings to resolve.",
-                    )))
-                })
             }
             Err(error) => {
                 desktop.preferences_error = error;
@@ -1125,8 +1070,6 @@ pub(crate) fn settings(ui: Ui) -> impl Widget {
                     SettingsPage::Shortcuts => fragment(desktop_shortcuts_ui::controls(ui.clone())),
                     SettingsPage::About => fragment(settings::about(ui.clone(), true)),
                 };
-                let keep_local = ui.clone();
-                let keep_remote = ui.clone();
                 col().class("desktop-preferences").fill((
                     content,
                     when(
@@ -1135,47 +1078,12 @@ pub(crate) fn settings(ui: Ui) -> impl Widget {
                             SettingsPage::Network | SettingsPage::DefaultApps | SettingsPage::About | SettingsPage::SoftwareUpdate
                         ),
                         move || {
-                            let keep_local = keep_local.clone();
-                            let keep_remote = keep_remote.clone();
                             fragment((
-                                when(state.map(|s| s.server_apps.conflict.is_some()), move || {
-                                    let local = keep_local.clone();
-                                    let remote = keep_remote.clone();
-                                    col()
-                                        .class("desktop-settings-pane desktop-settings-group")
-                                        .fill(text()
-                                                .class("section-title")
-                                                .content(i18n::bind("Desktop sync conflict")))
-                                        .fill(settings::card((
-                                            text().class("subtle settings-copyable").content(state.map(|s| {
-                                                s.server_apps
-                                                    .conflict
-                                                    .as_ref()
-                                                    .map(|(_, paths)| paths.join(", "))
-                                                    .unwrap_or_default()
-                                            })),
-                                            row().fill((
-                                                sapid::button()
-                                                    .class("button")
-                                                    .label(i18n::bind("Keep local changes"))
-                                                    .on_press(move || {
-                                                        local.resolve_desktop_sync(true)
-                                                    }),
-                                                sapid::button()
-                                                    .class("button")
-                                                    .label(i18n::bind("Keep server changes"))
-                                                    .on_press(move || {
-                                                        remote.resolve_desktop_sync(false)
-                                                    }),
-                                            )),
-                                        )))
-                                }),
                                 text()
                                     .class("subtle desktop-settings-status")
                                     .content(i18n::bind(state.map(|s| {
                                         if s.server_apps.save_pending.is_none()
                                             && s.server_apps.pending.is_some()
-                                            && s.server_apps.conflict.is_none()
                                         {
                                             "Pending sync"
                                         } else if s.server_apps.preferences_pending.is_some()
@@ -1615,7 +1523,7 @@ mod layout_tests {
             resource_interval_seconds: Some(5),
             ..Default::default()
         };
-        let ack = || Ok(Reply::SavedPreferences(DesktopResult::Saved(saved.clone())));
+        let ack = || Ok(Reply::SavedPreferences(saved.clone()));
         replay(&mut state, &key, &store, 6, 3, ack());
         assert!(rx.try_recv().is_err());
         replay(&mut state, &key, &store, 7, 3, ack());
@@ -1639,7 +1547,7 @@ mod layout_tests {
             &store,
             7,
             4,
-            Ok(Reply::SavedPreferences(DesktopResult::Saved(next.desired))),
+            Ok(Reply::SavedPreferences(next.desired)),
         );
         assert!(!path.exists());
         assert!(state.parked[&key].server_apps.pending.is_none());
@@ -1651,7 +1559,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn parked_failure_retries_and_conflict_notifies_only_the_owner() {
+    fn parked_failure_retries_and_auto_merges_without_notifying_foreground() {
         let dir = tempfile::tempdir().unwrap();
         let store = ConfigStore::at(dir.path().join("config.json"));
         let (tx, rx) = worker::request_channel();
@@ -1671,27 +1579,40 @@ mod layout_tests {
         assert!(desktop.sync_after.is_some());
         state.send_parked_desktop_sync(&key, &store);
         assert_eq!(rx.try_recv().unwrap().0.serial, 4);
-        let conflict = || {
-            Ok(Reply::SavedPreferences(DesktopResult::Conflict {
-                remote: DesktopPreferences::default(),
-                paths: vec!["theme".into()],
-            }))
+        let merged = DesktopPreferences {
+            theme: Theme::Dark,
+            resource_interval_seconds: Some(5),
+            ..Default::default()
         };
-        assert!(replay(&mut state, &key, &store, 7, 3, conflict()).is_none());
-        assert!(matches!(
-            replay(&mut state, &key, &store, 7, 4, conflict()),
-            Some(FollowUp::Log(_))
-        ));
-        let parked = &state.parked[&key];
-        assert!(!parked.notice.is_empty());
-        assert!(parked.server_apps.conflict.is_some());
-        assert!(parked.server_apps.save_pending.is_none());
-        assert!(desktop_sync_path(&store, Some("scope-a")).unwrap().exists());
-        state.send_parked_desktop_sync(&key, &store);
-        assert!(rx.try_recv().is_err());
         assert!(
-            state.server_apps.conflict.is_none() && state.server_apps.preferences_error.is_empty()
+            replay(
+                &mut state,
+                &key,
+                &store,
+                7,
+                3,
+                Ok(Reply::SavedPreferences(merged.clone()))
+            )
+            .is_none()
         );
+        assert!(
+            replay(
+                &mut state,
+                &key,
+                &store,
+                7,
+                4,
+                Ok(Reply::SavedPreferences(merged.clone()))
+            )
+            .is_none()
+        );
+        let parked = &state.parked[&key];
+        assert!(parked.notice.is_empty());
+        assert_eq!(parked.server_apps.preferences, merged);
+        assert!(parked.server_apps.pending.is_none());
+        assert!(parked.server_apps.save_pending.is_none());
+        assert!(!desktop_sync_path(&store, Some("scope-a")).unwrap().exists());
+        assert!(state.server_apps.preferences_error.is_empty());
         assert_eq!(state.selected.as_deref(), Some("B"));
         assert_eq!(state.notice, "foreground");
         assert!(!state.background);
