@@ -602,6 +602,8 @@ mod tests {
 
     #[test]
     fn system_reply_cannot_start_model_for_a_different_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
         state.selected = Some("B".into());
         state.connected = true;
@@ -615,6 +617,7 @@ mod tests {
                 Ok(Reply::AgentSystem(
                     arcnix_core::connection::host::HostOs::Linux
                 )),
+                &store,
             ),
             Ok(server_apps_ui::SessionFollowUp::None)
         ));
@@ -624,6 +627,8 @@ mod tests {
 
     #[test]
     fn parked_agent_replies_and_duplicate_errors_only_affect_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
         let key = Some("A".to_owned());
         state.selected = Some("B".into());
@@ -651,6 +656,7 @@ mod tests {
                     &key,
                     9,
                     Err("stale".into()),
+                    &store,
                 )
                 .is_err()
         );
@@ -667,6 +673,7 @@ mod tests {
                 &key,
                 10,
                 Err("tool failed".into()),
+                &store,
             ),
             Ok(server_apps_ui::SessionFollowUp::None)
         ));
@@ -688,6 +695,7 @@ mod tests {
                 &key,
                 10,
                 Ok(Reply::AgentTool("late".into())),
+                &store,
             ),
             Ok(server_apps_ui::SessionFollowUp::None)
         ));

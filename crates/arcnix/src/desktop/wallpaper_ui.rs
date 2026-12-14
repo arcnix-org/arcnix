@@ -151,40 +151,51 @@ pub(crate) fn tick(ui: &Ui) {
     }
 }
 
-pub(crate) fn pending(ui: &Ui, serial: u64) -> bool {
-    ui.state.with(|s| {
-        s.server_apps
-            .wallpapers
-            .removal
-            .as_ref()
-            .is_some_and(|(id, _)| *id == serial)
-            || s.server_apps
-                .wallpapers
-                .request
-                .as_ref()
-                .is_some_and(|(id, ..)| *id == serial)
-    })
+pub(crate) enum FollowUp {
+    None,
+    SyncDesktop,
+    Log(String),
 }
 
-pub(crate) fn received(ui: &Ui, result: Result<Reply, String>) {
-    if ui
-        .state
-        .with(|s| s.server_apps.wallpapers.removal.is_some())
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    serial: u64,
+    result: Result<Reply, String>,
+    store: &ConfigStore,
+) -> Result<FollowUp, Box<Result<Reply, String>>> {
+    if session
+        .server_apps
+        .wallpapers
+        .removal
+        .as_ref()
+        .is_some_and(|(id, _)| *id == serial)
     {
-        ui.state.revise(|s| {
-            let runtime = &mut s.server_apps.wallpapers;
-            runtime.removal = None;
-            runtime.error = match result {
-                Ok(Reply::WallpaperRemoved) => String::new(),
-                Err(error) => error,
-                _ => "Could not remove cached wallpaper.".into(),
-            };
-        });
-        return;
+        let runtime = &mut session.server_apps.wallpapers;
+        runtime.removal = None;
+        runtime.error = match result {
+            Ok(Reply::WallpaperRemoved) => String::new(),
+            Err(error) => error,
+            _ => "Could not remove cached wallpaper.".into(),
+        };
+        return Ok(FollowUp::None);
     }
-    let select = ui.state.revise(|s| {
-        let runtime = &mut s.server_apps.wallpapers;
-        let (_, path, add) = runtime.request.take()?;
+    if !session
+        .server_apps
+        .wallpapers
+        .request
+        .as_ref()
+        .is_some_and(|(id, ..)| *id == serial)
+    {
+        return match result {
+            Ok(Reply::Wallpaper(_) | Reply::WallpaperRemoved) => Ok(FollowUp::None),
+            other => Err(Box::new(other)),
+        };
+    }
+    let select = {
+        let runtime = &mut session.server_apps.wallpapers;
+        let Some((_, path, add)) = runtime.request.take() else {
+            return Ok(FollowUp::None);
+        };
         match result {
             Ok(Reply::Wallpaper(picture)) if picture.path == path => {
                 runtime.pictures.insert(path.clone(), picture);
@@ -202,17 +213,30 @@ pub(crate) fn received(ui: &Ui, result: Result<Reply, String>) {
                 None
             }
         }
-    });
-    if let Some((path, selected)) = select {
-        desktop_customization_ui::update(ui, |prefs| {
-            if !prefs.wallpapers.contains(&path) {
-                prefs.wallpapers.push(path.clone());
-            }
-        });
-        if selected {
-            desktop_appearance_ui::set_background(ui, Some(Wallpaper::Remote(path)));
-        }
+    };
+    let Some((path, selected)) = select else {
+        return Ok(FollowUp::None);
+    };
+    if !session.server_apps.preferences_loaded || !*session.connected {
+        return Ok(FollowUp::None);
     }
+    let mut prefs = session.server_apps.current().clone();
+    if !prefs.appearance.wallpapers.contains(&path) {
+        prefs.appearance.wallpapers.push(path.clone());
+    }
+    if selected {
+        prefs.appearance.wallpaper = Some(Wallpaper::Remote(path));
+        prefs.appearance.overrides.wallpaper = None;
+        prefs.appearance.overrides.light.wallpaper = None;
+        prefs.appearance.overrides.dark.wallpaper = None;
+    }
+    if let Err(error) = prefs.appearance.validate() {
+        return Ok(FollowUp::Log(session.notify(error.to_string())));
+    }
+    if &prefs != session.server_apps.current() && session.stage_preferences(store, prefs) {
+        return Ok(FollowUp::SyncDesktop);
+    }
+    Ok(FollowUp::None)
 }
 
 pub(crate) fn selected_image(s: &State) -> Option<String> {
