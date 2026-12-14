@@ -11,7 +11,7 @@ use crate::connection::local_desktop::Target;
 use crate::connection::remote::RemoteSession;
 use crate::desktop::desktop_time_zone::{self, TimeZoneChoice, TimeZones};
 use crate::desktop::server_apps::{self, ClockSample, DesktopPreferences};
-use crate::desktop::sync::{self, DesktopResult, Pending};
+use crate::desktop::sync::{self, Pending};
 
 pub trait HostClockReader {
     fn read_host_clock(&self) -> Result<ClockSample>;
@@ -33,7 +33,7 @@ pub trait DesktopPreferencesWriter {
     fn save_desktop_preferences(
         &self,
         pending: &Pending<DesktopPreferences>,
-    ) -> Result<DesktopResult>;
+    ) -> Result<DesktopPreferences>;
 }
 
 pub struct LocalDesktopPreferences<'a>(pub &'a Path);
@@ -223,7 +223,7 @@ impl DesktopPreferencesWriter for RemoteSession {
     fn save_desktop_preferences(
         &self,
         pending: &Pending<DesktopPreferences>,
-    ) -> Result<DesktopResult> {
+    ) -> Result<DesktopPreferences> {
         sync::sync_desktop(self, pending)
     }
 }
@@ -238,7 +238,7 @@ impl DesktopPreferencesWriter for LocalDesktopPreferences<'_> {
     fn save_desktop_preferences(
         &self,
         pending: &Pending<DesktopPreferences>,
-    ) -> Result<DesktopResult> {
+    ) -> Result<DesktopPreferences> {
         sync::save_local_desktop(self.0, pending)
     }
 }
