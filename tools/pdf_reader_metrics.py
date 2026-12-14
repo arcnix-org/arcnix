@@ -286,7 +286,7 @@ def scroll_debounce_probe(app, win, pause_ms=100):
 
 
 def other_document_probe(app, win, other_name):
-    """Time opening a second lightweight PDF while an image-heavy viewport render is in flight."""
+    """Measure end-to-end open latency after a viewport request, including workspace switching."""
     from desktop_fixture import expect
 
     # Trigger a bottom-of-page viewport refinement request on the active heavy PDF.
@@ -314,11 +314,9 @@ def other_document_probe(app, win, other_name):
     img = app.page.locator(".desktop-window.app-document.active .pdf-reader .pdf-sheet .pdf-strips img").first
     expect(img).to_have_attribute("alt", f"{other_name} · 1", timeout=30000)
     img.evaluate("img => img.decode()")
-    contended_ms = (time.perf_counter() - started) * 1000
-    # Close the second document tab/window and return.
-    app.page.locator(".desktop-window.app-document.active .window-close").click()
-    app.page.locator(".desktop-window.app-document").wait_for(state="detached")
-    return dict(issued_ms=issued, other_document_ms=round(contended_ms, 3))
+    open_ms = (time.perf_counter() - started) * 1000
+    return dict(request_to_ready_ms=round(app.page.evaluate("t => performance.now() - t", issued), 3),
+                other_document_ms=round(open_ms, 3))
 
 
 def interrupt_probe(win, action):
@@ -376,8 +374,6 @@ def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None, probe_s
     extra = {}
     if probe_scroll:
         extra["scroll_probe"] = scroll_debounce_probe(app, win, pause_ms=pause_ms)
-        if other_name:
-            extra["other_document"] = other_document_probe(app, win, other_name)
     elif probe_zoom:
         probe, peak = measure(read, lambda: zoom_probe(app, win))
         if peak["inaccessible_samples"] or not peak["webview_count"]:
@@ -385,14 +381,14 @@ def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None, probe_s
         extra["zoom_probe"] = dict(probe, measurement=peak)
     else:
         set_zoom(app, win, 400)
-    strips = []
-    if not (probe_scroll and other_name):
-        strips = win.locator(".pdf-sheet .pdf-strips img").evaluate_all("""images => images.map((img, i) => {
-            const rect = img.getBoundingClientRect();
-            if (i && Math.abs(rect.top - images[i-1].getBoundingClientRect().bottom) > 0.5)
-                throw Error("Gap between zoomed PDF strips");
-            return [img.naturalWidth, img.naturalHeight];
-        })""")
+    strips = win.locator(".pdf-sheet .pdf-strips img").evaluate_all("""images => images.map((img, i) => {
+        const rect = img.getBoundingClientRect();
+        if (i && Math.abs(rect.top - images[i-1].getBoundingClientRect().bottom) > 0.5)
+            throw Error("Gap between zoomed PDF strips");
+        return [img.naturalWidth, img.naturalHeight];
+    })""")
+    if probe_scroll and other_name:
+        extra["other_document"] = other_document_probe(app, win, other_name)
     if probe_zoom:
         set_zoom(app, win, 100)
         win.locator(".pdf-sheet img.pdf-detail").wait_for(state="detached", timeout=10000)
@@ -400,8 +396,6 @@ def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None, probe_s
         extra["interrupt"] = interrupt_probe(win, interrupt)
     if interrupt == "close":
         close_ms = extra["interrupt"]["ready_ms"]
-    elif probe_scroll and other_name:
-        close_ms = 0.0
     else:
         started = time.perf_counter_ns()
         win.locator(".window-close").click()
@@ -436,7 +430,7 @@ def main():
                         help="Turn or close just after requesting an image-heavy viewport")
     probes.add_argument("--probe-zoom", action="store_true", help="Sample zoomed text and scroll to the final detail")
     probes.add_argument("--probe-scroll", action="store_true",
-                        help="Compare continuous vs short-pause scrolling and cross-document wait")
+                        help="Compare scrolling patterns and time a second document open after scrolling")
     parser.add_argument("--pause-ms", type=int, default=100,
                         help="Mid-scroll pause duration in ms for --probe-scroll")
     parser.add_argument("--output", type=Path)
