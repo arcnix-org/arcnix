@@ -7,9 +7,9 @@ use crate::*;
 
 #[derive(Clone, Default)]
 pub(crate) struct Runtime {
-    pending: Option<u64>,
+    pub(crate) pending: Option<u64>,
     /// The pending read started before a process was ended.
-    stale: bool,
+    pub(crate) stale: bool,
     snapshot: Option<Arc<[Process]>>,
     filter: String,
     filtered: Option<Arc<[usize]>>,
@@ -87,60 +87,76 @@ fn refresh_processes(ui: &Ui) {
     }
 }
 
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn mark_stale_for_parked(session: &mut SessionMut<'_>) {
+    let view = &mut session.server_apps.processes;
+    if view.pending.is_some() {
+        view.stale = true;
+    } else {
+        view.snapshot = None;
+        view.filtered = None;
+        view.error.clear();
+    }
+}
+
+pub(crate) fn finish_stale_refresh(ui: &Ui) {
+    if ui.state.with(ready) {
+        refresh_processes(ui);
+    } else {
+        ui.state.revise(|s| {
+            let hidden = monitor_ui::active(s) != Some(monitor_ui::Section::Processes);
+            let view = &mut s.server_apps.processes;
+            if hidden {
+                // Read again when Processes opens.
+                view.snapshot = None;
+                view.filtered = None;
+                view.error.clear();
+            } else {
+                // Shown but busy (a system task): keep the rows.
+                let stale = i18n::translate("The list may be out of date; refresh it.");
+                view.notice = if view.notice.is_empty() {
+                    stale
+                } else {
+                    format!("{} {stale}", i18n::translate(&view.notice))
+                };
+            }
+        });
+    }
+}
+
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
-    if !ui
-        .state
-        .with(|s| s.server_apps.processes.pending == Some(serial))
-    {
-        return Some(result);
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
+    if session.server_apps.processes.pending != Some(serial) {
+        return match result {
+            Ok(Reply::Processes(_)) => Ok(false),
+            other => Err(Box::new(other)),
+        };
     }
-    let again = ui.state.revise(|s| {
-        let view = &mut s.server_apps.processes;
-        view.pending = None;
-        if std::mem::take(&mut view.stale) {
-            // Read before a process was ended: keep the rows on screen and
-            // read again.
-            return true;
+    let view = &mut session.server_apps.processes;
+    view.pending = None;
+    if std::mem::take(&mut view.stale) {
+        if *target == session_routing::Target::Parked {
+            view.snapshot = None;
+            view.filtered = None;
+            view.error.clear();
+            return Ok(false);
         }
-        match result {
-            Ok(Reply::Processes(rows)) => {
-                view.snapshot = Some(rows.into());
-                update_filter(s);
-            }
-            Ok(_) => view.error = "Invalid process inventory response".into(),
-            Err(error) => view.error = error,
-        }
-        false
-    });
-    if again {
-        if ui.state.with(ready) {
-            refresh_processes(ui);
-        } else {
-            ui.state.revise(|s| {
-                let hidden = monitor_ui::active(s) != Some(monitor_ui::Section::Processes);
-                let view = &mut s.server_apps.processes;
-                if hidden {
-                    // Read again when Processes opens.
-                    view.snapshot = None;
-                    view.filtered = None;
-                    view.error.clear();
-                } else {
-                    // Shown but busy (a system task): keep the rows.
-                    let stale = i18n::translate("The list may be out of date; refresh it.");
-                    view.notice = if view.notice.is_empty() {
-                        stale
-                    } else {
-                        format!("{} {stale}", i18n::translate(&view.notice))
-                    };
-                }
-            });
-        }
+        // Read before a process was ended: keep the rows on screen and
+        // read again.
+        return Ok(true);
     }
-    None
+    match result {
+        Ok(Reply::Processes(rows)) => {
+            view.snapshot = Some(rows.into());
+            update_filter_session(session);
+        }
+        Ok(_) => view.error = "Invalid process inventory response".into(),
+        Err(error) => view.error = error,
+    }
+    Ok(false)
 }
 
 impl Runtime {
@@ -163,7 +179,16 @@ impl Runtime {
 // Store indices into the sorted snapshot so scrolling never repeats a filter or port lookup
 // across the inventory. An unfiltered list indexes the snapshot directly.
 pub(crate) fn update_filter(s: &mut State) {
-    let view = &s.server_apps.processes;
+    update_filter_session(&mut s.session_mut());
+}
+
+fn update_filter_session(session: &mut SessionMut<'_>) {
+    let has_linux_details = session.local_desktop.is_none()
+        && session
+            .metrics
+            .remote_platform
+            .is_none_or(|os| os == arcnix_core::connection::host::HostOs::Linux);
+    let view = &session.server_apps.processes;
     let filter = view.filter.trim().to_lowercase();
     let indices = (!filter.is_empty()).then(|| {
         view.snapshot
@@ -175,14 +200,14 @@ pub(crate) fn update_filter(s: &mut State) {
                 (p.program.to_lowercase().contains(&filter)
                     || p.pid.to_string().contains(&filter)
                     || p.uid.is_some_and(|uid| uid.to_string().contains(&filter))
-                    || resource_ports_ui::process_ports(s, p)
+                    || resource_ports_ui::process_ports_for(session.ports, has_linux_details, p)
                         .to_ascii_lowercase()
                         .contains(&filter))
                 .then_some(index)
             })
             .collect()
     });
-    s.server_apps.processes.filtered = indices;
+    session.server_apps.processes.filtered = indices;
 }
 
 fn status(s: &State) -> &'static str {

@@ -1319,6 +1319,18 @@ impl Ui {
             {
                 self.desktop_reply(&target, server, serial, *result);
             }
+            (target, Update::ServerApps(result)) => {
+                if let Some(remaining) =
+                    self.session_server_app_reply(&target, server, serial, *result)
+                {
+                    let update = Update::ServerApps(remaining);
+                    match target {
+                        Target::Active => deliver(update),
+                        Target::Parked => self.with_parked(server, || deliver(update)),
+                        Target::Handled => {}
+                    }
+                }
+            }
             (target, Update::ConnectionLost(message)) => {
                 let logs = self
                     .state

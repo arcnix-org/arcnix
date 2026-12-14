@@ -164,104 +164,113 @@ fn signal(ui: &Ui, signal: Signal) {
 }
 
 /// Take a reply for this dialog; others are handed back.
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
-    let (reading, signalling) = ui.state.with(|s| {
-        (
-            view(s).reading,
-            view(s).signalling.map(|(serial, _)| serial),
-        )
-    });
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
+    let reading = session.server_apps.processes.details.reading;
+    let signalling = session
+        .server_apps
+        .processes
+        .details
+        .signalling
+        .map(|(serial, _)| serial);
     if reading == Some(serial) {
-        ui.state.revise(|s| {
-            let view = view_mut(s);
-            view.reading = None;
-            match result {
-                Ok(Reply::ProcessDetails(details)) if details.pid == view.pid => {
-                    view.details = Some(Arc::from(details));
-                }
-                Ok(_) => view.error = "Invalid process details response".into(),
-                Err(error) => view.error = error,
+        let view = &mut session.server_apps.processes.details;
+        view.reading = None;
+        match result {
+            Ok(Reply::ProcessDetails(details)) if details.pid == view.pid => {
+                view.details = Some(Arc::from(details));
             }
-        });
-        return None;
+            Ok(_) => view.error = "Invalid process details response".into(),
+            Err(error) => view.error = error,
+        }
+        return Ok(false);
     }
     if signalling != Some(serial) {
-        return Some(result);
-    }
-    let ended = ui.state.revise(|s| {
-        let showing = open(s);
-        let view = view_mut(s);
-        let Some((_, sent)) = view.signalling.take() else {
-            return false;
+        return match result {
+            Ok(Reply::ProcessDetails(_) | Reply::ProcessSignal(_)) => Ok(false),
+            other => Err(Box::new(other)),
         };
-        if !showing {
-            view.password = Zeroizing::default();
-        }
-        match result {
-            Ok(Reply::ProcessSignal(Outcome::Signalled(receipt))) if receipt.exited => {
-                let message = format!("Process {} ended", view.pid);
-                view.password = Zeroizing::default();
-                if showing {
-                    s.dialog = None;
-                    s.dialog_error.clear();
-                }
-                s.server_apps.processes.notice = message;
-                return true;
-            }
-            Ok(Reply::ProcessSignal(Outcome::Signalled(_))) => {
-                let outcome = match sent {
-                    Signal::Term => "The process is still running. It may need more time to shut down, or it ignores the request; Force end stops it now.",
-                    Signal::Kill => "SIGKILL was sent, but the process hasn't exited yet. It may be waiting on a disk or network operation.",
-                };
-                if showing {
-                    view.outcome = outcome.into();
-                } else {
-                    s.server_apps.processes.notice = outcome.into();
-                }
-            }
-            Ok(Reply::ProcessSignal(Outcome::Refused(access))) => {
-                view.administrator = true;
-                let message = match access {
-                    Access::PasswordRequired { error } if !error.is_empty() => error,
-                    Access::PasswordRequired { .. } => {
-                        "Enter the administrator password to end this process.".into()
-                    }
-                    Access::Unavailable(message) => message,
-                    Access::Granted => String::new(),
-                };
-                if showing {
-                    s.dialog_error = i18n::translate(&message);
-                } else {
-                    // Closed meanwhile: the process wasn't ended, so say so in the list.
-                    s.server_apps.processes.error = message;
-                }
-            }
-            Ok(_) => {
-                let message = "Invalid process signal response".to_owned();
-                if showing {
-                    view.error = message;
-                } else {
-                    s.server_apps.processes.error = message;
-                }
-            }
-            Err(error) => {
-                if showing {
-                    s.dialog_error = error;
-                } else {
-                    s.server_apps.processes.error = error;
-                }
-            }
-        }
-        false
-    });
-    if ended {
-        processes_ui::refresh_after_signal(ui);
     }
-    None
+    let showing = *session.dialog == Some(Dialog::ProcessDetails);
+    let view = &mut session.server_apps.processes.details;
+    let Some((_, sent)) = view.signalling.take() else {
+        return Ok(false);
+    };
+    if !showing {
+        view.password = Zeroizing::default();
+    }
+    let ended = match result {
+        Ok(Reply::ProcessSignal(Outcome::Signalled(receipt))) if receipt.exited => {
+            let message = format!("Process {} ended", view.pid);
+            view.password = Zeroizing::default();
+            if showing {
+                *session.dialog = None;
+                session.dialog_error.clear();
+            }
+            session.server_apps.processes.notice = message;
+            true
+        }
+        Ok(Reply::ProcessSignal(Outcome::Signalled(_))) => {
+            let outcome = match sent {
+                Signal::Term => {
+                    "The process is still running. It may need more time to shut down, or it ignores the request; Force end stops it now."
+                }
+                Signal::Kill => {
+                    "SIGKILL was sent, but the process hasn't exited yet. It may be waiting on a disk or network operation."
+                }
+            };
+            if showing {
+                view.outcome = outcome.into();
+            } else {
+                session.server_apps.processes.notice = outcome.into();
+            }
+            false
+        }
+        Ok(Reply::ProcessSignal(Outcome::Refused(access))) => {
+            view.administrator = true;
+            let message = match access {
+                Access::PasswordRequired { error } if !error.is_empty() => error,
+                Access::PasswordRequired { .. } => {
+                    "Enter the administrator password to end this process.".into()
+                }
+                Access::Unavailable(message) => message,
+                Access::Granted => String::new(),
+            };
+            if showing {
+                *session.dialog_error = i18n::translate(&message);
+            } else {
+                // Closed meanwhile: the process wasn't ended, so say so in the list.
+                session.server_apps.processes.error = message;
+            }
+            false
+        }
+        Ok(_) => {
+            let message = "Invalid process signal response".to_owned();
+            if showing {
+                view.error = message;
+            } else {
+                session.server_apps.processes.error = message;
+            }
+            false
+        }
+        Err(error) => {
+            if showing {
+                *session.dialog_error = error;
+            } else {
+                session.server_apps.processes.error = error;
+            }
+            false
+        }
+    };
+    if ended && *target == session_routing::Target::Parked {
+        processes_ui::mark_stale_for_parked(session);
+        return Ok(false);
+    }
+    Ok(ended && *target == session_routing::Target::Active)
 }
 
 fn fact(
@@ -524,5 +533,132 @@ mod teardown_tests {
         assert!(!parked.load(Ordering::Acquire));
         assert!(s.dialog.is_none());
         assert!(s.dialog_error.is_empty());
+    }
+
+    #[test]
+    fn parked_process_details_and_signal_replies_stay_isolated() {
+        let mut s = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("A".to_owned());
+        s.selected = Some("B".into());
+        s.dialog = Some(Dialog::ProcessDetails);
+        s.dialog_error = "foreground".into();
+        s.server_apps.processes.details.reading = Some(20);
+
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.dialog = Some(Dialog::ProcessDetails);
+        parked.server_apps.processes.details.pid = 42;
+        parked.server_apps.processes.details.reading = Some(10);
+        parked.server_apps.processes.details.signalling = Some((11, Signal::Term));
+        parked.server_apps.processes.pending = Some(12);
+        s.parked.insert(key.clone(), parked);
+
+        // Stale error for another serial does not touch parked or foreground.
+        assert!(
+            s.apply_session_server_app_reply(
+                &session_routing::Target::Parked,
+                &key,
+                9,
+                Err("stale".into()),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            s.parked[&key].server_apps.processes.details.reading,
+            Some(10)
+        );
+        assert!(
+            s.parked[&key]
+                .server_apps
+                .processes
+                .details
+                .error
+                .is_empty()
+        );
+
+        // Matching read error settles only the parked owner.
+        assert!(matches!(
+            s.apply_session_server_app_reply(
+                &session_routing::Target::Parked,
+                &key,
+                10,
+                Err("read failed".into()),
+            ),
+            Ok(server_apps_ui::SessionFollowUp::None)
+        ));
+        assert!(
+            s.parked[&key]
+                .server_apps
+                .processes
+                .details
+                .reading
+                .is_none()
+        );
+        assert_eq!(
+            s.parked[&key].server_apps.processes.details.error,
+            "read failed"
+        );
+
+        // Duplicate error for settled serial 10 is ignored and does not overwrite a newer read.
+        s.parked
+            .get_mut(&key)
+            .unwrap()
+            .server_apps
+            .processes
+            .details
+            .reading = Some(15);
+        s.parked
+            .get_mut(&key)
+            .unwrap()
+            .server_apps
+            .processes
+            .details
+            .error
+            .clear();
+        assert!(
+            s.apply_session_server_app_reply(
+                &session_routing::Target::Parked,
+                &key,
+                10,
+                Err("duplicate".into()),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            s.parked[&key].server_apps.processes.details.reading,
+            Some(15)
+        );
+        assert!(
+            s.parked[&key]
+                .server_apps
+                .processes
+                .details
+                .error
+                .is_empty()
+        );
+
+        // Exited signal closes parked dialog and marks parked process list stale without touching foreground.
+        assert!(matches!(
+            s.apply_session_server_app_reply(
+                &session_routing::Target::Parked,
+                &key,
+                11,
+                Ok(Reply::ProcessSignal(Outcome::Signalled(
+                    arcnix_core::observability::process_actions::Receipt {
+                        signal: Signal::Term,
+                        exited: true,
+                    }
+                ))),
+            ),
+            Ok(server_apps_ui::SessionFollowUp::None)
+        ));
+        let owner = &s.parked[&key];
+        assert!(owner.dialog.is_none());
+        assert!(owner.server_apps.processes.stale);
+        assert_eq!(owner.server_apps.processes.notice, "Process 42 ended");
+        assert!(s.dialog == Some(Dialog::ProcessDetails));
+        assert_eq!(s.dialog_error, "foreground");
+        assert_eq!(s.server_apps.processes.details.reading, Some(20));
+        assert!(!s.server_apps.processes.stale);
     }
 }
