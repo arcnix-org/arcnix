@@ -1320,16 +1320,7 @@ impl Ui {
                 self.desktop_reply(&target, server, serial, *result);
             }
             (target, Update::ServerApps(result)) => {
-                if let Some(remaining) =
-                    self.session_server_app_reply(&target, server, serial, *result)
-                {
-                    let update = Update::ServerApps(remaining);
-                    match target {
-                        Target::Active => deliver(update),
-                        Target::Parked => self.with_parked(server, || deliver(update)),
-                        Target::Handled => {}
-                    }
-                }
+                self.session_server_app_reply(&target, server, serial, *result);
             }
             (target, Update::ConnectionLost(message)) => {
                 let logs = self
@@ -1377,7 +1368,7 @@ impl Ui {
             #[cfg(any(windows, target_os = "linux"))]
             Update::Html(result)=>web_browser::html_result(events,response.serial,result),
             Update::Alive | Update::Progress(..) => unreachable!("handled by route_reply"),
-            Update::ServerApps(result)=>server_apps_ui::event(events,response.serial,*result),
+            Update::ServerApps(_) => unreachable!("server app replies are routed to their owning session"),
             Update::Operations(event)=>operations::event(events,response.serial,event),
             Update::Terminal(_) => unreachable!("terminal events handled during routing"),
             Update::Fingerprint(fingerprint)=>{

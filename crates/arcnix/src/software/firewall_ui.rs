@@ -403,77 +403,81 @@ impl Ui {
     }
 }
 
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    let pending = ui.state.with(|s| {
-        s.firewall
-            .pending
-            .as_ref()
-            .filter(|(pending, _)| *pending == serial)
-            .map(|(_, kind)| kind.clone())
-    });
+    let pending = session
+        .firewall
+        .pending
+        .as_ref()
+        .filter(|(pending, _)| *pending == serial)
+        .map(|(_, kind)| kind.clone());
     let Some(pending) = pending else {
-        return Some(result);
+        return match result {
+            Ok(Reply::Firewall(_)) => None,
+            other => Some(other),
+        };
     };
-    ui.state.revise(|s| {
-        s.firewall.pending = None;
-        match result {
-            Ok(Reply::Firewall(mut reading)) => {
-                let refused = match &reading.access {
-                    Access::Granted => None,
-                    Access::PasswordRequired { error } => {
-                        s.firewall.needs_password = true;
-                        Some(if error.is_empty() {
-                            "Enter the administrator password to continue.".to_owned()
-                        } else {
-                            error.clone()
-                        })
+    session.firewall.pending = None;
+    match result {
+        Ok(Reply::Firewall(mut reading)) => {
+            let refused = match &reading.access {
+                Access::Granted => None,
+                Access::PasswordRequired { error } => {
+                    session.firewall.needs_password = true;
+                    Some(if error.is_empty() {
+                        "Enter the administrator password to continue.".to_owned()
+                    } else {
+                        error.clone()
+                    })
+                }
+                Access::Unavailable(message) => Some(message.clone()),
+            };
+            let previous = session
+                .firewall
+                .reading
+                .as_ref()
+                .and_then(|r| r.firewall.clone());
+            match (&pending, refused) {
+                (Pending::Change, Some(message)) => {
+                    // Keep the rules on screen; the change didn't run.
+                    if previous.is_some() {
+                        reading.firewall = previous;
+                        reading.access = Access::Granted;
                     }
-                    Access::Unavailable(message) => Some(message.clone()),
-                };
-                let previous = s.firewall.reading.as_ref().and_then(|r| r.firewall.clone());
-                match (&pending, refused) {
-                    (Pending::Change, Some(message)) => {
-                        // Keep the rules on screen; the change didn't run.
-                        if previous.is_some() {
-                            reading.firewall = previous;
-                            reading.access = Access::Granted;
-                        }
-                        s.firewall.error = i18n::translate(&message);
+                    session.firewall.error = i18n::translate(&message);
+                }
+                (Pending::Change, None) => {
+                    if reading.firewall.is_none() {
+                        reading.firewall = previous;
+                        session.firewall.error =
+                            i18n::translate("Refresh to see the rules as they are now.");
                     }
-                    (Pending::Change, None) => {
-                        if reading.firewall.is_none() {
-                            reading.firewall = previous;
-                            s.firewall.error =
-                                i18n::translate("Refresh to see the rules as they are now.");
+                    match reading.outcome.take() {
+                        Some(Outcome::Confirmed) => {
+                            session.firewall.info = i18n::translate(
+                                "Applied, and confirmed through a new SSH connection.",
+                            );
                         }
-                        match reading.outcome.take() {
-                            Some(Outcome::Confirmed) => {
-                                s.firewall.info = i18n::translate(
-                                    "Applied, and confirmed through a new SSH connection.",
-                                );
-                            }
-                            Some(Outcome::RolledBack(reason) | Outcome::Failed(reason)) => {
-                                s.firewall.error = i18n::translate(&reason);
-                            }
-                            None => {}
+                        Some(Outcome::RolledBack(reason) | Outcome::Failed(reason)) => {
+                            session.firewall.error = i18n::translate(&reason);
                         }
-                    }
-                    (Pending::Read, _) => {
-                        if let Access::PasswordRequired { error } = &reading.access {
-                            s.firewall.error = i18n::translate(error);
-                        }
+                        None => {}
                     }
                 }
-                s.firewall.reading = Some(Rc::new(reading));
+                (Pending::Read, _) => {
+                    if let Access::PasswordRequired { error } = &reading.access {
+                        session.firewall.error = i18n::translate(error);
+                    }
+                }
             }
-            Err(error) => s.firewall.error = i18n::translate(&error),
-            Ok(_) => s.firewall.error = i18n::translate("Invalid firewall response"),
+            session.firewall.reading = Some(Rc::new(reading));
         }
-    });
+        Err(error) => session.firewall.error = i18n::translate(&error),
+        Ok(_) => session.firewall.error = i18n::translate("Invalid firewall response"),
+    }
     None
 }
 

@@ -76,35 +76,36 @@ impl Ui {
         }
     }
 }
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<server_apps_worker::Reply, String>,
 ) -> Option<std::result::Result<server_apps_worker::Reply, String>> {
-    if !ui.state.with(|s| s.compose.pending == Some(serial)) {
-        return Some(result);
+    if session.compose.pending != Some(serial) {
+        return match result {
+            Ok(server_apps_worker::Reply::ComposeProjects(_)) => None,
+            other => Some(other),
+        };
     }
-    ui.state.revise(|s| {
-        s.compose.pending = None;
-        match result {
-            Ok(server_apps_worker::Reply::ComposeProjects(v)) => {
-                if !v
+    session.compose.pending = None;
+    match result {
+        Ok(server_apps_worker::Reply::ComposeProjects(v)) => {
+            if !v
+                .entries
+                .iter()
+                .any(|p| p.definition.name() == session.compose.selected)
+            {
+                session.compose.selected = v
                     .entries
-                    .iter()
-                    .any(|p| p.definition.name() == s.compose.selected)
-                {
-                    s.compose.selected = v
-                        .entries
-                        .first()
-                        .map(|p| p.definition.name().to_owned())
-                        .unwrap_or_default();
-                }
-                s.compose.projects = Some(v);
+                    .first()
+                    .map(|p| p.definition.name().to_owned())
+                    .unwrap_or_default();
             }
-            Err(e) => s.compose.error = e,
-            _ => s.compose.error = "Invalid Compose project response".into(),
+            session.compose.projects = Some(v);
         }
-    });
+        Err(e) => session.compose.error = e,
+        _ => session.compose.error = "Invalid Compose project response".into(),
+    }
     None
 }
 pub(crate) fn projects(ui: Ui) -> impl Widget {
@@ -251,4 +252,56 @@ pub(crate) fn projects(ui: Ui) -> impl Widget {
             ))
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_compose_reply_and_duplicate_error_stay_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("A".to_owned());
+        state.selected = Some("B".into());
+        state.compose.pending = Some(50);
+
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.compose.pending = Some(10);
+        state.parked.insert(key.clone(), parked);
+
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &session_routing::Target::Parked,
+                &key,
+                10,
+                Err("compose failed".into()),
+                &store,
+            ),
+            Ok(server_apps_ui::SessionFollowUp::None)
+        ));
+        assert!(state.parked[&key].compose.pending.is_none());
+        assert_eq!(state.parked[&key].compose.error, "compose failed");
+        assert_eq!(state.compose.pending, Some(50));
+        assert!(state.compose.error.is_empty());
+
+        // Duplicate error after retry starts does not clobber the newer request.
+        state.parked.get_mut(&key).unwrap().compose.pending = Some(11);
+        state.parked.get_mut(&key).unwrap().compose.error.clear();
+        assert!(
+            state
+                .apply_session_server_app_reply(
+                    &session_routing::Target::Parked,
+                    &key,
+                    10,
+                    Err("duplicate".into()),
+                    &store,
+                )
+                .is_err()
+        );
+        assert_eq!(state.parked[&key].compose.pending, Some(11));
+        assert!(state.parked[&key].compose.error.is_empty());
+    }
 }

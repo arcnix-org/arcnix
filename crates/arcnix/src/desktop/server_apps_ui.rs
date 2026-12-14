@@ -353,7 +353,11 @@ impl SessionMut<'_> {
         self.server_apps.current() != &prefs && self.stage_preferences(store, prefs)
     }
 
-    fn stage_preferences(&mut self, store: &ConfigStore, desired: DesktopPreferences) -> bool {
+    pub(crate) fn stage_preferences(
+        &mut self,
+        store: &ConfigStore,
+        desired: DesktopPreferences,
+    ) -> bool {
         let desktop = &mut *self.server_apps;
         if !desktop.ready(*self.connected) {
             return false;
@@ -480,69 +484,26 @@ pub(crate) fn resource_interval(s: &State) -> u64 {
 pub(crate) fn settings_visible(s: &State) -> bool {
     server_desktop::visible(s) && s.workspace_page == WorkspacePage::Settings
 }
-pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, String>) {
-    if wallpaper_ui::pending(ui, serial) {
-        wallpaper_ui::received(ui, result);
-        return;
-    }
-    if ui.state.with(|s| {
-        s.images
-            .request
-            .as_ref()
-            .is_some_and(|read| read.serial == serial)
-    }) {
-        image_viewer::received(ui, serial, result);
-        return;
-    }
-    if desktop_file_picker::awaiting_directory(ui, serial) {
-        desktop_file_picker::listed(
-            ui,
-            result.and_then(|reply| match reply {
-                Reply::PickerEntries(entries) => Ok(entries),
-                _ => Err("Invalid file picker response".into()),
-            }),
-        );
-        return;
-    }
-    #[cfg(windows)]
-    if ui.state.with(|s| browser_cookies::pending(s, serial)) {
-        browser_cookies::event(ui, result);
-        return;
-    }
-    if desktop_customization_ui::pending(ui, serial) {
-        desktop_customization_ui::event(ui, result);
-        return;
-    }
-    if files_ui::cleanup_pending(ui, serial) {
-        files_ui::cleanup_completed(ui, serial, result);
-        return;
-    }
-    if ui.state.with(|s| {
-        s.server_apps
-            .files_open_pending
-            .as_ref()
-            .is_some_and(|pending| pending.serial == serial)
-    }) {
-        files_ui::item_opened(ui, result);
-        return;
-    }
-    if let Some(result) = compose_ui::event(ui, serial, result)
-        && let Some(result) = nginx_ui::event(ui, serial, result)
-        && let Some(result) = fail2ban_ui::event(ui, serial, result)
-        && let Some(result) = caddy_ui::event(ui, serial, result)
-        && let Some(result) = firewall_ui::event(ui, serial, result)
-    {
-        schedule_ui::event(ui, serial, result);
-    }
-}
 
 pub(crate) enum SessionFollowUp {
     None,
     Log(String),
+    SendDesktopSync,
     RefreshClock,
     RefreshProcesses,
     RefreshAfterProcessSignal,
     AgentThink,
+    RememberImageOpen(String),
+    PickerReadDirectory(String),
+    #[cfg(windows)]
+    BrowserCookiesTick,
+    RefreshDesktopItems,
+    NavigateFiles(String),
+    OpenRemoteFile(String),
+    NginxCertificates,
+    CaddyCertificates,
+    ScheduleReopenDialog,
+    ScheduleRefreshKeepingError,
     Redis(redis_ui::FollowUp),
     Docker(docker_ui::FollowUp),
 }
@@ -554,41 +515,73 @@ impl Ui {
         server: &Option<String>,
         serial: u64,
         result: std::result::Result<Reply, String>,
-    ) -> Option<Box<std::result::Result<Reply, String>>> {
-        match self
-            .state
-            .revise(|s| s.apply_session_server_app_reply(target, server, serial, result))
-        {
-            Ok(SessionFollowUp::None) => None,
+    ) {
+        match self.state.revise(|s| {
+            s.apply_session_server_app_reply(target, server, serial, result, &self.store)
+        }) {
+            // Stale and duplicate replies need no further delivery.
+            Ok(SessionFollowUp::None) | Err(_) => {}
             Ok(SessionFollowUp::Log(log)) => {
                 self.record_log(log);
-                None
+            }
+            Ok(SessionFollowUp::SendDesktopSync) => {
+                self.send_desktop_sync();
             }
             Ok(SessionFollowUp::RefreshClock) => {
                 self.refresh_desktop_clock();
-                None
             }
             Ok(SessionFollowUp::RefreshProcesses) => {
                 processes_ui::finish_stale_refresh(self);
-                None
             }
             Ok(SessionFollowUp::RefreshAfterProcessSignal) => {
                 processes_ui::refresh_after_signal(self);
-                None
             }
             Ok(SessionFollowUp::AgentThink) => {
                 self.agent_think();
-                None
+            }
+            Ok(SessionFollowUp::RememberImageOpen(path)) => {
+                file_open::remember(
+                    self,
+                    &path,
+                    arcnix_core::files::file_associations::FileApp::ImageViewer,
+                );
+            }
+            Ok(SessionFollowUp::PickerReadDirectory(path)) => {
+                desktop_file_picker::read_directory(self, path);
+            }
+            #[cfg(windows)]
+            Ok(SessionFollowUp::BrowserCookiesTick) => {
+                browser_cookies::tick(self);
+            }
+            Ok(SessionFollowUp::RefreshDesktopItems) => {
+                self.refresh_desktop_items(true);
+            }
+            Ok(SessionFollowUp::NavigateFiles(path)) => {
+                file_browser::navigate(self, true, path);
+            }
+            Ok(SessionFollowUp::OpenRemoteFile(path)) => {
+                file_browser::open_remote_file(self, &path);
+            }
+            Ok(SessionFollowUp::NginxCertificates) => {
+                self.nginx_certificates();
+            }
+            Ok(SessionFollowUp::CaddyCertificates) => {
+                self.caddy_certificates();
+            }
+            Ok(SessionFollowUp::ScheduleReopenDialog) => {
+                let error = self.state.with(|s| s.dialog_error.clone());
+                self.open_dialog(Dialog::ScheduleChange);
+                self.state.revise(|s| s.dialog_error = error);
+            }
+            Ok(SessionFollowUp::ScheduleRefreshKeepingError) => {
+                schedule_ui::refresh_keeping_error(self);
             }
             Ok(SessionFollowUp::Redis(follow)) => {
                 redis_ui::run_follow_up(self, follow);
-                None
             }
             Ok(SessionFollowUp::Docker(follow)) => {
                 docker_ui::run_follow_up(self, follow);
-                None
             }
-            Err(remaining) => Some(remaining),
         }
     }
 }
@@ -600,7 +593,18 @@ impl State {
         server: &Option<String>,
         serial: u64,
         result: std::result::Result<Reply, String>,
+        store: &ConfigStore,
     ) -> std::result::Result<SessionFollowUp, Box<std::result::Result<Reply, String>>> {
+        let navigation = self.navigation;
+        let sync_desktop = |state: &mut State| {
+            if *target == Target::Parked {
+                state
+                    .send_parked_desktop_sync(server, store)
+                    .map_or(SessionFollowUp::None, SessionFollowUp::Log)
+            } else {
+                SessionFollowUp::SendDesktopSync
+            }
+        };
         let Some(mut session) = self.reply_session(target, server) else {
             return Ok(SessionFollowUp::None);
         };
@@ -630,9 +634,57 @@ impl State {
         let Some(result) = system_update_ui::apply(&mut session, serial, result) else {
             return Ok(SessionFollowUp::None);
         };
+        let result = match wallpaper_ui::apply(&mut session, serial, result, store) {
+            Ok(wallpaper_ui::FollowUp::None) => return Ok(SessionFollowUp::None),
+            Ok(wallpaper_ui::FollowUp::Log(log)) => return Ok(SessionFollowUp::Log(log)),
+            Ok(wallpaper_ui::FollowUp::SyncDesktop) => {
+                return Ok(sync_desktop(self));
+            }
+            Err(remaining) => *remaining,
+        };
+        let result = match image_viewer::apply(&mut session, serial, result) {
+            Ok(Some(path)) => return Ok(SessionFollowUp::RememberImageOpen(path)),
+            Ok(None) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let result = match desktop_file_picker::apply(&mut session, target, serial, result) {
+            Ok(Some(path)) => return Ok(SessionFollowUp::PickerReadDirectory(path)),
+            Ok(None) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
         let Some(result) = device_info_ui::apply(&mut session, serial, result) else {
             return Ok(SessionFollowUp::None);
         };
+        #[cfg(windows)]
+        let result = match browser_cookies::apply(&mut session, target, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::BrowserCookiesTick),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let result = match desktop_customization_ui::apply(&mut session, target, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::RefreshDesktopItems),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let result = match files_ui::apply_cleanup(&mut session, serial, result, store) {
+            Ok(true) => {
+                return Ok(sync_desktop(self));
+            }
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let result =
+            match files_ui::apply_item_opened(&mut session, target, serial, result, navigation) {
+                Ok(files_ui::OpenFollowUp::None) => return Ok(SessionFollowUp::None),
+                Ok(files_ui::OpenFollowUp::Navigate(path)) => {
+                    return Ok(SessionFollowUp::NavigateFiles(path));
+                }
+                Ok(files_ui::OpenFollowUp::OpenFile(path)) => {
+                    return Ok(SessionFollowUp::OpenRemoteFile(path));
+                }
+                Ok(files_ui::OpenFollowUp::Log(log)) => return Ok(SessionFollowUp::Log(log)),
+                Err(remaining) => *remaining,
+            };
         let result =
             match desktop_system_settings::apply_time_zone(&mut session, target, serial, result) {
                 Ok(true) => return Ok(SessionFollowUp::RefreshClock),
@@ -661,6 +713,35 @@ impl State {
         let result = match terminal_agent::apply(&mut session, target, serial, result) {
             Ok(true) => return Ok(SessionFollowUp::AgentThink),
             Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let Some(result) = compose_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let result = match nginx_ui::apply(&mut session, target, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::NginxCertificates),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let Some(result) = fail2ban_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let result = match caddy_ui::apply(&mut session, target, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::CaddyCertificates),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let Some(result) = firewall_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let result = match schedule_ui::apply(&mut session, target, serial, result) {
+            Ok(schedule_ui::FollowUp::None) => return Ok(SessionFollowUp::None),
+            Ok(schedule_ui::FollowUp::ReopenDialog) => {
+                return Ok(SessionFollowUp::ScheduleReopenDialog);
+            }
+            Ok(schedule_ui::FollowUp::RefreshKeepingError) => {
+                return Ok(SessionFollowUp::ScheduleRefreshKeepingError);
+            }
             Err(remaining) => *remaining,
         };
         let Some(result) = software::apply_server_reply(&mut session, serial, result) else {
@@ -1719,6 +1800,8 @@ mod layout_tests {
 
     #[test]
     fn parked_pure_data_replies_stay_local_and_ignore_stale_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
         let key = Some("A".to_owned());
         state.selected = Some("B".into());
@@ -1743,23 +1826,53 @@ mod layout_tests {
 
         // Matching errors update only the parked owner.
         assert!(matches!(
-            state.apply_session_server_app_reply(&Target::Parked, &key, 10, Err("dev err".into())),
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                10,
+                Err("dev err".into()),
+                &store,
+            ),
             Ok(SessionFollowUp::None)
         ));
         assert!(matches!(
-            state.apply_session_server_app_reply(&Target::Parked, &key, 11, Err("disk err".into())),
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                11,
+                Err("disk err".into()),
+                &store,
+            ),
             Ok(SessionFollowUp::None)
         ));
         assert!(matches!(
-            state.apply_session_server_app_reply(&Target::Parked, &key, 12, Err("net err".into())),
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                12,
+                Err("net err".into()),
+                &store,
+            ),
             Ok(SessionFollowUp::None)
         ));
         assert!(matches!(
-            state.apply_session_server_app_reply(&Target::Parked, &key, 13, Err("upd err".into())),
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                13,
+                Err("upd err".into()),
+                &store,
+            ),
             Ok(SessionFollowUp::None)
         ));
         assert!(matches!(
-            state.apply_session_server_app_reply(&Target::Parked, &key, 14, Err("tz err".into())),
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                14,
+                Err("tz err".into()),
+                &store,
+            ),
             Ok(SessionFollowUp::None)
         ));
         assert!(matches!(
@@ -1768,6 +1881,7 @@ mod layout_tests {
                 &key,
                 15,
                 Err("power err".into()),
+                &store,
             ),
             Ok(SessionFollowUp::Log(_))
         ));
@@ -1812,7 +1926,13 @@ mod layout_tests {
             .clear();
         assert!(
             state
-                .apply_session_server_app_reply(&Target::Parked, &key, 10, Err("dup".into()))
+                .apply_session_server_app_reply(
+                    &Target::Parked,
+                    &key,
+                    10,
+                    Err("dup".into()),
+                    &store,
+                )
                 .is_err()
         );
         assert_eq!(state.parked[&key].server_apps.device.pending, Some(20));
@@ -1821,6 +1941,8 @@ mod layout_tests {
 
     #[test]
     fn parked_software_redis_and_docker_replies_stay_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
         let key = Some("A".to_owned());
         state.selected = Some("B".into());
@@ -1838,7 +1960,13 @@ mod layout_tests {
         state.parked.insert(key.clone(), parked);
 
         assert!(matches!(
-            state.apply_session_server_app_reply(&Target::Parked, &key, 10, Err("pkg err".into())),
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                10,
+                Err("pkg err".into()),
+                &store
+            ),
             Ok(SessionFollowUp::None)
         ));
         assert!(matches!(
@@ -1846,12 +1974,19 @@ mod layout_tests {
                 &Target::Parked,
                 &key,
                 11,
-                Err("redis err".into())
+                Err("redis err".into()),
+                &store,
             ),
             Ok(SessionFollowUp::Redis(_))
         ));
         assert!(matches!(
-            state.apply_session_server_app_reply(&Target::Parked, &key, 12, Ok(Reply::Operated)),
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                12,
+                Ok(Reply::Operated),
+                &store
+            ),
             Ok(SessionFollowUp::Docker(docker_ui::FollowUp::Log(_)))
         ));
 
@@ -1867,5 +2002,104 @@ mod layout_tests {
         assert_eq!(state.redis.pending, Some(51));
         assert_eq!(state.docker.pending, Some(52));
         assert!(state.dialog == Some(Dialog::DockerAction));
+    }
+
+    #[test]
+    fn parked_desktop_media_and_file_replies_stay_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(dir.path().join("config.json"));
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("A".to_owned());
+        state.selected = Some("B".into());
+        state.server_apps.files_open_pending = Some(files_ui::ItemRequest {
+            serial: 80,
+            path: "/fg".into(),
+        });
+
+        let (tx, _rx) = worker::request_channel();
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.connected = true;
+        parked.worker = Some((1, tx));
+        parked.sync_scope = Some("scope-a".into());
+        parked.server_apps.preferences_loaded = true;
+        parked.server_apps.preferences.files.favorites = vec!["/gone".into(), "/stay".into()];
+        parked
+            .server_apps
+            .files_cleanup
+            .pending
+            .insert(30, (parked.server_apps.preferences.files.clone(), true));
+        parked.server_apps.files_open_pending = Some(files_ui::ItemRequest {
+            serial: 31,
+            path: "/bg".into(),
+        });
+        parked.dialog = Some(Dialog::OpenDesktopFile(desktop_file_picker::Purpose::Image));
+        let mut picker_dir = desktop_file_picker::Directory::default();
+        picker_dir.request = Some(32);
+        parked.desktop_file_picker = Some(picker_dir);
+        state.parked.insert(key.clone(), parked);
+
+        // Cleanup stages parked preferences without touching foreground preferences.
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                30,
+                Ok(Reply::MissingDesktopPaths {
+                    paths: vec!["/gone".into()],
+                    unchecked: 0,
+                }),
+                &store,
+            ),
+            Ok(SessionFollowUp::None)
+        ));
+        assert_eq!(
+            state.parked[&key].server_apps.current().files.favorites,
+            vec!["/stay"]
+        );
+        assert!(state.server_apps.pending.is_none());
+
+        // Parked file-open error notifies only the parked session.
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                31,
+                Err("open failed".into()),
+                &store,
+            ),
+            Ok(SessionFollowUp::Log(_))
+        ));
+        assert_eq!(state.parked[&key].notice, "open failed");
+        assert!(state.notice.is_empty());
+        assert_eq!(
+            state
+                .server_apps
+                .files_open_pending
+                .as_ref()
+                .map(|r| r.serial),
+            Some(80)
+        );
+
+        // Parked file picker error settles only the parked picker.
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                32,
+                Err("picker failed".into()),
+                &store,
+            ),
+            Ok(SessionFollowUp::None)
+        ));
+        assert_eq!(
+            state.parked[&key]
+                .desktop_file_picker
+                .as_ref()
+                .unwrap()
+                .error,
+            "picker failed"
+        );
+        assert!(state.desktop_file_picker.is_none());
     }
 }

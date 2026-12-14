@@ -43,7 +43,7 @@ impl TagFilter {
 #[derive(Clone)]
 pub(crate) struct ItemRequest {
     pub serial: u64,
-    path: String,
+    pub(crate) path: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -97,7 +97,7 @@ fn editable(s: &State) -> bool {
 
 #[derive(Clone, Default)]
 pub(crate) struct Cleanup {
-    pending: std::collections::BTreeMap<u64, (FilesPreferences, bool)>,
+    pub(crate) pending: std::collections::BTreeMap<u64, (FilesPreferences, bool)>,
     status: String,
 }
 
@@ -152,25 +152,22 @@ fn check_missing_paths(ui: &Ui, deleted: Option<&[arcnix_core::files::deletion::
     });
 }
 
-pub(crate) fn cleanup_pending(ui: &Ui, serial: u64) -> bool {
-    ui.state
-        .with(|s| s.server_apps.files_cleanup.pending.contains_key(&serial))
-}
-
-pub(crate) fn cleanup_completed(
-    ui: &Ui,
+pub(crate) fn apply_cleanup(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<server_apps_worker::Reply, String>,
-) {
-    let Some((snapshot, report)) = ui
-        .state
-        .revise(|s| s.server_apps.files_cleanup.pending.remove(&serial))
-    else {
-        return;
+    store: &ConfigStore,
+) -> std::result::Result<bool, Box<std::result::Result<server_apps_worker::Reply, String>>> {
+    let Some((snapshot, report)) = session.server_apps.files_cleanup.pending.remove(&serial) else {
+        return match result {
+            Ok(server_apps_worker::Reply::MissingDesktopPaths { .. }) => Ok(false),
+            other => Err(Box::new(other)),
+        };
     };
+    let mut sync = false;
     let status = match result {
         Ok(server_apps_worker::Reply::MissingDesktopPaths { paths, unchecked }) => {
-            let mut prefs = ui.state.with(server_apps_ui::desired);
+            let mut prefs = session.server_apps.current().clone();
             let files = &mut prefs.files;
             let missing = paths
                 .into_iter()
@@ -184,7 +181,7 @@ pub(crate) fn cleanup_completed(
             let removed = missing.len();
             if removed > 0 {
                 files.remove_path_metadata(&missing);
-                ui.queue_desktop_preferences(prefs);
+                sync = session.stage_preferences(store, prefs);
             }
             let summary = if removed == 0 {
                 i18n::translate("No missing Files entries to remove")
@@ -207,9 +204,9 @@ pub(crate) fn cleanup_completed(
         ),
     };
     if report {
-        ui.state
-            .revise(|s| s.server_apps.files_cleanup.status = status);
+        session.server_apps.files_cleanup.status = status;
     }
+    Ok(sync)
 }
 
 pub(crate) fn cleanup_settings(ui: Ui) -> impl Widget {
@@ -252,24 +249,64 @@ fn saved_item(s: &State, path: &str) -> bool {
         || preferences(s).colors.contains_key(path)
 }
 
-pub(crate) fn item_opened(ui: &Ui, result: std::result::Result<server_apps_worker::Reply, String>) {
-    let request = ui.state.revise(|s| s.server_apps.files_open_pending.take());
-    let Some(request) =
-        request.filter(|request| ui.state.with(|s| active(s) && saved_item(s, &request.path)))
-    else {
-        return;
+pub(crate) enum OpenFollowUp {
+    None,
+    Navigate(String),
+    OpenFile(String),
+    Log(String),
+}
+
+pub(crate) fn apply_item_opened(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
+    serial: u64,
+    result: std::result::Result<server_apps_worker::Reply, String>,
+    navigation: navigation::Page,
+) -> std::result::Result<OpenFollowUp, Box<std::result::Result<server_apps_worker::Reply, String>>>
+{
+    if !session
+        .server_apps
+        .files_open_pending
+        .as_ref()
+        .is_some_and(|pending| pending.serial == serial)
+    {
+        return match result {
+            Ok(server_apps_worker::Reply::FileItem(_)) => Ok(OpenFollowUp::None),
+            other => Err(Box::new(other)),
+        };
+    }
+    let Some(request) = session.server_apps.files_open_pending.take() else {
+        return Ok(OpenFollowUp::None);
     };
-    match result {
+    if *target != session_routing::Target::Active {
+        return Ok(match result {
+            Err(error) => OpenFollowUp::Log(session.notify(error)),
+            _ => OpenFollowUp::None,
+        });
+    }
+    let is_active = *session.connected
+        && navigation == navigation::Page::Servers
+        && session.workbench.active == server_desktop::Tab::Desktop
+        && session.workspace_page.is_files()
+        && *session.sftp_available
+        && session.dialog.is_none();
+    let files = &session.server_apps.current().files;
+    let saved = files.favorites.iter().any(|item| item == &request.path)
+        || files.colors.contains_key(&request.path);
+    if !is_active || !saved {
+        return Ok(OpenFollowUp::None);
+    }
+    Ok(match result {
         Ok(server_apps_worker::Reply::FileItem(item)) if !item.symlink => {
             if item.directory {
-                file_browser::navigate(ui, true, request.path);
+                OpenFollowUp::Navigate(request.path)
             } else {
-                file_browser::open_remote_file(ui, &request.path);
+                OpenFollowUp::OpenFile(request.path)
             }
         }
-        Ok(_) => ui.error("Could not open this item"),
-        Err(error) => ui.error(error),
-    }
+        Ok(_) => OpenFollowUp::Log(session.notify("Could not open this item".into())),
+        Err(error) => OpenFollowUp::Log(session.notify(error)),
+    })
 }
 
 impl Ui {

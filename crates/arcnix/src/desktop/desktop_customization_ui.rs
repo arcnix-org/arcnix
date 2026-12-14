@@ -103,24 +103,31 @@ impl Ui {
     }
 }
 
-pub(crate) fn pending(ui: &Ui, serial: u64) -> bool {
-    ui.state.with(|s| runtime(s).items_pending == Some(serial))
-}
-
-pub(crate) fn event(ui: &Ui, result: std::result::Result<Reply, String>) {
-    let refresh = ui.state.revise(|s| {
-        let desktop = &mut s.server_apps.customization;
-        desktop.items_pending = None;
-        if let Ok(Reply::DesktopItems(items)) = result {
-            desktop.items = Some(items);
-        } else if desktop.items.is_none() {
-            desktop.items = Some(DesktopItems::default());
-        }
-        std::mem::take(&mut desktop.refresh_after_pending)
-    });
-    if refresh {
-        ui.refresh_desktop_items(true);
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
+    serial: u64,
+    result: std::result::Result<Reply, String>,
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
+    if session.server_apps.customization.items_pending != Some(serial) {
+        return match result {
+            Ok(Reply::DesktopItems(_)) => Ok(false),
+            other => Err(Box::new(other)),
+        };
     }
+    let desktop = &mut session.server_apps.customization;
+    desktop.items_pending = None;
+    if let Ok(Reply::DesktopItems(items)) = result {
+        desktop.items = Some(items);
+    } else if desktop.items.is_none() {
+        desktop.items = Some(DesktopItems::default());
+    }
+    let refresh = std::mem::take(&mut desktop.refresh_after_pending);
+    if refresh && *target == session_routing::Target::Parked {
+        desktop.items = None;
+        return Ok(false);
+    }
+    Ok(refresh && *target == session_routing::Target::Active)
 }
 
 pub(crate) fn upload_home(s: &State) -> Option<&str> {

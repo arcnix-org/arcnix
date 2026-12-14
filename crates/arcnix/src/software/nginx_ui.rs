@@ -628,67 +628,71 @@ impl Ui {
     }
 }
 
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
-    let result = logs::event(ui, serial, result)?;
-    let result = certificates::event(ui, serial, result)?;
-    if !ui.state.with(|s| s.nginx.pending == Some(serial)) {
-        return Some(result);
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
+    let Some(result) = logs::apply(session, serial, result) else {
+        return Ok(false);
+    };
+    let Some(result) = certificates::apply(session, serial, result) else {
+        return Ok(false);
+    };
+    if session.nginx.pending != Some(serial) {
+        return match result {
+            Ok(Reply::Nginx(_)) => Ok(false),
+            other => Err(Box::new(other)),
+        };
     }
     let read = matches!(result, Ok(Reply::Nginx(_)));
-    ui.state.revise(|s| {
-        s.nginx.pending = None;
-        match result {
-            Ok(Reply::Nginx(reading)) => {
-                // An application's own Nginx is listed only when there is no
-                // other to manage.
-                let managed = reading.instances.iter().any(|n| !n.internal());
-                let (instances, hidden): (Vec<Snapshot>, Vec<Snapshot>) = reading
-                    .instances
-                    .into_iter()
-                    .partition(|n| !managed || !n.internal());
-                s.nginx.hidden = hidden
-                    .iter()
-                    .filter_map(|n| n.docker.as_ref().map(|c| c.name.clone()))
-                    .collect();
-                let instances: Vec<Rc<Snapshot>> = instances.into_iter().map(Rc::new).collect();
-                let selected = instances
-                    .iter()
-                    .find(|n| n.key() == s.nginx.instance)
-                    .or(instances.first())
-                    .cloned();
-                s.nginx.instance = selected.as_ref().map(|n| n.key()).unwrap_or_default();
-                if let Some(editor) = &mut s.nginx.editor {
-                    match selected.as_ref().filter(|n| n.key() == editor.instance) {
-                        // A published file now matches what is being edited.
-                        Some(snapshot) => {
-                            let live = snapshot.file(&editor.path).and_then(|f| f.text.clone());
-                            // Publishing gives every line the file's own ending.
-                            let lines = |t: &str| t.replace("\r\n", "\n");
-                            if let Some(live) = live.filter(|l| lines(l) == lines(&editor.text)) {
-                                editor.text = live.clone();
-                                editor.original = live;
-                                editor.create = false;
-                            }
+    let nginx = &mut *session.nginx;
+    nginx.pending = None;
+    match result {
+        Ok(Reply::Nginx(reading)) => {
+            // An application's own Nginx is listed only when there is no
+            // other to manage.
+            let managed = reading.instances.iter().any(|n| !n.internal());
+            let (instances, hidden): (Vec<Snapshot>, Vec<Snapshot>) = reading
+                .instances
+                .into_iter()
+                .partition(|n| !managed || !n.internal());
+            nginx.hidden = hidden
+                .iter()
+                .filter_map(|n| n.docker.as_ref().map(|c| c.name.clone()))
+                .collect();
+            let instances: Vec<Rc<Snapshot>> = instances.into_iter().map(Rc::new).collect();
+            let selected = instances
+                .iter()
+                .find(|n| n.key() == nginx.instance)
+                .or(instances.first())
+                .cloned();
+            nginx.instance = selected.as_ref().map(|n| n.key()).unwrap_or_default();
+            if let Some(editor) = &mut nginx.editor {
+                match selected.as_ref().filter(|n| n.key() == editor.instance) {
+                    // A published file now matches what is being edited.
+                    Some(snapshot) => {
+                        let live = snapshot.file(&editor.path).and_then(|f| f.text.clone());
+                        // Publishing gives every line the file's own ending.
+                        let lines = |t: &str| t.replace("\r\n", "\n");
+                        if let Some(live) = live.filter(|l| lines(l) == lines(&editor.text)) {
+                            editor.text = live.clone();
+                            editor.original = live;
+                            editor.create = false;
                         }
-                        None => s.nginx.editor = None,
                     }
+                    None => nginx.editor = None,
                 }
-                s.nginx.snapshot = selected;
-                s.nginx.instances = instances;
-                s.nginx.docker_error = reading.docker_error;
             }
-            Err(error) => s.nginx.error = error,
-            _ => s.nginx.error = "Invalid Nginx response".into(),
+            nginx.snapshot = selected;
+            nginx.instances = instances;
+            nginx.docker_error = reading.docker_error;
         }
-    });
-    if read {
-        ui.nginx_certificates();
+        Err(error) => nginx.error = error,
+        _ => nginx.error = "Invalid Nginx response".into(),
     }
-    None
+    Ok(read && *target == session_routing::Target::Active)
 }
 
 fn navigation(ui: Ui) -> impl Widget {

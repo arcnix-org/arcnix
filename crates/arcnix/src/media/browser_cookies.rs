@@ -287,64 +287,76 @@ pub(crate) fn tick(ui: &Ui) {
         .revise(|s| s.server_apps.cookies.pending = Some((serial, sent)));
 }
 
-pub(crate) fn pending(s: &State, serial: u64) -> bool {
-    s.server_apps
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
+    serial: u64,
+    result: std::result::Result<Reply, String>,
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
+    if !session
+        .server_apps
         .cookies
         .pending
         .as_ref()
         .is_some_and(|(id, _)| *id == serial)
-}
-
-pub(crate) fn event(ui: &Ui, result: std::result::Result<Reply, String>) {
-    let data = ui.state.revise(|s| {
-        let sync = &mut s.server_apps.cookies;
-        sync.ready = true;
-        Some((sync.profile.clone()?, sync.pending.take()?.1))
-    });
-    let Some((profile, sent)) = data else { return };
+    {
+        return match result {
+            Ok(Reply::Cookies(_) | Reply::CookiesSaved(_)) => Ok(false),
+            other => Err(Box::new(other)),
+        };
+    }
+    let sync = &mut session.server_apps.cookies;
+    sync.ready = true;
+    let Some((profile, sent)) = sync
+        .profile
+        .clone()
+        .zip(sync.pending.take().map(|(_, s)| s))
+    else {
+        return Ok(false);
+    };
     let processed = match (result, sent) {
         (Ok(Reply::Cookies(snapshot)), None) => profile.accept_remote(snapshot),
         (Ok(Reply::CookiesSaved(true)), Some(sent)) => profile.acknowledge(sent),
         (Ok(Reply::CookiesSaved(false)), Some(_)) => {
             // Re-read so the local outbox retains the conflicting snapshot for this client.
-            failed(ui, "Browser cookie sync conflict");
-            return;
+            mark_failed(sync, "Browser cookie sync conflict");
+            return Ok(false);
         }
         _ => {
-            failed(ui, "Encrypted browser cookies are pending sync");
-            return;
+            mark_failed(sync, "Encrypted browser cookies are pending sync");
+            return Ok(false);
         }
     };
     match processed {
         Ok(()) => {
-            ui.state.revise(|s| {
-                let sync = &mut s.server_apps.cookies;
-                sync.initialized = true;
-                sync.retry_at = None;
-                sync.error.clear();
-            });
-            tick(ui);
+            sync.initialized = true;
+            sync.retry_at = None;
+            sync.error.clear();
+            Ok(*target == session_routing::Target::Active)
         }
         Err(error) => {
-            failed(
-                ui,
+            mark_failed(
+                sync,
                 if error.to_string() == "Browser cookie sync conflict" {
                     "Browser cookie sync conflict"
                 } else {
                     "Could not open the encrypted browser sync journal"
                 },
             );
+            Ok(false)
         }
     }
 }
 
+fn mark_failed(sync: &mut Runtime, error: &str) {
+    sync.initialized = false;
+    sync.error = error.into();
+    sync.retry_at = Some(Instant::now() + Duration::from_secs(5));
+}
+
 fn failed(ui: &Ui, error: &str) {
-    ui.state.revise(|s| {
-        let sync = &mut s.server_apps.cookies;
-        sync.initialized = false;
-        sync.error = error.into();
-        sync.retry_at = Some(Instant::now() + Duration::from_secs(5));
-    });
+    ui.state
+        .revise(|s| mark_failed(&mut s.server_apps.cookies, error));
 }
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
