@@ -1,7 +1,7 @@
 //! Read-only image navigation for the active desktop session.
 use arcnix_core::desktop::desktop_customization::WallpaperImage;
 pub(crate) use arcnix_core::desktop::desktop_customization::image_extensions as extensions;
-use arcnix_core::files::file_associations::{FileApp, extension, filename};
+use arcnix_core::files::file_associations::{extension, filename};
 use base64::Engine;
 use glory::render::{EventKind, ImageStatus};
 
@@ -143,28 +143,39 @@ pub(crate) fn listed(viewer: &mut Viewer, entries: Vec<FileEntry>, show_hidden: 
     viewer.siblings = paths;
 }
 
-pub(crate) fn received(ui: &Ui, serial: u64, result: std::result::Result<Reply, String>) {
-    let path = ui.state.revise(|s| {
-        let v = &mut s.images;
-        v.request = None;
-        match result {
-            Ok(Reply::Image(image)) => {
-                v.picture = Some((serial, image));
-                Some(v.path.clone())
-            }
-            Err(message) => {
-                v.error = message;
-                None
-            }
-            _ => {
-                v.error = "Could not load this image.".into();
-                None
-            }
-        }
-    });
-    if let Some(path) = path {
-        file_open::remember(ui, &path, FileApp::ImageViewer);
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    serial: u64,
+    result: std::result::Result<Reply, String>,
+) -> std::result::Result<Option<String>, Box<std::result::Result<Reply, String>>> {
+    if !session
+        .images
+        .request
+        .as_ref()
+        .is_some_and(|read| read.serial == serial)
+    {
+        return match result {
+            Ok(Reply::Image(_)) => Ok(None),
+            other => Err(Box::new(other)),
+        };
     }
+    let v = &mut *session.images;
+    v.request = None;
+    let path = match result {
+        Ok(Reply::Image(image)) => {
+            v.picture = Some((serial, image));
+            Some(v.path.clone())
+        }
+        Err(message) => {
+            v.error = message;
+            None
+        }
+        _ => {
+            v.error = "Could not load this image.".into();
+            None
+        }
+    };
+    Ok(path)
 }
 
 fn step(ui: &Ui, direction: isize) {
