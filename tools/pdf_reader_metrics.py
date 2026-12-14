@@ -200,6 +200,127 @@ def zoom_probe(app, win):
     }""", (time.perf_counter() - start) * 1000)
 
 
+def light_fixture(path):
+    """Lightweight single-page PDF used to measure cross-document render wait."""
+    import reportlab
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen.canvas import Canvas
+
+    fonts = Path(reportlab.__file__).parent / "fonts"
+    pdf = Canvas(str(path), pagesize=(360, 480), pageCompression=1, invariant=1)
+    pdfmetrics.registerFont(TTFont(FONTS[0], str(fonts / (FONTS[0] + ".ttf"))))
+    pdf.setFont(FONTS[0], 18)
+    pdf.drawString(30, 430, "Other document target")
+    pdf.showPage()
+    pdf.save()
+    return artifact(path)
+
+
+def scroll_debounce_probe(app, win, pause_ms=100):
+    """Compare continuous scrolling vs short-pause scrolling request counts and visible latency."""
+    set_zoom(app, win, 400)
+    return win.locator(".pdf-reader").evaluate("""async (reader, pauseMs) => {
+        const sheet = reader.querySelector('.pdf-sheet');
+        const stage = reader.querySelector('.pdf-stage');
+        const bridge = reader.querySelector('.pdf-region-command');
+        if (!bridge) throw Error("Missing viewport refinement bridge");
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        async function overlay() {
+            const start = performance.now();
+            while (performance.now() - start < 20000) {
+                await frame();
+                const img = sheet.querySelector('img.pdf-detail');
+                if (!img?.complete || !img.naturalWidth) continue;
+                const r = img.getBoundingClientRect(), s = sheet.getBoundingClientRect();
+                const v = stage.getBoundingClientRect();
+                const x = v.left + stage.clientLeft, y = v.top + stage.clientTop;
+                if (r.left > Math.max(x, s.left) + 3 || r.top > Math.max(y, s.top) + 3 ||
+                    r.right < Math.min(x + stage.clientWidth, s.right) - 3 ||
+                    r.bottom < Math.min(y + stage.clientHeight, s.bottom) - 3) continue;
+                const src = img.currentSrc;
+                try { await img.decode(); } catch { continue; }
+                if (img.isConnected && img.currentSrc === src) return;
+            }
+            throw Error("Missing decoded overlay at current PDF viewport");
+        }
+        const distance = stage.scrollHeight - stage.clientHeight;
+        if (distance <= 0) throw Error("PDF stage cannot scroll");
+
+        async function runPattern(withPause) {
+            stage.scrollTo(0, 0);
+            await overlay();
+            let requests = 0;
+            const onInput = () => { requests++; };
+            bridge.addEventListener('input', onInput);
+            try {
+                const start = performance.now();
+                for (let i = 1; i <= 15; i++) {
+                    await frame();
+                    stage.scrollTop = distance * i / 30;
+                }
+                if (withPause) {
+                    await new Promise(resolve => setTimeout(resolve, pauseMs));
+                }
+                for (let i = 16; i <= 30; i++) {
+                    await frame();
+                    stage.scrollTop = distance * i / 30;
+                }
+                const stopped = performance.now();
+                await overlay();
+                const ready = performance.now();
+                return {
+                    scroll_ms: stopped - start,
+                    scroll_to_detail_ms: ready - stopped,
+                    request_count: requests,
+                };
+            } finally {
+                bridge.removeEventListener('input', onInput);
+            }
+        }
+
+        const continuous = await runPattern(false);
+        const short_pause = await runPattern(true);
+        return {pause_ms: pauseMs, continuous, short_pause};
+    }""", pause_ms)
+
+
+def other_document_probe(app, win, other_name):
+    """Time opening a second lightweight PDF while an image-heavy viewport render is in flight."""
+    from desktop_fixture import expect
+
+    # Trigger a bottom-of-page viewport refinement request on the active heavy PDF.
+    issued = win.locator(".pdf-reader").evaluate("""async reader => {
+        const stage = reader.querySelector('.pdf-stage');
+        const bridge = reader.querySelector('.pdf-region-command');
+        stage.scrollTop = 0;
+        await new Promise(r => setTimeout(r, 250));
+        return await new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(Error("No bottom viewport request")), 5000);
+            bridge.addEventListener('input', function observe() {
+                const [, page, , height, , top, , rows] = bridge.value.split(':').map(Number);
+                if (page !== 1 || !top || top + rows !== height) return;
+                clearTimeout(timeout);
+                bridge.removeEventListener('input', observe);
+                resolve(performance.now());
+            });
+            stage.scrollTop = stage.scrollHeight;
+        });
+    }""")
+    app.page.wait_for_timeout(15)
+    started = time.perf_counter()
+    app.workspace("Transfer files")
+    app.file(other_name).dblclick()
+    img = app.page.locator(".desktop-window.app-document.active .pdf-reader .pdf-sheet .pdf-strips img").first
+    expect(img).to_have_attribute("alt", f"{other_name} · 1", timeout=30000)
+    img.evaluate("img => img.decode()")
+    contended_ms = (time.perf_counter() - started) * 1000
+    # Close the second document tab/window and return.
+    app.page.locator(".desktop-window.app-document.active .window-close").click()
+    app.page.locator(".desktop-window.app-document").wait_for(state="detached")
+    return dict(issued_ms=issued, other_document_ms=round(contended_ms, 3))
+
+
 def interrupt_probe(win, action):
     """Time a UI action after a new image-region request, not after its completion."""
     button = (win.get_by_role("button", name="Next page", exact=True)
@@ -242,7 +363,7 @@ def interrupt_probe(win, action):
     }""", action)
 
 
-def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None):
+def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None, probe_scroll=False, pause_ms=100, other_name=None):
     app.workspace("Transfer files")
     app.file(name).wait_for()
     app.page.wait_for_timeout(1000)
@@ -253,19 +374,25 @@ def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None):
     after = snapshot(read)
     win = app.page.locator(".desktop-window.app-document.active")
     extra = {}
-    if probe_zoom:
+    if probe_scroll:
+        extra["scroll_probe"] = scroll_debounce_probe(app, win, pause_ms=pause_ms)
+        if other_name:
+            extra["other_document"] = other_document_probe(app, win, other_name)
+    elif probe_zoom:
         probe, peak = measure(read, lambda: zoom_probe(app, win))
         if peak["inaccessible_samples"] or not peak["webview_count"]:
             raise RuntimeError("Incomplete PDF zoom measurement")
         extra["zoom_probe"] = dict(probe, measurement=peak)
     else:
         set_zoom(app, win, 400)
-    strips = win.locator(".pdf-sheet .pdf-strips img").evaluate_all("""images => images.map((img, i) => {
-        const rect = img.getBoundingClientRect();
-        if (i && Math.abs(rect.top - images[i-1].getBoundingClientRect().bottom) > 0.5)
-            throw Error("Gap between zoomed PDF strips");
-        return [img.naturalWidth, img.naturalHeight];
-    })""")
+    strips = []
+    if not (probe_scroll and other_name):
+        strips = win.locator(".pdf-sheet .pdf-strips img").evaluate_all("""images => images.map((img, i) => {
+            const rect = img.getBoundingClientRect();
+            if (i && Math.abs(rect.top - images[i-1].getBoundingClientRect().bottom) > 0.5)
+                throw Error("Gap between zoomed PDF strips");
+            return [img.naturalWidth, img.naturalHeight];
+        })""")
     if probe_zoom:
         set_zoom(app, win, 100)
         win.locator(".pdf-sheet img.pdf-detail").wait_for(state="detached", timeout=10000)
@@ -273,6 +400,8 @@ def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None):
         extra["interrupt"] = interrupt_probe(win, interrupt)
     if interrupt == "close":
         close_ms = extra["interrupt"]["ready_ms"]
+    elif probe_scroll and other_name:
+        close_ms = 0.0
     else:
         started = time.perf_counter_ns()
         win.locator(".window-close").click()
@@ -306,9 +435,14 @@ def main():
     probes.add_argument("--interrupt", choices=["turn", "close"],
                         help="Turn or close just after requesting an image-heavy viewport")
     probes.add_argument("--probe-zoom", action="store_true", help="Sample zoomed text and scroll to the final detail")
+    probes.add_argument("--probe-scroll", action="store_true",
+                        help="Compare continuous vs short-pause scrolling and cross-document wait")
+    parser.add_argument("--pause-ms", type=int, default=100,
+                        help="Mid-scroll pause duration in ms for --probe-scroll")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    if args.cycles < 1 or args.observe_ms < 1000:
-        parser.error("Use at least one cycle and at least 1000 ms of post-close observation")
+    if args.cycles < 1 or args.observe_ms < 1000 or args.pause_ms < 1:
+        parser.error("Use at least one cycle, 1000 ms post-close observation, and positive pause-ms")
     if sys.platform != "win32":
         parser.error("An interactive Windows desktop is required")
 
@@ -323,6 +457,12 @@ def main():
         pdf = peer.root / "image-fonts.pdf"
         report["fixture"] = fixture(pdf, width=args.image_width_pt, second_page=bool(args.interrupt))
         report["fixture"].pop("path")
+        other_name = None
+        if args.probe_scroll:
+            other = peer.root / "other-doc.pdf"
+            report["other_fixture"] = light_fixture(other)
+            report["other_fixture"].pop("path")
+            other_name = other.name
         print(f"PDF metrics directory: {out}", flush=True, file=sys.stderr)
         config = peer.config([peer.profile("PDF metrics")], out)
         with Desktop(out / "app", config, binary=binary) as app:
@@ -332,10 +472,13 @@ def main():
             try:
                 for _ in range(args.cycles):
                     report["cycles"].append(cycle(app, pdf.name, read, args.observe_ms,
-                                                  args.probe_zoom, args.interrupt))
+                                                  args.probe_zoom, args.interrupt,
+                                                  args.probe_scroll, args.pause_ms, other_name))
             finally:
-                (out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"report": str(out / "results.json"), "cycles": len(report["cycles"])}))
+                dest = args.output or (out / "results.json")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"report": str(args.output or (out / "results.json")), "cycles": len(report["cycles"])}))
 
 
 if __name__ == "__main__":

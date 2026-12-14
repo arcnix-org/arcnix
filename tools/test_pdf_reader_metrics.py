@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from pdf_reader_metrics import fixture, recovery, snapshot
+from pdf_reader_metrics import fixture, light_fixture, recovery, snapshot
 
 
 class PdfMetricsTests(unittest.TestCase):
@@ -28,6 +28,13 @@ class PdfMetricsTests(unittest.TestCase):
             first = fixture(path, size=(96, 54), second_page=True)
             self.assertEqual(path.read_bytes().count(b"/Type /Page\n"), 2)
             self.assertEqual(first["sha256"], fixture(path, size=(96, 54), second_page=True)["sha256"])
+
+    def test_light_fixture_is_deterministic_single_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = light_fixture(Path(directory) / "a.pdf")
+            second = light_fixture(Path(directory) / "b.pdf")
+            self.assertEqual(first["sha256"], second["sha256"])
+            self.assertEqual((Path(directory) / "a.pdf").read_bytes().count(b"/Type /Page\n"), 1)
 
     def test_incomplete_tree_is_rejected(self):
         for count, missed in ((0, 0), (4, 1)):
