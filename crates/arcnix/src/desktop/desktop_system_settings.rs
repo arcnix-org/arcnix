@@ -14,7 +14,7 @@ pub(crate) struct TimeZoneState {
     pub pending: Option<u64>,
     pub write_started: Option<Instant>,
     observed: Option<TimeZones>,
-    error: String,
+    pub(crate) error: String,
 }
 
 pub(crate) fn language(s: &State) -> Language {
@@ -75,36 +75,47 @@ impl Ui {
     }
 }
 
-pub(crate) fn time_zone_reply(ui: &Ui, result: std::result::Result<Reply, String>) {
-    let refresh = ui.state.revise(|s| {
-        let zone = &mut s.server_apps.time_zone;
-        zone.pending = None;
-        let writing = zone.write_started.take().is_some();
-        match result {
-            Ok(Reply::TimeZone(observed)) => {
-                let refresh = zone
-                    .observed
-                    .as_ref()
-                    .is_some_and(|prior| prior.name != observed.name);
-                zone.observed = Some(observed);
-                refresh
-            }
-            Err(error) => {
-                if !writing {
-                    zone.observed = None;
-                }
-                zone.error = error;
-                false
-            }
-            _ => {
-                zone.error = "Invalid server time zone response".into();
-                false
-            }
-        }
-    });
-    if refresh {
-        ui.refresh_desktop_clock();
+pub(crate) fn apply_time_zone(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
+    serial: u64,
+    result: std::result::Result<Reply, String>,
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
+    if session.server_apps.time_zone.pending != Some(serial) {
+        return match result {
+            Ok(Reply::TimeZone(_)) => Ok(false),
+            other => Err(Box::new(other)),
+        };
     }
+    let zone = &mut session.server_apps.time_zone;
+    zone.pending = None;
+    let writing = zone.write_started.take().is_some();
+    let refresh = match result {
+        Ok(Reply::TimeZone(observed)) => {
+            let refresh = zone
+                .observed
+                .as_ref()
+                .is_some_and(|prior| prior.name != observed.name);
+            zone.observed = Some(observed);
+            refresh
+        }
+        Err(error) => {
+            if !writing {
+                zone.observed = None;
+            }
+            zone.error = error;
+            false
+        }
+        _ => {
+            zone.error = "Invalid server time zone response".into();
+            false
+        }
+    };
+    if refresh && *target == session_routing::Target::Parked {
+        session.server_apps.reset_clock();
+        return Ok(false);
+    }
+    Ok(refresh && *target == session_routing::Target::Active)
 }
 
 pub(crate) fn region(ui: Ui) -> impl Widget {

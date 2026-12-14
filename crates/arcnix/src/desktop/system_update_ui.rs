@@ -11,7 +11,7 @@ use crate::*;
 pub(crate) struct Runtime {
     pub pending: Option<u64>,
     snapshot: Option<Snapshot>,
-    error: String,
+    pub(crate) error: String,
 }
 
 pub(crate) fn visible(s: &State) -> bool {
@@ -40,16 +40,25 @@ pub(crate) fn refresh(ui: &Ui) {
     }
 }
 
-pub(crate) fn received(ui: &Ui, result: std::result::Result<Reply, String>) {
-    ui.state.revise(|s| {
-        let state = &mut s.server_apps.system_update;
-        state.pending = None;
-        match result {
-            Ok(Reply::SystemUpdate(info)) => state.snapshot = Some(info),
-            Err(err) => state.error = err,
-            _ => state.error = "Unexpected software update response".into(),
-        }
-    });
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    serial: u64,
+    result: std::result::Result<Reply, String>,
+) -> Option<std::result::Result<Reply, String>> {
+    if session.server_apps.system_update.pending != Some(serial) {
+        return match result {
+            Ok(Reply::SystemUpdate(_)) => None,
+            other => Some(other),
+        };
+    }
+    let state = &mut session.server_apps.system_update;
+    state.pending = None;
+    match result {
+        Ok(Reply::SystemUpdate(info)) => state.snapshot = Some(info),
+        Err(err) => state.error = err,
+        _ => state.error = "Unexpected software update response".into(),
+    }
+    None
 }
 
 pub(crate) fn needs_sudo(s: &State) -> bool {

@@ -324,9 +324,16 @@ pub(crate) fn process_ports<'a>(
     s: &'a State,
     process: &arcnix_core::observability::processes::Process,
 ) -> &'a str {
-    if uses_observed_ports(s) {
-        return s
-            .ports
+    process_ports_for(&s.ports, monitor_ui::has_linux_details(s), process)
+}
+
+pub(crate) fn process_ports_for<'a>(
+    ports: &'a PortState,
+    has_linux_details: bool,
+    process: &arcnix_core::observability::processes::Process,
+) -> &'a str {
+    if ports.observed.is_some() || !has_linux_details {
+        return ports
             .observed_process_ports
             .get(&process.pid)
             .map_or("", String::as_str);
@@ -334,7 +341,7 @@ pub(crate) fn process_ports<'a>(
     process
         .uid
         .and_then(|uid| {
-            s.ports
+            ports
                 .process_ports
                 .get(&(process.pid, uid, process.program.clone()))
         })

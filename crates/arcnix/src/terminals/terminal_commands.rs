@@ -332,23 +332,24 @@ impl Ui {
 }
 
 /// A reply for the panel, or the reply back when it isn't one.
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    if !ui.state.with(|s| panel(s).reading == Some(serial)) {
-        return Some(result);
+    if session.terminal.commands.reading != Some(serial) {
+        return match result {
+            Ok(Reply::ShellHistory(_)) => None,
+            other => Some(other),
+        };
     }
-    ui.state.revise(|s| {
-        let view = panel_mut(s);
-        view.reading = None;
-        match result {
-            Ok(Reply::ShellHistory(commands)) => view.history = Some(commands.into()),
-            Ok(_) => view.error = "Invalid shell history response".into(),
-            Err(error) => view.error = error,
-        }
-    });
+    let view = &mut session.terminal.commands;
+    view.reading = None;
+    match result {
+        Ok(Reply::ShellHistory(commands)) => view.history = Some(commands.into()),
+        Ok(_) => view.error = "Invalid shell history response".into(),
+        Err(error) => view.error = error,
+    }
     None
 }
 

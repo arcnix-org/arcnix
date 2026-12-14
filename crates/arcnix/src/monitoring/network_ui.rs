@@ -11,8 +11,8 @@ use crate::*;
 pub(crate) struct Runtime {
     snapshot: Option<Snapshot>,
     platform: Option<HostOs>,
-    pending: Option<u64>,
-    error: String,
+    pub(crate) pending: Option<u64>,
+    pub(crate) error: String,
 }
 
 fn active(s: &State) -> bool {
@@ -51,35 +51,33 @@ fn refresh(ui: &Ui) {
     });
 }
 
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    if !ui
-        .state
-        .with(|s| s.server_apps.network.pending == Some(serial))
-    {
-        return Some(result);
-    }
-    ui.state.revise(|s| {
-        let network = &mut s.server_apps.network;
-        network.pending = None;
-        network.snapshot = match result {
-            Ok(Reply::NetworkSettings(platform, snapshot)) => {
-                network.platform = Some(platform);
-                Some(snapshot)
-            }
-            Err(error) => {
-                network.error = error;
-                None
-            }
-            _ => {
-                network.error = "Invalid network settings response".into();
-                None
-            }
+    if session.server_apps.network.pending != Some(serial) {
+        return match result {
+            Ok(Reply::NetworkSettings(..)) => None,
+            other => Some(other),
         };
-    });
+    }
+    let network = &mut session.server_apps.network;
+    network.pending = None;
+    network.snapshot = match result {
+        Ok(Reply::NetworkSettings(platform, snapshot)) => {
+            network.platform = Some(platform);
+            Some(snapshot)
+        }
+        Err(error) => {
+            network.error = error;
+            None
+        }
+        _ => {
+            network.error = "Invalid network settings response".into();
+            None
+        }
+    };
     None
 }
 

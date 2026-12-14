@@ -24,7 +24,7 @@ enum Entry {
     Answer(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pending {
     /// Asking the server which system it runs.
     System(u64),
@@ -163,7 +163,7 @@ impl Ui {
             .revise(|s| agent_mut(s).pending = Some(Pending::System(serial)));
     }
 
-    fn agent_think(&self) {
+    pub(crate) fn agent_think(&self) {
         let (settings, transcript, system, language, ticket) = self.state.with(|s| {
             (
                 s.config.settings.ai.clone(),
@@ -325,76 +325,76 @@ impl Ui {
 }
 
 /// A tool result for the agent, or the reply back when it isn't one.
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
-    let pending = ui.state.with(|s| agent(s).pending);
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
+    let pending = session.terminal.agent.pending;
+    let can_continue = *target == session_routing::Target::Active
+        && session.local_desktop.is_none()
+        && *session.connected
+        && session.selected.is_some()
+        && *session.selected == session.terminal.agent.server;
+    let stopped = if *session.connected {
+        "The server changed; ask again."
+    } else {
+        "The connection was lost; ask again."
+    };
     if pending == Some(Pending::System(serial)) {
-        let failed = ui.state.revise(|s| {
-            let agent = agent_mut(s);
-            match result {
-                Ok(Reply::AgentSystem(os)) => {
+        let agent = &mut session.terminal.agent;
+        return match result {
+            Ok(Reply::AgentSystem(os)) => {
+                if can_continue {
                     agent.system = ai_agent::system_name(os).to_owned();
-                    false
-                }
-                Ok(_) => {
-                    halt(agent, "Invalid tool response");
-                    true
-                }
-                Err(error) => {
-                    halt(agent, &error);
-                    true
+                    Ok(true)
+                } else {
+                    halt(agent, stopped);
+                    Ok(false)
                 }
             }
-        });
-        if !failed {
-            ui.agent_think();
-        }
-        return None;
+            Ok(_) => {
+                halt(agent, "Invalid tool response");
+                Ok(false)
+            }
+            Err(error) => {
+                halt(agent, &error);
+                Ok(false)
+            }
+        };
     }
     if pending != Some(Pending::Tool(serial)) {
         // A result for a conversation that was closed or replaced.
         return match result {
-            Ok(Reply::AgentTool(_) | Reply::AgentSystem(_) | Reply::AgentStopped) => None,
-            other => Some(other),
+            Ok(Reply::AgentTool(_) | Reply::AgentSystem(_) | Reply::AgentStopped) => Ok(false),
+            other => Err(Box::new(other)),
         };
     }
-    ui.state.revise(|s| {
-        let agent = agent_mut(s);
-        agent.pending = None;
-        let output = match result {
-            Ok(Reply::AgentTool(output)) => Ok(output),
-            Ok(_) => Err("Invalid tool response".to_owned()),
-            Err(error) => Err(error),
-        };
-        if let Some(tool) = agent.tool.take() {
-            agent
-                .transcript
-                .push(ai_agent::result_message(&tool, &output));
-        }
-        if let Some(Entry::Call { result, .. }) = agent.entries.last_mut() {
-            *result = Some(output.map(|text| {
-                arcnix_core::automation::ai::clip(&text, ai_agent::RESULT_LIMIT).to_owned()
-            }));
-        }
-    });
-    // A result that arrives after the server changed needs no reply. (A lost
-    // connection resets the terminal, and the conversation with it.)
-    if !ui.state.with(same_server) {
-        ui.state.revise(|s| {
-            let error = if s.connected {
-                "The server changed; ask again."
-            } else {
-                "The connection was lost; ask again."
-            };
-            agent_mut(s).error = error.into();
-        });
-        return None;
+    let agent = &mut session.terminal.agent;
+    agent.pending = None;
+    let output = match result {
+        Ok(Reply::AgentTool(output)) => Ok(output),
+        Ok(_) => Err("Invalid tool response".to_owned()),
+        Err(error) => Err(error),
+    };
+    if let Some(tool) = agent.tool.take() {
+        agent
+            .transcript
+            .push(ai_agent::result_message(&tool, &output));
     }
-    ui.agent_think();
-    None
+    if let Some(Entry::Call { result, .. }) = agent.entries.last_mut() {
+        *result = Some(output.map(|text| {
+            arcnix_core::automation::ai::clip(&text, ai_agent::RESULT_LIMIT).to_owned()
+        }));
+    }
+    // A result that arrives after the server changed or while parked needs no
+    // model follow-up. (A lost connection resets the terminal and conversation.)
+    if !can_continue {
+        agent.error = stopped.into();
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// One entry's fields, read from the state so a call's result appears.
@@ -598,5 +598,100 @@ mod tests {
         ));
         release.send(()).unwrap();
         finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn system_reply_cannot_start_model_for_a_different_server() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        state.selected = Some("B".into());
+        state.connected = true;
+        state.terminal.agent.server = Some("A".into());
+        state.terminal.agent.pending = Some(Pending::System(42));
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &session_routing::Target::Active,
+                &Some("B".into()),
+                42,
+                Ok(Reply::AgentSystem(
+                    arcnix_core::connection::host::HostOs::Linux
+                )),
+            ),
+            Ok(server_apps_ui::SessionFollowUp::None)
+        ));
+        assert!(state.terminal.agent.pending.is_none());
+        assert!(state.terminal.agent.system.is_empty());
+    }
+
+    #[test]
+    fn parked_agent_replies_and_duplicate_errors_only_affect_owner() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("A".to_owned());
+        state.selected = Some("B".into());
+        state.connected = true;
+        state.terminal.agent.server = Some("B".into());
+        state.terminal.agent.pending = Some(Pending::Tool(99));
+
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.connected = true;
+        parked.terminal.agent.server = key.clone();
+        parked.terminal.agent.pending = Some(Pending::Tool(10));
+        parked.terminal.agent.entries.push(Entry::Call {
+            label: "Disk".into(),
+            note: String::new(),
+            result: None,
+        });
+        state.parked.insert(key.clone(), parked);
+
+        // Stale serial error does not match either session.
+        assert!(
+            state
+                .apply_session_server_app_reply(
+                    &session_routing::Target::Parked,
+                    &key,
+                    9,
+                    Err("stale".into()),
+                )
+                .is_err()
+        );
+        assert_eq!(
+            state.parked[&key].terminal.agent.pending,
+            Some(Pending::Tool(10))
+        );
+        assert!(state.parked[&key].terminal.agent.error.is_empty());
+
+        // Matching tool error settles only the parked owner and never triggers foreground think.
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &session_routing::Target::Parked,
+                &key,
+                10,
+                Err("tool failed".into()),
+            ),
+            Ok(server_apps_ui::SessionFollowUp::None)
+        ));
+        let owner = &state.parked[&key].terminal.agent;
+        assert!(owner.pending.is_none());
+        assert_eq!(owner.error, "The server changed; ask again.");
+        assert!(matches!(
+            owner.entries.last(),
+            Some(Entry::Call {
+                result: Some(Err(msg)),
+                ..
+            }) if msg == "tool failed"
+        ));
+
+        // Duplicate typed reply is dropped without touching owner or foreground.
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &session_routing::Target::Parked,
+                &key,
+                10,
+                Ok(Reply::AgentTool("late".into())),
+            ),
+            Ok(server_apps_ui::SessionFollowUp::None)
+        ));
+        assert_eq!(state.terminal.agent.pending, Some(Pending::Tool(99)));
+        assert!(state.terminal.agent.error.is_empty());
     }
 }

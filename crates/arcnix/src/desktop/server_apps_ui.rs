@@ -290,6 +290,11 @@ fn persist_desktop_sync(
 }
 
 impl DesktopState {
+    pub(crate) fn reset_clock(&mut self) {
+        self.clock_checked_at = None;
+        self.clock_pending = None;
+    }
+
     fn ready(&self, connected: bool) -> bool {
         connected && self.preferences_loaded && !self.journal_error
     }
@@ -476,28 +481,6 @@ pub(crate) fn settings_visible(s: &State) -> bool {
     server_desktop::visible(s) && s.workspace_page == WorkspacePage::Settings
 }
 pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, String>) {
-    if let Some((_, action)) = ui
-        .state
-        .with(|s| s.server_apps.power_pending.filter(|(id, _)| *id == serial))
-    {
-        ui.state.revise(|s| s.server_apps.power_pending = None);
-        match result {
-            Ok(Reply::Operated) => ui.log(i18n::translate(match action {
-                arcnix_core::connection::host::PowerAction::Restart => "System restart requested",
-                arcnix_core::connection::host::PowerAction::ShutDown => "System shutdown requested",
-            })),
-            Err(error) => ui.error(error),
-            _ => ui.error(i18n::translate("Unexpected power response")),
-        }
-        return;
-    }
-    if ui
-        .state
-        .with(|s| s.server_apps.system_update.pending == Some(serial))
-    {
-        system_update_ui::received(ui, result);
-        return;
-    }
     if wallpaper_ui::pending(ui, serial) {
         wallpaper_ui::received(ui, result);
         return;
@@ -519,20 +502,6 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
                 _ => Err("Invalid file picker response".into()),
             }),
         );
-        return;
-    }
-    if ui
-        .state
-        .with(|s| s.server_apps.time_zone.pending == Some(serial))
-    {
-        desktop_system_settings::time_zone_reply(ui, result);
-        return;
-    }
-    if ui
-        .state
-        .with(|s| s.server_apps.device.pending == Some(serial))
-    {
-        device_info_ui::received(ui, result);
         return;
     }
     #[cfg(windows)]
@@ -557,14 +526,8 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         files_ui::item_opened(ui, result);
         return;
     }
-    if let Some(result) = terminal_agent::event(ui, serial, result)
-        && let Some(result) = software::server_reply(ui, serial, result)
+    if let Some(result) = software::server_reply(ui, serial, result)
         && let Some(result) = compose_ui::event(ui, serial, result)
-        && let Some(result) = disks_ui::event(ui, serial, result)
-        && let Some(result) = network_ui::event(ui, serial, result)
-        && let Some(result) = processes_ui::event(ui, serial, result)
-        && let Some(result) = terminal_commands::event(ui, serial, result)
-        && let Some(result) = process_details_ui::event(ui, serial, result)
         && let Some(result) = nginx_ui::event(ui, serial, result)
         && let Some(result) = redis_ui::event(ui, serial, result)
         && let Some(result) = fail2ban_ui::event(ui, serial, result)
@@ -573,6 +536,126 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         && let Some(result) = schedule_ui::event(ui, serial, result)
     {
         docker_ui::event(ui, serial, result);
+    }
+}
+
+pub(crate) enum SessionFollowUp {
+    None,
+    Log(String),
+    RefreshClock,
+    RefreshProcesses,
+    RefreshAfterProcessSignal,
+    AgentThink,
+}
+
+impl Ui {
+    pub(crate) fn session_server_app_reply(
+        &self,
+        target: &Target,
+        server: &Option<String>,
+        serial: u64,
+        result: std::result::Result<Reply, String>,
+    ) -> Option<Box<std::result::Result<Reply, String>>> {
+        match self
+            .state
+            .revise(|s| s.apply_session_server_app_reply(target, server, serial, result))
+        {
+            Ok(SessionFollowUp::None) => None,
+            Ok(SessionFollowUp::Log(log)) => {
+                self.record_log(log);
+                None
+            }
+            Ok(SessionFollowUp::RefreshClock) => {
+                self.refresh_desktop_clock();
+                None
+            }
+            Ok(SessionFollowUp::RefreshProcesses) => {
+                processes_ui::finish_stale_refresh(self);
+                None
+            }
+            Ok(SessionFollowUp::RefreshAfterProcessSignal) => {
+                processes_ui::refresh_after_signal(self);
+                None
+            }
+            Ok(SessionFollowUp::AgentThink) => {
+                self.agent_think();
+                None
+            }
+            Err(remaining) => Some(remaining),
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn apply_session_server_app_reply(
+        &mut self,
+        target: &Target,
+        server: &Option<String>,
+        serial: u64,
+        result: std::result::Result<Reply, String>,
+    ) -> std::result::Result<SessionFollowUp, Box<std::result::Result<Reply, String>>> {
+        let Some(mut session) = self.reply_session(target, server) else {
+            return Ok(SessionFollowUp::None);
+        };
+        if let Some((_, action)) = session
+            .server_apps
+            .power_pending
+            .filter(|(id, _)| *id == serial)
+        {
+            session.server_apps.power_pending = None;
+            let log = match result {
+                Ok(Reply::Operated) => prepare_log(
+                    &i18n::translate(match action {
+                        arcnix_core::connection::host::PowerAction::Restart => {
+                            "System restart requested"
+                        }
+                        arcnix_core::connection::host::PowerAction::ShutDown => {
+                            "System shutdown requested"
+                        }
+                    }),
+                    session.secret,
+                ),
+                Err(error) => session.notify(error),
+                _ => session.notify(i18n::translate("Unexpected power response")),
+            };
+            return Ok(SessionFollowUp::Log(log));
+        }
+        let Some(result) = system_update_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let Some(result) = device_info_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let result =
+            match desktop_system_settings::apply_time_zone(&mut session, target, serial, result) {
+                Ok(true) => return Ok(SessionFollowUp::RefreshClock),
+                Ok(false) => return Ok(SessionFollowUp::None),
+                Err(remaining) => *remaining,
+            };
+        let Some(result) = disks_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let Some(result) = network_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let Some(result) = terminal_commands::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let result = match processes_ui::apply(&mut session, target, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::RefreshProcesses),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let result = match process_details_ui::apply(&mut session, target, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::RefreshAfterProcessSignal),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        match terminal_agent::apply(&mut session, target, serial, result) {
+            Ok(true) => Ok(SessionFollowUp::AgentThink),
+            Ok(false) => Ok(SessionFollowUp::None),
+            Err(remaining) => Err(remaining),
+        }
     }
 }
 
@@ -1614,5 +1697,107 @@ mod layout_tests {
         assert_eq!(*retry, journal);
         state.server_apps.desktop_submitted(Ok(6));
         assert!(state.session_mut().prepare_desktop_sync(&store).is_none());
+    }
+
+    #[test]
+    fn parked_pure_data_replies_stay_local_and_ignore_stale_errors() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        let key = Some("A".to_owned());
+        state.selected = Some("B".into());
+        state.server_apps.device.pending = Some(50);
+        state.disks.pending = Some(51);
+        state.server_apps.network.pending = Some(52);
+        state.server_apps.system_update.pending = Some(53);
+        state.server_apps.time_zone.pending = Some(54);
+        state.server_apps.power_pending =
+            Some((55, arcnix_core::connection::host::PowerAction::Restart));
+
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = key.clone();
+        parked.server_apps.device.pending = Some(10);
+        parked.disks.pending = Some(11);
+        parked.server_apps.network.pending = Some(12);
+        parked.server_apps.system_update.pending = Some(13);
+        parked.server_apps.time_zone.pending = Some(14);
+        parked.server_apps.power_pending =
+            Some((15, arcnix_core::connection::host::PowerAction::ShutDown));
+        state.parked.insert(key.clone(), parked);
+
+        // Matching errors update only the parked owner.
+        assert!(matches!(
+            state.apply_session_server_app_reply(&Target::Parked, &key, 10, Err("dev err".into())),
+            Ok(SessionFollowUp::None)
+        ));
+        assert!(matches!(
+            state.apply_session_server_app_reply(&Target::Parked, &key, 11, Err("disk err".into())),
+            Ok(SessionFollowUp::None)
+        ));
+        assert!(matches!(
+            state.apply_session_server_app_reply(&Target::Parked, &key, 12, Err("net err".into())),
+            Ok(SessionFollowUp::None)
+        ));
+        assert!(matches!(
+            state.apply_session_server_app_reply(&Target::Parked, &key, 13, Err("upd err".into())),
+            Ok(SessionFollowUp::None)
+        ));
+        assert!(matches!(
+            state.apply_session_server_app_reply(&Target::Parked, &key, 14, Err("tz err".into())),
+            Ok(SessionFollowUp::None)
+        ));
+        assert!(matches!(
+            state.apply_session_server_app_reply(
+                &Target::Parked,
+                &key,
+                15,
+                Err("power err".into()),
+            ),
+            Ok(SessionFollowUp::Log(_))
+        ));
+
+        let owner = &state.parked[&key];
+        assert_eq!(owner.server_apps.device.error, "dev err");
+        assert_eq!(owner.disks.error, "disk err");
+        assert_eq!(owner.server_apps.network.error, "net err");
+        assert_eq!(owner.server_apps.system_update.error, "upd err");
+        assert_eq!(owner.server_apps.time_zone.error, "tz err");
+        assert_eq!(owner.notice, "power err");
+
+        // Foreground session is completely untouched.
+        assert_eq!(state.server_apps.device.pending, Some(50));
+        assert!(state.server_apps.device.error.is_empty());
+        assert_eq!(state.disks.pending, Some(51));
+        assert!(state.disks.error.is_empty());
+        assert_eq!(state.server_apps.network.pending, Some(52));
+        assert!(state.server_apps.network.error.is_empty());
+        assert_eq!(state.server_apps.system_update.pending, Some(53));
+        assert!(state.server_apps.system_update.error.is_empty());
+        assert_eq!(state.server_apps.time_zone.pending, Some(54));
+        assert!(state.server_apps.time_zone.error.is_empty());
+        assert!(state.server_apps.power_pending.is_some());
+        assert!(state.notice.is_empty());
+
+        // Duplicate errors after a retry starts never clobber the new pending request.
+        state
+            .parked
+            .get_mut(&key)
+            .unwrap()
+            .server_apps
+            .device
+            .pending = Some(20);
+        state
+            .parked
+            .get_mut(&key)
+            .unwrap()
+            .server_apps
+            .device
+            .error
+            .clear();
+        assert!(
+            state
+                .apply_session_server_app_reply(&Target::Parked, &key, 10, Err("dup".into()))
+                .is_err()
+        );
+        assert_eq!(state.parked[&key].server_apps.device.pending, Some(20));
+        assert!(state.parked[&key].server_apps.device.error.is_empty());
     }
 }

@@ -11,10 +11,10 @@ use crate::*;
 #[derive(Clone, Default)]
 pub(crate) struct DiskState {
     inventory: Option<Arc<Inventory>>,
-    pending: Option<u64>,
+    pub(crate) pending: Option<u64>,
     filter: String,
     show_other: bool,
-    error: String,
+    pub(crate) error: String,
 }
 fn ready(s: &State) -> bool {
     s.connected && !s.system_task_running && s.disks.pending.is_none()
@@ -42,24 +42,25 @@ impl Ui {
         });
     }
 }
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<server_apps_worker::Reply, String>,
 ) -> Option<std::result::Result<server_apps_worker::Reply, String>> {
-    if !ui.state.with(|s| s.disks.pending == Some(serial)) {
-        return Some(result);
+    if session.disks.pending != Some(serial) {
+        return match result {
+            Ok(server_apps_worker::Reply::Disks(_)) => None,
+            other => Some(other),
+        };
     }
-    ui.state.revise(|s| {
-        s.disks.pending = None;
-        match result {
-            Ok(server_apps_worker::Reply::Disks(snapshot)) => {
-                s.disks.inventory = Some(Arc::new(Inventory::new(snapshot)))
-            }
-            Err(error) => s.disks.error = error,
-            _ => s.disks.error = "Invalid disk inventory response".into(),
+    session.disks.pending = None;
+    match result {
+        Ok(server_apps_worker::Reply::Disks(snapshot)) => {
+            session.disks.inventory = Some(Arc::new(Inventory::new(snapshot)))
         }
-    });
+        Err(error) => session.disks.error = error,
+        _ => session.disks.error = "Invalid disk inventory response".into(),
+    }
     None
 }
 const PARTITION_COLORS: [Color; 8] = [

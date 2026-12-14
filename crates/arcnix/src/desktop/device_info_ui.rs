@@ -9,7 +9,7 @@ use crate::*;
 pub(crate) struct Runtime {
     pub pending: Option<u64>,
     snapshot: Option<DeviceInfo>,
-    error: String,
+    pub(crate) error: String,
 }
 
 pub(crate) fn enter(ui: &Ui) {
@@ -27,16 +27,25 @@ pub(crate) fn enter(ui: &Ui) {
     }
 }
 
-pub(crate) fn received(ui: &Ui, result: std::result::Result<Reply, String>) {
-    ui.state.revise(|s| {
-        let device = &mut s.server_apps.device;
-        device.pending = None;
-        match result {
-            Ok(Reply::DeviceInfo(snapshot)) => device.snapshot = Some(snapshot),
-            Err(error) => device.error = error,
-            _ => device.error = "Invalid device information response".into(),
-        }
-    });
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    serial: u64,
+    result: std::result::Result<Reply, String>,
+) -> Option<std::result::Result<Reply, String>> {
+    if session.server_apps.device.pending != Some(serial) {
+        return match result {
+            Ok(Reply::DeviceInfo(_)) => None,
+            other => Some(other),
+        };
+    }
+    let device = &mut session.server_apps.device;
+    device.pending = None;
+    match result {
+        Ok(Reply::DeviceInfo(snapshot)) => device.snapshot = Some(snapshot),
+        Err(error) => device.error = error,
+        _ => device.error = "Invalid device information response".into(),
+    }
+    None
 }
 
 pub(crate) fn details(ui: Ui) -> impl Widget {
