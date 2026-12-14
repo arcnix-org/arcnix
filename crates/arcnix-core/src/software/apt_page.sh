@@ -20,22 +20,31 @@ records() {
     esac
 }
 
+awk_bin=awk
+if command -v mawk >/dev/null 2>&1; then
+    awk_bin=mawk
+fi
+
 names=
 if [[ "$mode" == versions ]]; then names="$*"; fi
-records "$@" | awk -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -v offset="$offset" '
+
+digest_file=$(mktemp) || exit 1
+trap 'rm -f -- "$digest_file"' EXIT
+exec {hash_fd}> >(sha256sum >"$digest_file")
+hash_pid=$!
+
+# Hash the entire ordered producer stream in parallel via tee so awk never
+# re-serializes every line through an internal pipe, with no persistent state.
+records "$@" | tee "/dev/fd/$hash_fd" | "$awk_bin" -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -v offset="$offset" '
     BEGIN {
-        printf "%s", "" | "sha256sum"
         n = split(names, list, " ")
         for (i = 1; i <= n; i++) wanted[list[i]] = 1
     }
-    # Hash the entire ordered producer, including rows outside the window.
-    # The digest is emitted after flushing the page, with no server-side state.
-    { print $0 | "sha256sum" }
     length($0) >= 65536 { print "Package record exceeds 64 KiB" > "/dev/stderr"; exit 1 }
     {
         if (mode == "search") {
-            # The first occurrence wins in search. Keep hashing and validating
-            # record lengths, but skip parsing names after the lookahead row.
+            # The first occurrence wins in search. Keep validating record
+            # lengths, but skip parsing names after the lookahead row.
             if (count >= offset + limit) next
             pos = index($0, " - ")
             if (!pos) next
@@ -57,8 +66,13 @@ records "$@" | awk -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -
             if (count > offset) print
         }
     }
-    END {
-        fflush()
-        if (close("sha256sum")) exit 1
-    }
 '
+status=$?
+exec {hash_fd}>&-
+wait "$hash_pid"
+hash_status=$?
+if (( hash_status != 0 )); then
+    exit "$hash_status"
+fi
+cat -- "$digest_file" || exit 1
+exit "$status"
