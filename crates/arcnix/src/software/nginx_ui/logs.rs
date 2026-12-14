@@ -81,26 +81,27 @@ impl Ui {
 }
 
 /// A reply to [`Ui::nginx_logs`]; other replies are passed on.
-pub(super) fn event(
-    ui: &Ui,
+pub(super) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    if !ui.state.with(|s| s.nginx.logs.pending == Some(serial)) {
-        return Some(result);
+    if session.nginx.logs.pending != Some(serial) {
+        return match result {
+            Ok(Reply::NginxLogs(_)) => None,
+            other => Some(other),
+        };
     }
-    ui.state.revise(|s| {
-        let logs = &mut s.nginx.logs;
-        logs.pending = None;
-        match result {
-            Ok(Reply::NginxLogs(text)) => {
-                logs.text = text;
-                logs.error.clear();
-            }
-            Err(error) => logs.error = error,
-            _ => logs.error = "Invalid Nginx response".into(),
+    let logs = &mut session.nginx.logs;
+    logs.pending = None;
+    match result {
+        Ok(Reply::NginxLogs(text)) => {
+            logs.text = text;
+            logs.error.clear();
         }
-    });
+        Err(error) => logs.error = error,
+        _ => logs.error = "Invalid Nginx response".into(),
+    }
     None
 }
 

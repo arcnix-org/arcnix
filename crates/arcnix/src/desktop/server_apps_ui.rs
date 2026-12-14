@@ -527,13 +527,7 @@ pub(crate) fn event(ui: &Ui, serial: u64, result: std::result::Result<Reply, Str
         return;
     }
     if let Some(result) = software::server_reply(ui, serial, result)
-        && let Some(result) = compose_ui::event(ui, serial, result)
-        && let Some(result) = nginx_ui::event(ui, serial, result)
         && let Some(result) = redis_ui::event(ui, serial, result)
-        && let Some(result) = fail2ban_ui::event(ui, serial, result)
-        && let Some(result) = caddy_ui::event(ui, serial, result)
-        && let Some(result) = firewall_ui::event(ui, serial, result)
-        && let Some(result) = schedule_ui::event(ui, serial, result)
     {
         docker_ui::event(ui, serial, result);
     }
@@ -546,6 +540,10 @@ pub(crate) enum SessionFollowUp {
     RefreshProcesses,
     RefreshAfterProcessSignal,
     AgentThink,
+    NginxCertificates,
+    CaddyCertificates,
+    ScheduleReopenDialog,
+    ScheduleRefreshKeepingError,
 }
 
 impl Ui {
@@ -579,6 +577,24 @@ impl Ui {
             }
             Ok(SessionFollowUp::AgentThink) => {
                 self.agent_think();
+                None
+            }
+            Ok(SessionFollowUp::NginxCertificates) => {
+                self.nginx_certificates();
+                None
+            }
+            Ok(SessionFollowUp::CaddyCertificates) => {
+                self.caddy_certificates();
+                None
+            }
+            Ok(SessionFollowUp::ScheduleReopenDialog) => {
+                let error = self.state.with(|s| s.dialog_error.clone());
+                self.open_dialog(Dialog::ScheduleChange);
+                self.state.revise(|s| s.dialog_error = error);
+                None
+            }
+            Ok(SessionFollowUp::ScheduleRefreshKeepingError) => {
+                schedule_ui::refresh_keeping_error(self);
                 None
             }
             Err(remaining) => Some(remaining),
@@ -651,9 +667,36 @@ impl State {
             Ok(false) => return Ok(SessionFollowUp::None),
             Err(remaining) => *remaining,
         };
-        match terminal_agent::apply(&mut session, target, serial, result) {
-            Ok(true) => Ok(SessionFollowUp::AgentThink),
-            Ok(false) => Ok(SessionFollowUp::None),
+        let result = match terminal_agent::apply(&mut session, target, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::AgentThink),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let Some(result) = compose_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let result = match nginx_ui::apply(&mut session, target, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::NginxCertificates),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let Some(result) = fail2ban_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let result = match caddy_ui::apply(&mut session, target, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::CaddyCertificates),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(remaining) => *remaining,
+        };
+        let Some(result) = firewall_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        match schedule_ui::apply(&mut session, target, serial, result) {
+            Ok(schedule_ui::FollowUp::None) => Ok(SessionFollowUp::None),
+            Ok(schedule_ui::FollowUp::ReopenDialog) => Ok(SessionFollowUp::ScheduleReopenDialog),
+            Ok(schedule_ui::FollowUp::RefreshKeepingError) => {
+                Ok(SessionFollowUp::ScheduleRefreshKeepingError)
+            }
             Err(remaining) => Err(remaining),
         }
     }

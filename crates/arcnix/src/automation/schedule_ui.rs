@@ -722,99 +722,112 @@ impl Ui {
     }
 }
 
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn refresh_keeping_error(ui: &Ui) {
+    // Reading again clears the error; keep the reason on screen.
+    let error = ui.state.with(|s| s.schedule.error.clone());
+    ui.schedule_refresh();
+    ui.state.revise(|s| s.schedule.error = error);
+}
+
+pub(crate) enum FollowUp {
+    None,
+    ReopenDialog,
+    RefreshKeepingError,
+}
+
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
-    let sent = ui.state.with(|s| {
-        s.schedule
-            .change
-            .as_ref()
-            .filter(|c| c.serial == serial)
-            .cloned()
-    });
-    if let Some(sent) = sent {
-        let (reopen, refresh) = ui.state.revise(|s| {
-            s.schedule.change = None;
-            match result {
-                Ok(Reply::ScheduleChanged(access, reading)) => {
-                    let read_error = match reading {
-                        Ok(reading) => {
-                            s.schedule.reading = Some(Rc::new(reading));
-                            None
+) -> std::result::Result<FollowUp, Box<std::result::Result<Reply, String>>> {
+    if session
+        .schedule
+        .change
+        .as_ref()
+        .is_some_and(|c| c.serial == serial)
+    {
+        let Some(sent) = session.schedule.change.take() else {
+            return Ok(FollowUp::None);
+        };
+        let (reopen, refresh) = match result {
+            Ok(Reply::ScheduleChanged(access, reading)) => {
+                let read_error = match reading {
+                    Ok(reading) => {
+                        session.schedule.reading = Some(Rc::new(reading));
+                        None
+                    }
+                    Err(error) => Some(error),
+                };
+                // No refresh here: the read just failed, and a refresh
+                // would block the password dialog until it ends.
+                match access {
+                    Access::Granted => {
+                        session.schedule.info = sent.done;
+                        if let Some(error) = read_error {
+                            session.schedule.error = i18n::translate(&format!(
+                                "The change was made, but reading the schedule again failed: {error}"
+                            ));
                         }
-                        Err(error) => Some(error),
-                    };
-                    // No refresh here: the read just failed, and a refresh
-                    // would block the password dialog until it ends.
-                    match access {
-                        Access::Granted => {
-                            s.schedule.info = sent.done;
-                            if let Some(error) = read_error {
-                                s.schedule.error = i18n::translate(&format!(
-                                    "The change was made, but reading the schedule again failed: {error}"
-                                ));
-                            }
-                            (false, false)
-                        }
-                        Access::PasswordRequired { error } => {
-                            s.schedule.needs_change_password = true;
-                            s.schedule.form = Some(sent.form.unwrap_or(Form::Confirm {
-                                change: sent.change,
-                                message: i18n::translate("This change needs administrator rights."),
-                                action: "Continue",
-                                done: sent.done,
-                            }));
-                            s.dialog_error = i18n::translate(if error.is_empty() {
-                                "Enter the administrator password to continue."
-                            } else {
-                                &error
-                            });
-                            (true, false)
-                        }
-                        // Nothing ran, so the old list still holds.
-                        Access::Unavailable(message) => {
-                            s.schedule.error = i18n::translate(&message);
-                            (false, false)
-                        }
+                        (false, false)
+                    }
+                    Access::PasswordRequired { error } => {
+                        session.schedule.needs_change_password = true;
+                        session.schedule.form = Some(sent.form.unwrap_or(Form::Confirm {
+                            change: sent.change,
+                            message: i18n::translate("This change needs administrator rights."),
+                            action: "Continue",
+                            done: sent.done,
+                        }));
+                        *session.dialog_error = i18n::translate(if error.is_empty() {
+                            "Enter the administrator password to continue."
+                        } else {
+                            &error
+                        });
+                        (true, false)
+                    }
+                    // Nothing ran, so the old list still holds.
+                    Access::Unavailable(message) => {
+                        session.schedule.error = i18n::translate(&message);
+                        (false, false)
                     }
                 }
-                // The crontab may have changed meanwhile: read it again.
-                Err(error) => {
-                    s.schedule.error = i18n::translate(&error);
-                    (false, true)
-                }
-                Ok(_) => {
-                    s.schedule.error = i18n::translate("Invalid schedule response");
-                    (false, true)
-                }
             }
-        });
-        if reopen && ui.state.with(|s| s.dialog.is_none()) {
-            let error = ui.state.with(|s| s.dialog_error.clone());
-            ui.open_dialog(Dialog::ScheduleChange);
-            ui.state.revise(|s| s.dialog_error = error);
+            // The crontab may have changed meanwhile: read it again.
+            Err(error) => {
+                session.schedule.error = i18n::translate(&error);
+                (false, true)
+            }
+            Ok(_) => {
+                session.schedule.error = i18n::translate("Invalid schedule response");
+                (false, true)
+            }
+        };
+        if *target == session_routing::Target::Parked {
+            if reopen && session.dialog.is_none() {
+                *session.dialog = Some(Dialog::ScheduleChange);
+            }
+            if refresh {
+                session.schedule.reading = None;
+            }
+            return Ok(FollowUp::None);
+        }
+        if reopen && session.dialog.is_none() {
+            return Ok(FollowUp::ReopenDialog);
         }
         if refresh {
-            // Reading again clears the error; keep the reason on screen.
-            let error = ui.state.with(|s| s.schedule.error.clone());
-            ui.schedule_refresh();
-            ui.state.revise(|s| s.schedule.error = error);
+            return Ok(FollowUp::RefreshKeepingError);
         }
-        return None;
+        return Ok(FollowUp::None);
     }
-    if ui.state.with(|s| {
-        s.schedule
-            .calendar_pending
-            .as_ref()
-            .is_some_and(|(pending, _)| *pending == serial)
-    }) {
-        ui.state.revise(|s| {
-            let Some((_, checked)) = s.schedule.calendar_pending.take() else {
-                return;
-            };
-            s.schedule.calendar = Some((
+    if session
+        .schedule
+        .calendar_pending
+        .as_ref()
+        .is_some_and(|(pending, _)| *pending == serial)
+    {
+        if let Some((_, checked)) = session.schedule.calendar_pending.take() {
+            session.schedule.calendar = Some((
                 checked,
                 match result {
                     Ok(Reply::ScheduleCalendar(calendar)) => Ok(calendar),
@@ -822,54 +835,52 @@ pub(crate) fn event(
                     Ok(_) => Err(i18n::translate("Invalid schedule response")),
                 },
             ));
-        });
-        return None;
+        }
+        return Ok(FollowUp::None);
     }
-    let (read, spool) = ui.state.with(|s| {
-        (
-            s.schedule.pending == Some(serial),
-            s.schedule.spool_pending == Some(serial),
-        )
-    });
-    if read {
-        ui.state.revise(|s| {
-            s.schedule.pending = None;
-            match result {
-                Ok(Reply::Schedule(reading)) => s.schedule.reading = Some(Rc::new(reading)),
-                Err(error) => s.schedule.error = i18n::translate(&error),
-                Ok(_) => s.schedule.error = "Invalid schedule response".into(),
-            }
-        });
-        return None;
+    if session.schedule.pending == Some(serial) {
+        session.schedule.pending = None;
+        match result {
+            Ok(Reply::Schedule(reading)) => session.schedule.reading = Some(Rc::new(reading)),
+            Err(error) => session.schedule.error = i18n::translate(&error),
+            Ok(_) => session.schedule.error = "Invalid schedule response".into(),
+        }
+        return Ok(FollowUp::None);
     }
-    if spool {
-        ui.state.revise(|s| {
-            s.schedule.spool_pending = None;
-            match result {
-                Ok(Reply::ScheduleSpool(spool)) => {
-                    match &spool.access {
-                        Access::Granted => {}
-                        Access::PasswordRequired { error } => {
-                            s.schedule.needs_password = true;
-                            if !error.is_empty() {
-                                s.schedule.spool_error = i18n::translate(error);
-                            }
-                        }
-                        Access::Unavailable(message) => {
-                            s.schedule.spool_error = i18n::translate(message)
+    if session.schedule.spool_pending == Some(serial) {
+        session.schedule.spool_pending = None;
+        match result {
+            Ok(Reply::ScheduleSpool(spool)) => {
+                match &spool.access {
+                    Access::Granted => {}
+                    Access::PasswordRequired { error } => {
+                        session.schedule.needs_password = true;
+                        if !error.is_empty() {
+                            session.schedule.spool_error = i18n::translate(error);
                         }
                     }
-                    // A refusal replaces an earlier reading, so the password
-                    // field shows again.
-                    s.schedule.spool = Some(Rc::new(spool));
+                    Access::Unavailable(message) => {
+                        session.schedule.spool_error = i18n::translate(message)
+                    }
                 }
-                Err(error) => s.schedule.spool_error = i18n::translate(&error),
-                Ok(_) => s.schedule.spool_error = "Invalid crontab response".into(),
+                // A refusal replaces an earlier reading, so the password
+                // field shows again.
+                session.schedule.spool = Some(Rc::new(spool));
             }
-        });
-        return None;
+            Err(error) => session.schedule.spool_error = i18n::translate(&error),
+            Ok(_) => session.schedule.spool_error = "Invalid crontab response".into(),
+        }
+        return Ok(FollowUp::None);
     }
-    Some(result)
+    match result {
+        Ok(
+            Reply::Schedule(_)
+            | Reply::ScheduleSpool(_)
+            | Reply::ScheduleCalendar(_)
+            | Reply::ScheduleChanged(..),
+        ) => Ok(FollowUp::None),
+        other => Err(Box::new(other)),
+    }
 }
 
 fn notice(state: Cage<State>, class: &'static str, message: fn(&State) -> String) -> impl Widget {

@@ -495,7 +495,7 @@ impl Ui {
         });
     }
 
-    fn caddy_certificates(&self) {
+    pub(crate) fn caddy_certificates(&self) {
         let request = self.state.with(|s| {
             let instance = current(s).filter(|_| ready(s))?;
             let probes = caddy::certificate_probes(instance);
@@ -601,15 +601,24 @@ impl Ui {
 /// Opens the selected instance's Caddyfile in the editor, and follows the
 /// live file while the editor holds no unpublished change.
 fn sync_editor(s: &mut State) {
-    let Some(instance) = current(s).cloned() else {
-        s.caddy.editor = None;
+    sync_editor_state(&mut s.caddy);
+}
+
+fn sync_editor_state(caddy: &mut CaddyState) {
+    let Some(instance) = caddy
+        .instances
+        .iter()
+        .find(|i| i.key() == caddy.instance)
+        .cloned()
+    else {
+        caddy.editor = None;
         return;
     };
     let Some(live) = instance.config.text.clone() else {
-        s.caddy.editor = None;
+        caddy.editor = None;
         return;
     };
-    match &mut s.caddy.editor {
+    match &mut caddy.editor {
         Some(editor) if editor.instance == instance.key() => {
             let lines = |t: &str| t.replace("\r\n", "\n");
             if !changed(editor) || lines(&editor.text) == lines(&live) {
@@ -627,97 +636,83 @@ fn sync_editor(s: &mut State) {
                 ..Default::default()
             };
             editor.set_text(live);
-            s.caddy.editor = Some(editor);
+            caddy.editor = Some(editor);
         }
     }
 }
 
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
+    target: &session_routing::Target,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
-    let (read, formatting, certificates) = ui.state.with(|s| {
-        (
-            s.caddy.pending == Some(serial),
-            s.caddy
-                .formatting
-                .as_ref()
-                .is_some_and(|(f, ..)| *f == serial),
-            s.caddy.certificates_pending == Some(serial),
-        )
-    });
-    if formatting {
-        ui.state.revise(|s| {
-            let Some((_, key, sent)) = s.caddy.formatting.take() else {
-                return;
-            };
-            // The answer belongs to the text that was sent; if the editor
-            // moved on, it is dropped.
-            if let Some(editor) = s
-                .caddy
-                .editor
-                .as_mut()
-                .filter(|e| e.instance == key && e.text == sent)
-            {
-                match result {
-                    Ok(Reply::CaddyFormatted(text)) if text == editor.text => {
-                        editor.error = i18n::translate("caddy fmt suggests no changes.");
-                    }
-                    Ok(Reply::CaddyFormatted(text)) => editor.formatted = Some(text),
-                    Err(error) => editor.error = i18n::translate(&error),
-                    Ok(_) => editor.error = "Invalid Caddy response".into(),
-                }
-            }
-        });
-        return None;
-    }
-    if certificates {
-        ui.state.revise(|s| {
-            s.caddy.certificates_pending = None;
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
+    let caddy = &mut *session.caddy;
+    if caddy
+        .formatting
+        .as_ref()
+        .is_some_and(|(f, ..)| *f == serial)
+    {
+        let Some((_, key, sent)) = caddy.formatting.take() else {
+            return Ok(false);
+        };
+        // The answer belongs to the text that was sent; if the editor
+        // moved on, it is dropped.
+        if let Some(editor) = caddy
+            .editor
+            .as_mut()
+            .filter(|e| e.instance == key && e.text == sent)
+        {
             match result {
-                Ok(Reply::CaddyCertificates(found)) => s.caddy.certificates = Some(found),
-                Err(error) => s.caddy.certificates_error = error,
-                Ok(_) => s.caddy.certificates_error = "Invalid certificate response".into(),
-            }
-        });
-        return None;
-    }
-    if !read {
-        return Some(result);
-    }
-    let mut loaded = false;
-    ui.state.revise(|s| {
-        s.caddy.pending = None;
-        match result {
-            Ok(Reply::Caddy(reading)) => {
-                s.caddy.mountable = reading
-                    .instances
-                    .iter()
-                    .filter(|i| caddy::caddyfile_mount(i).is_some())
-                    .map(Instance::key)
-                    .collect();
-                s.caddy.instances = reading.instances.into_iter().map(Rc::new).collect();
-                s.caddy.docker_error = reading.docker_error;
-                if current(s).is_none() {
-                    s.caddy.instance = s
-                        .caddy
-                        .instances
-                        .first()
-                        .map(|i| i.key())
-                        .unwrap_or_default();
+                Ok(Reply::CaddyFormatted(text)) if text == editor.text => {
+                    editor.error = i18n::translate("caddy fmt suggests no changes.");
                 }
-                sync_editor(s);
-                loaded = true;
+                Ok(Reply::CaddyFormatted(text)) => editor.formatted = Some(text),
+                Err(error) => editor.error = i18n::translate(&error),
+                Ok(_) => editor.error = "Invalid Caddy response".into(),
             }
-            Err(error) => s.caddy.error = i18n::translate(&error),
-            Ok(_) => s.caddy.error = "Invalid Caddy response".into(),
         }
-    });
-    if loaded {
-        ui.caddy_certificates();
+        return Ok(false);
     }
-    None
+    if caddy.certificates_pending == Some(serial) {
+        caddy.certificates_pending = None;
+        match result {
+            Ok(Reply::CaddyCertificates(found)) => caddy.certificates = Some(found),
+            Err(error) => caddy.certificates_error = error,
+            Ok(_) => caddy.certificates_error = "Invalid certificate response".into(),
+        }
+        return Ok(false);
+    }
+    if caddy.pending != Some(serial) {
+        return match result {
+            Ok(Reply::Caddy(_) | Reply::CaddyFormatted(_) | Reply::CaddyCertificates(_)) => {
+                Ok(false)
+            }
+            other => Err(Box::new(other)),
+        };
+    }
+    caddy.pending = None;
+    let mut loaded = false;
+    match result {
+        Ok(Reply::Caddy(reading)) => {
+            caddy.mountable = reading
+                .instances
+                .iter()
+                .filter(|i| caddy::caddyfile_mount(i).is_some())
+                .map(Instance::key)
+                .collect();
+            caddy.instances = reading.instances.into_iter().map(Rc::new).collect();
+            caddy.docker_error = reading.docker_error;
+            if !caddy.instances.iter().any(|i| i.key() == caddy.instance) {
+                caddy.instance = caddy.instances.first().map(|i| i.key()).unwrap_or_default();
+            }
+            sync_editor_state(caddy);
+            loaded = true;
+        }
+        Err(error) => caddy.error = i18n::translate(&error),
+        Ok(_) => caddy.error = "Invalid Caddy response".into(),
+    }
+    Ok(loaded && *target == session_routing::Target::Active)
 }
 
 fn notice(state: Cage<State>, class: &'static str, message: fn(&State) -> String) -> impl Widget {

@@ -46,7 +46,7 @@ pub(super) fn expiry(expires: i64) -> String {
 
 impl Ui {
     /// Reads what the instance's HTTPS sites serve, and Certbot's state.
-    pub(super) fn nginx_certificates(&self) {
+    pub(crate) fn nginx_certificates(&self) {
         let request = self.state.with(|s| {
             let snapshot = s.nginx.snapshot.as_ref()?;
             let command = nginx::certificates_command(&nginx::certificate_probes(snapshot)).ok()?;
@@ -144,25 +144,23 @@ impl Ui {
 }
 
 /// A reply to [`Ui::nginx_certificates`]; other replies are passed on.
-pub(super) fn event(
-    ui: &Ui,
+pub(super) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    if !ui
-        .state
-        .with(|s| s.nginx.certificates.pending == Some(serial))
-    {
-        return Some(result);
+    if session.nginx.certificates.pending != Some(serial) {
+        return match result {
+            Ok(Reply::NginxCertificates(_)) => None,
+            other => Some(other),
+        };
     }
-    ui.state.revise(|s| {
-        let state = &mut s.nginx.certificates;
-        state.pending = None;
-        // A failed check leaves the page as it was; it is only extra detail.
-        if let Ok(Reply::NginxCertificates(reading)) = result {
-            state.reading = Some(reading);
-        }
-    });
+    let state = &mut session.nginx.certificates;
+    state.pending = None;
+    // A failed check leaves the page as it was; it is only extra detail.
+    if let Ok(Reply::NginxCertificates(reading)) = result {
+        state.reading = Some(reading);
+    }
     None
 }
 

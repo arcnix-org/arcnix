@@ -331,87 +331,87 @@ impl Ui {
     }
 }
 
-pub(crate) fn event(
-    ui: &Ui,
+pub(crate) fn apply(
+    session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
 ) -> Option<std::result::Result<Reply, String>> {
-    let pending = ui.state.with(|s| {
-        s.fail2ban
-            .pending
-            .as_ref()
-            .filter(|(pending, _)| *pending == serial)
-            .map(|(_, kind)| kind.clone())
-    });
+    let pending = session
+        .fail2ban
+        .pending
+        .as_ref()
+        .filter(|(pending, _)| *pending == serial)
+        .map(|(_, kind)| kind.clone());
     let Some(pending) = pending else {
-        return Some(result);
+        return match result {
+            Ok(Reply::Fail2ban(_)) => None,
+            other => Some(other),
+        };
     };
-    ui.state.revise(|s| {
-        s.fail2ban.pending = None;
-        match result {
-            Ok(Reply::Fail2ban(mut reading)) => {
-                let refused = match &reading.access {
-                    Access::Granted => None,
-                    Access::PasswordRequired { error } => {
-                        s.fail2ban.needs_password = true;
-                        Some(if error.is_empty() {
-                            "Enter the administrator password to continue.".to_owned()
-                        } else {
-                            error.clone()
-                        })
+    session.fail2ban.pending = None;
+    match result {
+        Ok(Reply::Fail2ban(mut reading)) => {
+            let refused = match &reading.access {
+                Access::Granted => None,
+                Access::PasswordRequired { error } => {
+                    session.fail2ban.needs_password = true;
+                    Some(if error.is_empty() {
+                        "Enter the administrator password to continue.".to_owned()
+                    } else {
+                        error.clone()
+                    })
+                }
+                Access::Unavailable(message) => Some(message.clone()),
+            };
+            match (&pending, refused) {
+                (Pending::Change(_), Some(message)) => {
+                    // Keep the jails on screen; the change didn't run.
+                    if let Some(previous) = &session.fail2ban.reading
+                        && previous.server.is_some()
+                    {
+                        reading.server = previous.server.clone();
+                        reading.access = Access::Granted;
                     }
-                    Access::Unavailable(message) => Some(message.clone()),
-                };
-                match (&pending, refused) {
-                    (Pending::Change(_), Some(message)) => {
-                        // Keep the jails on screen; the change didn't run.
-                        if let Some(previous) = &s.fail2ban.reading
-                            && previous.server.is_some()
-                        {
-                            reading.server = previous.server.clone();
-                            reading.access = Access::Granted;
-                        }
-                        s.fail2ban.error = i18n::translate(&message);
-                    }
-                    (Pending::Change(change), None) => {
-                        let failures = reading
-                            .server
-                            .as_ref()
-                            .map(|server| server.failures.clone())
-                            .unwrap_or_default();
-                        if !failures.is_empty() {
-                            s.fail2ban.error = format!(
-                                "{}\n{}",
-                                i18n::translate("Some of the change didn't take effect:"),
-                                failures.join("\n")
-                            );
-                        } else {
-                            s.fail2ban.info = match change {
-                                Change::Unban { bans } => {
-                                    let address = bans
-                                        .first()
-                                        .map(|(_, entry)| entry.clone())
-                                        .unwrap_or_default();
-                                    i18n::translate(&format!("Unbanned {address}"))
-                                }
-                                Change::Ban { address, jail } => {
-                                    i18n::translate(&format!("Banned {address} in {jail}"))
-                                }
-                            };
-                        }
-                    }
-                    (Pending::Read, _) => {
-                        if let Access::PasswordRequired { error } = &reading.access {
-                            s.fail2ban.error = i18n::translate(error);
-                        }
+                    session.fail2ban.error = i18n::translate(&message);
+                }
+                (Pending::Change(change), None) => {
+                    let failures = reading
+                        .server
+                        .as_ref()
+                        .map(|server| server.failures.clone())
+                        .unwrap_or_default();
+                    if !failures.is_empty() {
+                        session.fail2ban.error = format!(
+                            "{}\n{}",
+                            i18n::translate("Some of the change didn't take effect:"),
+                            failures.join("\n")
+                        );
+                    } else {
+                        session.fail2ban.info = match change {
+                            Change::Unban { bans } => {
+                                let address = bans
+                                    .first()
+                                    .map(|(_, entry)| entry.clone())
+                                    .unwrap_or_default();
+                                i18n::translate(&format!("Unbanned {address}"))
+                            }
+                            Change::Ban { address, jail } => {
+                                i18n::translate(&format!("Banned {address} in {jail}"))
+                            }
+                        };
                     }
                 }
-                s.fail2ban.reading = Some(Rc::new(reading));
+                (Pending::Read, _) => {
+                    if let Access::PasswordRequired { error } = &reading.access {
+                        session.fail2ban.error = i18n::translate(error);
+                    }
+                }
             }
-            Err(error) => s.fail2ban.error = i18n::translate(&error),
-            Ok(_) => s.fail2ban.error = i18n::translate("Invalid Fail2ban response"),
+            session.fail2ban.reading = Some(Rc::new(reading));
         }
-    });
+        Err(error) => session.fail2ban.error = i18n::translate(&error),
+        Ok(_) => session.fail2ban.error = i18n::translate("Invalid Fail2ban response"),
+    }
     None
 }
 
