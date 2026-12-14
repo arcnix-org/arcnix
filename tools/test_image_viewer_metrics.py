@@ -46,6 +46,10 @@ class ImageViewerMetricsTests(unittest.TestCase):
         self.assertEqual(metrics.parse_modes("baseline,multi-window"), ("baseline", "multi-window"))
         with self.assertRaises(argparse.ArgumentTypeError):
             metrics.parse_delays("-1")
+        for bad in ("nan", "inf"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                metrics.parse_delays(bad)
+        self.assertNotEqual(metrics.delay_key(1), metrics.delay_key(1.0000001))
         with self.assertRaises(argparse.ArgumentTypeError):
             metrics.parse_modes("unknown")
 

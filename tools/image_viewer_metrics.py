@@ -1,6 +1,7 @@
 """Measure raster switching, decode limits, and WebView2 subprocess memory in an isolated Windows SFTP desktop."""
 import argparse
 import json
+import math
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -63,16 +64,22 @@ def snapshot_subprocesses(pid):
     )
 
 
+def delay_key(delay):
+    return str(float(delay)).removesuffix(".0") + "s"
+
+
 def sample_idle(app, pid, delays):
     """Capture subprocess working sets at cumulative idle delays (in seconds)."""
     samples = {}
-    elapsed = 0.0
+    started = time.perf_counter()
     for delay in sorted(set(delays)):
-        wait_ms = max(0, round((delay - elapsed) * 1000))
-        if wait_ms:
-            app.page.wait_for_timeout(wait_ms)
-        elapsed = delay
-        samples[f"{delay:g}s"] = snapshot_subprocesses(pid)
+        remaining = delay - (time.perf_counter() - started)
+        if remaining > 0:
+            app.page.wait_for_timeout(round(remaining * 1000))
+        elapsed = time.perf_counter() - started
+        samples[delay_key(delay)] = dict(
+            elapsed_s=elapsed, **snapshot_subprocesses(pid)
+        )
     return samples
 
 
@@ -224,26 +231,19 @@ def cycle(app, read, idle_delays=(1,)):
     window.wait_for(state="detached")
     expired(src)
     after_close = sample_idle(app, app.process.pid, idle_delays)
-    first_delay = f"{min(idle_delays):g}s"
-    first_snap = after_close[first_delay]
     return dict(
         opening=opening,
         rejected_png=png,
         rejected_gif=gif,
         recovery=recovery,
-        after_close_1s=dict(
-            host_bytes=first_snap["host_bytes"],
-            webview_bytes=first_snap["webview_bytes"],
-            tree_bytes=first_snap["tree_bytes"],
-        ),
         after_close=after_close,
     )
 
 
 def parse_delays(raw):
     values = tuple(float(part.strip()) for part in raw.split(",") if part.strip())
-    if not values or any(v < 0 for v in values):
-        raise argparse.ArgumentTypeError("Idle delays must be non-negative numbers")
+    if not values or any(not math.isfinite(v) or v < 0 for v in values):
+        raise argparse.ArgumentTypeError("Idle delays must be finite non-negative numbers")
     return tuple(sorted(set(values)))
 
 
@@ -292,7 +292,7 @@ def main():
                     entry.update(run_single_window(app, read, args.cycles, args.idle_delays))
                 elif mode == "multi-window":
                     rounds = [cycle(app, read, args.idle_delays) for _ in range(args.cycles)]
-                    last_key = f"{max(args.idle_delays):g}s"
+                    last_key = delay_key(max(args.idle_delays))
                     entry.update(
                         cycles=rounds,
                         growth=summarize_growth([r["after_close"][last_key] for r in rounds]),
