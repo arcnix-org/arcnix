@@ -216,10 +216,16 @@ def main():
                 def compact(container, label):
                     button = container.get_by_role('button', name=label, exact=True)
                     return button.bounding_box()['width'] + 20 < container.locator('.update-progress').bounding_box()['width']
+                def same_row(container, first, second):
+                    left = container.get_by_role('button', name=first, exact=True).bounding_box()
+                    right = container.get_by_role('button', name=second, exact=True).bounding_box()
+                    return abs(left['y'] - right['y']) < 2 and left['x'] + left['width'] <= right['x']
                 assert compact(panel, 'Cancel download') and compact(panel, 'Check now')
+                assert same_row(panel, 'Open releases', 'Cancel download')
                 icon.click()
                 expect(dialog.locator('.update-progress')).to_be_visible()
                 assert compact(dialog, 'Cancel download')
+                assert same_row(dialog, 'Open releases', 'Cancel download')
                 app.screenshot('download-progress.png')
                 start=time.monotonic(); dialog.get_by_role('button',name='Cancel download',exact=True).click()
                 dialog.get_by_role('button', name='Close dialog', exact=True).click()

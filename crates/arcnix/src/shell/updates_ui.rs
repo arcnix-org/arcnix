@@ -632,7 +632,6 @@ fn release_controls(ui: Ui, confirming: bool) -> impl Widget {
         when(
             state.map(|s| s.updates.phase == Phase::Downloading),
             move || {
-                let cancel = cancel.clone();
                 col().class("update-download").fill((
                     text().content(state.map(|s| {
                         format!(
@@ -652,11 +651,6 @@ fn release_controls(ui: Ui, confirming: bool) -> impl Widget {
                                 },
                             ))
                         }))),
-                    row().class("choice-list").fill(btn("Cancel download", move || {
-                        cancel
-                            .state
-                            .with(|s| s.updates.cancel.store(true, Ordering::Relaxed))
-                    })),
                 ))
             },
         ),
@@ -699,6 +693,17 @@ fn release_controls(ui: Ui, confirming: bool) -> impl Widget {
                 move || {
                     let ui = download_ui.clone();
                     btn("Download update", move || download(&ui))
+                },
+            ),
+            when(
+                state.map(|s| s.updates.phase == Phase::Downloading),
+                move || {
+                    let cancel = cancel.clone();
+                    btn("Cancel download", move || {
+                        cancel
+                            .state
+                            .with(|s| s.updates.cancel.store(true, Ordering::Relaxed))
+                    })
                 },
             ),
             when(
