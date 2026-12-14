@@ -28,14 +28,8 @@ fi
 names=
 if [[ "$mode" == versions ]]; then names="$*"; fi
 
-digest_file=$(mktemp) || exit 1
-trap 'rm -f -- "$digest_file"' EXIT
-exec {hash_fd}> >(sha256sum >"$digest_file")
-hash_pid=$!
-
-# Hash the entire ordered producer stream in parallel via tee so awk never
-# re-serializes every line through an internal pipe, with no persistent state.
-records "$@" | tee "/dev/fd/$hash_fd" | "$awk_bin" -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -v offset="$offset" '
+page() {
+    "$awk_bin" -F '\t' -v mode="$mode" -v limit="$limit" -v names="$names" -v offset="$offset" '
     BEGIN {
         n = split(names, list, " ")
         for (i = 1; i <= n; i++) wanted[list[i]] = 1
@@ -67,12 +61,21 @@ records "$@" | tee "/dev/fd/$hash_fd" | "$awk_bin" -F '\t' -v mode="$mode" -v li
         }
     }
 '
+}
+
+# Keep page rows streaming to the caller. Capture just the digest in memory
+# and emit it last, even when the producer fails after a full page.
+exec {rows_fd}>&1 || exit 1
+digest=$(
+    exec {hash_fd}> >(sha256sum) || exit 1
+    hash_pid=$!
+    records "$@" | tee "/dev/fd/$hash_fd" | page >&"$rows_fd"
+    status=$?
+    exec {hash_fd}>&-
+    wait "$hash_pid" || exit 1
+    exit "$status"
+)
 status=$?
-exec {hash_fd}>&-
-wait "$hash_pid"
-hash_status=$?
-if (( hash_status != 0 )); then
-    exit "$hash_status"
-fi
-cat -- "$digest_file" || exit 1
+[[ $digest =~ ^[0-9a-f]{64}"  -"$ ]] || exit 1
+printf '%s\n' "$digest" || exit 1
 exit "$status"
