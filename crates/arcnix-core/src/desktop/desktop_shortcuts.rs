@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -348,14 +348,41 @@ impl Shortcuts {
         }
     }
 
-    /// Concurrent edits to different actions can bind the same chord.
-    pub(super) fn repair_merged_profiles(&mut self, preferred: &Self) {
+    /// Concurrent edits to different actions can bind the same chord. Each
+    /// action in a clash takes its shortcuts from `preferred`, and every
+    /// other merged edit stays. A profile that still fails takes `preferred`'s
+    /// whole profile, or else `other`'s. Returns the presets it changed.
+    pub(super) fn repair_merged_profiles(&mut self, preferred: &Self, other: &Self) -> Vec<Preset> {
+        let mut repaired = Vec::new();
         for preset in [Preset::Windows, Preset::MacOs] {
-            if self.resolved(preset).validate().is_err() {
-                self.profile_mut(preset)
-                    .clone_from(preferred.resolved(preset).profile);
+            if self.resolved(preset).validate().is_ok() {
+                continue;
+            }
+            repaired.push(preset);
+            let chosen = preferred.resolved(preset).profile;
+            // Every round gives at least one action `chosen`'s shortcuts,
+            // and those actions never change again.
+            while let Some(clash) = self.resolved(preset).clash() {
+                let profile = self.profile_mut(preset);
+                let mut changed = false;
+                for action in clash {
+                    if !profile.same_shortcuts(chosen, action) {
+                        profile.adopt_shortcuts(chosen, action);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for fallback in [chosen, other.resolved(preset).profile] {
+                if self.resolved(preset).validate().is_ok() {
+                    break;
+                }
+                self.profile_mut(preset).clone_from(fallback);
             }
         }
+        repaired
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -478,9 +505,45 @@ impl<'a> Keymap<'a> {
         }
         Ok(())
     }
+
+    /// The first two actions of one scope that share a chord. An action that
+    /// lists one chord twice clashes with itself.
+    fn clash(self) -> Option<[Action; 2]> {
+        for (_, definitions) in GROUPS {
+            let mut seen = HashMap::new();
+            for definition in *definitions {
+                for chord in self.configured_chords(definition.action) {
+                    if let Some(&owner) = seen.get(chord) {
+                        return Some([owner, definition.action]);
+                    }
+                    seen.insert(chord, definition.action);
+                }
+            }
+        }
+        None
+    }
 }
 
 impl Profile {
+    /// Whether `action` has the same assigned shortcuts in both profiles.
+    fn same_shortcuts(&self, other: &Self, action: Action) -> bool {
+        self.overrides.get(&action) == other.overrides.get(&action)
+            && self.additions.get(&action) == other.additions.get(&action)
+    }
+
+    /// Gives `action` the shortcuts `other` assigns to it. Whether it is
+    /// disabled stays: that never makes two actions share a chord.
+    fn adopt_shortcuts(&mut self, other: &Self, action: Action) {
+        match other.overrides.get(&action) {
+            Some(binding) => self.overrides.insert(action, binding.clone()),
+            None => self.overrides.remove(&action),
+        };
+        match other.additions.get(&action) {
+            Some(extra) => self.additions.insert(action, extra.clone()),
+            None => self.additions.remove(&action),
+        };
+    }
+
     pub fn reset(&mut self, preset: Preset, action: Action) -> Result<()> {
         let keys = Keymap {
             preset,

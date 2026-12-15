@@ -310,7 +310,7 @@ Docker 窗口左侧为分区栏（容器、卷、端口、项目、容器镜像�
 
 重启策略和 CPU／内存限制使用 [Docker container update](https://docs.docker.com/reference/cli/docker/container/update/)，只修改当前容器，不改写 Compose 定义；端口和挂载变更需要重建容器。卷详情使用 [volume inspect](https://docs.docker.com/reference/cli/docker/volume/inspect/)，日志使用 [container logs](https://docs.docker.com/reference/cli/docker/container/logs/) 的有限尾部读取。标准输出与错误输出在服务器端合并到同一管道，按 Docker 写出的顺序显示；日志正文中的无效 UTF-8 显示为替换字符，不会使读取失败。
 
-桌面外观独立于客户端设置。“跟随应用”沿用客户端主题，亮／暗选择作用于 Desktop 及其对话框。远端 `~/.arcnix/desktop` 下的 `system.json`、`preferences/` 和 `apps/` 保存分域的 v1 JSON，通过 SSH 读写。首次保存、旧版 `desktop.json` 迁移和同次修改涉及多个文件时，生成一个配置目录并原子切换 `desktop` 链接。单文件修改只上传该文件，在锁内校验读到的配置版本，再原子替换目标文件。单文件保存之间共用当前代目录，上一代对应上次整套发布。发生并发修改时，客户端会重新读取最新配置并进行三方合并。同一字段发生冲突时优先保留本地修改。若合并后两个操作占用同一快捷键，仅将受影响平台的快捷键配置恢复为本地版本。
+桌面外观独立于客户端设置。“跟随应用”沿用客户端主题，亮／暗选择作用于 Desktop 及其对话框。远端 `~/.arcnix/desktop` 下的 `system.json`、`preferences/` 和 `apps/` 保存分域的 v1 JSON，通过 SSH 读写。首次保存、旧版 `desktop.json` 迁移和同次修改涉及多个文件时，生成一个配置目录并原子切换 `desktop` 链接。单文件修改只上传该文件，在锁内校验读到的配置版本，再原子替换目标文件。单文件保存之间共用当前代目录，上一代对应上次整套发布。发生并发修改时，客户端会重新读取最新配置并进行三方合并。同一字段发生冲突时优先保留本地修改。修改不同字段也可能在合并后共同违反规则，此时只修复违反规则的部分。若两个操作占用同一快捷键，这两个操作沿用本地的快捷键，双方的其他快捷键修改仍然保留。终端布局、Files 设置或外观违反规则时恢复为本地版本；本地版本本身无效时改用远端版本。
 
 Linux SSH 桌面按数据的共享范围和用途选择目录。桌面配置的文件名由 [desktop_storage.rs](../../crates/arcnix-core/src/desktop/desktop_storage.rs) 声明；Cookie 的位置由 [sync.rs](../../crates/arcnix-core/src/desktop/sync.rs) 单独声明。
 

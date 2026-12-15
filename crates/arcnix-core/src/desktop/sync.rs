@@ -11,9 +11,14 @@ use sha2::{Digest, Sha256};
 
 use crate::connection::host::HostOs;
 use crate::connection::remote::{CommandStream, RemoteSession};
+use crate::desktop::desktop_customization::Appearance;
+use crate::desktop::desktop_shortcuts::Preset;
 use crate::desktop::desktop_storage;
 pub use crate::desktop::desktop_storage::encode as encode_desktop;
-use crate::desktop::server_apps::{DESKTOP_JSON_READ_LIMIT, DesktopPreferences, parse_preferences};
+use crate::desktop::server_apps::{
+    DESKTOP_JSON_READ_LIMIT, DesktopPreferences, FilesPreferences, TerminalLayout,
+    parse_preferences,
+};
 
 pub const COOKIE_LIMIT: usize = 512 * 1024;
 const COOKIE_JOURNAL_LIMIT: usize = 3 * COOKIE_LIMIT;
@@ -422,21 +427,75 @@ fn merge(
     if prefs.validate().is_ok() {
         return Ok((prefs, conflicts));
     }
-    // A cross-field conflict must not discard unrelated edits from either side.
-    // Restore only the invalid part, then check the result before publishing.
-    let preferred = if keep_local { local } else { remote };
-    prefs.shortcuts.repair_merged_profiles(&preferred.shortcuts);
-    if prefs.terminal.validate().is_err() {
-        prefs.terminal.clone_from(&preferred.terminal);
+    // Valid edits can still combine into settings that break a rule spanning
+    // several fields: two actions on one shortcut, more folder colors than
+    // allowed, or an active tab that the other client closed. Repair only
+    // the part that breaks, from the preferred side if it is valid there.
+    let (preferred, other) = if keep_local {
+        (local, remote)
+    } else {
+        (remote, local)
+    };
+    for preset in prefs
+        .shortcuts
+        .repair_merged_profiles(&preferred.shortcuts, &other.shortcuts)
+    {
+        conflicts.push(match preset {
+            Preset::Windows => "shortcuts/windows".into(),
+            Preset::MacOs => "shortcuts/macos".into(),
+        });
     }
-    if prefs.files.validate().is_err() {
-        prefs.files.clone_from(&preferred.files);
+    repair(
+        &mut conflicts,
+        "terminal",
+        &mut prefs.terminal,
+        [&preferred.terminal, &other.terminal],
+        TerminalLayout::validate,
+    );
+    repair(
+        &mut conflicts,
+        "files",
+        &mut prefs.files,
+        [&preferred.files, &other.files],
+        FilesPreferences::validate,
+    );
+    repair(
+        &mut conflicts,
+        "appearance",
+        &mut prefs.appearance,
+        [&preferred.appearance, &other.appearance],
+        Appearance::validate,
+    );
+    match prefs.validate() {
+        Ok(()) => Ok((prefs, conflicts)),
+        // A journal written under looser rules can leave a part that neither
+        // side can repair. Converge on a whole valid snapshot then.
+        Err(error) => [preferred, other]
+            .into_iter()
+            .find(|snapshot| snapshot.validate().is_ok())
+            .map(|snapshot| (snapshot.clone(), conflicts))
+            .ok_or(error),
     }
-    if prefs.appearance.validate().is_err() {
-        prefs.appearance.clone_from(&preferred.appearance);
+}
+
+/// Replaces an invalid merged `value` with the first valid candidate.
+fn repair<T: Clone>(
+    conflicts: &mut Vec<String>,
+    path: &str,
+    value: &mut T,
+    candidates: [&T; 2],
+    validate: impl Fn(&T) -> Result<()>,
+) {
+    if validate(value).is_ok() {
+        return;
     }
-    prefs.validate()?;
-    Ok((prefs, conflicts))
+    conflicts.push(path.to_owned());
+    if let Some(candidate) = candidates
+        .into_iter()
+        .find(|candidate| validate(candidate).is_ok())
+    {
+        value.clone_from(candidate);
+    }
 }
 
 struct Merge<'a> {
@@ -912,6 +971,12 @@ mod tests {
             Action::ShowDesktop,
             "F7".into(),
         )?;
+        // An edit in the same profile that clashes with nothing.
+        remote.shortcuts.profile_mut(Preset::Windows).add(
+            Preset::Windows,
+            Action::Minimize,
+            "F9".into(),
+        )?;
         local.theme = Theme::Dark;
         local.browser_bookmarks = vec![bookmark("local")];
         remote.browser_bookmarks = vec![bookmark("remote")];
@@ -923,16 +988,21 @@ mod tests {
         )?;
 
         for keep_local in [true, false] {
-            let (merged, _) = merge_desktop(&base, &local, &remote, keep_local)?;
+            let (merged, conflicts) = merge_desktop(&base, &local, &remote, keep_local)?;
             merged.validate()?;
+            assert_eq!(conflicts, ["shortcuts/windows"]);
             let mut expected = remote.clone();
             if keep_local {
-                *expected.shortcuts.profile_mut(Preset::Windows) =
-                    local.shortcuts.profile_mut(Preset::Windows).clone();
+                // Only the action that lost the clash changes.
+                let windows = expected.shortcuts.profile_mut(Preset::Windows);
+                windows.remove_extra(Preset::Windows, Action::ShowDesktop, "F7");
+                windows.add(Preset::Windows, Action::OpenFiles, "F7".into())?;
             }
             expected.theme = Theme::Dark;
             expected.browser_bookmarks = vec![bookmark("remote"), bookmark("local")];
             assert_eq!(merged, expected);
+            let windows = merged.shortcuts.resolved(Preset::Windows);
+            assert_eq!(windows.additions(Action::Minimize), ["F9"]);
         }
 
         // Exercise the save path with two clients editing the same base.
@@ -954,7 +1024,37 @@ mod tests {
             saved.browser_bookmarks,
             vec![bookmark("remote"), bookmark("local")]
         );
+        let windows = saved.shortcuts.resolved(Preset::Windows);
+        assert_eq!(windows.additions(Action::OpenFiles), ["F7"]);
+        assert!(windows.additions(Action::ShowDesktop).is_empty());
+        assert_eq!(windows.additions(Action::Minimize), ["F9"]);
         saved.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn parts_invalid_on_the_preferred_side_still_converge() -> Result<()> {
+        let base = DesktopPreferences::default();
+        // A journal written under looser rules can hold settings that
+        // fail validation now.
+        let mut local = base.clone();
+        local.theme = Theme::Dark;
+        local.files.favorites = (0..=FilesPreferences::MAX_FAVORITES)
+            .map(|index| format!("/srv/{index}"))
+            .collect();
+        let mut remote = base.clone();
+        remote.resource_interval_seconds = Some(5);
+        let (merged, conflicts) = merge_desktop(&base, &local, &remote, true)?;
+        merged.validate()?;
+        assert_eq!(conflicts, ["files"]);
+        assert_eq!(merged.files, remote.files);
+        assert_eq!(merged.theme, Theme::Dark);
+        assert_eq!(merged.resource_interval_seconds, Some(5));
+
+        // Nothing repairs app settings: fall back to the valid snapshot.
+        local.app_settings.terminal.font_size = 0;
+        let (merged, _) = merge_desktop(&base, &local, &remote, true)?;
+        assert_eq!(merged, remote);
         Ok(())
     }
 }
