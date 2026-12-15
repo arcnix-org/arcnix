@@ -31,6 +31,20 @@ fn bar_mut(s: &mut State) -> &mut Bar {
     &mut s.terminal.assistant
 }
 
+/// Request serials are unique across sessions. The owner may have moved to
+/// the background or cleared its request while the provider was responding.
+fn finish_request(s: &mut State, serial: u64) -> Option<&mut Bar> {
+    let owner = std::iter::once(&mut s.terminal.assistant)
+        .chain(
+            s.parked
+                .values_mut()
+                .map(|session| &mut session.terminal.assistant),
+        )
+        .find(|bar| bar.busy == Some(serial))?;
+    owner.busy = None;
+    Some(owner)
+}
+
 /// The operating system commands run on, for the prompt.
 fn system(s: &State) -> &'static str {
     if s.local_wsl_selected() {
@@ -183,11 +197,9 @@ impl Ui {
                 })
             },
             move |s, result| {
-                let bar = bar_mut(s);
-                if bar.busy != Some(serial) {
+                let Some(bar) = finish_request(s, serial) else {
                     return;
-                }
-                bar.busy = None;
+                };
                 match result {
                     Ok(command) => bar.command = Some(command),
                     Err(error) => bar.error = error,
@@ -230,11 +242,9 @@ impl Ui {
                 })
             },
             move |s, result| {
-                let bar = bar_mut(s);
-                if bar.busy != Some(serial) {
+                let Some(bar) = finish_request(s, serial) else {
                     return;
-                }
-                bar.busy = None;
+                };
                 match result {
                     Ok(text) => bar.explanation = Some((text, of)),
                     Err(error) => bar.error = error,
@@ -467,6 +477,45 @@ pub(crate) fn bar_widget(ui: Ui) -> impl Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies_follow_the_request_across_server_switches() {
+        let mut s = State::new(AppConfig::default(), String::new(), String::new());
+        s.selected = Some("first".into());
+        let first = assistant_ui::next_serial();
+        bar_mut(&mut s).busy = Some(first);
+
+        let mut other = ServerSession::new(String::new());
+        other.selected = Some("second".into());
+        s.swap_session(&mut other);
+        let parked = other.selected.clone();
+        s.parked.insert(parked.clone(), other);
+        let second = assistant_ui::next_serial();
+        bar_mut(&mut s).busy = Some(second);
+
+        finish_request(&mut s, first).unwrap().explanation = Some(("answer".into(), "text".into()));
+        assert_eq!(bar(&s).busy, Some(second));
+        assert!(bar(&s).explanation.is_none());
+        assert!(finish_request(&mut s, first).is_none());
+        finish_request(&mut s, second).unwrap().error = "failed".into();
+        assert!(!busy(&s));
+
+        let mut original = s.parked.remove(&parked).unwrap();
+        s.swap_session(&mut original);
+        assert!(!busy(&s));
+        assert_eq!(bar(&s).explanation.as_ref().unwrap().0, "answer");
+        assert!(bar(&s).error.is_empty());
+    }
+
+    #[test]
+    fn cleared_or_superseded_requests_ignore_late_replies() {
+        let mut s = State::new(AppConfig::default(), String::new(), String::new());
+        bar_mut(&mut s).busy = Some(2);
+        assert!(finish_request(&mut s, 1).is_none());
+        assert!(busy(&s));
+        clear(&mut s);
+        assert!(finish_request(&mut s, 2).is_none());
+    }
 
     #[test]
     fn only_single_lines_without_controls_can_be_typed() {
