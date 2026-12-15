@@ -7,7 +7,6 @@ resolver = "3"
 version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
-license-file = "LICENSE"
 rust-version = "1.100"
 repository = "https://github.com/arcnix-org/arcnix"
 homepage = "https://arcnix.org"
@@ -83,4 +82,6 @@ zip = { version = "4.6.1", default-features = false }
 # Glory 0.13.0 with Arcnix WebView profile, drop handling, and listbox scrolling patches.
 glory-wry = { path = "vendor/glory-wry" }
 # Read SFTP entry names as wire bytes before deciding which can be displayed.
+# This patch inherits bitflags, libssh2-sys and parking_lot above even though
+# Cargo's unused workspace dependency check only sees workspace members.
 ssh2 = { path = "vendor/ssh2" }
