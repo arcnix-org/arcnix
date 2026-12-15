@@ -59,9 +59,10 @@ serde_json = "1"
 sha2 = "0.10"
 similar = "3.2.1"
 ssh2 = "0.9.7"
-syntra-doc-engine = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
-syntra-export = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
-syntra-office-ui = { git = "https://github.com/taidge/syntra", rev = "580984a874a1f9da882350167e4a22cdb1112b4e" }
+syntra-doc-engine = { git = "https://github.com/taidge/syntra", rev = "ba75d6eb9614711a8826c5ea550d082800f241a1" }
+syntra-export = { git = "https://github.com/taidge/syntra", rev = "ba75d6eb9614711a8826c5ea550d082800f241a1" }
+# Syntra removed the embedded UI in 0bd8685. Keep its last revision for the desktop reader.
+syntra-office-ui = { git = "https://github.com/taidge/syntra", rev = "84ac415640cf8bc336dec07f8103e46ec1e5d3e6" }
 tao = "0.38"
 tempfile = "3"
 time = "0.3"

@@ -528,12 +528,13 @@ dependencies = [
 
 [[package]]
 name = "calamine"
-version = "0.38.0"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f431b67cba6122a1f7d26b7adafc71bbdf07026095fe811f5efc025d8748e1d8"
+checksum = "9398389a38765d5f346e2c6fff6515d2b222b3d1578c1177bc2222e9e5f17710"
 dependencies = [
  "atoi_simd",
  "byteorder",
+ "cfb",
  "codepage",
  "encoding_rs",
  "fast-float2",
@@ -576,6 +577,17 @@ name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
+
+[[package]]
+name = "cfb"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fef29b910ef2b9dbecc60168d1568d643c633b0518af970c17e83bd5f6e2c94f"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
+]
 
 [[package]]
 name = "cfg-expr"
@@ -861,7 +873,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1249,6 +1261,12 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "zlib-rs",
 ]
+
+[[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"
@@ -3961,9 +3979,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -4307,19 +4325,18 @@ dependencies = [
 [[package]]
 name = "syntra-doc-engine"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?rev=580984a874a1f9da882350167e4a22cdb1112b4e#580984a874a1f9da882350167e4a22cdb1112b4e"
+source = "git+https://github.com/taidge/syntra?rev=ba75d6eb9614711a8826c5ea550d082800f241a1#ba75d6eb9614711a8826c5ea550d082800f241a1"
 dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "uuid",
 ]
 
 [[package]]
 name = "syntra-export"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?rev=580984a874a1f9da882350167e4a22cdb1112b4e#580984a874a1f9da882350167e4a22cdb1112b4e"
+source = "git+https://github.com/taidge/syntra?rev=ba75d6eb9614711a8826c5ea550d082800f241a1#ba75d6eb9614711a8826c5ea550d082800f241a1"
 dependencies = [
  "base64 0.22.1",
  "calamine",
@@ -4339,7 +4356,7 @@ dependencies = [
 [[package]]
 name = "syntra-office-ui"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?rev=580984a874a1f9da882350167e4a22cdb1112b4e#580984a874a1f9da882350167e4a22cdb1112b4e"
+source = "git+https://github.com/taidge/syntra?rev=84ac415640cf8bc336dec07f8103e46ec1e5d3e6#84ac415640cf8bc336dec07f8103e46ec1e5d3e6"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
