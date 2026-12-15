@@ -284,6 +284,18 @@ def main():
             app.show_desktop()
 
             notes = desktop_button('notes.txt')
+            notes.click(button='right')
+            menu('Open with').hover()
+            expect(menu('Text Editor')).to_be_visible()
+            parent = bubble.bounding_box()
+            submenu = bubble.locator('.file-open-submenu').bounding_box()
+            assert (abs(submenu['x'] - (parent['x'] + parent['width'])) <= 2
+                    or abs(parent['x'] - (submenu['x'] + submenu['width'])) <= 2), (parent, submenu)
+            menu('Open with').click()
+            expect(menu('Text Editor')).to_be_focused()
+            p.keyboard.press('Escape')
+            expect(bubble).to_have_count(0)
+
             notes.drag_to(desktop_button('Files'), target_position={'x': 8, 'y': 30})
             eventually(lambda: preferences().get('order', [])[:1] == [{'kind': 'file', 'id': 'notes.txt'}])
             expect(p.locator('.desktop-shortcut').first).to_have_attribute('aria-label', 'notes.txt')

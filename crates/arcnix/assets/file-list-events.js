@@ -406,7 +406,8 @@
         scheduleMenu();
     }
     function placeFileSubmenu(branch) {
-        const menu = branch.closest('.file-context-menu,.file-actions-menu');
+        const menu = branch.closest('.pane-menu');
+        if (!menu) return;
         const trigger = branch.querySelector('.file-open-trigger');
         const submenu = branch.querySelector('.file-open-submenu');
         const frame = desktopFrame.boundsFor(menu);
