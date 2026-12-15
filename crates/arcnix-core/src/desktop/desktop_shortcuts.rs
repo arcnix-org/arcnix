@@ -348,6 +348,16 @@ impl Shortcuts {
         }
     }
 
+    /// Concurrent edits to different actions can bind the same chord.
+    pub(super) fn repair_merged_profiles(&mut self, preferred: &Self) {
+        for preset in [Preset::Windows, Preset::MacOs] {
+            if self.resolved(preset).validate().is_err() {
+                self.profile_mut(preset)
+                    .clone_from(preferred.resolved(preset).profile);
+            }
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         for preset in [Preset::Windows, Preset::MacOs] {
             self.resolved(preset).validate()?;

@@ -467,7 +467,7 @@ impl TerminalLayout {
     fn is_empty(&self) -> bool {
         self.tabs.is_empty() && !self.maximized
     }
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             self.tabs.len() <= TERMINAL_TAB_LIMIT,
             "At most {TERMINAL_TAB_LIMIT} terminal tabs can be saved"

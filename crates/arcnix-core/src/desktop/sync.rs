@@ -417,24 +417,26 @@ fn merge(
             .as_ref()
             .map(Some),
     );
-    let prefs: DesktopPreferences =
+    let mut prefs: DesktopPreferences =
         serde_json::from_value(value.context("Missing merged settings")?)?;
     if prefs.validate().is_ok() {
         return Ok((prefs, conflicts));
     }
-    // If combining concurrent edits broke a cross-field invariant (such as
-    // duplicate shortcut bindings across actions), fall back deterministically
-    // to the preferred valid snapshot so sync still converges automatically.
-    let (primary, secondary) = if keep_local {
-        (local, remote)
-    } else {
-        (remote, local)
-    };
-    if primary.validate().is_ok() {
-        return Ok((primary.clone(), conflicts));
+    // A cross-field conflict must not discard unrelated edits from either side.
+    // Restore only the invalid part, then check the result before publishing.
+    let preferred = if keep_local { local } else { remote };
+    prefs.shortcuts.repair_merged_profiles(&preferred.shortcuts);
+    if prefs.terminal.validate().is_err() {
+        prefs.terminal.clone_from(&preferred.terminal);
     }
-    secondary.validate()?;
-    Ok((secondary.clone(), conflicts))
+    if prefs.files.validate().is_err() {
+        prefs.files.clone_from(&preferred.files);
+    }
+    if prefs.appearance.validate().is_err() {
+        prefs.appearance.clone_from(&preferred.appearance);
+    }
+    prefs.validate()?;
+    Ok((prefs, conflicts))
 }
 
 struct Merge<'a> {
@@ -488,7 +490,7 @@ impl Merge<'_> {
                 Some(&base_index),
                 Some(&local_index),
                 Some(&remote_index),
-                bookmarks(attempted.flatten()).as_ref().map(Some),
+                attempted.and_then(bookmarks).as_ref().map(Some),
             )?;
             let mut items = merged.as_object()?.clone();
             if items.len() > crate::desktop::browser::BOOKMARK_LIMIT {
@@ -516,7 +518,11 @@ impl Merge<'_> {
 
 fn bookmarks(value: Option<&Value>) -> Option<Value> {
     let mut indexed = Map::new();
-    for item in value?.as_array()? {
+    // Empty bookmark lists are omitted from the serialized preferences.
+    let Some(value) = value else {
+        return Some(Value::Object(indexed));
+    };
+    for item in value.as_array()? {
         indexed.insert(item.get("url")?.as_str()?.to_owned(), item.clone());
     }
     Some(Value::Object(indexed))
@@ -890,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_field_validation_failure_falls_back_to_preferred_valid_snapshot() -> Result<()> {
+    fn conflicting_shortcuts_preserve_other_profiles_and_independent_settings() -> Result<()> {
         use crate::desktop::desktop_shortcuts::{Action, Preset};
 
         let base = DesktopPreferences::default();
@@ -906,9 +912,49 @@ mod tests {
             Action::ShowDesktop,
             "F7".into(),
         )?;
-        let (merged, _) = merge_desktop(&base, &local, &remote, true)?;
-        assert!(merged.validate().is_ok());
-        assert_eq!(merged, local);
+        local.theme = Theme::Dark;
+        local.browser_bookmarks = vec![bookmark("local")];
+        remote.browser_bookmarks = vec![bookmark("remote")];
+        remote.resource_interval_seconds = Some(5);
+        remote.shortcuts.profile_mut(Preset::MacOs).add(
+            Preset::MacOs,
+            Action::OpenFiles,
+            "F8".into(),
+        )?;
+
+        for keep_local in [true, false] {
+            let (merged, _) = merge_desktop(&base, &local, &remote, keep_local)?;
+            merged.validate()?;
+            let mut expected = remote.clone();
+            if keep_local {
+                *expected.shortcuts.profile_mut(Preset::Windows) =
+                    local.shortcuts.profile_mut(Preset::Windows).clone();
+            }
+            expected.theme = Theme::Dark;
+            expected.browser_bookmarks = vec![bookmark("remote"), bookmark("local")];
+            assert_eq!(merged, expected);
+        }
+
+        // Exercise the save path with two clients editing the same base.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop.json");
+        for desired in [remote, local] {
+            save_local_desktop(
+                &path,
+                &Pending {
+                    base: base.clone(),
+                    desired,
+                    attempted: None,
+                },
+            )?;
+        }
+        let saved = read_local_desktop(&path)?;
+        assert_eq!(saved.resource_interval_seconds, Some(5));
+        assert_eq!(
+            saved.browser_bookmarks,
+            vec![bookmark("remote"), bookmark("local")]
+        );
+        saved.validate()?;
         Ok(())
     }
 }
