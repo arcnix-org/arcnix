@@ -228,10 +228,10 @@ The pgAdmin windows on macOS and Windows run pgAdmin's desktop-mode backend. The
 
 `cargo test -p arcnix-core --test pgadmin_integration -- --ignored --nocapture` uses real components, loopback SSH, and PostgreSQL, and requires setting `ARCNIX_TEST_PGADMIN_PACKAGE`, `ARCNIX_TEST_SSH_PORT`, `ARCNIX_TEST_SSH_USER`, `ARCNIX_TEST_SSH_KEY`, and `ARCNIX_TEST_POSTGRES_PORT`. Debug builds can use `ARCNIX_PGADMIN_PACKAGE` to specify a local component package.
 
-## First-version boundaries
+## File transfers and platform limits
 
-- Multiple servers can be saved; one window connects to one server at a time, and transfers are queued serially. Switching servers cancels the current transfer and queued tasks.
-- Multi-select upload/download of regular files and directories is supported; recursive pre-scan goes up to 64 levels and 100,000 items. Symbolic links / special files cause the whole directory to fail at pre-scan and are not silently skipped. Files of 8 MiB or more resume after a failure (see File conflicts). Symbolic link transfer, drag-and-drop, sync, remote editing, and an interactive terminal are not yet implemented.
+- Switching servers keeps the previous session and its transfer queue in the background. Uploads and downloads can run in parallel up to the configured concurrency limit. A background queue starts transfers only while its session stays connected: if that connection drops, running transfers reconnect and queued ones are cancelled (see File conflicts).
+- Multi-select upload/download of regular files and directories is supported; recursive pre-scan goes up to 64 levels and 100,000 items. Symbolic links / special files cause the whole directory to fail at pre-scan and are not silently skipped. Files of 8 MiB or more resume after a failure (see File conflicts). You can drag files between panes, edit remote text files, sync changes to remote DOCX files, and open an interactive SSH terminal.
 - File names must be valid Unicode; because of path conversion in the Windows SSH library, remote paths containing backslashes are explicitly rejected.
 - New file downloads are published via a temporary file and hard link in the same directory, so the target file system must support hard links (such as NTFS); if unsupported, the download fails and the existing target is kept. Overwrite downloads use replace-rename on Windows. New file uploads rely on the server honoring the SFTP no-overwrite rename semantics; overwriting existing files uses the secure publishing flow described above.
 - Private key algorithms and file formats depend on libssh2's platform support; unencrypted RSA PEM private keys on Windows have been verified. The passphrase entry is implemented, and other key formats have not been verified one by one.
