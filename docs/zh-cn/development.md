@@ -14,7 +14,7 @@ Rust + Glory + Sapid 桌面服务器管理工作台。通过 SSH 管理多台服
 
 所有 Rust crate（包括 `vendor/` 中的本地补丁）的依赖版本、Git 来源与 revision 统一声明在根 `Cargo.toml` 的 `[workspace.dependencies]`。子目录的 `Cargo.toml` 通过 `workspace = true` 继承依赖，仅保留所需的 features、optional 和目标平台条件；关闭默认 features 的设置也在根目录声明。
 
-自有 crate 通过 `license.workspace = true` 和 `license-file.workspace = true` 引用根目录的 Apache-2.0 `LICENSE`，不在 crate 内复制许可证。第三方代码保留其原始许可证和声明。
+自有 crate 通过 `license.workspace = true` 继承 `Apache-2.0` 许可证标识。许可证全文见仓库根目录的 `LICENSE` 文件。第三方代码保留其原始许可证和声明。
 
 ## 项目图标
 

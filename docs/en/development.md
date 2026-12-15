@@ -14,7 +14,7 @@ The interface defaults to English and can be switched to Simplified Chinese from
 
 Dependency versions, Git sources, and revisions for all Rust crates (including local patches in `vendor/`) are declared in one place: `[workspace.dependencies]` in the root `Cargo.toml`. Subdirectory `Cargo.toml` files inherit dependencies via `workspace = true` and keep only the features, optional flags, and target-platform conditions they need; settings that disable default features are also declared in the root.
 
-First-party crates reference the root Apache-2.0 `LICENSE` through `license.workspace = true` and `license-file.workspace = true`, and do not copy the license into each crate. Third-party code keeps its original license and notices.
+First-party crates inherit the `Apache-2.0` license identifier through `license.workspace = true`. The full text is in the repository’s `LICENSE` file. Third-party code keeps its original license and notices.
 
 ## Project icon
 
