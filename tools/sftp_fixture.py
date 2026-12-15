@@ -500,11 +500,20 @@ class Authentication(paramiko.ServerInterface):
         self.windows_service_state = "Stopped"
         self.windows_time_zone = "UTC"
         self.username = ""
+        self.audited = ""
         self.terminal_size = (100, 30)
 
+    @staticmethod
+    def account(username):
+        # A test can sign in as "<account>+<run>": the auth audit records the
+        # name as sent, so overlapping runs can tell their records apart,
+        # and everything else sees only the account.
+        return username.split("+", 1)[0]
+
     def check_auth_password(self, username, password):
-        self.username = username
+        self.audited = username
         self.audit_auth(username, "password")
+        username = self.username = self.account(username)
         self.sftp_enabled = username not in ("arcnix-nosftp", "arcnix-windows")
         if username.startswith("arcnix-interactive"):
             return paramiko.AUTH_FAILED
@@ -513,6 +522,7 @@ class Authentication(paramiko.ServerInterface):
         return paramiko.AUTH_SUCCESSFUL if username in ("arcnix", "arcnix-nosftp", "arcnix-no-terminal", "arcnix-nosystemd", "arcnix-windows") and password == "arcnix-test" else paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
+        username = self.account(username)
         if username == "arcnix-interactive-fallback":
             return "password,keyboard-interactive"
         if username.startswith("arcnix-interactive"):
@@ -520,8 +530,9 @@ class Authentication(paramiko.ServerInterface):
         return "password,publickey"
 
     def check_auth_interactive(self, username, submethods):
-        self.username = username
+        self.audited = username
         self.audit_auth(username, "keyboard-interactive")
+        username = self.username = self.account(username)
         if not username.startswith("arcnix-interactive"):
             return paramiko.AUTH_FAILED
         prompts = [("Password:", username == "arcnix-interactive-echo")]
@@ -534,18 +545,19 @@ class Authentication(paramiko.ServerInterface):
         self.interactive_round += 1
         if self.username in ("arcnix-interactive-echo", "arcnix-interactive-multi"):
             # Audit only whether secrets were withheld, never the responses.
-            self.audit_auth(self.username, "withheld" if not any(responses) else "disclosed")
+            self.audit_auth(self.audited, "withheld" if not any(responses) else "disclosed")
             return paramiko.AUTH_FAILED
         if self.username == "arcnix-interactive-repeat":
             if self.interactive_round == 1:
                 return paramiko.InteractiveQuery("", "", ("Password again:", False))
-            self.audit_auth(self.username, "withheld" if not any(responses) else "disclosed")
+            self.audit_auth(self.audited, "withheld" if not any(responses) else "disclosed")
             return paramiko.AUTH_FAILED
         return paramiko.AUTH_SUCCESSFUL if responses == ["arcnix-test"] else paramiko.AUTH_FAILED
 
     def check_auth_publickey(self, username, key):
-        self.username = username
+        self.audited = username
         self.audit_auth(username, "publickey")
+        username = self.username = self.account(username)
         self.sftp_enabled = username != "arcnix-nosftp"
         return paramiko.AUTH_SUCCESSFUL if username in ("arcnix", "arcnix-nosftp", "arcnix-no-terminal", "arcnix-nosystemd") and key in self.client_key else paramiko.AUTH_FAILED
 

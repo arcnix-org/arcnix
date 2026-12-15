@@ -1,10 +1,9 @@
 //! Requires the loopback-only tools/sftp_fixture.py server.
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
-use arcnix_core::config::model::{AuthMethod, ServerProfile};
+use arcnix_core::config::model::{AuthMethod, ServerProfile, new_id};
 use arcnix_core::connection::remote::PendingConnection;
 
 #[test]
@@ -15,13 +14,16 @@ fn password_accounts_negotiate_authentication_and_reject_unsupported_challenges(
     )?)?;
     let address: SocketAddr = fixture["address"].as_str().context("address")?.parse()?;
     anyhow::ensure!(address.ip().is_loopback(), "fixture must use loopback");
-    // Other tests and previous runs can share the same append-only fixture log.
-    let mut audit = fs::File::open(fixture["auth_audit"].as_str().context("audit")?)?;
-    audit.seek(SeekFrom::End(0))?;
+    // Other tests, including overlapping ones, sign in to the same fixture
+    // and append to the same audit log. The fixture accepts
+    // "<account>+<run>" for an account, so this run's records carry a
+    // tag no other run uses.
+    let run = new_id();
+    let tagged = |username: &str| format!("{username}+{run}");
     let profile = |username: &str| ServerProfile {
         host: address.ip().to_string(),
         port: address.port(),
-        username: username.into(),
+        username: tagged(username),
         auth: AuthMethod::Password,
         ..Default::default()
     };
@@ -61,16 +63,15 @@ fn password_accounts_negotiate_authentication_and_reject_unsupported_challenges(
     }
     let pending = PendingConnection::open(&profile("arcnix-interactive-untrusted"))?;
     assert!(pending.authenticate("arcnix-test", "SHA256:wrong").is_err());
-    let mut events = String::new();
-    audit.read_to_string(&mut events)?;
-    let records: Vec<serde_json::Value> = events
+    let audit = fs::read_to_string(fixture["auth_audit"].as_str().context("audit")?)?;
+    let records: Vec<serde_json::Value> = audit
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
     let methods = |username: &str| {
         records
             .iter()
-            .filter(|record| record["username"] == username)
+            .filter(|record| record["username"] == tagged(username))
             .map(|record| record["method"].as_str().unwrap())
             .collect::<Vec<_>>()
     };
