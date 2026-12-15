@@ -4,9 +4,8 @@
 //! connection or is cancelled keeps the partial; other failures (a full disk,
 //! a permission error) remove it, and so does a user's explicit cancel through
 //! `discard_partial`. The next attempt for the same source and destination
-//! drops the partial's last `DISCARD_BYTES` and continues after comparing the
-//! preceding `TAIL_BYTES` with the source, so a partial written from a
-//! different source version is never appended to. Planning a transfer removes
+//! drops the partial's last `DISCARD_BYTES` and verifies the entire retained
+//! prefix against the source. Planning a transfer removes
 //! partials that older source versions left for the planned destinations.
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
@@ -15,8 +14,8 @@ use super::*;
 
 /// Smaller files restart from zero: resuming them saves little.
 pub(crate) const RESUME_MIN_BYTES: u64 = 8 * 1024 * 1024;
-/// Bytes compared with the source before the resume point.
-const TAIL_BYTES: u64 = 1024 * 1024;
+/// Bound memory and check for cancellation between verification reads.
+const VERIFY_CHUNK: usize = 64 * 1024;
 /// Bytes dropped from the end of a partial before resuming. Pipelined SFTP
 /// writes can land out of order when a connection fails, leaving a hole just
 /// before the partial's end; anything this far back was acknowledged in order.
@@ -136,28 +135,35 @@ fn digest(parts: &[impl AsRef<[u8]>]) -> String {
         .collect()
 }
 
-/// Whether the `TAIL_BYTES` before `length` in the partial equal the same
-/// range of the source. Both streams are left at unspecified positions.
-fn tails_match(
+/// Size and mtime can survive an edit anywhere in the file. Compare every
+/// byte we intend to keep, without counting verification as new payload.
+fn prefix_matches(
     source: &mut (impl Read + Seek),
     partial: &mut (impl Read + Seek),
     length: u64,
+    cancel: &AtomicBool,
 ) -> Result<bool> {
-    let count = length.min(TAIL_BYTES);
-    if count == 0 {
-        return Ok(true);
+    source.rewind()?;
+    partial.rewind()?;
+    let mut expected = vec![0; VERIFY_CHUNK];
+    let mut actual = vec![0; VERIFY_CHUNK];
+    let mut remaining = length;
+    while remaining > 0 {
+        check_cancel(cancel)?;
+        let count = remaining.min(VERIFY_CHUNK as u64) as usize;
+        source
+            .read_exact(&mut expected[..count])
+            .context("Cannot read the source to verify the partial file")?;
+        check_cancel(cancel)?;
+        partial
+            .read_exact(&mut actual[..count])
+            .context("Cannot read the partial file")?;
+        if expected[..count] != actual[..count] {
+            return Ok(false);
+        }
+        remaining -= count as u64;
     }
-    let mut expected = vec![0; count as usize];
-    let mut actual = vec![0; count as usize];
-    source.seek(SeekFrom::Start(length - count))?;
-    source
-        .read_exact(&mut expected)
-        .context("Cannot read the source to verify the partial file")?;
-    partial.seek(SeekFrom::Start(length - count))?;
-    partial
-        .read_exact(&mut actual)
-        .context("Cannot read the partial file")?;
-    Ok(expected == actual)
+    Ok(true)
 }
 
 /// Reports SFTP stream failures with the libssh2 transport code, so a lost
@@ -271,6 +277,7 @@ impl RemoteSession {
         remote: &str,
         identity: &Identity,
         input: &mut (impl Read + Seek),
+        cancel: &AtomicBool,
     ) -> Result<(String, u64, ssh2::File)> {
         let sftp = self.sftp()?;
         let parent = remote_parent(remote)?;
@@ -295,13 +302,14 @@ impl RemoteSession {
                 );
                 let resume_at = length.saturating_sub(DISCARD_BYTES);
                 if resume_at > 0
-                    && tails_match(
+                    && prefix_matches(
                         input,
                         &mut SessionIo {
                             inner: &mut file,
                             session: &self.session,
                         },
                         resume_at,
+                        cancel,
                     )?
                 {
                     // Best effort: servers may refuse to truncate. The bytes
@@ -348,6 +356,7 @@ impl RemoteSession {
         local: &Path,
         identity: &Identity,
         input: &mut ssh2::File,
+        cancel: &AtomicBool,
     ) -> Result<(PathBuf, u64, fs::File)> {
         let parent = local_parent(local);
         let name = identity.name();
@@ -380,13 +389,14 @@ impl RemoteSession {
                 let resume_at = length.saturating_sub(DISCARD_BYTES);
                 if resume_at > 0
                     && private_local_file(&file)?
-                    && tails_match(
+                    && prefix_matches(
                         &mut SessionIo {
                             inner: &mut *input,
                             session: &self.session,
                         },
                         &mut file,
                         resume_at,
+                        cancel,
                     )?
                 {
                     file.set_len(resume_at)
@@ -695,33 +705,29 @@ mod tests {
     }
 
     #[test]
-    fn tail_comparison_detects_changed_bytes() -> Result<()> {
-        let source: Vec<u8> = (0..3 * TAIL_BYTES).map(|i| (i % 251) as u8).collect();
-        let length = 2 * TAIL_BYTES + 17;
-        let partial = source[..length as usize].to_vec();
-        assert!(tails_match(
-            &mut Cursor::new(&source),
-            &mut Cursor::new(&partial),
-            length
-        )?);
-        let mut changed = partial.clone();
-        changed[length as usize - 1] ^= 1;
-        assert!(!tails_match(
-            &mut Cursor::new(&source),
-            &mut Cursor::new(&changed),
-            length
-        )?);
-        assert!(tails_match(
-            &mut Cursor::new(&source),
-            &mut Cursor::new(&[]),
-            0
-        )?);
-        // A short partial compares all of its bytes.
-        assert!(!tails_match(
-            &mut Cursor::new(&source),
-            &mut Cursor::new(&[1, 2, 3]),
-            3
-        )?);
+    fn verifies_the_whole_retained_prefix_including_the_last_short_chunk() -> Result<()> {
+        let source = vec![42; 2 * 1024 * 1024 + 17];
+        let length = source.len() - 1;
+        let cancel = AtomicBool::new(false);
+        let matches = |partial: &[u8]| {
+            prefix_matches(
+                &mut Cursor::new(&source),
+                &mut Cursor::new(partial),
+                length as u64,
+                &cancel,
+            )
+        };
+        let mut partial = source.clone();
+        partial[length] ^= 1;
+        assert!(matches(&partial)?);
+        for offset in [0, VERIFY_CHUNK, length - 1] {
+            partial[offset] ^= 1;
+            assert!(!matches(&partial)?);
+            partial[offset] ^= 1;
+        }
+        assert!(matches(&partial[..length - 1]).is_err());
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches(&partial).unwrap_err().is::<TransferCancelled>());
         Ok(())
     }
 }

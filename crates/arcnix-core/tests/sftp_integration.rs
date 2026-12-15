@@ -1507,6 +1507,52 @@ fn attempt(
 
 #[test]
 #[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
+fn resume_rejects_early_edits_with_preserved_size_and_mtime() -> Result<()> {
+    use arcnix_core::config::model::TransferDirection::{Download, Upload};
+
+    let root = fixture_root()?;
+    let session = connect()?;
+    for direction in [Upload, Download] {
+        let temp = Temp::new()?;
+        let folder = format!("/edited-{}", new_id());
+        session.mkdir(&folder)?;
+        let remote = format!("{folder}/disk.img");
+        let local = temp.join("disk.img");
+        let server = root.join(remote.trim_start_matches('/'));
+        let (source, target) = match direction {
+            Upload => (&local, &server),
+            Download => (&server, &local),
+        };
+        let mut contents = vec![1; 8 * 1024 * 1024];
+        fs::write(source, &contents)?;
+        let modified = fs::metadata(source)?.modified()?;
+        let plan = session.plan_transfer(direction, &local, &remote, &AtomicBool::new(false))?;
+        let file = &plan.files[0];
+        let first = attempt(&session, direction, file, Some(5 * 1024 * 1024));
+        assert!(first.result.unwrap_err().is::<TransferCancelled>());
+        let partials = resume_partials(target.parent().unwrap())?;
+        assert_eq!(partials.len(), 1);
+        assert!(fs::metadata(&partials[0])?.len() > 2 * DISCARD);
+
+        // The old and new versions agree near the resume point.
+        contents[0] = 2;
+        *contents.last_mut().unwrap() = 3;
+        fs::write(source, &contents)?;
+        fs::File::options()
+            .write(true)
+            .open(source)?
+            .set_modified(modified)?;
+        let retry = attempt(&session, direction, file, None);
+        retry.result?;
+        assert_eq!(retry.first_done, Some(0));
+        assert_eq!(retry.sent, contents.len() as u64);
+        assert!(fs::read(target)? == contents);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
 fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
     use arcnix_core::config::model::TransferDirection::Upload;
     const SIZE: usize = 12 * 1024 * 1024;
