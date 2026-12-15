@@ -940,6 +940,34 @@ class Authentication(paramiko.ServerInterface):
                 except (OSError, AssertionError, ValueError) as error:
                     channel.sendall_stderr((str(error) + "\n").encode())
                     channel.send_exit_status(1)
+            elif text.startswith("# arcnix:transfer:digest\n"):
+                # Emulate only the fixed digest script within the fixture
+                # sandbox: the SHA-256 of each segment of a file's first bytes.
+                try:
+                    parts = shlex.split(text.split("\n", 1)[1])
+                    assert len(parts) == 8 and parts[:3] == ["exec", "/bin/sh", "-c"]
+                    assert parts[4] == "arcnix-digest"
+                    path, length, segment = parts[5], int(parts[6]), int(parts[7])
+                    assert length > 0 and segment > 0 and segment % (1 << 20) == 0
+                    with (self.fixture_root / "transfer-digest-requests.jsonl").open("a", encoding="utf-8") as audit:
+                        audit.write(json.dumps(dict(path=path, length=length, segment=segment)) + "\n")
+                    files = Files(self, root=self.fixture_root)
+                    target = files.path(path)
+                    if "fixture-no-digest" in path:
+                        # A server without sha256sum.
+                        channel.sendall_stderr(b"sh: 1: sha256sum: not found\n")
+                        channel.send_exit_status(4)
+                    elif not target.is_file() or str(files.raw_path(path)) in Files.aliases:
+                        channel.send_exit_status(3)
+                    else:
+                        with target.open("rb") as stream:
+                            for offset in range(0, length, segment):
+                                digest = hashlib.sha256(stream.read(min(segment, length - offset)))
+                                channel.sendall(f"{digest.hexdigest()}  -\n".encode())
+                        channel.send_exit_status(0)
+                except (OSError, AssertionError, ValueError) as error:
+                    channel.sendall_stderr((str(error) + "\n").encode())
+                    channel.send_exit_status(1)
             elif text.startswith("# arcnix:configurations:stage"):
                 identifier=re.search(r'/config-staging/([a-zA-Z0-9-]+)',text).group(1)
                 (self.fixture_root/'home/arcnix/.local/state/arcnix/config-staging'/identifier).mkdir(parents=True)
@@ -1497,6 +1525,11 @@ class DelayedHandle(paramiko.SFTPHandle):
     # partial, or a download of a path containing "fixture-drop-once") that
     # reaches it drops the SSH connection, then the file is removed.
     drop_marker = None
+    # (log, path) for a file whose path contains "fixture-read-audit": its
+    # handle appends the bytes it read, and the lowest offset, when closed.
+    read_audit = None
+    audited = 0
+    audit_start = None
     def drop_at(self, offset):
         marker = self.drop_marker
         if marker is None:
@@ -1539,6 +1572,9 @@ class DelayedHandle(paramiko.SFTPHandle):
             return paramiko.SFTP_FAILURE
         if self.delay: time.sleep(self.delay)
         data = super().read(offset, length)
+        if self.read_audit and isinstance(data, bytes) and data:
+            self.audited += len(data)
+            self.audit_start = offset if self.audit_start is None else min(self.audit_start, offset)
         if self.range_trace and isinstance(data, bytes):
             with self.range_trace.open('a') as trace:
                 trace.write(f'{offset} {len(data)}\n')
@@ -1558,6 +1594,11 @@ class DelayedHandle(paramiko.SFTPHandle):
         return super().write(offset, data)
     def close(self):
         super().close()
+        if self.read_audit and self.audited:
+            log, path = self.read_audit
+            with self.trace_lock, log.open('a', encoding='utf-8') as audit:
+                audit.write(json.dumps(dict(path=path, bytes=self.audited, start=self.audit_start)) + '\n')
+            self.audited = 0
         if self.reading:
             self.trace_read('end')
             self.reading = False
@@ -1706,6 +1747,8 @@ class Files(paramiko.SFTPServerInterface):
             if path.lower().endswith(('.mp4', '.mkv')) and trace.exists():
                 handle.range_trace = trace
                 handle.media_path = path
+            if not flags & os.O_WRONLY and 'fixture-read-audit' in path:
+                handle.read_audit = (self.root / 'read-audit.jsonl', path)
             if not flags & os.O_WRONLY:
                 probe = self.root.parent / 'read-probe'
                 if probe.is_dir() and (probe / (Path(path).name + '.trace')).is_file():

@@ -1470,8 +1470,41 @@ fn pattern(size: usize, seed: usize) -> Vec<u8> {
 
 struct Attempt {
     result: Result<arcnix_core::files::transfer::TransferSummary>,
-    first_done: Option<u64>,
+    /// Where the copy started: the progress before its first sent byte.
+    resumed_at: Option<u64>,
+    /// The progress reported before the first sent byte, such as while a
+    /// kept partial was verified.
+    before_sending: Vec<u64>,
     sent: u64,
+}
+
+/// What an attempt reported so far.
+#[derive(Default)]
+struct Progress {
+    resumed_at: Option<u64>,
+    before_sending: Vec<u64>,
+    sent: u64,
+}
+
+impl Progress {
+    fn report(&mut self, done: u64, total: u64, actual: u64) {
+        assert!(done <= total);
+        if actual > 0 {
+            self.resumed_at.get_or_insert(done - actual);
+        } else if self.resumed_at.is_none() {
+            self.before_sending.push(done);
+        }
+        self.sent = actual;
+    }
+
+    fn finish(self, result: Result<arcnix_core::files::transfer::TransferSummary>) -> Attempt {
+        Attempt {
+            result,
+            resumed_at: self.resumed_at,
+            before_sending: self.before_sending,
+            sent: self.sent,
+        }
+    }
 }
 
 /// Copies one planned file, cancelling once `stop_at` bytes have been sent.
@@ -1482,27 +1515,20 @@ fn attempt(
     stop_at: Option<u64>,
 ) -> Attempt {
     let cancel = AtomicBool::new(false);
-    let mut first_done = None;
-    let mut sent = 0;
+    let mut progress = Progress::default();
     let result = session.copy_planned_file(
         direction,
         file,
         &cancel,
         &mut |done, total, actual| {
-            assert!(done <= total);
-            first_done.get_or_insert(done);
-            sent = actual;
+            progress.report(done, total, actual);
             if stop_at.is_some_and(|limit| actual >= limit) {
                 cancel.store(true, Ordering::Relaxed);
             }
         },
         &mut |_| Ok(arcnix_core::files::transfer::ConflictAction::Overwrite),
     );
-    Attempt {
-        result,
-        first_done,
-        sent,
-    }
+    progress.finish(result)
 }
 
 #[test]
@@ -1512,9 +1538,16 @@ fn resume_rejects_early_edits_with_preserved_size_and_mtime() -> Result<()> {
 
     let root = fixture_root()?;
     let session = connect()?;
-    for direction in [Upload, Download] {
+    // Hashed by the server, and compared over SFTP where the server cannot
+    // hash (the fixture's "fixture-no-digest" folders).
+    for (direction, name) in [
+        (Upload, "edited"),
+        (Download, "edited"),
+        (Upload, "fixture-no-digest-edited"),
+        (Download, "fixture-no-digest-edited"),
+    ] {
         let temp = Temp::new()?;
-        let folder = format!("/edited-{}", new_id());
+        let folder = format!("/{name}-{}", new_id());
         session.mkdir(&folder)?;
         let remote = format!("{folder}/disk.img");
         let local = temp.join("disk.img");
@@ -1544,9 +1577,132 @@ fn resume_rejects_early_edits_with_preserved_size_and_mtime() -> Result<()> {
             .set_modified(modified)?;
         let retry = attempt(&session, direction, file, None);
         retry.result?;
-        assert_eq!(retry.first_done, Some(0));
+        assert_eq!(retry.resumed_at, Some(0), "{name}");
         assert_eq!(retry.sent, contents.len() as u64);
         assert!(fs::read(target)? == contents);
+    }
+    Ok(())
+}
+
+/// The fixture's JSON lines in `log` whose path is under `folder`.
+fn audit(root: &Path, log: &str, folder: &str) -> Result<Vec<serde_json::Value>> {
+    let text = match fs::read_to_string(root.join(log)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        text => text?,
+    };
+    let prefix = format!("{folder}/");
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let value: serde_json::Value = serde_json::from_str(line)?;
+        if value["path"]
+            .as_str()
+            .is_some_and(|path| path.starts_with(&prefix))
+        {
+            lines.push(value);
+        }
+    }
+    Ok(lines)
+}
+
+#[test]
+#[ignore = "requires loopback SSH fixture and ARCNIX_TEST_FIXTURE"]
+fn resumes_hash_the_kept_bytes_where_they_are_stored() -> Result<()> {
+    use arcnix_core::config::model::TransferDirection::{Download, Upload};
+    const SIZE: usize = 12 * 1024 * 1024;
+    let root = fixture_root()?;
+    let session = connect()?;
+    for direction in [Upload, Download] {
+        // The fixture logs SFTP reads under "fixture-read-audit" folders, and
+        // cannot hash files under "fixture-no-digest" ones.
+        for hashed in [true, false] {
+            let name = if hashed { "" } else { "fixture-no-digest-" };
+            let temp = Temp::new()?;
+            let folder = format!("/fixture-read-audit-{name}{}", new_id());
+            session.mkdir(&folder)?;
+            let remote = format!("{folder}/disk.img");
+            let local = temp.join("disk.img");
+            let server = root.join(remote.trim_start_matches('/'));
+            let (source, target) = match direction {
+                Upload => (&local, &server),
+                Download => (&server, &local),
+            };
+            let content = pattern(SIZE, 6);
+            fs::write(source, &content)?;
+            let plan =
+                session.plan_transfer(direction, &local, &remote, &AtomicBool::new(false))?;
+            let file = &plan.files[0];
+            let first = attempt(&session, direction, file, Some(5 * 1024 * 1024));
+            assert!(first.result.unwrap_err().is::<TransferCancelled>());
+            let partials = resume_partials(target.parent().unwrap())?;
+            assert_eq!(partials.len(), 1);
+            let resume_at = fs::metadata(&partials[0])?.len() - DISCARD;
+            let partial = format!(
+                "{folder}/{}",
+                partials[0].file_name().unwrap().to_string_lossy()
+            );
+
+            let reads = audit(&root, "read-audit.jsonl", &folder)?.len();
+            let resumed = attempt(&session, direction, file, None);
+            resumed.result?;
+            assert_eq!(resumed.resumed_at, Some(resume_at));
+            // Verification is not counted as sent.
+            assert_eq!(resumed.sent, SIZE as u64 - resume_at);
+            assert_eq!(fs::read(target)?, content);
+
+            // The server stores the partial of an upload and the source of
+            // a download: it is asked to hash the kept bytes of that file.
+            let hashed_path = match direction {
+                Upload => &partial,
+                Download => &remote,
+            };
+            let requests = audit(&root, "transfer-digest-requests.jsonl", &folder)?;
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert_eq!(requests[0]["path"], hashed_path.as_str());
+            assert_eq!(requests[0]["length"], resume_at);
+            let reads = audit(&root, "read-audit.jsonl", &folder)?.split_off(reads);
+            let starts: Vec<_> = reads
+                .iter()
+                .map(|read| {
+                    (
+                        read["path"].as_str().unwrap(),
+                        read["start"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            let bytes: u64 = reads
+                .iter()
+                .map(|read| read["bytes"].as_u64().unwrap())
+                .sum();
+            match (direction, hashed) {
+                // Only digests cross the network: the kept bytes are not read
+                // back, and progress reaches them in one segment.
+                (Upload, true) => {
+                    assert!(reads.is_empty(), "{reads:?}");
+                    assert_eq!(resumed.before_sending, [resume_at, resume_at]);
+                }
+                (Download, true) => {
+                    assert_eq!(starts, [(remote.as_str(), resume_at)]);
+                    assert_eq!(bytes, SIZE as u64 - resume_at);
+                    assert_eq!(resumed.before_sending, [resume_at, resume_at]);
+                }
+                // Without digests the kept bytes are read back over SFTP, with
+                // progress along the way.
+                (Upload, false) => {
+                    assert_eq!(starts, [(partial.as_str(), 0)]);
+                    assert!(bytes >= resume_at);
+                }
+                (Download, false) => {
+                    assert_eq!(starts, [(remote.as_str(), 0)]);
+                    assert!(bytes >= SIZE as u64);
+                }
+            }
+            if !hashed {
+                let verifying = &resumed.before_sending;
+                assert!(verifying.len() > 2, "{verifying:?}");
+                assert!(verifying.is_sorted());
+                assert_eq!(verifying.last(), Some(&resume_at));
+            }
+        }
     }
     Ok(())
 }
@@ -1581,7 +1737,7 @@ fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
     // only the remainder.
     let second = attempt(&session, Upload, &plan.files[0], None);
     second.result?;
-    assert_eq!(second.first_done, Some(kept - DISCARD));
+    assert_eq!(second.resumed_at, Some(kept - DISCARD));
     assert_eq!(second.sent, SIZE as u64 - (kept - DISCARD));
     assert_eq!(
         fs::read(server_folder.join("disk.img"))?,
@@ -1604,7 +1760,7 @@ fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
     fs::write(&partial, bytes)?;
     let resumed = attempt(&session, Upload, &plan.files[0], None);
     resumed.result?;
-    assert_eq!(resumed.first_done, Some(length - DISCARD));
+    assert_eq!(resumed.resumed_at, Some(length - DISCARD));
     assert_eq!(
         fs::read(server_folder.join("hole.img"))?,
         fs::read(&source)?
@@ -1625,7 +1781,7 @@ fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
     fs::write(&partial, bytes)?;
     let restarted = attempt(&session, Upload, &plan.files[0], None);
     restarted.result?;
-    assert_eq!(restarted.first_done, Some(0));
+    assert_eq!(restarted.resumed_at, Some(0));
     assert_eq!(restarted.sent, SIZE as u64);
     assert_eq!(
         fs::read(server_folder.join("tail.img"))?,
@@ -1647,7 +1803,7 @@ fn large_planned_uploads_resume_from_a_matching_partial_only() -> Result<()> {
     let plan = session.plan_transfer(Upload, &source, &target, &cancel)?;
     let fresh = attempt(&session, Upload, &plan.files[0], None);
     fresh.result?;
-    assert_eq!(fresh.first_done, Some(0));
+    assert_eq!(fresh.resumed_at, Some(0));
     assert!(!old.exists());
     assert_eq!(fs::read(server_folder.join("changed.img"))?, changed);
     assert!(resume_partials(&server_folder)?.is_empty());
@@ -1759,14 +1915,14 @@ fn large_planned_downloads_resume_after_a_dropped_connection() -> Result<()> {
         Some(DISCARD),
     );
     assert!(separate.result.unwrap_err().is::<TransferCancelled>());
-    assert_eq!(separate.first_done, Some(0));
+    assert_eq!(separate.resumed_at, Some(0));
     RemoteSession::discard_disconnected_download(&other, &key, &other_plan.files[0])?;
     assert_eq!(resume_partials(&temp.0)?, partials);
 
     // A new session continues the same partial.
     let resumed = attempt(&connect()?, Download, &plan.files[0], None);
     resumed.result?;
-    assert_eq!(resumed.first_done, Some(kept - DISCARD));
+    assert_eq!(resumed.resumed_at, Some(kept - DISCARD));
     assert_eq!(resumed.sent, SIZE as u64 - (kept - DISCARD));
     assert_eq!(fs::read(&local)?, content);
     assert!(resume_partials(&temp.0)?.is_empty());
@@ -1775,7 +1931,7 @@ fn large_planned_downloads_resume_after_a_dropped_connection() -> Result<()> {
     fs::hard_link(&local, &partials[0])?;
     let interrupted = attempt(&connect()?, Download, &plan.files[0], Some(DISCARD));
     assert!(interrupted.result.unwrap_err().is::<TransferCancelled>());
-    assert_eq!(interrupted.first_done, Some(0));
+    assert_eq!(interrupted.resumed_at, Some(0));
     assert_eq!(fs::read(&local)?, content);
     Ok(())
 }
@@ -2086,24 +2242,15 @@ fn relay_attempt(
     source: &RemoteSession,
     file: &arcnix_core::files::transfer::PlannedFile,
 ) -> Attempt {
-    let mut first_done = None;
-    let mut sent = 0;
+    let mut progress = Progress::default();
     let result = destination.relay_planned_file(
         source,
         file,
         &AtomicBool::new(false),
-        |done, total, actual| {
-            assert!(done <= total);
-            first_done.get_or_insert(done);
-            sent = actual;
-        },
+        |done, total, actual| progress.report(done, total, actual),
         |_| Ok(arcnix_core::files::transfer::ConflictAction::Overwrite),
     );
-    Attempt {
-        result,
-        first_done,
-        sent,
-    }
+    progress.finish(result)
 }
 
 #[test]
@@ -2182,7 +2329,7 @@ fn relays_copy_folders_between_servers_and_resume_after_a_drop() -> Result<()> {
     // New sessions on both servers continue the partial.
     let resumed = relay_attempt(&connect_as("relay-destination")?, &connect()?, large);
     resumed.result?;
-    assert_eq!(resumed.first_done, Some(kept - DISCARD));
+    assert_eq!(resumed.resumed_at, Some(kept - DISCARD));
     assert_eq!(resumed.sent, SIZE as u64 - (kept - DISCARD));
     assert_eq!(fs::read(target_folder.join("nested/disk.img"))?, content);
     assert!(resume_partials(&target_folder.join("nested"))?.is_empty());

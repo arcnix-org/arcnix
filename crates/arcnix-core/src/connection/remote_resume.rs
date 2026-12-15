@@ -4,8 +4,12 @@
 //! connection or is cancelled keeps the partial; other failures (a full disk,
 //! a permission error) remove it, and so does a user's explicit cancel through
 //! `discard_partial`. The next attempt for the same source and destination
-//! drops the partial's last `DISCARD_BYTES` and verifies the entire retained
-//! prefix against the source. Planning a transfer removes
+//! drops the partial's last `DISCARD_BYTES` and checks every byte it keeps
+//! against the source, because size and mtime can survive an edit anywhere in
+//! the file. The server that stores the remote side hashes it in segments
+//! while Arcnix hashes the same segments of the other side, so the kept bytes
+//! do not cross the network again. Other servers, and servers that refuse
+//! commands, have their side read back over SFTP. Planning a transfer removes
 //! partials that older source versions left for the planned destinations.
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
@@ -14,6 +18,13 @@ use super::*;
 
 /// Smaller files restart from zero: resuming them saves little.
 pub(crate) const RESUME_MIN_BYTES: u64 = 8 * 1024 * 1024;
+/// Verification compares SHA-256 digests of segments this long, reporting
+/// progress and honouring Pause after each one.
+const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+// The digest script seeks to each segment in whole MiB.
+const _: () = assert!(SEGMENT_BYTES.is_multiple_of(1024 * 1024));
+/// How long a server may take to hash one segment.
+const DIGEST_IDLE: Duration = Duration::from_secs(120);
 /// Bound memory and check for cancellation between verification reads.
 const VERIFY_CHUNK: usize = 64 * 1024;
 /// Bytes dropped from the end of a partial before resuming. Pipelined SFTP
@@ -135,33 +146,129 @@ fn digest(parts: &[impl AsRef<[u8]>]) -> String {
         .collect()
 }
 
-/// Size and mtime can survive an edit anywhere in the file. Compare every
-/// byte we intend to keep, without counting verification as new payload.
-fn prefix_matches(
-    source: &mut (impl Read + Seek),
-    partial: &mut (impl Read + Seek),
+/// Prints the SHA-256 of each `$3`-byte segment of the first `$2` bytes of the
+/// regular file `$1`, one line per segment as soon as it is computed. Linux
+/// only, like the replacement adapter. A segment the tools cannot read hashes
+/// to a different digest, which only restarts the file: the other side is
+/// always hashed by Arcnix from the bytes it keeps.
+const DIGEST_SCRIPT: &str = r#"[ "$(uname -s)" = Linux ] && [ -f "$1" ] && [ ! -L "$1" ] || exit 3
+offset=0
+while [ "$offset" -lt "$2" ]; do
+  count=$(($2 - offset))
+  [ "$count" -le "$3" ] || count=$3
+  dd if="$1" bs=1048576 skip=$((offset / 1048576)) count=$(((count + 1048575) / 1048576)) 2>/dev/null |
+    head -c "$count" | sha256sum || exit 4
+  offset=$((offset + count))
+done
+"#;
+
+fn digest_command(path: &str, length: u64) -> String {
+    format!(
+        "# arcnix:transfer:digest\nexec /bin/sh -c {} arcnix-digest {} {length} {SEGMENT_BYTES}",
+        crate::automation::remote_tasks::quote(DIGEST_SCRIPT),
+        shell_path(path),
+    )
+}
+
+/// The digest at the start of a `sha256sum` output line.
+fn parse_digest(line: &[u8]) -> Option<[u8; 32]> {
+    let (hex, rest) = line.split_at_checked(64)?;
+    if !rest.first().is_none_or(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let nibble = |digit: u8| char::from(digit).to_digit(16);
+    let mut digest = [0; 32];
+    for (byte, &[high, low]) in digest.iter_mut().zip(hex.as_chunks::<2>().0) {
+        *byte = (nibble(high)? << 4 | nibble(low)?) as u8;
+    }
+    Some(digest)
+}
+
+/// Stops a digest stream at the first segment that differs.
+#[derive(Debug)]
+struct Mismatch;
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The partial file differs from the source")
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+/// Hashes the segments of a reader in order, to compare each with the digest
+/// a server computed for the same segment of the other side.
+struct Segments<'a, R> {
+    reader: &'a mut R,
+    length: u64,
+    segment: u64,
+    verified: u64,
+    buffer: Vec<u8>,
+}
+
+impl<'a, R: Read> Segments<'a, R> {
+    fn new(reader: &'a mut R, length: u64, segment: u64) -> Self {
+        Self {
+            reader,
+            length,
+            segment,
+            verified: 0,
+            buffer: vec![0; VERIFY_CHUNK],
+        }
+    }
+
+    /// Checks the next segment against `digest` and returns the bytes
+    /// verified so far, or fails with `Mismatch`.
+    fn check(&mut self, digest: [u8; 32], cancel: &AtomicBool) -> Result<u64> {
+        let count = (self.length - self.verified).min(self.segment);
+        ensure!(count > 0, "Unexpected digest after the last segment");
+        let mut hash = Sha256::new();
+        let mut remaining = count;
+        while remaining > 0 {
+            check_cancel(cancel)?;
+            let chunk = remaining.min(VERIFY_CHUNK as u64) as usize;
+            self.reader
+                .read_exact(&mut self.buffer[..chunk])
+                .context("Cannot read data to verify the partial file")?;
+            hash.update(&self.buffer[..chunk]);
+            remaining -= chunk as u64;
+        }
+        if <[u8; 32]>::from(hash.finalize()) != digest {
+            return Err(Mismatch.into());
+        }
+        self.verified += count;
+        Ok(self.verified)
+    }
+}
+
+/// Compares the first `length` bytes of two readers, reporting the bytes
+/// that matched so far. Used when no server can hash its side.
+fn compare_bytes(
+    there: &mut (impl Read + Seek),
+    here: &mut (impl Read + Seek),
     length: u64,
     cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64),
 ) -> Result<bool> {
-    source.rewind()?;
-    partial.rewind()?;
+    there.rewind()?;
+    here.rewind()?;
     let mut expected = vec![0; VERIFY_CHUNK];
     let mut actual = vec![0; VERIFY_CHUNK];
-    let mut remaining = length;
-    while remaining > 0 {
+    let mut verified = 0;
+    while verified < length {
         check_cancel(cancel)?;
-        let count = remaining.min(VERIFY_CHUNK as u64) as usize;
-        source
+        let count = (length - verified).min(VERIFY_CHUNK as u64) as usize;
+        there
             .read_exact(&mut expected[..count])
-            .context("Cannot read the source to verify the partial file")?;
+            .context("Cannot read data to verify the partial file")?;
         check_cancel(cancel)?;
-        partial
-            .read_exact(&mut actual[..count])
-            .context("Cannot read the partial file")?;
+        here.read_exact(&mut actual[..count])
+            .context("Cannot read data to verify the partial file")?;
         if expected[..count] != actual[..count] {
             return Ok(false);
         }
-        remaining -= count as u64;
+        verified += count as u64;
+        progress(verified);
     }
     Ok(true)
 }
@@ -270,14 +377,98 @@ fn private_local_file(file: &fs::File) -> io::Result<bool> {
 }
 
 impl RemoteSession {
+    /// Whether the first `length` bytes of `path` on this server, which
+    /// `there` reads, equal those of `here`. Reports the bytes verified so
+    /// far; verification sends nothing. Both readers end at unspecified
+    /// positions.
+    fn prefix_matches(
+        &self,
+        path: &str,
+        there: &mut (impl Read + Seek),
+        here: &mut (impl Read + Seek),
+        length: u64,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<bool> {
+        here.rewind()?;
+        let mut segments = Segments::new(here, length, SEGMENT_BYTES);
+        let streamed = self.stream_digests(path, length, cancel, |digest| {
+            progress(segments.check(digest, cancel)?);
+            Ok(())
+        });
+        match streamed {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) if error.is::<Mismatch>() => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        // This server cannot hash its side: read it back instead.
+        compare_bytes(there, here, length, cancel, progress)
+    }
+
+    /// Streams the SHA-256 digest of each `SEGMENT_BYTES` of the first
+    /// `length` bytes of `path`, as this server computes them. Returns whether
+    /// it delivered all of them: `false` when the server cannot run the
+    /// command or prints something else. An error from `each` ends the stream.
+    fn stream_digests(
+        &self,
+        path: &str,
+        length: u64,
+        cancel: &AtomicBool,
+        mut each: impl FnMut([u8; 32]) -> Result<()>,
+    ) -> Result<bool> {
+        let expected = length.div_ceil(SEGMENT_BYTES);
+        let mut received = 0;
+        let mut line = Vec::new();
+        let mut stopped = false;
+        let result = self.exec_stream_idle(
+            &digest_command(path, length),
+            DIGEST_IDLE,
+            cancel,
+            |stream, bytes| {
+                if !matches!(stream, CommandStream::Stdout) {
+                    return Ok(());
+                }
+                for &byte in bytes {
+                    if byte != b'\n' {
+                        line.push(byte);
+                        ensure!(line.len() <= 256, "Unexpected digest output");
+                        continue;
+                    }
+                    let digest = parse_digest(&line)
+                        .filter(|_| received < expected)
+                        .context("Unexpected digest output")?;
+                    line.clear();
+                    received += 1;
+                    each(digest).inspect_err(|_| stopped = true)?;
+                }
+                Ok(())
+            },
+        );
+        match result {
+            Ok(output) => Ok(output.exit_code == 0 && received == expected && line.is_empty()),
+            Err(error)
+                if stopped
+                    || error.is::<TransferCancelled>()
+                    || crate::connection::transport_error::is_connection_error(&error) =>
+            {
+                Err(error)
+            }
+            // The server refused the command or printed something else.
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Opens the remote partial for an upload: continues a matching partial
-    /// or starts a new one. `input` is positioned at the returned offset.
+    /// or starts a new one. `input` is positioned at the returned offset, and
+    /// `progress` receives the bytes verified before continuing.
     pub(crate) fn open_upload_partial(
         &self,
         remote: &str,
         identity: &Identity,
         input: &mut (impl Read + Seek),
         cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
     ) -> Result<(String, u64, ssh2::File)> {
         let sftp = self.sftp()?;
         let parent = remote_parent(remote)?;
@@ -302,14 +493,16 @@ impl RemoteSession {
                 );
                 let resume_at = length.saturating_sub(DISCARD_BYTES);
                 if resume_at > 0
-                    && prefix_matches(
-                        input,
+                    && self.prefix_matches(
+                        &partial,
                         &mut SessionIo {
                             inner: &mut file,
                             session: &self.session,
                         },
+                        input,
                         resume_at,
                         cancel,
+                        progress,
                     )?
                 {
                     // Best effort: servers may refuse to truncate. The bytes
@@ -349,14 +542,18 @@ impl RemoteSession {
         Ok((partial, 0, file))
     }
 
-    /// Opens the local partial for a download: continues a matching partial
-    /// or starts a new one. `input` is positioned at the returned offset.
+    /// Opens the local partial for a download of `remote`, which `input`
+    /// reads: continues a matching partial or starts a new one. `input` is
+    /// positioned at the returned offset, and `progress` receives the bytes
+    /// verified before continuing.
     pub(crate) fn open_download_partial(
         &self,
+        remote: &str,
         local: &Path,
         identity: &Identity,
         input: &mut ssh2::File,
         cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64),
     ) -> Result<(PathBuf, u64, fs::File)> {
         let parent = local_parent(local);
         let name = identity.name();
@@ -389,7 +586,8 @@ impl RemoteSession {
                 let resume_at = length.saturating_sub(DISCARD_BYTES);
                 if resume_at > 0
                     && private_local_file(&file)?
-                    && prefix_matches(
+                    && self.prefix_matches(
+                        remote,
                         &mut SessionIo {
                             inner: &mut *input,
                             session: &self.session,
@@ -397,6 +595,7 @@ impl RemoteSession {
                         &mut file,
                         resume_at,
                         cancel,
+                        progress,
                     )?
                 {
                     file.set_len(resume_at)
@@ -704,30 +903,173 @@ mod tests {
         }
     }
 
+    /// Compares the first `length` bytes byte by byte, with the progress reports.
+    fn compare(
+        source: &[u8],
+        partial: &[u8],
+        length: usize,
+        cancel: &AtomicBool,
+    ) -> (Result<bool>, Vec<u64>) {
+        let mut reports = Vec::new();
+        let result = compare_bytes(
+            &mut Cursor::new(partial),
+            &mut Cursor::new(source),
+            length as u64,
+            cancel,
+            &mut |verified| reports.push(verified),
+        );
+        (result, reports)
+    }
+
     #[test]
-    fn verifies_the_whole_retained_prefix_including_the_last_short_chunk() -> Result<()> {
+    fn byte_comparison_checks_every_kept_byte_and_reports_progress() -> Result<()> {
         let source = vec![42; 2 * 1024 * 1024 + 17];
         let length = source.len() - 1;
         let cancel = AtomicBool::new(false);
-        let matches = |partial: &[u8]| {
-            prefix_matches(
-                &mut Cursor::new(&source),
-                &mut Cursor::new(partial),
-                length as u64,
-                &cancel,
-            )
-        };
         let mut partial = source.clone();
+        // Only the kept bytes count.
         partial[length] ^= 1;
-        assert!(matches(&partial)?);
+        let (matched, reports) = compare(&source, &partial, length, &cancel);
+        assert!(matched?);
+        // Every chunk is reported, including the last short one.
+        assert_eq!(reports.len(), length.div_ceil(VERIFY_CHUNK));
+        assert_eq!(reports[0], VERIFY_CHUNK as u64);
+        assert_eq!(reports.last(), Some(&(length as u64)));
         for offset in [0, VERIFY_CHUNK, length - 1] {
             partial[offset] ^= 1;
-            assert!(!matches(&partial)?);
+            let (matched, reports) = compare(&source, &partial, length, &cancel);
+            assert!(!matched?);
+            // Progress stops before the chunk that differs.
+            let verified = reports.last().copied().unwrap_or(0);
+            assert_eq!(verified, (offset - offset % VERIFY_CHUNK) as u64);
             partial[offset] ^= 1;
         }
-        assert!(matches(&partial[..length - 1]).is_err());
+        assert!(
+            compare(&source, &partial[..length - 1], length, &cancel)
+                .0
+                .is_err()
+        );
         cancel.store(true, Ordering::Relaxed);
-        assert!(matches(&partial).unwrap_err().is::<TransferCancelled>());
+        let (result, _) = compare(&source, &partial, length, &cancel);
+        assert!(result.unwrap_err().is::<TransferCancelled>());
+        Ok(())
+    }
+
+    #[test]
+    fn segment_digests_are_checked_in_order_up_to_the_first_difference() -> Result<()> {
+        const SEGMENT: usize = 4096;
+        let data: Vec<u8> = (0..3 * SEGMENT + 100).map(|i| (i % 251) as u8).collect();
+        // The kept bytes end inside the last segment.
+        let length = data.len() - 50;
+        let digest =
+            |range: std::ops::Range<usize>| -> [u8; 32] { Sha256::digest(&data[range]).into() };
+        let digests = [
+            digest(0..SEGMENT),
+            digest(SEGMENT..2 * SEGMENT),
+            digest(2 * SEGMENT..3 * SEGMENT),
+            digest(3 * SEGMENT..length),
+        ];
+        let cancel = AtomicBool::new(false);
+        let check = |reader: &mut Cursor<&[u8]>, digests: &[[u8; 32]]| -> Result<Vec<u64>> {
+            let mut segments = Segments::new(reader, length as u64, SEGMENT as u64);
+            digests
+                .iter()
+                .map(|digest| segments.check(*digest, &cancel))
+                .collect()
+        };
+        let reports = check(&mut Cursor::new(data.as_slice()), &digests)?;
+        let ends = [SEGMENT, 2 * SEGMENT, 3 * SEGMENT, length].map(|end| end as u64);
+        assert_eq!(reports, ends);
+        // A server that sends more digests than segments is refused.
+        let mut extra = digests.to_vec();
+        extra.push(digests[0]);
+        assert!(
+            !check(&mut Cursor::new(data.as_slice()), &extra)
+                .unwrap_err()
+                .is::<Mismatch>()
+        );
+
+        // A segment that differs stops the comparison.
+        let error =
+            check(&mut Cursor::new(data.as_slice()), &[digests[0], digests[2]]).unwrap_err();
+        assert!(error.is::<Mismatch>());
+        // Missing bytes are an error, never a match.
+        let error = check(&mut Cursor::new(&data[..100]), &digests).unwrap_err();
+        assert!(!error.is::<Mismatch>());
+        cancel.store(true, Ordering::Relaxed);
+        let error = check(&mut Cursor::new(data.as_slice()), &digests).unwrap_err();
+        assert!(error.is::<TransferCancelled>());
+        Ok(())
+    }
+
+    #[test]
+    fn digest_lines_are_parsed_strictly() {
+        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let empty: [u8; 32] = Sha256::digest(b"").into();
+        for line in [format!("{hex}  -"), hex.into(), hex.to_uppercase()] {
+            assert_eq!(parse_digest(line.as_bytes()), Some(empty), "{line}");
+        }
+        for line in [
+            &hex[..63],
+            &format!("{hex}0"),
+            &format!("+{}", &hex[1..]),
+            "",
+            "Arcnix isolated SSH fixture",
+        ] {
+            assert_eq!(parse_digest(line.as_bytes()), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn digest_commands_pass_the_quoted_path_to_a_fixed_script() {
+        let command = digest_command("/srv/it's here/disk.img", 5);
+        let (header, invocation) = command.split_once('\n').unwrap();
+        assert_eq!(header, "# arcnix:transfer:digest");
+        let script = crate::automation::remote_tasks::quote(DIGEST_SCRIPT);
+        assert_eq!(
+            invocation,
+            format!(
+                "exec /bin/sh -c {script} arcnix-digest '/srv/it'\\''s here/disk.img' 5 {SEGMENT_BYTES}"
+            )
+        );
+    }
+
+    /// Runs the digest script with this system's shell and tools.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_digest_script_hashes_each_segment_of_the_kept_bytes() -> Result<()> {
+        const MIB: usize = 1024 * 1024;
+        let directory = std::env::temp_dir().join(format!("arcnix-digest-{}", new_id()));
+        fs::create_dir(&directory)?;
+        let file = directory.join("disk.img");
+        let data: Vec<u8> = (0..3 * MIB + 100).map(|i| (i * 31 % 251) as u8).collect();
+        fs::write(&file, &data)?;
+        let run = |path: &Path, length: usize| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", DIGEST_SCRIPT, "arcnix-digest"])
+                .arg(path)
+                .args([length.to_string(), MIB.to_string()])
+                .output()
+        };
+        // The kept bytes end inside a MiB.
+        let length = 2 * MIB + 17;
+        let output = run(&file, length)?;
+        assert!(output.status.success(), "{output:?}");
+        let digests: Vec<_> = output
+            .stdout
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(parse_digest)
+            .collect();
+        let expected: Vec<_> = [0..MIB, MIB..2 * MIB, 2 * MIB..length]
+            .into_iter()
+            .map(|range| Some(Sha256::digest(&data[range]).into()))
+            .collect();
+        assert_eq!(digests, expected);
+
+        std::os::unix::fs::symlink(&file, directory.join("link"))?;
+        assert_eq!(run(&directory.join("link"), length)?.status.code(), Some(3));
+        fs::remove_dir_all(&directory)?;
         Ok(())
     }
 }
