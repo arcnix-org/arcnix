@@ -3,7 +3,7 @@ use std::fs;
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
-use arcnix_core::config::model::{AuthMethod, ServerProfile};
+use arcnix_core::config::model::{AuthMethod, ServerProfile, new_id};
 use arcnix_core::connection::remote::PendingConnection;
 
 #[test]
@@ -14,10 +14,16 @@ fn password_accounts_negotiate_authentication_and_reject_unsupported_challenges(
     )?)?;
     let address: SocketAddr = fixture["address"].as_str().context("address")?.parse()?;
     anyhow::ensure!(address.ip().is_loopback(), "fixture must use loopback");
+    // Other tests, including overlapping ones, sign in to the same fixture
+    // and append to the same audit log. The fixture accepts
+    // "<account>+<run>" for an account, so this run's records carry a
+    // tag no other run uses.
+    let run = new_id();
+    let tagged = |username: &str| format!("{username}+{run}");
     let profile = |username: &str| ServerProfile {
         host: address.ip().to_string(),
         port: address.port(),
-        username: username.into(),
+        username: tagged(username),
         auth: AuthMethod::Password,
         ..Default::default()
     };
@@ -65,7 +71,7 @@ fn password_accounts_negotiate_authentication_and_reject_unsupported_challenges(
     let methods = |username: &str| {
         records
             .iter()
-            .filter(|record| record["username"] == username)
+            .filter(|record| record["username"] == tagged(username))
             .map(|record| record["method"].as_str().unwrap())
             .collect::<Vec<_>>()
     };
