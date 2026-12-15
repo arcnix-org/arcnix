@@ -12,8 +12,11 @@ use anyhow::{Result, ensure};
 use crate::connection::host::HostOs;
 use crate::connection::remote::{CommandStream, RemoteSession};
 
-/// Bytes read from the end of each history file.
+/// Size of the history window at the end of each file.
 pub const TAIL_BYTES: usize = 256 * 1024;
+// Include enough context for a continuation marker and CRLF just before
+// the window, so a complete command at the boundary survives.
+const READ_BYTES: usize = TAIL_BYTES + 3;
 /// Commands returned, newest first.
 pub const LIMIT: usize = 1000;
 const COMMAND_LIMIT: usize = 8192;
@@ -32,10 +35,10 @@ pub enum Format {
 }
 
 /// Commands in `text`, oldest first. A tail cut mid-file may start with part
-/// of a command; that first line is dropped unless the text is the whole file.
+/// of a command. Drop the incomplete entry, including any continued lines.
 pub fn parse(text: &str, format: Format, whole: bool) -> Vec<String> {
     let mut lines: Vec<&str> = text.split('\n').collect();
-    if !whole && !lines.is_empty() {
+    if !whole && matches!(format, Format::Bash | Format::Fish) {
         lines.remove(0);
     }
     let mut commands = Vec::new();
@@ -79,8 +82,15 @@ pub fn parse(text: &str, format: Format, whole: bool) -> Vec<String> {
         Format::Zsh | Format::PowerShell => {
             let continuation = if format == Format::Zsh { '\\' } else { '`' };
             let mut current: Option<String> = None;
-            for line in lines {
+            let mut skipping = !whole;
+            for (index, line) in lines.into_iter().enumerate() {
                 let line = line.trim_end_matches('\r');
+                if skipping {
+                    // At a leading line break the continuation marker itself
+                    // may be just outside the tail. Treat that case as cut too.
+                    skipping = line.ends_with(continuation) || (index == 0 && line.is_empty());
+                    continue;
+                }
                 let line = match (format, &current) {
                     (Format::Zsh, None) => zsh_command(line),
                     _ => line,
@@ -194,7 +204,7 @@ pub fn read_remote(remote: &RemoteSession, cancel: &AtomicBool) -> Result<Vec<St
     // can't fake one.
     let marker = marker(&crate::config::model::new_id());
     let mut stdout = Vec::new();
-    let limit = FILES.len() * (TAIL_BYTES + 4096);
+    let limit = FILES.len() * (READ_BYTES + 4096);
     let output = remote.exec_stream_checked(
         "exec /bin/sh -s",
         Some(script(&marker).as_bytes()),
@@ -232,9 +242,9 @@ fn script(marker: &str) -> String {
          ls -tL -- {files} 2>/dev/null | while IFS= read -r f; do\n\
          [ -f \"$f\" ] && [ -r \"$f\" ] || continue\n\
          size=$(wc -c < \"$f\" 2>/dev/null | tr -d ' ')\n\
-         whole=1; [ \"${{size:-0}}\" -gt {TAIL_BYTES} ] && whole=0\n\
+         whole=1; [ \"${{size:-0}}\" -gt {READ_BYTES} ] && whole=0\n\
          printf '\\n{marker}%s %s\\n' \"$whole\" \"$f\"\n\
-         tail -c {TAIL_BYTES} \"$f\"\n\
+         tail -c {READ_BYTES} \"$f\"\n\
          done\n\
          exit 0\n"
     )
@@ -341,12 +351,12 @@ fn read_local_files(home: &std::path::Path, data: Option<&std::path::Path>) -> R
     let mut sources = Vec::new();
     for (_, mut file, format) in opened {
         let size = file.metadata()?.len();
-        let whole = size <= TAIL_BYTES as u64;
+        let whole = size <= READ_BYTES as u64;
         if !whole {
-            file.seek(SeekFrom::End(-(TAIL_BYTES as i64)))?;
+            file.seek(SeekFrom::End(-(READ_BYTES as i64)))?;
         }
-        let mut bytes = Vec::with_capacity(TAIL_BYTES);
-        file.take(TAIL_BYTES as u64).read_to_end(&mut bytes)?;
+        let mut bytes = Vec::with_capacity(READ_BYTES);
+        file.take(READ_BYTES as u64).read_to_end(&mut bytes)?;
         sources.push(parse(&decode(&bytes, format), format, whole));
     }
     Ok(recent(sources))
@@ -414,6 +424,17 @@ mod tests {
     }
 
     #[test]
+    fn partial_history_drops_all_continuations_of_the_cut_command() {
+        let zsh = ": 1700000000:0;false &&\\\necho one &&\\\necho two\n: 1700000001:0;next";
+        for start in 1..zsh.find("echo two").unwrap() + 1 {
+            assert_eq!(parse(&zsh[start..], Format::Zsh, false), ["next"]);
+        }
+        let powershell = "partial |`\r\n  Sort-Object CPU`\r\n  -Descending\r\ndir";
+        assert_eq!(parse(powershell, Format::PowerShell, false), ["dir"]);
+        assert_eq!(parse("cut\nnext", Format::Zsh, false), ["next"]);
+    }
+
+    #[test]
     fn fish_reads_cmd_entries_and_unescapes_them() {
         let text =
             "- cmd: ls\n  when: 1700000000\n- cmd: echo a\\nb \\\\ c\n  paths:\n    - /tmp\n";
@@ -443,7 +464,7 @@ mod tests {
     fn remote_output_splits_by_file_and_format() {
         let marker = marker("n1");
         let output = format!(
-            "\n{marker}1 /home/u/.bash_history\nls\nARCNIX_SHELL_HISTORY_x 1 /fake\n\n{marker}0 /home/u/.zsh_history\ncut\n: 1:0;make\n"
+            "\n{marker}1 /home/u/.bash_history\nls\nARCNIX_SHELL_HISTORY_x 1 /fake\n\n{marker}0 /home/u/.zsh_history\ncut\\\necho fragment\n: 1:0;make\n"
         );
         let sources = split_remote(output.as_bytes(), &marker);
         assert_eq!(
@@ -509,6 +530,31 @@ mod tests {
         })();
         std::fs::remove_dir_all(&home)?;
         result
+    }
+
+    #[test]
+    fn local_zsh_tail_never_offers_the_body_of_a_cut_command() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let text = format!(
+            ": 1:0;{}false &&\\\necho fragment\n: 2:0;next\n",
+            " ".repeat(TAIL_BYTES)
+        );
+        std::fs::write(home.path().join(".zsh_history"), text)?;
+        assert_eq!(read_local_files(home.path(), None)?, ["next"]);
+        Ok(())
+    }
+
+    #[test]
+    fn local_zsh_tail_distinguishes_a_boundary_from_a_continuation() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let entry = "echo first\n";
+        let tail = format!("{entry}{}", " ".repeat(TAIL_BYTES - entry.len()));
+        let path = home.path().join(".zsh_history");
+        std::fs::write(&path, format!("previous\n{tail}"))?;
+        assert_eq!(read_local_files(home.path(), None)?, ["echo first"]);
+        std::fs::write(&path, format!("false &&\\\r\n{tail}"))?;
+        assert!(read_local_files(home.path(), None)?.is_empty());
+        Ok(())
     }
 
     #[test]
