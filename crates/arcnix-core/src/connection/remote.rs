@@ -2420,7 +2420,13 @@ impl RemoteSession {
             resume::Identity::planned(&self.resume_scope, TransferDirection::Upload, file)
         });
         let (partial, offset, mut output) = match &identity {
-            Some(identity) => self.open_upload_partial(remote, identity, &mut input)?,
+            // Verifying a kept partial counts toward progress, not toward
+            // the bytes sent.
+            Some(identity) => {
+                self.open_upload_partial(remote, identity, &mut input, cancel, &mut |verified| {
+                    progress(verified, size, 0)
+                })?
+            }
             None => {
                 let partial = remote_partial(remote)?;
                 let output = self
@@ -2571,7 +2577,16 @@ impl RemoteSession {
             resume::Identity::planned(&self.resume_scope, TransferDirection::Download, file)
         });
         let (partial, offset, mut output) = match &identity {
-            Some(identity) => self.open_download_partial(local, identity, &mut input)?,
+            // Verifying a kept partial counts toward progress, not toward
+            // the bytes sent.
+            Some(identity) => self.open_download_partial(
+                remote,
+                local,
+                identity,
+                &mut input,
+                cancel,
+                &mut |verified| progress(verified, size, 0),
+            )?,
             None => {
                 let partial =
                     resume::local_parent(local).join(format!(".arcnix-{}.part", new_id()));
