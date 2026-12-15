@@ -429,7 +429,11 @@
         trigger.setAttribute('aria-expanded', String(open));
         if (open) {
             placeFileSubmenu(branch);
-            if (focus) branch.querySelector('.file-open-submenu button:not(:disabled)')?.focus();
+            if (focus) {
+                // The pointer may have just left the trigger before ArrowRight.
+                clearTimeout(submenuClose);
+                branch.querySelector('.file-open-submenu button:not(:disabled)')?.focus();
+            }
         } else if (focus) trigger.focus();
     }
     document.addEventListener('pointerover', event => {
@@ -461,7 +465,7 @@
     ];
     document.addEventListener('keydown',event=>{
         if(!(event.target instanceof Element)||event.isComposing)return;
-        const menu=event.target.closest('.file-context-menu,.file-actions-menu');
+        const menu=event.target.closest('.file-context-menu,.file-actions-menu,.desktop-context-menu');
         if(menu){
             if (event.target.matches('input[type=range]') && !['Escape','Tab'].includes(event.key)) return;
             const branch = event.target.closest('.file-open-branch');
@@ -488,6 +492,8 @@
                 if (branch && !submenu && buttons[next] !== event.target) setFileSubmenu(branch, false);
                 buttons[next]?.focus();event.preventDefault();event.stopImmediatePropagation();
             } else if(event.key==='Escape'||event.key==='Tab'){
+                // Desktop menus handle their own dismissal in desktop-customization.js.
+                if (menu.matches('.desktop-context-menu')) return;
                 dismissMenu(true);event.preventDefault();event.stopImmediatePropagation();
             }
             return;

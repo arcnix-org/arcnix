@@ -287,19 +287,8 @@
             openContextMenu(canvas, event.target, anchor.left, anchor.bottom);
             return;
         }
-        const palette = event.target.closest?.('.file-color-menu');
-        const horizontal = palette && ['ArrowLeft', 'ArrowRight'].includes(event.key);
-        if (event.key === 'Escape') {
-            send(menu.closest('.desktop-canvas'), {kind: 'dismiss'});
-        } else if (menu.contains(event.target) && (horizontal || ['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))) {
-            const buttons = [...(horizontal ? palette : menu).querySelectorAll('button:not(:disabled)')];
-            if (!buttons.length) return;
-            const index = buttons.indexOf(document.activeElement);
-            const back = event.key === 'ArrowUp' || event.key === 'ArrowLeft';
-            const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
-                : (index + (back ? -1 : 1) + buttons.length) % buttons.length;
-            buttons[next].focus();
-        } else return;
+        if (event.key !== 'Escape') return;
+        send(menu.closest('.desktop-canvas'), {kind: 'dismiss'});
         event.preventDefault();
         event.stopImmediatePropagation();
     }, true);
