@@ -166,7 +166,7 @@ fn rail(ui: Ui) -> impl Widget {
                     &ui,
                     Page::Backups,
                     "Backups",
-                    Icon::Download,
+                    Icon::Archive,
                     "rail-backups",
                 ),
             )),
