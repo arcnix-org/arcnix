@@ -133,6 +133,7 @@ fn cpu_counters() -> Option<CpuCounters> {
     Some(CpuCounters {
         total_ticks: ticks.into_iter().map(u64::from).sum(),
         idle_ticks: u64::from(ticks[libc::CPU_STATE_IDLE as usize]),
+        processors: Default::default(),
         logical_cpus: std::thread::available_parallelism().map_or(1, usize::from),
     })
 }

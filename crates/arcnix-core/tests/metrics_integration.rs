@@ -659,3 +659,32 @@ fn samples_darwin_over_native_openssh() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn processor_rates_follow_ids_and_leave_gaps() {
+    let read = |rows, uptime| metrics::parse_snapshot(&response(rows, "", uptime, "", "")).unwrap();
+    let first = read("cpu 10 0 0 10\ncpu7 5 0 0 5\ncpu2 5 0 0 5", "10 0");
+    let next = read("cpu 20 0 0 20\ncpu2 7 0 0 13\ncpu7 13 0 0 7", "11 0");
+    assert_eq!(metrics::usage(&first, None).processors[&7], None);
+    let u = metrics::usage(&next, Some(&first));
+    assert_eq!(u.cpu_percent, Some(50.));
+    assert_eq!(u.processors[&2], Some(20.));
+    assert_eq!(u.processors[&7], Some(80.));
+    let reset = read("cpu 30 0 0 30\ncpu2 1 0 0 1\ncpu7 23 0 0 7", "12 0");
+    let u = metrics::usage(&reset, Some(&next));
+    assert_eq!(u.processors[&2], None);
+    assert_eq!(u.processors[&7], Some(100.));
+    assert_eq!(metrics::usage(&next, Some(&reset)).processors[&7], None);
+}
+
+#[cfg(windows)]
+#[test]
+fn local_windows_processor_counters_advance() {
+    let read = arcnix_core::connection::local_desktop::windows_host::sample;
+    let first = read().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let second = read().unwrap();
+    let u = metrics::usage(&second, Some(&first));
+    assert!(!u.processors.is_empty());
+    assert!(u.processors.values().any(Option::is_some));
+}

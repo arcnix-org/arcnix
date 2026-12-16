@@ -313,6 +313,46 @@ pub fn clock() -> Result<crate::desktop::server_apps::ClockSample> {
         zone: None,
     })
 }
+fn processor_ticks() -> std::collections::BTreeMap<u32, metrics::CpuTicks> {
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessorPerformanceInformation,
+    };
+    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+    use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION as Row;
+
+    let count = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+    let mut rows = vec![Row::default(); count as usize];
+    let bytes = std::mem::size_of_val(rows.as_slice()) as u32;
+    let mut written = 0;
+    // The buffer holds one aligned record per processor. Discard partial reads
+    // (e.g. topology changed) and keep the independent GetSystemTimes result.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemProcessorPerformanceInformation,
+            rows.as_mut_ptr().cast(),
+            bytes,
+            &mut written,
+        )
+    };
+    if status < 0 || written != bytes {
+        return Default::default();
+    }
+    rows.into_iter()
+        .enumerate()
+        .filter_map(|(id, row)| {
+            let total_ticks = u64::try_from(row.KernelTime.checked_add(row.UserTime)?).ok()?;
+            let idle_ticks = u64::try_from(row.IdleTime).ok()?;
+            Some((
+                id as u32,
+                metrics::CpuTicks {
+                    total_ticks,
+                    idle_ticks,
+                },
+            ))
+        })
+        .collect()
+}
+
 pub fn sample() -> Result<metrics::ResourceSnapshot> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::SystemInformation::{
@@ -330,10 +370,16 @@ pub fn sample() -> Result<metrics::ResourceSnapshot> {
     );
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0 {
+        let processors = processor_ticks();
         sample.cpu = Some(metrics::CpuCounters {
             total_ticks: ticks(kernel) + ticks(user),
             idle_ticks: ticks(idle),
-            logical_cpus: std::thread::available_parallelism().map_or(1, usize::from),
+            logical_cpus: if processors.is_empty() {
+                std::thread::available_parallelism().map_or(1, usize::from)
+            } else {
+                processors.len()
+            },
+            processors,
         });
     }
     let mut m = MEMORYSTATUSEX {

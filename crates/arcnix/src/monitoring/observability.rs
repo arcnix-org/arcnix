@@ -12,9 +12,11 @@ use crate::*;
 pub(crate) struct MetricState {
     pub section: monitor_ui::Section,
     pub gpu_id: String,
+    pub logical_view: bool,
     pub remote_platform: Option<arcnix_core::connection::host::HostOs>,
     pub pending: Option<u64>,
     previous: Option<ResourceSnapshot>,
+    entry_refresh: bool,
     pub usage: Option<ResourceUsage>,
     pub error: String,
     pub(super) completed: Option<Instant>,
@@ -24,6 +26,23 @@ pub(crate) struct MetricState {
     pub paused: bool,
     pub window: u16,
 }
+impl MetricState {
+    fn refresh_due(&self, interval: u64) -> bool {
+        if self.pending.is_some() || self.paused {
+            return false;
+        }
+        if self.entry_refresh {
+            // A tick can coincide with the baseline reply. Give the host's
+            // uptime and processor counters time to advance before reading again.
+            return self.previous.is_none()
+                || self
+                    .completed
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(200));
+        }
+        due(self.completed, interval)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct LogsState {
     pub pending: Option<u64>,
@@ -119,6 +138,8 @@ impl Ui {
             return;
         };
         if section.samples_metrics() && !self.state.with(|s| s.metrics.paused) {
+            // Keep the entry request due even if a system task blocks submission.
+            self.state.revise(|s| s.metrics.entry_refresh = true);
             self.metrics_refresh();
         }
         self.monitor_detail_enter();
@@ -144,11 +165,9 @@ impl Ui {
         match section {
             section
                 if section.samples_metrics()
-                    && self.state.with(|s| {
-                        s.metrics.pending.is_none()
-                            && !s.metrics.paused
-                            && due(s.metrics.completed, server_apps_ui::resource_interval(s))
-                    }) =>
+                    && self
+                        .state
+                        .with(|s| s.metrics.refresh_due(server_apps_ui::resource_interval(s))) =>
             {
                 self.metrics_refresh()
             }
@@ -176,6 +195,16 @@ pub(crate) fn metrics_event(
         let interval = server_apps_ui::resource_interval(s);
         let m = &mut s.metrics;
         m.pending = None;
+        // The first counter read on entry only establishes a baseline. Let the
+        // next polling tick finish this interval, then resume the configured
+        // cadence. Check before clearing stale counters so slow reads cannot loop.
+        m.entry_refresh = m.entry_refresh
+            && sampling
+            && !m.paused
+            && m.previous.is_none()
+            && result.as_ref().is_ok_and(|reading| {
+                reading.snapshot.cpu.is_some() || !reading.snapshot.networks.is_empty()
+            });
         if m.completed
             .is_some_and(|at| at.elapsed() > Duration::from_secs(interval.saturating_mul(2)))
         {
@@ -223,6 +252,7 @@ pub(crate) fn metrics_leave(s: &mut State) {
 }
 
 pub(crate) fn interrupt_metrics(metrics: &mut MetricState) {
+    metrics.entry_refresh = false;
     metrics.history.interrupt();
     metrics.previous = None;
 }
@@ -684,6 +714,25 @@ mod tests {
     use arcnix_core::observability::system_logs::LogEntry;
 
     use super::*;
+
+    #[test]
+    fn entry_refresh_respects_pending_pause_and_interruption() {
+        let mut metrics = MetricState {
+            entry_refresh: true,
+            completed: Some(Instant::now() - Duration::from_secs(1)),
+            previous: Some(ResourceSnapshot::default()),
+            ..Default::default()
+        };
+        assert!(metrics.refresh_due(30));
+        metrics.pending = Some(1);
+        assert!(!metrics.refresh_due(30));
+        metrics.pending = None;
+        metrics.paused = true;
+        assert!(!metrics.refresh_due(30));
+        metrics.paused = false;
+        interrupt_metrics(&mut metrics);
+        assert!(!metrics.refresh_due(30));
+    }
 
     #[test]
     fn rejected_auto_refresh_waits_for_the_next_interval() {

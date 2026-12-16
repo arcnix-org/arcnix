@@ -29,12 +29,30 @@ fn payload(s: &State, section: monitor_ui::Section) -> String {
     let span = end.clamp(1., f64::from(range));
     let domain = [end - span, end];
     let mut plots = serde_json::Map::new();
+    let mut samples = serde_json::to_value(&points).unwrap_or_default();
+    let mut processors = Vec::new();
+    if section == monitor_ui::Section::Cpu
+        && m.logical_view
+        && let Some(usage) = &m.usage
+    {
+        for &id in usage.processors.keys() {
+            let key = format!("cpu{id}");
+            plots.insert(
+                key.clone(),
+                serde_json::json!(plot::processor_layout(&points, domain, id, &key).ok()),
+            );
+            for (row, p) in samples.as_array_mut().into_iter().flatten().zip(&points) {
+                row[&key] = serde_json::json!(p.processors.get(&id));
+            }
+            processors.push(id);
+        }
+    }
     for (kind, name) in [
         (monitor_ui::Section::Cpu, "cpu"),
         (monitor_ui::Section::Memory, "memory"),
         (monitor_ui::Section::Network, "network"),
     ] {
-        if section == monitor_ui::Section::Overview || section == kind {
+        if section == monitor_ui::Section::Overview || (section == kind && processors.is_empty()) {
             plots.insert(
                 name.into(),
                 serde_json::json!(plot::layout(kind, &points, domain).ok()),
@@ -42,7 +60,6 @@ fn payload(s: &State, section: monitor_ui::Section) -> String {
         }
     }
     let gpu = monitor_ui::selected_gpu(s).filter(|_| section == monitor_ui::Section::Gpu);
-    let mut samples = serde_json::to_value(&points).unwrap_or_default();
     let mut gpu_labels = serde_json::Map::new();
     if let Some(g) = gpu {
         for (key, title) in GPU_CHARTS {
@@ -70,6 +87,7 @@ fn payload(s: &State, section: monitor_ui::Section) -> String {
         }
     }
     serde_json::json!({
+        "processors":processors,
         "gpuLabels":gpu_labels,"adapter":gpu.map(|g|&g.id),
         "range":range,"points":samples,"domain":domain,"plots":plots,
         "labels":{
@@ -83,6 +101,40 @@ fn payload(s: &State, section: monitor_ui::Section) -> String {
         "locale":if desktop_system_settings::language(s)==arcnix_core::config::model::Language::SimplifiedChinese{"zh-CN"}else{"en-US"},
     }).to_string()
 }
+fn cpu_modes(state: Cage<State>) -> impl Widget {
+    let choice = |logical, label| {
+        btn(label, move || {
+            state.revise(|s| s.metrics.logical_view = logical)
+        })
+        .pressed(state.map(move |s| s.metrics.logical_view == logical))
+        .class(state.map(move |s| {
+            if s.metrics.logical_view == logical {
+                "choice active"
+            } else {
+                "choice"
+            }
+            .to_owned()
+        }))
+    };
+    row()
+        .class(state.map(move |s| {
+            if s.metrics
+                .usage
+                .as_ref()
+                .is_some_and(|u| !u.processors.is_empty())
+            {
+                "script-actions cpu-modes"
+            } else {
+                "hidden"
+            }
+            .to_owned()
+        }))
+        .fill((
+            choice(false, "Overall utilization"),
+            choice(true, "By logical processor"),
+        ))
+}
+
 pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {
     let state = ui.state;
     let resume = ui.clone();
@@ -95,6 +147,7 @@ pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {
             s.metrics.gpu_id.clone(),
             s.metrics.origin,
             s.metrics.window,
+            s.metrics.logical_view,
             s.config.settings.display,
             desktop_system_settings::language(s),
         );
@@ -123,6 +176,7 @@ pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {
                 if !paused{resume.metrics_refresh();}
             }),
         )),
+        when(section == monitor_ui::Section::Cpu, move || cpu_modes(state)),
         text().class("resource-trend-data hidden").content(chart_data),
         view().class(match section {
             monitor_ui::Section::Gpu => "resource-trend-plots plot-gpu",

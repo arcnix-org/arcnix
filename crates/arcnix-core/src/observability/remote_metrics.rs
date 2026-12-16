@@ -63,6 +63,8 @@ struct WindowsCpu {
     total_ticks: u64,
     idle_ticks: u64,
     logical_cpus: usize,
+    #[serde(default)]
+    processors: std::collections::BTreeMap<u32, metrics::CpuTicks>,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +115,7 @@ fn windows_sample(output: &str) -> Result<ResourceSnapshot> {
             total_ticks: cpu.total_ticks,
             idle_ticks: cpu.idle_ticks,
             logical_cpus: cpu.logical_cpus,
+            processors: cpu.processors,
         });
     ensure!(
         cpu.is_some() || memory.is_some(),
@@ -161,12 +164,17 @@ fn windows_sample(output: &str) -> Result<ResourceSnapshot> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn windows_metrics_fit_the_ssh_command_line() {
+        assert!(super::powershell_command(super::WINDOWS_COMMAND).len() < 8191);
+    }
+
+    #[test]
     fn windows_raw_cpu_and_network_rates_use_common_calculation() {
         let read = |cpu, idle, seconds, bytes| {
             super::windows_sample(&format!(
                 "ARCNIX_WINDOWS_METRICS_V1\r\n{}",
                 serde_json::json!({
-                    "cpu": {"total_ticks":cpu,"idle_ticks":idle,"logical_cpus":16},
+                    "cpu": {"total_ticks":cpu,"idle_ticks":idle,"logical_cpus":1,"processors":{"0":{"total_ticks":cpu,"idle_ticks":idle}}},
                     "uptime_seconds":seconds,
                     "memory":{"total_bytes":4096,"available_bytes":1024},
                     "networks":[{"name":"Ethernet","received_bytes":bytes,"transmitted_bytes":0}],
@@ -180,6 +188,7 @@ mod tests {
         let current = read(1500, 850, 44, 3072);
         let usage = super::metrics::usage(&current, Some(&previous));
         assert_eq!(usage.cpu_percent, Some(50.));
+        assert_eq!(usage.processors[&0], Some(50.));
         assert_eq!(usage.receive_bytes_per_second, Some(1024.));
         assert_eq!(current.disks[0].mount, "/C:");
         assert_eq!(current.memory.unwrap().used_bytes, 3072);

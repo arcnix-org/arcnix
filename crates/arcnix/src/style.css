@@ -3716,6 +3716,24 @@ button,
 .gpu-detail { display:flex; flex-direction:column; gap:3px; }
 .gpu-adapters .choice[aria-pressed="true"] { background:var(--accent-bg); border-color:var(--accent)!important; }
 .monitor-content.monitor-gpu { container: monitor-gpu / inline-size; }
+.monitor-content:has(.cpu-modes) .metric-card { padding:9px 12px; gap:3px; }
+.resource-trends:has(.cpu-modes) { container:cpu-trends / inline-size; }
+.resource-trend-plots.processor-grid { position:relative; padding-top:22px; grid-template-columns:repeat(auto-fit,minmax(min(100%,110px),1fr)); gap:6px; }
+.processor-grid::before { content:attr(data-scale); position:absolute; top:0; color:var(--muted); font-size:var(--font-small); }
+.processor-grid .resource-trend-chart { display:grid; grid-template-columns:1fr auto; align-items:center; gap:4px; padding:5px 6px; border-radius:4px; }
+.processor-grid .resource-trend-title, .processor-grid .resource-trend-legend { font-size:var(--font-small); margin:0; min-height:0; font-variant-numeric:tabular-nums; }
+.processor-grid .resource-trend-legend { color:var(--muted); }
+.processor-grid .resource-trend-chart svg { grid-column:1/-1; height:68px; }
+@container cpu-trends (min-width:460px) {
+    .resource-trend-plots.processor-grid { padding-top:0; }
+    .processor-grid::before { top:-30px; right:0; transform:translateY(-50%); }
+}
+.processor-grid:has(> :nth-child(19)) .resource-trend-chart { padding-block:3px; gap:2px; }
+.processor-grid:has(> :nth-child(19)) .resource-trend-chart svg { height:48px; }
+.processor-grid .resource-trend-line { stroke-width:1.25; }
+.processor-grid .resource-trend-area { fill-opacity:.2; }
+.processor-grid .resource-trend-grid { stroke-dasharray:none; opacity:.6; }
+.processor-grid .resource-trend-tooltip { font-size:var(--font-small); padding:3px 5px; line-height:1.3; }
 .resource-trend-plots.plot-gpu { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
 .plot-gpu .resource-trend-chart { display:grid; grid-template-columns:1fr auto; align-items:center; padding:7px 10px; }
 .plot-gpu .resource-trend-legend { margin:0; }

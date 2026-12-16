@@ -22,13 +22,17 @@ with Peer(out/'peer') as peer:
     with Desktop(out/'desktop',config) as app:
         p=app.page;app.connect();resources(app)
         expect(p.locator('.resource-trend-chart svg')).to_have_count(3)
-        eventually(lambda:len(data(p)['points'])==1)
+        # Opening Monitor should produce rates without waiting for the 30 s timer.
+        eventually(lambda:len(data(p)['points']) == 2, timeout=5)
         assert data(p)['range']==300
         expect(p.locator('.resource-trend-windows .active')).to_have_text('5 min')
         first=data(p)['points'][0];assert first['cpu'] is None and first['receive'] is None and first['memory']==50
-        expect(p.locator('.resource-trend-cpu')).to_contain_text('Unavailable')
-        expect(p.locator('.resource-trend-memory .resource-trend-marker')).to_have_count(1)
-        refresh(p);refresh(p)
+        expect(p.locator('.resource-trend-cpu .resource-trend-legend')).to_have_text('30%')
+        assert data(p)['points'][1]['receive'] == 1024
+        time.sleep(1.2)
+        assert len(queries(peer)) == 2
+        passed('Opening Monitor reads a baseline and one early interval, then returns to the configured cadence')
+        refresh(p)
         points=data(p)['points'];assert points[-1]['cpu']==30 and points[-1]['receive']==1024 and points[-1]['transmit']==2048
         assert points[0]['at']<points[1]['at']<points[2]['at']
         expect(p.locator('.resource-trend-cpu path.resource-trend-line')).to_have_count(1)
@@ -95,6 +99,21 @@ with Peer(out/'peer') as peer:
             expect(p.locator('.resource-trend-chart')).to_have_count(1)
             expect(p.locator('.resource-trend-'+kind+' svg')).to_be_visible()
             expect(p.locator('.resource-trend-'+kind+' path.resource-trend-line')).to_have_count(2 if kind=='network' else 1)
+            if kind == 'cpu':
+                modes = p.locator('.cpu-modes')
+                expect(modes.get_by_role('button', name='Overall utilization')).to_have_attribute('aria-pressed', 'true')
+                before = [point['at'] for point in data(p)['points']]
+                modes.get_by_role('button', name='By logical processor').click()
+                grid = p.locator('.processor-grid')
+                expect(grid.locator('.resource-trend-title')).to_have_text(['CPU 0', 'CPU 1'])
+                expect(grid.locator('.resource-trend-legend')).to_have_text(['10%', '50%'])
+                expect(grid.locator('path.resource-trend-line')).to_have_count(2)
+                grid.locator('svg').last.press('End')
+                expect(grid.locator('.resource-trend-tooltip').last).to_contain_text('CPU 1: 50%')
+                modes.get_by_role('button', name='Overall utilization').click()
+                expect(p.locator('.resource-trend-cpu .resource-trend-legend')).to_have_text('30%')
+                assert [point['at'] for point in data(p)['points']] == before
+                passed('CPU modes share the same history and expose independent logical processor rates')
         sidebar.locator('.monitor-overview').click()
         expect(p.locator('.resource-trend-chart')).to_have_count(3)
         passed('CPU, memory and network detail pages each display their own trend and return to the three-chart overview')
@@ -123,7 +142,18 @@ with Peer(out/'peer') as peer:
         refresh(p);refresh(p)
         passed('Range changes only select local history; clearing sends no command and the next read starts a fresh series')
 
-        app.settings('Monitoring');p.locator('select.setting-resource-refresh-interval:visible').select_option(label='Every 3 seconds');app.servers();resources(app)
+        count = len(queries(peer))
+        p.locator('.desktop-window.app-monitor .window-close').click()
+        expect(p.locator('.desktop-window.app-monitor')).to_have_count(0)
+        resources(app)
+        eventually(lambda:len(queries(peer)) == count + 2 and data(p)['points'][-1]['cpu'] == 30, timeout=5)
+        assert data(p)['points'][-2]['break_before'] and data(p)['points'][-2]['cpu'] is None
+        passed('Reopening Monitor before the previous deadline starts a fresh interval immediately')
+
+        app.settings('Monitoring')
+        p.locator('.setting-resource-refresh-interval:visible').click()
+        p.get_by_role('option', name='Every 3 seconds', exact=True).click()
+        app.servers();resources(app)
         expect(p.get_by_role('button',name='Refresh resource values',exact=True)).to_be_enabled()
         p.get_by_role('button',name='Pause sampling',exact=True).click();count=len(queries(peer));time.sleep(3.6);assert len(queries(peer))==count
         refresh(p);assert len(queries(peer))==count+1
@@ -145,7 +175,12 @@ with Peer(out/'peer') as peer:
         app.settings('General');p.locator('.setting-theme:visible').get_by_role('radio', name='Dark', exact=True).check();app.servers();resources(app)
         app.screenshot('resources-dark.png')
         dock=p.locator('.desktop-dock')
-        app.settings('General');p.locator('.setting-theme:visible').get_by_role('radio', name='Light', exact=True).check();select_app_language(p, '简体中文');app.servers()
+        app.settings('General')
+        p.locator('.setting-theme:visible').get_by_role('radio', name='Light', exact=True).check()
+        # Changing theme remounts the language dropdown.
+        expect(p.locator('.setting-language:visible')).to_have_class(__import__('re').compile('theme-.*-light'))
+        select_app_language(p, '简体中文')
+        app.servers()
         monitor=dock.get_by_role('button',name='监控',exact=True)
         if monitor.get_attribute('aria-pressed') != 'true':
             monitor.click()
@@ -155,20 +190,23 @@ with Peer(out/'peer') as peer:
         assert p.evaluate('document.documentElement.scrollWidth<=innerWidth')
         assert not p.locator('.resource-trends *:visible').evaluate_all("els=>els.filter(el=>!el.children.length&&el.textContent.trim()&&parseFloat(getComputedStyle(el).fontSize)<12).map(el=>el.textContent)")
         app.screenshot('resources-chinese-narrow.png')
+        p.locator('.monitor-sidebar .monitor-cpu').click()
+        expect(p.locator('.cpu-modes button')).to_have_text(['总体利用率', '逻辑处理器'])
+        p.locator('.monitor-sidebar .monitor-overview').click()
         dock.get_by_role('button',name='文件管理',exact=True).click();dock.get_by_role('button',name='监控',exact=True).click()
         expect(p.locator('.resource-trend-chart svg')).to_have_count(3)
         passed('Chinese labels, both themes, 900px layouts and remounting preserve readable charts without duplicated renderers')
 
         p.set_viewport_size(dict(width=1440,height=980));p.locator('.settings-link').click();p.locator('.context-links').get_by_role('button',name='常规',exact=True).click();select_app_language(p, 'English');app.servers();app.connect(1);resources(app)
-        eventually(lambda:len(data(p)['points'])==1)
-        assert data(p)['points'][0]['cpu'] is None and len(data(p)['points'])==1
+        eventually(lambda:len(data(p)['points']) == 2, timeout=5)
+        assert data(p)['points'][0]['cpu'] is None and data(p)['points'][1]['cpu'] == 30
         saved=json.loads(app.config.read_text(encoding='utf-8'));assert 'points' not in app.config.read_text(encoding='utf-8') and not app.config.with_suffix('.tasks.json').exists()
         assert not (peer.root/'task-launches.jsonl').exists()
         passed('Changing server discards prior session data and pause state; samples create no hosted jobs, task history or persisted point data')
 
     saved['config']['settings']['resource_interval_seconds']=30
     with Desktop(out/'restart',saved) as app:
-        app.connect(1);resources(app);eventually(lambda:len(data(app.page)['points'])==1)
+        app.connect(1);resources(app);eventually(lambda:len(data(app.page)['points']) == 2, timeout=5)
         assert data(app.page)['points'][0]['cpu'] is None
         passed('Restarting the client starts new session history and requires fresh samples instead of loading historical monitoring data')
 
