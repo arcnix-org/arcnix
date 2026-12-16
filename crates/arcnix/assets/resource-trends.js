@@ -186,11 +186,16 @@
         }
         frame(start);
     }
+    function timeSpan(seconds, data) {
+        const amount = (seconds >= 60 ? seconds / 60 : seconds).toLocaleString(data.locale, { maximumFractionDigits: 1 });
+        return `${amount} ${seconds >= 60 ? data.labels.minutes : data.labels.seconds}`;
+    }
     function draw(state, data) {
         const width = Math.floor(state.svg.clientWidth);
-        if (width < 100) return;
-        const height = data.adapter ? (['dedicated','shared'].includes(state.kind) ? 96 : 126) : 196;
-        const right = 10, top = 12, bottom = height - 30;
+        const compact = data.processors?.length > 0;
+        if (width < (compact ? 40 : 100)) return;
+        const height = compact ? state.svg.clientHeight : data.adapter ? (['dedicated','shared'].includes(state.kind) ? 96 : 126) : 196;
+        const right = compact ? 2 : 10, top = compact ? 3 : 12, bottom = height - (compact ? 3 : 30);
         const previous = state.data;
         const previousView = { start: state.start, span: state.span, first: state.points[0]?.at, series: state.series };
         const plot = data.plots[state.kind];
@@ -217,27 +222,32 @@
             return;
         }
         state.y = value => bottom - value / plot.maximum * (bottom - top);
-        const labels = plot.ticks.map(value => svgNode('text', { y: state.y(value) + 4, 'text-anchor': 'end', class: 'resource-trend-axis' }, svg, state.kind === 'network' ? size(value, data, true) + '/s' : ['dedicated','shared'].includes(state.kind) ? size(value,data,true) : `${value}%`));
-        const left = Math.ceil(Math.max(0, ...labels.map(label => label.getComputedTextLength()))) + 10;
+        const labels = compact ? [] : plot.ticks.map(value => svgNode('text', { y: state.y(value) + 4, 'text-anchor': 'end', class: 'resource-trend-axis' }, svg, state.kind === 'network' ? size(value, data, true) + '/s' : ['dedicated','shared'].includes(state.kind) ? size(value,data,true) : `${value}%`));
+        const left = compact ? 2 : Math.ceil(Math.max(0, ...labels.map(label => label.getComputedTextLength()))) + 10;
         state.left = left;
         state.plotWidth = Math.max(1, width - left - right);
         state.x = at => left + (at - state.start) / state.span * state.plotWidth;
         for (const [i, value] of plot.ticks.entries()) {
             const y = state.y(value);
-            labels[i].setAttribute('x', left - 8);
+            labels[i]?.setAttribute('x', left - 8);
             svgNode('line', { x1: left, x2: width - right, y1: y, y2: y, class: 'resource-trend-grid' }, svg);
         }
-        for (let i = 0; i <= 2; i++) {
+        if (compact) {
+            for (let i = 1; i < 6; i++) {
+                const x = left + state.plotWidth * i / 6;
+                svgNode('line', { x1: x, x2: x, y1: top, y2: bottom, class: 'resource-trend-grid' }, svg);
+            }
+        }
+        for (let i = 0; !compact && i <= 2; i++) {
             if (i === 1 && state.plotWidth < 190) continue;
             const age = state.span * (2 - i) / 2;
-            const amount = (age >= 60 ? age / 60 : age).toLocaleString(data.locale, { maximumFractionDigits: 1 });
-            svgNode('text', { x: left + state.plotWidth * i / 2, y: height - 7, 'text-anchor': i === 0 ? 'start' : i === 2 ? 'end' : 'middle', class: 'resource-trend-axis' }, svg, age ? `−${amount} ${age >= 60 ? data.labels.minutes : data.labels.seconds}` : data.labels.latest);
+            svgNode('text', { x: left + state.plotWidth * i / 2, y: height - 7, 'text-anchor': i === 0 ? 'start' : i === 2 ? 'end' : 'middle', class: 'resource-trend-axis' }, svg, age ? `−${timeSpan(age, data)}` : data.labels.latest);
         }
         const layer = svgNode('g', { class: 'resource-trend-series' }, svg);
         state.series = drawSeries(layer, plot, data.domain);
         projectSeries(state, state.series);
-        if (!plot.marks.length) svgNode('text', { x: left + state.plotWidth / 2, y: top + (bottom - top) / 2, 'text-anchor': 'middle', class: 'resource-trend-empty' }, svg, data.labels.empty);
-        else if (previous !== data) {
+        if (!plot.marks.length) svgNode('text', { x: left + state.plotWidth / 2, y: top + (bottom - top) / 2, 'text-anchor': 'middle', class: 'resource-trend-empty' }, svg, compact ? '—' : data.labels.empty);
+        else if (!compact && previous !== data) {
             const before = state.points.at(-2);
             if (before && previous?.range === data.range && previous.points.at(-1)?.at === before.at && before.at < latest.at) {
                 extendSample(state, previousView, plot, before, latest);
@@ -282,6 +292,20 @@
             const data = JSON.parse(state.text);
             if (![60, 300, 900].includes(data.range) || !Array.isArray(data.points) || !data.labels) return;
             data.points = data.points.slice(-1024).filter(p => p && valid(p.at));
+            if (root.classList.contains('plot-cpu')) {
+                const ids = data.processors ?? [];
+                const keys = ids.length ? ids.map(id => `cpu${id}`) : ['cpu'];
+                ids.forEach(id => { data.labels[`cpu${id}`] = `CPU ${id}`; });
+                root.classList.toggle('processor-grid', ids.length > 0);
+                if (ids.length) {
+                    const span = data.domain[1] - data.domain[0];
+                    root.dataset.scale = `0–100% · ${timeSpan(span, data)}`;
+                }
+                if (keys.join() !== state.charts.map(c => c.kind).join()) {
+                    root.replaceChildren();
+                    state.charts = keys.map(key => makeChart(root, key, [key]));
+                }
+            }
             if (root.classList.contains('plot-gpu')) {
                 Object.assign(data.labels, data.gpuLabels);
                 const keys = ['graphics','utilization','renderer','tiler','copy','encode','decode','dedicated','shared'].filter(key => key in data.plots);

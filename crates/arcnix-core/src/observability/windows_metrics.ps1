@@ -19,13 +19,21 @@ try {
     $sample.warnings += 'Windows uptime and memory are unavailable'
 }
 try {
-    $cpu = Get-CimInstance -ClassName Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'"
+    $rows = Get-CimInstance -ClassName Win32_PerfRawData_PerfOS_Processor
+    $cpu = $rows | Where-Object Name -eq '_Total'
+    $processors = @{}
+    foreach ($row in $rows) {
+        if ($row.Name -match '^[0-9]+$' -and $null -ne $row.Timestamp_Sys100NS -and $null -ne $row.PercentProcessorTime) {
+            $processors[$row.Name] = @{ total_ticks = $row.Timestamp_Sys100NS; idle_ticks = $row.PercentProcessorTime }
+        }
+    }
     if ($null -ne $cpu) {
         # PERF_100NSEC_TIMER_INV uses the change in PercentProcessorTime as idle time.
         $sample.cpu = @{
             total_ticks = $cpu.Timestamp_Sys100NS
             idle_ticks = $cpu.PercentProcessorTime
-            logical_cpus = [Environment]::ProcessorCount
+            processors = $processors
+            logical_cpus = if ($processors.Count) { $processors.Count } else { [Environment]::ProcessorCount }
         }
     }
 } catch {

@@ -1375,8 +1375,8 @@ class Authentication(paramiko.ServerInterface):
                 payload = f"""ARCNIX_METRICS_V1
 ARCNIX_CPU_BEGIN
 cpu  {100 + count * 60} 20 30 {400 + count * 140} 10 5 5 0 20 0
-cpu0 50 10 15 200 5 2 3 0 10 0
-cpu1 50 10 15 200 5 3 2 0 10 0
+cpu0 {50 + count * 10} 10 15 {200 + count * 90} 5 2 3 0 10 0
+cpu1 {50 + count * 50} 10 15 {200 + count * 50} 5 3 2 0 10 0
 ARCNIX_CPU_END
 ARCNIX_MEMORY_BEGIN
 MemTotal: 1048576 kB

@@ -2,7 +2,7 @@
 //!
 //! Rates use remote uptime, so client latency and wall-clock adjustments do not
 //! distort them. No remote agent, elevated permissions or persistent process is used.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, ensure};
 
@@ -26,11 +26,26 @@ df -Pk 2>/dev/null
 printf '\nARCNIX_DISK_END\nARCNIX_METRICS_END\n'
 "#;
 
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+pub struct CpuTicks {
+    pub total_ticks: u64,
+    pub idle_ticks: u64,
+}
+
+impl CpuTicks {
+    fn percent(self, before: Self) -> Option<f64> {
+        let total = self.total_ticks.checked_sub(before.total_ticks)?;
+        let idle = self.idle_ticks.checked_sub(before.idle_ticks)?;
+        ratio(total.checked_sub(idle)?, total)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CpuCounters {
     pub total_ticks: u64,
     pub idle_ticks: u64,
     pub logical_cpus: usize,
+    pub processors: BTreeMap<u32, CpuTicks>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +192,7 @@ pub struct NetworkUsage {
 pub struct ResourceUsage {
     pub snapshot: ResourceSnapshot,
     pub cpu_percent: Option<f64>,
+    pub processors: BTreeMap<u32, Option<f64>>,
     pub networks: Vec<NetworkUsage>,
     /// Aggregate rates exclude loopback. None if any included interface lacks
     /// a previous valid counter, or the interface set changed.
@@ -261,6 +277,36 @@ fn parse_cpu(text: &str) -> Result<CpuCounters> {
         .lines()
         .find(|line| line.starts_with("cpu "))
         .context("缺少 /proc/stat CPU 计数")?;
+    let CpuTicks {
+        total_ticks,
+        idle_ticks,
+    } = parse_ticks(row)?;
+    let mut processors = BTreeMap::new();
+    let mut logical_cpus = 0;
+    for line in text.lines() {
+        let Some(id) = line
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.strip_prefix("cpu"))
+            .and_then(|suffix| suffix.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        logical_cpus += 1;
+        if let Ok(ticks) = parse_ticks(line) {
+            processors.insert(id, ticks);
+        }
+    }
+    ensure!(logical_cpus > 0, "缺少逻辑 CPU 信息");
+    Ok(CpuCounters {
+        total_ticks,
+        idle_ticks,
+        logical_cpus,
+        processors,
+    })
+}
+
+fn parse_ticks(row: &str) -> Result<CpuTicks> {
     let fields: Vec<_> = row.split_whitespace().skip(1).collect();
     ensure!(fields.len() >= 4, "CPU 计数不完整");
     // guest and guest_nice (columns 9 and 10) are already included in user and
@@ -277,22 +323,9 @@ fn parse_cpu(text: &str) -> Result<CpuCounters> {
     let idle_ticks = ticks[3]
         .checked_add(ticks.get(4).copied().unwrap_or(0))
         .context("CPU 空闲计数溢出")?;
-    let logical_cpus = text
-        .lines()
-        .filter(|line| {
-            line.split_whitespace()
-                .next()
-                .and_then(|word| word.strip_prefix("cpu"))
-                .is_some_and(|suffix| {
-                    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-                })
-        })
-        .count();
-    ensure!(logical_cpus > 0, "缺少逻辑 CPU 信息");
-    Ok(CpuCounters {
+    Ok(CpuTicks {
         total_ticks,
         idle_ticks,
-        logical_cpus,
     })
 }
 
@@ -467,22 +500,32 @@ pub fn usage(current: &ResourceSnapshot, previous: Option<&ResourceSnapshot>) ->
         (seconds.is_finite() && seconds > 0.0).then_some(seconds)
     });
     let invalid_interval = previous.is_some_and(|old| matches!((current.uptime_seconds, old.uptime_seconds), (Some(now), Some(before)) if now <= before));
-    let cpu_percent = previous.and_then(|old| {
-        if invalid_interval {
-            return None;
+    let now = current.cpu.as_ref();
+    let before = previous
+        .filter(|_| !invalid_interval)
+        .and_then(|old| old.cpu.as_ref())
+        .filter(|old| now.is_some_and(|cpu| cpu.logical_cpus == old.logical_cpus));
+    let cpu_percent = now.zip(before).and_then(|(cpu, old)| {
+        CpuTicks {
+            total_ticks: cpu.total_ticks,
+            idle_ticks: cpu.idle_ticks,
         }
-        let now = current.cpu.as_ref()?;
-        let before = old.cpu.as_ref()?;
-        if now.logical_cpus != before.logical_cpus {
-            return None;
-        }
-        let total = now.total_ticks.checked_sub(before.total_ticks)?;
-        let idle = now.idle_ticks.checked_sub(before.idle_ticks)?;
-        if total == 0 || idle > total {
-            return None;
-        }
-        ratio(total - idle, total)
+        .percent(CpuTicks {
+            total_ticks: old.total_ticks,
+            idle_ticks: old.idle_ticks,
+        })
     });
+    // Match by OS processor ID. A missing or reset counter affects only its own series.
+    let processors = now
+        .into_iter()
+        .flat_map(|cpu| &cpu.processors)
+        .map(|(&id, ticks)| {
+            (
+                id,
+                before.and_then(|old| ticks.percent(*old.processors.get(&id)?)),
+            )
+        })
+        .collect();
     let networks: Vec<_> = current
         .networks
         .iter()
@@ -542,6 +585,7 @@ pub fn usage(current: &ResourceSnapshot, previous: Option<&ResourceSnapshot>) ->
     ResourceUsage {
         snapshot: current.clone(),
         cpu_percent,
+        processors,
         networks,
         receive_bytes_per_second,
         transmit_bytes_per_second,

@@ -68,6 +68,26 @@ pub(super) fn layout(kind: Section, samples: &[&Sample], domain: [f64; 2]) -> ka
         domain,
         (kind != Section::Network).then_some(100.),
         kind != Section::Network,
+        Curve::MonotoneX,
+    )
+}
+
+pub(super) fn processor_layout(
+    samples: &[&Sample],
+    domain: [f64; 2],
+    id: u32,
+    key: &str,
+) -> kartis::Result<Plot> {
+    let values = series(key, samples, |p| *p.processors.get(&id)?);
+    // Straight segments keep dense grids legible and avoid sending two extra
+    // control points per sample for every processor in the window.
+    layout_series(
+        vec![values],
+        samples,
+        domain,
+        Some(100.),
+        true,
+        Curve::Linear,
     )
 }
 
@@ -81,7 +101,14 @@ pub(super) fn gpu_layout(
     let values = series(key, samples, |p| {
         p.gpus.iter().find(|g| g.id == id)?.value(key)
     });
-    layout_series(vec![values], samples, domain, maximum, true)
+    layout_series(
+        vec![values],
+        samples,
+        domain,
+        maximum,
+        true,
+        Curve::MonotoneX,
+    )
 }
 
 fn layout_series(
@@ -90,6 +117,7 @@ fn layout_series(
     domain: [f64; 2],
     fixed_max: Option<f64>,
     area: bool,
+    curve: Curve,
 ) -> kartis::Result<Plot> {
     let (maximum, ticks) = if let Some(maximum) = fixed_max.filter(|n| *n > 0.) {
         (maximum, (0..=4).map(|i| maximum * i as f64 / 4.).collect())
@@ -120,7 +148,7 @@ fn layout_series(
         area,
         // Reads can share a clock tick. Monotone interpolation requires strictly increasing x.
         curve: if samples.windows(2).all(|w| w[0].at < w[1].at) {
-            Curve::MonotoneX
+            curve
         } else {
             Curve::Linear
         },
@@ -191,12 +219,40 @@ mod tests {
         Sample {
             at,
             cpu: None,
+            processors: Default::default(),
             memory: Some(50.),
             receive: Some(0.),
             transmit: Some(2048.),
             gpus: Vec::new(),
             break_before: false,
         }
+    }
+
+    #[test]
+    fn processor_graph_keeps_its_scale_and_gaps() {
+        let mut samples = [sample(0.), sample(1.), sample(2.)];
+        samples[0].processors.insert(7, Some(25.));
+        samples[1].processors.insert(2, Some(50.));
+        samples[2].processors.insert(7, Some(75.));
+        let plot = processor_layout(&samples.each_ref(), [0., 2.], 7, "cpu7").unwrap();
+        assert_eq!(plot.maximum, 100.);
+        // Kartis also emits zero-width area fills at isolated samples.
+        assert!(
+            !plot
+                .marks
+                .iter()
+                .any(|m| matches!(m, PlotMark::Line { .. }))
+        );
+        assert!(
+            plot.marks
+                .iter()
+                .any(|m| matches!(m, PlotMark::Dot { x: 0., y: 0.75, .. }))
+        );
+        assert!(
+            plot.marks
+                .iter()
+                .any(|m| matches!(m, PlotMark::Dot { x: 1., y: 0.25, .. }))
+        );
     }
 
     #[test]

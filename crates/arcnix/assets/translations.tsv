@@ -2465,6 +2465,8 @@ Markdown 预览过大，可切换到源码查看。	Markdown preview is too larg
 关闭文件标签 {}	Close file tab {}
 要放弃所有已打开文件中的未保存修改吗？	Discard unsaved changes in all open files?
 监控分类	Monitor sections
+总体利用率	Overall utilization
+逻辑处理器	By logical processor
 {} 个逻辑处理器	{} logical processors
 服务器桌面设置	Server desktop settings
 服务器桌面	Server desktop

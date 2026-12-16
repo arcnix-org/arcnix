@@ -13,6 +13,8 @@ pub struct Point {
     /// Client monotonic seconds since the first read in this connection.
     pub at: f64,
     pub cpu: Option<f64>,
+    #[serde(skip)]
+    pub processors: std::collections::BTreeMap<u32, Option<f64>>,
     pub memory: Option<f64>,
     pub receive: Option<f64>,
     pub transmit: Option<f64>,
@@ -49,6 +51,7 @@ impl History {
                 .map(<[_]>::to_vec)
                 .unwrap_or_default(),
             at,
+            processors: usage.map(|u| u.processors.clone()).unwrap_or_default(),
             cpu: usage
                 .and_then(|u| nonnegative(u.cpu_percent))
                 .filter(|n| *n <= 100.0),
@@ -96,6 +99,7 @@ mod tests {
         ResourceUsage {
             snapshot,
             cpu_percent: Some(30.0),
+            processors: Default::default(),
             networks: vec![],
             receive_bytes_per_second: Some(0.0),
             transmit_bytes_per_second: Some(2048.0),
