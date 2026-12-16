@@ -12,7 +12,7 @@ The interface defaults to English and can be switched to Simplified Chinese from
 
 ## Cargo dependencies and licenses
 
-Dependency versions, Git sources, and revisions for all Rust crates (including local patches in `vendor/`) are declared in one place: `[workspace.dependencies]` in the root `Cargo.toml`. Subdirectory `Cargo.toml` files inherit dependencies via `workspace = true` and keep only the features, optional flags, and target-platform conditions they need; settings that disable default features are also declared in the root.
+The root `Cargo.toml` declares Rust dependency versions and Git sources in `[workspace.dependencies]` and uses `[patch.crates-io]` to keep transitive dependencies on the same revision. Member crates inherit dependencies with `workspace = true` and select the features and platform conditions they need.
 
 First-party crates inherit the `Apache-2.0` license identifier through `license.workspace = true`. The full text is in the repository’s `LICENSE` file. Third-party code keeps its original license and notices.
 
@@ -75,7 +75,7 @@ The browser is embedded through a GTK container, compatible with both Wayland an
 
 Debug builds can run `python tools/ubuntu_browser_smoke.py --exe target/debug/arcnix` on Ubuntu with a graphical session, Node.js 22+, and Paramiko. The script uses a separate configuration and loopback SSH/HTTP/TLS fixtures to verify the desktop icon, connection persistence, remote name and resources, certificate errors, tabs, covering, and server cookie isolation; valid HTTPS uses `example.com`. It verifies both X11 and Wayland by default, and `--backend x11` or `--backend wayland` can specify the currently available display backend. Results are saved in `artifacts/ubuntu-issues/runtime`.
 
-The UI and state logic are written in Rust, and Glory Wry uses the system WebView as the desktop rendering host; no web server or remote Agent is needed. It uses Glory `0.13.0` (with workspace-patched `vendor/glory-wry`), Sapid `0.13.0`, and Kartis `0.13.0`, and does not depend on other local repositories on the machine.
+The UI and state logic are written in Rust, and Glory Wry uses the system WebView as the desktop rendering host; no web server or remote Agent is needed. Glory tracks `main` in `glory-rs/glory` and SSH2 tracks `master` in `glory-rs/ssh2-rs`. Cargo records both commits in `Cargo.lock`. The build uses Sapid and Kartis `0.13.0`. No separate checkouts are needed.
 
 ## Usage
 

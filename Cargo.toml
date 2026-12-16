@@ -1,6 +1,5 @@
 [workspace]
-members = ["crates/arcnix-core", "crates/arcnix", "vendor/glory-wry"]
-default-members = ["crates/arcnix-core", "crates/arcnix"]
+members = ["crates/arcnix-core", "crates/arcnix"]
 resolver = "3"
 
 [workspace.package]
@@ -16,7 +15,6 @@ anyhow = "1"
 arcnix-core = { version = "0.7.1", path = "crates/arcnix-core" }
 async-channel = "2"
 base64 = "0.22"
-bitflags = "2"
 block2 = "0.6"
 directories = "6"
 dispatch2 = "0.3"
@@ -25,10 +23,6 @@ flate2 = "1.1.11"
 getrandom = "0.3"
 gif = "0.14.2"
 glory = { version = "0.13.0", default-features = false }
-glory-core = "0.13.0"
-glory-html = "0.13.0"
-glory-render = "0.13.0"
-glory-ui = "0.13.0"
 gtk = "0.19"
 hayro = "0.9"
 image = { version = "0.25.10", default-features = false }
@@ -38,14 +32,12 @@ keyring = "3.6.3"
 keyring-core = "1.0.1"
 libc = "0.2"
 libloading = "0.8.9"
-libssh2-sys = "0.3.4"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false }
 objc2-core-graphics = { version = "0.3", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false }
 objc2-quartz-core = { version = "0.3", default-features = false }
 openssl-sys = "0.9"
-parking_lot = "0.12"
 png = "0.18.1"
 percent-encoding = "2"
 portable-pty = "0.9"
@@ -58,7 +50,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 similar = "3.2.1"
-ssh2 = "0.9.7"
+ssh2 = { git = "https://github.com/glory-rs/ssh2-rs.git", branch = "master" }
 syntra-doc-engine = { git = "https://github.com/taidge/syntra", rev = "ba75d6eb9614711a8826c5ea550d082800f241a1" }
 syntra-export = { git = "https://github.com/taidge/syntra", rev = "ba75d6eb9614711a8826c5ea550d082800f241a1" }
 # Syntra removed the embedded UI in 0bd8685. Keep its last revision for the desktop reader.
@@ -68,7 +60,6 @@ tempfile = "3"
 time = "0.3"
 tokio = "1"
 trash = "5.4"
-url = "2"
 webkit2gtk = "3"
 webview2-com = "=0.39.1"
 windows = "0.62.2"
@@ -80,9 +71,7 @@ zeroize = "1.8"
 zip = { version = "4.6.1", default-features = false }
 
 [patch.crates-io]
-# Glory 0.13.0 with Arcnix WebView profile, drop handling, and listbox scrolling patches.
-glory-wry = { path = "vendor/glory-wry" }
-# Read SFTP entry names as wire bytes before deciding which can be displayed.
-# This patch inherits bitflags, libssh2-sys and parking_lot above even though
-# Cargo's unused workspace dependency check only sees workspace members.
-ssh2 = { path = "vendor/ssh2" }
+# Keep Kartis and Sapid on the same Glory types as the desktop shell.
+glory = { git = "https://github.com/glory-rs/glory.git", branch = "main" }
+glory-render = { git = "https://github.com/glory-rs/glory.git", branch = "main" }
+glory-style = { git = "https://github.com/glory-rs/glory.git", branch = "main" }
