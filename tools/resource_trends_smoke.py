@@ -22,13 +22,17 @@ with Peer(out/'peer') as peer:
     with Desktop(out/'desktop',config) as app:
         p=app.page;app.connect();resources(app)
         expect(p.locator('.resource-trend-chart svg')).to_have_count(3)
-        eventually(lambda:len(data(p)['points'])==1)
+        # Opening Monitor should produce rates without waiting for the 30 s timer.
+        eventually(lambda:len(data(p)['points']) == 2, timeout=5)
         assert data(p)['range']==300
         expect(p.locator('.resource-trend-windows .active')).to_have_text('5 min')
         first=data(p)['points'][0];assert first['cpu'] is None and first['receive'] is None and first['memory']==50
-        expect(p.locator('.resource-trend-cpu')).to_contain_text('Unavailable')
-        expect(p.locator('.resource-trend-memory .resource-trend-marker')).to_have_count(1)
-        refresh(p);refresh(p)
+        expect(p.locator('.resource-trend-cpu .resource-trend-legend')).to_have_text('30%')
+        assert data(p)['points'][1]['receive'] == 1024
+        time.sleep(1.2)
+        assert len(queries(peer)) == 2
+        passed('Opening Monitor reads a baseline and one early interval, then returns to the configured cadence')
+        refresh(p)
         points=data(p)['points'];assert points[-1]['cpu']==30 and points[-1]['receive']==1024 and points[-1]['transmit']==2048
         assert points[0]['at']<points[1]['at']<points[2]['at']
         expect(p.locator('.resource-trend-cpu path.resource-trend-line')).to_have_count(1)
@@ -138,6 +142,14 @@ with Peer(out/'peer') as peer:
         refresh(p);refresh(p)
         passed('Range changes only select local history; clearing sends no command and the next read starts a fresh series')
 
+        count = len(queries(peer))
+        p.locator('.desktop-window.app-monitor .window-close').click()
+        expect(p.locator('.desktop-window.app-monitor')).to_have_count(0)
+        resources(app)
+        eventually(lambda:len(queries(peer)) == count + 2 and data(p)['points'][-1]['cpu'] == 30, timeout=5)
+        assert data(p)['points'][-2]['break_before'] and data(p)['points'][-2]['cpu'] is None
+        passed('Reopening Monitor before the previous deadline starts a fresh interval immediately')
+
         app.settings('Monitoring')
         p.locator('.setting-resource-refresh-interval:visible').click()
         p.get_by_role('option', name='Every 3 seconds', exact=True).click()
@@ -186,15 +198,15 @@ with Peer(out/'peer') as peer:
         passed('Chinese labels, both themes, 900px layouts and remounting preserve readable charts without duplicated renderers')
 
         p.set_viewport_size(dict(width=1440,height=980));p.locator('.settings-link').click();p.locator('.context-links').get_by_role('button',name='常规',exact=True).click();select_app_language(p, 'English');app.servers();app.connect(1);resources(app)
-        eventually(lambda:len(data(p)['points'])==1)
-        assert data(p)['points'][0]['cpu'] is None and len(data(p)['points'])==1
+        eventually(lambda:len(data(p)['points']) == 2, timeout=5)
+        assert data(p)['points'][0]['cpu'] is None and data(p)['points'][1]['cpu'] == 30
         saved=json.loads(app.config.read_text(encoding='utf-8'));assert 'points' not in app.config.read_text(encoding='utf-8') and not app.config.with_suffix('.tasks.json').exists()
         assert not (peer.root/'task-launches.jsonl').exists()
         passed('Changing server discards prior session data and pause state; samples create no hosted jobs, task history or persisted point data')
 
     saved['config']['settings']['resource_interval_seconds']=30
     with Desktop(out/'restart',saved) as app:
-        app.connect(1);resources(app);eventually(lambda:len(data(app.page)['points'])==1)
+        app.connect(1);resources(app);eventually(lambda:len(data(app.page)['points']) == 2, timeout=5)
         assert data(app.page)['points'][0]['cpu'] is None
         passed('Restarting the client starts new session history and requires fresh samples instead of loading historical monitoring data')
 
