@@ -162,13 +162,7 @@ fn rail(ui: Ui) -> impl Widget {
                 rail_button(&ui, Page::Servers, "服务器", Icon::Server, "rail-servers"),
                 rail_button(&ui, Page::Scripts, "Scripts", Icon::File, "rail-scripts"),
                 rail_button(&ui, Page::Tasks, "Tasks", Icon::List, "rail-tasks"),
-                rail_button(
-                    &ui,
-                    Page::Backups,
-                    "Backups",
-                    Icon::Download,
-                    "rail-backups",
-                ),
+                rail_button(&ui, Page::Backups, "Backups", Icon::Archive, "rail-backups"),
             )),
             col().class("rail-bottom").fill((
                 when(ui.state.map(|s| !s.office_syncs.is_empty()), {
