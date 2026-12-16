@@ -8,12 +8,19 @@
 //! - [`tool_list`]: the checks on a session's tool list before any turn;
 //! - [`text_policy`]: what happens to text that the runtime would run as a command;
 //! - [`drafts`]: steers and drafts, so text the runtime did not keep is offered back exactly once
-//!   and never sent twice.
+//!   and never sent twice;
+//! - [`executor`]: the answers to the runtime's tool calls, with consent on a frozen, redacted
+//!   snapshot and revalidation in the step that sends;
+//! - [`redaction`] and [`canonical`]: what every result passes through before it is sent, and the
+//!   encodings its digests use.
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
+pub mod canonical;
 pub mod connection;
 pub mod drafts;
+pub mod executor;
 pub mod protocol;
+pub mod redaction;
 pub mod text_policy;
 pub mod tool_list;
