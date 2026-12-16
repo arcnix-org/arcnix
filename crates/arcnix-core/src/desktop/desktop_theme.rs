@@ -211,50 +211,50 @@ impl Preset {
         let (wallpaper, light_accent, dark_accent, icons) = match self {
             Self::Prism => (
                 Wallpaper::Prism,
-                [79, 108, 132],
+                [74, 107, 138],
                 [119, 167, 222],
                 IconStyle::Outline,
             ),
             Self::Valley => (
                 Wallpaper::Valley,
-                [137, 99, 201],
-                [190, 145, 238],
+                [114, 92, 168],
+                [178, 152, 230],
                 IconStyle::Outline,
             ),
             Self::Tide => (
                 Wallpaper::Tide,
-                [173, 116, 46],
-                [226, 161, 81],
+                [164, 104, 38],
+                [226, 165, 88],
                 IconStyle::Outline,
             ),
             Self::Clay => (
                 Wallpaper::Clay,
-                [160, 95, 99],
-                [198, 143, 155],
+                [158, 86, 102],
+                [208, 144, 160],
                 IconStyle::Outline,
             ),
             Self::Meadow => (
                 Wallpaper::Meadow,
-                [100, 118, 70],
-                [143, 168, 122],
+                [72, 122, 74],
+                [132, 192, 136],
                 IconStyle::Outline,
             ),
             Self::Fjord => (
                 Wallpaper::Fjord,
-                [84, 140, 163],
-                [131, 175, 197],
+                [46, 122, 128],
+                [106, 186, 192],
                 IconStyle::Outline,
             ),
             Self::Aurora => (
                 Wallpaper::Aurora,
-                [134, 127, 174],
-                [136, 195, 166],
+                [54, 132, 112],
+                [112, 206, 174],
                 IconStyle::Outline,
             ),
             Self::Seaside => (
                 Wallpaper::Seaside,
-                [180, 121, 104],
-                [207, 155, 132],
+                [178, 92, 66],
+                [222, 138, 108],
                 IconStyle::Filled,
             ),
         };
@@ -448,35 +448,92 @@ impl Theme {
     pub fn palette(&self, dark: bool) -> BTreeMap<ColorRole, Rgb> {
         use ColorRole::*;
         let (base, surface, input, border, text, muted, error) = if dark {
-            (
-                [17, 25, 35],
-                [23, 33, 46],
-                [17, 27, 40],
-                [41, 54, 71],
-                [226, 234, 244],
-                [146, 163, 185],
-                [240, 148, 148],
-            )
-        } else if self.preset == Preset::Prism {
-            (
-                [222, 225, 227],
-                [234, 236, 237],
-                [240, 242, 243],
-                [191, 198, 203],
-                [45, 55, 63],
-                [83, 97, 108],
-                [163, 62, 70],
-            )
+            match self.preset {
+                Preset::Tide | Preset::Clay | Preset::Seaside => (
+                    [23, 21, 20],
+                    [31, 28, 27],
+                    [24, 22, 21],
+                    [56, 50, 48],
+                    [236, 232, 228],
+                    [166, 158, 152],
+                    [242, 148, 144],
+                ),
+                Preset::Valley => (
+                    [20, 20, 31],
+                    [28, 27, 42],
+                    [21, 21, 34],
+                    [50, 48, 70],
+                    [232, 232, 246],
+                    [158, 158, 186],
+                    [240, 148, 154],
+                ),
+                Preset::Meadow => (
+                    [18, 24, 21],
+                    [25, 34, 29],
+                    [19, 27, 23],
+                    [46, 60, 52],
+                    [230, 238, 232],
+                    [152, 168, 157],
+                    [240, 148, 148],
+                ),
+                Preset::Prism | Preset::Fjord | Preset::Aurora => (
+                    [17, 25, 35],
+                    [23, 33, 46],
+                    [17, 27, 40],
+                    [41, 54, 71],
+                    [226, 234, 244],
+                    [146, 163, 185],
+                    [240, 148, 148],
+                ),
+            }
         } else {
-            (
-                [245, 247, 251],
-                [255, 255, 255],
-                [255, 255, 255],
-                [223, 229, 239],
-                [35, 50, 72],
-                [104, 122, 146],
-                [178, 66, 75],
-            )
+            match self.preset {
+                Preset::Prism => (
+                    [222, 225, 227],
+                    [234, 236, 237],
+                    [240, 242, 243],
+                    [191, 198, 203],
+                    [45, 55, 63],
+                    [83, 97, 108],
+                    [163, 62, 70],
+                ),
+                Preset::Tide | Preset::Clay | Preset::Seaside => (
+                    [246, 242, 236],
+                    [253, 251, 248],
+                    [255, 254, 252],
+                    [226, 218, 208],
+                    [52, 44, 39],
+                    [116, 104, 96],
+                    [178, 66, 70],
+                ),
+                Preset::Valley => (
+                    [243, 242, 248],
+                    [252, 251, 255],
+                    [255, 255, 255],
+                    [220, 218, 234],
+                    [42, 40, 62],
+                    [104, 102, 132],
+                    [178, 66, 78],
+                ),
+                Preset::Meadow => (
+                    [243, 246, 240],
+                    [252, 254, 250],
+                    [255, 255, 255],
+                    [218, 226, 214],
+                    [38, 52, 40],
+                    [98, 116, 100],
+                    [178, 66, 75],
+                ),
+                Preset::Fjord | Preset::Aurora => (
+                    [241, 246, 248],
+                    [252, 254, 255],
+                    [255, 255, 255],
+                    [215, 226, 232],
+                    [32, 48, 58],
+                    [96, 118, 130],
+                    [178, 66, 75],
+                ),
+            }
         };
         let main = self.main_color(dark);
         // Build tinted neutrals from the base color's luma so a warm accent
@@ -488,9 +545,9 @@ impl Theme {
                 Rgb([gray; 3]).mix(accent, percent)
             })
         };
-        let background = tint(base, 7);
-        let surface = tint(surface, 3);
-        let input = tint(input, 2);
+        let background = tint(base, 10);
+        let surface = tint(surface, 5);
+        let input = tint(input, 3);
         let text = tint(text, 6);
         let raised = surface.mix(text, 7);
         let selection_luminance = background.mix(self.accent_fill(dark), 20).luminance();
