@@ -19,21 +19,28 @@ pub const PROFILE: &str = "_main";
 pub enum Problem {
     NotAnObject,
     OtherSession,
-    OtherProfile,
+    /// The answer names no profile, or another one.
+    Profile(Option<String>),
     OtherTools,
     NoVersion,
     VersionNotAnInteger,
     NotNextTurn,
     Status(Option<String>),
     NoExpectedVersion,
-    VersionMismatch { expected: i64, answered: i64 },
+    VersionMismatch {
+        expected: i64,
+        answered: i64,
+    },
 }
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAnObject => f.write_str("the answer is not an object"),
             Self::OtherSession => f.write_str("it names another session"),
-            Self::OtherProfile => f.write_str("it names another profile"),
+            Self::Profile(Some(profile)) => {
+                write!(f, "it names profile {profile:?}, not {PROFILE}")
+            }
+            Self::Profile(None) => f.write_str("it names no profile"),
             Self::OtherTools => f.write_str("it names other tools"),
             Self::NoVersion => f.write_str("it has no version"),
             Self::VersionNotAnInteger => f.write_str("its version is not an integer"),
@@ -57,12 +64,7 @@ pub fn set_answer_problems(answer: &Value, session_id: &str, tools: &[&str]) -> 
     if object.get("session_id").and_then(Value::as_str) != Some(session_id) {
         problems.push(Problem::OtherSession);
     }
-    if object
-        .get("profile_id")
-        .is_some_and(|profile| profile.as_str() != Some(PROFILE))
-    {
-        problems.push(Problem::OtherProfile);
-    }
+    problems.extend(profile_problem(object));
     if !names_exactly(object.get("generic_tools"), tools) {
         problems.push(Problem::OtherTools);
     }
@@ -99,6 +101,7 @@ pub fn get_answer_problems(
     if object.get("session_id").and_then(Value::as_str) != Some(session_id) {
         problems.push(Problem::OtherSession);
     }
+    problems.extend(profile_problem(object));
     if !names_exactly(object.get("generic_tools"), tools) {
         problems.push(Problem::OtherTools);
     }
@@ -151,6 +154,16 @@ pub fn check_reopen(
     }
 }
 
+/// Both answers carry `profile_id` at the pinned runtime (`rpc_peers.rs`, L2224–L2231 and
+/// L2262–L2270); it must be `_main`.
+fn profile_problem(object: &serde_json::Map<String, Value>) -> Option<Problem> {
+    match object.get("profile_id") {
+        Some(Value::String(profile)) if profile == PROFILE => None,
+        Some(Value::String(profile)) => Some(Problem::Profile(Some(profile.clone()))),
+        _ => Some(Problem::Profile(None)),
+    }
+}
+
 fn version(value: Option<&Value>) -> Result<i64, Problem> {
     match value {
         None | Some(Value::Null) => Err(Problem::NoVersion),
@@ -183,7 +196,8 @@ mod tests {
             "applies": "next_turn"})
     }
     fn get_answer() -> Value {
-        json!({"session_id": SESSION, "status": "set", "generic_tools": TOOLS, "version": 3})
+        json!({"session_id": SESSION, "profile_id": "_main", "status": "set", "generic_tools": TOOLS,
+            "version": 3})
     }
     fn with(mut value: Value, key: &str, field: Option<Value>) -> Value {
         match field {
@@ -307,7 +321,7 @@ mod tests {
             (
                 "another profile",
                 with(set_answer(), "profile_id", Some(json!("work"))),
-                Problem::OtherProfile,
+                Problem::Profile(Some("work".into())),
             ),
             (
                 "other tools",
@@ -359,13 +373,44 @@ mod tests {
             set_answer_problems(&json!([1]), SESSION, TOOLS),
             vec![Problem::NotAnObject]
         );
-        let without_profile = with(set_answer(), "profile_id", None);
-        assert_eq!(
-            set_answer_problems(&without_profile, SESSION, TOOLS),
-            vec![]
-        );
         let with_status = with(set_answer(), "status", Some(json!("set")));
         assert_eq!(set_answer_problems(&with_status, SESSION, TOOLS), vec![]);
+    }
+
+    /// Slice 1 review, finding 2: both answers must name `_main`, at open and at reopen; the set
+    /// answer's status stays optional.
+    #[test]
+    fn both_answers_must_name_the_main_profile() {
+        let variants = [
+            (None, Problem::Profile(None)),
+            (Some(json!(null)), Problem::Profile(None)),
+            (Some(json!(7)), Problem::Profile(None)),
+            (Some(json!("work")), Problem::Profile(Some("work".into()))),
+        ];
+        for (profile, problem) in variants {
+            let set = with(set_answer(), "profile_id", profile.clone());
+            let get = with(get_answer(), "profile_id", profile.clone());
+            assert_eq!(
+                check_open(&set, &get_answer(), SESSION, TOOLS),
+                Err(vec![problem.clone()]),
+                "set {profile:?}"
+            );
+            assert_eq!(
+                check_open(&set_answer(), &get, SESSION, TOOLS),
+                Err(vec![problem.clone()]),
+                "get {profile:?}"
+            );
+            assert_eq!(
+                check_reopen(&get, SESSION, TOOLS, Some(3)),
+                Err(vec![problem]),
+                "reopen {profile:?}"
+            );
+        }
+        let without_status = with(set_answer(), "status", None);
+        assert_eq!(
+            check_open(&without_status, &get_answer(), SESSION, TOOLS),
+            Ok(3)
+        );
     }
 
     #[test]

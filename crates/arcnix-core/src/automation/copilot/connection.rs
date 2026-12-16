@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
@@ -60,6 +60,9 @@ pub enum CallError {
     Rpc(RpcError),
     /// The connection ended before the answer arrived.
     Closed,
+    /// The connection was retired before the answer arrived, or before the request was written. A
+    /// request that was written may still have reached the runtime: it is not sent again.
+    Retired,
     /// No answer arrived in time. A late answer is discarded.
     TimedOut,
     /// The request could not be written.
@@ -70,6 +73,7 @@ impl fmt::Display for CallError {
         match self {
             Self::Rpc(error) => write!(f, "the copilot runtime refused the request: {error}"),
             Self::Closed => f.write_str("the copilot runtime connection ended"),
+            Self::Retired => f.write_str("the copilot runtime connection was replaced"),
             Self::TimedOut => f.write_str("the copilot runtime did not answer in time"),
             Self::Write(kind) => write!(f, "cannot write to the copilot runtime: {kind}"),
         }
@@ -79,36 +83,78 @@ impl std::error::Error for CallError {}
 
 type Answer = Result<Value, CallError>;
 
-struct Shared {
-    generation: u64,
-    /// Requests waiting for an answer. `None` once the connection has ended.
-    pending: Mutex<Option<HashMap<String, SyncSender<Answer>>>>,
-    retired: AtomicBool,
-    next_id: AtomicU64,
+/// The requests waiting for an answer, and whether more may be written.
+struct Waiting {
+    /// False once the reader has stopped.
+    open: bool,
+    /// Set by [`Connection::retire`]: nothing more is admitted.
+    retired: bool,
+    pending: HashMap<String, SyncSender<Answer>>,
 }
-impl Shared {
-    fn pending(&self) -> std::sync::MutexGuard<'_, Option<HashMap<String, SyncSender<Answer>>>> {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-    fn close(&self) {
-        if let Some(waiting) = self.pending().take() {
-            for (_, answer) in waiting {
-                let _ = answer.try_send(Err(CallError::Closed));
-            }
+impl Waiting {
+    fn fail_all(&mut self, error: &CallError) {
+        for (_, answer) in self.pending.drain() {
+            let _ = answer.try_send(Err(error.clone()));
         }
     }
 }
 
-/// A request that has been written and not yet answered.
-#[derive(Debug)]
+struct Shared {
+    generation: u64,
+    waiting: Mutex<Waiting>,
+    next_id: AtomicU64,
+}
+impl Shared {
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn close(&self) {
+        let mut waiting = self.waiting();
+        waiting.open = false;
+        waiting.fail_all(&CallError::Closed);
+    }
+    fn forget(&self, id: &str) {
+        self.waiting().pending.remove(id);
+    }
+}
+
+/// A request that has been written and not yet answered. It belongs to the connection that wrote
+/// it: waiting for it, and giving up on it, only ever touch that connection.
 pub struct Ticket {
     id: String,
     answer: Receiver<Answer>,
     sent_at: Instant,
+    owner: Arc<Shared>,
 }
 impl Ticket {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The generation of the connection that wrote the request.
+    pub fn generation(&self) -> u64 {
+        self.owner.generation
+    }
+
+    /// Waits for the answer, at most `timeout` after the request was written.
+    pub fn wait(self, timeout: Duration) -> Result<Value, CallError> {
+        let left = timeout.saturating_sub(self.sent_at.elapsed());
+        match self.answer.recv_timeout(left) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Timeout) => {
+                self.owner.forget(&self.id);
+                Err(CallError::TimedOut)
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(CallError::Closed),
+        }
+    }
+}
+impl fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ticket")
+            .field("id", &self.id)
+            .field("generation", &self.owner.generation)
+            .finish_non_exhaustive()
     }
 }
 
@@ -142,8 +188,11 @@ impl Connection {
     ) -> (Self, Receiver<Event>) {
         let shared = Arc::new(Shared {
             generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
-            pending: Mutex::new(Some(HashMap::new())),
-            retired: AtomicBool::new(false),
+            waiting: Mutex::new(Waiting {
+                open: true,
+                retired: false,
+                pending: HashMap::new(),
+            }),
             next_id: AtomicU64::new(1),
         });
         let (events, received) = mpsc::channel();
@@ -168,16 +217,21 @@ impl Connection {
 
     /// Whether the connection has ended.
     pub fn is_closed(&self) -> bool {
-        self.shared.pending().is_none()
+        !self.shared.waiting().open
     }
 
-    /// Marks the connection as replaced. Its frames and answers are no longer acted on.
+    /// Marks the connection as replaced. From then on no request is admitted, every request still
+    /// waiting fails with [`CallError::Retired`], and a later answer is discarded. A request
+    /// admitted just before may still finish writing; it counts as possibly delivered. Messages
+    /// already queued as [`Event`]s keep their generation, so consumers refuse them by it.
     pub fn retire(&self) {
-        self.shared.retired.store(true, Ordering::SeqCst);
+        let mut waiting = self.shared.waiting();
+        waiting.retired = true;
+        waiting.fail_all(&CallError::Retired);
     }
 
     pub fn is_retired(&self) -> bool {
-        self.shared.retired.load(Ordering::SeqCst)
+        self.shared.waiting().retired
     }
 
     /// Writes a request. Its answer is registered before the line is written, so it cannot be
@@ -186,42 +240,40 @@ impl Connection {
     pub fn begin(&self, method: &str, params: Value) -> Result<Ticket, CallError> {
         let id = format!("r{}", self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let (answer, receiver) = mpsc::sync_channel(1);
-        match self.shared.pending().as_mut() {
-            Some(waiting) => waiting.insert(id.clone(), answer),
-            None => return Err(CallError::Closed),
-        };
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            // Admission and retirement take the same lock: a request is admitted before
+            // retirement, or refused.
+            let mut waiting = self.shared.waiting();
+            if waiting.retired {
+                return Err(CallError::Retired);
+            }
+            if !waiting.open {
+                return Err(CallError::Closed);
+            }
+            waiting.pending.insert(id.clone(), answer);
+        }
         let line = request_line(&id, method, params);
-        let written = {
-            let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-            writer.write_all(&line).and_then(|()| writer.flush())
-        };
-        if let Err(error) = written {
-            self.forget(&id);
+        if let Err(error) = writer.write_all(&line).and_then(|()| writer.flush()) {
+            self.shared.forget(&id);
             return Err(CallError::Write(error.kind()));
         }
         Ok(Ticket {
             id,
             answer: receiver,
             sent_at: Instant::now(),
+            owner: Arc::clone(&self.shared),
         })
     }
 
-    /// Waits for a request's answer, at most `timeout` after it was written.
+    /// Waits for a request's answer, at most `timeout` after it was written. The ticket is finished
+    /// against the connection that wrote it, whichever connection this is.
     pub fn finish(&self, ticket: Ticket, timeout: Duration) -> Result<Value, CallError> {
-        let left = timeout.saturating_sub(ticket.sent_at.elapsed());
-        match ticket.answer.recv_timeout(left) {
-            Ok(answer) => answer,
-            Err(RecvTimeoutError::Timeout) => {
-                self.forget(&ticket.id);
-                Err(CallError::TimedOut)
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(CallError::Closed),
-        }
+        ticket.wait(timeout)
     }
 
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
-        let ticket = self.begin(method, params)?;
-        self.finish(ticket, timeout)
+        self.begin(method, params)?.wait(timeout)
     }
 
     /// Stops the child process, if this connection started one.
@@ -234,12 +286,6 @@ impl Connection {
         {
             Some(child) => child.kill().and_then(|()| child.wait().map(drop)),
             None => Ok(()),
-        }
-    }
-
-    fn forget(&self, id: &str) {
-        if let Some(waiting) = self.shared.pending().as_mut() {
-            waiting.remove(id);
         }
     }
 }
@@ -258,10 +304,9 @@ fn read_loop(mut reader: impl BufRead, shared: &Shared, events: &Sender<Event>) 
         }
         match parse_frame(&line) {
             Ok(Frame::Response { id, outcome }) => {
-                let waiting = shared
-                    .pending()
-                    .as_mut()
-                    .and_then(|waiting| waiting.remove(&id));
+                // A request failed by retirement or a timeout is no longer here: its answer is
+                // discarded.
+                let waiting = shared.waiting().pending.remove(&id);
                 if let Some(answer) = waiting {
                     let _ = answer.try_send(outcome.map_err(CallError::Rpc));
                 }
@@ -419,6 +464,64 @@ mod tests {
         assert!(!one.connection.is_retired());
         one.connection.retire();
         assert!(one.connection.is_retired() && !two.connection.is_retired());
+    }
+
+    /// Slice 1 review, finding 1: a retired connection admits nothing, wakes its waiters and
+    /// discards a later answer.
+    #[test]
+    fn a_retired_connection_admits_nothing_and_drops_late_answers() {
+        let mut peer = Peer::new();
+        let pending = peer.connection.begin("session/hydrate", json!({})).unwrap();
+        let waited = peer.connection.begin("session/open", json!({})).unwrap();
+        let (first, _) = (peer.read_request(), peer.read_request());
+        let waiter = thread::spawn(move || waited.wait(Duration::from_secs(20)));
+        thread::sleep(Duration::from_millis(50));
+        let retired_at = Instant::now();
+        peer.connection.retire();
+        assert_eq!(waiter.join().unwrap(), Err(CallError::Retired));
+        assert!(retired_at.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            peer.connection.begin("turn/start", json!({})).unwrap_err(),
+            CallError::Retired
+        );
+        peer.write(json!({"jsonrpc": "2.0", "id": first["id"], "result": "after retirement"}));
+        peer.write(json!({"jsonrpc": "2.0", "method": "projection/envelope", "params": {}}));
+        assert!(matches!(peer.next_event(), Event::Inbound(_)));
+        assert_eq!(
+            peer.connection.finish(pending, Duration::from_secs(1)),
+            Err(CallError::Retired)
+        );
+        assert!(!peer.connection.is_closed());
+    }
+
+    /// Slice 1 review, finding 1: a ticket only ever touches the connection that wrote it.
+    #[test]
+    fn a_ticket_belongs_to_its_own_connection() {
+        let (mut a, mut b) = (Peer::new(), Peer::new());
+        let from_a = a.connection.begin("session/hydrate", json!({})).unwrap();
+        let from_b = b.connection.begin("session/hydrate", json!({})).unwrap();
+        assert_eq!(from_a.id(), from_b.id());
+        assert_eq!(
+            (from_a.generation(), from_b.generation()),
+            (a.connection.generation(), b.connection.generation())
+        );
+        let (request_a, request_b) = (a.read_request(), b.read_request());
+        // Finishing A's ticket through B times out against A, and leaves B's own request waiting.
+        assert_eq!(
+            b.connection.finish(from_a, Duration::ZERO),
+            Err(CallError::TimedOut)
+        );
+        b.write(json!({"jsonrpc": "2.0", "id": request_b["id"], "result": "b"}));
+        assert_eq!(
+            b.connection.finish(from_b, Duration::from_secs(5)),
+            Ok(json!("b"))
+        );
+        // A's request was given up, so its answer is discarded.
+        a.write(json!({"jsonrpc": "2.0", "id": request_a["id"], "result": "a"}));
+        let again = a.connection.begin("session/hydrate", json!({})).unwrap();
+        let request = a.read_request();
+        a.write(json!({"jsonrpc": "2.0", "id": request["id"], "result": "a2"}));
+        assert_eq!(again.wait(Duration::from_secs(5)), Ok(json!("a2")));
     }
 
     #[test]
