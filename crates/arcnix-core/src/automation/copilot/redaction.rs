@@ -13,9 +13,6 @@
 //! pass, and the person's consent on the exact preview is the control.
 use serde_json::{Map, Value};
 
-/// Known secrets shorter than this are not removed: they would match ordinary text.
-pub const MIN_KNOWN_SECRET_CHARS: usize = 4;
-
 const KEYWORDS: [(&str, &str); 8] = [
     ("authorization", "authorization"),
     ("password", "assignment"),
@@ -33,10 +30,12 @@ pub struct Redactor {
 }
 impl Redactor {
     /// A redactor that also removes `known`: the secrets Arcnix holds for this server and session.
+    /// Every non-empty one is removed, however short: a short secret costs readability, never
+    /// protection.
     pub fn new(known: impl IntoIterator<Item = String>) -> Self {
         let mut known: Vec<String> = known
             .into_iter()
-            .filter(|secret| secret.chars().count() >= MIN_KNOWN_SECRET_CHARS)
+            .filter(|secret| !secret.is_empty())
             .collect();
         // Longer secrets first, so one that contains another is removed whole.
         known.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -69,7 +68,8 @@ impl Redactor {
         (text, count)
     }
 
-    /// Redacts every string in `value`. A string under a key named like a secret is replaced whole.
+    /// Redacts every string in `value`, object keys included. A string under a key named like a
+    /// secret is replaced whole.
     pub fn value(&self, value: &Value) -> (Value, usize) {
         match value {
             Value::String(text) => {
@@ -105,7 +105,9 @@ impl Redactor {
                             item
                         }
                     };
-                    redacted.insert(key.clone(), item);
+                    let (key, found) = self.text(key);
+                    count += found;
+                    redacted.insert(key, item);
                 }
                 (Value::Object(redacted), count)
             }
@@ -337,7 +339,7 @@ mod tests {
     use super::*;
 
     fn redacted(text: &str) -> (String, usize) {
-        Redactor::new(["s3cr3t-value".to_owned(), "abc".to_owned()]).text(text)
+        Redactor::new(["s3cr3t-value".to_owned(), "k3y".to_owned(), String::new()]).text(text)
     }
 
     #[test]
@@ -426,6 +428,26 @@ mod tests {
         ] {
             assert_eq!(redacted(input), (input.to_owned(), 0), "{input:?}");
         }
+    }
+
+    /// Slice 2 review, finding 1: a known secret is removed however short it is, in text, values
+    /// and keys; an unrelated short string is kept.
+    #[test]
+    fn every_known_secret_is_removed_however_short() {
+        assert_eq!(
+            redacted("svc k3y-backup uses k3y; abc stays"),
+            (
+                "svc [redacted:known]-backup uses [redacted:known]; abc stays".to_owned(),
+                2
+            )
+        );
+        let redactor = Redactor::new(["k3y".to_owned()]);
+        let (value, count) = redactor.value(&json!({"k3y": "x", "names": ["k3y-backup", "abc"]}));
+        assert_eq!(count, 2);
+        assert_eq!(
+            value,
+            json!({"[redacted:known]": "x", "names": ["[redacted:known]-backup", "abc"]})
+        );
     }
 
     #[test]

@@ -295,6 +295,11 @@ pub enum Silent {
     NotPending,
     /// `peer/tool/cancel` arrived first; Octos expects no result.
     Cancelled,
+    /// The same call delivered again while it is read or asked: it is answered once, when it ends.
+    Coalesced,
+    /// A different or malformed frame under the id of a call still being read or asked. Any reply
+    /// under that id would complete the live call, so this frame gets none.
+    Conflicting,
 }
 
 /// What the executor did.
@@ -303,8 +308,12 @@ pub enum Handled {
     Silent(Silent),
     /// A card is open for the person.
     Asking(Box<Card>),
-    /// The result was written: `None` with the data, or the error kind.
+    /// The result was written: `None` with the data, or the error kind. A written result is not
+    /// necessarily acknowledged by the runtime.
     Answered(Option<Kind>),
+    /// The result could not be written. It may or may not have reached the runtime. It is not sent
+    /// again, and a repeated delivery of the call is answered `failed`, never with a receipt.
+    Undelivered(Option<Kind>),
     /// A repeated delivery was answered with a receipt or the earlier error kind.
     Replayed(Option<Kind>),
 }
@@ -339,8 +348,12 @@ struct Binding {
 enum State {
     Reading,
     Asking,
-    /// Answered with the data (`None`) or an error kind.
-    Answered(Option<Kind>),
+    /// Answered with the data (`None`) or an error kind; `delivered` is false when the write
+    /// failed.
+    Answered {
+        kind: Option<Kind>,
+        delivered: bool,
+    },
     Cancelled,
     /// Its connection was replaced; nothing was or will be sent.
     Void,
@@ -402,6 +415,10 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     address: Some((call_id, session_id)),
                     ..
                 }) => {
+                    // A refusal under the id of a live call would complete that call.
+                    if inner.is_live(&call_id) {
+                        return Handled::Silent(Silent::Conflicting);
+                    }
                     return self.write(generation, &session_id, &call_id, Err(Kind::InvalidArgs));
                 }
                 Err(Malformed { address: None, .. }) => {
@@ -413,7 +430,16 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 .records
                 .get(&call.call_id)
                 .map(|record| record.call.occurrence());
+            let live = inner.is_live(&call.call_id);
             match (known, inner.occurrences.get(&occurrence)) {
+                (Some(_), _) if live => {
+                    let identical = inner.records[&call.call_id].call == call;
+                    return Handled::Silent(if identical {
+                        Silent::Coalesced
+                    } else {
+                        Silent::Conflicting
+                    });
+                }
                 // A call_id reused for another call does not own the record it names.
                 (Some(known), _) if known != occurrence => {
                     return self.write(
@@ -649,18 +675,33 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             .get_mut(call_id)
             .expect("answers go to recorded calls");
         let kind = outcome.as_ref().err().copied();
-        record.state = State::Answered(kind);
-        record.card = None;
         let (generation, session_id) = (record.binding.generation, record.call.session_id.clone());
-        self.write(generation, &session_id, call_id, outcome)
+        let handled = self.write(generation, &session_id, call_id, outcome);
+        record.state = State::Answered {
+            kind,
+            delivered: !matches!(handled, Handled::Undelivered(_)),
+        };
+        record.card = None;
+        handled
     }
 
     fn replay(&self, inner: &Inner, generation: u64, call: &Call) -> Handled {
         let outcome = match inner.records.get(&call.call_id).map(|record| &record.state) {
-            Some(State::Answered(None)) => Ok(json!({"receipt": {"status": "finished"}})),
-            Some(State::Answered(Some(kind))) => Err(*kind),
+            Some(State::Answered {
+                kind: None,
+                delivered: true,
+            }) => Ok(json!({"receipt": {"status": "finished"}})),
+            // The data may not have reached the runtime: no receipt says it did, and it is not
+            // sent again.
+            Some(State::Answered {
+                kind: None,
+                delivered: false,
+            }) => Err(Kind::Failed),
+            Some(State::Answered {
+                kind: Some(kind), ..
+            }) => Err(*kind),
             Some(State::Cancelled) => Err(Kind::Cancelled),
-            // Still being read or asked: this delivery owns nothing.
+            // Voided when its connection was replaced: it was never answered.
             _ => Err(Kind::NotApproved),
         };
         let kind = outcome.as_ref().err().copied();
@@ -694,9 +735,10 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 );
             }
         }
-        // A failed write leaves the call answered: the runtime ends it at its own deadline.
-        let _ = self.sink.write_result(generation, Value::Object(params));
-        Handled::Answered(kind)
+        match self.sink.write_result(generation, Value::Object(params)) {
+            Ok(()) => Handled::Answered(kind),
+            Err(_) => Handled::Undelivered(kind),
+        }
     }
 }
 
@@ -707,6 +749,13 @@ enum Revalidation {
 }
 
 impl Inner {
+    /// Whether a call is still being read or asked.
+    fn is_live(&self, call_id: &str) -> bool {
+        self.records
+            .get(call_id)
+            .is_some_and(|record| matches!(record.state, State::Reading | State::Asking))
+    }
+
     fn void_where(&mut self, affected: impl Fn(&Record) -> bool) -> Vec<String> {
         let mut voided = Vec::new();
         for (call_id, record) in &mut self.records {
@@ -816,6 +865,7 @@ fn deadline(received: Instant, timeout: Duration) -> Instant {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::thread;
@@ -882,9 +932,16 @@ mod tests {
         data: Mutex<HashMap<String, Value>>,
         fail: Mutex<bool>,
         fetched: Mutex<Vec<(String, String)>>,
+        /// Holds the next read until released.
+        hold: Mutex<Option<Pause>>,
     }
     impl ToolHost for Host {
         fn fetch(&self, tool: &str, _args: &Value, identity: &Identity) -> Result<Value, String> {
+            let hold = self.hold.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            }
             self.fetched
                 .lock()
                 .unwrap()
@@ -901,7 +958,7 @@ mod tests {
                 .unwrap_or(json!({"ok": true})))
         }
         fn known_secrets(&self, _identity: &Identity) -> Vec<String> {
-            vec!["s3cr3t-value".to_owned()]
+            vec!["s3cr3t-value".to_owned(), "k3y".to_owned()]
         }
     }
     impl Host {
@@ -920,9 +977,14 @@ mod tests {
 
     /// Every result written; the next write can be held to pause the step that sends.
     #[derive(Default)]
+    /// Models Octos's side: a delivered call is pending until its first final reply. Later
+    /// replies under its id are kept apart as `late`; Octos would discard them.
     struct Sink {
         sent: Mutex<Vec<(u64, Value)>>,
         pause: Mutex<Option<Pause>>,
+        pending: Mutex<HashSet<String>>,
+        late: Mutex<Vec<Value>>,
+        fail_next: Mutex<bool>,
     }
     impl ResultSink for Sink {
         fn write_result(&self, generation: u64, params: Value) -> Result<(), String> {
@@ -933,11 +995,22 @@ mod tests {
                 let _ = entered.send(());
                 let _ = release.recv_timeout(Duration::from_secs(5));
             }
-            self.sent.lock().unwrap().push((generation, params));
+            if std::mem::take(&mut *self.fail_next.lock().unwrap()) {
+                return Err("the runtime's input is closed".into());
+            }
+            let call_id = params["call_id"].as_str().unwrap_or_default().to_owned();
+            if self.pending.lock().unwrap().remove(&call_id) {
+                self.sent.lock().unwrap().push((generation, params));
+            } else {
+                self.late.lock().unwrap().push(params);
+            }
             Ok(())
         }
     }
     impl Sink {
+        fn late(&self) -> Vec<Value> {
+            self.late.lock().unwrap().clone()
+        }
         fn results(&self) -> Vec<Value> {
             self.sent
                 .lock()
@@ -983,6 +1056,15 @@ mod tests {
     fn rig() -> Rig {
         rig_with(context())
     }
+    impl Rig {
+        /// Delivers a frame as Octos does: its call is pending until its first final reply.
+        fn deliver(&self, frame: &Value) -> Handled {
+            if let Some(call_id) = frame.get("call_id").and_then(Value::as_str) {
+                self.sink.pending.lock().unwrap().insert(call_id.to_owned());
+            }
+            self.executor.on_call(G, frame)
+        }
+    }
 
     fn frame(session: &str, tool: &str, args: Value) -> Value {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1005,12 +1087,6 @@ mod tests {
             other => panic!("expected a card, got {other:?}"),
         }
     }
-    fn kind_of(handled: &Handled) -> Option<Kind> {
-        match handled {
-            Handled::Answered(kind) | Handled::Replayed(kind) => *kind,
-            other => panic!("expected an answer, got {other:?}"),
-        }
-    }
     fn with_session(executor: &Exec, change: impl FnOnce(&mut SessionState)) -> Vec<String> {
         let mut state = executor.context().sessions["S"].clone();
         change(&mut state);
@@ -1023,7 +1099,7 @@ mod tests {
     fn allow_sends_the_snapshot_whatever_happens_to_the_source() {
         for change in ["none", "replaced", "unreadable"] {
             let rig = rig();
-            let card = asking(rig.executor.on_call(G, &read_frame("S")));
+            let card = asking(rig.deliver(&read_frame("S")));
             match change {
                 "replaced" => rig.host.set("web-01", "B-MARK"),
                 "unreadable" => *rig.host.fail.lock().unwrap() = true,
@@ -1053,25 +1129,25 @@ mod tests {
     #[test]
     fn decline_expiry_and_revocation_send_no_content() {
         let rig = rig();
-        let declined = asking(rig.executor.on_call(G, &read_frame("S")));
+        let declined = asking(rig.deliver(&read_frame("S")));
         assert_eq!(
             rig.executor.decide(&declined.call_id, Decision::Decline),
             Handled::Answered(Some(Kind::Declined))
         );
         let mut short = read_frame("S");
         short["timeout_ms"] = json!(50);
-        let expired = asking(rig.executor.on_call(G, &short));
+        let expired = asking(rig.deliver(&short));
         assert_eq!(
             rig.executor.decide(&expired.call_id, Decision::Allow),
             Handled::Answered(Some(Kind::Expired))
         );
-        let swept = asking(rig.executor.on_call(G, &read_frame("S")));
+        let swept = asking(rig.deliver(&read_frame("S")));
         assert_eq!(
             rig.executor
                 .expire_due(Instant::now() + Duration::from_secs(3600)),
             vec![swept.call_id.clone()]
         );
-        let revoked = asking(rig.executor.on_call(G, &read_frame("S")));
+        let revoked = asking(rig.deliver(&read_frame("S")));
         assert_eq!(
             with_session(&rig.executor, |state| state.tools = metadata_only()),
             vec![revoked.call_id.clone()]
@@ -1091,7 +1167,7 @@ mod tests {
         let rig = rig();
         rig.host
             .set("web-01", "conf with s3cr3t-value and password=hunter2");
-        let card = asking(rig.executor.on_call(G, &read_frame("S")));
+        let card = asking(rig.deliver(&read_frame("S")));
         assert_eq!(card.redactions, 2);
         assert!(!card.content.contains("s3cr3t-value") && !card.content.contains("hunter2"));
         rig.executor.decide(&card.call_id, Decision::Allow);
@@ -1111,7 +1187,7 @@ mod tests {
         let rig = rig();
         *rig.host.fail.lock().unwrap() = true;
         assert_eq!(
-            rig.executor.on_call(G, &read_frame("S")),
+            rig.deliver(&read_frame("S")),
             Handled::Answered(Some(Kind::Failed))
         );
         assert_eq!(rig.sink.kinds(), vec![Some("failed".to_owned())]);
@@ -1125,7 +1201,7 @@ mod tests {
         let rig = rig();
         for session in ["S", "S2"] {
             assert_eq!(
-                rig.executor.on_call(G, &frame(session, DISKS, json!({}))),
+                rig.deliver(&frame(session, DISKS, json!({}))),
                 Handled::Answered(None)
             );
         }
@@ -1152,8 +1228,8 @@ mod tests {
     #[test]
     fn cards_for_two_servers_send_their_own_snapshots_in_any_order() {
         let rig = rig();
-        let first = asking(rig.executor.on_call(G, &read_frame("S")));
-        let second = asking(rig.executor.on_call(G, &read_frame("S2")));
+        let first = asking(rig.deliver(&read_frame("S")));
+        let second = asking(rig.deliver(&read_frame("S2")));
         rig.host.set("web-01", "LATE-1");
         rig.host.set("web-02", "LATE-2");
         rig.executor.decide(&second.call_id, Decision::Allow);
@@ -1218,7 +1294,7 @@ mod tests {
         variants.push(("not an object".into(), json!(["call"])));
         let mut refused = 0;
         for (label, variant) in variants {
-            let handled = rig.executor.on_call(G, &variant);
+            let handled = rig.deliver(&variant);
             let addressable =
                 variant.get("call_id").is_some() && variant.get("session_id").is_some();
             let expected = if addressable {
@@ -1235,14 +1311,14 @@ mod tests {
         );
         assert_eq!(rig.host.reads(), 0);
         // Nothing was claimed: the well-formed frame with the same ids is handled normally.
-        asking(rig.executor.on_call(G, &base));
+        asking(rig.deliver(&base));
     }
 
     #[test]
     fn a_second_frame_cannot_change_an_open_card() {
         let rig = rig();
         let base = read_frame("S");
-        let card = asking(rig.executor.on_call(G, &base));
+        let card = asking(rig.deliver(&base));
         let mut changed_args = base.clone();
         changed_args["args"] = json!({"path": "/etc/shadow"});
         changed_args["args_digest"] = json!(args_digest(&changed_args["args"]));
@@ -1260,12 +1336,15 @@ mod tests {
             variant[field] = value;
             variants.push(variant);
         }
+        // Slice 2 review, finding 2: under the live call's id nothing is answered; another id
+        // claiming the same occurrence is refused under its own id.
         for variant in &variants {
-            assert_eq!(
-                kind_of(&rig.executor.on_call(G, variant)),
-                Some(Kind::NotApproved),
-                "{variant}"
-            );
+            let expected = if variant["call_id"] == base["call_id"] {
+                Handled::Silent(Silent::Conflicting)
+            } else {
+                Handled::Answered(Some(Kind::NotApproved))
+            };
+            assert_eq!(rig.deliver(variant), expected, "{variant}");
         }
         // The panel's copy of the card is not what is sent.
         let mut copy = card.clone();
@@ -1283,6 +1362,7 @@ mod tests {
         assert_eq!(data.len(), 1);
         assert_eq!(data[0]["data"], json!({"content": "A-web01"}));
         assert_eq!(rig.host.reads(), 1);
+        assert!(rig.sink.late().is_empty(), "{:?}", rig.sink.late());
     }
 
     #[test]
@@ -1291,12 +1371,12 @@ mod tests {
         let mut forged = read_frame("S");
         forged["args"] = json!({"path": "/etc/shadow"});
         assert_eq!(
-            rig.executor.on_call(G, &forged),
+            rig.deliver(&forged),
             Handled::Answered(Some(Kind::NotApproved))
         );
         let unknown = frame("S", "arcnix.server.run", json!({"command": "id"}));
         assert_eq!(
-            rig.executor.on_call(G, &unknown),
+            rig.deliver(&unknown),
             Handled::Answered(Some(Kind::NotApproved))
         );
         assert_eq!(rig.host.reads(), 0);
@@ -1328,16 +1408,12 @@ mod tests {
             (read_frame("S"), Kind::NotPermitted),
         ];
         for (call, kind) in cases {
-            assert_eq!(
-                rig.executor.on_call(G, &call),
-                Handled::Answered(Some(kind)),
-                "{call}"
-            );
+            assert_eq!(rig.deliver(&call), Handled::Answered(Some(kind)), "{call}");
         }
         assert_eq!(rig.host.reads(), 0);
-        asking(rig.executor.on_call(G, &read_frame("S2")));
+        asking(rig.deliver(&read_frame("S2")));
         assert_eq!(
-            rig.executor.on_call(G, &frame("S", DISKS, json!({}))),
+            rig.deliver(&frame("S", DISKS, json!({}))),
             Handled::Answered(None)
         );
     }
@@ -1417,7 +1493,7 @@ mod tests {
     fn a_change_that_comes_first_sends_nothing() {
         for (label, change, kind) in changes() {
             let rig = rig();
-            let card = asking(rig.executor.on_call(G, &read_frame("S")));
+            let card = asking(rig.deliver(&read_frame("S")));
             assert_eq!(change(&rig.executor), vec![card.call_id.clone()], "{label}");
             assert_eq!(
                 rig.executor.decide(&card.call_id, Decision::Allow),
@@ -1437,7 +1513,7 @@ mod tests {
     fn a_change_during_the_send_waits_until_the_result_is_written() {
         for (label, change, _) in changes() {
             let rig = rig();
-            let card = asking(rig.executor.on_call(G, &read_frame("S")));
+            let card = asking(rig.deliver(&read_frame("S")));
             let (reached, release) = rig.sink.hold_next();
             let sending = {
                 let executor = Arc::clone(&rig.executor);
@@ -1468,8 +1544,8 @@ mod tests {
     #[test]
     fn a_reconnect_voids_only_its_own_servers_cards() {
         let rig = rig();
-        let kept = asking(rig.executor.on_call(G, &read_frame("S")));
-        let stale = asking(rig.executor.on_call(G, &read_frame("S2")));
+        let kept = asking(rig.deliver(&read_frame("S")));
+        let stale = asking(rig.deliver(&read_frame("S2")));
         assert_eq!(
             rig.executor.identity_changed("web-02", "deploy", None),
             vec![stale.call_id.clone()]
@@ -1487,7 +1563,7 @@ mod tests {
             Handled::Answered(None)
         );
         rig.host.set("web-02", "NEW-web02");
-        let fresh = asking(rig.executor.on_call(G, &read_frame("S2")));
+        let fresh = asking(rig.deliver(&read_frame("S2")));
         assert_eq!(
             rig.executor.decide(&fresh.call_id, Decision::Allow),
             Handled::Answered(None)
@@ -1499,12 +1575,117 @@ mod tests {
         );
         // Without the lost event, the new generation alone refuses the old card.
         let rig = self::rig();
-        let old = asking(rig.executor.on_call(G, &read_frame("S2")));
+        let old = asking(rig.deliver(&read_frame("S2")));
         assert_eq!(
             rig.executor.identity_changed("web-02", "deploy", Some(2)),
             vec![old.call_id]
         );
         assert_eq!(rig.sink.kinds(), vec![Some("not_connected".to_owned())]);
+    }
+
+    // ------------------------------------------------------------ slice 2 review
+
+    /// Finding 1: a known secret never leaves, however short, in an automatic metadata result or
+    /// a card's preview.
+    #[test]
+    fn short_known_secrets_never_leave() {
+        let rig = rig();
+        rig.host.data.lock().unwrap().insert(
+            "web-01".into(),
+            json!({"services": [{"name": "k3y-backup", "state": "active"}, {"name": "nginx"}],
+                "k3y": "label", "note": "s3cr3t-value"}),
+        );
+        let services = frame("S", "arcnix.server.services", json!({}));
+        assert_eq!(rig.deliver(&services), Handled::Answered(None));
+        let body = rig.sink.body();
+        assert!(
+            !body.contains("k3y") && !body.contains("s3cr3t-value") && body.contains("nginx"),
+            "{body}"
+        );
+        rig.host.set("web-01", "uses k3y and abc");
+        let card = asking(rig.deliver(&read_frame("S")));
+        assert_eq!(
+            &*card.content,
+            r#"{"content":"uses [redacted:known] and abc"}"#
+        );
+        rig.executor.decide(&card.call_id, Decision::Allow);
+        assert!(!rig.sink.body().contains("k3y"));
+    }
+
+    /// Finding 2: a repeated or conflicting frame never settles a call that is still live.
+    #[test]
+    fn a_repeated_frame_never_settles_a_live_call() {
+        let rig = rig();
+        let call = read_frame("S");
+        let card = asking(rig.deliver(&call));
+        assert_eq!(rig.deliver(&call), Handled::Silent(Silent::Coalesced));
+        let mut malformed = call.clone();
+        malformed.as_object_mut().unwrap().remove("turn_id");
+        assert_eq!(
+            rig.deliver(&malformed),
+            Handled::Silent(Silent::Conflicting)
+        );
+        assert!(rig.sink.results().is_empty());
+        assert_eq!(
+            rig.executor.decide(&card.call_id, Decision::Allow),
+            Handled::Answered(None)
+        );
+        let sent = rig.sink.results();
+        assert_eq!(
+            (sent.len(), &sent[0]["data"]["content"]),
+            (1, &json!("A-web01"))
+        );
+        // While the first delivery is still being read.
+        let reading = frame("S", DISKS, json!({}));
+        let (reached, release) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        *rig.host.hold.lock().unwrap() = Some((reached, held));
+        let first = {
+            let (executor, sink, reading) = (
+                Arc::clone(&rig.executor),
+                Arc::clone(&rig.sink),
+                reading.clone(),
+            );
+            sink.pending
+                .lock()
+                .unwrap()
+                .insert(reading["call_id"].as_str().unwrap().to_owned());
+            thread::spawn(move || executor.on_call(G, &reading))
+        };
+        release.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(rig.deliver(&reading), Handled::Silent(Silent::Coalesced));
+        resume.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Handled::Answered(None));
+        assert_eq!(rig.sink.results().len(), 2);
+        assert!(rig.sink.late().is_empty(), "{:?}", rig.sink.late());
+    }
+
+    /// Finding 3: a failed write is reported as such, and no later receipt claims success.
+    #[test]
+    fn a_failed_write_is_not_reported_as_delivered() {
+        let rig = rig();
+        let call = read_frame("S");
+        let card = asking(rig.deliver(&call));
+        *rig.sink.fail_next.lock().unwrap() = true;
+        assert_eq!(
+            rig.executor.decide(&card.call_id, Decision::Allow),
+            Handled::Undelivered(None)
+        );
+        assert!(rig.sink.results().is_empty());
+        // The runtime delivers the call again: it is answered `failed`, without the content.
+        assert_eq!(rig.deliver(&call), Handled::Replayed(Some(Kind::Failed)));
+        let body = rig.sink.body();
+        assert!(
+            !body.contains("A-web01") && !body.contains("finished"),
+            "{body}"
+        );
+        assert_eq!(rig.sink.kinds(), vec![Some("failed".to_owned())]);
+        *rig.sink.fail_next.lock().unwrap() = true;
+        assert_eq!(
+            rig.deliver(&frame("S", DISKS, json!({}))),
+            Handled::Undelivered(None)
+        );
+        assert_eq!(rig.host.reads(), 2);
     }
 
     // ------------------------------------------------------------ connections, repeats and
@@ -1517,13 +1698,13 @@ mod tests {
             rig.executor.on_call(G + 1, &read_frame("S")),
             Handled::Silent(Silent::StaleConnection)
         );
-        let card = asking(rig.executor.on_call(G, &read_frame("S")));
+        let card = asking(rig.deliver(&read_frame("S")));
         assert_eq!(
             rig.executor.connection_replaced(G + 1),
             vec![card.call_id.clone()]
         );
         assert_eq!(
-            rig.executor.on_call(G, &read_frame("S")),
+            rig.deliver(&read_frame("S")),
             Handled::Silent(Silent::StaleConnection)
         );
         assert!(rig.sink.results().is_empty());
@@ -1533,17 +1714,17 @@ mod tests {
     fn a_repeated_delivery_gets_a_receipt_never_the_content_again() {
         let rig = rig();
         let allowed = read_frame("S");
-        let card = asking(rig.executor.on_call(G, &allowed));
+        let card = asking(rig.deliver(&allowed));
         rig.executor.decide(&card.call_id, Decision::Allow);
-        assert_eq!(rig.executor.on_call(G, &allowed), Handled::Replayed(None));
+        assert_eq!(rig.deliver(&allowed), Handled::Replayed(None));
         let sent = rig.sink.results();
         assert_eq!(sent[1]["data"], json!({"receipt": {"status": "finished"}}));
         assert_eq!(rig.sink.body().matches("A-web01").count(), 1);
         let declined = read_frame("S");
-        let card = asking(rig.executor.on_call(G, &declined));
+        let card = asking(rig.deliver(&declined));
         rig.executor.decide(&card.call_id, Decision::Decline);
         assert_eq!(
-            rig.executor.on_call(G, &declined),
+            rig.deliver(&declined),
             Handled::Replayed(Some(Kind::Declined))
         );
         assert_eq!(rig.host.reads(), 2);
@@ -1553,7 +1734,7 @@ mod tests {
     fn a_cancelled_call_sends_nothing() {
         let rig = rig();
         let cancelled = read_frame("S");
-        let card = asking(rig.executor.on_call(G, &cancelled));
+        let card = asking(rig.deliver(&cancelled));
         assert!(rig.executor.cancel(&card.call_id));
         assert!(!rig.executor.cancel(&card.call_id));
         assert_eq!(
@@ -1562,11 +1743,11 @@ mod tests {
         );
         assert!(rig.sink.results().is_empty());
         assert_eq!(
-            rig.executor.on_call(G, &cancelled),
+            rig.deliver(&cancelled),
             Handled::Replayed(Some(Kind::Cancelled))
         );
         // A cancel after the answer changes nothing.
-        let answered = asking(rig.executor.on_call(G, &read_frame("S")));
+        let answered = asking(rig.deliver(&read_frame("S")));
         rig.executor.decide(&answered.call_id, Decision::Allow);
         assert!(!rig.executor.cancel(&answered.call_id));
     }
