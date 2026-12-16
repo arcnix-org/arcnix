@@ -2,8 +2,9 @@
 //!
 //! Arcnix sets each session's kernel tool list with `session/tool_list/set`, then reads it back
 //! with `session/tool_list/get`. Both answers must describe exactly that session, the `_main`
-//! profile and that list. The `set` answer has no status and must name an integer version that
-//! applies from the next turn; the `get` answer must say `status: "set"` with the same version. A
+//! profile and that list. The `set` answer must name an integer version that applies from the next
+//! turn, and a status, if it has one, must be `"set"`; the `get` answer must say `status: "set"`
+//! with the same version. A
 //! probe session's list is empty. When a conversation is reopened, the version saved with it is the
 //! one expected. Any problem blocks the conversation, and a later send in it stays blocked (design:
 //! Probe sessions, Registration lifecycle; M0 criterion 5, C5.4 and C5.8).

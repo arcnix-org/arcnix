@@ -119,7 +119,7 @@ pub struct Connection {
 }
 impl Connection {
     /// Starts `command` with piped stdin and stdout. Its stderr is left as the caller configured
-    /// it.
+    /// it. Dropping the connection does not stop the process: call [`Connection::kill`].
     pub fn spawn(command: &mut Command) -> io::Result<(Self, Receiver<Event>)> {
         let mut child = command
             .stdin(Stdio::piped())
@@ -181,7 +181,8 @@ impl Connection {
     }
 
     /// Writes a request. Its answer is registered before the line is written, so it cannot be
-    /// missed.
+    /// missed. Writing blocks while the runtime does not read its input; only stopping the runtime
+    /// ends such a wait.
     pub fn begin(&self, method: &str, params: Value) -> Result<Ticket, CallError> {
         let id = format!("r{}", self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let (answer, receiver) = mpsc::sync_channel(1);
