@@ -4503,3 +4503,13 @@ Copilot 只联系这里选择的服务商。它在启动时以及首次打开对
 你的消息在你发送时才会发出。每台服务器的 Copilot 设置决定 Copilot 可以查看哪些内容；日志、文件和终端输出只有在你允许后才会发送。列出模型和测试连接也会联系服务商。	Your messages are sent when you send them. Each server's copilot setting decides what the copilot may look at; logs, files and terminal output are sent only after you allow them. List models and Test connection also contact the provider.
 切换服务商会开始新的 Copilot 对话。之前的对话保留为只读历史，并标注其服务商。Copilot 启动时，会在发送任何消息之前使用新服务商的 API 密钥读取其模型列表。	Switching the provider starts new copilot conversations. Earlier ones stay as read-only history, marked with their provider. When the copilot starts, it asks the new provider for its model list, with its API key, before any message is sent.
 切换服务商	Switch provider
+Copilot 权限	Copilot access
+仅元数据	Metadata only
+读取内容前询问	Ask before reading content
+Copilot 在这台服务器上没有可用工具。	The copilot has no tools on this server.
+Copilot 可以查看进程、服务、磁盘和文件夹列表，并建议由你运行的命令。它不能读取日志、文件或终端输出。	The copilot can look up processes, services, disks and folder listings, and suggest commands for you to run. It cannot read logs, files or terminal output.
+Copilot 还可以请求读取日志、文件和终端输出。每一项都会先展示给你，只有在你允许后才会发送。	The copilot can also ask to read logs, files and terminal output. Each one is shown to you first and sent only if you allow it.
+自动发送名称和路径	Send names and paths automatically
+关闭后，Copilot 看到的是“这台服务器”而不是服务器名称，账号和路径也会以占位符代替。列出文件夹时会先询问。	When this is off, the copilot sees "this server" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first.
+这些设置属于这台服务器的地址、账号和主机密钥。更改其中任何一项都会恢复默认设置。	These settings belong to this server's address, account and host key. Changing any of them starts again from the defaults.
+请先连接这台服务器一次，让 Arcnix 验证其主机密钥，然后即可选择 Copilot 设置。	Connect to this server once so Arcnix can verify its host key. Then you can choose its copilot settings.

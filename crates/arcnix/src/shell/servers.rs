@@ -1022,6 +1022,7 @@ fn server_dialog(ui: Ui) -> impl Widget {
         preferences_ui::server_files(ui.clone()),
         preferences_ui::server_connection(ui.clone()),
         server_labels_ui::editor(ui.clone()),
+        COPILOT_PREVIEW.then(|| copilot_servers_ui::editor_tab(ui.clone())),
     ));
     modal(
         ui.clone(),
@@ -1064,8 +1065,10 @@ fn server_dialog(ui: Ui) -> impl Widget {
                                     .ok_or_else(|| {
                                         anyhow::anyhow!("Original server no longer exists")
                                     })?;
-                                current.environment = profile.environment;
-                                current.tags = profile.tags;
+                                arcnix_core::config::server_labels::apply_labels(
+                                    &mut current,
+                                    &profile,
+                                );
                                 profile = current;
                             }
                             let mut config = s.config.clone();
