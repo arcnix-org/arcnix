@@ -49,6 +49,8 @@ pub(crate) struct Shared {
     /// What the worker reports, by session id.
     pub(crate) views: Arc<HashMap<String, View>>,
     pub(crate) commands: Option<Sender<copilot_thread::Input>>,
+    /// Each server's SSH connection generation, as the thread last heard it.
+    pub(crate) connections: HashMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

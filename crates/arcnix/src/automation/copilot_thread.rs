@@ -257,7 +257,11 @@ pub(crate) fn put_back(composer: &mut String, text: &str) {
 fn apply(s: &mut State, report: Report) {
     match report {
         Report::Installed(installed) => s.copilot.installed = installed,
-        Report::Ready(commands) => s.copilot.commands = Some(commands),
+        // A new thread hears every connection again.
+        Report::Ready(commands) => {
+            s.copilot.commands = Some(commands);
+            s.copilot.connections.clear();
+        }
         Report::Exited => s.copilot.commands = None,
         Report::Phase(phase) => s.copilot.phase = phase,
         Report::Recipient(recipient) => s.copilot.recipient = recipient,
@@ -288,6 +292,49 @@ fn apply(s: &mut State, report: Report) {
     }
 }
 
+/// Each connected server's SSH connection generation: its session's epoch, which every connect
+/// advances.
+fn connections(s: &State) -> HashMap<String, u64> {
+    let mut connections: HashMap<String, u64> = s
+        .parked
+        .values()
+        .filter(|session| session.connected)
+        .filter_map(|session| Some((session.selected.clone()?, session.epoch)))
+        .collect();
+    if s.connected
+        && let Some(server) = &s.selected
+    {
+        connections.insert(server.clone(), s.epoch);
+    }
+    connections
+}
+
+/// What changed since the thread last heard, as commands, now recorded as heard. A connection
+/// that ended or was replaced voids its server's cards in the executor.
+fn connection_changes(s: &mut State) -> Vec<Command> {
+    if s.copilot.commands.is_none() {
+        return Vec::new();
+    }
+    let now = connections(s);
+    let before = std::mem::replace(&mut s.copilot.connections, now.clone());
+    let mut changes: Vec<(String, Option<u64>)> = now
+        .iter()
+        .filter(|(server, epoch)| before.get(*server) != Some(epoch))
+        .map(|(server, epoch)| (server.clone(), Some(*epoch)))
+        .chain(
+            before
+                .keys()
+                .filter(|server| !now.contains_key(*server))
+                .map(|server| (server.clone(), None)),
+        )
+        .collect();
+    changes.sort();
+    changes
+        .into_iter()
+        .map(|(server, generation)| Command::Connected { server, generation })
+        .collect()
+}
+
 /// A server's panel, wherever its session is kept.
 fn server_panel<'a>(s: &'a mut State, server: &str) -> Option<&'a mut copilot_panel::Panel> {
     if s.selected.as_deref() == Some(server) {
@@ -299,6 +346,19 @@ fn server_panel<'a>(s: &'a mut State, server: &str) -> Option<&'a mut copilot_pa
 }
 
 impl Ui {
+    /// Tells the copilot's thread which servers are connected, and on which connection, when that
+    /// changed.
+    pub(crate) fn sync_copilot_connections(&self) {
+        let (commands, changes) = self
+            .state
+            .revise(|s| (s.copilot.commands.clone(), connection_changes(s)));
+        if let Some(commands) = commands {
+            for change in changes {
+                let _ = commands.send(Input::Command(change));
+            }
+        }
+    }
+
     /// Starts the copilot's thread, or asks it to start the runtime again after a stop. Only the
     /// preview calls this.
     pub(crate) fn start_copilot(&self) {
@@ -330,6 +390,7 @@ impl Ui {
         let _ = self.scope.spawn(async move {
             while let Ok(report) = rx.recv().await {
                 ui.state.revise(|s| apply(s, report));
+                ui.sync_copilot_connections();
             }
         });
     }
@@ -421,5 +482,48 @@ mod tests {
         let mut composer = "newer".to_owned();
         put_back(&mut composer, "older");
         assert_eq!(composer, "newer\nolder");
+    }
+
+    fn heard(state: &mut State) -> Vec<(String, Option<u64>)> {
+        connection_changes(state)
+            .into_iter()
+            .map(|command| match command {
+                Command::Connected { server, generation } => (server, generation),
+                _ => unreachable!("only connections"),
+            })
+            .collect()
+    }
+
+    /// The executor learns each server's connection: a connect, a reconnect (a new epoch) and a
+    /// disconnect, in front or parked, each once; a new thread hears them all again.
+    #[test]
+    fn connections_reach_the_copilot_once_per_change() {
+        let mut state = state_with_b_parked();
+        state.connected = true;
+        state.epoch = 3;
+        assert!(heard(&mut state).is_empty(), "no thread to tell");
+
+        let (commands, _inputs) = mpsc::channel();
+        apply(&mut state, Report::Ready(commands.clone()));
+        assert_eq!(heard(&mut state), [("A".to_owned(), Some(3))]);
+        assert!(heard(&mut state).is_empty());
+
+        let b = state.parked.get_mut(&Some("B".into())).unwrap();
+        b.connected = true;
+        b.epoch = 5;
+        assert_eq!(heard(&mut state), [("B".to_owned(), Some(5))]);
+
+        state.epoch = 7;
+        assert_eq!(
+            heard(&mut state),
+            [("A".to_owned(), Some(7))],
+            "reconnected"
+        );
+        state.parked.get_mut(&Some("B".into())).unwrap().connected = false;
+        assert_eq!(heard(&mut state), [("B".to_owned(), None)]);
+
+        apply(&mut state, Report::Exited);
+        apply(&mut state, Report::Ready(commands));
+        assert_eq!(heard(&mut state), [("A".to_owned(), Some(7))]);
     }
 }

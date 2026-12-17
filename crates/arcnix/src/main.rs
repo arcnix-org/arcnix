@@ -1180,6 +1180,7 @@ impl Ui {
                 .spawn(async move {
                     while let Ok(response) = rx.recv().await {
                         ui.route_worker_response(&server, serial, response);
+                        ui.sync_copilot_connections();
                     }
                 })
                 .is_err()

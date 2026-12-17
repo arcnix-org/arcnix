@@ -16,6 +16,7 @@
 //!    interrupted turn is offered back, never resent.
 //!
 //! A runtime that stops by itself is not restarted on its own: the panel offers Restart.
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -74,6 +75,8 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// The conversations of the last runtime, kept while none runs.
     handover: Option<Handover>,
     checked: Option<Instant>,
+    /// Each server's SSH connection generation, kept across restarts and while no runtime runs.
+    ssh: HashMap<String, Option<u64>>,
     /// A digest of the configuration file as last checked: a change re-checks every session's
     /// server binding (identity, account, permission) without waiting for a command.
     saved: Option<u64>,
@@ -107,6 +110,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             down: Some(("The copilot has not started.".into(), None)),
             handover: None,
             checked: None,
+            ssh: HashMap::new(),
             saved: None,
         }
     }
@@ -137,6 +141,14 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.checked = Some(Instant::now());
         match self.launch() {
             Ok(mut host) => {
+                // Connections first: the conversations handed over are opened with them.
+                for (server, generation) in &self.ssh {
+                    let connected = Command::Connected {
+                        server: server.clone(),
+                        generation: *generation,
+                    };
+                    let _ = host.handle(connected);
+                }
                 if let Some(handover) = self.handover.take() {
                     host.adopt(handover);
                 }
@@ -254,8 +266,12 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
 
     /// Runs a command after the check, so it reaches the runtime of the current settings.
     pub fn handle(&mut self, command: Command) -> Result<Done, Refusal> {
+        if let Command::Connected { server, generation } = &command {
+            self.ssh.insert(server.clone(), *generation);
+        }
         self.check();
         match &mut self.host {
+            None if matches!(command, Command::Connected { .. }) => Ok(Done::Nothing),
             Some(host) => host.handle(command),
             None => Err(Refusal::Stopped(
                 self.down
@@ -719,5 +735,56 @@ mod tests {
         let after = view(&supervisor, &session);
         assert!(!after.registered);
         assert!(after.read_only.is_some());
+    }
+
+    /// The kind of the first result written to runtime `n`, once it is there.
+    fn first_result_kind(scripted: &Scripted, n: usize) -> Value {
+        for _ in 0..200 {
+            if let Some(result) = scripted.writes(n, "peer/tool/result").first() {
+                return result["error"]["kind"].clone();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no result was written")
+    }
+
+    /// Connections outlive the runtime: after a restart, and after a connect that came while
+    /// none ran, a call is bound to its server's current SSH connection, so it reaches the reader
+    /// instead of being answered as not connected.
+    #[test]
+    fn connections_carry_across_restarts() {
+        let (mut supervisor, scripted, _keys, settings, _root) = running();
+        let connected = |generation| Command::Connected {
+            server: "server-1".into(),
+            generation: Some(generation),
+        };
+        supervisor.handle(connected(4)).unwrap();
+        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+            panic!("a new conversation")
+        };
+        scripted.failing.store(true, Ordering::SeqCst);
+        save_settings_now(&settings, |ai| ai.model = "other-model".into()).unwrap();
+        supervisor.tick(Instant::now() + CHECK_INTERVAL);
+        assert!(matches!(supervisor.state(), State::Down(_)));
+        assert!(matches!(supervisor.handle(connected(9)), Ok(Done::Nothing)));
+
+        scripted.failing.store(false, Ordering::SeqCst);
+        supervisor.restart().unwrap();
+        let n = scripted.starts() - 1;
+        let (connection, _) = scripted.runtime(n);
+        let args = json!({});
+        supervisor.on_event(Event::Inbound(Inbound {
+            generation: connection.generation(),
+            seq: 0,
+            method: "peer/tool/call".into(),
+            params: json!({
+                "call_id": "call-1", "session_id": session, "turn_id": "T", "tool_call_id": "tc-1",
+                "name": "arcnix.server.processes", "args_digest": super::super::canonical::args_digest(&args),
+                "args": args, "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
+            }),
+            id: None,
+        }));
+        // The reader was asked, and this test's reader reads nothing.
+        assert_eq!(first_result_kind(&scripted, n), json!("failed"));
     }
 }
