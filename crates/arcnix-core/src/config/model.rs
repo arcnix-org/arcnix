@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -236,6 +237,9 @@ pub struct AppSettings {
     pub files_sidebar_width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_picker_sidebar_width: Option<u16>,
+    /// The copilot panel's width, by server id, as its splitter last set it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub copilot_panel_widths: BTreeMap<String, u16>,
     #[serde(default)]
     pub folder_defaults: FolderOverrides,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -289,6 +293,7 @@ impl Default for AppSettings {
             server_sidebar_width: None,
             files_sidebar_width: None,
             file_picker_sidebar_width: None,
+            copilot_panel_widths: BTreeMap::new(),
             folder_defaults: Default::default(),
             folder_views: Default::default(),
             capture_desktop_shortcuts: capture_desktop_shortcuts_default(),

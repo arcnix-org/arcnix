@@ -597,6 +597,54 @@ fn text_code(code: String) -> impl Widget {
         .content(code)
 }
 
+/// The panel's width in pixels: the default, and the bounds of its splitter.
+pub(crate) const WIDTH_DEFAULT: u16 = 380;
+pub(crate) const WIDTH_MIN: u16 = 300;
+pub(crate) const WIDTH_MAX: u16 = 720;
+
+/// The selected server's panel width.
+pub(crate) fn panel_width(s: &State) -> u16 {
+    s.selected
+        .as_ref()
+        .and_then(|server| s.config.settings.copilot_panel_widths.get(server))
+        .copied()
+        .unwrap_or(WIDTH_DEFAULT)
+        .clamp(WIDTH_MIN, WIDTH_MAX)
+}
+
+/// Saves a width the splitter set, for the selected server.
+fn save_width(ui: &Ui, width: u16) {
+    let Some(server) = ui.state.with(|s| s.selected.clone()) else {
+        return;
+    };
+    if (WIDTH_MIN..=WIDTH_MAX).contains(&width) && ui.state.with(panel_width) != width {
+        ui.update_preferences(|prefs| {
+            prefs.copilot_panel_widths.insert(server, width);
+        });
+    }
+}
+
+/// The splitter on the panel's left edge; `copilot-panel.js` drags it and commits the width
+/// through the hidden input.
+fn splitter(ui: Ui) -> impl Widget {
+    fragment((
+        crate::view()
+            .class("copilot-splitter")
+            .role(Role::Group)
+            .focus(FocusMode::TabStop)
+            .name(i18n::bind("Resize copilot panel")),
+        input()
+            .class("copilot-width-input hidden")
+            .on(value_changed, move |event| {
+                if let Event::ValueChanged { value, .. } = event
+                    && let Ok(width) = value.parse::<u16>()
+                {
+                    save_width(&ui, width);
+                }
+            }),
+    ))
+}
+
 /// The Copilot button for the server tab bar.
 pub(crate) fn toggle(ui: Ui) -> impl Widget {
     let state = ui.state;
@@ -760,11 +808,15 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let (send, stop, cards, questions, drafts) =
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
-    let (returned, restart) = (ui.clone(), ui.clone());
+    let (returned, restart, sizing) = (ui.clone(), ui.clone(), ui.clone());
     col()
         .class("copilot-panel")
         .name(i18n::bind("Copilot"))
+        .style(state.map(|s| {
+            glory::style::Style::new().width(glory::style::Length::Px(f64::from(panel_width(s))))
+        }))
         .fill((
+            splitter(sizing),
             row().class("copilot-header").fill((
                 col().class("copilot-header-text").fill((
                     text().class("copilot-title").content(
@@ -1225,5 +1277,41 @@ mod tests {
             html.contains("docs") && html.contains("chart"),
             "the link text stays"
         );
+    }
+
+    /// The panel's width is the selected server's, within the splitter's bounds; without one it
+    /// is the default. A configuration that never set one is saved as before.
+    #[test]
+    fn the_panel_width_is_saved_per_server() {
+        let mut state = State::new(crate::AppConfig::default(), String::new(), String::new());
+        assert_eq!(panel_width(&state), WIDTH_DEFAULT, "no server selected");
+        let widths = &mut state.config.settings.copilot_panel_widths;
+        widths.extend([
+            ("A".to_owned(), 500),
+            ("B".to_owned(), 320),
+            ("C".to_owned(), 5_000),
+        ]);
+        widths.insert("D".to_owned(), 10);
+        for (server, width) in [
+            ("A", 500),
+            ("B", 320),
+            ("C", WIDTH_MAX),
+            ("D", WIDTH_MIN),
+            ("E", WIDTH_DEFAULT),
+        ] {
+            state.selected = Some(server.to_owned());
+            assert_eq!(panel_width(&state), width, "{server}");
+        }
+
+        let settings = arcnix_core::config::model::AppSettings::default();
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert!(saved.get("copilot_panel_widths").is_none());
+        let mut set = settings;
+        set.copilot_panel_widths.insert("A".into(), 500);
+        let saved = serde_json::to_value(&set).unwrap();
+        assert_eq!(saved["copilot_panel_widths"], serde_json::json!({"A": 500}));
+        let loaded: arcnix_core::config::model::AppSettings =
+            serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.copilot_panel_widths, set.copilot_panel_widths);
     }
 }
