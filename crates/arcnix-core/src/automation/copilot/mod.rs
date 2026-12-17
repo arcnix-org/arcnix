@@ -13,6 +13,8 @@
 //! - [`executor`]: the answers to the runtime's tool calls, with consent on a frozen, redacted
 //!   snapshot and revalidation in the step that sends;
 //! - [`reader`]: the server reads, on threads of their own, by lane, with deadlines and bounds;
+//! - [`server_reads`]: the reader's SSH sessions, one per link, opened through an opener bound to
+//!   one authenticated server connection (not yet used: real reads stay off);
 //! - [`redaction`] and [`canonical`]: what every result passes through before it is sent, and the
 //!   encodings its digests use;
 //! - [`runtime`]: the runtime's private folders, the `_main` profile, the cleared environment, the
@@ -42,6 +44,7 @@ pub mod protocol;
 pub mod reader;
 pub mod redaction;
 pub mod runtime;
+pub mod server_reads;
 pub mod servers;
 pub mod session;
 pub mod settings;

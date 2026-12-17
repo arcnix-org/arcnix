@@ -1,0 +1,432 @@
+//! The copilot's server reader (Slice 6, owner decision D1): a lazy, dedicated SSH session per
+//! reader link, opened through an opener that the connection layer bound to one authenticated
+//! server identity and generation.
+//!
+//! - **Openers.** When a server connection authenticates, the connection layer makes an
+//!   [`SshOpener`] from what it authenticated with: the profile, the pinned host key and the
+//!   secret. The opener is opaque: the copilot can open sessions with it, never read its secret,
+//!   and it never prompts. It serves only reads of its own server, account and SSH generation, and
+//!   is forgotten when that connection ends.
+//! - **One session per link.** The reader pool names a [`Link`] per server, account and generation,
+//!   never reused once closed. A link's session is opened on its first read, never for a read
+//!   already told to stop, and dropped if its read was told to stop while it opened.
+//! - **Closing does not wait.** Closing a link shuts its connection down from the closing thread
+//!   ([`Interrupter`]); a read blocked on it fails at once on its own thread.
+//!
+//! Each tool's read through a session is [`Connect::read`]. Until the tools' readers and their
+//! safety checks are complete, [`SshOpener`] refuses every read, and the desktop does not use this
+//! host: real server reads stay off.
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use anyhow::Result;
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use super::executor::{Fetch, Identity, Link, ToolHost};
+use crate::config::model::ServerProfile;
+use crate::connection::remote::{Interrupter, PendingConnection, RemoteSession};
+
+/// Shuts one reader session's connection down from any thread, without waiting for it.
+pub type Interrupt = Box<dyn Fn() + Send + Sync>;
+
+/// Opens reader sessions for one authenticated server connection, and reads through them.
+pub trait Connect: Send + Sync + 'static {
+    type Session: Send + 'static;
+    /// The server, account and SSH generation it was authenticated for.
+    fn identity(&self) -> Identity;
+    /// A new session, and what shuts its connection down from another thread.
+    fn open(&self) -> Result<(Self::Session, Interrupt)>;
+    /// One tool's read through `session`, taking at most `read.limit` bytes from the server.
+    fn read(&self, session: &mut Self::Session, read: &Fetch<'_>) -> Result<Value, String>;
+    /// Secrets the server's output must never carry to the model: what it authenticated with.
+    fn secrets(&self) -> Vec<String>;
+}
+
+/// What a server connection authenticated with, for the copilot's own sessions to the same
+/// server. Made only by the connection layer; its secret never leaves it.
+pub struct SshOpener {
+    profile: ServerProfile,
+    fingerprint: String,
+    secret: Zeroizing<String>,
+    generation: u64,
+}
+
+impl SshOpener {
+    /// For the connection of `profile` at SSH `generation`, which authenticated with `secret`
+    /// against the trusted host key `fingerprint`.
+    pub fn new(profile: &ServerProfile, fingerprint: &str, secret: &str, generation: u64) -> Self {
+        Self {
+            profile: profile.clone(),
+            fingerprint: fingerprint.to_owned(),
+            secret: Zeroizing::new(secret.to_owned()),
+            generation,
+        }
+    }
+}
+
+impl fmt::Debug for SshOpener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshOpener")
+            .field("server", &self.profile.id)
+            .field("account", &self.profile.username)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connect for SshOpener {
+    type Session = RemoteSession;
+
+    fn identity(&self) -> Identity {
+        Identity {
+            server: self.profile.id.clone(),
+            account: self.profile.username.clone(),
+            ssh_generation: Some(self.generation),
+        }
+    }
+
+    /// The pinned host key only, and the secret already used: a server that wants anything more
+    /// (another key, a second factor) fails here, without a prompt.
+    fn open(&self) -> Result<(RemoteSession, Interrupt)> {
+        let session = PendingConnection::open_for_known_host(&self.profile, &self.fingerprint)?
+            .authenticate(&self.secret, &self.fingerprint)?;
+        let interrupter: Option<Interrupter> = session.interrupter();
+        let interrupt = move || {
+            if let Some(interrupter) = &interrupter {
+                interrupter.interrupt();
+            }
+        };
+        Ok((session, Box::new(interrupt)))
+    }
+
+    fn read(&self, _: &mut RemoteSession, _: &Fetch<'_>) -> Result<Value, String> {
+        Err("Reading servers is not available yet.".into())
+    }
+
+    fn secrets(&self) -> Vec<String> {
+        if self.secret.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.secret.to_string()]
+        }
+    }
+}
+
+type Shared<S> = Arc<Mutex<S>>;
+
+enum Slot<S> {
+    /// Its session is being opened, outside the lock.
+    Opening,
+    Open(Shared<S>, Arc<dyn Fn() + Send + Sync>),
+}
+
+/// The copilot's [`ToolHost`] over [`Connect`] openers: one per server, for its connection now.
+pub struct ServerReads<C: Connect = SshOpener> {
+    openers: Mutex<HashMap<String, Arc<C>>>,
+    links: Mutex<HashMap<Link, Slot<C::Session>>>,
+}
+
+impl<C: Connect> Default for ServerReads<C> {
+    fn default() -> Self {
+        Self {
+            openers: Mutex::new(HashMap::new()),
+            links: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<C: Connect> ServerReads<C> {
+    /// A server connection authenticated: reads of its identity and generation may use `opener`,
+    /// and no earlier one of the server.
+    pub fn connected(&self, opener: C) {
+        let server = opener.identity().server;
+        lock(&self.openers).insert(server, Arc::new(opener));
+    }
+
+    /// A server connection ended. Only the opener of that generation is forgotten, so a late
+    /// notice for an old connection cannot remove its replacement's.
+    pub fn disconnected(&self, server: &str, generation: u64) {
+        let mut openers = lock(&self.openers);
+        if openers
+            .get(server)
+            .is_some_and(|opener| opener.identity().ssh_generation == Some(generation))
+        {
+            openers.remove(server);
+        }
+    }
+
+    /// The opener for exactly `identity`: its server, account and generation.
+    fn opener(&self, identity: &Identity) -> Option<Arc<C>> {
+        let openers = lock(&self.openers);
+        let opener = openers.get(&identity.server)?;
+        (opener.identity() == *identity).then(|| Arc::clone(opener))
+    }
+
+    /// The link's session, opened now if this is its first read. `None` when the read no longer
+    /// wants it, or the link was closed while it opened.
+    fn session(&self, opener: &C, read: &Fetch<'_>) -> Result<Option<Shared<C::Session>>, String> {
+        {
+            let mut links = lock(&self.links);
+            if read.cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            match links.get(&read.link) {
+                Some(Slot::Open(session, _)) => return Ok(Some(Arc::clone(session))),
+                Some(Slot::Opening) => return Err("The connection is still opening.".into()),
+                None => {
+                    links.insert(read.link, Slot::Opening);
+                }
+            }
+        }
+        let opened = opener.open();
+        let mut links = lock(&self.links);
+        let wanted = matches!(links.get(&read.link), Some(Slot::Opening))
+            && !read.cancel.load(Ordering::Acquire);
+        match opened {
+            Ok((session, interrupt)) if wanted => {
+                let session = Arc::new(Mutex::new(session));
+                let interrupt: Arc<dyn Fn() + Send + Sync> = Arc::from(interrupt);
+                links.insert(read.link, Slot::Open(Arc::clone(&session), interrupt));
+                Ok(Some(session))
+            }
+            Ok((_, interrupt)) => {
+                // Closed or unwanted while it opened: it never serves a read.
+                if wanted {
+                    links.remove(&read.link);
+                }
+                drop(links);
+                interrupt();
+                Ok(None)
+            }
+            Err(error) => {
+                if wanted {
+                    links.remove(&read.link);
+                }
+                Err(format!("{error:#}"))
+            }
+        }
+    }
+
+    /// Links with an open session.
+    pub fn open_links(&self) -> usize {
+        let links = lock(&self.links);
+        links
+            .values()
+            .filter(|slot| matches!(slot, Slot::Open(..)))
+            .count()
+    }
+}
+
+impl<C: Connect> ToolHost for ServerReads<C> {
+    fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String> {
+        let opener = self.opener(read.identity).ok_or_else(|| {
+            "The server is not connected as this conversation's account.".to_owned()
+        })?;
+        let Some(session) = self.session(&opener, read)? else {
+            return Err("The read is no longer wanted.".into());
+        };
+        let mut session = lock(&session);
+        opener.read(&mut session, read)
+    }
+
+    fn known_secrets(&self, identity: &Identity) -> Vec<String> {
+        self.opener(identity)
+            .map(|opener| opener.secrets())
+            .unwrap_or_default()
+    }
+
+    fn close(&self, link: Link, _: &Identity) {
+        let slot = lock(&self.links).remove(&link);
+        if let Some(Slot::Open(_, interrupt)) = slot {
+            interrupt();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::automation::copilot::executor::Args;
+
+    /// Opens fake sessions, counting opens and interrupts; an open can be held until released.
+    struct Fake {
+        identity: Identity,
+        opened: Arc<AtomicUsize>,
+        interrupted: Arc<AtomicUsize>,
+        hold: Mutex<Option<mpsc::Receiver<()>>>,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl Fake {
+        fn new(server: &str, account: &str, generation: u64) -> Self {
+            Self {
+                identity: Identity {
+                    server: server.into(),
+                    account: account.into(),
+                    ssh_generation: Some(generation),
+                },
+                opened: Arc::default(),
+                interrupted: Arc::default(),
+                hold: Mutex::new(None),
+                entered: Mutex::new(None),
+            }
+        }
+    }
+
+    impl Connect for Fake {
+        type Session = u64;
+        fn identity(&self) -> Identity {
+            self.identity.clone()
+        }
+        fn open(&self) -> Result<(u64, Interrupt)> {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
+            if let Some(hold) = self.hold.lock().unwrap().take() {
+                let _ = hold.recv_timeout(Duration::from_secs(5));
+            }
+            let n = self.opened.fetch_add(1, Ordering::SeqCst) as u64;
+            let interrupted = Arc::clone(&self.interrupted);
+            Ok((
+                n,
+                Box::new(move || {
+                    interrupted.fetch_add(1, Ordering::SeqCst);
+                }),
+            ))
+        }
+        fn read(&self, session: &mut u64, _: &Fetch<'_>) -> Result<Value, String> {
+            Ok(json!({"session": *session}))
+        }
+        fn secrets(&self) -> Vec<String> {
+            vec!["s3cret".into()]
+        }
+    }
+
+    fn read<'a>(link: u64, identity: &'a Identity, cancel: &'a AtomicBool) -> Fetch<'a> {
+        Fetch {
+            link: Link(link),
+            args: &Args::Processes,
+            identity,
+            cancel,
+            limit: 1024,
+        }
+    }
+
+    fn identity(server: &str, account: &str, generation: u64) -> Identity {
+        Identity {
+            server: server.into(),
+            account: account.into(),
+            ssh_generation: Some(generation),
+        }
+    }
+
+    /// A link opens its session once, on its first read, and reuses it; another link opens its
+    /// own. Closing a link shuts its session down and the next read of it opens none.
+    #[test]
+    fn a_link_opens_one_session_and_closing_interrupts_it() {
+        let reads = ServerReads::<Fake>::default();
+        let fake = Fake::new("a", "deploy", 1);
+        let (opened, interrupted) = (Arc::clone(&fake.opened), Arc::clone(&fake.interrupted));
+        reads.connected(fake);
+        let id = identity("a", "deploy", 1);
+        let go = AtomicBool::new(false);
+        assert_eq!(reads.fetch(&read(1, &id, &go)), Ok(json!({"session": 0})));
+        assert_eq!(reads.fetch(&read(1, &id, &go)), Ok(json!({"session": 0})));
+        assert_eq!(reads.fetch(&read(2, &id, &go)), Ok(json!({"session": 1})));
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+        assert_eq!(reads.open_links(), 2);
+        reads.close(Link(1), &id);
+        assert_eq!(interrupted.load(Ordering::SeqCst), 1);
+        assert_eq!(reads.open_links(), 1);
+        reads.close(Link(1), &id);
+        assert_eq!(interrupted.load(Ordering::SeqCst), 1, "closed once");
+        assert_eq!(reads.known_secrets(&id), ["s3cret"]);
+    }
+
+    /// An opener serves only its own server, account and generation; a late disconnect of an
+    /// old generation leaves its replacement.
+    #[test]
+    fn an_opener_serves_only_its_own_identity() {
+        let reads = ServerReads::<Fake>::default();
+        reads.connected(Fake::new("a", "deploy", 2));
+        let go = AtomicBool::new(false);
+        for other in [
+            identity("a", "deploy", 1),
+            identity("a", "root", 2),
+            identity("b", "deploy", 2),
+        ] {
+            assert!(reads.fetch(&read(1, &other, &go)).is_err(), "{other:?}");
+            assert!(reads.known_secrets(&other).is_empty());
+        }
+        assert_eq!(reads.open_links(), 0, "nothing was opened for them");
+        reads.disconnected("a", 1);
+        let id = identity("a", "deploy", 2);
+        assert!(reads.fetch(&read(1, &id, &go)).is_ok(), "still connected");
+        reads.disconnected("a", 2);
+        assert!(reads.fetch(&read(2, &id, &go)).is_err());
+    }
+
+    /// A read already told to stop opens nothing. A link closed while its session opens never
+    /// gets it: the session is shut down as soon as it opens.
+    #[test]
+    fn a_stopped_or_closed_link_never_keeps_a_session() {
+        let reads = Arc::new(ServerReads::<Fake>::default());
+        let fake = Fake::new("a", "deploy", 1);
+        let (opened, interrupted) = (Arc::clone(&fake.opened), Arc::clone(&fake.interrupted));
+        let (release, hold) = mpsc::channel();
+        let (entered, opening) = mpsc::channel();
+        *fake.hold.lock().unwrap() = Some(hold);
+        *fake.entered.lock().unwrap() = Some(entered);
+        reads.connected(fake);
+        let id = identity("a", "deploy", 1);
+
+        let stopped = AtomicBool::new(true);
+        assert!(reads.fetch(&read(1, &id, &stopped)).is_err());
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+        let reader = Arc::clone(&reads);
+        let pending = std::thread::spawn(move || {
+            let go = AtomicBool::new(false);
+            reader.fetch(&read(2, &identity("a", "deploy", 1), &go))
+        });
+        opening.recv_timeout(Duration::from_secs(5)).unwrap();
+        reads.close(Link(2), &id);
+        release.send(()).unwrap();
+        assert!(pending.join().unwrap().is_err());
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            interrupted.load(Ordering::SeqCst),
+            1,
+            "shut down once it opened"
+        );
+        assert_eq!(reads.open_links(), 0);
+    }
+
+    /// The opener's debug form never shows its secret.
+    #[test]
+    fn an_opener_never_shows_its_secret() {
+        let profile = ServerProfile {
+            id: "a".into(),
+            username: "deploy".into(),
+            ..ServerProfile::default()
+        };
+        let opener = SshOpener::new(&profile, "SHA256:x", "hunter2-secret", 3);
+        let shown = format!("{opener:?}");
+        assert!(!shown.contains("hunter2-secret"), "{shown}");
+        assert_eq!(opener.identity(), identity("a", "deploy", 3));
+        assert_eq!(opener.secrets(), ["hunter2-secret"]);
+    }
+}

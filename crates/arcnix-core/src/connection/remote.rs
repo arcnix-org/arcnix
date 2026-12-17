@@ -280,6 +280,18 @@ pub struct PendingConnection {
     /// The address this handshake reached, so a follow-up check of the
     /// server's key offer talks to the same machine.
     peer: Option<SocketAddr>,
+    /// The connection's socket, kept only to shut it down from another thread.
+    socket: Option<TcpStream>,
+}
+
+/// Shuts a session's connection down from any thread, at once and without waiting for the
+/// session: a read or command blocked on it then fails promptly. The session is unusable after.
+pub struct Interrupter(TcpStream);
+
+impl Interrupter {
+    pub fn interrupt(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileLocation {
@@ -290,6 +302,8 @@ pub struct FileLocation {
 pub struct RemoteSession {
     resume_scope: String,
     session: Session,
+    /// The connection's socket, kept only to shut it down from another thread.
+    socket: Option<TcpStream>,
     sftp: Option<Sftp>,
     pub(super) host_os: std::sync::OnceLock<crate::connection::host::HostOs>,
     connection_id: std::sync::OnceLock<String>,
@@ -663,13 +677,19 @@ impl PendingConnection {
             profile: profile.clone(),
             fingerprint,
             peer: socket.peer_addr().ok(),
+            socket: Some(socket),
         })
     }
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
-    pub fn authenticate(self, secret: &str, expected_fingerprint: &str) -> Result<RemoteSession> {
+    pub fn authenticate(
+        mut self,
+        secret: &str,
+        expected_fingerprint: &str,
+    ) -> Result<RemoteSession> {
         let resume_scope = resume::endpoint_scope(&self.profile, expected_fingerprint);
+        let socket = self.socket.take();
         let session = self.authenticate_transport(secret, expected_fingerprint)?;
         let sftp = match session.sftp() {
             Ok(sftp) => Some(sftp),
@@ -684,6 +704,7 @@ impl PendingConnection {
         Ok(RemoteSession {
             resume_scope,
             session,
+            socket,
             sftp,
             host_os: Default::default(),
             connection_id: Default::default(),
@@ -754,6 +775,13 @@ impl PendingConnection {
 }
 
 impl RemoteSession {
+    /// A handle that shuts this session's connection down from another thread, without waiting
+    /// for whatever the session is doing.
+    pub fn interrupter(&self) -> Option<Interrupter> {
+        let socket = self.socket.as_ref()?.try_clone().ok()?;
+        Some(Interrupter(socket))
+    }
+
     pub(crate) fn connection_id(&self) -> &str {
         self.connection_id.get_or_init(new_id)
     }
@@ -3450,5 +3478,33 @@ mod tests {
         assert!(remote_partial("file")?.starts_with(".arcnix-"));
         assert!(remote_partial("folder/").is_err());
         Ok(())
+    }
+
+    /// The interrupter shuts the socket down from another thread: a read blocked on it returns at
+    /// once, without waiting for its timeout.
+    #[test]
+    fn an_interrupter_ends_a_blocked_read_at_once() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let interrupter = Interrupter(client.try_clone().unwrap());
+        let blocked = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut buffer = [0u8; 16];
+            let read = client.read(&mut buffer);
+            (read.map_or(true, |n| n == 0), started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        interrupter.interrupt();
+        let (ended, waited) = blocked.join().unwrap();
+        assert!(ended, "the read ended without data");
+        assert!(
+            waited < Duration::from_secs(5),
+            "it did not wait for its timeout"
+        );
     }
 }
