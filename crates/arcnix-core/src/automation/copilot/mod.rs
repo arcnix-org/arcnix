@@ -19,11 +19,13 @@
 //! - [`settings`]: the provider route, the recipient, and the counters that keep the runtime
 //!   current, with one writer for keys.
 //! - [`servers`]: the server identity digest and each server's permission level and tools.
+//! - [`conversations`]: the conversation index, with each conversation's identity and recipient.
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
 pub mod canonical;
 pub mod connection;
+pub mod conversations;
 pub mod drafts;
 pub mod executor;
 pub mod handshake;
