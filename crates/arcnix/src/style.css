@@ -1789,7 +1789,7 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 .server-overview .overview-edit{position:absolute;top:22px;right:22px;width:32px!important;height:32px!important;min-width:32px!important;padding:7px!important}
 .workbench-tab .desktop-fullscreen-toggle{width:25px!important;height:25px!important;min-width:25px!important;margin-right:3px;padding:5px!important}
 .navigation-shell.desktop-fullscreen>.navigation-rail,.navigation-shell.desktop-fullscreen>.sidebar,.navigation-shell.desktop-fullscreen>.server-sidebar-splitter,.navigation-shell.desktop-fullscreen>.main-panel>.page-header{display:none!important}
-.navigation-shell.desktop-fullscreen>.main-panel>.workspace-content{padding:0;gap:0}
+.navigation-shell.desktop-fullscreen>.main-panel>.workspace-dock>.workspace-content{padding:0;gap:0}
 .desktop-menubar :is(.desktop-fullscreen-exit, .desktop-menubar-pin){width:28px!important;height:28px!important;min-width:28px!important;padding:5px!important;color:#e4f4f8!important}
 .desktop-menubar :is(.desktop-fullscreen-exit, .desktop-menubar-pin):hover{background:#ffffff16!important}
 .desktop-menubar .desktop-menubar-pin[aria-pressed="true"]{color:var(--desktop-active)!important;background:#ffffff16!important}
@@ -3853,7 +3853,9 @@ button,
 @media (max-width: 700px) { .terminal-commands { width: 220px; } }
 
 /* Copilot panel (copilot-preview only) */
-.copilot-panel { position: fixed; top: 92px; right: 0; bottom: 0; width: 380px; z-index: 30; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--surface); border-left: 1px solid var(--line); box-shadow: -4px 0 12px rgba(0, 0, 0, .08); }
+.workspace-dock { display: flex !important; flex-direction: row; flex: 1; min-width: 0; min-height: 0; }
+.copilot-panel { position: relative; flex: none; max-width: min(60%, calc(100% - 360px)); min-width: 300px; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--surface); border-left: 1px solid var(--line); }
+.navigation-shell.desktop-fullscreen .copilot-panel { display: none !important; }
 .copilot-splitter { position: absolute; top: 0; bottom: 0; left: -4px; width: 8px; cursor: col-resize; z-index: 1; }
 .copilot-splitter:focus-visible { outline: 2px solid var(--accent); }
 .copilot-header { display: flex; align-items: center; gap: 8px; flex: none; }

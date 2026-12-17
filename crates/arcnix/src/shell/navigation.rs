@@ -599,143 +599,148 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                             || text().class("header-product").content("Arcnix"),
                         ),
                     )),
-                content.fill((
-                    when(
-                        state.map(|s| {
-                            s.config.settings.debug_mode && s.settings.config_diagnostic.is_some()
-                        }),
-                        move || {
-                            row().class("notice config-diagnostic").fill((
+                row().class("workspace-dock").fill((
+                    content.fill((
+                        when(
+                            state.map(|s| {
+                                s.config.settings.debug_mode
+                                    && s.settings.config_diagnostic.is_some()
+                            }),
+                            move || {
+                                row().class("notice config-diagnostic").fill((
+                                    text().class("notice-text").content(i18n::bind(state.map(
+                                        |s| {
+                                            s.settings.config_diagnostic.clone().unwrap_or_default()
+                                        },
+                                    ))),
+                                    close_action("忽略提示").on_press(move || {
+                                        state.revise(|s| s.settings.config_diagnostic = None)
+                                    }),
+                                ))
+                            },
+                        ),
+                        row()
+                            .class(state.map(|s| {
+                                if s.notice.is_empty() {
+                                    "hidden"
+                                } else {
+                                    "notice"
+                                }
+                                .to_owned()
+                            }))
+                            .fill((
                                 text()
                                     .class("notice-text")
-                                    .content(i18n::bind(state.map(|s| {
-                                        s.settings.config_diagnostic.clone().unwrap_or_default()
-                                    }))),
-                                close_action("忽略提示").on_press(move || {
-                                    state.revise(|s| s.settings.config_diagnostic = None)
-                                }),
-                            ))
-                        },
-                    ),
-                    row()
-                        .class(state.map(|s| {
-                            if s.notice.is_empty() {
-                                "hidden"
-                            } else {
-                                "notice"
-                            }
-                            .to_owned()
-                        }))
-                        .fill((
-                            text()
-                                .class("notice-text")
-                                .content(i18n::bind(state.map(|s| s.notice.clone()))),
-                            when(
-                                state.map(|s| s.navigation != Page::Notifications),
-                                move || {
-                                    let view_log = view_log.clone();
-                                    btn("查看操作日志", move || {
-                                        view_log.navigate(Page::Notifications)
-                                    })
-                                },
-                            ),
-                            close_action("忽略提示")
-                                .on_press(move || dismiss.state.revise(|s| s.notice.clear())),
-                        )),
-                    when(state.map(|s| s.navigation == Page::Scripts), {
-                        let ui = ui.clone();
-                        move || scripts_ui::page(ui.clone())
-                    }),
-                    when(state.map(|s| s.navigation == Page::Tasks), {
-                        let ui = ui.clone();
-                        move || scripts_ui::tasks_page(ui.clone())
-                    }),
-                    when(state.map(|s| s.navigation == Page::Backups), {
-                        let ui = ui.clone();
-                        move || backups_ui::page(ui.clone())
-                    }),
-                    when(state.map(|s| s.navigation == Page::Settings), {
-                        let ui = ui.clone();
-                        move || settings::page(ui.clone())
-                    }),
-                    when(state.map(|s| s.navigation == Page::Notifications), {
-                        let ui = ui.clone();
-                        move || notifications(ui.clone())
-                    }),
-                    #[cfg(windows)]
-                    when(
-                        state.map(|s| s.navigation == Page::Servers && s.local_wsl_selected()),
-                        {
+                                    .content(i18n::bind(state.map(|s| s.notice.clone()))),
+                                when(
+                                    state.map(|s| s.navigation != Page::Notifications),
+                                    move || {
+                                        let view_log = view_log.clone();
+                                        btn("查看操作日志", move || {
+                                            view_log.navigate(Page::Notifications)
+                                        })
+                                    },
+                                ),
+                                close_action("忽略提示")
+                                    .on_press(move || dismiss.state.revise(|s| s.notice.clear())),
+                            )),
+                        when(state.map(|s| s.navigation == Page::Scripts), {
                             let ui = ui.clone();
-                            move || wsl_workspace::page(ui.clone())
-                        },
-                    ),
-                    when(
-                        state.map(|s| {
-                            s.navigation == Page::Servers
-                                && !s.local_wsl_selected()
-                                && (s.selected.is_none()
-                                    || s.workbench.active == server_desktop::Tab::Home)
+                            move || scripts_ui::page(ui.clone())
                         }),
-                        {
+                        when(state.map(|s| s.navigation == Page::Tasks), {
                             let ui = ui.clone();
-                            move || server_landing(ui.clone())
-                        },
-                    ),
-                    fragment((
-                        files_transfer::bridge(ui.clone()),
+                            move || scripts_ui::tasks_page(ui.clone())
+                        }),
+                        when(state.map(|s| s.navigation == Page::Backups), {
+                            let ui = ui.clone();
+                            move || backups_ui::page(ui.clone())
+                        }),
+                        when(state.map(|s| s.navigation == Page::Settings), {
+                            let ui = ui.clone();
+                            move || settings::page(ui.clone())
+                        }),
+                        when(state.map(|s| s.navigation == Page::Notifications), {
+                            let ui = ui.clone();
+                            move || notifications(ui.clone())
+                        }),
+                        #[cfg(windows)]
+                        when(
+                            state.map(|s| s.navigation == Page::Servers && s.local_wsl_selected()),
+                            {
+                                let ui = ui.clone();
+                                move || wsl_workspace::page(ui.clone())
+                            },
+                        ),
                         when(
                             state.map(|s| {
                                 s.navigation == Page::Servers
                                     && !s.local_wsl_selected()
-                                    && s.workbench.active != server_desktop::Tab::Home
-                                    && !s.connected
+                                    && (s.selected.is_none()
+                                        || s.workbench.active == server_desktop::Tab::Home)
                             }),
                             {
                                 let ui = ui.clone();
-                                move || server_desktop::reconnect(ui.clone())
+                                move || server_landing(ui.clone())
                             },
                         ),
-                        when(
-                            state.map(|s| {
-                                workspace_visible(s)
-                                    && s.workbench.active == server_desktop::Tab::TransferFiles
-                            }),
-                            {
+                        fragment((
+                            files_transfer::bridge(ui.clone()),
+                            when(
+                                state.map(|s| {
+                                    s.navigation == Page::Servers
+                                        && !s.local_wsl_selected()
+                                        && s.workbench.active != server_desktop::Tab::Home
+                                        && !s.connected
+                                }),
+                                {
+                                    let ui = ui.clone();
+                                    move || server_desktop::reconnect(ui.clone())
+                                },
+                            ),
+                            when(
+                                state.map(|s| {
+                                    workspace_visible(s)
+                                        && s.workbench.active == server_desktop::Tab::TransferFiles
+                                }),
+                                {
+                                    let ui = ui.clone();
+                                    move || {
+                                        col().class("files-module").fill((
+                                            workspace::transfer_files(ui.clone()),
+                                            workspace::activity(ui.clone()),
+                                        ))
+                                    }
+                                },
+                            ),
+                            when(
+                                state.map(|s| {
+                                    workspace_visible(s)
+                                        && s.workbench.active == server_desktop::Tab::PortForwarding
+                                }),
+                                {
+                                    let ui = ui.clone();
+                                    move || port_forwarding_ui::page(ui.clone())
+                                },
+                            ),
+                            when(state.map(|s| !s.local_wsl_selected()), {
                                 let ui = ui.clone();
-                                move || {
-                                    col().class("files-module").fill((
-                                        workspace::transfer_files(ui.clone()),
-                                        workspace::activity(ui.clone()),
-                                    ))
-                                }
-                            },
-                        ),
-                        when(
-                            state.map(|s| {
-                                workspace_visible(s)
-                                    && s.workbench.active == server_desktop::Tab::PortForwarding
+                                move || server_desktop::desktop(ui.clone())
                             }),
-                            {
-                                let ui = ui.clone();
-                                move || port_forwarding_ui::page(ui.clone())
-                            },
-                        ),
-                        when(state.map(|s| !s.local_wsl_selected()), {
-                            let ui = ui.clone();
-                            move || server_desktop::desktop(ui.clone())
-                        }),
-                        when(
-                            state.map(|s| {
-                                COPILOT_PREVIEW
-                                    && s.navigation == Page::Servers
-                                    && !s.local_wsl_selected()
-                                    && s.selected.is_some()
-                                    && s.copilot_panel.open
-                            }),
-                            move || copilot_panel::panel_widget(ui.clone()),
-                        ),
+                        )),
                     )),
+                    // The copilot panel is docked beside the workspace, which narrows to make
+                    // room.
+                    when(
+                        state.map(|s| {
+                            COPILOT_PREVIEW
+                                && s.navigation == Page::Servers
+                                && !s.local_wsl_selected()
+                                && s.selected.is_some()
+                                && s.copilot_panel.open
+                        }),
+                        move || copilot_panel::panel_widget(ui.clone()),
+                    ),
                 )),
                 transfer_progress,
             )),

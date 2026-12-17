@@ -34,12 +34,16 @@
     // The splitter on the panel's left edge: the width follows the drag and is saved on release.
     const splitter = '.copilot-splitter';
     let drag;
+    // The panel is docked beside the workspace: its bounds are the stylesheet's, measured
+    // against the dock it shares with the workspace, so a drag saves what is shown.
     function geometry(handle) {
         const panel = handle.closest('.copilot-panel');
         const scale = panel.getBoundingClientRect().width / panel.offsetWidth || 1;
+        const dock = (panel.parentElement?.getBoundingClientRect().width ?? window.innerWidth) / scale;
+        const max = Math.min(720, Math.floor(dock * 0.6), Math.floor(dock - 360));
         return {
             panel, scale, width: panel.getBoundingClientRect().width / scale,
-            min: 300, max: Math.min(720, Math.floor(window.innerWidth / scale * 0.6)),
+            min: 300, max: Math.max(300, max),
         };
     }
     function bounded(value, {min, max}) {
