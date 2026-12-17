@@ -12,7 +12,10 @@
 //! - [`executor`]: the answers to the runtime's tool calls, with consent on a frozen, redacted
 //!   snapshot and revalidation in the step that sends;
 //! - [`redaction`] and [`canonical`]: what every result passes through before it is sent, and the
-//!   encodings its digests use.
+//!   encodings its digests use;
+//! - [`runtime`]: the runtime's private folders, the `_main` profile, the cleared environment, the
+//!   lifecycle lock and the run command;
+//! - [`handshake`]: `client_hello` and the checks before any session.
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
@@ -20,7 +23,9 @@ pub mod canonical;
 pub mod connection;
 pub mod drafts;
 pub mod executor;
+pub mod handshake;
 pub mod protocol;
 pub mod redaction;
+pub mod runtime;
 pub mod text_policy;
 pub mod tool_list;

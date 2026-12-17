@@ -18,7 +18,7 @@ bundled-wallpapers = []
 [dependencies]
 trash.workspace = true
 percent-encoding.workspace = true
-time = { workspace = true, features = ["formatting", "local-offset"] }
+time = { workspace = true, features = ["formatting", "local-offset", "parsing"] }
 anyhow.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -43,7 +43,7 @@ semver.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
