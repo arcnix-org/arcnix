@@ -358,6 +358,9 @@ fn item_text(item: &Item) -> String {
             (_, Some(error)) => format!("{} {error}", i18n::translate(outcome)),
             (_, None) => i18n::translate(outcome),
         },
+        Item::Command { reason, .. } => {
+            format!("{} {reason}", i18n::translate("Suggested command:"))
+        }
         Item::Notice(text) => i18n::translate(text),
     }
 }
@@ -418,9 +421,12 @@ fn parts(text: &str) -> Vec<Part> {
     parts
 }
 
+/// A reply's parts; a command draft is one code block, shown after its reason. Nothing runs it:
+/// the person copies it.
 fn reply_parts(item: &Item) -> Vec<(usize, Part)> {
     match item {
         Item::Reply { text, .. } => parts(text).into_iter().enumerate().collect(),
+        Item::Command { command, .. } => vec![(0, Part::Code(command.clone()))],
         _ => Vec::new(),
     }
 }
@@ -432,6 +438,7 @@ fn item_class(item: &Item) -> &'static str {
         } => "copilot-item copilot-user pending",
         Item::User { .. } => "copilot-item copilot-user",
         Item::Reply { .. } => "copilot-item copilot-reply",
+        Item::Command { .. } => "copilot-item copilot-command",
         Item::Thinking { .. } => "copilot-item copilot-thinking subtle",
         Item::Tool { .. } => "copilot-item copilot-tool subtle",
         Item::Ended { .. } | Item::Notice(_) => "copilot-item copilot-notice subtle",
@@ -823,6 +830,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 .children(|item| {
                     let entry = item.value;
                     let reply = |item: &Item| matches!(item, Item::Reply { .. });
+                    let command = |item: &Item| matches!(item, Item::Command { .. });
                     col()
                         .class(entry.map(|(_, item)| item_class(item).to_owned()))
                         .fill((
@@ -831,11 +839,16 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                                     .selectable(true)
                                     .content(entry.map(|(_, item)| item_text(item)))
                             }),
-                            when(entry.map(move |(_, item)| reply(item)), move || {
-                                each(entry.map(|(_, item)| reply_parts(item)))
-                                    .key(|(index, part)| (*index, matches!(part, Part::Code(_))))
-                                    .children(|part| part_widget(part.value.get().1))
-                            }),
+                            when(
+                                entry.map(move |(_, item)| reply(item) || command(item)),
+                                move || {
+                                    each(entry.map(|(_, item)| reply_parts(item)))
+                                        .key(|(index, part)| {
+                                            (*index, matches!(part, Part::Code(_)))
+                                        })
+                                        .children(|part| part_widget(part.value.get().1))
+                                },
+                            ),
                         ))
                 }),
             ),

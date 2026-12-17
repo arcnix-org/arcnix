@@ -73,6 +73,8 @@ pub enum Item {
         error: Option<String>,
         tokens: Option<(u64, u64)>,
     },
+    /// A command the model suggested; nothing ran.
+    Command { command: String, reason: String },
     /// Something the worker tells the person.
     Notice(String),
 }
@@ -729,6 +731,13 @@ impl<H: ToolHost> Worker<H> {
             "peer/tool/call" => match self.executor.on_call(self.generation(), &params) {
                 Handled::Asking(card) => {
                     self.cards.insert(card.call_id.clone(), *card);
+                }
+                Handled::Drafted(draft) => {
+                    let transcript = self.transcripts.entry(draft.session_id).or_default();
+                    transcript.items.push(Item::Command {
+                        command: draft.command,
+                        reason: draft.reason,
+                    });
                 }
                 Handled::Answered(Some(Kind::LimitReached)) => {
                     let turn_id = params.get("turn_id").and_then(Value::as_str);
@@ -1405,5 +1414,40 @@ mod tests {
             1,
             "an ended turn is left alone"
         );
+    }
+
+    /// A command draft appears once in its conversation, and nothing runs.
+    #[test]
+    fn a_command_draft_appears_in_its_conversation() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let g = worker.generation();
+        let args = json!({"command": "journalctl -u nginx -n 50", "reason": "The last errors."});
+        let call = json!({
+            "call_id": "call-1", "session_id": a, "turn_id": "T", "tool_call_id": "tc-1",
+            "name": "arcnix.command.draft", "args_digest": args_digest(&args), "args": args,
+            "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
+        });
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call.clone()));
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+        let commands: Vec<_> = worker
+            .transcript(&a)
+            .unwrap()
+            .items()
+            .iter()
+            .filter(|item| matches!(item, Item::Command { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            commands,
+            [Item::Command {
+                command: "journalctl -u nginx -n 50".into(),
+                reason: "The last errors.".into()
+            }]
+        );
+        let results = arrived(&asked, "peer/tool/result", 2);
+        assert_eq!(results[0]["data"], executor::draft_receipt());
+        assert_eq!(worker.cards().count(), 0);
     }
 }

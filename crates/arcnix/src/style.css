@@ -3867,6 +3867,7 @@ button,
 .copilot-code-text { display: block; overflow: auto; padding: 9px 12px; white-space: pre; font: var(--font-code) 'Cascadia Code', Consolas, monospace; }
 .copilot-copy { position: absolute; top: 4px; right: 4px; padding: 2px 8px; font-size: 12px; }
 .copilot-copy.copied { opacity: .6; }
+.copilot-command { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
 .copilot-cards { display: flex; flex-direction: column; gap: 8px; flex: none; max-height: 45%; overflow: auto; }
 .copilot-card { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
 .copilot-card-content { max-height: 200px; overflow: auto; white-space: pre-wrap; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }

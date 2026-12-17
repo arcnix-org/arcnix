@@ -340,6 +340,24 @@ pub enum Handled {
     Undelivered(Option<Kind>),
     /// A repeated delivery was answered with a receipt or the earlier error kind.
     Replayed(Option<Kind>),
+    /// A command draft was answered at once with its receipt; the panel shows it.
+    Drafted(Box<CommandDraft>),
+}
+
+/// A command the model suggested, for the person to review. Nothing runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandDraft {
+    pub call_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    /// One checked line: see [`super::args`].
+    pub command: String,
+    pub reason: String,
+}
+
+/// What the model gets for a draft: it was shown, and nothing ran.
+pub fn draft_receipt() -> Value {
+    serde_json::json!({"shown": true, "ran": false})
 }
 
 /// Reads tool results from a server.
@@ -537,6 +555,20 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 },
             );
             match (problem, args) {
+                // A draft reads nothing: it is answered at once and shown.
+                (None, Some(Args::Draft { command, reason })) => {
+                    let draft = CommandDraft {
+                        call_id: call.call_id.clone(),
+                        session_id: call.session_id.clone(),
+                        turn_id: call.turn_id.clone(),
+                        command,
+                        reason,
+                    };
+                    return match self.answer(&mut inner, &call.call_id, Ok(draft_receipt())) {
+                        Handled::Answered(None) => Handled::Drafted(Box::new(draft)),
+                        other => other,
+                    };
+                }
                 (None, Some(args)) => (call, identity, args),
                 (problem, _) => {
                     let kind = problem.unwrap_or(Kind::InvalidArgs);
@@ -2058,5 +2090,34 @@ mod tests {
             .sum();
         assert!(sent <= TURN_MAX_RESULT_BYTES);
         assert_eq!(sent, fit * size);
+    }
+
+    /// A command draft reads nothing and runs nothing: it is answered at once with a receipt and
+    /// shown. A repeated delivery gets the receipt again, not a second draft.
+    #[test]
+    fn a_command_draft_is_shown_and_answered_at_once() {
+        let rig = rig();
+        let draft = frame(
+            "S",
+            "arcnix.command.draft",
+            json!({"command": "systemctl status nginx", "reason": "To see why it stopped."}),
+        );
+        let Handled::Drafted(shown) = rig.deliver(&draft) else {
+            panic!("a draft")
+        };
+        assert_eq!(
+            (
+                shown.session_id.as_str(),
+                shown.command.as_str(),
+                shown.reason.as_str()
+            ),
+            ("S", "systemctl status nginx", "To see why it stopped.")
+        );
+        assert_eq!(shown.turn_id, draft["turn_id"].as_str().unwrap());
+        assert_eq!(rig.host.reads(), 0);
+        assert_eq!(rig.sink.results().len(), 1);
+        assert_eq!(rig.sink.results()[0]["data"], draft_receipt());
+        assert_eq!(rig.deliver(&draft), Handled::Replayed(None));
+        assert_eq!(rig.host.reads(), 0);
     }
 }
