@@ -691,7 +691,10 @@ pub(crate) fn toggle(ui: Ui) -> impl Widget {
         .pressed(state.map(|s| panel(s).open))
         .fill((
             icons::glyph(Icon::Assistant),
-            text().content(i18n::bind("Copilot")),
+            // Hidden in a narrow header; the button keeps its accessible name.
+            text()
+                .class("copilot-toggle-label")
+                .content(i18n::bind("Copilot")),
         ))
         .on_press(move || ui.toggle_copilot())
 }

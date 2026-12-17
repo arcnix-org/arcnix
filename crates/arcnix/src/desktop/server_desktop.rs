@@ -993,63 +993,67 @@ impl Ui {
     }
 }
 
+/// The tab strip, which scrolls when the tabs do not fit, and the Copilot toggle in a slot of its
+/// own beside it, so it stays visible however many tabs are open.
 pub(crate) fn tabs(ui: Ui) -> impl Widget {
     let state = ui.state;
     let copilot = ui.clone();
-    row().class("workbench-tabs").fill((
-        each(state.map(|s| s.workbench.tabs.clone()))
-            .key(|tab| *tab as u8)
-            .children(move |item| {
-                let tab = item.value.get();
-                let choose = ui.clone();
-                let close = ui.clone();
-                let fullscreen_ui = ui.clone();
-                row()
-                    .class(state.map(move |s| {
-                        if s.workbench.active == tab {
-                            "workbench-tab active"
-                        } else {
-                            "workbench-tab"
-                        }
-                        .to_owned()
-                    }))
-                    .fill((
-                        sapid::button()
-                            .class("workbench-tab-select")
-                            .name(i18n::bind(tab.label()))
-                            .pressed(state.map(move |s| s.workbench.active == tab))
-                            .fill((
-                                icons::glyph(tab.icon()),
-                                text().content(i18n::bind(tab.label())),
-                            ))
-                            .on_press(move || choose.switch_workbench(tab)),
-                        when(tab == Tab::Desktop, move || {
-                            fullscreen_action(fullscreen_ui.clone(), false)
-                        }),
-                        when(tab != Tab::Home, move || {
-                            close_action(match tab {
-                                Tab::Desktop => "Close Desktop tab",
-                                Tab::PortForwarding => "Close Port forwarding tab",
-                                _ => "Close Transfer files tab",
-                            })
-                            .class("icon-button workbench-tab-close")
-                            .on_press({
-                                let close = close.clone();
-                                move || {
-                                    close.state.revise(|s| {
-                                        if tab == Tab::PortForwarding {
-                                            port_forwarding_ui::dismiss(s);
-                                        }
-                                        if s.workbench.active == tab {
-                                            select_tab(s, Tab::Home);
-                                        }
-                                        s.workbench.tabs.retain(|open| *open != tab);
-                                    });
-                                }
-                            })
-                        }),
-                    ))
-            }),
+    fragment((
+        row().class("workbench-tabs").fill(
+            each(state.map(|s| s.workbench.tabs.clone()))
+                .key(|tab| *tab as u8)
+                .children(move |item| {
+                    let tab = item.value.get();
+                    let choose = ui.clone();
+                    let close = ui.clone();
+                    let fullscreen_ui = ui.clone();
+                    row()
+                        .class(state.map(move |s| {
+                            if s.workbench.active == tab {
+                                "workbench-tab active"
+                            } else {
+                                "workbench-tab"
+                            }
+                            .to_owned()
+                        }))
+                        .fill((
+                            sapid::button()
+                                .class("workbench-tab-select")
+                                .name(i18n::bind(tab.label()))
+                                .pressed(state.map(move |s| s.workbench.active == tab))
+                                .fill((
+                                    icons::glyph(tab.icon()),
+                                    text().content(i18n::bind(tab.label())),
+                                ))
+                                .on_press(move || choose.switch_workbench(tab)),
+                            when(tab == Tab::Desktop, move || {
+                                fullscreen_action(fullscreen_ui.clone(), false)
+                            }),
+                            when(tab != Tab::Home, move || {
+                                close_action(match tab {
+                                    Tab::Desktop => "Close Desktop tab",
+                                    Tab::PortForwarding => "Close Port forwarding tab",
+                                    _ => "Close Transfer files tab",
+                                })
+                                .class("icon-button workbench-tab-close")
+                                .on_press({
+                                    let close = close.clone();
+                                    move || {
+                                        close.state.revise(|s| {
+                                            if tab == Tab::PortForwarding {
+                                                port_forwarding_ui::dismiss(s);
+                                            }
+                                            if s.workbench.active == tab {
+                                                select_tab(s, Tab::Home);
+                                            }
+                                            s.workbench.tabs.retain(|open| *open != tab);
+                                        });
+                                    }
+                                })
+                            }),
+                        ))
+                }),
+        ),
         when(COPILOT_PREVIEW, move || {
             copilot_panel::toggle(copilot.clone())
         }),

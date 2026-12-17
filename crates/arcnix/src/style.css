@@ -3856,6 +3856,23 @@ button,
 .workspace-dock { display: flex !important; flex-direction: row; flex: 1; min-width: 0; min-height: 0; }
 .copilot-panel { position: relative; flex: none; max-width: min(60%, calc(100% - 360px)); min-width: 300px; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--surface); border-left: 1px solid var(--line); }
 .navigation-shell.desktop-fullscreen .copilot-panel { display: none !important; }
+/* While docked, the workspace (360 px) and the panel (300 px) need 660 px together. The server
+   sidebar gives way first, down to its minimum; its saved width is kept and returns when the panel
+   closes. A window too narrow even then gets the compact fallback: the panel covers the
+   workspace's right edge. */
+.navigation-shell:has(.copilot-panel) > .server-explorer { flex-shrink: 1; }
+.navigation-shell:has(.copilot-panel) > .main-panel { min-width: 660px; }
+@media (max-width: 899px) {
+  .navigation-shell:has(.copilot-panel) > .main-panel { min-width: 0; }
+  .workspace-dock { position: relative; }
+  .copilot-panel { position: absolute; top: 0; right: 0; bottom: 0; z-index: 30; max-width: 100%; box-shadow: -4px 0 12px rgba(0, 0, 0, .08); }
+}
+/* The Copilot toggle has its own slot beside the scrolling tabs, so it is never scrolled away. In
+   a narrow header it shows its icon only. */
+.page-header.workspace-header { container: workspace-header / inline-size; }
+.workspace-header > .copilot-toggle { flex: none; height: 34px; border-radius: 7px; }
+.workspace-header > .copilot-toggle > .action-glyph { display: block; }
+@container workspace-header (max-width: 640px) { .copilot-toggle-label { display: none; } }
 .copilot-splitter { position: absolute; top: 0; bottom: 0; left: -4px; width: 8px; cursor: col-resize; z-index: 1; }
 .copilot-splitter:focus-visible { outline: 2px solid var(--accent); }
 .copilot-header { display: flex; align-items: center; gap: 8px; flex: none; }
