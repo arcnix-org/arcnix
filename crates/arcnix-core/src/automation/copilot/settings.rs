@@ -456,6 +456,20 @@ pub fn recipient(settings: &AiSettings, route: &Route) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(identity)))
 }
 
+/// Who receives what the copilot sends, as the person reads it: the provider, its model and
+/// endpoint (design: How consent works, the card).
+pub fn label(settings: &AiSettings) -> String {
+    match settings.preset() {
+        Some(preset) => format!(
+            "{} · {} · {}",
+            preset.label,
+            settings.model,
+            settings.endpoint()
+        ),
+        None => String::new(),
+    }
+}
+
 /// The account counter a key update leaves: the same for a rotation, the next for another
 /// account.
 pub fn account_after(settings: &AiSettings, account: Account) -> u64 {

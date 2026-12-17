@@ -19,16 +19,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use super::connection::{Connection, Event};
 use super::conversations::Index;
 use super::executor::ToolHost;
-use super::host::{Command, ConversationView, Done, Handover, Host, Refusal};
-use super::runtime::{Layout, Owner, Snapshot};
+use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
+use super::runtime::{self, Layout, Owner, Snapshot};
 use super::session::Blocked;
-use super::settings::{Committed, Freshness, KeyStore, freshness, read_committed};
+use super::settings::{self, Committed, Freshness, KeyStore, freshness, read_committed};
 use super::worker::Worker;
 
 /// How often, at least, the settings are compared with the running snapshot.
@@ -50,6 +50,46 @@ pub struct Started {
     pub events: Receiver<Event>,
     /// Terminates the runtime at once and reaps it.
     pub stop: Box<dyn FnOnce()>,
+}
+
+/// Starts the installed package's runtime.
+pub struct Package {
+    pub executable: PathBuf,
+    /// The app's version, told to the runtime in the handshake.
+    pub version: String,
+}
+
+impl Starter for Package {
+    fn start(
+        &mut self,
+        owner: &Owner,
+        snapshot: &Snapshot,
+        committed: &Committed,
+    ) -> Result<Started, String> {
+        // Octos's socket folder exists on Unix only; elsewhere the runtime starts without one.
+        #[cfg(unix)]
+        let directory = runtime::runtime_dir().ok();
+        #[cfg(not(unix))]
+        let directory: Option<PathBuf> = None;
+        let (mut runtime, _) = owner
+            .launch(
+                &self.executable,
+                snapshot,
+                committed,
+                directory.as_deref(),
+                &self.version,
+            )
+            .map_err(|error| error.to_string())?;
+        let events = std::mem::replace(&mut runtime.events, mpsc::channel().1);
+        Ok(Started {
+            connection: Arc::clone(&runtime.connection),
+            events,
+            // Terminated at once: it can start no further provider request.
+            stop: Box::new(move || {
+                let _ = runtime.stop(Duration::ZERO);
+            }),
+        })
+    }
 }
 
 /// Whether the copilot runs, and why not.
@@ -77,6 +117,12 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     checked: Option<Instant>,
     /// Each server's SSH connection generation, kept across restarts and while no runtime runs.
     ssh: HashMap<String, Option<u64>>,
+    /// Where messages go now, while a runtime runs; kept current with the saved configuration.
+    destination: Option<Destination>,
+    /// The provider, model and endpoint the running runtime was started with.
+    label: String,
+    /// The views last returned by [`Self::views_changed`].
+    shown: Option<Vec<(String, ConversationView)>>,
     /// A digest of the configuration file as last checked: a change re-checks every session's
     /// server binding (identity, account, permission) without waiting for a command.
     saved: Option<u64>,
@@ -111,6 +157,9 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             handover: None,
             checked: None,
             ssh: HashMap::new(),
+            destination: None,
+            label: String::new(),
+            shown: None,
             saved: None,
         }
     }
@@ -129,6 +178,25 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     /// The recipient of the running runtime.
     pub fn recipient(&self) -> Option<&str> {
         self.host.as_ref().map(|host| host.snapshot().recipient())
+    }
+
+    /// The views, when they differ from those last returned. Called after each input and each
+    /// tick, so what periodic work changed (an expired card, a saved server change, a restart)
+    /// reaches the panel without waiting for another input.
+    pub fn views_changed(&mut self) -> Option<Vec<(String, ConversationView)>> {
+        let mut views = self.views();
+        views.sort_by(|a, b| a.0.cmp(&b.0));
+        if self.shown.as_ref() == Some(&views) {
+            return None;
+        }
+        self.shown = Some(views.clone());
+        Some(views)
+    }
+
+    /// Where messages go now, for the panel to show and to send with; `None` while no runtime
+    /// runs.
+    pub fn destination(&self) -> Option<&Destination> {
+        self.destination.as_ref()
     }
 
     /// The messages of a runtime started since the last call, for the caller to deliver.
@@ -152,6 +220,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
                 if let Some(handover) = self.handover.take() {
                     host.adopt(handover);
                 }
+                self.destination = Some(host.destination(&self.label));
                 self.host = Some(host);
                 self.down = None;
                 Ok(())
@@ -187,6 +256,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             .preset()
             .map(|preset| preset.label.to_owned())
             .unwrap_or_default();
+        self.label = settings::label(committed.settings());
         self.stop = Some(started.stop);
         self.events = Some(started.events);
         Ok(Host::new(
@@ -208,6 +278,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             stop();
         }
         self.events = None;
+        self.destination = None;
         self.down = Some((reason.into(), freshness(&self.settings).ok()));
     }
 
@@ -239,6 +310,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
                 self.saved = saved;
                 if let Some(host) = &mut self.host {
                     host.refresh_all();
+                    self.destination = Some(host.destination(&self.label));
                 }
             }
             return false;
@@ -335,6 +407,7 @@ mod tests {
 
     use super::super::connection::Inbound;
     use super::super::executor;
+    use super::super::host::Expected;
     use super::super::host::tests::{save_server, save_server_as};
     use super::super::servers::Level;
     use super::super::session::tests::{Asked, World, faithful, runtime};
@@ -343,10 +416,16 @@ mod tests {
     use super::super::worker::Item;
     use super::*;
 
+    /// Reads one line of any file range; every other read fails.
     struct NoReads;
     impl ToolHost for NoReads {
-        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
-            Err("not in this test".into())
+        fn fetch(&self, args: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+            match args {
+                executor::Args::Read { .. } => {
+                    Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
+                }
+                _ => Err("not in this test".into()),
+            }
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
             Vec::new()
@@ -453,11 +532,21 @@ mod tests {
         (supervisor, scripted, keys, settings, _root)
     }
 
-    fn send(session: Option<&str>) -> Command {
+    /// A message as the panel sends it: for the destination shown now.
+    fn send(supervisor: &Supervisor<NoReads, Scripted, Keys>, session: Option<&str>) -> Command {
+        let expected = supervisor.destination().map_or(
+            Expected {
+                recipient: String::new(),
+                generation: 0,
+                identity: None,
+            },
+            |destination| destination.expected("server-1"),
+        );
         Command::Send {
             server: "server-1".into(),
             session: session.map(str::to_owned),
             text: "Why is nginx down?".into(),
+            expected,
         }
     }
 
@@ -496,7 +585,7 @@ mod tests {
     #[test]
     fn a_model_change_while_idle_restarts_and_the_conversation_continues() {
         let (mut supervisor, scripted, _keys, settings, _root) = running();
-        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+        let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
             panic!("a new conversation")
         };
         let (first, _) = scripted.runtime(0);
@@ -529,7 +618,7 @@ mod tests {
             "opened again at once"
         );
         assert!(matches!(
-            supervisor.handle(send(Some(&session))),
+            supervisor.handle(send(&supervisor, Some(&session))),
             Ok(Done::Shown(_))
         ));
         assert_eq!(scripted.writes(1, "turn/start").len(), 1);
@@ -547,7 +636,7 @@ mod tests {
     #[test]
     fn an_endpoint_change_during_streaming_restarts_within_the_interval() {
         let (mut supervisor, scripted, _keys, settings, _root) = running();
-        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+        let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
             panic!("a new conversation")
         };
         let (first, _) = scripted.runtime(0);
@@ -621,10 +710,14 @@ mod tests {
         );
         assert!(matches!(after.items.last(), Some(Item::Notice(_))));
 
-        assert!(supervisor.handle(send(Some(&session))).is_err());
+        assert!(
+            supervisor
+                .handle(send(&supervisor, Some(&session)))
+                .is_err()
+        );
         assert!(scripted.writes(1, "turn/start").is_empty());
         assert!(
-            matches!(supervisor.handle(send(None)), Ok(Done::Shown(other)) if other != session)
+            matches!(supervisor.handle(send(&supervisor, None)), Ok(Done::Shown(other)) if other != session)
         );
         assert_eq!(scripted.writes(1, "turn/start").len(), 1);
         assert!(scripted.writes(0, "user_question/respond").is_empty());
@@ -649,7 +742,7 @@ mod tests {
         supervisor.tick(now + 2 * CHECK_INTERVAL);
         assert_eq!(scripted.starts(), 1, "no attempt until the settings change");
         assert!(matches!(
-            supervisor.handle(send(None)),
+            supervisor.handle(send(&supervisor, None)),
             Err(Refusal::Stopped(_))
         ));
 
@@ -660,12 +753,13 @@ mod tests {
     }
 
     /// Between ticks, a tool call and a send each run the check first: a call from the runtime of
-    /// the old settings gets no answer, and a send after the launch profile was replaced reaches
-    /// only the runtime started for it.
+    /// the old settings gets no answer. A message sent before the launch profile was replaced is
+    /// refused when the check restarts the runtime, and one sent after reaches only the runtime
+    /// started for it.
     #[test]
     fn calls_and_sends_between_ticks_reach_only_a_current_runtime() {
         let (mut supervisor, scripted, _keys, settings, _root) = running();
-        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+        let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
             panic!("a new conversation")
         };
         let (first, _) = scripted.runtime(0);
@@ -690,11 +784,13 @@ mod tests {
         let profile = supervisor.layout.profile_path();
         std::fs::write(&profile, "{}").unwrap();
         assert!(!layout.profile_unchanged(&supervisor.layout));
+        let queued = send(&supervisor, Some(&session));
+        assert_eq!(supervisor.handle(queued), Err(Refusal::Moved));
+        assert_eq!(scripted.starts(), 3, "the profile was configured again");
         assert!(matches!(
-            supervisor.handle(send(Some(&session))),
+            supervisor.handle(send(&supervisor, Some(&session))),
             Ok(Done::Shown(_))
         ));
-        assert_eq!(scripted.starts(), 3, "the profile was configured again");
         assert!(scripted.writes(1, "turn/start").is_empty());
         assert_eq!(scripted.writes(2, "turn/start").len(), 1);
     }
@@ -709,6 +805,7 @@ mod tests {
             supervisor.state(),
             State::Down("the runtime did not start".into())
         );
+        assert!(supervisor.destination().is_none(), "nothing to send to");
         let now = Instant::now();
         for n in 1..=3 {
             supervisor.tick(now + n * CHECK_INTERVAL);
@@ -719,6 +816,7 @@ mod tests {
         supervisor.tick(now + 4 * CHECK_INTERVAL);
         assert_eq!(scripted.attempts.load(Ordering::SeqCst), 3);
         assert_eq!(supervisor.state(), State::Running);
+        assert!(supervisor.destination().is_some());
     }
 
     /// A server's host key changed in the saved configuration: within the interval, without any
@@ -726,7 +824,7 @@ mod tests {
     #[test]
     fn a_saved_server_change_is_applied_within_the_interval() {
         let (mut supervisor, _scripted, _keys, settings, _root) = running();
-        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+        let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
             panic!("a new conversation")
         };
         assert!(view(&supervisor, &session).registered);
@@ -759,7 +857,7 @@ mod tests {
             generation: Some(generation),
         };
         supervisor.handle(connected(4)).unwrap();
-        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+        let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
             panic!("a new conversation")
         };
         scripted.failing.store(true, Ordering::SeqCst);
@@ -786,5 +884,126 @@ mod tests {
         }));
         // The reader was asked, and this test's reader reads nothing.
         assert_eq!(first_result_kind(&scripted, n), json!("failed"));
+    }
+
+    /// Slice 5 review 5: a first message is bound to the destination shown when it was sent. Sent
+    /// under recipient A and handled after endpoint B was saved, it is refused before any
+    /// conversation starts: B's runtime gets no turn and the index no new conversation. The same
+    /// text sent again for the destination now shown goes to B.
+    #[test]
+    fn a_queued_first_message_never_reaches_a_recipient_it_was_not_sent_for() {
+        let (mut supervisor, scripted, _keys, settings, root) = running();
+        let shown = supervisor.destination().unwrap().clone();
+        let queued = send(&supervisor, None);
+        save_settings_now(&settings, |ai| {
+            ai.endpoint = "http://127.0.0.1:10/v1".into()
+        })
+        .unwrap();
+
+        assert_eq!(supervisor.handle(queued), Err(Refusal::Moved));
+        assert_eq!(scripted.starts(), 2);
+        let now = supervisor.destination().unwrap().clone();
+        assert_ne!(now.recipient, shown.recipient);
+        assert!(now.label.contains("127.0.0.1:10"), "{}", now.label);
+        assert!(scripted.writes(1, "turn/start").is_empty());
+        assert!(
+            scripted.writes(1, "session/open").is_empty(),
+            "no conversation started"
+        );
+        let index = super::super::conversations::Index::load(supervisor.layout.base()).unwrap();
+        let identity = &shown.identities["server-1"];
+        for recipient in [&shown.recipient, &now.recipient] {
+            assert!(
+                index.resume(identity, recipient).is_none(),
+                "no conversation started"
+            );
+        }
+        let _ = root;
+
+        assert!(matches!(
+            supervisor.handle(send(&supervisor, None)),
+            Ok(Done::Shown(_))
+        ));
+        assert_eq!(scripted.writes(1, "turn/start").len(), 1);
+        assert!(scripted.writes(0, "turn/start").is_empty());
+
+        // A model change keeps the recipient but replaces the runtime: a message sent before it is
+        // refused too.
+        let queued = send(&supervisor, None);
+        save_settings_now(&settings, |ai| ai.model = "other-model".into()).unwrap();
+        assert_eq!(supervisor.handle(queued), Err(Refusal::Moved));
+        assert_eq!(scripted.starts(), 3);
+        assert_eq!(supervisor.destination().unwrap().recipient, now.recipient);
+        assert!(scripted.writes(2, "turn/start").is_empty());
+    }
+
+    /// The destination follows the saved configuration while idle: a new host key changes the
+    /// server's identity there, and a message sent for the old one is refused.
+    #[test]
+    fn the_destination_follows_saved_identity_changes() {
+        let (mut supervisor, _scripted, _keys, settings, _root) = running();
+        let before = supervisor.destination().unwrap().identities["server-1"].clone();
+        let queued = send(&supervisor, None);
+        save_server_as(&settings, 7, Level::AskBeforeContent, "deploy");
+        supervisor.tick(Instant::now() + CHECK_INTERVAL);
+        let after = supervisor.destination().unwrap().identities["server-1"].clone();
+        assert_ne!(before, after);
+        assert_eq!(supervisor.handle(queued), Err(Refusal::Moved));
+        assert!(matches!(
+            supervisor.handle(send(&supervisor, None)),
+            Ok(Done::Shown(_))
+        ));
+    }
+
+    /// Slice 5 review 5: what periodic work changes reaches the panel with no further input. An
+    /// open card's expiry and a saved username change while idle each produce new views; an
+    /// unchanged tick produces none.
+    #[test]
+    fn idle_changes_are_reported_without_an_input() {
+        let (mut supervisor, scripted, _keys, settings, _root) = running();
+        let connected = Command::Connected {
+            server: "server-1".into(),
+            generation: Some(1),
+        };
+        supervisor.handle(connected).unwrap();
+        let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
+            panic!("a new conversation")
+        };
+        let (connection, _) = scripted.runtime(0);
+        let args = json!({"path": "/etc/nginx/nginx.conf"});
+        supervisor.on_event(Event::Inbound(Inbound {
+            generation: connection.generation(),
+            seq: 0,
+            method: "peer/tool/call".into(),
+            params: json!({
+                "call_id": "call-1", "session_id": session, "turn_id": "T", "tool_call_id": "tc-1",
+                "name": "arcnix.files.read", "args_digest": super::super::canonical::args_digest(&args),
+                "args": args, "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
+            }),
+            id: None,
+        }));
+        let views = supervisor.views_changed().unwrap();
+        assert_eq!(views[0].1.cards.len(), 1);
+        assert!(supervisor.views_changed().is_none(), "nothing new");
+
+        let start = Instant::now();
+        supervisor.tick(start + Duration::from_secs(60));
+        assert!(
+            supervisor.views_changed().is_none(),
+            "the card is still open"
+        );
+        supervisor.tick(start + Duration::from_secs(181));
+        let views = supervisor.views_changed().expect("the expiry is reported");
+        assert!(views[0].1.cards.is_empty());
+
+        save_server_as(&settings, 42, Level::AskBeforeContent, "root");
+        supervisor.tick(start + Duration::from_secs(183));
+        let views = supervisor
+            .views_changed()
+            .expect("the identity change is reported");
+        assert!(views[0].1.read_only.is_some());
+        assert!(!views[0].1.registered);
+        supervisor.tick(start + Duration::from_secs(185));
+        assert!(supervisor.views_changed().is_none());
     }
 }

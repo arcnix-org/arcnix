@@ -881,7 +881,7 @@ mod tests {
     struct Host;
     impl ToolHost for Host {
         fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
-            Ok(json!({"lines": ["listen 80;"]}))
+            Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
             Vec::new()

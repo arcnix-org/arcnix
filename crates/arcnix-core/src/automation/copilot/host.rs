@@ -1,10 +1,15 @@
 //! The copilot's command side: what the panel asks for, handled on the worker's thread.
 //!
-//! The panel sends only the server's id and what the person did. Everything else is read from the
+//! The panel sends the server's id and what the person did. Everything else is read from the
 //! saved configuration when the command is handled: the server's identity, account and permission,
 //! and so the tools its session registers. A message queued before a permission change can
 //! therefore never register the tools that were taken away, and a conversation of another
 //! identity is never opened at all.
+//!
+//! A message also carries the [`Destination`] the panel showed when it was sent: the recipient,
+//! the runtime connection and the server's identity. A message handled after any of them changed
+//! is refused before a conversation is started, so a first message never goes to a provider the
+//! person did not see (design: Registration lifecycle). Its text goes back to the panel.
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +34,8 @@ pub enum Command {
         server: String,
         session: Option<String>,
         text: String,
+        /// The destination the panel showed when the person sent it.
+        expected: Expected,
     },
     Stop {
         session: String,
@@ -55,6 +62,37 @@ pub enum Command {
     },
 }
 
+/// Where messages go now, as the panel shows it: the runtime's recipient, what the person reads
+/// of it, its connection, and the identity of each server that has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Destination {
+    pub recipient: String,
+    /// The provider, model and endpoint the runtime was started with.
+    pub label: String,
+    pub generation: u64,
+    pub identities: BTreeMap<String, Identity>,
+}
+
+/// What a message was sent for, as the panel showed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expected {
+    pub recipient: String,
+    pub generation: u64,
+    /// The server's identity; `None` when it had none.
+    pub identity: Option<Identity>,
+}
+
+impl Destination {
+    /// What a message to `server` is sent for.
+    pub fn expected(&self, server: &str) -> Expected {
+        Expected {
+            recipient: self.recipient.clone(),
+            generation: self.generation,
+            identity: self.identities.get(server).cloned(),
+        }
+    }
+}
+
 /// Why a command did nothing.
 #[derive(Debug, PartialEq)]
 pub enum Refusal {
@@ -69,6 +107,8 @@ pub enum Refusal {
     Send(SendError),
     /// No runtime runs: why.
     Stopped(String),
+    /// The recipient, the runtime or the server's identity changed after the message was sent.
+    Moved,
 }
 
 impl Refusal {
@@ -84,6 +124,9 @@ impl Refusal {
             Self::Config(error) | Self::Index(error) | Self::Open(error) | Self::Stopped(error) => {
                 error.clone()
             }
+            Self::Moved => "Where this message would go changed after you sent it, so it was not \
+                            sent. Check the panel and send it again."
+                .into(),
             Self::Send(SendError::Blocked(blocked)) => blocked.message().into(),
             Self::Send(SendError::Command(error)) => error.to_string(),
             Self::Send(SendError::Call(error)) => error.to_string(),
@@ -273,6 +316,29 @@ impl<H: ToolHost> Host<H> {
         &self.snapshot
     }
 
+    /// Where messages go now: read from the saved configuration. `label` names the recipient.
+    pub fn destination(&self, label: &str) -> Destination {
+        let identities = ConfigStore::at(self.settings.clone())
+            .load()
+            .map(|config| {
+                config
+                    .servers
+                    .iter()
+                    .filter_map(|profile| {
+                        let identity = servers::identity(&config, profile)?;
+                        Some((profile.id.clone(), identity))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Destination {
+            recipient: self.snapshot.recipient().to_owned(),
+            label: label.to_owned(),
+            generation: self.worker.generation(),
+            identities,
+        }
+    }
+
     fn target(&self, server: &str) -> Result<Target, Refusal> {
         let config = ConfigStore::at(self.settings.clone())
             .load()
@@ -347,8 +413,18 @@ impl<H: ToolHost> Host<H> {
                 server,
                 session,
                 text,
+                expected,
             } => {
                 let target = self.target(&server)?;
+                // After the freshness check, before a conversation is started; the send still
+                // passes the checkpoint. A runtime has one recipient, so a new recipient also
+                // means a new generation; both are compared, as the panel showed them.
+                if expected.recipient != self.snapshot.recipient()
+                    || expected.generation != self.worker.generation()
+                    || expected.identity.as_ref() != Some(&target.identity)
+                {
+                    return Err(Refusal::Moved);
+                }
                 let session = match session {
                     Some(session) => session,
                     None => {
@@ -629,18 +705,21 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn send(server: &str, session: Option<&str>) -> Command {
+    /// A message as the panel sends it: for the destination shown now.
+    fn send<H: ToolHost>(host: &Host<H>, server: &str, session: Option<&str>) -> Command {
+        let expected = host.destination("").expected(server);
         Command::Send {
             server: server.into(),
             session: session.map(str::to_owned),
             text: "Why is nginx down?".into(),
+            expected,
         }
     }
 
     #[test]
     fn a_first_message_starts_a_conversation_with_what_the_server_allows() {
         let (mut host, asked, _root) = host(Level::AskBeforeContent);
-        let Ok(Done::Shown(session)) = host.handle(send("server-1", None)) else {
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
         assert_eq!(registered_tools(&asked), [10]);
@@ -661,7 +740,7 @@ pub(crate) mod tests {
             }]
         ));
         assert_eq!(
-            host.handle(send("server-2", None)),
+            host.handle(send(&host, "server-2", None)),
             Err(Refusal::UnknownServer)
         );
     }
@@ -672,12 +751,13 @@ pub(crate) mod tests {
     #[test]
     fn a_message_registers_only_what_the_server_allows_when_it_is_handled() {
         let (mut host, asked, _root) = host(Level::AskBeforeContent);
-        let Ok(Done::Shown(session)) = host.handle(send("server-1", None)) else {
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
         // Lowered while the message waited: the send itself registers the lower set first.
         save_server(&host.settings.clone(), 42, Level::MetadataOnly);
-        host.handle(send("server-1", Some(&session))).unwrap();
+        host.handle(send(&host, "server-1", Some(&session)))
+            .unwrap();
         assert_eq!(registered_tools(&asked), [10, 7]);
         // Raised, then refreshed: registered again at once with the new tools (review 4).
         save_server(&host.settings.clone(), 42, Level::AskBeforeContent);
@@ -687,13 +767,14 @@ pub(crate) mod tests {
         .unwrap();
         assert!(host.view("server-1", &session).registered);
         assert_eq!(registered_tools(&asked), [10, 7, 10]);
-        host.handle(send("server-1", Some(&session))).unwrap();
+        host.handle(send(&host, "server-1", Some(&session)))
+            .unwrap();
         assert_eq!(registered_tools(&asked), [10, 7, 10], "nothing to renew");
 
         save_server(&host.settings.clone(), 42, Level::Off);
         let before = asked.lock().unwrap().len();
         assert_eq!(
-            host.handle(send("server-1", Some(&session))),
+            host.handle(send(&host, "server-1", Some(&session))),
             Err(Refusal::Off)
         );
         assert_eq!(asked.lock().unwrap().len(), before, "nothing written");
@@ -703,21 +784,21 @@ pub(crate) mod tests {
     #[test]
     fn a_conversation_of_another_identity_stays_read_only() {
         let (mut host, asked, _root) = host(Level::AskBeforeContent);
-        let Ok(Done::Shown(session)) = host.handle(send("server-1", None)) else {
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
         // Another host key, and other tools: nothing about the old conversation is opened.
         save_server(&host.settings.clone(), 7, Level::MetadataOnly);
         let before = asked.lock().unwrap().len();
         assert!(matches!(
-            host.handle(send("server-1", Some(&session))),
+            host.handle(send(&host, "server-1", Some(&session))),
             Err(Refusal::Send(SendError::Blocked(Blocked::Conversation(_))))
         ));
         assert_eq!(asked.lock().unwrap().len(), before, "nothing written");
         assert!(host.view("server-1", &session).read_only.is_some());
         // A new conversation with the new identity works.
         assert!(matches!(
-            host.handle(send("server-1", None)),
+            host.handle(send(&host, "server-1", None)),
             Ok(Done::Shown(other)) if other != session
         ));
     }
@@ -726,7 +807,7 @@ pub(crate) mod tests {
     struct Reads;
     impl ToolHost for Reads {
         fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
-            Ok(serde_json::json!({"lines": ["listen 80;"]}))
+            Ok(serde_json::json!({"lines": ["listen 80;"], "version": "v1"}))
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
             Vec::new()
@@ -778,7 +859,7 @@ pub(crate) mod tests {
             generation: Some(1),
         })
         .unwrap();
-        let Ok(Done::Shown(session)) = host.handle(send("server-1", None)) else {
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
         let call = read_call(&host, &session, 1);

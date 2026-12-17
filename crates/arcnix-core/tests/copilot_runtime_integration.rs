@@ -10,21 +10,28 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use anyhow::{Context, Result, ensure};
-use arcnix_core::automation::copilot::connection::Connection;
+use arcnix_core::automation::copilot::connection::{Connection, Event};
+use arcnix_core::automation::copilot::executor::{Args, Identity as Reader, ToolHost};
 use arcnix_core::automation::copilot::handshake::{self, Capabilities};
+use arcnix_core::automation::copilot::host::{Command, Done, Refusal};
 use arcnix_core::automation::copilot::runtime::{
     self, LOCKED_MARKER, Layout, Owner, child_env, command,
 };
+use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
 use arcnix_core::automation::copilot::settings::{
     self, Account, Committed, Expected, KeyStore, read_committed, save_key, save_settings,
 };
+use arcnix_core::automation::copilot::supervisor::{Package, Supervisor};
+use arcnix_core::automation::copilot::worker::Item;
+use arcnix_core::config::model::ServerProfile;
+use arcnix_core::config::store::ConfigStore;
 use arcnix_core::software::octos;
-use serde_json::json;
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 const FAKE_KEY: &str = "fake-key-contract-a";
@@ -39,6 +46,8 @@ struct Request {
     key: &'static str,
     /// The body's length, or `None` for framing the stub does not read, such as chunked.
     body: Option<usize>,
+    /// The body as text, for finding what a message carried.
+    text: String,
 }
 
 /// A provider endpoint on loopback that records every request.
@@ -64,6 +73,13 @@ impl Stub {
     }
     fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
+    }
+    /// The completion requests so far: every request that carries a body.
+    fn completions(&self) -> Vec<Request> {
+        self.requests()
+            .into_iter()
+            .filter(|request| request.method == "POST")
+            .collect()
     }
     /// Waits until no request has arrived for a second, then returns them all.
     fn settle(&self) -> Vec<Request> {
@@ -115,8 +131,9 @@ fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
             _ => {}
         }
     }
+    let mut body = Vec::new();
     if framed {
-        let mut body = vec![0; length];
+        body = vec![0; length];
         reader.read_exact(&mut body)?;
     }
     recorded.lock().unwrap().push(Request {
@@ -124,7 +141,13 @@ fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
         path: path.clone(),
         key,
         body: framed.then_some(length),
+        text: String::from_utf8_lossy(&body).into_owned(),
     });
+    let streamed = serde_json::from_slice::<serde_json::Value>(&body)
+        .is_ok_and(|request| request["stream"] == json!(true));
+    if method == "POST" && streamed {
+        return answer_streamed(stream);
+    }
     let (status, body) = match (method.as_str(), path.as_str()) {
         _ if !framed => ("400 Bad Request", json!({"error": {"message": "framing"}})),
         ("GET", "/v1/models") => (
@@ -146,6 +169,26 @@ fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
         "HTTP/1.0 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )?;
+    Ok(())
+}
+
+/// One short streamed reply, as an OpenAI-compatible server sends it.
+fn answer_streamed(mut stream: TcpStream) -> Result<()> {
+    let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
+        json!({"id": "stub", "object": "chat.completion.chunk", "model": "mock-model",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    };
+    write!(
+        stream,
+        "HTTP/1.0 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+    )?;
+    for event in [
+        chunk(json!({"role": "assistant", "content": "ok"}), json!(null)),
+        chunk(json!({}), json!("stop")),
+    ] {
+        write!(stream, "data: {event}\n\n")?;
+    }
+    write!(stream, "data: [DONE]\n\n")?;
     Ok(())
 }
 
@@ -550,4 +593,176 @@ fn getrandom(bytes: &mut [u8]) {
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(bytes))
         .expect("random bytes");
+}
+
+/// Reads nothing: the conversation in these tests never reaches a server.
+struct NoReads;
+impl ToolHost for NoReads {
+    fn fetch(&self, _: &Args, _: &Reader) -> Result<Value, String> {
+        Err("not in this test".into())
+    }
+    fn known_secrets(&self, _: &Reader) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// A trusted server that allows metadata, saved in the settings at `path`.
+fn save_server(path: &Path) -> Result<()> {
+    let store = ConfigStore::at(path.to_path_buf());
+    let mut config = store.load()?;
+    let mut profile = ServerProfile {
+        id: "server-1".into(),
+        name: "Web".into(),
+        host: "web-01.example.net".into(),
+        port: 22,
+        username: "deploy".into(),
+        ..ServerProfile::default()
+    };
+    let fingerprint = {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD_NO_PAD.encode([42u8; 32]);
+        format!("SHA256:{encoded}")
+    };
+    config.trust_host(&profile.host, 22, &fingerprint)?;
+    let identity = servers::identity(&config, &profile).context("trusted")?;
+    let permission = Permission {
+        level: Level::MetadataOnly,
+        send_names: true,
+    };
+    set_permission(&mut profile, &identity, permission);
+    config.servers.push(profile);
+    store.save(&config)?;
+    Ok(())
+}
+
+/// Delivers the runtime's messages, as the app's thread does between commands.
+fn pump(
+    supervisor: &mut Supervisor<NoReads, Package, FakeKey>,
+    events: &mut Vec<mpsc::Receiver<Event>>,
+) {
+    if let Some(started) = supervisor.take_events() {
+        events.push(started);
+    }
+    let pending: Vec<Event> = events.iter().flat_map(|events| events.try_iter()).collect();
+    for event in pending {
+        supervisor.on_event(event);
+    }
+}
+
+/// Waits until `stub` has received a completion that carries `marker`.
+fn wait_for_completion(stub: &Stub, marker: &str) -> Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        if stub
+            .completions()
+            .iter()
+            .any(|request| request.text.contains(marker))
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!(
+        "no completion carried {marker}: {:?}",
+        targets(&stub.requests())
+    )
+}
+
+/// Requests other than completions are the runtime's own discovery: bodyless GETs of the model
+/// list or the server's properties (decision 10).
+fn only_discovery(phase: &str, requests: &[Request]) {
+    for request in requests.iter().filter(|request| request.method != "POST") {
+        assert!(
+            request.method == "GET"
+                && ["/v1/models", "/props"].contains(&request.path.as_str())
+                && request.body == Some(0),
+            "{phase}: {request:?}"
+        );
+    }
+}
+
+/// Slice 5 review 5, finding 1, with the pinned runtime and two loopback providers. A first
+/// message sent while A was shown and handled after B was saved is refused before a conversation
+/// starts: neither provider receives it. The same text sent again for the destination now shown
+/// reaches B, and A never receives a completion.
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_BINARY, the pinned Octos runtime"]
+fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result<()> {
+    let (a, b) = (Stub::start()?, Stub::start()?);
+    let root = tempfile::tempdir()?;
+    let layout = Layout::open(&root.path().join("apps").join("octos"))?;
+    let executable = binary(&layout)?;
+    let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
+    settings_for(&a, root.path())?;
+    let path = root.path().join("settings").join("config.json");
+    save_server(&path)?;
+    let package = Package {
+        executable,
+        version: "contract".into(),
+    };
+    let mut supervisor = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads));
+    supervisor.start().map_err(anyhow::Error::msg)?;
+    let mut events = Vec::new();
+    pump(&mut supervisor, &mut events);
+    let shown = supervisor.destination().context("running")?.clone();
+    let marker = format!("queued-{}", uuid_v4());
+    let queued = Command::Send {
+        server: "server-1".into(),
+        session: None,
+        text: format!("Is {marker} up?"),
+        expected: shown.expected("server-1"),
+    };
+
+    // Endpoint B is saved before the queued message is handled.
+    let current = settings::current(&path)?;
+    save_settings(&path, &Expected::of(&current), |ai| {
+        ai.endpoint = b.base_url.clone();
+    })?;
+    assert_eq!(supervisor.handle(queued), Err(Refusal::Moved));
+    pump(&mut supervisor, &mut events);
+    let now = supervisor.destination().context("restarted")?.clone();
+    assert_ne!(now.recipient, shown.recipient);
+    assert!(now.label.contains(&b.base_url), "{}", now.label);
+    let (after_a, after_b) = (a.settle(), b.settle());
+    assert_eq!(a.completions(), [], "A: {:?}", targets(&after_a));
+    assert_eq!(b.completions(), [], "B: {:?}", targets(&after_b));
+
+    // Sent again for the destination shown now, it reaches B.
+    let again = Command::Send {
+        server: "server-1".into(),
+        session: None,
+        text: format!("Is {marker} up?"),
+        expected: now.expected("server-1"),
+    };
+    let Ok(Done::Shown(session)) = supervisor.handle(again) else {
+        anyhow::bail!("the fresh message was not sent")
+    };
+    wait_for_completion(&b, &marker)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let replied = |supervisor: &Supervisor<_, _, _>| {
+        supervisor.views().into_iter().any(|(id, view)| {
+            id == session
+                && !view.running
+                && view.items.iter().any(
+                    |item| matches!(item, Item::Reply { text, done: true, .. } if text == "ok"),
+                )
+        })
+    };
+    while !replied(&supervisor) && Instant::now() < deadline {
+        pump(&mut supervisor, &mut events);
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(replied(&supervisor), "{:?}", supervisor.views());
+    let (after_a, after_b) = (a.settle(), b.settle());
+    assert_eq!(a.completions(), [], "A: {:?}", targets(&after_a));
+    only_discovery("A", &after_a);
+    only_discovery("B", &after_b);
+    let carrying = b
+        .completions()
+        .into_iter()
+        .filter(|request| request.text.contains(&marker))
+        .count();
+    assert_eq!(carrying, 1, "B: {:?}", targets(&after_b));
+    drop(supervisor);
+    Ok(())
 }

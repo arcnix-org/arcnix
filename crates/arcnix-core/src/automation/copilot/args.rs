@@ -16,8 +16,9 @@
 //!
 //! [`fit`] then holds each result to its tool's limits, after redaction: the line count asked for,
 //! the tool's byte limit and the result limit with its 1 KiB margin. Logs and terminals keep their
-//! newest lines, a file range its first ones, and the result says how many it left out. A service's
-//! status is only the structured fields listed in [`SERVICE_FIELDS`].
+//! newest lines, a file range its first ones, and the result says how many it left out. A file
+//! range also carries the file's `version` token (design: Tools), which a later edit names. A
+//! service's status is only the structured fields listed in [`SERVICE_FIELDS`].
 use std::fmt;
 
 use serde_json::{Map, Value};
@@ -49,6 +50,8 @@ pub const PATH_MAX_BYTES: usize = 4_096;
 pub const TAB_MAX_BYTES: usize = 128;
 pub const COMMAND_MAX_BYTES: usize = 8_192;
 pub const REASON_MAX_BYTES: usize = 1_024;
+/// A file version token, at most.
+pub const VERSION_MAX_BYTES: usize = 128;
 /// A text field of a service's status, at most.
 pub const SERVICE_FIELD_MAX_BYTES: usize = 256;
 
@@ -301,8 +304,10 @@ pub enum Unfit {
 
 /// Holds a redacted result to its tool's limits; see the module's documentation.
 pub fn fit(args: &Args, mut result: Value) -> Result<Value, Unfit> {
-    if let Args::ServiceStatus { .. } = args {
-        check_service(&result)?;
+    match args {
+        Args::ServiceStatus { .. } => check_service(&result)?,
+        Args::Read { .. } => check_version(&result)?,
+        _ => {}
     }
     if let Some((most, bytes, newest)) = args.lines() {
         cut_lines(&mut result, most, bytes, newest)?;
@@ -311,6 +316,20 @@ pub fn fit(args: &Args, mut result: Value) -> Result<Value, Unfit> {
         return Err(Unfit::TooLarge);
     }
     Ok(result)
+}
+
+/// A file range names the version it was read at: a token, not empty, nothing hidden.
+fn check_version(result: &Value) -> Result<(), Unfit> {
+    match result.get("version").and_then(Value::as_str) {
+        Some(token)
+            if !token.is_empty()
+                && token.len() <= VERSION_MAX_BYTES
+                && !token.chars().any(hidden) =>
+        {
+            Ok(())
+        }
+        _ => Err(Unfit::Shape),
+    }
 }
 
 fn check_service(result: &Value) -> Result<(), Unfit> {
@@ -697,10 +716,27 @@ mod tests {
             start: 1,
             end: 3,
         };
+        let mut file = lines(5, 2);
+        file["version"] = json!("v7");
         assert_eq!(
-            fit(&read, lines(5, 2)).unwrap(),
-            json!({"lines": ["00", "01", "02"], "omitted_lines": 2})
+            fit(&read, file).unwrap(),
+            json!({"lines": ["00", "01", "02"], "omitted_lines": 2, "version": "v7"})
         );
+        // A file range without a usable version token is not sent.
+        let tokens = [
+            None,
+            Some(json!("")),
+            Some(json!(7)),
+            Some(json!("v\n1")),
+            Some(json!("x".repeat(VERSION_MAX_BYTES + 1))),
+        ];
+        for token in tokens {
+            let mut file = lines(2, 2);
+            if let Some(token) = token {
+                file["version"] = token;
+            }
+            assert_eq!(fit(&read, file), Err(Unfit::Shape));
+        }
 
         // 200 lines of 99 bytes: 20,000 bytes of text, more than a terminal's 16 KiB.
         let terminal = Args::Terminal {

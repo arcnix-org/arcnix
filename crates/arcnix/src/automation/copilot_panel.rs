@@ -49,6 +49,9 @@ pub(crate) struct Shared {
     /// What the worker reports, by session id.
     pub(crate) views: Arc<HashMap<String, View>>,
     pub(crate) commands: Option<Sender<copilot_thread::Input>>,
+    /// Where messages go now, as the thread last reported it: what the panel shows, and what a
+    /// message is sent for.
+    pub(crate) destination: Option<arcnix_core::automation::copilot::host::Destination>,
     /// Each server's SSH connection generation, as the thread last heard it.
     pub(crate) connections: HashMap<String, u64>,
 }
@@ -313,12 +316,25 @@ pub(crate) fn current_status(s: &State) -> Status {
     })
 }
 
-/// Who receives what the copilot sends: the provider, its model and endpoint (design: How
-/// consent works, the card).
-fn recipient_label(ai: &arcnix_core::automation::ai::AiSettings) -> String {
-    match ai.preset() {
-        Some(preset) => format!("{} · {} · {}", preset.label, ai.model, ai.endpoint()),
-        None => String::new(),
+/// The message in the composer, sent for the destination the panel shows now; none while no
+/// runtime runs.
+fn send_command(s: &State) -> Option<Command> {
+    let server = s.selected.clone()?;
+    let panel = panel(s);
+    Some(Command::Send {
+        expected: s.copilot.destination.as_ref()?.expected(&server),
+        server,
+        session: panel.conversation.clone(),
+        text: panel.composer.clone(),
+    })
+}
+
+/// Who receives what the copilot sends: the running runtime's recipient, whichever window saved
+/// it; while none runs, what this window's settings name.
+fn recipient_label(s: &State) -> String {
+    match &s.copilot.destination {
+        Some(destination) => destination.label.clone(),
+        None => copilot_settings::label(&s.config.settings.ai),
     }
 }
 
@@ -495,11 +511,7 @@ impl Ui {
             if !can_send(&status, view(s), &panel.composer) {
                 return None;
             }
-            Some(Command::Send {
-                server: s.selected.clone()?,
-                session: panel.conversation.clone(),
-                text: panel.composer.clone(),
-            })
+            send_command(s)
         });
         if let Some(command) = command
             && self.copilot_command(command)
@@ -704,13 +716,9 @@ fn card_widget(ui: Ui, card: CardView) -> impl Widget {
                 card.redactions,
                 i18n::translate("redactions")
             )),
-            text().class("subtle").content(state.map(|s| {
-                format!(
-                    "{} {}",
-                    i18n::translate("Goes to"),
-                    recipient_label(&s.config.settings.ai)
-                )
-            })),
+            text().class("subtle").content(
+                state.map(|s| format!("{} {}", i18n::translate("Goes to"), recipient_label(s))),
+            ),
             when(card.warning.is_some(), move || {
                 text()
                     .class("copilot-card-warning")
@@ -829,9 +837,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                             .unwrap_or_default()
                             .to_owned()
                     }))),
-                    text()
-                        .class("subtle")
-                        .content(state.map(|s| recipient_label(&s.config.settings.ai))),
+                    text().class("subtle").content(state.map(recipient_label)),
                 )),
                 sapid::button()
                     .class("button")
@@ -1277,6 +1283,55 @@ mod tests {
             html.contains("docs") && html.contains("chart"),
             "the link text stays"
         );
+    }
+
+    /// Slice 5 review 5: a message carries the destination the panel shows (recipient, runtime and
+    /// the server's identity), and the panel names that destination's recipient.
+    #[test]
+    fn a_message_is_sent_for_the_destination_shown() {
+        use arcnix_core::automation::copilot::host::{Destination, Expected};
+        use arcnix_core::automation::copilot::servers::Identity;
+
+        let mut state = State::new(crate::AppConfig::default(), String::new(), String::new());
+        state.selected = Some("A".into());
+        state.copilot_panel.composer = "Why is nginx down?".into();
+        assert_eq!(send_command(&state), None, "no runtime runs");
+        assert_eq!(
+            recipient_label(&state),
+            copilot_settings::label(&state.config.settings.ai)
+        );
+
+        let identity: Identity = serde_json::from_value(serde_json::json!("sha256:a")).unwrap();
+        state.copilot.destination = Some(Destination {
+            recipient: "r2".into(),
+            label: "Custom · mock-model · http://127.0.0.1:2/v1".into(),
+            generation: 3,
+            identities: [("A".to_owned(), identity.clone())].into(),
+        });
+        assert_eq!(
+            recipient_label(&state),
+            "Custom · mock-model · http://127.0.0.1:2/v1",
+            "the runtime's recipient, whichever window saved it"
+        );
+        let expected = Expected {
+            recipient: "r2".into(),
+            generation: 3,
+            identity: Some(identity),
+        };
+        assert_eq!(
+            send_command(&state),
+            Some(Command::Send {
+                server: "A".into(),
+                session: None,
+                text: "Why is nginx down?".into(),
+                expected,
+            })
+        );
+        state.selected = Some("B".into());
+        let Some(Command::Send { expected, .. }) = send_command(&state) else {
+            panic!("sent, for the host to say why not")
+        };
+        assert_eq!(expected.identity, None);
     }
 
     /// The panel's width is the selected server's, within the splitter's bounds; without one it

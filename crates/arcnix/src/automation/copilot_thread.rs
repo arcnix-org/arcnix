@@ -7,15 +7,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use arcnix_core::automation::copilot::connection::Event;
 use arcnix_core::automation::copilot::executor::{self, ToolHost};
-use arcnix_core::automation::copilot::host::{Command, ConversationView, Done};
-use arcnix_core::automation::copilot::runtime::{self, Layout, Owner, Snapshot};
-use arcnix_core::automation::copilot::settings::Committed;
-use arcnix_core::automation::copilot::supervisor::{self, Started, Starter, Supervisor};
+use arcnix_core::automation::copilot::host::{Command, ConversationView, Destination, Done};
+use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
+use arcnix_core::automation::copilot::settings::KeyStore;
+use arcnix_core::automation::copilot::supervisor::{self, Package, Starter, Supervisor};
 use arcnix_core::software::octos;
 use serde_json::Value;
 
@@ -32,6 +32,9 @@ pub(crate) enum Input {
     Event(Event),
     /// The person asked to start again after a stop or failure.
     Restart,
+    /// Ends the loop; in the app it runs until the app exits.
+    #[cfg(test)]
+    Quit,
 }
 
 /// What the thread reports.
@@ -42,7 +45,8 @@ enum Report {
     /// The thread ended: the next opening starts a new one.
     Exited,
     Phase(Phase),
-    Recipient(String),
+    /// Where messages go now; `None` while no runtime runs.
+    Destination(Option<Destination>),
     Views(HashMap<String, View>),
     /// The conversation a server's panel should show.
     Shown {
@@ -70,43 +74,6 @@ impl ToolHost for NoServerReads {
 }
 
 /// Starts the pinned package.
-struct Package {
-    executable: PathBuf,
-}
-
-impl Starter for Package {
-    fn start(
-        &mut self,
-        owner: &Owner,
-        snapshot: &Snapshot,
-        committed: &Committed,
-    ) -> Result<Started, String> {
-        // Octos's socket folder exists on Unix only; elsewhere the runtime starts without one.
-        #[cfg(unix)]
-        let directory = runtime::runtime_dir().ok();
-        #[cfg(not(unix))]
-        let directory: Option<PathBuf> = None;
-        let (mut runtime, _) = owner
-            .launch(
-                &self.executable,
-                snapshot,
-                committed,
-                directory.as_deref(),
-                env!("CARGO_PKG_VERSION"),
-            )
-            .map_err(|error| error.to_string())?;
-        let events = std::mem::replace(&mut runtime.events, mpsc::channel().1);
-        Ok(Started {
-            connection: Arc::clone(&runtime.connection),
-            events,
-            // Terminated at once: it can start no further provider request.
-            stop: Box::new(move || {
-                let _ = runtime.stop(Duration::ZERO);
-            }),
-        })
-    }
-}
-
 fn view_of(view: ConversationView) -> View {
     View {
         items: view.items,
@@ -160,9 +127,21 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
     report(Report::Ready(sender.clone()));
     let starter = Package {
         executable: component.executable().to_path_buf(),
+        version: env!("CARGO_PKG_VERSION").into(),
     };
-    let mut supervisor =
-        Supervisor::new(owner, settings, Keychain, starter, Arc::new(NoServerReads));
+    let supervisor = Supervisor::new(owner, settings, Keychain, starter, Arc::new(NoServerReads));
+    serve(supervisor, &sender, &inputs, &report);
+}
+
+/// Runs the panel's commands and the runtime's messages one at a time, until the app goes away.
+/// After each, and after each quiet [`IDLE`], it reports what changed: the phase, where messages
+/// go, and the conversations, whatever changed them.
+fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
+    mut supervisor: Supervisor<H, S, K>,
+    sender: &Sender<Input>,
+    inputs: &Receiver<Input>,
+    report: &impl Fn(Report),
+) {
     let _ = supervisor.start();
     let forward = |events: mpsc::Receiver<Event>| {
         let sender = sender.clone();
@@ -175,35 +154,26 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
         });
     };
     let mut shown = None;
-    let mut changed = true;
     loop {
         if let Some(events) = supervisor.take_events() {
             forward(events);
         }
-        let state = (
-            supervisor.state(),
-            supervisor.recipient().map(str::to_owned),
-        );
+        let state = (supervisor.state(), supervisor.destination().cloned());
         if shown.as_ref() != Some(&state) {
             report(Report::Phase(phase_of(&state.0)));
-            if let Some(recipient) = &state.1 {
-                report(Report::Recipient(recipient.clone()));
-            }
+            report(Report::Destination(state.1.clone()));
             shown = Some(state);
-            changed = true;
         }
-        if changed {
+        // Whatever changed them: an input, or the periodic work after a timeout.
+        if let Some(views) = supervisor.views_changed() {
             report(Report::Views(
-                supervisor
-                    .views()
+                views
                     .into_iter()
                     .map(|(session, view)| (session, view_of(view)))
                     .collect(),
             ));
         }
-        let input = inputs.recv_timeout(IDLE);
-        changed = input.is_ok();
-        match input {
+        match inputs.recv_timeout(IDLE) {
             Ok(Input::Command(command)) => {
                 let server = server_of(&command).map(str::to_owned);
                 let sent = match &command {
@@ -236,6 +206,8 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
             Ok(Input::Restart) => {
                 let _ = supervisor.restart();
             }
+            #[cfg(test)]
+            Ok(Input::Quit) => break,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -264,7 +236,12 @@ fn apply(s: &mut State, report: Report) {
         }
         Report::Exited => s.copilot.commands = None,
         Report::Phase(phase) => s.copilot.phase = phase,
-        Report::Recipient(recipient) => s.copilot.recipient = recipient,
+        Report::Destination(destination) => {
+            if let Some(destination) = &destination {
+                s.copilot.recipient = destination.recipient.clone();
+            }
+            s.copilot.destination = destination;
+        }
         Report::Views(views) => s.copilot.views = Arc::new(views),
         Report::Shown { server, session } => {
             if let Some(panel) = server_panel(s, &server) {
@@ -433,6 +410,18 @@ mod tests {
         let b = &state.parked[&Some("B".into())].copilot_panel;
         assert_eq!(b.conversation.as_deref(), Some("S-B"));
 
+        let destination = Destination {
+            recipient: "r1".into(),
+            label: "Custom · m · e".into(),
+            generation: 1,
+            identities: Default::default(),
+        };
+        apply(&mut state, Report::Destination(Some(destination.clone())));
+        assert_eq!(state.copilot.destination.as_ref(), Some(&destination));
+        assert_eq!(state.copilot.recipient, "r1");
+        apply(&mut state, Report::Destination(None));
+        assert_eq!(state.copilot.destination, None, "nothing to send for");
+
         let (commands, _inputs) = mpsc::channel();
         apply(&mut state, Report::Ready(commands));
         apply(&mut state, Report::Phase(Phase::Failed("stopped".into())));
@@ -525,5 +514,270 @@ mod tests {
         apply(&mut state, Report::Exited);
         apply(&mut state, Report::Ready(commands));
         assert_eq!(heard(&mut state), [("A".to_owned(), Some(7))]);
+    }
+
+    /// Slice 5 review 5, with the pinned runtime from `ARCNIX_TEST_OCTOS_PACKAGE`, fake keys and
+    /// two loopback providers, through the thread's own loop and command channel.
+    ///
+    /// 1. The loop is held at its first Views report under A while a first message is queued and
+    ///    endpoint B is saved. Released, it returns the text as refused, and neither provider
+    ///    receives a completion. Sent again for the destination now shown, it reaches B only.
+    /// 2. A username change saved with no input after it reaches the panel as a read-only view.
+    #[test]
+    #[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE, the pinned Octos package"]
+    fn the_thread_binds_messages_and_reports_idle_changes() {
+        use std::sync::Mutex;
+
+        use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
+        use arcnix_core::automation::copilot::settings::{
+            Account, Expected, current, save_key, save_settings,
+        };
+        use arcnix_core::automation::copilot::worker::Item;
+        use arcnix_core::config::model::ServerProfile;
+        use arcnix_core::config::store::ConfigStore;
+        use arcnix_core::software::octos;
+
+        const KEY: &str = "fake-key-thread";
+        struct Keys;
+        impl KeyStore for Keys {
+            fn read(&self, _: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+                Ok(zeroize::Zeroizing::new(KEY.into()))
+            }
+            fn write(&self, _: &str, key: &str) -> anyhow::Result<()> {
+                anyhow::ensure!(key == KEY, "only the fake key");
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let Some(package) = std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE") else {
+            panic!("set ARCNIX_TEST_OCTOS_PACKAGE");
+        };
+        let (a, b) = (Provider::start(), Provider::start());
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("apps").join("octos");
+        let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
+        let path = root.path().join("config.json");
+        let saved = save_settings(&path, &Expected::of(&current(&path).unwrap()), |ai| {
+            ai.provider = "custom".into();
+            ai.model = "mock-model".into();
+            ai.endpoint = a.url.clone();
+        })
+        .unwrap();
+        save_key(
+            &path,
+            &Keys,
+            &Expected::of(&saved.settings.ai),
+            KEY,
+            Account::Same,
+        )
+        .unwrap();
+        let save_server = |username: &str| {
+            let store = ConfigStore::at(path.clone());
+            let mut config = store.load().unwrap();
+            let mut profile = ServerProfile {
+                id: "server-1".into(),
+                name: "Web".into(),
+                host: "web-01.example.net".into(),
+                port: 22,
+                username: username.into(),
+                ..ServerProfile::default()
+            };
+            if config.trusted_hosts.is_empty() {
+                use base64::Engine;
+                let key = base64::engine::general_purpose::STANDARD_NO_PAD.encode([42u8; 32]);
+                config
+                    .trust_host(&profile.host, 22, &format!("SHA256:{key}"))
+                    .unwrap();
+            }
+            let identity = servers::identity(&config, &profile).unwrap();
+            let permission = Permission {
+                level: Level::MetadataOnly,
+                send_names: true,
+            };
+            set_permission(&mut profile, &identity, permission);
+            config.servers.retain(|p| p.id != profile.id);
+            config.servers.push(profile);
+            store.save(&config).unwrap();
+        };
+        save_server("deploy");
+
+        let package = Package {
+            executable: component.executable().to_path_buf(),
+            version: "thread-test".into(),
+        };
+        let settings = path.clone();
+        let (sender, inputs) = mpsc::channel();
+        let (reports, received) = mpsc::channel();
+        // The consumer is held at the first Views report until the test releases it.
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(Some(held));
+        let loop_sender = sender.clone();
+        let thread = std::thread::spawn(move || {
+            let layout = Layout::open(&base).unwrap();
+            let owner = Owner::acquire(&layout).unwrap().unwrap();
+            let tools = Arc::new(NoServerReads);
+            let supervisor = Supervisor::new(owner, settings, Keys, package, tools);
+            serve(supervisor, &loop_sender, &inputs, &|report| {
+                let first_views = matches!(report, Report::Views(_));
+                let _ = reports.send(report);
+                if first_views && let Some(held) = held.lock().unwrap().take() {
+                    let _ = held.recv();
+                }
+            });
+        });
+        let next = |want: &dyn Fn(&Report) -> bool, within: Duration| {
+            let deadline = Instant::now() + within;
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match received.recv_timeout(left) {
+                    Ok(report) if want(&report) => return Some(report),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            None
+        };
+        let destination = |report: &Report| matches!(report, Report::Destination(Some(_)));
+        let Some(Report::Destination(Some(shown))) = next(&destination, Duration::from_secs(30))
+        else {
+            panic!("the runtime started under A")
+        };
+        assert!(next(&|r| matches!(r, Report::Views(_)), Duration::from_secs(5)).is_some());
+
+        // Held: queue a first message, then save B.
+        let marker = format!("queued-{}", std::process::id());
+        let send = |expected| {
+            Input::Command(Command::Send {
+                server: "server-1".into(),
+                session: None,
+                text: format!("Is {marker} up?"),
+                expected,
+            })
+        };
+        sender.send(send(shown.expected("server-1"))).unwrap();
+        save_settings(&path, &Expected::of(&current(&path).unwrap()), |ai| {
+            ai.endpoint = b.url.clone();
+        })
+        .unwrap();
+        release.send(()).unwrap();
+
+        let refused = next(
+            &|r| matches!(r, Report::Refused { text: Some(text), .. } if text.contains(&marker)),
+            Duration::from_secs(30),
+        );
+        assert!(refused.is_some(), "the queued text came back");
+        let Some(Report::Destination(Some(now))) = next(&destination, Duration::from_secs(30))
+        else {
+            panic!("the runtime restarted under B")
+        };
+        assert_ne!(now.recipient, shown.recipient);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!((a.completions(), b.completions()), (0, 0));
+
+        sender.send(send(now.expected("server-1"))).unwrap();
+        let Some(Report::Shown { session, .. }) = next(
+            &|r| matches!(r, Report::Shown { .. }),
+            Duration::from_secs(30),
+        ) else {
+            panic!("the fresh message was sent")
+        };
+        let done = |r: &Report| {
+            matches!(r, Report::Views(views) if views.iter().any(|(id, view)| {
+                *id == session && !view.running && view.items.iter().any(|item| {
+                    matches!(item, Item::Reply { done: true, .. })
+                })
+            }))
+        };
+        assert!(
+            next(&done, Duration::from_secs(30)).is_some(),
+            "the turn finished"
+        );
+        assert_eq!((a.completions(), b.completions()), (0, 1));
+        assert!(b.carried(&marker));
+
+        // Idle: a username change with no input after it.
+        save_server("root");
+        let read_only = |r: &Report| {
+            matches!(r, Report::Views(views) if views.iter().any(|(id, view)| {
+                *id == session && view.read_only.is_some()
+            }))
+        };
+        assert!(
+            next(&read_only, Duration::from_secs(3)).is_some(),
+            "the identity change reached the panel without an input"
+        );
+        sender.send(Input::Quit).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// An OpenAI-compatible provider on loopback: the model list, and one streamed reply to each
+    /// completion. It counts completions and keeps their bodies.
+    struct Provider {
+        url: String,
+        bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Provider {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let kept = Arc::clone(&bodies);
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line);
+                    let mut length = 0;
+                    loop {
+                        let mut header = String::new();
+                        let _ = reader.read_line(&mut header);
+                        if header.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    let _ = reader.read_exact(&mut body);
+                    let reply = if line.starts_with("POST") {
+                        kept.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&body).into_owned());
+                        let chunk = serde_json::json!({"id": "s", "object": "chat.completion.chunk",
+                            "model": "mock-model", "choices": [{"index": 0,
+                            "delta": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]});
+                        format!(
+                            "HTTP/1.0 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n"
+                        )
+                    } else {
+                        let list = serde_json::json!({"object": "list",
+                            "data": [{"id": "mock-model", "object": "model"}]})
+                        .to_string();
+                        format!(
+                            "HTTP/1.0 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{list}",
+                            list.len()
+                        )
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            Self { url, bodies }
+        }
+        fn completions(&self) -> usize {
+            self.bodies.lock().unwrap().len()
+        }
+        fn carried(&self, marker: &str) -> bool {
+            self.bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|body| body.contains(marker))
+        }
     }
 }

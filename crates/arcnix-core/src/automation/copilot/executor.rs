@@ -1104,7 +1104,7 @@ mod tests {
             self.data
                 .lock()
                 .unwrap()
-                .insert(server.into(), json!({"lines": [content]}));
+                .insert(server.into(), json!({"lines": [content], "version": "v1"}));
         }
         fn reads(&self) -> usize {
             self.fetched.lock().unwrap().len()
@@ -1250,7 +1250,11 @@ mod tests {
             );
             let sent = rig.sink.results();
             assert_eq!(sent.len(), 1, "{change}");
-            assert_eq!(sent[0]["data"], json!({"lines": ["A-web01"]}), "{change}");
+            assert_eq!(
+                sent[0]["data"],
+                json!({"lines": ["A-web01"], "version": "v1"}),
+                "{change}"
+            );
             assert_eq!(
                 digest(&canonical(&sent[0]["data"])),
                 card.content_digest,
@@ -1258,7 +1262,7 @@ mod tests {
             );
             assert_eq!(
                 (rig.host.reads(), &*card.content),
-                (1, r#"{"lines":["A-web01"]}"#),
+                (1, r#"{"lines":["A-web01"],"version":"v1"}"#),
                 "{change}"
             );
         }
@@ -1359,7 +1363,10 @@ mod tests {
             .collect();
         assert_eq!(
             data,
-            [json!({"lines": ["A-web01"]}), json!({"lines": ["A-web02"]})]
+            [
+                json!({"lines": ["A-web01"], "version": "v1"}),
+                json!({"lines": ["A-web02"], "version": "v1"})
+            ]
         );
     }
 
@@ -1486,7 +1493,7 @@ mod tests {
         }
         // The panel's copy of the card is not what is sent.
         let mut copy = card.clone();
-        copy.content = r#"{"lines":["edited"]}"#.into();
+        copy.content = r#"{"lines":["edited"],"version":"v1"}"#.into();
         assert_eq!(
             rig.executor.decide(&copy.call_id, Decision::Allow),
             Handled::Answered(None)
@@ -1498,7 +1505,10 @@ mod tests {
             .filter(|params| params["ok"] == json!(true))
             .collect();
         assert_eq!(data.len(), 1);
-        assert_eq!(data[0]["data"], json!({"lines": ["A-web01"]}));
+        assert_eq!(
+            data[0]["data"],
+            json!({"lines": ["A-web01"], "version": "v1"})
+        );
         assert_eq!(rig.host.reads(), 1);
         assert!(rig.sink.late().is_empty(), "{:?}", rig.sink.late());
     }
@@ -1744,7 +1754,7 @@ mod tests {
         let card = asking(rig.deliver(&read_frame("S")));
         assert_eq!(
             &*card.content,
-            r#"{"lines":["uses [redacted:known] and abc"]}"#
+            r#"{"lines":["uses [redacted:known] and abc"],"version":"v1"}"#
         );
         rig.executor.decide(&card.call_id, Decision::Allow);
         assert!(!rig.sink.body().contains("k3y"));
@@ -2047,8 +2057,8 @@ mod tests {
             .data
             .lock()
             .unwrap()
-            .insert("web-01".into(), json!({"lines": [line]}));
-        let size = canonical(&json!({"lines": [line]})).len();
+            .insert("web-01".into(), json!({"lines": [line], "version": "v1"}));
+        let size = canonical(&json!({"lines": [line], "version": "v1"})).len();
         let fit = TURN_MAX_RESULT_BYTES / size;
         assert_eq!(fit, 8);
         for _ in 0..fit - 2 {
