@@ -14,6 +14,7 @@ mod native_packages;
 pub mod nginx;
 pub mod nginx_config;
 pub mod nginx_site;
+pub mod octos;
 pub mod packages;
 pub mod pgadmin;
 pub mod redis;
