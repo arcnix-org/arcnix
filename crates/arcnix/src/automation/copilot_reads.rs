@@ -9,11 +9,14 @@
 //! epoch, which is the SSH generation the copilot is told. The copilot's reader threads open their
 //! own sessions through it. The registration lives with the worker's connection: when the
 //! connection ends, for whatever reason, the opener of that epoch is forgotten, and with it the
-//! secret. No sudo password is held: Arcnix asks for one for each action and never keeps it, so
-//! the login secret is the only one the copilot's redaction is given.
+//! secret. The context and terminal tools are answered by the UI instead, through
+//! [`super::copilot_desktop`], behind the same switch. No sudo password is held: Arcnix asks for
+//! one for each action and never keeps it, so the login secret is the only one the copilot's
+//! redaction is given.
 
 use std::sync::{Arc, OnceLock};
 
+use arcnix_core::automation::copilot::args::Args;
 use arcnix_core::automation::copilot::executor::{self, Link, ToolHost};
 use arcnix_core::automation::copilot::server_reads::{ServerReads, SshOpener};
 use arcnix_core::config::model::ServerProfile;
@@ -95,7 +98,16 @@ impl ToolHost for Reads {
     fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {
         match self {
             Self::Off => Err("Reading servers is not available yet.".into()),
+            Self::On(_) if matches!(read.args, Args::Context | Args::Terminal { .. }) => {
+                super::copilot_desktop::desktop().ask(read)
+            }
             Self::On(readers) => readers.fetch(read),
+        }
+    }
+    fn terminal_tabs(&self, identity: &executor::Identity) -> Vec<String> {
+        match self {
+            Self::Off => Vec::new(),
+            Self::On(_) => super::copilot_desktop::desktop().terminal_tabs(identity),
         }
     }
     fn known_secrets(&self, identity: &executor::Identity) -> Vec<String> {
@@ -114,8 +126,6 @@ impl ToolHost for Reads {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
-
-    use arcnix_core::automation::copilot::args::Args;
 
     use super::*;
 

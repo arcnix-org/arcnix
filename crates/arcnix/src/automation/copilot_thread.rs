@@ -360,6 +360,7 @@ impl Ui {
             for change in changes {
                 let _ = commands.send(Input::Command(change));
             }
+            self.sync_copilot_tabs();
         }
     }
 
@@ -390,6 +391,9 @@ impl Ui {
                 let _ = tx.send_blocking(report);
             })
         });
+        if super::copilot_reads::SERVER_READS {
+            self.serve_desktop_reads();
+        }
         let ui = self.clone();
         let _ = self.scope.spawn(async move {
             while let Ok(report) = rx.recv().await {

@@ -122,6 +122,19 @@ impl TerminalState {
             .chain((self.active.id > 0).then_some(self.active.id))
             .collect()
     }
+    /// Adds a background tab with `id`, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn add_tab_for_test(&mut self, id: u64) {
+        self.background.push(SessionState {
+            id,
+            ..SessionState::default()
+        });
+    }
+
+    /// The ids of this server's terminal tabs, for the copilot to address one.
+    pub(crate) fn tab_ids(&self) -> Vec<u64> {
+        self.ids()
+    }
     pub(crate) fn session_count(&self) -> usize {
         self.background.len() + usize::from(self.active.id > 0)
     }
