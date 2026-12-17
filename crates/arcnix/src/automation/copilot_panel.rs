@@ -989,6 +989,7 @@ mod tests {
         CardView::of(&Card {
             call_id: "call-1".into(),
             session_id: "S".into(),
+            turn_id: "T".into(),
             tool: "arcnix.files.read".into(),
             args: json!({"path": path}),
             server: "server-1".into(),

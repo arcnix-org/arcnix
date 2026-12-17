@@ -4562,3 +4562,5 @@ Copilot 已停止。请重新启动后继续。	The copilot stopped. Restart it 
 Copilot 已按新设置重新启动，回复被中断。	The copilot restarted with the new settings, and the reply was interrupted.
 Copilot 尚未启动。	The copilot has not started.
 Arcnix 中已没有这台服务器。	This server is no longer in Arcnix.
+此轮已达到 24 次工具调用或 512 KiB 结果的上限，Arcnix 拒绝了之后的调用。	This turn reached the limit of 24 tool calls or 512 KiB of results, so Arcnix refused later calls.
+此轮已达到 20 分钟的上限，Arcnix 已将其停止。	This turn reached the 20-minute limit, so Arcnix stopped it.

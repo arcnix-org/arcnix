@@ -11,7 +11,7 @@
 //! Every write that reaches the model goes through [`session::start_turn`] or the same checkpoint:
 //! sends, steers and question answers. A message from another connection is ignored. When the
 //! connection ends, every registration, card and question goes with it.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +22,8 @@ use super::connection::{CallError, CloseReason, Connection, Event, Inbound};
 use super::conversations::{Cursor, Index, OpenRefused};
 use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
 use super::executor::{
-    self, Card, Context, Decision, Executor, Handled, ResultSink, SessionState, ToolClass, ToolHost,
+    self, Card, Context, Decision, Executor, Handled, Kind, ResultSink, SessionState, ToolClass,
+    ToolHost,
 };
 use super::protocol::{SteerDropped, TurnTerminal, user_rows};
 use super::runtime::{Layout, Snapshot};
@@ -34,6 +35,12 @@ use super::text_policy::{SlashPolicy, guard_text};
 
 /// How long the worker waits for an answer to a request it makes during a turn.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a turn may run, waiting for the person included (design: Limits enforced by Arcnix).
+/// At the limit Arcnix interrupts it.
+pub const TURN_MAX_DURATION: Duration = Duration::from_secs(20 * 60);
+/// The notices of a reached limit.
+pub const CALL_LIMIT_NOTICE: &str = "This turn reached the limit of 24 tool calls or 512 KiB of results, so Arcnix refused later calls.";
+pub const TIME_LIMIT_NOTICE: &str = "This turn reached the 20-minute limit, so Arcnix stopped it.";
 
 /// One entry of a conversation as the panel shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +328,10 @@ pub struct Worker<H: ToolHost> {
     ledger: Ledger,
     /// The running turn of each session.
     running: HashMap<String, String>,
+    /// When each session's running turn started.
+    since: HashMap<String, Instant>,
+    /// Each turn's reached limits, by notice, so each is noted once.
+    limited: HashSet<(String, &'static str)>,
     transcripts: HashMap<String, Transcript>,
     bound: HashMap<String, Bound>,
     cards: BTreeMap<String, Card>,
@@ -346,6 +357,8 @@ impl<H: ToolHost> Worker<H> {
             connection,
             ledger: Ledger::default(),
             running: HashMap::new(),
+            since: HashMap::new(),
+            limited: HashSet::new(),
             transcripts: HashMap::new(),
             bound: HashMap::new(),
             cards: BTreeMap::new(),
@@ -497,6 +510,7 @@ impl<H: ToolHost> Worker<H> {
         self.ledger
             .record_prompt(session_id, &turn_id, vec![text.to_owned()]);
         self.running.insert(session_id.to_owned(), turn_id.clone());
+        self.since.insert(session_id.to_owned(), Instant::now());
         self.transcripts
             .entry(session_id.to_owned())
             .or_default()
@@ -596,14 +610,45 @@ impl<H: ToolHost> Worker<H> {
 
     /// The person's answer to a consent card.
     pub fn decide(&mut self, call_id: &str, decision: Decision) -> Handled {
-        self.cards.remove(call_id);
-        self.executor.decide(call_id, decision)
+        let card = self.cards.remove(call_id);
+        let handled = self.executor.decide(call_id, decision);
+        if let (Some(card), Handled::Answered(Some(Kind::LimitReached))) = (card, &handled) {
+            self.limit_reached(&card.session_id, &card.turn_id, CALL_LIMIT_NOTICE);
+        }
+        handled
+    }
+
+    /// Notes once per turn that it reached a limit.
+    fn limit_reached(&mut self, session_id: &str, turn_id: &str, notice: &'static str) {
+        if self.limited.insert((turn_id.to_owned(), notice)) {
+            self.transcripts
+                .entry(session_id.to_owned())
+                .or_default()
+                .notice(notice);
+        }
     }
 
     /// Answers the cards whose time ran out.
     pub fn expire_due(&mut self, now: Instant) {
         let expired = self.executor.expire_due(now);
         self.voided(expired);
+        let over: Vec<(String, String)> = self
+            .running
+            .iter()
+            .filter(|(session, turn)| {
+                !self.limited.contains(&((*turn).clone(), TIME_LIMIT_NOTICE))
+                    && self.since.get(*session).is_some_and(|since| {
+                        now.saturating_duration_since(*since) >= TURN_MAX_DURATION
+                    })
+            })
+            .map(|(session, turn)| (session.clone(), turn.clone()))
+            .collect();
+        for (session_id, turn_id) in over {
+            // Written without waiting: the answer and the terminal frame arrive as events.
+            let params = json!({"session_id": session_id, "turn_id": turn_id});
+            let _ = self.connection.begin("turn/interrupt", params);
+            self.limit_reached(&session_id, &turn_id, TIME_LIMIT_NOTICE);
+        }
     }
 
     /// The SSH connection of a server identity was lost or made again.
@@ -624,6 +669,7 @@ impl<H: ToolHost> Worker<H> {
         self.cards.clear();
         self.questions.clear();
         self.running.clear();
+        self.since.clear();
     }
 
     fn voided(&mut self, call_ids: Vec<String>) {
@@ -680,11 +726,16 @@ impl<H: ToolHost> Worker<H> {
                         .on_steer_dropped(self.generation(), view, &dropped);
                 }
             }
-            "peer/tool/call" => {
-                if let Handled::Asking(card) = self.executor.on_call(self.generation(), &params) {
+            "peer/tool/call" => match self.executor.on_call(self.generation(), &params) {
+                Handled::Asking(card) => {
                     self.cards.insert(card.call_id.clone(), *card);
                 }
-            }
+                Handled::Answered(Some(Kind::LimitReached)) => {
+                    let turn_id = params.get("turn_id").and_then(Value::as_str);
+                    self.limit_reached(&session_id, turn_id.unwrap_or_default(), CALL_LIMIT_NOTICE);
+                }
+                _ => {}
+            },
             "peer/tool/cancel" => {
                 if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
                     self.executor.cancel(call_id);
@@ -729,7 +780,9 @@ impl<H: ToolHost> Worker<H> {
         };
         if self.running.get(session_id) == Some(&terminal.turn_id) {
             self.running.remove(session_id);
+            self.since.remove(session_id);
         }
+        self.executor.turn_ended(session_id, &terminal.turn_id);
         let consumed =
             self.ledger
                 .on_turn_terminal(self.generation(), session_id, &terminal.turn_id);
@@ -1280,6 +1333,77 @@ mod tests {
                 .count(),
             0,
             "an opened conversation's list is never set again"
+        );
+    }
+
+    /// A turn runs at most 20 minutes, waiting for the person included: then Arcnix interrupts it
+    /// once and says so. A call refused for the turn's limits is noted once.
+    #[test]
+    fn a_turn_is_stopped_at_its_time_limit() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let start = Instant::now();
+        let Sent::Turn(turn) = worker
+            .send(&checks(&world, &permitted), &ticket, "Why is nginx down?")
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let notices = |worker: &Worker<Host>, text: &str| {
+            let transcript = worker.transcript(&a).unwrap();
+            transcript
+                .items()
+                .iter()
+                .filter(|item| **item == Item::Notice(text.into()))
+                .count()
+        };
+        // The interrupt is written without waiting; the notice says whether it was.
+        worker.expire_due(start + TURN_MAX_DURATION - Duration::from_secs(1));
+        assert_eq!(
+            notices(&worker, TIME_LIMIT_NOTICE),
+            0,
+            "still within the limit"
+        );
+        let late = Instant::now() + TURN_MAX_DURATION;
+        worker.expire_due(late);
+        worker.expire_due(late + Duration::from_secs(5));
+        assert_eq!(
+            arrived(&asked, "turn/interrupt", 1),
+            [json!({"session_id": a, "turn_id": turn})]
+        );
+        assert_eq!(notices(&worker, TIME_LIMIT_NOTICE), 1);
+
+        let g = worker.generation();
+        let call = |n: u32| {
+            let args = json!({});
+            json!({
+                "call_id": format!("call-{n}"), "session_id": a, "turn_id": turn,
+                "tool_call_id": format!("tc-{n}"), "name": "arcnix.server.disks",
+                "args_digest": args_digest(&args), "args": args, "tools_version": 1,
+                "confirm_required": false, "timeout_ms": 180_000,
+            })
+        };
+        for n in 0..executor::TURN_MAX_CALLS + 3 {
+            worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(n)));
+        }
+        assert_eq!(notices(&worker, CALL_LIMIT_NOTICE), 1);
+        let ended = envelope(
+            &a,
+            &turn,
+            1,
+            "turn_terminal",
+            json!({"outcome": "interrupted"}),
+        );
+        worker.on_event(&mut world.index, inbound(g, "projection/envelope", ended));
+        assert_eq!(worker.running(&a), None);
+        worker.expire_due(late + TURN_MAX_DURATION);
+        assert_eq!(
+            written(&asked, "turn/interrupt").len(),
+            1,
+            "an ended turn is left alone"
         );
     }
 }

@@ -39,6 +39,13 @@ pub const REPORT_MARGIN: Duration = Duration::from_secs(10);
 /// The least time assumed between Octos's dispatch and Arcnix's receipt of a call.
 pub const TRANSPORT_ALLOWANCE: Duration = Duration::from_secs(2);
 
+/// Host tool calls a turn may make (design: Limits enforced by Arcnix). Later ones are refused
+/// with `limit_reached`, unread.
+pub const TURN_MAX_CALLS: u32 = 24;
+/// Result bytes a turn may receive, measured on the compact encoding sent. A result that would go
+/// past it is refused with `limit_reached`, and no card asks for it.
+pub const TURN_MAX_RESULT_BYTES: usize = 512 * 1024;
+
 /// The tools M1 registers.
 pub const M1_TOOLS: [&str; 10] = [
     "arcnix.context.get",
@@ -116,6 +123,8 @@ pub enum Kind {
     InvalidArgs,
     /// The result does not fit the result limit.
     TooLarge,
+    /// The turn used its calls or result bytes.
+    LimitReached,
     Failed,
     Cancelled,
 }
@@ -133,6 +142,7 @@ impl Kind {
             Self::NotApproved => "not_approved",
             Self::InvalidArgs => "invalid_args",
             Self::TooLarge => "too_large",
+            Self::LimitReached => "limit_reached",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
@@ -155,6 +165,10 @@ impl Kind {
                 "The arguments do not match the tool's declaration; check its limits and ask again."
             }
             Self::TooLarge => "The result is too large; ask for less.",
+            Self::LimitReached => {
+                "This turn reached Arcnix's limit of tool calls or result size; answer with what \
+                 you have."
+            }
             Self::Failed => "Arcnix could not read this; ask again.",
             Self::Cancelled => "The call was cancelled.",
         }
@@ -273,6 +287,8 @@ type Occurrence = (String, String, String, String);
 pub struct Card {
     pub call_id: String,
     pub session_id: String,
+    /// The turn that made the call.
+    pub turn_id: String,
     pub tool: String,
     pub args: Value,
     pub server: String,
@@ -384,6 +400,14 @@ struct Inner {
     context: Context,
     records: HashMap<String, Record>,
     occurrences: HashMap<Occurrence, String>,
+    /// Each turn's calls and result bytes so far, by session and turn.
+    turns: HashMap<(String, String), Usage>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Usage {
+    calls: u32,
+    bytes: usize,
 }
 
 pub struct Executor<H, S> {
@@ -399,6 +423,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 context,
                 records: HashMap::new(),
                 occurrences: HashMap::new(),
+                turns: HashMap::new(),
             }),
             host,
             sink,
@@ -474,8 +499,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 }
                 (None, None) => {}
             }
+            let turn = (call.session_id.clone(), call.turn_id.clone());
+            let usage = inner.turns.entry(turn).or_default();
+            usage.calls += 1;
+            let over = usage.calls > TURN_MAX_CALLS || usage.bytes >= TURN_MAX_RESULT_BYTES;
             // Typed arguments are checked before anything is read.
-            let checked = if args_digest(&call.args) == call.args_digest {
+            let checked = if over {
+                Err(Kind::LimitReached)
+            } else if args_digest(&call.args) == call.args_digest {
                 inner.bind(&call, generation).and_then(|binding| {
                     args::parse(&call.name, &call.args)
                         .map(|args| (binding, args))
@@ -545,11 +576,17 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         if let Err(kind) = inner.revalidate(&call.call_id, Instant::now()) {
             return self.settle(&mut inner, &call.call_id, kind);
         }
+        let class = inner.records[&call.call_id].binding.class;
+        let asks = class == ToolClass::Content || call.confirm_required;
+        let turn = (call.session_id.clone(), call.turn_id.clone());
+        let used = inner.turns.get(&turn).map_or(0, |usage| usage.bytes);
+        if used + snapshot.len() > TURN_MAX_RESULT_BYTES {
+            return self.answer(&mut inner, &call.call_id, Err(Kind::LimitReached));
+        }
         let record = inner
             .records
             .get_mut(&call.call_id)
             .expect("the record was just read");
-        let asks = record.binding.class == ToolClass::Content || call.confirm_required;
         if !asks {
             let data = serde_json::from_str(&snapshot).expect("a snapshot is JSON");
             return self.answer(&mut inner, &call.call_id, Ok(data));
@@ -557,6 +594,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let card = Card {
             call_id: call.call_id.clone(),
             session_id: call.session_id.clone(),
+            turn_id: call.turn_id.clone(),
             tool: call.name.clone(),
             args: call.args.clone(),
             server: record.binding.server.clone(),
@@ -625,9 +663,16 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
 
     /// The current connection is being replaced: nothing more is sent on it. Returns the call ids
     /// voided.
+    /// A turn ended: its usage is forgotten.
+    pub fn turn_ended(&self, session_id: &str, turn_id: &str) {
+        let turn = (session_id.to_owned(), turn_id.to_owned());
+        self.lock().turns.remove(&turn);
+    }
+
     pub fn retire(&self) -> Vec<String> {
         let mut inner = self.lock();
         inner.context.retired = true;
+        inner.turns.clear();
         inner.void_where(|_| true)
     }
 
@@ -707,6 +752,23 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
 
     /// Records a call's answer and writes it, under the lock.
     fn answer(&self, inner: &mut Inner, call_id: &str, outcome: Result<Value, Kind>) -> Handled {
+        let call = &inner.records[call_id].call;
+        let turn = (call.session_id.clone(), call.turn_id.clone());
+        // Within the turn's bytes, counted as they are sent; cards open at once can both fit
+        // alone, so this is checked again here.
+        let outcome = match outcome {
+            Ok(data) => {
+                let size = canonical(&data).len();
+                let usage = inner.turns.entry(turn).or_default();
+                if usage.bytes + size > TURN_MAX_RESULT_BYTES {
+                    Err(Kind::LimitReached)
+                } else {
+                    usage.bytes += size;
+                    Ok(data)
+                }
+            }
+            refused => refused,
+        };
         let record = inner
             .records
             .get_mut(call_id)
@@ -1916,5 +1978,85 @@ mod tests {
             )),
             Handled::Answered(Some(Kind::Failed))
         );
+    }
+
+    fn in_turn(turn: &str, mut frame: Value) -> Value {
+        frame["turn_id"] = json!(turn);
+        frame
+    }
+
+    /// A turn makes at most 24 host tool calls: later ones are refused unread. Another turn has
+    /// its own count, and an ended turn's count is forgotten.
+    #[test]
+    fn a_turn_makes_at_most_its_calls() {
+        let rig = rig();
+        let call = |turn: &str| in_turn(turn, frame("S", DISKS, json!({})));
+        for _ in 0..TURN_MAX_CALLS {
+            assert_eq!(rig.deliver(&call("T")), Handled::Answered(None));
+        }
+        assert_eq!(
+            rig.deliver(&call("T")),
+            Handled::Answered(Some(Kind::LimitReached))
+        );
+        assert_eq!(rig.host.reads(), TURN_MAX_CALLS as usize);
+        assert_eq!(rig.deliver(&call("T2")), Handled::Answered(None));
+        rig.executor.turn_ended("S", "T");
+        assert_eq!(rig.deliver(&call("T")), Handled::Answered(None));
+    }
+
+    /// A turn receives at most 512 KiB of results. A result that would go past it is refused, no
+    /// card asks for one that cannot be sent, and of two cards that each fit alone only the first
+    /// allowed is sent.
+    #[test]
+    fn a_turn_receives_at_most_its_result_bytes() {
+        let rig = rig();
+        let line = "x".repeat(60_000);
+        rig.host
+            .data
+            .lock()
+            .unwrap()
+            .insert("web-01".into(), json!({"lines": [line]}));
+        let size = canonical(&json!({"lines": [line]})).len();
+        let fit = TURN_MAX_RESULT_BYTES / size;
+        assert_eq!(fit, 8);
+        for _ in 0..fit - 2 {
+            assert_eq!(
+                rig.deliver(&in_turn("T", frame("S", DISKS, json!({})))),
+                Handled::Answered(None)
+            );
+        }
+        let first = asking(rig.deliver(&in_turn("T", read_frame("S"))));
+        let second = asking(rig.deliver(&in_turn("T", read_frame("S"))));
+        assert_eq!(
+            rig.executor.decide(&first.call_id, Decision::Allow),
+            Handled::Answered(None)
+        );
+        assert_eq!(
+            rig.deliver(&in_turn("T", frame("S", DISKS, json!({})))),
+            Handled::Answered(None)
+        );
+        assert_eq!(
+            rig.executor.decide(&second.call_id, Decision::Allow),
+            Handled::Answered(Some(Kind::LimitReached)),
+            "both would not fit"
+        );
+        assert_eq!(
+            rig.deliver(&in_turn("T", read_frame("S"))),
+            Handled::Answered(Some(Kind::LimitReached)),
+            "no card for what cannot be sent"
+        );
+        assert_eq!(
+            rig.deliver(&in_turn("T", frame("S", DISKS, json!({})))),
+            Handled::Answered(Some(Kind::LimitReached))
+        );
+        let sent: usize = rig
+            .sink
+            .results()
+            .iter()
+            .filter_map(|result| result.get("data"))
+            .map(|data| canonical(data).len())
+            .sum();
+        assert!(sent <= TURN_MAX_RESULT_BYTES);
+        assert_eq!(sent, fit * size);
     }
 }
