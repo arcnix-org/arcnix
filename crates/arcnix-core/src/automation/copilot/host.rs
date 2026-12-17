@@ -541,7 +541,7 @@ pub(crate) mod tests {
 
     struct NoTools;
     impl ToolHost for NoTools {
-        fn fetch(&self, _: &str, _: &Value, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
             Err("not in this test".into())
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
@@ -725,7 +725,7 @@ pub(crate) mod tests {
     /// A server read that succeeds, so content calls open cards.
     struct Reads;
     impl ToolHost for Reads {
-        fn fetch(&self, _: &str, _: &Value, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
             Ok(serde_json::json!({"lines": ["listen 80;"]}))
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {

@@ -61,7 +61,7 @@ enum Report {
 /// Server reads arrive in slice 6.
 struct NoServerReads;
 impl ToolHost for NoServerReads {
-    fn fetch(&self, _: &str, _: &Value, _: &executor::Identity) -> Result<Value, String> {
+    fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
         Err("Reading servers is not available yet.".into())
     }
     fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {

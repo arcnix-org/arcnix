@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+pub use super::args::Args;
+use super::args::{self, Unfit};
 use super::canonical::{args_digest, canonical, digest};
 use super::redaction::Redactor;
 
@@ -110,8 +112,10 @@ pub enum Kind {
     Declined,
     Expired,
     NotApproved,
-    /// The call frame itself is malformed.
+    /// The call frame or its arguments are malformed.
     InvalidArgs,
+    /// The result does not fit the result limit.
+    TooLarge,
     Failed,
     Cancelled,
 }
@@ -128,6 +132,7 @@ impl Kind {
             Self::Expired => "expired",
             Self::NotApproved => "not_approved",
             Self::InvalidArgs => "invalid_args",
+            Self::TooLarge => "too_large",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
@@ -146,7 +151,10 @@ impl Kind {
             Self::Declined => "The person declined.",
             Self::Expired => "The request expired before the person allowed it.",
             Self::NotApproved => "Arcnix did not approve this call.",
-            Self::InvalidArgs => "The call is malformed.",
+            Self::InvalidArgs => {
+                "The arguments do not match the tool's declaration; check its limits and ask again."
+            }
+            Self::TooLarge => "The result is too large; ask for less.",
             Self::Failed => "Arcnix could not read this; ask again.",
             Self::Cancelled => "The call was cancelled.",
         }
@@ -320,10 +328,15 @@ pub enum Handled {
 
 /// Reads tool results from a server.
 pub trait ToolHost: Send + Sync {
-    /// Runs `tool` with `args` on the server `identity` names, through its SSH connection.
-    fn fetch(&self, tool: &str, args: &Value, identity: &Identity) -> Result<Value, String>;
+    /// Runs the checked `args` on the server `identity` names, through its SSH connection.
+    fn fetch(&self, args: &Args, identity: &Identity) -> Result<Value, String>;
     /// The secrets Arcnix holds for this server and account, removed literally from every result.
     fn known_secrets(&self, identity: &Identity) -> Vec<String>;
+    /// The ids of the terminal tabs open on this server and account: a read names one of them or
+    /// is refused. None, unless the host says otherwise.
+    fn terminal_tabs(&self, _identity: &Identity) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Writes `peer/tool/result` requests. It is called under the executor's lock, so it must only
@@ -404,7 +417,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     /// and answered at once; a content call returns its card.
     pub fn on_call(&self, generation: u64, params: &Value) -> Handled {
         let received = Instant::now();
-        let (call, identity) = {
+        let (call, identity, args) = {
             let mut inner = self.lock();
             if generation != inner.context.generation || inner.context.retired {
                 return Handled::Silent(Silent::StaleConnection);
@@ -461,14 +474,22 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 }
                 (None, None) => {}
             }
-            let binding = if args_digest(&call.args) == call.args_digest {
-                inner.bind(&call, generation)
+            // Typed arguments are checked before anything is read.
+            let checked = if args_digest(&call.args) == call.args_digest {
+                inner.bind(&call, generation).and_then(|binding| {
+                    args::parse(&call.name, &call.args)
+                        .map(|args| (binding, args))
+                        .map_err(|_| Kind::InvalidArgs)
+                })
             } else {
                 Err(Kind::NotApproved)
             };
-            let problem = binding.as_ref().err().copied();
+            let problem = checked.as_ref().err().copied();
             inner.occurrences.insert(occurrence, call.call_id.clone());
-            let binding = binding.unwrap_or_else(|_| Binding::refused(generation));
+            let (binding, args) = match checked {
+                Ok((binding, args)) => (binding, Some(args)),
+                Err(_) => (Binding::refused(generation), None),
+            };
             let identity = Identity {
                 server: binding.server.clone(),
                 account: binding.account.clone(),
@@ -484,14 +505,21 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     card: None,
                 },
             );
-            if let Some(kind) = problem {
-                return self.answer(&mut inner, &call.call_id, Err(kind));
+            match (problem, args) {
+                (None, Some(args)) => (call, identity, args),
+                (problem, _) => {
+                    let kind = problem.unwrap_or(Kind::InvalidArgs);
+                    return self.answer(&mut inner, &call.call_id, Err(kind));
+                }
             }
-            (call, identity)
         };
-
-        // Read outside the lock: it goes over SSH.
-        let result = self.host.fetch(&call.name, &call.args, &identity);
+        // Read outside the lock: it goes over SSH. A terminal tab must be this server's.
+        let result = match &args {
+            Args::Terminal { tab, .. } if !self.host.terminal_tabs(&identity).contains(tab) => {
+                Err(Kind::InvalidArgs)
+            }
+            _ => self.host.fetch(&args, &identity).map_err(|_| Kind::Failed),
+        };
         let redactor = Redactor::new(self.host.known_secrets(&identity));
 
         let mut inner = self.lock();
@@ -500,10 +528,19 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             Some(State::Cancelled) => return Handled::Silent(Silent::Cancelled),
             _ => return Handled::Silent(Silent::StaleConnection),
         }
-        let Ok(result) = result else {
-            return self.answer(&mut inner, &call.call_id, Err(Kind::Failed));
+        let result = match result {
+            Ok(result) => result,
+            Err(kind) => return self.answer(&mut inner, &call.call_id, Err(kind)),
         };
         let (redacted, redactions) = redactor.value(&result);
+        // Redacted whole, then held to the tool's limits.
+        let redacted = match args::fit(&args, redacted) {
+            Ok(fitted) => fitted,
+            Err(Unfit::Shape) => return self.answer(&mut inner, &call.call_id, Err(Kind::Failed)),
+            Err(Unfit::TooLarge) => {
+                return self.answer(&mut inner, &call.call_id, Err(Kind::TooLarge));
+            }
+        };
         let snapshot: Arc<str> = canonical(&redacted).into();
         if let Err(kind) = inner.revalidate(&call.call_id, Instant::now()) {
             return self.settle(&mut inner, &call.call_id, kind);
@@ -934,9 +971,12 @@ mod tests {
         fetched: Mutex<Vec<(String, String)>>,
         /// Holds the next read until released.
         hold: Mutex<Option<Pause>>,
+        /// Each server's terminal tabs.
+        tabs: Mutex<HashMap<String, Vec<String>>>,
     }
     impl ToolHost for Host {
-        fn fetch(&self, tool: &str, _args: &Value, identity: &Identity) -> Result<Value, String> {
+        fn fetch(&self, args: &Args, identity: &Identity) -> Result<Value, String> {
+            let tool = args.tool();
             let hold = self.hold.lock().unwrap().take();
             if let Some((entered, release)) = hold {
                 let _ = entered.send(());
@@ -955,10 +995,14 @@ mod tests {
                 .unwrap()
                 .get(&identity.server)
                 .cloned()
-                .unwrap_or(json!({"ok": true})))
+                .unwrap_or(json!({"lines": []})))
         }
         fn known_secrets(&self, _identity: &Identity) -> Vec<String> {
             vec!["s3cr3t-value".to_owned(), "k3y".to_owned()]
+        }
+        fn terminal_tabs(&self, identity: &Identity) -> Vec<String> {
+            let tabs = self.tabs.lock().unwrap();
+            tabs.get(&identity.server).cloned().unwrap_or_default()
         }
     }
     impl Host {
@@ -966,7 +1010,7 @@ mod tests {
             self.data
                 .lock()
                 .unwrap()
-                .insert(server.into(), json!({"content": content}));
+                .insert(server.into(), json!({"lines": [content]}));
         }
         fn reads(&self) -> usize {
             self.fetched.lock().unwrap().len()
@@ -1112,7 +1156,7 @@ mod tests {
             );
             let sent = rig.sink.results();
             assert_eq!(sent.len(), 1, "{change}");
-            assert_eq!(sent[0]["data"], json!({"content": "A-web01"}), "{change}");
+            assert_eq!(sent[0]["data"], json!({"lines": ["A-web01"]}), "{change}");
             assert_eq!(
                 digest(&canonical(&sent[0]["data"])),
                 card.content_digest,
@@ -1120,7 +1164,7 @@ mod tests {
             );
             assert_eq!(
                 (rig.host.reads(), &*card.content),
-                (1, r#"{"content":"A-web01"}"#),
+                (1, r#"{"lines":["A-web01"]}"#),
                 "{change}"
             );
         }
@@ -1221,7 +1265,7 @@ mod tests {
             .collect();
         assert_eq!(
             data,
-            [json!({"content": "A-web01"}), json!({"content": "A-web02"})]
+            [json!({"lines": ["A-web01"]}), json!({"lines": ["A-web02"]})]
         );
     }
 
@@ -1241,7 +1285,7 @@ mod tests {
             .map(|params| {
                 (
                     params["call_id"].as_str().unwrap().to_owned(),
-                    params["data"]["content"].clone(),
+                    params["data"]["lines"][0].clone(),
                 )
             })
             .collect();
@@ -1348,7 +1392,7 @@ mod tests {
         }
         // The panel's copy of the card is not what is sent.
         let mut copy = card.clone();
-        copy.content = r#"{"content":"edited"}"#.into();
+        copy.content = r#"{"lines":["edited"]}"#.into();
         assert_eq!(
             rig.executor.decide(&copy.call_id, Decision::Allow),
             Handled::Answered(None)
@@ -1360,7 +1404,7 @@ mod tests {
             .filter(|params| params["ok"] == json!(true))
             .collect();
         assert_eq!(data.len(), 1);
-        assert_eq!(data[0]["data"], json!({"content": "A-web01"}));
+        assert_eq!(data[0]["data"], json!({"lines": ["A-web01"]}));
         assert_eq!(rig.host.reads(), 1);
         assert!(rig.sink.late().is_empty(), "{:?}", rig.sink.late());
     }
@@ -1534,7 +1578,7 @@ mod tests {
             assert_eq!(changing.join().unwrap(), Vec::<String>::new(), "{label}");
             let sent = rig.sink.results();
             assert_eq!(
-                (sent.len(), &sent[0]["data"]["content"]),
+                (sent.len(), &sent[0]["data"]["lines"][0]),
                 (1, &json!("A-web01")),
                 "{label}"
             );
@@ -1606,7 +1650,7 @@ mod tests {
         let card = asking(rig.deliver(&read_frame("S")));
         assert_eq!(
             &*card.content,
-            r#"{"content":"uses [redacted:known] and abc"}"#
+            r#"{"lines":["uses [redacted:known] and abc"]}"#
         );
         rig.executor.decide(&card.call_id, Decision::Allow);
         assert!(!rig.sink.body().contains("k3y"));
@@ -1632,7 +1676,7 @@ mod tests {
         );
         let sent = rig.sink.results();
         assert_eq!(
-            (sent.len(), &sent[0]["data"]["content"]),
+            (sent.len(), &sent[0]["data"]["lines"][0]),
             (1, &json!("A-web01"))
         );
         // While the first delivery is still being read.
@@ -1750,5 +1794,127 @@ mod tests {
         let answered = asking(rig.deliver(&read_frame("S")));
         rig.executor.decide(&answered.call_id, Decision::Allow);
         assert!(!rig.executor.cancel(&answered.call_id));
+    }
+
+    /// Slice 5 review 3: typed arguments are checked before anything is read. Every refusal is
+    /// `invalid_args`, and the server is never asked.
+    #[test]
+    fn invalid_arguments_are_refused_before_any_read() {
+        let rig = rig();
+        let cases = [
+            ("arcnix.server.processes", json!({"server": "web-02"})),
+            ("arcnix.server.service_status", json!({"unit": ""})),
+            ("arcnix.server.service_status", json!({"unit": "--all"})),
+            ("arcnix.files.list", json!({"path": "relative/dir"})),
+            (
+                "arcnix.files.read",
+                json!({"path": "/f", "start": 9, "end": 8}),
+            ),
+            (
+                "arcnix.files.read",
+                json!({"path": "/f", "start": 1, "end": 501}),
+            ),
+            ("arcnix.server.logs", json!({"lines": 501})),
+            ("arcnix.server.logs", json!({"lines": "100"})),
+            ("arcnix.terminal.read", json!({"tab": "t-1", "lines": 201})),
+            (
+                "arcnix.command.draft",
+                json!({"command": "ls\nrm -rf ~", "reason": "x"}),
+            ),
+            (
+                "arcnix.command.draft",
+                json!({"command": "ls", "reason": "x", "run": true}),
+            ),
+        ];
+        for (tool, args) in &cases {
+            assert_eq!(
+                rig.deliver(&frame("S", tool, args.clone())),
+                Handled::Answered(Some(Kind::InvalidArgs)),
+                "{tool} {args}"
+            );
+        }
+        assert_eq!(rig.host.reads(), 0);
+        assert_eq!(
+            rig.sink.kinds(),
+            vec![Some("invalid_args".to_owned()); cases.len()]
+        );
+    }
+
+    /// A terminal read names one of its own server's tabs: another server's tab is refused before
+    /// the read, and so is any tab while the host lists none.
+    #[test]
+    fn a_terminal_tab_must_belong_to_the_calls_server() {
+        let rig = rig();
+        let terminal =
+            |session: &str, tab: &str| frame(session, "arcnix.terminal.read", json!({"tab": tab}));
+        assert_eq!(
+            rig.deliver(&terminal("S", "tab-1")),
+            Handled::Answered(Some(Kind::InvalidArgs)),
+            "no tabs listed"
+        );
+        rig.host.tabs.lock().unwrap().extend([
+            ("web-01".to_owned(), vec!["tab-1".to_owned()]),
+            ("web-02".to_owned(), vec!["tab-2".to_owned()]),
+        ]);
+        assert_eq!(
+            rig.deliver(&terminal("S", "tab-2")),
+            Handled::Answered(Some(Kind::InvalidArgs)),
+            "web-02's tab from web-01's session"
+        );
+        assert_eq!(rig.host.reads(), 0);
+        let card = asking(rig.deliver(&terminal("S", "tab-1")));
+        assert_eq!(card.server, "web-01");
+        assert_eq!(rig.host.reads(), 1);
+    }
+
+    /// Results are held to their limits after redaction: the lines asked for, newest kept for
+    /// logs; a result of the wrong shape fails, and metadata over the result limit is refused.
+    #[test]
+    fn results_are_held_to_their_limits() {
+        let rig = rig();
+        let many: Vec<String> = (0..600).map(|n| format!("line {n} k3y")).collect();
+        rig.host
+            .data
+            .lock()
+            .unwrap()
+            .insert("web-01".into(), json!({"lines": many}));
+        let card = asking(rig.deliver(&frame("S", "arcnix.server.logs", json!({}))));
+        let content: Value = serde_json::from_str(&card.content).unwrap();
+        let lines = content["lines"].as_array().unwrap();
+        assert_eq!(lines.len() as u64, args::LOG_LINES_DEFAULT);
+        assert_eq!(lines[0], json!("line 500 [redacted:known]"));
+        assert_eq!(content["omitted_lines"], json!(500));
+
+        rig.host
+            .data
+            .lock()
+            .unwrap()
+            .insert("web-01".into(), json!({"text": "not lines"}));
+        assert_eq!(
+            rig.deliver(&frame("S", "arcnix.server.logs", json!({}))),
+            Handled::Answered(Some(Kind::Failed))
+        );
+        rig.host.data.lock().unwrap().insert(
+            "web-01".into(),
+            json!({"processes": vec!["x".repeat(100); 1_000]}),
+        );
+        assert_eq!(
+            rig.deliver(&frame("S", "arcnix.server.processes", json!({}))),
+            Handled::Answered(Some(Kind::TooLarge))
+        );
+        let status = json!({"active_state": "failed", "description": "free text"});
+        rig.host
+            .data
+            .lock()
+            .unwrap()
+            .insert("web-01".into(), status);
+        assert_eq!(
+            rig.deliver(&frame(
+                "S",
+                "arcnix.server.service_status",
+                json!({"unit": "nginx.service"})
+            )),
+            Handled::Answered(Some(Kind::Failed))
+        );
     }
 }
