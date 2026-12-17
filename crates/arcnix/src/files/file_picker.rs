@@ -63,8 +63,8 @@ pub(crate) fn field(ui: crate::Ui) -> impl glory::prelude::Widget {
     ))
 }
 
-#[cfg(windows)]
-pub(crate) fn initial_directory(current: Option<&Path>) -> Option<PathBuf> {
+#[cfg(any(windows, target_os = "macos"))]
+fn initial_directory(current: Option<&Path>, folder: bool) -> Option<PathBuf> {
     if let Some(path) = current {
         if path.is_dir() {
             return Some(path.to_path_buf());
@@ -73,13 +73,22 @@ pub(crate) fn initial_directory(current: Option<&Path>) -> Option<PathBuf> {
             return Some(parent.to_path_buf());
         }
     }
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .map(|home| home.join(".ssh"))
-        .filter(|path| path.is_dir())
+    let home = std::env::home_dir()?;
+    let directory = if folder { home } else { home.join(".ssh") };
+    directory.is_dir().then_some(directory)
 }
 
-#[cfg(windows)]
+#[cfg(all(test, any(windows, target_os = "macos")))]
+#[test]
+fn picker_starts_in_current_directory_or_key_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    assert_eq!(initial_directory(Some(path), true).as_deref(), Some(path));
+    let key = path.join("id_ed25519");
+    assert_eq!(initial_directory(Some(&key), false).as_deref(), Some(path));
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn private_key(
     current: Option<&Path>,
     title: &str,
@@ -88,6 +97,49 @@ pub(crate) fn private_key(
 ) -> anyhow::Result<Option<PathBuf>> {
     pick_path(current, title, choose, all_files, false)
 }
+
+#[cfg(target_os = "macos")]
+fn pick_path(
+    current: Option<&Path>,
+    title: &str,
+    choose: &str,
+    _all_files: &str,
+    folder: bool,
+) -> anyhow::Result<Option<PathBuf>> {
+    use anyhow::{Context, ensure};
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::{NSString, NSURL};
+
+    let mtm = MainThreadMarker::new().context("File selection requires the main thread")?;
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setMessage(Some(&NSString::from_str(title)));
+    panel.setPrompt(Some(&NSString::from_str(choose)));
+    panel.setAllowsMultipleSelection(false);
+    panel.setCanChooseDirectories(folder);
+    panel.setCanChooseFiles(!folder);
+    panel.setShowsHiddenFiles(true);
+    if let Some(url) = initial_directory(current, folder).and_then(NSURL::from_directory_path) {
+        panel.setDirectoryURL(Some(&url));
+    }
+    if panel.runModal() != NSModalResponseOK {
+        return Ok(None);
+    }
+    let path = panel
+        .URL()
+        .and_then(|url| url.to_file_path())
+        .context("Cannot determine the selected path")?;
+    ensure!(
+        if folder {
+            path.is_dir()
+        } else {
+            path.is_file()
+        },
+        "Please select an existing path"
+    );
+    Ok(Some(path))
+}
+
 #[cfg(windows)]
 fn pick_path(
     current: Option<&Path>,
@@ -137,14 +189,7 @@ fn pick_path(
         configure_picker(&dialog, folder, all_files)?;
         dialog.SetTitle(&HSTRING::from(title))?;
         dialog.SetOkButtonLabel(&HSTRING::from(choose))?;
-        let directory = if folder && current.is_none() {
-            std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
-        } else {
-            initial_directory(current)
-        };
-        if let Some(directory) = directory {
+        if let Some(directory) = initial_directory(current, folder) {
             let directory = HSTRING::from(directory.as_os_str());
             if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&directory, None) {
                 let _ = dialog.SetFolder(&folder);
@@ -248,7 +293,7 @@ mod native_tests {
 }
 
 pub(crate) fn folder(current: Option<&Path>, title: &str) -> anyhow::Result<Option<PathBuf>> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         pick_path(
             current,
@@ -258,7 +303,7 @@ pub(crate) fn folder(current: Option<&Path>, title: &str) -> anyhow::Result<Opti
             true,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (current, title);
         anyhow::bail!("Enter the folder path manually on this platform")
@@ -344,14 +389,12 @@ pub(crate) fn save(_title: &str, _name: &str) -> anyhow::Result<Option<PathBuf>>
     anyhow::bail!("Native save dialogs are not available on this platform")
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn private_key(
     _current: Option<&Path>,
     _title: &str,
     _choose: &str,
     _all_files: &str,
 ) -> anyhow::Result<Option<PathBuf>> {
-    anyhow::bail!(
-        "Native file selection is currently supported on Windows. Enter the path manually."
-    )
+    anyhow::bail!("Enter the file path manually on this platform")
 }

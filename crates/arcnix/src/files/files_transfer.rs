@@ -77,7 +77,7 @@ pub(crate) fn download_dialog(ui: Ui) -> impl Widget {
                             }
                         })
                         .on(commit, move |_| finish_download(&enter)),
-                    when(cfg!(windows), move || {
+                    when(cfg!(any(windows, target_os = "macos")), move || {
                         let browse = browse.clone();
                         btn("Browse…", move || {
                             let path = PathBuf::from(destination.get());
