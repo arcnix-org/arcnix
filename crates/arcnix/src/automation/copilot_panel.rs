@@ -34,6 +34,8 @@ pub(crate) struct Panel {
     /// Free text typed into each question card, by question id.
     pub(crate) answers: HashMap<String, String>,
     pub(crate) error: String,
+    /// Refused text that could not go back into the composer without overwriting newer edits.
+    pub(crate) returned: Vec<String>,
 }
 
 /// The runtime as every panel sees it: one runtime serves all servers.
@@ -486,6 +488,10 @@ impl Ui {
     }
 }
 
+fn text_widget(content: String) -> impl Widget {
+    text().class("subtle").content(content)
+}
+
 /// The Copilot button for the server tab bar.
 pub(crate) fn toggle(ui: Ui) -> impl Widget {
     let state = ui.state;
@@ -649,6 +655,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let (send, stop, cards, questions, drafts) =
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
+    let (returned, restart) = (ui.clone(), ui.clone());
     col()
         .class("copilot-panel")
         .name(i18n::bind("Copilot"))
@@ -683,6 +690,16 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     text().class("copilot-status subtle").content(i18n::bind(
                         state.map(|s| current_status(s).message().unwrap_or_default()),
                     ))
+                },
+            ),
+            when(
+                state.map(|s| matches!(current_status(s), Status::Failed(_))),
+                move || {
+                    let restart = restart.clone();
+                    sapid::button()
+                        .class("button")
+                        .label(i18n::bind("Restart"))
+                        .on_press(move || restart.start_copilot())
                 },
             ),
             when(
@@ -731,11 +748,40 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                                 .class("button")
                                 .label(i18n::bind("Edit in composer"))
                                 .on_press(move || {
-                                    let draft = draft.clone();
-                                    ui.state.revise(|s| panel_mut(s).composer = draft);
+                                    ui.state.revise(|s| {
+                                        copilot_thread::put_back(&mut panel_mut(s).composer, &draft)
+                                    });
                                 }),
                         ))
                     }),
+                each(state.map(|s| {
+                    panel(s)
+                        .returned
+                        .iter()
+                        .cloned()
+                        .enumerate()
+                        .collect::<Vec<_>>()
+                }))
+                .key(|(index, text)| format!("{index}:{text}"))
+                .children(move |item| {
+                    let (index, text) = item.value.get();
+                    let ui = returned.clone();
+                    row().class("copilot-draft").fill((
+                        text_widget(text.clone()),
+                        sapid::button()
+                            .class("button")
+                            .label(i18n::bind("Edit in composer"))
+                            .on_press(move || {
+                                ui.state.revise(|s| {
+                                    let panel = panel_mut(s);
+                                    if index < panel.returned.len() {
+                                        let text = panel.returned.remove(index);
+                                        copilot_thread::put_back(&mut panel.composer, &text);
+                                    }
+                                });
+                            }),
+                    ))
+                }),
             )),
             when(state.map(|s| !panel(s).error.is_empty()), move || {
                 text()

@@ -4556,3 +4556,9 @@ Copilot 已在另一个 Arcnix 窗口中打开。	The copilot is open in another
 Copilot 请求重复一次结果已丢失的服务器查询。该请求已被拒绝；如仍需要，请重新提问。	The copilot asked to repeat a server lookup whose result was lost. It was declined; ask again if you still need it.
 Copilot 请求了一种 Arcnix 不使用的批准。该请求已被拒绝。	The copilot asked for an approval Arcnix does not use. It was declined.
 发送到	Goes to
+Copilot 设置已更改，正在重新启动…	The copilot settings changed. Restarting…
+Copilot 已停止。请重新启动后继续。	The copilot stopped. Restart it to continue.
+正在重新启动 Copilot…	Restarting the copilot…
+Copilot 已按新设置重新启动，回复被中断。	The copilot restarted with the new settings, and the reply was interrupted.
+Copilot 尚未启动。	The copilot has not started.
+Arcnix 中已没有这台服务器。	This server is no longer in Arcnix.

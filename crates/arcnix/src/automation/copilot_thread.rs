@@ -1,5 +1,6 @@
-//! The copilot's thread (preview only): it starts the runtime once, then runs the panel's commands
-//! and the runtime's messages through [`Host`], one at a time, and reports to the panels.
+//! The copilot's thread (preview only). It holds the lifecycle lock through a [`Supervisor`],
+//! runs the panel's commands and the runtime's messages one at a time, checks the settings after
+//! each of them and at least once a second, and reports to the panels.
 //!
 //! Reading servers is not part of this slice: every server tool call is answered as not connected,
 //! so no content leaves the computer and no consent card opens yet.
@@ -10,12 +11,11 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use arcnix_core::automation::copilot::connection::Event;
-use arcnix_core::automation::copilot::conversations::Index;
 use arcnix_core::automation::copilot::executor::{self, ToolHost};
-use arcnix_core::automation::copilot::host::{Command, ConversationView, Done, Host};
-use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
-use arcnix_core::automation::copilot::settings::read_committed;
-use arcnix_core::automation::copilot::worker::Worker;
+use arcnix_core::automation::copilot::host::{Command, ConversationView, Done};
+use arcnix_core::automation::copilot::runtime::{self, Layout, Owner, Snapshot};
+use arcnix_core::automation::copilot::settings::Committed;
+use arcnix_core::automation::copilot::supervisor::{self, Started, Starter, Supervisor};
 use arcnix_core::software::octos;
 use serde_json::Value;
 
@@ -23,28 +23,37 @@ use super::assistant_ui::Keychain;
 use super::copilot_panel::{CardView, Phase, View};
 use crate::*;
 
+/// How long the thread waits for input before its periodic work.
+const IDLE: Duration = Duration::from_millis(250);
+
 /// What the thread acts on, in order.
 pub(crate) enum Input {
     Command(Command),
     Event(Event),
+    /// The person asked to start again after a stop or failure.
+    Restart,
 }
 
 /// What the thread reports.
 enum Report {
     Installed(bool),
+    /// The thread accepts input.
+    Ready(Sender<Input>),
+    /// The thread ended: the next opening starts a new one.
+    Exited,
     Phase(Phase),
-    Started {
-        commands: Sender<Input>,
-        recipient: String,
-    },
+    Recipient(String),
     Views(HashMap<String, View>),
     /// The conversation a server's panel should show.
     Shown {
         server: String,
         session: String,
     },
-    Error {
+    /// A command did nothing. A refused send's text goes back to its panel.
+    Refused {
         server: String,
+        session: Option<String>,
+        text: Option<String>,
         message: String,
     },
 }
@@ -57,6 +66,44 @@ impl ToolHost for NoServerReads {
     }
     fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
         Vec::new()
+    }
+}
+
+/// Starts the pinned package.
+struct Package {
+    executable: PathBuf,
+}
+
+impl Starter for Package {
+    fn start(
+        &mut self,
+        owner: &Owner,
+        snapshot: &Snapshot,
+        committed: &Committed,
+    ) -> Result<Started, String> {
+        // Octos's socket folder exists on Unix only; elsewhere the runtime starts without one.
+        #[cfg(unix)]
+        let directory = runtime::runtime_dir().ok();
+        #[cfg(not(unix))]
+        let directory: Option<PathBuf> = None;
+        let (mut runtime, _) = owner
+            .launch(
+                &self.executable,
+                snapshot,
+                committed,
+                directory.as_deref(),
+                env!("CARGO_PKG_VERSION"),
+            )
+            .map_err(|error| error.to_string())?;
+        let events = std::mem::replace(&mut runtime.events, mpsc::channel().1);
+        Ok(Started {
+            connection: Arc::clone(&runtime.connection),
+            events,
+            // Terminated at once: it can start no further provider request.
+            stop: Box::new(move || {
+                let _ = runtime.stop(Duration::ZERO);
+            }),
+        })
     }
 }
 
@@ -82,109 +129,88 @@ fn server_of(command: &Command) -> Option<&str> {
     }
 }
 
-/// Starts the runtime: the pinned package, the lifecycle lock, Configure, then Start with the
-/// handshake.
-fn launch(
-    base: &Path,
-    settings: &Path,
-    report: &impl Fn(Report),
-) -> Option<(Host<NoServerReads>, runtime::Runtime)> {
+fn phase_of(state: &supervisor::State) -> Phase {
+    match state {
+        supervisor::State::Running => Phase::Running,
+        supervisor::State::Down(reason) => Phase::Failed(reason.clone()),
+    }
+}
+
+fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
     let Some(component) = octos::installed(base) else {
         report(Report::Installed(false));
-        return None;
+        report(Report::Exited);
+        return;
     };
     report(Report::Installed(true));
-    report(Report::Phase(Phase::Starting));
-    let failed = |error: String| {
-        report(Report::Phase(Phase::Failed(error)));
-        None
-    };
-    let layout = match Layout::open(base) {
-        Ok(layout) => layout,
-        Err(error) => return failed(format!("{error:#}")),
-    };
-    let owner = match Owner::acquire(&layout) {
+    let owner = match Layout::open(base).and_then(|layout| Owner::acquire(&layout)) {
         Ok(Some(owner)) => owner,
         Ok(None) => {
             report(Report::Phase(Phase::Elsewhere));
-            return None;
+            report(Report::Exited);
+            return;
         }
-        Err(error) => return failed(format!("{error:#}")),
-    };
-    let committed = match read_committed(settings, &Keychain) {
-        Ok(committed) => committed,
-        Err(error) => return failed(format!("{error:#}")),
-    };
-    let snapshot = match owner.configure(&committed) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return failed(format!("{error:#}")),
-    };
-    // Octos's socket folder exists on Unix only; elsewhere the runtime is started without one.
-    #[cfg(unix)]
-    let directory = runtime::runtime_dir().ok();
-    #[cfg(not(unix))]
-    let directory: Option<PathBuf> = None;
-    let (runtime, _) = match owner.launch(
-        component.executable(),
-        &snapshot,
-        &committed,
-        directory.as_deref(),
-        env!("CARGO_PKG_VERSION"),
-    ) {
-        Ok(started) => started,
-        Err(error) => return failed(error.to_string()),
-    };
-    let index = match Index::load(layout.base()) {
-        Ok(index) => index,
-        Err(error) => return failed(format!("{error:#}")),
-    };
-    let provider = committed
-        .settings()
-        .preset()
-        .map(|preset| preset.label.to_owned())
-        .unwrap_or_default();
-    let worker = Worker::new(
-        Arc::clone(&runtime.connection),
-        &snapshot,
-        Arc::new(NoServerReads),
-    );
-    // The owner's lock is held by the runtime it started; the owner itself is not needed again.
-    drop(owner);
-    let host = Host::new(
-        worker,
-        index,
-        snapshot,
-        layout,
-        settings.to_path_buf(),
-        provider,
-    );
-    Some((host, runtime))
-}
-
-fn run(base: PathBuf, settings: PathBuf, report: impl Fn(Report)) {
-    let Some((mut host, mut runtime)) = launch(&base, &settings, &report) else {
-        return;
+        Err(error) => {
+            report(Report::Phase(Phase::Failed(format!("{error:#}"))));
+            report(Report::Exited);
+            return;
+        }
     };
     let (sender, inputs) = mpsc::channel();
-    let events = std::mem::replace(&mut runtime.events, mpsc::channel().1);
-    let forward = sender.clone();
-    std::thread::spawn(move || {
-        for event in events {
-            if forward.send(Input::Event(event)).is_err() {
-                return;
+    report(Report::Ready(sender.clone()));
+    let starter = Package {
+        executable: component.executable().to_path_buf(),
+    };
+    let mut supervisor =
+        Supervisor::new(owner, settings, Keychain, starter, Arc::new(NoServerReads));
+    let _ = supervisor.start();
+    let forward = |events: mpsc::Receiver<Event>| {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            for event in events {
+                if sender.send(Input::Event(event)).is_err() {
+                    return;
+                }
             }
-        }
-    });
-    report(Report::Started {
-        commands: sender,
-        recipient: host.snapshot().recipient().to_owned(),
-    });
-    report(Report::Phase(Phase::Running));
+        });
+    };
+    let mut shown = None;
+    let mut changed = true;
     loop {
-        match inputs.recv_timeout(Duration::from_secs(1)) {
+        if let Some(events) = supervisor.take_events() {
+            forward(events);
+        }
+        let state = (
+            supervisor.state(),
+            supervisor.recipient().map(str::to_owned),
+        );
+        if shown.as_ref() != Some(&state) {
+            report(Report::Phase(phase_of(&state.0)));
+            if let Some(recipient) = &state.1 {
+                report(Report::Recipient(recipient.clone()));
+            }
+            shown = Some(state);
+            changed = true;
+        }
+        if changed {
+            report(Report::Views(
+                supervisor
+                    .views()
+                    .into_iter()
+                    .map(|(session, view)| (session, view_of(view)))
+                    .collect(),
+            ));
+        }
+        let input = inputs.recv_timeout(IDLE);
+        changed = input.is_ok();
+        match input {
             Ok(Input::Command(command)) => {
                 let server = server_of(&command).map(str::to_owned);
-                match host.handle(command) {
+                let sent = match &command {
+                    Command::Send { session, text, .. } => Some((session.clone(), text.clone())),
+                    _ => None,
+                };
+                match supervisor.handle(command) {
                     Ok(Done::Shown(session)) => {
                         if let Some(server) = server {
                             report(Report::Shown { server, session });
@@ -193,8 +219,11 @@ fn run(base: PathBuf, settings: PathBuf, report: impl Fn(Report)) {
                     Ok(Done::Nothing) => {}
                     Err(refusal) => {
                         if let Some(server) = server {
-                            report(Report::Error {
+                            let (session, text) = sent.unzip();
+                            report(Report::Refused {
                                 server,
+                                session: session.flatten(),
+                                text,
                                 message: refusal.message(),
                             });
                         }
@@ -202,52 +231,58 @@ fn run(base: PathBuf, settings: PathBuf, report: impl Fn(Report)) {
                 }
             }
             Ok(Input::Event(event)) => {
-                host.on_event(event);
+                supervisor.on_event(event);
             }
-            Err(RecvTimeoutError::Timeout) => host.tick(Instant::now()),
+            Ok(Input::Restart) => {
+                let _ = supervisor.restart();
+            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        report(Report::Views(
-            host.views()
-                .into_iter()
-                .map(|(session, view)| (session, view_of(view)))
-                .collect(),
-        ));
-        if host.worker().closed().is_some() {
-            report(Report::Phase(Phase::Failed(
-                "The copilot stopped. Close and open the panel to start it again.".into(),
-            )));
-            break;
-        }
+        // After every input, and at least once a second under continuous traffic.
+        supervisor.tick(Instant::now());
     }
-    let _ = runtime.stop(Duration::from_secs(2));
+}
+
+/// Puts text back into a composer without losing what is there: appended on a new line.
+pub(crate) fn put_back(composer: &mut String, text: &str) {
+    if composer.trim().is_empty() {
+        *composer = text.to_owned();
+    } else {
+        composer.push('\n');
+        composer.push_str(text);
+    }
 }
 
 fn apply(s: &mut State, report: Report) {
     match report {
         Report::Installed(installed) => s.copilot.installed = installed,
-        Report::Phase(phase) => {
-            if !matches!(phase, Phase::Running | Phase::Starting) {
-                s.copilot.commands = None;
-            }
-            s.copilot.phase = phase;
-        }
-        Report::Started {
-            commands,
-            recipient,
-        } => {
-            s.copilot.commands = Some(commands);
-            s.copilot.recipient = recipient;
-        }
+        Report::Ready(commands) => s.copilot.commands = Some(commands),
+        Report::Exited => s.copilot.commands = None,
+        Report::Phase(phase) => s.copilot.phase = phase,
+        Report::Recipient(recipient) => s.copilot.recipient = recipient,
         Report::Views(views) => s.copilot.views = Arc::new(views),
         Report::Shown { server, session } => {
             if let Some(panel) = server_panel(s, &server) {
                 panel.conversation = Some(session);
             }
         }
-        Report::Error { server, message } => {
+        Report::Refused {
+            server,
+            session,
+            text,
+            message,
+        } => {
             if let Some(panel) = server_panel(s, &server) {
                 panel.error = message;
+                if let Some(text) = text {
+                    // Back where it was written, unless the person has written something since.
+                    if panel.composer.trim().is_empty() && panel.conversation == session {
+                        panel.composer = text;
+                    } else {
+                        panel.returned.push(text);
+                    }
+                }
             }
         }
     }
@@ -264,12 +299,19 @@ fn server_panel<'a>(s: &'a mut State, server: &str) -> Option<&'a mut copilot_pa
 }
 
 impl Ui {
-    /// Starts the copilot when it is not running or starting. Only the preview calls this.
+    /// Starts the copilot's thread, or asks it to start the runtime again after a stop. Only the
+    /// preview calls this.
     pub(crate) fn start_copilot(&self) {
-        let idle = self
+        let (commands, phase) = self
             .state
-            .with(|s| s.copilot.commands.is_none() && !matches!(s.copilot.phase, Phase::Starting));
-        if !idle || !runtime::validated_platform() {
+            .with(|s| (s.copilot.commands.clone(), s.copilot.phase.clone()));
+        if let Some(commands) = commands {
+            if matches!(phase, Phase::Failed(_)) {
+                let _ = commands.send(Input::Restart);
+            }
+            return;
+        }
+        if matches!(phase, Phase::Starting) || !runtime::validated_platform() {
             return;
         }
         let Ok(root) = self.store.local_data_root() else {
@@ -280,7 +322,7 @@ impl Ui {
         self.state.revise(|s| s.copilot.phase = Phase::Starting);
         let (tx, rx) = async_channel::unbounded();
         std::thread::spawn(move || {
-            run(base, settings, |report| {
+            run(&base, settings, |report| {
                 let _ = tx.send_blocking(report);
             })
         });
@@ -298,28 +340,25 @@ mod tests {
     use super::*;
     use crate::{AppConfig, ServerSession};
 
-    /// A report for a server lands in that server's panel, whether it is in front or parked, and
-    /// a stopped runtime takes the panel's way to send with it.
-    #[test]
-    fn reports_reach_their_servers_panel() {
+    fn state_with_b_parked() -> State {
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
         state.selected = Some("A".into());
         let mut parked = ServerSession::new(String::new());
         parked.selected = Some("B".into());
         state.parked.insert(Some("B".into()), parked);
+        state
+    }
 
+    /// A report for a server lands in that server's panel, whether it is in front or parked, and
+    /// the thread's end takes the panel's way to send with it.
+    #[test]
+    fn reports_reach_their_servers_panel() {
+        let mut state = state_with_b_parked();
         apply(
             &mut state,
             Report::Shown {
                 server: "B".into(),
                 session: "S-B".into(),
-            },
-        );
-        apply(
-            &mut state,
-            Report::Error {
-                server: "A".into(),
-                message: "refused".into(),
             },
         );
         apply(
@@ -330,22 +369,57 @@ mod tests {
             },
         );
         assert_eq!(state.copilot_panel.conversation, None);
-        assert_eq!(state.copilot_panel.error, "refused");
         let b = &state.parked[&Some("B".into())].copilot_panel;
         assert_eq!(b.conversation.as_deref(), Some("S-B"));
-        assert!(b.error.is_empty());
 
         let (commands, _inputs) = mpsc::channel();
-        apply(
-            &mut state,
-            Report::Started {
-                commands,
-                recipient: "r1".into(),
-            },
-        );
-        apply(&mut state, Report::Phase(Phase::Running));
-        assert!(state.copilot.commands.is_some());
+        apply(&mut state, Report::Ready(commands));
         apply(&mut state, Report::Phase(Phase::Failed("stopped".into())));
+        assert!(state.copilot.commands.is_some(), "a stop keeps the thread");
+        apply(&mut state, Report::Exited);
         assert!(state.copilot.commands.is_none());
+    }
+
+    fn refused(server: &str, session: Option<&str>) -> Report {
+        Report::Refused {
+            server: server.into(),
+            session: session.map(str::to_owned),
+            text: Some("Why is nginx down?".into()),
+            message: "The copilot settings changed.".into(),
+        }
+    }
+
+    /// Slice 5 review 4: a refused send's text returns to the panel it was written in. It fills
+    /// an empty composer on the same conversation; otherwise it waits beside newer edits, and it is
+    /// never sent again on its own.
+    #[test]
+    fn refused_text_returns_without_overwriting_newer_edits() {
+        let mut state = state_with_b_parked();
+        state.copilot_panel.conversation = Some("S-A".into());
+        apply(&mut state, refused("A", Some("S-A")));
+        assert_eq!(state.copilot_panel.composer, "Why is nginx down?");
+        assert_eq!(state.copilot_panel.error, "The copilot settings changed.");
+
+        state.copilot_panel.composer = "a newer question".into();
+        apply(&mut state, refused("A", Some("S-A")));
+        assert_eq!(state.copilot_panel.composer, "a newer question");
+        assert_eq!(state.copilot_panel.returned, ["Why is nginx down?"]);
+
+        // The panel moved to another conversation: kept aside, not put into the new one.
+        state.copilot_panel.composer.clear();
+        state.copilot_panel.conversation = Some("S-A2".into());
+        apply(&mut state, refused("A", Some("S-A")));
+        assert!(state.copilot_panel.composer.is_empty());
+        assert_eq!(state.copilot_panel.returned.len(), 2);
+
+        // A parked server's text goes to its own panel.
+        apply(&mut state, refused("B", None));
+        let b = &state.parked[&Some("B".into())].copilot_panel;
+        assert_eq!(b.composer, "Why is nginx down?");
+        assert_eq!(state.copilot_panel.returned.len(), 2);
+
+        let mut composer = "newer".to_owned();
+        put_back(&mut composer, "older");
+        assert_eq!(composer, "newer\nolder");
     }
 }
