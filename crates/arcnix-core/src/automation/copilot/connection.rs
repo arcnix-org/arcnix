@@ -12,7 +12,7 @@ use std::io::{self, BufRead, Write};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 use std::{fmt, thread};
 
@@ -236,7 +236,8 @@ impl Connection {
 
     /// Writes a request. Its answer is registered before the line is written, so it cannot be
     /// missed. Writing blocks while the runtime does not read its input; only stopping the runtime
-    /// ends such a wait.
+    /// ends such a wait, and the request then fails with [`CallError::Retired`]: it was admitted,
+    /// so part of it may have reached the runtime.
     pub fn begin(&self, method: &str, params: Value) -> Result<Ticket, CallError> {
         let id = format!("r{}", self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let (answer, receiver) = mpsc::sync_channel(1);
@@ -256,6 +257,9 @@ impl Connection {
         let line = request_line(&id, method, params);
         if let Err(error) = writer.write_all(&line).and_then(|()| writer.flush()) {
             self.shared.forget(&id);
+            if self.is_retired() {
+                return Err(CallError::Retired);
+            }
             return Err(CallError::Write(error.kind()));
         }
         Ok(Ticket {
@@ -286,15 +290,20 @@ impl Connection {
     }
 
     /// Retires the connection and closes the runtime's input, which asks it to exit. A child that
-    /// has not exited after `grace` is killed. Returns whether it exited by itself.
+    /// has not exited `grace` after the call is killed and reaped. Returns whether it exited by
+    /// itself.
+    ///
+    /// A request still being written holds the input while the runtime does not read it. The input
+    /// is then closed as soon as that write ends, and the deadline does not wait for it: killing
+    /// the child is what ends the write.
     pub fn stop(&self, grace: Duration) -> io::Result<bool> {
+        let deadline = Instant::now() + grace;
         self.retire();
-        *self.writer.lock().unwrap_or_else(PoisonError::into_inner) = Box::new(io::sink());
+        let mut input_open = !self.close_input();
         let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(child) = child.as_mut() else {
             return Ok(true);
         };
-        let deadline = Instant::now() + grace;
         loop {
             if child.try_wait()?.is_some() {
                 return Ok(true);
@@ -304,8 +313,22 @@ impl Connection {
                 child.wait()?;
                 return Ok(false);
             }
+            if input_open {
+                input_open = !self.close_input();
+            }
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Replaces the runtime's input with a sink, which closes it, unless a write holds it.
+    fn close_input(&self) -> bool {
+        let mut writer = match self.writer.try_lock() {
+            Ok(writer) => writer,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        *writer = Box::new(io::sink());
+        true
     }
 
     /// Stops the child process, if this connection started one.
@@ -642,6 +665,46 @@ mod tests {
         let mut rest = Vec::new();
         drop(connection);
         from_client.read_to_end(&mut rest).unwrap();
+    }
+
+    /// A runtime that no longer reads its input cannot keep `stop` waiting on a request stuck in
+    /// that input. The request was admitted, so it fails as possibly delivered.
+    #[cfg(unix)]
+    #[test]
+    fn stop_ends_a_child_that_no_longer_reads() {
+        let mut sleeper = Command::new("/bin/sleep");
+        sleeper.arg("30");
+        let (connection, _events) = Connection::spawn(&mut sleeper).unwrap();
+        let connection = Arc::new(connection);
+        let (written, writes) = mpsc::channel();
+        let writing = Arc::clone(&connection);
+        thread::spawn(move || {
+            let text = "x".repeat(1024 * 1024);
+            let begun = writing.begin("turn/start", json!({ "text": text }));
+            let _ = written.send(begun.map(|ticket| ticket.id().to_owned()));
+        });
+        // A pipe holds far less than a mebibyte, so the write is stuck by now.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(writes.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        let started = Instant::now();
+        let (stopped, stops) = mpsc::channel();
+        let stopping = Arc::clone(&connection);
+        thread::spawn(move || {
+            let outcome = stopping.stop(Duration::from_millis(40));
+            let _ = stopped.send(outcome.map_err(|error| error.kind()));
+        });
+        let outcome = stops.recv_timeout(Duration::from_secs(3));
+        if outcome.is_err() {
+            // Rescue the test run, not the check: stop already failed it.
+            let _ = connection.kill();
+        }
+        assert_eq!(outcome.expect("stop returns by itself"), Ok(false));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            writes.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Err(CallError::Retired)
+        );
     }
 
     #[test]

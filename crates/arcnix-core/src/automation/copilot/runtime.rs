@@ -2,15 +2,18 @@
 //!
 //! Everything lives under `local_data_root()/apps/octos/`. One Arcnix process at a time owns it,
 //! through `lifecycle.lock`: configuring, starting and deleting all need an [`Owner`], so nothing
-//! is written while another process's runtime may be using the folders. Configure installs the
-//! whole profile with the runtime stopped, and Start runs exactly one command with a cleared
+//! is written while another process's runtime may be using the folders. The lock is held until the
+//! runtime the owner started has exited, even when the owner is dropped first, and the owner
+//! changes no file while that runtime runs. Configure installs the whole profile with the runtime
+//! stopped, and Start runs exactly one command, for the profile Configure recorded, with a cleared
 //! environment and a private home (design: Runtime management and Profile lifecycle).
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, Command, Stdio};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{error, fmt};
@@ -46,7 +49,7 @@ Answer in the person's interface language.";
 
 const LOG_LIMIT: u64 = 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-const LOG_TAIL: u64 = 2048;
+const LOG_TAIL: usize = 2048;
 const SOCKET: &str = ".octos-goal-control.sock";
 /// Octos names a relocated socket `.octos-goal-control-<hash>.sock` in the runtime folder.
 const RELOCATED_PREFIX: &str = ".octos-goal-control-";
@@ -195,22 +198,66 @@ pub fn profile(route: &Route, created_at: &str, updated_at: &str) -> Value {
     })
 }
 
-/// What Configure wrote, recorded before Start (design: Profile lifecycle, step 7). Before every
-/// send, the settings revision must still be this one and `_main.json` must still have this digest.
+/// What Configure wrote, recorded before Start (design: Profile lifecycle, step 7). Only
+/// [`Owner::configure`] makes one, and Start runs only the route it records, once the three files
+/// are still the ones it wrote. Before every send, the settings revision must still be this one and
+/// `_main.json` must still have this digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
-    pub profile: String,
-    pub config: String,
-    pub agents: String,
-    pub settings_revision: u64,
-    pub key_generation: u64,
-    pub recipient: String,
-    pub route: Route,
+    profile: String,
+    config: String,
+    agents: String,
+    settings_revision: u64,
+    key_generation: u64,
+    recipient: String,
+    route: Route,
 }
 impl Snapshot {
+    pub fn route(&self) -> &Route {
+        &self.route
+    }
+
+    pub fn settings_revision(&self) -> u64 {
+        self.settings_revision
+    }
+
+    pub fn key_generation(&self) -> u64 {
+        self.key_generation
+    }
+
+    pub fn recipient(&self) -> &str {
+        &self.recipient
+    }
+
     /// Whether `_main.json` is still the file this snapshot recorded.
     pub fn profile_unchanged(&self, layout: &Layout) -> bool {
         digest_file(&layout.profile_path()).is_ok_and(|digest| digest == self.profile)
+    }
+
+    /// Start's check, before anything is spawned: the three files are still the ones Configure
+    /// wrote, and `_main.json` names this snapshot's route.
+    fn check(&self, layout: &Layout) -> Result<()> {
+        for (path, recorded) in [
+            (layout.profile_path(), &self.profile),
+            (layout.config_path(), &self.config),
+            (layout.agents_path(), &self.agents),
+        ] {
+            let digest =
+                digest_file(&path).with_context(|| format!("Cannot read {}", path.display()))?;
+            if digest != *recorded {
+                bail!(
+                    "{} changed after the copilot was configured",
+                    path.display()
+                );
+            }
+        }
+        let written: Value = serde_json::from_slice(&fs::read(layout.profile_path())?)
+            .context("The copilot profile does not parse")?;
+        let intended = profile(&self.route, "", "");
+        if written["config"]["llm"] != intended["config"]["llm"] {
+            bail!("The copilot profile names another route than the one configured");
+        }
+        Ok(())
     }
 }
 
@@ -398,12 +445,27 @@ impl From<io::Error> for StartError {
     }
 }
 
+/// `lifecycle.lock`, shared by an [`Owner`] and the [`Runtime`] it started. The lock is released
+/// when both are gone, and a runtime lets go of it only once its child has been reaped.
+#[derive(Debug)]
+struct Lease {
+    _lock: File,
+    /// Whether a child this owner started may still be running.
+    running: Mutex<bool>,
+}
+impl Lease {
+    fn running(&self) -> MutexGuard<'_, bool> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// The one Arcnix process that may write, start and delete the runtime's files. It holds
-/// `lifecycle.lock` until it is dropped, which must not happen before its runtime has exited.
+/// `lifecycle.lock` until it is dropped, and the runtime it started holds it too until its child
+/// has exited. While that runtime runs, every method that writes refuses.
 #[derive(Debug)]
 pub struct Owner {
     layout: Layout,
-    _lock: File,
+    lease: Arc<Lease>,
 }
 impl Owner {
     /// `Ok(None)` while another process owns the copilot.
@@ -425,7 +487,10 @@ impl Owner {
                 Ok(()) => {
                     return Ok(Some(Self {
                         layout: layout.clone(),
-                        _lock: lock,
+                        lease: Arc::new(Lease {
+                            _lock: lock,
+                            running: Mutex::new(false),
+                        }),
                     }));
                 }
                 Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
@@ -443,6 +508,20 @@ impl Owner {
         &self.layout
     }
 
+    /// Whether the runtime this owner started may still be running.
+    pub fn is_running(&self) -> bool {
+        *self.lease.running()
+    }
+
+    /// Holds off a start for the length of a change, and refuses while the runtime runs.
+    fn stopped(&self) -> Result<MutexGuard<'_, bool>> {
+        let running = self.lease.running();
+        if *running {
+            bail!("The copilot is running. Stop it first.");
+        }
+        Ok(running)
+    }
+
     /// Configure, with the runtime stopped: writes `config.json`, `_main.json` and `AGENTS.md`,
     /// validates the result, and records the launch snapshot (design: Profile lifecycle, 2–7).
     pub fn configure(
@@ -452,6 +531,7 @@ impl Owner {
         key_generation: u64,
         recipient: &str,
     ) -> Result<Snapshot> {
+        let _stopped = self.stopped()?;
         let layout = &self.layout;
         layout.create()?;
         replace_document(&layout.config_path(), CONFIG_JSON.as_bytes())?;
@@ -482,20 +562,26 @@ impl Owner {
         })
     }
 
-    /// Start: refuses a keyed route without a key before anything is spawned, then runs the run
-    /// command. The handshake is the caller's next step.
+    /// Start: runs the run command for the route `snapshot` records. Nothing is spawned while a
+    /// runtime this owner started still runs, for a keyed route without a key, or when the
+    /// configured files changed since `snapshot` was taken. The handshake is the caller's next
+    /// step.
     pub fn start(
         &self,
         binary: &Path,
-        route: &Route,
+        snapshot: &Snapshot,
         key: Option<&str>,
         runtime_dir: Option<&Path>,
     ) -> Result<Runtime, StartError> {
+        let mut running = self.stopped()?;
+        let route = &snapshot.route;
         if route.keyed && key.is_none_or(str::is_empty) {
             return Err(StartError::MissingKey);
         }
+        snapshot.check(&self.layout)?;
         let env = child_env(&self.layout, runtime_dir, key.filter(|_| route.keyed));
         let (connection, events) = Connection::spawn(&mut command(binary, &self.layout, &env))?;
+        *running = true;
         let log = connection
             .take_stderr()
             .map(|stderr| log_stderr(stderr, self.layout.log_path()));
@@ -503,7 +589,8 @@ impl Owner {
             connection,
             events,
             log,
-            log_path: self.layout.log_path(),
+            lease: Arc::clone(&self.lease),
+            reaped: false,
         })
     }
 
@@ -512,12 +599,13 @@ impl Owner {
     pub fn launch(
         &self,
         binary: &Path,
-        route: &Route,
+        snapshot: &Snapshot,
         key: Option<&str>,
         runtime_dir: Option<&Path>,
         version: &str,
     ) -> Result<(Runtime, Capabilities), StartError> {
-        let runtime = self.start(binary, route, key, runtime_dir)?;
+        let runtime = self.start(binary, snapshot, key, runtime_dir)?;
+        let route = &snapshot.route;
         match handshake::handshake(&runtime.connection, version, route, HANDSHAKE_TIMEOUT) {
             Ok(capabilities) => Ok((runtime, capabilities)),
             Err(error) => Err(runtime.abandon(error.into())),
@@ -527,6 +615,7 @@ impl Owner {
     /// Before the first start of a new version: copies `state/`, `config/`, `instance/` and
     /// `workspace/` to `backup/`, replacing an older backup. The runtime must be stopped.
     pub fn back_up(&self) -> Result<()> {
+        let _stopped = self.stopped()?;
         let backup = self.layout.base.join("backup");
         let staging = self.layout.base.join(".backup-staging");
         for stale in [&staging, &backup] {
@@ -546,6 +635,7 @@ impl Owner {
     /// After a failed upgrade: puts the backed-up folders back. The backup stays until
     /// [`Owner::discard_backup`].
     pub fn restore_backup(&self) -> Result<()> {
+        let _stopped = self.stopped()?;
         let backup = self.layout.base.join("backup");
         if !backup.is_dir() {
             bail!("There is no copilot backup to restore");
@@ -563,17 +653,20 @@ impl Owner {
 
     /// After a successful upgrade: the backup holds conversations, so it does not stay.
     pub fn discard_backup(&self) -> Result<()> {
+        let _stopped = self.stopped()?;
         remove_if_present(&self.layout.base.join("backup"))
     }
 
     /// Remove runtime (Settings): deletes the installed package. Conversations stay.
     pub fn remove_runtime(&self) -> Result<()> {
+        let _stopped = self.stopped()?;
         remove_if_present(&self.layout.runtime())
     }
 
     /// Delete all copilot data, with the runtime stopped: everything under `apps/octos/` except
     /// the installed package and the two locks, and a relocated control socket.
     pub fn delete_all(&self, runtime_dir: Option<&Path>) -> Result<()> {
+        let _stopped = self.stopped()?;
         if let Some(socket) = relocated_socket(&self.layout, runtime_dir) {
             match fs::remove_file(&socket) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -692,28 +785,40 @@ fn validate(layout: &Layout) -> Result<()> {
     Ok(())
 }
 
-/// A started runtime: its connection, the notifications it sends, and its stderr log.
+/// A started runtime: its connection, the notifications it sends, and its stderr log. It holds
+/// `lifecycle.lock` until its child has been reaped: by [`Runtime::stop`], or by dropping it,
+/// which kills the child.
 pub struct Runtime {
     pub connection: Connection,
     pub events: Receiver<Event>,
-    log: Option<JoinHandle<()>>,
-    log_path: PathBuf,
+    /// Copies stderr to the log, and returns this child's last 2 KiB.
+    log: Option<JoinHandle<Vec<u8>>>,
+    lease: Arc<Lease>,
+    reaped: bool,
 }
 impl Runtime {
     /// Closes the runtime's input and waits for it, killing it after `grace`.
     pub fn stop(mut self, grace: Duration) -> io::Result<Stopped> {
         let by_itself = self.connection.stop(grace)?;
-        if let Some(log) = self.log.take() {
-            let _ = log.join();
-        }
+        self.reaped();
+        let tail = self
+            .log
+            .take()
+            .and_then(|log| log.join().ok())
+            .unwrap_or_default();
         Ok(Stopped {
             by_itself,
-            tail: tail(&self.log_path),
+            tail: String::from_utf8_lossy(&tail).into_owned(),
         })
     }
 
+    fn reaped(&mut self) {
+        self.reaped = true;
+        *self.lease.running() = false;
+    }
+
     /// Stops a runtime whose start failed. The error names a held instance folder, and otherwise
-    /// carries the end of the runtime's stderr, which the panel shows.
+    /// carries the end of this runtime's stderr, which the panel shows.
     pub fn abandon(self, error: anyhow::Error) -> StartError {
         match self.stop(Duration::from_secs(2)) {
             Ok(stopped) if stopped.tail.contains(LOCKED_MARKER) => StartError::Locked,
@@ -725,12 +830,27 @@ impl Runtime {
     }
 }
 
+impl Drop for Runtime {
+    /// Kills a child that was not stopped. If it cannot be reaped, the lock is kept for the rest
+    /// of this process, since the child may still use the folders.
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        match self.connection.kill() {
+            Ok(()) => self.reaped(),
+            Err(_) => std::mem::forget(Arc::clone(&self.lease)),
+        }
+    }
+}
+
 /// How a runtime ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stopped {
     /// It exited when its input closed, without being killed.
     pub by_itself: bool,
-    /// The end of its stderr log.
+    /// The last 2 KiB this runtime wrote to stderr. An older runtime's lines in the same log are
+    /// not part of it.
     pub tail: String,
 }
 impl fmt::Debug for Runtime {
@@ -741,19 +861,24 @@ impl fmt::Debug for Runtime {
     }
 }
 
-/// Copies the runtime's stderr to `logs/`, rotated at 1 MiB, two files.
-fn log_stderr(mut stderr: ChildStderr, path: PathBuf) -> JoinHandle<()> {
+/// Copies the runtime's stderr to `logs/`, rotated at 1 MiB, two files. The thread returns the
+/// last 2 KiB this child wrote.
+fn log_stderr(mut stderr: ChildStderr, path: PathBuf) -> JoinHandle<Vec<u8>> {
     thread::Builder::new()
         .name("copilot-stderr".into())
         .spawn(move || {
             let mut file = None;
             let mut written = fs::metadata(&path).map_or(0, |meta| meta.len());
             let mut buffer = [0u8; 8192];
+            let mut tail = Vec::new();
             loop {
                 let read = match stderr.read(&mut buffer) {
-                    Ok(0) | Err(_) => return,
+                    Ok(0) | Err(_) => return tail,
                     Ok(read) => read,
                 };
+                tail.extend_from_slice(&buffer[..read]);
+                let excess = tail.len().saturating_sub(LOG_TAIL);
+                tail.drain(..excess);
                 if file.is_none() || written + read as u64 > LOG_LIMIT {
                     if written + read as u64 > LOG_LIMIT {
                         let _ = fs::rename(&path, path.with_extension("log.1"));
@@ -773,18 +898,6 @@ fn log_stderr(mut stderr: ChildStderr, path: PathBuf) -> JoinHandle<()> {
             }
         })
         .expect("the stderr thread starts")
-}
-
-/// The last 2 KiB of the stderr log.
-pub fn tail(path: &Path) -> String {
-    let Ok(mut file) = File::open(path) else {
-        return String::new();
-    };
-    let length = file.metadata().map_or(0, |meta| meta.len());
-    let _ = file.seek(SeekFrom::Start(length.saturating_sub(LOG_TAIL)));
-    let mut bytes = Vec::new();
-    let _ = file.read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Automatic restarts after a crash. A runtime that never completed its handshake is never
@@ -1044,9 +1157,10 @@ mod tests {
     fn a_keyed_route_without_a_key_spawns_nothing() {
         let (_root, owner) = owner();
         let missing = Path::new("/nonexistent/octos");
+        let snapshot = owner.configure(&keyed(), 1, 1, "recipient-a").unwrap();
         for key in [None, Some("")] {
             assert!(matches!(
-                owner.start(missing, &keyed(), key, None),
+                owner.start(missing, &snapshot, key, None),
                 Err(StartError::MissingKey)
             ));
         }
@@ -1054,11 +1168,148 @@ mod tests {
             keyed: false,
             ..keyed()
         };
-        let error = owner.start(missing, &keyless, None, None).unwrap_err();
+        let snapshot = owner.configure(&keyless, 2, 1, "recipient-a").unwrap();
+        let error = owner.start(missing, &snapshot, None, None).unwrap_err();
         assert!(
-            matches!(error, StartError::Failed(_)),
+            matches!(&error, StartError::Failed(error) if error.downcast_ref::<io::Error>().is_some()),
             "a keyless route gets as far as spawning: {error}"
         );
+        assert!(!owner.is_running());
+    }
+
+    /// `/bin/true` would start, so only Start's own check stops it.
+    #[cfg(unix)]
+    #[test]
+    fn start_runs_only_the_files_and_route_configure_recorded() {
+        let (_root, owner) = owner();
+        let layout = owner.layout().clone();
+        let would_start = Path::new("/usr/bin/true");
+        let first = owner.configure(&keyed(), 1, 1, "recipient-a").unwrap();
+        let other = Route {
+            model: "other-model".into(),
+            ..keyed()
+        };
+        let second = owner.configure(&other, 2, 1, "recipient-a").unwrap();
+        let error = owner
+            .start(would_start, &first, Some("fake-key"), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("changed after"), "{error}");
+        assert!(!owner.is_running(), "nothing was spawned");
+
+        // A snapshot cannot name a route its files do not hold.
+        let mut forged = second.clone();
+        forged.route = keyed();
+        let error = owner
+            .start(would_start, &forged, Some("fake-key"), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("another route"), "{error}");
+
+        for path in [layout.config_path(), layout.agents_path()] {
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, "changed").unwrap();
+            let error = owner
+                .start(would_start, &second, Some("fake-key"), None)
+                .unwrap_err();
+            assert!(error.to_string().contains("changed after"), "{error}");
+            fs::write(&path, original).unwrap();
+        }
+        assert!(!owner.is_running(), "nothing was spawned");
+        let runtime = owner
+            .start(would_start, &second, Some("fake-key"), None)
+            .unwrap();
+        assert!(owner.is_running());
+        runtime.stop(Duration::from_secs(5)).unwrap();
+        assert!(!owner.is_running());
+    }
+
+    /// A stand-in runtime: `/bin/sh serve …` runs the script `serve` in the working folder. The
+    /// script is read, not executed, so writing it cannot make a start fail as busy.
+    #[cfg(unix)]
+    fn stand_in(layout: &Layout, script: &str) -> &'static Path {
+        fs::write(layout.workspace().join("serve"), script).unwrap();
+        Path::new("/bin/sh")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_held_until_the_child_has_exited() {
+        let (_root, owner) = owner();
+        let layout = owner.layout().clone();
+        let snapshot = owner.configure(&keyed(), 1, 1, "recipient-a").unwrap();
+        // It ignores its input closing, so only a kill ends it.
+        let binary = stand_in(&layout, "exec /bin/sleep 30\n");
+        let runtime = owner
+            .start(binary, &snapshot, Some("fake-key"), None)
+            .unwrap();
+        assert!(owner.is_running());
+        let refusals = [
+            owner.configure(&keyed(), 2, 1, "recipient-a").map(drop),
+            owner.back_up(),
+            owner.restore_backup(),
+            owner.discard_backup(),
+            owner.remove_runtime(),
+            owner.delete_all(None),
+        ];
+        for refused in refusals {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("Stop it first"), "{error}");
+        }
+        let second = owner
+            .start(binary, &snapshot, Some("fake-key"), None)
+            .unwrap_err();
+        assert!(second.to_string().contains("Stop it first"), "{second}");
+
+        drop(owner);
+        assert!(
+            Owner::acquire(&layout).unwrap().is_none(),
+            "the child still runs, so the lock is still held"
+        );
+        assert!(!runtime.stop(Duration::from_millis(40)).unwrap().by_itself);
+        let owner = Owner::acquire(&layout)
+            .unwrap()
+            .expect("the child was reaped, so the lock is free");
+
+        // Dropping a runtime kills and reaps its child before the lock is let go.
+        let snapshot = owner.configure(&keyed(), 2, 1, "recipient-a").unwrap();
+        let runtime = owner
+            .start(binary, &snapshot, Some("fake-key"), None)
+            .unwrap();
+        drop(owner);
+        drop(runtime);
+        let owner = Owner::acquire(&layout).unwrap().expect("the lock is free");
+        assert!(!owner.is_running());
+        owner.configure(&keyed(), 3, 1, "recipient-a").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_start_is_judged_by_its_own_output() {
+        let (_root, owner) = owner();
+        let layout = owner.layout().clone();
+        let snapshot = owner.configure(&keyed(), 1, 1, "recipient-a").unwrap();
+        fs::create_dir_all(layout.logs()).unwrap();
+        fs::write(
+            layout.log_path(),
+            format!("an earlier runtime: {LOCKED_MARKER}\n"),
+        )
+        .unwrap();
+        let binary = stand_in(&layout, "echo silent start failure >&2; exit 1\n");
+        let silent = owner
+            .launch(binary, &snapshot, Some("fake-key"), None, "test")
+            .unwrap_err();
+        assert!(matches!(silent, StartError::Failed(_)), "{silent}");
+        assert!(silent.to_string().contains("silent start failure"));
+        assert!(!silent.to_string().contains("earlier runtime"), "{silent}");
+
+        let binary = stand_in(&layout, &format!("echo {LOCKED_MARKER} >&2; exit 1\n"));
+        let held = owner
+            .launch(binary, &snapshot, Some("fake-key"), None, "test")
+            .unwrap_err();
+        assert!(matches!(held, StartError::Locked), "{held}");
+        // The persistent log keeps every run.
+        let log = fs::read_to_string(layout.log_path()).unwrap();
+        assert_eq!(log.matches(LOCKED_MARKER).count(), 2, "{log}");
+        assert!(log.contains("silent start failure"));
     }
 
     #[test]
@@ -1220,7 +1471,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        log_stderr(child.stderr.take().unwrap(), path.clone())
+        let tail = log_stderr(child.stderr.take().unwrap(), path.clone())
             .join()
             .unwrap();
         child.wait().unwrap();
@@ -1230,6 +1481,8 @@ mod tests {
             older <= LOG_LIMIT && current <= LOG_LIMIT && older + current == 1_400_003,
             "{older} {current}"
         );
-        assert!(tail(&path).ends_with("bbbEND"));
+        assert!(fs::read(&path).unwrap().ends_with(b"bbbEND"));
+        assert_eq!(tail.len(), LOG_TAIL);
+        assert!(tail.ends_with(b"bbbEND"));
     }
 }

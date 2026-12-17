@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use arcnix_core::automation::copilot::connection::Connection;
 use arcnix_core::automation::copilot::handshake::{self, Capabilities};
 use arcnix_core::automation::copilot::runtime::{
-    self, LOCKED_MARKER, Layout, Owner, Route, StartError, child_env, command,
+    self, LOCKED_MARKER, Layout, Owner, Route, child_env, command,
 };
 use serde_json::json;
 
@@ -26,8 +27,11 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Request {
     method: String,
+    /// The request target, exactly as sent.
     path: String,
     key: &'static str,
+    /// The body's length, or `None` for framing the stub does not read, such as chunked.
+    body: Option<usize>,
 }
 
 /// A provider endpoint on loopback that records every request.
@@ -78,7 +82,7 @@ fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
         parts.next().unwrap_or("").to_owned(),
         parts.next().unwrap_or("").to_owned(),
     );
-    let (mut length, mut key) = (0usize, "none");
+    let (mut length, mut key, mut framed) = (0usize, "none", true);
     loop {
         let mut header = String::new();
         reader.read_line(&mut header)?;
@@ -89,7 +93,11 @@ fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
         let (name, value) = header.split_once(':').unwrap_or((header, ""));
         let value = value.trim();
         match name.to_ascii_lowercase().as_str() {
-            "content-length" => length = value.parse().unwrap_or(0),
+            "content-length" => match value.parse() {
+                Ok(value) => length = value,
+                Err(_) => framed = false,
+            },
+            "transfer-encoding" => framed = false,
             "authorization" | "x-api-key" | "api-key" => {
                 key = if value.trim_start_matches("Bearer ") == FAKE_KEY {
                     "fake-a"
@@ -100,15 +108,19 @@ fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
             _ => {}
         }
     }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
+    if framed {
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+    }
     recorded.lock().unwrap().push(Request {
         method: method.clone(),
         path: path.clone(),
         key,
+        body: framed.then_some(length),
     });
-    let (status, body) = match (method.as_str(), path.trim_end_matches('/')) {
-        ("GET", path) if path.ends_with("/models") => (
+    let (status, body) = match (method.as_str(), path.as_str()) {
+        _ if !framed => ("400 Bad Request", json!({"error": {"message": "framing"}})),
+        ("GET", "/v1/models") => (
             "200 OK",
             json!({"object": "list", "data": [{"id": "mock-model", "object": "model"}]}),
         ),
@@ -146,21 +158,55 @@ fn route(stub: &Stub) -> Route {
     }
 }
 
-/// Every file under `root`, relative to it.
-fn files(root: &Path) -> BTreeSet<PathBuf> {
+/// Everything under `root` that is not a folder, relative to it. A folder that cannot be read
+/// fails the test.
+fn files(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut found = BTreeSet::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(folder) = pending.pop() {
-        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+        for entry in fs::read_dir(&folder).with_context(|| format!("{}", folder.display()))? {
+            let entry = entry?;
             let path = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if entry.file_type()?.is_dir() {
                 pending.push(path);
             } else {
-                found.insert(path.strip_prefix(root).unwrap().to_path_buf());
+                found.insert(path.strip_prefix(root)?.to_path_buf());
             }
         }
     }
-    found
+    Ok(found)
+}
+
+/// Decision 10's allowance for one phase: bodyless GETs of exactly these targets, each at most
+/// once. Sending none is allowed too.
+fn within_allowance(phase: &str, requests: &[Request], allowed: &[&str]) {
+    for request in requests {
+        assert!(
+            request.method == "GET"
+                && allowed.contains(&request.path.as_str())
+                && request.body == Some(0),
+            "{phase}: {request:?} is outside the allowance, in {requests:?}"
+        );
+    }
+    for target in allowed {
+        let count = requests
+            .iter()
+            .filter(|request| request.path == *target)
+            .count();
+        assert!(
+            count <= 1,
+            "{phase}: {target} {count} times, in {requests:?}"
+        );
+    }
+}
+
+fn targets(requests: &[Request]) -> Vec<(&str, &str)> {
+    let mut targets: Vec<_> = requests
+        .iter()
+        .map(|request| (request.path.as_str(), request.key))
+        .collect();
+    targets.sort_unstable();
+    targets
 }
 
 #[test]
@@ -174,7 +220,7 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
     let route = route(&stub);
     let snapshot = owner.configure(&route, 1, 1, "recipient-contract")?;
     let runtime_dir = runtime::runtime_dir()?;
-    let runtime = owner.start(&binary, &route, Some(FAKE_KEY), Some(&runtime_dir))?;
+    let runtime = owner.start(&binary, &snapshot, Some(FAKE_KEY), Some(&runtime_dir))?;
 
     let capabilities = handshake::handshake(&runtime.connection, "contract", &route, TIMEOUT);
     let capabilities = match capabilities {
@@ -233,40 +279,34 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
         stopped.tail
     );
 
-    // Decision 10: exactly GET /props and GET /v1/models, with the key, and nothing else.
-    let allowed = |request: &Request| {
-        request.method == "GET"
-            && (request.path.ends_with("/props") || request.path.ends_with("/v1/models"))
-    };
-    for request in &after_open {
-        assert!(
-            allowed(request) && request.key == "fake-a",
-            "{request:?} in {after_open:?}"
-        );
-    }
-    assert!(
-        at_launch
-            .iter()
-            .any(|request| request.path.ends_with("/v1/models")),
-        "{at_launch:?}"
-    );
-    assert!(decoy.requests().is_empty());
-    println!(
-        "launch requests: {at_launch:?}\nafter session/open: {:?}",
-        &after_open[at_launch.len()..]
+    // Decision 10 allows, per phase, at most these bodyless GETs, and nothing reaches another
+    // endpoint.
+    let opened = &after_open[at_launch.len()..];
+    within_allowance("launch", &at_launch, &["/props", "/v1/models"]);
+    within_allowance("first open", opened, &["/v1/models"]);
+    assert!(decoy.requests().is_empty(), "{:?}", decoy.requests());
+    // What the pinned build (2bf49c1d) does within that allowance: all of it, with the key. A new
+    // pin may send less.
+    assert_eq!(
+        (targets(&at_launch), targets(opened)),
+        (
+            vec![("/props", "fake-a"), ("/v1/models", "fake-a")],
+            vec![("/v1/models", "fake-a")]
+        ),
+        "the pinned build's requests changed"
     );
 
     // Nothing lands in the private home or the working folder, and only Arcnix's files in state/
     // and config/.
     assert_eq!(
-        files(&layout.home()),
+        files(&layout.home())?,
         BTreeSet::new(),
         "the private home stays empty"
     );
-    assert_eq!(files(&layout.workspace()), BTreeSet::new());
+    assert_eq!(files(&layout.workspace())?, BTreeSet::new());
     // Octos also keeps a daily serve log in its state home, not recorded in M0: paths, endpoint
     // and model. It must not hold the key.
-    let state = files(&layout.state());
+    let state = files(&layout.state())?;
     for log in state.iter().filter(|path| path.starts_with("logs")) {
         let name = log.file_name().unwrap().to_string_lossy();
         assert!(
@@ -286,18 +326,24 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
         BTreeSet::from([PathBuf::from("profiles/_main.json")])
     );
     assert_eq!(
-        files(&layout.config()),
+        files(&layout.config())?,
         BTreeSet::from([PathBuf::from("config.json")])
     );
-    let instance = files(&layout.instance());
+    let instance = files(&layout.instance())?;
     assert!(
         instance.contains(Path::new("profiles/_main/data/AGENTS.md")),
         "{instance:?}"
     );
 
     // The key reaches the runtime only through its environment: no file under apps/octos holds it.
-    for file in files(layout.base()) {
-        let bytes = fs::read(layout.base().join(&file)).unwrap_or_default();
+    // The control socket is the one entry that cannot be read, and it is skipped by name.
+    let socket = layout.canonical_socket();
+    for file in files(layout.base())? {
+        let path = layout.base().join(&file);
+        if path == socket && fs::symlink_metadata(&path)?.file_type().is_socket() {
+            continue;
+        }
+        let bytes = fs::read(&path).with_context(|| format!("{}", path.display()))?;
         let holds = bytes
             .windows(FAKE_KEY.len())
             .any(|window| window == FAKE_KEY.as_bytes());
@@ -332,9 +378,9 @@ fn a_second_server_on_the_same_folders_reports_the_lock() -> Result<()> {
         "Arcnix's own lock comes first"
     );
     let route = route(&stub);
-    owner.configure(&route, 1, 1, "recipient-contract")?;
+    let snapshot = owner.configure(&route, 1, 1, "recipient-contract")?;
     let runtime_dir = runtime::runtime_dir()?;
-    let first = owner.start(&binary, &route, Some(FAKE_KEY), Some(&runtime_dir))?;
+    let first = owner.start(&binary, &snapshot, Some(FAKE_KEY), Some(&runtime_dir))?;
     handshake::handshake(&first.connection, "contract", &route, TIMEOUT)?;
 
     // A leftover child, started past Arcnix's lock: Octos's own lock refuses it.
@@ -357,8 +403,9 @@ fn a_second_server_on_the_same_folders_reports_the_lock() -> Result<()> {
 
     let stopped = first.stop(Duration::from_secs(10))?;
     assert!(stopped.by_itself);
-    // With the first runtime gone, the folders start again.
-    let again = owner.start(&binary, &route, Some(FAKE_KEY), Some(&runtime_dir))?;
+    // With the first runtime gone, the folders start again, and the runtime left the configured
+    // files as they were.
+    let again = owner.start(&binary, &snapshot, Some(FAKE_KEY), Some(&runtime_dir))?;
     handshake::handshake(&again.connection, "contract", &route, TIMEOUT)?;
     again.stop(Duration::from_secs(10))?;
     owner.delete_all(Some(&runtime_dir))?;
@@ -374,30 +421,41 @@ fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
     let layout = Layout::open(&root.path().join("apps").join("octos"))?;
     let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
     let route = route(&stub);
-    owner.configure(&route, 1, 1, "recipient-contract")?;
+    let snapshot = owner.configure(&route, 1, 1, "recipient-contract")?;
     fs::write(layout.profile_path(), b"{\"id\": \"_main\"}")?;
     let runtime_dir = runtime::runtime_dir()?;
-    // The pinned build still answers the capability check; the route check stops it.
-    let launched = owner.launch(
-        &binary,
-        &route,
-        Some(FAKE_KEY),
-        Some(&runtime_dir),
-        "contract",
-    );
-    let failure = launched
+    // Launch refuses the changed profile before anything is spawned.
+    let refused = owner
+        .launch(
+            &binary,
+            &snapshot,
+            Some(FAKE_KEY),
+            Some(&runtime_dir),
+            "contract",
+        )
+        .map(drop)
+        .expect_err("a changed profile is refused");
+    assert!(refused.to_string().contains("changed after"), "{refused}");
+    assert!(stub.requests().is_empty(), "nothing was spawned");
+
+    // Past that check, the pinned build still answers the capability check, and the handshake's
+    // route check stops it.
+    let env = child_env(&layout, Some(&runtime_dir), Some(FAKE_KEY));
+    let (broken, _events) = Connection::spawn(&mut command(&binary, &layout, &env))?;
+    let failure = handshake::handshake(&broken, "contract", &route, TIMEOUT)
         .map(drop)
         .expect_err("a broken profile never completes the handshake");
-    assert!(matches!(failure, StartError::Failed(_)), "{failure}");
+    broken.stop(Duration::from_secs(10))?;
     assert!(
         failure.to_string().contains("names another route"),
         "{failure}"
     );
+
     // The stopped runtime released the instance folder: a good profile starts again.
-    owner.configure(&route, 2, 1, "recipient-contract")?;
+    let snapshot = owner.configure(&route, 2, 1, "recipient-contract")?;
     let (again, _) = owner.launch(
         &binary,
-        &route,
+        &snapshot,
         Some(FAKE_KEY),
         Some(&runtime_dir),
         "contract",
