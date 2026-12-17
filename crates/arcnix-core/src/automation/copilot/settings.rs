@@ -104,6 +104,19 @@ impl fmt::Display for StaleEdit {
 }
 impl std::error::Error for StaleEdit {}
 
+/// A key update did not finish: the keychain may hold the old key or the new one, so neither is
+/// paired with the settings until the key is entered again.
+#[derive(Debug)]
+pub struct KeyUpdatePending;
+impl fmt::Display for KeyUpdatePending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "The API key was being changed when Arcnix stopped. Enter it again in Settings.",
+        )
+    }
+}
+impl std::error::Error for KeyUpdatePending {}
+
 /// Configure's input (design: Profile lifecycle, step 1): the settings at one revision, the key for
 /// that revision's key generation, the route they select and its recipient, read together under
 /// the lock.
@@ -263,13 +276,40 @@ pub enum Account {
 ///
 /// `expected` is what the editor showed. The settings on disk must still be at that provider and
 /// revision, or the update is refused as a [`StaleEdit`] before the counters, the flag or the
-/// keychain are touched. After a route save, the editor expects the revision that save returned.
-/// A flag left by an update that died is no obstacle: the editor reloads, sees it, and enters the
-/// key again at the current revision.
+/// keychain are touched. A flag left by an update that died is no obstacle: the editor reloads,
+/// sees it, and enters the key again at the current revision.
 pub fn save_key(
     config_path: &Path,
     keys: &dyn KeyStore,
     expected: &Expected,
+    key: &str,
+    account: Account,
+) -> Result<AppConfig> {
+    update_key(config_path, keys, expected, &|_| {}, key, account)
+}
+
+/// A change to provider, model or endpoint saved together with a new key, as one key update:
+/// the first save already holds the new route with the pending flag, so no reader ever pairs the
+/// new route with the old key, or the old route with the new one. Under the lock a reader sees
+/// the old pair, waits, or sees the new pair; without it, it sees the flag and refuses. A failure
+/// before the last save leaves the flag set, and the pair is refused until the key is entered
+/// again.
+pub fn save_settings_and_key(
+    config_path: &Path,
+    keys: &dyn KeyStore,
+    expected: &Expected,
+    change: impl Fn(&mut AiSettings),
+    key: &str,
+    account: Account,
+) -> Result<AppConfig> {
+    update_key(config_path, keys, expected, &change, key, account)
+}
+
+fn update_key(
+    config_path: &Path,
+    keys: &dyn KeyStore,
+    expected: &Expected,
+    change: &dyn Fn(&mut AiSettings),
     key: &str,
     account: Account,
 ) -> Result<AppConfig> {
@@ -278,13 +318,19 @@ pub fn save_key(
     let pending = update(&store, |config| {
         let ai = &mut config.settings.ai;
         expected.check(ai)?;
+        let counters = (Freshness::of(ai), ai.account);
+        change(ai);
+        ensure!(
+            (Freshness::of(ai), ai.account) == counters,
+            "The copilot's counters change only through a settings or key update"
+        );
         ensure!(!ai.is_off(), "Choose an AI provider in Settings");
         ai.revision += 1;
         ai.key_update_pending = true;
         if account == Account::Other {
             ai.account += 1;
         }
-        Ok(())
+        ai.validate()
     })?;
     let provider = &pending.settings.ai.provider;
     let revision = pending.settings.ai.revision;
@@ -305,6 +351,31 @@ pub fn save_key(
     })
 }
 
+/// Settings and key for one request from a window that shows `expected`, read as a pair under
+/// the lock, so a key update is wholly before or after them. Refuses settings another window
+/// has changed since ([`StaleEdit`]): a request is never sent to a route its window did not show.
+/// Refuses an unfinished key update ([`KeyUpdatePending`]). The key is read only when a provider
+/// is chosen, and a keychain error comes back with the settings, since a provider whose key is
+/// optional works without it. The lock is released before the request goes out.
+pub fn read_for_request(
+    config_path: &Path,
+    keys: &dyn KeyStore,
+    expected: &Expected,
+) -> Result<(AiSettings, Result<Zeroizing<String>>)> {
+    let _lock = CredentialLock::take(config_path)?;
+    let settings = current(config_path)?;
+    expected.check(&settings)?;
+    if settings.key_update_pending {
+        return Err(KeyUpdatePending.into());
+    }
+    let key = if settings.is_off() {
+        Ok(Zeroizing::default())
+    } else {
+        keys.read(&settings.provider)
+    };
+    Ok((settings, key))
+}
+
 /// Configure step 1: the settings at one revision and the key for its key generation, read under
 /// the lock. Refused while a key update is unfinished.
 pub fn read_committed(config_path: &Path, keys: &dyn KeyStore) -> Result<Committed> {
@@ -314,7 +385,7 @@ pub fn read_committed(config_path: &Path, keys: &dyn KeyStore) -> Result<Committ
         .settings
         .ai;
     if settings.key_update_pending {
-        bail!("The API key was being changed when Arcnix stopped. Enter it again in Settings.");
+        return Err(KeyUpdatePending.into());
     }
     ensure!(!settings.is_off(), "Choose an AI provider in Settings");
     let key = keys.read(&settings.provider)?;
@@ -391,7 +462,7 @@ pub fn recipient(settings: &AiSettings, route: &Route) -> Result<String> {
 pub(crate) mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
 
@@ -919,6 +990,211 @@ pub(crate) mod tests {
             ..current.clone()
         };
         assert_eq!(restored(&same_route, &current), current);
+    }
+
+    /// Holds a key write: it says it has started, then waits to be released.
+    struct Gate {
+        entered: Mutex<mpsc::Sender<()>>,
+        released: Mutex<mpsc::Receiver<()>>,
+    }
+
+    /// Keys shared between threads. A write can be held until the test releases it, to look at
+    /// what others see in the middle of a key update.
+    #[derive(Clone, Default)]
+    struct SharedKeys {
+        keys: Arc<Mutex<HashMap<String, String>>>,
+        gate: Option<Arc<Gate>>,
+    }
+    impl KeyStore for SharedKeys {
+        fn read(&self, provider: &str) -> Result<Zeroizing<String>> {
+            let keys = self.keys.lock().unwrap();
+            Ok(Zeroizing::new(
+                keys.get(provider).cloned().unwrap_or_default(),
+            ))
+        }
+        fn write(&self, provider: &str, key: &str) -> Result<()> {
+            if let Some(gate) = &self.gate {
+                gate.entered.lock().unwrap().send(()).unwrap();
+                gate.released.lock().unwrap().recv().unwrap();
+            }
+            self.keys
+                .lock()
+                .unwrap()
+                .insert(provider.into(), key.into());
+            Ok(())
+        }
+        fn delete(&self, provider: &str) -> Result<()> {
+            self.keys.lock().unwrap().remove(provider);
+            Ok(())
+        }
+    }
+
+    fn pair(committed: &Committed) -> (String, Option<String>) {
+        (
+            committed.settings().endpoint.clone(),
+            committed.key().map(str::to_owned),
+        )
+    }
+
+    /// Slice 4 follow-up review, finding 1: endpoint B with key B saved over endpoint A with key
+    /// A. While the keychain is being written, a reader under the lock waits and then sees B/B,
+    /// and a reader without it sees the flag; nobody ever sees B with A.
+    #[test]
+    fn a_route_and_key_saved_together_are_never_paired_crosswise() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://a.example.net/v1");
+        let plain = SharedKeys::default();
+        save_key(&path, &plain, &fresh(&path), "fake-key-a", Account::Same).unwrap();
+        assert_eq!(
+            pair(&read_committed(&path, &plain).unwrap()),
+            ("https://a.example.net/v1".into(), Some("fake-key-a".into()))
+        );
+        let shown = fresh(&path);
+
+        let (entered, writing) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let gated = SharedKeys {
+            gate: Some(Arc::new(Gate {
+                entered: Mutex::new(entered),
+                released: Mutex::new(released),
+            })),
+            ..plain.clone()
+        };
+        let saving = {
+            let (path, shown) = (path.clone(), shown.clone());
+            thread::spawn(move || {
+                save_settings_and_key(
+                    &path,
+                    &gated,
+                    &shown,
+                    |ai| ai.endpoint = "https://b.example.net/v1".into(),
+                    "fake-key-b",
+                    Account::Same,
+                )
+                .map(|config| config.settings.ai)
+            })
+        };
+        writing.recv_timeout(Duration::from_secs(10)).unwrap();
+        let disk = current(&path).unwrap();
+        assert_eq!(disk.endpoint, "https://b.example.net/v1");
+        assert!(disk.key_update_pending, "a reader without the lock refuses");
+        let (done, read) = mpsc::channel();
+        {
+            let (path, plain) = (path.clone(), plain.clone());
+            thread::spawn(move || {
+                let _ = done.send(read_committed(&path, &plain).map(|committed| pair(&committed)));
+            });
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert!(read.try_recv().is_err(), "a reader under the lock waits");
+        release.send(()).unwrap();
+        let saved = saving.join().unwrap().unwrap();
+        assert_eq!(
+            read.recv_timeout(Duration::from_secs(10)).unwrap().unwrap(),
+            ("https://b.example.net/v1".into(), Some("fake-key-b".into()))
+        );
+        assert_eq!(
+            (
+                saved.revision,
+                saved.key_generation,
+                saved.key_update_pending
+            ),
+            (shown.revision + 1, 2, false),
+            "one update"
+        );
+    }
+
+    /// The same save, interrupted after its first durable write: a reopened process finds the new
+    /// route with the flag set and refuses it with whatever key the keychain holds, until the key
+    /// is entered again. Route-only saves still work afterwards.
+    #[test]
+    fn an_interrupted_route_and_key_save_is_refused_when_reopened() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://a.example.net/v1");
+        let keys = FakeKeys::default();
+        save_key_now(&path, &keys, "fake-key-a", Account::Same).unwrap();
+        let failing = FakeKeys {
+            fail_writes: true,
+            ..FakeKeys::default()
+        };
+        save_settings_and_key(
+            &path,
+            &failing,
+            &fresh(&path),
+            |ai| ai.endpoint = "https://b.example.net/v1".into(),
+            "fake-key-b",
+            Account::Same,
+        )
+        .unwrap_err();
+
+        let reopened = current(&path).unwrap();
+        assert_eq!(
+            (reopened.endpoint.as_str(), reopened.key_update_pending),
+            ("https://b.example.net/v1", true)
+        );
+        let error = read_committed(&path, &keys).unwrap_err();
+        assert!(error.is::<KeyUpdatePending>(), "{error:#}");
+        let error = read_for_request(&path, &keys, &fresh(&path)).unwrap_err();
+        assert!(error.is::<KeyUpdatePending>(), "{error:#}");
+
+        save_key_now(&path, &keys, "fake-key-b", Account::Same).unwrap();
+        assert_eq!(
+            pair(&read_committed(&path, &keys).unwrap()),
+            ("https://b.example.net/v1".into(), Some("fake-key-b".into()))
+        );
+        save_settings_now(&path, |ai| ai.endpoint = "https://c.example.net/v1".into()).unwrap();
+        assert_eq!(
+            pair(&read_committed(&path, &keys).unwrap()),
+            ("https://c.example.net/v1".into(), Some("fake-key-b".into()))
+        );
+    }
+
+    /// Slice 4 follow-up review, finding 2: a request reads the pair its window showed, or none.
+    #[test]
+    fn a_request_reads_the_pair_its_window_showed_or_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://a.example.net/v1");
+        let keys = FakeKeys::default();
+        save_key_now(&path, &keys, "fake-key-a", Account::Same).unwrap();
+        let window_a = fresh(&path);
+        let (settings, key) = read_for_request(&path, &keys, &window_a).unwrap();
+        assert_eq!(
+            (settings.endpoint.as_str(), key.unwrap().as_str()),
+            ("https://a.example.net/v1", "fake-key-a")
+        );
+
+        // Window B saves endpoint B with key B; A's request is refused, not sent to B.
+        save_settings_and_key(
+            &path,
+            &keys,
+            &fresh(&path),
+            |ai| ai.endpoint = "https://b.example.net/v1".into(),
+            "fake-key-b",
+            Account::Same,
+        )
+        .unwrap();
+        let error = read_for_request(&path, &keys, &window_a).unwrap_err();
+        assert!(error.is::<StaleEdit>(), "{error:#}");
+        let (settings, key) = read_for_request(&path, &keys, &fresh(&path)).unwrap();
+        assert_eq!(
+            (settings.endpoint.as_str(), key.unwrap().as_str()),
+            ("https://b.example.net/v1", "fake-key-b")
+        );
+
+        // An unfinished update is refused even to the window that shows it.
+        let failing = FakeKeys {
+            fail_writes: true,
+            ..FakeKeys::default()
+        };
+        save_key_now(&path, &failing, "fake-key-c", Account::Same).unwrap_err();
+        let error = read_for_request(&path, &keys, &fresh(&path)).unwrap_err();
+        assert!(error.is::<KeyUpdatePending>(), "{error:#}");
+
+        // Off reads no key.
+        let other = tempfile::tempdir().unwrap();
+        let off = config_with(other.path(), "", "", "");
+        let (settings, key) = read_for_request(&off, &failing, &fresh(&off)).unwrap();
+        assert!(settings.is_off() && key.unwrap().is_empty());
     }
 
     #[test]

@@ -166,7 +166,7 @@ impl Ui {
     pub(crate) fn agent_think(&self) {
         let (settings, transcript, system, language, ticket) = self.state.with(|s| {
             (
-                s.config.settings.ai.clone(),
+                assistant_ui::Shown::of(&self.store, s),
                 agent(s).transcript.clone(),
                 agent(s).system.clone(),
                 assistant_ui::reply_language(s).to_owned(),
@@ -185,7 +185,7 @@ impl Ui {
                         ai_agent::next_step(connection, &transcript, &system, &language, &ticket)
                     })
                 })
-                .map_err(|e| format!("{e:#}"));
+                .map_err(|e| (assistant_ui::refused_as_stale(&e), format!("{e:#}")));
             let _ = tx.send_blocking(result);
         });
         if model_worker().try_send(job).is_err() {
@@ -196,7 +196,16 @@ impl Ui {
         if self
             .scope
             .spawn(async move {
-                let result = rx.recv().await.unwrap_or_else(|_| Err("Stopped.".into()));
+                let result = rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err((false, "Stopped.".into())))
+                    .map_err(|(stale, error)| {
+                        if stale {
+                            ui.reload_ai_settings();
+                        }
+                        error
+                    });
                 ui.agent_reply(serial, result);
             })
             .is_err()
