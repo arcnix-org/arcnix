@@ -26,7 +26,7 @@ use super::connection::{Connection, Event};
 use super::conversations::Index;
 use super::executor::ToolHost;
 use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
-use super::reader::{Pool, ReadDone};
+use super::reader::Pool;
 use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
 use super::settings::{self, Committed, Freshness, KeyStore, freshness, read_committed};
@@ -93,6 +93,9 @@ impl Starter for Package {
     }
 }
 
+/// Read results completed per wakeup, so commands and runtime messages are handled in between.
+pub const READS_PER_WAKE: usize = 4;
+
 /// Whether the copilot runs, and why not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -109,8 +112,6 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// Where server reads run: one pool for every runtime this supervisor starts, so its thread
     /// bound holds across restarts.
     pool: Arc<Pool<H>>,
-    /// The pool's results, until the caller takes them.
-    reads: Option<Receiver<ReadDone>>,
     host: Option<Host<H>>,
     stop: Option<Box<dyn FnOnce()>>,
     /// The new runtime's messages, until the caller takes them.
@@ -149,7 +150,6 @@ fn text(error: impl std::fmt::Display) -> String {
 impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     pub fn new(owner: Owner, settings: PathBuf, keys: K, starter: S, tools: Arc<H>) -> Self {
         let pool = Arc::new(Pool::new(tools));
-        let reads = pool.take_completions();
         Self {
             layout: owner.layout().clone(),
             owner,
@@ -157,7 +157,6 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             keys,
             starter,
             pool,
-            reads,
             host: None,
             stop: None,
             events: None,
@@ -212,16 +211,25 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.events.take()
     }
 
-    /// The results of server reads, once, for the caller to deliver through [`Self::on_read_done`].
-    pub fn take_reads(&mut self) -> Option<Receiver<ReadDone>> {
-        self.reads.take()
+    /// What tells the caller that read results wait, so it calls [`Self::on_reads_ready`]. Called
+    /// from a reader thread, once until the results are taken; it must not block.
+    pub fn set_read_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        self.pool.set_waker(waker);
     }
 
-    /// A server read finished. Like a call, it waits for the check: a runtime that is no longer
-    /// current gets nothing, and a result for a runtime no longer running is dropped.
-    pub fn on_read_done(&mut self, done: ReadDone, now: Instant) -> Option<String> {
+    /// Completes a few waiting read results, after the check: a runtime that is no longer current
+    /// gets nothing, and a result for a runtime no longer running is dropped. If more wait, the
+    /// waker runs again, so other input is handled in between. Returns how many were taken.
+    pub fn on_reads_ready(&mut self) -> usize {
         self.check();
-        self.host.as_mut()?.on_read_done(done, now)
+        let ready = self.pool.take_ready(READS_PER_WAKE);
+        let taken = ready.len();
+        for done in ready {
+            if let Some(host) = &mut self.host {
+                host.on_read_done(done);
+            }
+        }
+        taken
     }
 
     /// The reader pool.
@@ -232,11 +240,12 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     /// Applies every read result as it arrives, until no read is left. For tests.
     #[cfg(test)]
     pub(crate) fn finish_reads(&mut self) {
-        let reads = self.reads.take().expect("the results were not taken");
-        while let Some(done) = self.pool.next_done(&reads) {
-            self.on_read_done(done, Instant::now());
+        while let Some(done) = self.pool.next_done() {
+            self.check();
+            if let Some(host) = &mut self.host {
+                host.on_read_done(done);
+            }
         }
-        self.reads = Some(reads);
     }
 
     /// Configure and Start from the committed settings, then show the earlier conversations.
@@ -434,8 +443,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Drop for Supervisor<H, S, K> {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::atomic::Ordering;
 
     use serde_json::{Value, json};
     use zeroize::Zeroizing;
@@ -445,7 +453,7 @@ mod tests {
     use super::super::host::Expected;
     use super::super::host::tests::{save_server, save_server_as};
     use super::super::servers::Level;
-    use super::super::session::tests::{Asked, World, faithful, runtime};
+    use super::super::session::tests::World;
     use super::super::settings::Account;
     use super::super::settings::tests::{FakeKeys, save_key_now, save_settings_now};
     use super::super::worker::Item;
@@ -454,12 +462,8 @@ mod tests {
     /// Reads one line of any file range; every other read fails.
     struct NoReads;
     impl ToolHost for NoReads {
-        fn fetch(
-            &self,
-            args: &executor::Args,
-            _: &executor::Identity,
-            _cancel: &std::sync::atomic::AtomicBool,
-        ) -> Result<Value, String> {
+        fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {
+            let args = read.args;
             match args {
                 executor::Args::Read { .. } => {
                     Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
@@ -472,60 +476,7 @@ mod tests {
         }
     }
 
-    type Launched = (Arc<Connection>, Asked);
-
-    /// Scripted runtimes: each start records its connection and what was written to it.
-    #[derive(Clone, Default)]
-    struct Scripted {
-        started: Arc<Mutex<Vec<Launched>>>,
-        stops: Arc<AtomicUsize>,
-        attempts: Arc<AtomicUsize>,
-        failing: Arc<std::sync::atomic::AtomicBool>,
-    }
-    impl Starter for Scripted {
-        fn start(&mut self, _: &Owner, _: &Snapshot, _: &Committed) -> Result<Started, String> {
-            self.attempts.fetch_add(1, Ordering::SeqCst);
-            if self.failing.load(Ordering::SeqCst) {
-                return Err("the runtime did not start".into());
-            }
-            let (connection, asked) = runtime(Box::new(faithful));
-            let connection = Arc::new(connection);
-            self.started
-                .lock()
-                .unwrap()
-                .push((Arc::clone(&connection), asked));
-            let (stops, stopped) = (Arc::clone(&self.stops), Arc::clone(&connection));
-            Ok(Started {
-                connection,
-                events: mpsc::channel().1,
-                stop: Box::new(move || {
-                    stopped.retire();
-                    stops.fetch_add(1, Ordering::SeqCst);
-                }),
-            })
-        }
-    }
-    impl Scripted {
-        fn starts(&self) -> usize {
-            self.started.lock().unwrap().len()
-        }
-        fn runtime(&self, n: usize) -> (Arc<Connection>, Asked) {
-            self.started.lock().unwrap()[n].clone()
-        }
-        fn writes(&self, n: usize, method: &str) -> Vec<Value> {
-            self.runtime(n)
-                .1
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(m, _)| m == method)
-                .map(|(_, params)| params.clone())
-                .collect()
-        }
-        fn written(&self, n: usize) -> usize {
-            self.runtime(n).1.lock().unwrap().len()
-        }
-    }
+    use super::super::testing::Scripted;
 
     /// The test's keys, shared with the supervisor.
     #[derive(Clone)]
@@ -607,6 +558,7 @@ mod tests {
                 "payload": {"type": kind, "data": data},
             }),
             id: None,
+            received: std::time::Instant::now(),
         })
     }
 
@@ -692,6 +644,7 @@ mod tests {
             params: json!({"session_id": session, "question_id": "q-1", "turn_id": turn,
                            "title": "Which?", "body": "", "questions": []}),
             id: None,
+            received: std::time::Instant::now(),
         }));
         assert_eq!(view(&supervisor, &session).questions.len(), 1);
 
@@ -815,6 +768,7 @@ mod tests {
                 "args": args, "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
             }),
             id: None,
+            received: std::time::Instant::now(),
         }));
         supervisor.finish_reads();
         assert_eq!(scripted.starts(), 2);
@@ -922,6 +876,7 @@ mod tests {
                 "args": args, "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
             }),
             id: None,
+            received: std::time::Instant::now(),
         }));
         supervisor.finish_reads();
         // The reader was asked, and this test's reader reads nothing.
@@ -1023,6 +978,7 @@ mod tests {
                 "args": args, "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
             }),
             id: None,
+            received: std::time::Instant::now(),
         }));
         supervisor.finish_reads();
         let views = supervisor.views_changed().unwrap();

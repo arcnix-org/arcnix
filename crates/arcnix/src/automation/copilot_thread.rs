@@ -7,14 +7,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use arcnix_core::automation::copilot::connection::Event;
 use arcnix_core::automation::copilot::executor::{self, ToolHost};
 use arcnix_core::automation::copilot::host::{Command, ConversationView, Destination, Done};
-use arcnix_core::automation::copilot::reader::ReadDone;
 use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
 use arcnix_core::automation::copilot::settings::KeyStore;
 use arcnix_core::automation::copilot::supervisor::{self, Package, Starter, Supervisor};
@@ -32,8 +30,9 @@ const IDLE: Duration = Duration::from_millis(250);
 pub(crate) enum Input {
     Command(Command),
     Event(Event),
-    /// A server read finished on a reader thread.
-    ReadDone(ReadDone),
+    /// Server reads finished: their results wait in the reader pool, bounded, until taken. One
+    /// wakeup stands for however many wait.
+    ReadsReady,
     /// The person asked to start again after a stop or failure.
     Restart,
     /// Ends the loop; in the app it runs until the app exits.
@@ -69,12 +68,7 @@ enum Report {
 /// Real server reads stay off until slice 6's safety checks are done: every read fails.
 struct NoServerReads;
 impl ToolHost for NoServerReads {
-    fn fetch(
-        &self,
-        _: &executor::Args,
-        _: &executor::Identity,
-        _: &AtomicBool,
-    ) -> Result<Value, String> {
+    fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
         Err("Reading servers is not available yet.".into())
     }
     fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
@@ -153,18 +147,12 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
     report: &impl Fn(Report),
 ) {
     let _ = supervisor.start();
-    // Reads finish on reader threads; their results wait here with everything else. The pool
-    // bounds how many reads are pending, so these are bounded too.
-    if let Some(reads) = supervisor.take_reads() {
-        let sender = sender.clone();
-        std::thread::spawn(move || {
-            for done in reads {
-                if sender.send(Input::ReadDone(done)).is_err() {
-                    return;
-                }
-            }
-        });
-    }
+    // Reads finish on reader threads and their results stay in the pool; only a wakeup waits
+    // here, with everything else.
+    let waker = sender.clone();
+    supervisor.set_read_waker(move || {
+        let _ = waker.send(Input::ReadsReady);
+    });
     let forward = |events: mpsc::Receiver<Event>| {
         let sender = sender.clone();
         std::thread::spawn(move || {
@@ -225,8 +213,8 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             Ok(Input::Event(event)) => {
                 supervisor.on_event(event);
             }
-            Ok(Input::ReadDone(done)) => {
-                supervisor.on_read_done(done, Instant::now());
+            Ok(Input::ReadsReady) => {
+                supervisor.on_reads_ready();
             }
             Ok(Input::Restart) => {
                 let _ = supervisor.restart();
@@ -541,6 +529,269 @@ mod tests {
         assert_eq!(heard(&mut state), [("A".to_owned(), Some(7))]);
     }
 
+    const KEY: &str = "fake-key-thread";
+
+    /// A fake key store: one synthetic key, never the person's.
+    struct Keys;
+    impl KeyStore for Keys {
+        fn read(&self, _: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+            Ok(zeroize::Zeroizing::new(KEY.into()))
+        }
+        fn write(&self, _: &str, key: &str) -> anyhow::Result<()> {
+            anyhow::ensure!(key == KEY, "only the fake key");
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Settings in `root` for a custom provider at `endpoint`, with the fake key saved.
+    fn settings_at(root: &Path, endpoint: &str) -> PathBuf {
+        use arcnix_core::automation::copilot::settings::{
+            Account, Expected, current, save_key, save_settings,
+        };
+        let path = root.join("config.json");
+        let saved = save_settings(&path, &Expected::of(&current(&path).unwrap()), |ai| {
+            ai.provider = "custom".into();
+            ai.model = "mock-model".into();
+            ai.endpoint = endpoint.into();
+        })
+        .unwrap();
+        let expected = Expected::of(&saved.settings.ai);
+        save_key(&path, &Keys, &expected, KEY, Account::Same).unwrap();
+        path
+    }
+
+    /// Saves server-1 as `username`, trusted with a synthetic host key, at `level`.
+    fn save_server_as(
+        path: &Path,
+        username: &str,
+        level: arcnix_core::automation::copilot::servers::Level,
+    ) {
+        use arcnix_core::automation::copilot::servers::{self, Permission, set_permission};
+        use arcnix_core::config::model::ServerProfile;
+        use arcnix_core::config::store::ConfigStore;
+        let store = ConfigStore::at(path.to_path_buf());
+        let mut config = store.load().unwrap();
+        let mut profile = ServerProfile {
+            id: "server-1".into(),
+            name: "Web".into(),
+            host: "web-01.example.net".into(),
+            port: 22,
+            username: username.into(),
+            ..ServerProfile::default()
+        };
+        if config.trusted_hosts.is_empty() {
+            use base64::Engine;
+            let key = base64::engine::general_purpose::STANDARD_NO_PAD.encode([42u8; 32]);
+            config
+                .trust_host(&profile.host, 22, &format!("SHA256:{key}"))
+                .unwrap();
+        }
+        let identity = servers::identity(&config, &profile).unwrap();
+        let permission = Permission {
+            level,
+            send_names: true,
+        };
+        set_permission(&mut profile, &identity, permission);
+        config.servers.retain(|p| p.id != profile.id);
+        config.servers.push(profile);
+        store.save(&config).unwrap();
+    }
+
+    /// Slice 6 review 1: a gated server reader through the thread's own loop, with a scripted
+    /// runtime, fake keys and no server. While reads are held on their reader threads the loop
+    /// keeps working:
+    ///
+    /// 0. (not held) a read's result comes back through the loop's wakeup and opens its card;
+    /// 1. a cancel stops a held read at once, and nothing is answered for it;
+    /// 2. with no input at all, the idle tick answers a held read past its deadline as `timeout`;
+    /// 3. the turn's call limit is reached and answered while the lane is full and held, with the
+    ///    calls beyond the lane refused at once;
+    /// 4. Restart retires the runtime: its held reads are told to stop and their connection is
+    ///    closed, though one of them ignores the stop;
+    /// 5. the loop ends at Quit at once, with that read still stuck.
+    #[test]
+    fn held_server_reads_never_hold_up_the_thread() {
+        use arcnix_core::automation::copilot::connection::Inbound;
+        use arcnix_core::automation::copilot::executor::{Identity, TURN_MAX_CALLS};
+        use arcnix_core::automation::copilot::servers::Level;
+        use arcnix_core::automation::copilot::testing::{Gate, Scripted, until};
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("apps").join("octos");
+        let path = settings_at(root.path(), "http://127.0.0.1:9/v1");
+        save_server_as(&path, "deploy", Level::AskBeforeContent);
+
+        let scripted = Scripted::default();
+        let gate = Arc::new(Gate::default());
+        let (sender, inputs) = mpsc::channel();
+        let (reports, received) = mpsc::channel();
+        let (loop_sender, starter, tools, settings) = (
+            sender.clone(),
+            scripted.clone(),
+            Arc::clone(&gate),
+            path.clone(),
+        );
+        let thread = std::thread::spawn(move || {
+            let layout = Layout::open(&base).unwrap();
+            let owner = Owner::acquire(&layout).unwrap().unwrap();
+            let supervisor = Supervisor::new(owner, settings, Keys, starter, tools);
+            serve(supervisor, &loop_sender, &inputs, &|report| {
+                let _ = reports.send(report);
+            });
+        });
+        let next = |want: &dyn Fn(&Report) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match received.recv_timeout(left) {
+                    Ok(report) if want(&report) => return Some(report),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            None
+        };
+        let Some(Report::Destination(Some(shown))) =
+            next(&|r| matches!(r, Report::Destination(Some(_))))
+        else {
+            panic!("the scripted runtime started")
+        };
+        let connected = Command::Connected {
+            server: "server-1".into(),
+            generation: Some(1),
+        };
+        sender.send(Input::Command(connected)).unwrap();
+        sender
+            .send(Input::Command(Command::Send {
+                server: "server-1".into(),
+                session: None,
+                text: "Why is nginx down?".into(),
+                expected: shown.expected("server-1"),
+            }))
+            .unwrap();
+        let Some(Report::Shown { session, .. }) = next(&|r| matches!(r, Report::Shown { .. }))
+        else {
+            panic!("a new conversation")
+        };
+        let (connection, _) = scripted.runtime(0);
+        let turn = scripted.writes(0, "turn/start")[0]["turn_id"].clone();
+        let event = |method: &str, params: serde_json::Value| {
+            Input::Event(Event::Inbound(Inbound {
+                generation: connection.generation(),
+                seq: 0,
+                method: method.into(),
+                params,
+                id: None,
+                received: Instant::now(),
+            }))
+        };
+        let call = |n: usize, tool: &str, args: serde_json::Value, timeout_ms: u64| {
+            event(
+                "peer/tool/call",
+                json!({
+                    "call_id": format!("call-{n}"), "session_id": session, "turn_id": turn,
+                    "tool_call_id": format!("tc-{n}"), "name": tool,
+                    "args_digest": arcnix_core::automation::copilot::canonical::args_digest(&args),
+                    "args": args, "tools_version": 1,
+                    "confirm_required": tool == "arcnix.files.read", "timeout_ms": timeout_ms,
+                }),
+            )
+        };
+        let read = |n| {
+            call(
+                n,
+                "arcnix.files.read",
+                json!({"path": "/etc/nginx/nginx.conf"}),
+                180_000,
+            )
+        };
+        let disks = |n, timeout_ms| call(n, "arcnix.server.disks", json!({}), timeout_ms);
+        let results = || scripted.writes(0, "peer/tool/result");
+        let kind = |call_id: &str| {
+            results()
+                .iter()
+                .find(|result| result["call_id"] == call_id)
+                .map(|result| result["error"]["kind"].clone())
+        };
+        // 0. Not held: the result wakes the loop, which completes it into a card.
+        sender.send(read(0)).unwrap();
+        let carded = |r: &Report| {
+            matches!(r, Report::Views(views) if views.iter().any(|(id, view)| {
+                *id == session && view.cards.iter().any(|card| card.call_id == "call-0")
+            }))
+        };
+        assert!(next(&carded).is_some(), "the card reached the panel");
+        let before = gate.entered();
+        gate.hold("server-1");
+
+        // 1. Cancelled while held.
+        sender.send(read(1)).unwrap();
+        until("the read starts", || gate.entered() == before + 1);
+        let cancel = json!({"session_id": session, "call_id": "call-1"});
+        sender.send(event("peer/tool/cancel", cancel)).unwrap();
+        until("the read stops", || gate.stopped() == 1);
+
+        // 2. Held past its deadline with no input: 12.3 s less 12 s of margins leave 300 ms.
+        sender.send(disks(2, 12_300)).unwrap();
+        until("the read starts", || gate.entered() == before + 2);
+        until("the idle tick answers it", || kind("call-2").is_some());
+        assert_eq!(kind("call-2"), Some(json!("timeout")));
+        until("the read stops", || gate.stopped() == 2);
+        assert_eq!(kind("call-1"), None, "a cancelled call is not answered");
+
+        // 3. The turn's call limit while the lane is full and held.
+        // Calls 0 to 23 are the turn's 24; call 24 is one too many.
+        let most = TURN_MAX_CALLS as usize;
+        for n in 3..=most {
+            sender.send(disks(n, 180_000)).unwrap();
+        }
+        let limit = format!("call-{most}");
+        until("the limit is answered", || kind(&limit).is_some());
+        assert_eq!(kind(&limit), Some(json!("limit_reached")));
+        let refused = results()
+            .iter()
+            .filter(|result| result["error"]["kind"] == "failed")
+            .count();
+        assert_eq!(refused, most - 3 - 5, "beyond the lane's five");
+        until("the next read starts", || gate.entered() == before + 3);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(gate.entered(), before + 3, "one in progress, four waiting");
+
+        // 4. Restart with a read that ignores its stop.
+        gate.set_stubborn(true);
+        sender.send(Input::Restart).unwrap();
+        until("restarted", || scripted.starts() == 2);
+        let stopped = Identity {
+            server: "server-1".into(),
+            account: "deploy".into(),
+            ssh_generation: Some(1),
+        };
+        until("its connection closes", || {
+            gate.closed() == [stopped.clone()]
+        });
+        assert!(gate.open_links().is_empty());
+        let answered = results().len();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            results().len(),
+            answered,
+            "nothing more on the retired runtime"
+        );
+
+        // 5. Quit with the read still stuck.
+        let quit = Instant::now();
+        sender.send(Input::Quit).unwrap();
+        thread.join().unwrap();
+        assert!(
+            quit.elapsed() < Duration::from_secs(2),
+            "the loop did not wait for it"
+        );
+        gate.release("server-1");
+    }
+
     /// Slice 5 review 5, with the pinned runtime from `ARCNIX_TEST_OCTOS_PACKAGE`, fake keys and
     /// two loopback providers, through the thread's own loop and command channel.
     ///
@@ -553,29 +804,10 @@ mod tests {
     fn the_thread_binds_messages_and_reports_idle_changes() {
         use std::sync::Mutex;
 
-        use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
-        use arcnix_core::automation::copilot::settings::{
-            Account, Expected, current, save_key, save_settings,
-        };
+        use arcnix_core::automation::copilot::servers::Level;
+        use arcnix_core::automation::copilot::settings::{Expected, current, save_settings};
         use arcnix_core::automation::copilot::worker::Item;
-        use arcnix_core::config::model::ServerProfile;
-        use arcnix_core::config::store::ConfigStore;
         use arcnix_core::software::octos;
-
-        const KEY: &str = "fake-key-thread";
-        struct Keys;
-        impl KeyStore for Keys {
-            fn read(&self, _: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
-                Ok(zeroize::Zeroizing::new(KEY.into()))
-            }
-            fn write(&self, _: &str, key: &str) -> anyhow::Result<()> {
-                anyhow::ensure!(key == KEY, "only the fake key");
-                Ok(())
-            }
-            fn delete(&self, _: &str) -> anyhow::Result<()> {
-                Ok(())
-            }
-        }
 
         let Some(package) = std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE") else {
             panic!("set ARCNIX_TEST_OCTOS_PACKAGE");
@@ -584,49 +816,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("apps").join("octos");
         let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
-        let path = root.path().join("config.json");
-        let saved = save_settings(&path, &Expected::of(&current(&path).unwrap()), |ai| {
-            ai.provider = "custom".into();
-            ai.model = "mock-model".into();
-            ai.endpoint = a.url.clone();
-        })
-        .unwrap();
-        save_key(
-            &path,
-            &Keys,
-            &Expected::of(&saved.settings.ai),
-            KEY,
-            Account::Same,
-        )
-        .unwrap();
-        let save_server = |username: &str| {
-            let store = ConfigStore::at(path.clone());
-            let mut config = store.load().unwrap();
-            let mut profile = ServerProfile {
-                id: "server-1".into(),
-                name: "Web".into(),
-                host: "web-01.example.net".into(),
-                port: 22,
-                username: username.into(),
-                ..ServerProfile::default()
-            };
-            if config.trusted_hosts.is_empty() {
-                use base64::Engine;
-                let key = base64::engine::general_purpose::STANDARD_NO_PAD.encode([42u8; 32]);
-                config
-                    .trust_host(&profile.host, 22, &format!("SHA256:{key}"))
-                    .unwrap();
-            }
-            let identity = servers::identity(&config, &profile).unwrap();
-            let permission = Permission {
-                level: Level::MetadataOnly,
-                send_names: true,
-            };
-            set_permission(&mut profile, &identity, permission);
-            config.servers.retain(|p| p.id != profile.id);
-            config.servers.push(profile);
-            store.save(&config).unwrap();
-        };
+        let path = settings_at(root.path(), &a.url);
+        let save_server = |username: &str| save_server_as(&path, username, Level::MetadataOnly);
         save_server("deploy");
 
         let package = Package {

@@ -46,6 +46,8 @@ pub mod servers;
 pub mod session;
 pub mod settings;
 pub mod supervisor;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 pub mod text_policy;
 pub mod tool_list;
 pub mod worker;

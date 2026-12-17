@@ -14,7 +14,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -369,23 +368,17 @@ pub struct Worker<H: ToolHost> {
     /// Where admitted reads run. Shared with later runtimes, so its thread bound holds across
     /// restarts.
     pool: Arc<Pool<H>>,
-    /// The pool's results, when this worker made the pool itself.
-    completions: Option<Receiver<ReadDone>>,
 }
 
 impl<H: ToolHost> Worker<H> {
     /// A worker for a runtime that was started and handshaken for `snapshot`, with a reader pool
-    /// of its own whose results [`Self::take_completions`] gives.
+    /// of its own.
     pub fn new(connection: Arc<Connection>, snapshot: &Snapshot, host: Arc<H>) -> Self {
-        let pool = Arc::new(Pool::new(host));
-        let completions = pool.take_completions();
-        let mut worker = Self::with_pool(connection, snapshot, pool);
-        worker.completions = completions;
-        worker
+        Self::with_pool(connection, snapshot, Arc::new(Pool::new(host)))
     }
 
-    /// A worker whose reads run in `pool`; its results go wherever the pool's owner sends them,
-    /// back through [`Self::on_read_done`].
+    /// A worker whose reads run in `pool`; the pool's owner takes its results and brings them back
+    /// through [`Self::on_read_done`].
     pub fn with_pool(connection: Arc<Connection>, snapshot: &Snapshot, pool: Arc<Pool<H>>) -> Self {
         let host = Arc::clone(pool.host());
         let generation = connection.generation();
@@ -412,13 +405,7 @@ impl<H: ToolHost> Worker<H> {
             reruns: BTreeMap::new(),
             closed: None,
             pool,
-            completions: None,
         }
-    }
-
-    /// The results of the pool this worker made, once.
-    pub fn take_completions(&mut self) -> Option<Receiver<ReadDone>> {
-        self.completions.take()
     }
 
     /// Applies every read result as it arrives, until no read is left. For tests, whose fake reads
@@ -433,8 +420,7 @@ impl<H: ToolHost> Worker<H> {
     /// The next read result, waiting while reads are pending. For tests.
     #[cfg(test)]
     pub(crate) fn next_read(&self) -> Option<ReadDone> {
-        let completions = self.completions.as_ref().expect("the worker made its pool");
-        self.pool.next_done(completions)
+        self.pool.next_done()
     }
 
     /// The reader pool.
@@ -755,8 +741,6 @@ impl<H: ToolHost> Worker<H> {
             .executor
             .identity_changed(server, account, ssh_generation);
         self.voided(voided);
-        // After the calls: their reads are already told to stop when their connection closes.
-        self.pool.end_generation(server, account, ssh_generation);
         let sessions: HashSet<String> = self
             .bound
             .iter()
@@ -824,7 +808,12 @@ impl<H: ToolHost> Worker<H> {
         if self.closed.is_some() || self.connection.is_retired() {
             return None;
         }
-        let Inbound { method, params, .. } = inbound;
+        let Inbound {
+            method,
+            params,
+            received,
+            ..
+        } = inbound;
         let session_id = params
             .get("session_id")
             .and_then(Value::as_str)
@@ -842,7 +831,7 @@ impl<H: ToolHost> Worker<H> {
                 }
             }
             "peer/tool/call" => {
-                let handled = self.on_call(&params, now);
+                let handled = self.on_call(&params, received, now);
                 let turn_id = params.get("turn_id").and_then(Value::as_str);
                 self.on_handled(&session_id, turn_id.unwrap_or_default(), handled);
             }
@@ -906,9 +895,12 @@ impl<H: ToolHost> Worker<H> {
     /// A call, and the allowed repeat it used, if any: that intent is done. An allowed repeat
     /// whose dispatch time ran out is forgotten first, so a late call cannot use it.
     /// Admits a call, and hands a read to the pool: nothing here waits for a server.
-    fn on_call(&mut self, params: &Value, now: Instant) -> Handled {
+    fn on_call(&mut self, params: &Value, received: Instant, now: Instant) -> Handled {
         self.expire_reruns(now);
-        let handled = match self.executor.admit(self.generation(), params, now) {
+        let handled = match self
+            .executor
+            .admit(self.generation(), params, received, now)
+        {
             Admitted::Done(handled) => handled,
             Admitted::Read(ticket) => match self.pool.submit(ticket.clone()) {
                 Ok(()) => Handled::Reading,
@@ -1166,12 +1158,7 @@ mod tests {
 
     struct Host;
     impl ToolHost for Host {
-        fn fetch(
-            &self,
-            _: &executor::Args,
-            _: &executor::Identity,
-            _cancel: &std::sync::atomic::AtomicBool,
-        ) -> Result<Value, String> {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
             Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
@@ -1233,6 +1220,7 @@ mod tests {
             method: method.into(),
             params,
             id: None,
+            received: std::time::Instant::now(),
         })
     }
 
@@ -2044,7 +2032,12 @@ mod tests {
         let g = worker.generation();
         let t0 = Instant::now();
         let at = |worker: &mut Worker<Host>, world: &mut World, method: &str, params, now| {
-            worker.on_event_at(&mut world.index, inbound(g, method, params), now);
+            // Received when it is handled: the test's clock, not the wall clock.
+            let mut event = inbound(g, method, params);
+            if let Event::Inbound(inbound) = &mut event {
+                inbound.received = now;
+            }
+            worker.on_event_at(&mut world.index, event, now);
             worker.finish_reads(now);
         };
         let decisions = |asked: &Asked, count: usize| -> Vec<(Value, Value)> {

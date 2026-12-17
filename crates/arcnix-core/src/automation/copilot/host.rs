@@ -185,6 +185,18 @@ pub struct Host<H: ToolHost> {
     bindings: HashMap<String, Binding>,
     /// Text a restart interrupted, offered back by session.
     returned: HashMap<String, Vec<String>>,
+    /// What each server's reads may use, as last seen: its saved identity, account and connected
+    /// SSH generation; `None` when it may read through nothing.
+    transports: HashMap<String, Option<Transport>>,
+}
+
+/// A server connection reads may use: the identity (host key included) and account it was
+/// authenticated as, and its SSH generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Transport {
+    identity: Identity,
+    account: String,
+    generation: u64,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -251,6 +263,7 @@ impl<H: ToolHost> Host<H> {
             ssh: HashMap::new(),
             bindings: HashMap::new(),
             returned: HashMap::new(),
+            transports: HashMap::new(),
         }
     }
 
@@ -295,7 +308,9 @@ impl<H: ToolHost> Host<H> {
         let Some(server) = self.worker.server_of(session) else {
             return;
         };
-        let target = match self.target(&server) {
+        let target = self.target(&server);
+        self.retire_transports(&server, target.as_ref().ok());
+        let target = match target {
             Ok(target)
                 if self
                     .index
@@ -534,7 +549,10 @@ impl<H: ToolHost> Host<H> {
             }
             Command::Connected { server, generation } => {
                 self.ssh.insert(server.clone(), generation);
-                if let Ok(target) = self.target(&server) {
+                let target = self.target(&server);
+                // Whatever the server's permission or trust now: the old connection goes.
+                self.retire_transports(&server, target.as_ref().ok());
+                if let Ok(target) = target {
                     self.worker
                         .identity_changed(&server, &target.profile.username, generation);
                 }
@@ -555,6 +573,36 @@ impl<H: ToolHost> Host<H> {
         for (session, _) in self.worker.sessions() {
             self.refresh_session(&session);
         }
+        // Servers whose sessions are gone may still have connections.
+        let servers: Vec<String> = self.transports.keys().cloned().collect();
+        for server in servers {
+            let target = self.target(&server);
+            self.retire_transports(&server, target.as_ref().ok());
+        }
+    }
+
+    /// Closes every reader connection of `server` that reads may no longer use: any but the
+    /// one of its saved identity and account at the SSH generation connected now. When the server
+    /// is gone, untrusted or Off (`target` is `None`), or disconnected, that is all of them; when
+    /// its identity or account changed, the connection of the same generation closes too, since it
+    /// was authenticated for the old one. It never opens anything and does not wait.
+    fn retire_transports(&mut self, server: &str, target: Option<&Target>) {
+        let now = match (target, self.ssh.get(server).copied().flatten()) {
+            (Some(target), Some(generation)) => Some(Transport {
+                identity: target.identity.clone(),
+                account: target.profile.username.clone(),
+                generation,
+            }),
+            _ => None,
+        };
+        let before = self.transports.insert(server.to_owned(), now.clone());
+        let renewed = matches!((&before, &now), (Some(Some(before)), Some(now))
+            if before.identity != now.identity || before.account != now.account);
+        let keep = now
+            .as_ref()
+            .filter(|_| !renewed)
+            .map(|transport| (transport.account.as_str(), transport.generation));
+        self.worker.pool().end_server(server, keep);
     }
 
     /// Answers the consent cards whose time ran out.
@@ -591,20 +639,21 @@ impl<H: ToolHost> Host<H> {
     /// A read finished. Its session's binding is checked against the saved configuration first,
     /// as for a call, so a server or permission change saved while it was read is applied before
     /// anything it read can leave.
-    pub fn on_read_done(&mut self, done: ReadDone, now: Instant) -> Option<String> {
+    pub fn on_read_done(&mut self, done: ReadDone) -> Option<String> {
         if done.ticket.generation != self.worker.generation() {
             return None;
         }
         let session = done.ticket.session_id.clone();
         self.refresh_session(&session);
-        self.worker.on_read_done(done, now)
+        // The clock after the checks: the time they took counts against the read's deadline.
+        self.worker.on_read_done(done, Instant::now())
     }
 
     /// Applies every read result as it arrives, until no read is left. For tests.
     #[cfg(test)]
     pub(crate) fn finish_reads(&mut self) {
         while let Some(done) = self.worker.next_read() {
-            self.on_read_done(done, Instant::now());
+            self.on_read_done(done);
         }
     }
 
@@ -662,16 +711,12 @@ pub(crate) mod tests {
 
     use super::super::servers::{Permission, set_permission};
     use super::super::session::tests::{World, faithful, methods, runtime};
+    use super::super::testing::Gate;
     use super::*;
 
     struct NoTools;
     impl ToolHost for NoTools {
-        fn fetch(
-            &self,
-            _: &executor::Args,
-            _: &executor::Identity,
-            _cancel: &std::sync::atomic::AtomicBool,
-        ) -> Result<Value, String> {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
             Err("not in this test".into())
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
@@ -860,12 +905,7 @@ pub(crate) mod tests {
     /// A server read that succeeds, so content calls open cards.
     struct Reads;
     impl ToolHost for Reads {
-        fn fetch(
-            &self,
-            _: &executor::Args,
-            _: &executor::Identity,
-            _cancel: &std::sync::atomic::AtomicBool,
-        ) -> Result<Value, String> {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
             Ok(serde_json::json!({"lines": ["listen 80;"], "version": "v1"}))
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
@@ -886,6 +926,7 @@ pub(crate) mod tests {
                 "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
             }),
             id: None,
+            received: std::time::Instant::now(),
         })
     }
 
@@ -928,12 +969,179 @@ pub(crate) mod tests {
         (host, asked, root, session)
     }
 
+    /// A host on a gated reader with a conversation on server-1, connected at generation 1.
+    fn gated() -> (Host<Gate>, Asked, tempfile::TempDir, String, Arc<Gate>) {
+        let (mut host, asked, root) = host_with(Level::AskBeforeContent, Gate::default());
+        host.handle(Command::Connected {
+            server: "server-1".into(),
+            generation: Some(1),
+        })
+        .unwrap();
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        let gate = Arc::clone(host.worker().pool().host());
+        (host, asked, root, session, gate)
+    }
+
+    /// The same call, received `ago` before it is handled.
+    fn received_ago(mut call: Event, ago: std::time::Duration, timeout_ms: u64) -> Event {
+        if let Event::Inbound(inbound) = &mut call {
+            inbound.params["timeout_ms"] = serde_json::json!(timeout_ms);
+            inbound.received = Instant::now() - ago;
+        }
+        call
+    }
+
+    fn kinds(asked: &Asked) -> Vec<Value> {
+        results(asked)
+            .iter()
+            .map(|result| result["error"]["kind"].clone())
+            .collect()
+    }
+
+    /// Slice 6 review 1, finding 1: a call's time runs from when its frame was decoded. Queued
+    /// 450 ms with a window of 42.25 s, it has 250 ms to read once the margins (12 s) and the
+    /// person's 30 s are kept; by the time it is handled that is gone, and it is refused unread.
+    /// Queued 200 ms, it is read and asked.
+    #[test]
+    fn time_a_call_spent_queued_counts_against_its_read() {
+        use std::time::Duration;
+        let (mut host, asked, _root, session, gate) = gated();
+        let late = received_ago(
+            read_call(&host, &session, 1),
+            Duration::from_millis(450),
+            42_250,
+        );
+        host.on_event(late);
+        host.finish_reads();
+        assert_eq!(gate.entered(), 0, "nothing was read");
+        assert_eq!(kinds(&asked), [serde_json::json!("insufficient_time")]);
+
+        let on_time = received_ago(
+            read_call(&host, &session, 2),
+            Duration::from_millis(200),
+            42_250,
+        );
+        host.on_event(on_time);
+        host.finish_reads();
+        assert_eq!(gate.entered(), 1);
+        assert_eq!(host.view("server-1", &session).cards.len(), 1);
+    }
+
+    /// Slice 6 review 1, finding 1: a result taken after its deadline is answered late, with no
+    /// tick in between; the clock is read after the checks that precede completion.
+    #[test]
+    fn a_result_taken_after_its_deadline_is_late_without_a_tick() {
+        use std::time::Duration;
+        let (mut host, asked, _root, session, gate) = gated();
+        // 100 ms of its 60 s content deadline are left.
+        let ago = executor::READ_CONTENT - Duration::from_millis(100);
+        host.on_event(received_ago(read_call(&host, &session, 1), ago, 180_000));
+        super::super::reader::tests::until("the read is done", || {
+            host.worker().pool().ready() == 1
+        });
+        assert_eq!(gate.entered(), 1);
+        std::thread::sleep(Duration::from_millis(150));
+        host.finish_reads();
+        assert_eq!(kinds(&asked), [serde_json::json!("timeout")]);
+        assert!(host.view("server-1", &session).cards.is_empty());
+    }
+
+    /// Slice 6 review 1, finding 2: a server's reader connection closes when the server may no
+    /// longer be read through it, whatever it became: Off and then disconnected, removed, another
+    /// account, another trusted host key for the same account, or reconnected. A saved change
+    /// closes it on the next refresh, or on the next call if that comes first. It closes once; a
+    /// refresh with nothing changed closes nothing.
+    #[test]
+    fn the_old_transport_closes_whatever_the_server_became() {
+        let identity = executor::Identity {
+            server: "server-1".into(),
+            account: "deploy".into(),
+            ssh_generation: Some(1),
+        };
+        let connected = |generation| Command::Connected {
+            server: "server-1".into(),
+            generation,
+        };
+        type Change = fn(&mut Host<Gate>);
+        let changes: [(&str, Change); 5] = [
+            ("off, then disconnected", |host| {
+                save_server(&host.settings.clone(), 42, Level::Off);
+            }),
+            ("removed", |host| {
+                let store = ConfigStore::at(host.settings.clone());
+                let mut config = store.load().unwrap();
+                config.servers.clear();
+                store.save(&config).unwrap();
+            }),
+            ("another account", |host| {
+                save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
+            }),
+            ("another host key", |host| {
+                save_server(&host.settings.clone(), 7, Level::AskBeforeContent);
+            }),
+            ("reconnected", |_| {}),
+        ];
+        for (change, save) in changes {
+            for by_call in [false, true] {
+                let (mut host, _asked, _root, session, gate) = gated();
+                host.on_event(read_call(&host, &session, 1));
+                host.finish_reads();
+                assert_eq!(gate.open_links().len(), 1, "{change}");
+                host.refresh_all();
+                assert!(gate.closed().is_empty(), "{change}: nothing changed yet");
+                save(&mut host);
+                match change {
+                    "reconnected" => drop(host.handle(connected(Some(2)))),
+                    _ if by_call => drop(host.on_event(read_call(&host, &session, 2))),
+                    _ => host.refresh_all(),
+                }
+                assert_eq!(
+                    gate.closed(),
+                    std::slice::from_ref(&identity),
+                    "{change}, by call {by_call}"
+                );
+                assert!(gate.open_links().is_empty(), "{change}");
+                if change == "off, then disconnected" {
+                    host.handle(connected(None)).unwrap();
+                }
+                host.refresh_all();
+                assert_eq!(gate.closed().len(), 1, "{change}: closed once");
+            }
+        }
+    }
+
+    /// The replacement's link stays open: closing the old generation's never reaches it, and
+    /// later refreshes with nothing changed leave it.
+    #[test]
+    fn a_reconnected_servers_new_transport_stays_open() {
+        let (mut host, _asked, _root, session, gate) = gated();
+        host.on_event(read_call(&host, &session, 1));
+        host.finish_reads();
+        let old = gate.open_links();
+        host.handle(Command::Connected {
+            server: "server-1".into(),
+            generation: Some(2),
+        })
+        .unwrap();
+        host.on_event(read_call(&host, &session, 2));
+        host.finish_reads();
+        let new = gate.open_links();
+        assert_eq!(new.len(), 1);
+        assert_ne!(new, old);
+        host.refresh_all();
+        host.refresh_all();
+        assert_eq!(gate.open_links(), new);
+        assert_eq!(gate.closed_links(), old);
+    }
+
     /// Slice 6: what a read returns is checked against the saved configuration before it can
     /// leave. An account change saved while the server was read, with no tick or command since,
     /// answers the call without a card and without anything it read.
     #[test]
     fn a_read_finishing_after_a_saved_change_sends_nothing_it_read() {
-        use super::super::reader::tests::{Gate, until};
+        use super::super::reader::tests::until;
         let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Gate::default());
         host.handle(Command::Connected {
             server: "server-1".into(),
@@ -1014,6 +1222,7 @@ pub(crate) mod tests {
                     }},
                 }),
                 id: None,
+                received: std::time::Instant::now(),
             }));
             assert_eq!(host.view("server-1", &session).reruns.len(), 1);
             if changed {

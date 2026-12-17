@@ -434,14 +434,32 @@ impl Admitted {
     }
 }
 
+/// One reader connection: the reader pool names a new one for each server, account and SSH
+/// generation, and never reuses a name once it closed it. A host keeps at most one session per
+/// link, so closing a stale link can never close its replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Link(pub u64);
+
+/// A read for [`ToolHost::fetch`].
+pub struct Fetch<'a> {
+    /// The connection to read through. A host opens it on its first read, and never opens it for
+    /// a read whose `cancel` is already set; if `cancel` is set while it opens, it closes it.
+    pub link: Link,
+    pub args: &'a Args,
+    pub identity: &'a Identity,
+    /// Set when the result is no longer wanted: the read should stop as soon as it can.
+    pub cancel: &'a AtomicBool,
+    /// The most bytes the host may take from the server for this result. It stops reading past
+    /// it and fails the read, so a runaway command never fills memory.
+    pub limit: usize,
+}
+
 /// Reads tool results from a server. `fetch` blocks and is called on a reader thread, never under
 /// the executor's lock or on the thread that runs the runtime's messages. The other methods must
 /// not block.
 pub trait ToolHost: Send + Sync + 'static {
-    /// Runs the checked `args` on the server `identity` names, through its SSH connection. It
-    /// should stop early, with any result, once `cancel` is set.
-    fn fetch(&self, args: &Args, identity: &Identity, cancel: &AtomicBool)
-    -> Result<Value, String>;
+    /// Runs the checked arguments on the server the read's identity names, through its link.
+    fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String>;
     /// The secrets Arcnix holds for this server and account, removed literally from every result.
     fn known_secrets(&self, identity: &Identity) -> Vec<String>;
     /// The ids of the terminal tabs open on this server and account: a read names one of them or
@@ -449,9 +467,10 @@ pub trait ToolHost: Send + Sync + 'static {
     fn terminal_tabs(&self, _identity: &Identity) -> Vec<String> {
         Vec::new()
     }
-    /// Closes whatever connection is kept for `identity`: its SSH generation ended, or the
-    /// runtime connection was retired. A read in progress on it should then fail fast.
-    fn close(&self, _identity: &Identity) {}
+    /// Closes `link`, opened for `identity`, if it is open: the server's connection, account or
+    /// trust changed, or the runtime was retired. It must not wait for a read in progress, which
+    /// should then fail fast.
+    fn close(&self, _link: Link, _identity: &Identity) {}
 }
 
 /// Writes `peer/tool/result` requests. It is called under the executor's lock, so it must only
@@ -562,41 +581,56 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     }
 
     /// Handles a `peer/tool/call` on connection `generation`, reading in the caller's thread: the
-    /// synchronous form of [`Self::admit`], [`ToolHost::fetch`] and [`Self::complete`]. A metadata
-    /// or draft call is answered at once; a content call returns its card. The copilot's thread
-    /// never uses it: it would wait for the server.
+    /// synchronous form of [`Self::admit`], [`ToolHost::fetch`] and [`Self::complete`], for tests.
+    /// A metadata or draft call is answered at once; a content call returns its card.
+    #[cfg(test)]
     pub fn on_call(&self, generation: u64, params: &Value) -> Handled {
-        match self.admit(generation, params, Instant::now()) {
+        let now = Instant::now();
+        match self.admit(generation, params, now, now) {
             Admitted::Done(handled) => handled,
             Admitted::Read(ticket) => {
-                let result = self
-                    .host
-                    .fetch(&ticket.args, &ticket.identity, &ticket.cancel)
-                    .map_err(|_| Kind::Failed);
+                let read = Fetch {
+                    link: Link(0),
+                    args: &ticket.args,
+                    identity: &ticket.identity,
+                    cancel: &ticket.cancel,
+                    limit: super::reader::RAW_RESULT_LIMIT,
+                };
+                let result = self.host.fetch(&read).map_err(|_| Kind::Failed);
                 self.complete(&ticket, result, Instant::now())
             }
         }
     }
 
-    /// Admits a `peer/tool/call` read on connection `generation` at `now`: validation, the claim,
-    /// the binding, the turn's limits, typed arguments and an allowed repeat, all under the lock
-    /// and without waiting for anything. A call that needs no read is answered or ignored here. A
-    /// read gets its absolute deadline (`timeout` past it, or `insufficient_time` when the person's
-    /// decision time is what limits it) and is returned to be read elsewhere.
-    pub fn admit(&self, generation: u64, params: &Value, now: Instant) -> Admitted {
-        Admitted::Done(match self.admit_inner(generation, params, now) {
-            Ok(ticket) => return Admitted::Read(ticket),
-            Err(handled) => handled,
-        })
+    /// Admits a `peer/tool/call` read on connection `generation`, received at `received` (when
+    /// its frame was decoded, so time spent queued counts) and handled at `now`: validation, the
+    /// claim, the binding, the turn's limits, typed arguments and an allowed repeat, all under the
+    /// lock and without waiting for anything. A call that needs no read is answered or ignored
+    /// here. A read gets its absolute deadline from `received` (`timeout` past it, or
+    /// `insufficient_time` when the person's decision time is what limits it); one already past
+    /// at `now` is refused unread. The rest is returned to be read elsewhere.
+    pub fn admit(
+        &self,
+        generation: u64,
+        params: &Value,
+        received: Instant,
+        now: Instant,
+    ) -> Admitted {
+        Admitted::Done(
+            match self.admit_inner(generation, params, received.min(now), now) {
+                Ok(ticket) => return Admitted::Read(ticket),
+                Err(handled) => handled,
+            },
+        )
     }
 
     fn admit_inner(
         &self,
         generation: u64,
         params: &Value,
+        received: Instant,
         now: Instant,
     ) -> Result<ReadTicket, Handled> {
-        let received = now;
         {
             let mut inner = self.lock();
             if generation != inner.context.generation || inner.context.retired {
@@ -799,6 +833,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let call_id = &ticket.call_id;
         let redactor = Redactor::new(self.host.known_secrets(&ticket.identity));
         let mut inner = self.lock();
+        let began = Instant::now();
         let Some(record) = inner.records.get(call_id) else {
             return Handled::Silent(Silent::StaleConnection);
         };
@@ -816,16 +851,21 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             State::Void => return Handled::Silent(Silent::StaleConnection),
             State::Asking | State::Answered { .. } => return Handled::Silent(Silent::Late),
         }
-        let read = record.read.as_ref().expect("checked above");
-        if now >= read.deadline {
-            let late = read.late;
-            return self.answer(&mut inner, call_id, Err(late));
-        }
         let call = record.call.clone();
         let args = &ticket.args;
         let result = match result {
             Ok(result) => result,
-            Err(kind) => return self.answer(&mut inner, call_id, Err(kind)),
+            Err(kind) => {
+                // A failure past the deadline is answered as late, like any other result.
+                let now = (now + began.elapsed()).max(Instant::now());
+                let read = inner.records[call_id].read.as_ref().expect("still read");
+                let kind = if now >= read.deadline {
+                    read.late
+                } else {
+                    kind
+                };
+                return self.answer(&mut inner, call_id, Err(kind));
+            }
         };
         let (redacted, redactions) = redactor.value(&result);
         // Redacted whole, then held to the tool's limits.
@@ -837,6 +877,15 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             }
         };
         let snapshot: Arc<str> = canonical(&redacted).into();
+        // The deadline is checked once, just before anything leaves, at `now` advanced by the time
+        // spent here, and never earlier than the clock: a caller's stale `now` (taken before its
+        // own checks) cannot make a late result look on time.
+        let now = (now + began.elapsed()).max(Instant::now());
+        let read = inner.records[call_id].read.as_ref().expect("still read");
+        if now >= read.deadline {
+            let late = read.late;
+            return self.answer(&mut inner, call_id, Err(late));
+        }
         if let Err(kind) = inner.revalidate(call_id, now) {
             return self.settle(&mut inner, call_id, kind);
         }
@@ -1350,12 +1399,9 @@ mod tests {
         tabs: Mutex<HashMap<String, Vec<String>>>,
     }
     impl ToolHost for Host {
-        fn fetch(
-            &self,
-            args: &Args,
-            identity: &Identity,
-            _cancel: &std::sync::atomic::AtomicBool,
-        ) -> Result<Value, String> {
+        fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String> {
+            let args = read.args;
+            let identity = read.identity;
             let tool = args.tool();
             let hold = self.hold.lock().unwrap().take();
             if let Some((entered, release)) = hold {
@@ -1615,7 +1661,7 @@ mod tests {
             if let Some(call_id) = frame.get("call_id").and_then(Value::as_str) {
                 self.sink.pending.lock().unwrap().insert(call_id.to_owned());
             }
-            match self.executor.admit(G, frame, now) {
+            match self.executor.admit(G, frame, now, now) {
                 Admitted::Read(ticket) => ticket,
                 Admitted::Done(handled) => panic!("expected a read, got {handled:?}"),
             }
@@ -1690,21 +1736,52 @@ mod tests {
         let rig = rig();
         let short = windowed(frame("S", DISKS, json!({})), 12_000);
         assert_eq!(
-            rig.executor.admit(G, &short, t0).handled(),
+            rig.executor.admit(G, &short, t0, t0).handled(),
             Some(Handled::Answered(Some(Kind::Timeout)))
         );
         for ms in [42_000, 30_000] {
             let frame = windowed(read_frame("S"), ms);
             assert_eq!(
-                rig.executor.admit(G, &frame, t0).handled(),
+                rig.executor.admit(G, &frame, t0, t0).handled(),
                 Some(Handled::Answered(Some(Kind::InsufficientTime)))
             );
         }
         let frame = windowed(read_frame("S"), 42_001);
         assert!(matches!(
-            rig.executor.admit(G, &frame, t0),
+            rig.executor.admit(G, &frame, t0, t0),
             Admitted::Read(_)
         ));
+    }
+
+    /// Slice 6 review 1, finding 1: a caller's `now`, taken before its own checks, cannot make a
+    /// result late in fact look on time: the deadline is checked against the clock as well, just
+    /// before anything leaves. A failure past the deadline is answered as late too.
+    #[test]
+    fn a_stale_clock_cannot_publish_a_late_result() {
+        let rig = rig();
+        for result in [read_value(), Err(Kind::Failed)] {
+            let stale = Instant::now();
+            // Received so that 30 ms of its 30 s metadata deadline are left.
+            let received = stale - (READ_METADATA - Duration::from_millis(30));
+            let frame = frame("S", DISKS, json!({}));
+            rig.sink
+                .pending
+                .lock()
+                .unwrap()
+                .insert(frame["call_id"].as_str().unwrap().to_owned());
+            let Admitted::Read(ticket) = rig.executor.admit(G, &frame, received, stale) else {
+                panic!("admitted")
+            };
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                rig.executor.complete(&ticket, result, stale),
+                Handled::Answered(Some(Kind::Timeout))
+            );
+        }
+        assert_eq!(
+            rig.sink.kinds(),
+            [Some("timeout".to_owned()), Some("timeout".to_owned())]
+        );
     }
 
     /// The same call under a new id and occurrence.

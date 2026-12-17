@@ -16,7 +16,7 @@ use std::{fs, thread};
 
 use anyhow::{Context, Result, ensure};
 use arcnix_core::automation::copilot::connection::{Connection, Event};
-use arcnix_core::automation::copilot::executor::{Args, Identity as Reader, ToolHost};
+use arcnix_core::automation::copilot::executor::{Fetch, Identity as Reader, ToolHost};
 use arcnix_core::automation::copilot::handshake::{self, Capabilities};
 use arcnix_core::automation::copilot::host::{Command, Done, Refusal};
 use arcnix_core::automation::copilot::runtime::{
@@ -598,12 +598,7 @@ fn getrandom(bytes: &mut [u8]) {
 /// Reads nothing: the conversation in these tests never reaches a server.
 struct NoReads;
 impl ToolHost for NoReads {
-    fn fetch(
-        &self,
-        _: &Args,
-        _: &Reader,
-        _cancel: &std::sync::atomic::AtomicBool,
-    ) -> Result<Value, String> {
+    fn fetch(&self, _: &Fetch<'_>) -> Result<Value, String> {
         Err("not in this test".into())
     }
     fn known_secrets(&self, _: &Reader) -> Vec<String> {

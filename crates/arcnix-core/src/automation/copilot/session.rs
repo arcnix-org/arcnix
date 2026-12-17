@@ -586,10 +586,6 @@ pub fn new_turn_id() -> Result<String, getrandom::Error> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::io::{self, BufRead, BufReader, Write};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
     use super::super::conversations::Index;
     use super::super::executor::M1_TOOLS;
     use super::super::runtime::{Layout, Owner};
@@ -601,95 +597,7 @@ pub(crate) mod tests {
     pub(crate) const SESSION: &str = "_main:api:00000000-0000-4000-8000-000000000001";
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// What a faithful runtime answers to `peer/tools/register`.
-    pub(crate) fn registered(params: &Value, version: i64) -> Value {
-        let tools: Vec<Value> = params["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| {
-                let name = tool["name"].as_str().unwrap();
-                json!({
-                    "name": name,
-                    "app": "arcnix",
-                    "model_name": model_name(name),
-                    "risk": tool["risk"],
-                    "background": false,
-                    "outward": tool.get("outward").cloned().unwrap_or(json!(false)),
-                    "confirm": tool.get("confirm").cloned().unwrap_or(json!("host")),
-                })
-            })
-            .collect();
-        json!({
-            "session_id": params["session_id"],
-            "profile_id": PROFILE,
-            "version": version,
-            "previous_version": null,
-            "tools": tools,
-            "generic_tools": params["generic_tools"],
-            "call_timeout_ms": params["call_timeout_ms"],
-            "approval_ttl_secs": params["approval_ttl_secs"],
-            "max_result_bytes": params["max_result_bytes"],
-            "applies": "next_turn",
-        })
-    }
-
-    pub(crate) type Answer = Box<dyn Fn(&str, &Value) -> Value + Send>;
-
-    pub(crate) type Asked = Arc<Mutex<Vec<(String, Value)>>>;
-
-    /// A runtime that answers each request with `answer`, and records what it was asked.
-    pub(crate) fn runtime(answer: Answer) -> (Connection, Asked) {
-        let (client_reads, mut to_client) = io::pipe().unwrap();
-        let (from_client, client_writes) = io::pipe().unwrap();
-        let (connection, _events) =
-            Connection::from_streams(BufReader::new(client_reads), client_writes);
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let record = Arc::clone(&asked);
-        thread::spawn(move || {
-            let _events = _events;
-            for line in BufReader::new(from_client).lines() {
-                let Ok(line) = line else { return };
-                let request: Value = serde_json::from_str(&line).unwrap();
-                let method = request["method"].as_str().unwrap().to_owned();
-                let result = answer(&method, &request["params"]);
-                record
-                    .lock()
-                    .unwrap()
-                    .push((method, request["params"].clone()));
-                let mut reply = serde_json::to_vec(
-                    &json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
-                )
-                .unwrap();
-                reply.push(b'\n');
-                if to_client.write_all(&reply).is_err() {
-                    return;
-                }
-            }
-        });
-        (connection, asked)
-    }
-
-    pub(crate) fn faithful(method: &str, params: &Value) -> Value {
-        let list = |version| {
-            json!({
-                "session_id": params["session_id"],
-                "profile_id": PROFILE,
-                "status": "set",
-                "generic_tools": GENERIC_TOOLS,
-                "version": version,
-                "applies": "next_turn",
-            })
-        };
-        match method {
-            "session/tool_list/set" | "session/tool_list/get" => list(3),
-            "peer/tools/register" => registered(params, 1),
-            "session/open" => {
-                json!({"session_id": params["session_id"], "cursor": {"stream": "s1", "seq": 4}})
-            }
-            _ => json!({}),
-        }
-    }
+    pub(crate) use super::super::testing::{Answer, Asked, faithful, registered, runtime};
 
     pub(crate) fn all_tools() -> BTreeMap<String, ToolClass> {
         servers::tools(Permission::default())
