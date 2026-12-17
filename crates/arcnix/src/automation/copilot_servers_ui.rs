@@ -33,14 +33,22 @@ fn change_editor_permission(s: &mut State, change: impl FnOnce(&mut Permission))
     true
 }
 
-fn level_note(level: Level) -> &'static str {
-    match level {
-        Level::Off => "The copilot has no tools on this server.",
-        Level::MetadataOnly => {
+/// What the copilot may do on the server, as the registered tools say (slice 5 review 3): folder
+/// listings are metadata only while names and paths are sent, and ask first otherwise.
+fn level_note(permission: Permission) -> &'static str {
+    match (permission.level, permission.send_names) {
+        (Level::Off, _) => "The copilot has no tools on this server.",
+        (Level::MetadataOnly, true) => {
             "The copilot can look up processes, services, disks and folder listings, and suggest commands for you to run. It cannot read logs, files or terminal output."
         }
-        Level::AskBeforeContent => {
-            "The copilot can also ask to read logs, files and terminal output. Each one is shown to you first and sent only if you allow it."
+        (Level::MetadataOnly, false) => {
+            "The copilot can look up processes, services and disks, and suggest commands for you to run. It cannot list folders or read logs, files or terminal output."
+        }
+        (Level::AskBeforeContent, true) => {
+            "The copilot can look up processes, services, disks and folder listings, suggest commands, and ask to read logs, files and terminal output. Each one is shown to you first and sent only if you allow it."
+        }
+        (Level::AskBeforeContent, false) => {
+            "The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output. Each one is shown to you first and sent only if you allow it."
         }
     }
 }
@@ -86,7 +94,7 @@ pub(crate) fn editor_tab(ui: Ui) -> impl Widget {
                     ),
                 )),
             text().class("subtle").content(i18n::bind(
-                state.map(|s| level_note(editor_permission(s).unwrap_or_default().level).to_owned()),
+                state.map(|s| level_note(editor_permission(s).unwrap_or_default()).to_owned()),
             )),
             sapid::switch()
                 .size(sapid::Size::Small)
@@ -104,7 +112,7 @@ pub(crate) fn editor_tab(ui: Ui) -> impl Widget {
                         .revise(|s| change_editor_permission(s, |p| p.send_names = send));
                 }),
             text().class("subtle").content(i18n::bind(
-                "When this is off, the copilot sees \"this server\" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first.",
+                "When this is off, the copilot sees \"this server\" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first, and Metadata only cannot list folders.",
             )),
             text().class("subtle").content(i18n::bind(
                 "These settings belong to this server's address, account and host key. Changing any of them starts again from the defaults.",
@@ -137,6 +145,40 @@ mod tests {
             ..ServerProfile::default()
         };
         state
+    }
+
+    /// Slice 5 review 3: the help text promises exactly what the registered tools allow.
+    #[test]
+    fn each_levels_note_matches_its_tools() {
+        use arcnix_core::automation::copilot::executor::ToolClass;
+        use arcnix_core::automation::copilot::servers::tools;
+        for level in [Level::Off, Level::MetadataOnly, Level::AskBeforeContent] {
+            for send_names in [true, false] {
+                let permission = Permission { level, send_names };
+                let (tools, note) = (tools(permission), level_note(permission));
+                let listing = tools.get("arcnix.files.list");
+                assert_eq!(
+                    note.contains("folder listings"),
+                    listing == Some(&ToolClass::Metadata),
+                    "{permission:?}"
+                );
+                assert_eq!(
+                    note.contains("ask to list folders"),
+                    listing == Some(&ToolClass::Content),
+                    "{permission:?}"
+                );
+                assert_eq!(
+                    note.contains("read logs") && !note.contains("cannot"),
+                    tools.contains_key("arcnix.files.read"),
+                    "{permission:?}"
+                );
+                assert_eq!(
+                    note.contains("no tools"),
+                    tools.is_empty(),
+                    "{permission:?}"
+                );
+            }
+        }
     }
 
     #[test]

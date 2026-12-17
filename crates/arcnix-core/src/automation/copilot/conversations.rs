@@ -11,6 +11,7 @@
 //!   from History.
 //!
 //! One process owns the copilot (`lifecycle.lock`), and it alone writes the index.
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -43,6 +44,33 @@ pub struct Conversation {
     /// Unix seconds.
     pub created: i64,
     pub last_used: i64,
+    /// The durable kernel list's version, checked when the session was first opened. Every reopen
+    /// checks the list against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_list_version: Option<i64>,
+    /// The last event the panel applied, passed as `after` when the session is reopened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Cursor>,
+}
+
+/// A position in a session's event stream, as the runtime gives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    pub stream: String,
+    pub seq: u64,
+}
+
+/// How a conversation's session is opened (slice 5 review 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// Created by this index and never opened: open it, then set its kernel list.
+    New,
+    /// Opened before: check the kernel list against its version, and replay after its cursor.
+    Existing {
+        tool_list_version: i64,
+        after: Option<Cursor>,
+    },
 }
 
 /// What a conversation allows now.
@@ -56,6 +84,25 @@ pub enum Standing {
     PreviousIdentity,
     /// Bound to another recipient. Read-only until the person continues it with this provider.
     OtherRecipient,
+}
+
+/// Why a conversation's session is not opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenRefused {
+    Unknown,
+    /// Its first open did not finish, so its kernel list cannot be checked.
+    Interrupted,
+}
+
+impl OpenRefused {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Unknown => Refused::Unknown.message(),
+            Self::Interrupted => {
+                "This conversation's first opening did not finish, so it cannot be resumed. Start a new conversation."
+            }
+        }
+    }
 }
 
 /// Why a send or tool call on a session is refused.
@@ -105,6 +152,10 @@ pub struct Index {
     path: PathBuf,
     conversations: Vec<Conversation>,
     probes: Vec<Probe>,
+    /// Conversations this index started and that were not opened yet. Only these may be opened as
+    /// new: a saved conversation without a version had an interrupted first open, and setting its
+    /// kernel list again could overwrite a list the runtime already holds.
+    fresh: HashSet<String>,
 }
 
 impl Index {
@@ -139,6 +190,7 @@ impl Index {
             path,
             conversations: document.conversations,
             probes: document.probes,
+            fresh: HashSet::new(),
         };
         index.validate()?;
         Ok(index)
@@ -211,11 +263,14 @@ impl Index {
             title: String::new(),
             created: now,
             last_used: now,
+            tool_list_version: None,
+            cursor: None,
         };
         self.conversations.push(conversation.clone());
         self.save_or_undo(|index| {
             index.conversations.pop();
         })?;
+        self.fresh.insert(conversation.session_id.clone());
         Ok(conversation)
     }
 
@@ -253,6 +308,63 @@ impl Index {
         let before = self.conversations[position].clone();
         change(&mut self.conversations[position]);
         self.save_or_undo(|index| index.conversations[position] = before)
+    }
+
+    /// How to open `session_id`'s session. A saved conversation without a checked kernel list
+    /// version is refused rather than opened as new.
+    pub fn opening(&self, session_id: &str) -> Result<Opening, OpenRefused> {
+        let conversation = self
+            .conversations
+            .iter()
+            .find(|c| c.session_id == session_id)
+            .ok_or(OpenRefused::Unknown)?;
+        match conversation.tool_list_version {
+            Some(tool_list_version) => Ok(Opening::Existing {
+                tool_list_version,
+                after: conversation.cursor.clone(),
+            }),
+            None if self.fresh.contains(session_id) => Ok(Opening::New),
+            None => Err(OpenRefused::Interrupted),
+        }
+    }
+
+    /// Records a successful open: the checked version, kept for good, and the runtime's cursor.
+    pub fn opened(
+        &mut self,
+        session_id: &str,
+        tool_list_version: i64,
+        cursor: Option<Cursor>,
+    ) -> Result<()> {
+        let known = self
+            .conversations
+            .iter()
+            .find(|c| c.session_id == session_id)
+            .and_then(|c| c.tool_list_version);
+        ensure!(
+            known.is_none_or(|known| known == tool_list_version),
+            "The session's kernel tool list changed version"
+        );
+        self.update(session_id, |c| {
+            c.tool_list_version = Some(tool_list_version);
+            if cursor.is_some() {
+                c.cursor = cursor;
+            }
+        })?;
+        self.fresh.remove(session_id);
+        Ok(())
+    }
+
+    /// Records the last event the panel applied. A cursor never moves back within its stream.
+    pub fn advance(&mut self, session_id: &str, cursor: Cursor) -> Result<()> {
+        self.update(session_id, |c| {
+            let behind = c
+                .cursor
+                .as_ref()
+                .is_some_and(|now| now.stream == cursor.stream && now.seq >= cursor.seq);
+            if !behind {
+                c.cursor = Some(cursor);
+            }
+        })
     }
 
     /// Marks a conversation as used now.
@@ -561,6 +673,50 @@ mod tests {
         );
     }
 
+    /// Slice 5 review 3: only a conversation this index started and never opened is opened as
+    /// new. Once opened, its version and cursor are kept; a saved conversation without a version is
+    /// refused rather than reset.
+    #[test]
+    fn a_conversation_is_opened_as_new_only_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let web = identity("web");
+        let mut index = Index::load(folder.path()).unwrap();
+        let opened = index.start("server-1", &web, "r1", "OpenAI", 1).unwrap();
+        let interrupted = index.start("server-1", &web, "r1", "OpenAI", 2).unwrap();
+        assert_eq!(index.opening(&opened.session_id), Ok(Opening::New));
+        let cursor = |seq| Cursor {
+            stream: "s1".into(),
+            seq,
+        };
+        index
+            .opened(&opened.session_id, 3, Some(cursor(10)))
+            .unwrap();
+        index.advance(&opened.session_id, cursor(12)).unwrap();
+        index.advance(&opened.session_id, cursor(11)).unwrap();
+        assert!(
+            index.opened(&opened.session_id, 4, None).is_err(),
+            "the version is kept for good"
+        );
+
+        let index = Index::load(folder.path()).unwrap();
+        assert_eq!(
+            index.opening(&opened.session_id),
+            Ok(Opening::Existing {
+                tool_list_version: 3,
+                after: Some(cursor(12)),
+            })
+        );
+        assert_eq!(
+            index.opening(&interrupted.session_id),
+            Err(OpenRefused::Interrupted),
+            "never silently new again"
+        );
+        assert_eq!(
+            index.opening("_main:api:00000000-0000-4000-8000-000000000000"),
+            Err(OpenRefused::Unknown)
+        );
+    }
+
     #[test]
     fn probes_are_kept_hidden_and_never_take_tools() {
         let folder = tempfile::tempdir().unwrap();
@@ -597,6 +753,8 @@ mod tests {
             title: String::new(),
             created: 1,
             last_used: 1,
+            tool_list_version: None,
+            cursor: None,
         };
         let mut index = Index::load(folder.path()).unwrap();
         // Fill to within one entry of 50 bytes below the limit, then pad one provider name to

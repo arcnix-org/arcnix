@@ -14,16 +14,18 @@
 //!   and to the runtime's recipient, and its registration is on the current connection.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::connection::{CallError, Connection};
-use super::conversations::{Index, Refused};
+use super::conversations::{Cursor, Index, Opening, Refused};
 use super::executor::{Registration, ToolClass};
-use super::runtime::Snapshot;
+use super::runtime::{Layout, Snapshot};
 use super::servers::Identity;
-use super::settings::Freshness;
+use super::settings::freshness;
+use super::text_policy::{SlashPolicy, WouldRunCommand, guard_text};
 use super::tool_list::{self, PROFILE, Problem};
 
 /// The kernel tools a copilot session keeps, durably and in each registration.
@@ -233,20 +235,22 @@ impl fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
-/// An opened session: the durable kernel list's version to keep with the conversation, and the
-/// registration on this connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// An opened session: the durable kernel list's version to keep with the conversation, the
+/// runtime's cursor, and the registration on this connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opened {
     pub tool_list_version: i64,
+    pub cursor: Option<Cursor>,
     pub registration: Registration,
 }
 
-/// Opens `session_id` on `connection` and registers `tools`. `saved_version` is the kernel list
-/// version kept with an existing conversation; `None` opens a new session and sets the list.
+/// Opens `session_id` on `connection` as `opening` says (see [`Index::opening`]) and registers
+/// `tools`. A new session's kernel list is set and read back; an existing one's is checked against
+/// its saved version and never set again, and events replay after its saved cursor.
 pub fn open(
     connection: &Connection,
     session_id: &str,
-    saved_version: Option<i64>,
+    opening: &Opening,
     tools: &BTreeMap<String, ToolClass>,
     timeout: Duration,
 ) -> Result<Opened, OpenError> {
@@ -255,12 +259,21 @@ pub fn open(
             .call(method, params, timeout)
             .map_err(|error| OpenError::Call(method, error))
     };
-    call(
-        "session/open",
-        json!({"session_id": session_id, "profile_id": PROFILE, "work_mode": WORK_MODE}),
-    )?;
-    let tool_list_version = match saved_version {
-        None => {
+    let mut params =
+        json!({"session_id": session_id, "profile_id": PROFILE, "work_mode": WORK_MODE});
+    if let Opening::Existing {
+        after: Some(cursor),
+        ..
+    } = opening
+    {
+        params["after"] = json!(cursor);
+    }
+    let opened = call("session/open", params)?;
+    let cursor = opened
+        .get("cursor")
+        .and_then(|cursor| serde_json::from_value::<Cursor>(cursor.clone()).ok());
+    let tool_list_version = match opening {
+        Opening::New => {
             let set = call(
                 "session/tool_list/set",
                 json!({"session_id": session_id, "generic_tools": GENERIC_TOOLS}),
@@ -269,11 +282,13 @@ pub fn open(
             tool_list::check_open(&set, &get, session_id, &GENERIC_TOOLS)
                 .map_err(OpenError::ToolList)?
         }
-        Some(saved) => {
+        Opening::Existing {
+            tool_list_version, ..
+        } => {
             let get = call("session/tool_list/get", json!({"session_id": session_id}))?;
-            tool_list::check_reopen(&get, session_id, &GENERIC_TOOLS, Some(saved))
+            tool_list::check_reopen(&get, session_id, &GENERIC_TOOLS, Some(*tool_list_version))
                 .map_err(OpenError::ToolList)?;
-            saved
+            *tool_list_version
         }
     };
     let generation = connection.generation();
@@ -282,11 +297,97 @@ pub fn open(
         check_register_answer(&answer, session_id, tools).map_err(OpenError::Registration)?;
     Ok(Opened {
         tool_list_version,
+        cursor,
         registration: Registration {
             generation,
             version,
         },
     })
+}
+
+/// A session's registration on the current connection, with the tools it registered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Active {
+    pub registration: Registration,
+    pub tools: BTreeMap<String, ToolClass>,
+}
+
+/// The registrations made on one runtime connection, keyed by session. The worker owns it; the
+/// send path looks a session's registration up here and nowhere else (slice 5 review 3).
+#[derive(Debug)]
+pub struct Registrations {
+    generation: u64,
+    retired: bool,
+    active: BTreeMap<String, Active>,
+}
+
+impl Registrations {
+    /// No registrations yet on the connection `generation`.
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            retired: false,
+            active: BTreeMap::new(),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Records a session's registration, which replaces any earlier one. A registration from
+    /// another connection, or after retirement, is refused.
+    pub fn record(
+        &mut self,
+        session_id: &str,
+        registration: Registration,
+        tools: BTreeMap<String, ToolClass>,
+    ) -> Result<(), Blocked> {
+        if self.retired || registration.generation != self.generation {
+            return Err(Blocked::NotRegistered);
+        }
+        self.active.insert(
+            session_id.to_owned(),
+            Active {
+                registration,
+                tools,
+            },
+        );
+        Ok(())
+    }
+
+    /// Forgets a session's registration: before it is registered again, and when that fails.
+    pub fn invalidate(&mut self, session_id: &str) {
+        self.active.remove(session_id);
+    }
+
+    /// The connection is being replaced: no registration on it holds any more.
+    pub fn retire(&mut self) {
+        self.retired = true;
+        self.active.clear();
+    }
+
+    pub fn active(&self, session_id: &str) -> Option<&Active> {
+        self.active.get(session_id)
+    }
+
+    /// What a send captures when the person sends: the session's registration and tools then. The
+    /// gate refuses it if either changed before it is written.
+    pub fn ticket(&self, session_id: &str) -> Option<Ticket> {
+        self.active(session_id).map(|active| Ticket {
+            session_id: session_id.to_owned(),
+            registration: active.registration,
+            tools: active.tools.clone(),
+        })
+    }
+}
+
+/// A queued send's binding, captured at enqueue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    pub session_id: String,
+    pub registration: Registration,
+    pub tools: BTreeMap<String, ToolClass>,
 }
 
 /// Why a send is blocked. Nothing is sent.
@@ -296,48 +397,135 @@ pub enum Blocked {
     Stale,
     /// A key update did not finish: the key must be entered again.
     KeyPending,
+    /// The launch profile is missing or no longer the one the runtime was started with: Configure
+    /// and Start run again first.
+    ProfileChanged,
     /// The conversation is not this identity's, or not bound to the runtime's recipient.
     Conversation(Refused),
-    /// The session has no registration on the current runtime connection.
+    /// The session has no registration on the current runtime connection, or its tools are not
+    /// the ones the server's permission allows now.
     NotRegistered,
+    /// The send was queued under a registration or permission that has since changed.
+    Obsolete,
 }
 
 impl Blocked {
     pub fn message(&self) -> &'static str {
         match self {
-            Self::Stale => "The copilot settings changed. The copilot restarts before sending.",
+            Self::Stale | Self::ProfileChanged => {
+                "The copilot settings changed. The copilot restarts before sending."
+            }
             Self::KeyPending => {
                 "The last API key change didn't finish. Enter the key again in Settings."
             }
             Self::Conversation(refused) => refused.message(),
             Self::NotRegistered => "The copilot is reconnecting to this conversation.",
+            Self::Obsolete => {
+                "The conversation's tools changed after you sent this. Review it and send again."
+            }
         }
     }
 }
 
-/// The checkpoint before every send.
-pub fn checkpoint(
-    snapshot: &Snapshot,
-    now: &Freshness,
-    index: &Index,
-    session_id: &str,
-    identity: &Identity,
-    registration: Option<Registration>,
-    generation: u64,
-) -> Result<(), Blocked> {
+/// Everything the send path checks against, read when the send is written.
+pub struct Gate<'a> {
+    pub snapshot: &'a Snapshot,
+    pub layout: &'a Layout,
+    /// The Arcnix configuration file, read for the settings' freshness at the moment of sending.
+    pub settings: &'a Path,
+    pub index: &'a Index,
+    pub identity: &'a Identity,
+    /// The tools the server's permission allows now.
+    pub permitted: &'a BTreeMap<String, ToolClass>,
+    pub registrations: &'a Registrations,
+}
+
+/// The checkpoint before every send (design: Configuration freshness, Recipient binding,
+/// Registration lifecycle; Revision 4.7 on the profile digest).
+pub fn checkpoint(gate: &Gate, connection_generation: u64, ticket: &Ticket) -> Result<(), Blocked> {
+    let now = freshness(gate.settings).map_err(|_| Blocked::Stale)?;
     if now.key_update_pending {
         return Err(Blocked::KeyPending);
     }
-    if !snapshot.is_current(now) {
+    if !gate.snapshot.is_current(&now) {
         return Err(Blocked::Stale);
     }
-    index
-        .check(session_id, identity, snapshot.recipient())
-        .map_err(Blocked::Conversation)?;
-    match registration {
-        Some(registration) if registration.generation == generation => Ok(()),
-        _ => Err(Blocked::NotRegistered),
+    if !gate.snapshot.profile_unchanged(gate.layout) {
+        return Err(Blocked::ProfileChanged);
     }
+    gate.index
+        .check(&ticket.session_id, gate.identity, gate.snapshot.recipient())
+        .map_err(Blocked::Conversation)?;
+    if gate.registrations.generation() != connection_generation {
+        return Err(Blocked::NotRegistered);
+    }
+    let Some(active) = gate.registrations.active(&ticket.session_id) else {
+        return Err(Blocked::NotRegistered);
+    };
+    if active.tools != *gate.permitted {
+        return Err(Blocked::NotRegistered);
+    }
+    if active.registration != ticket.registration || ticket.tools != *gate.permitted {
+        return Err(Blocked::Obsolete);
+    }
+    Ok(())
+}
+
+/// Why a turn was not started.
+#[derive(Debug, PartialEq)]
+pub enum SendError {
+    Blocked(Blocked),
+    /// Text beginning with `/` (decision 9 is open).
+    Command(WouldRunCommand),
+    Call(CallError),
+}
+
+/// The only way to start a turn: the checkpoint, the text policy, then `turn/start`. Nothing is
+/// written unless both pass.
+pub fn start_turn(
+    connection: &Connection,
+    gate: &Gate,
+    ticket: &Ticket,
+    text: &str,
+    timeout: Duration,
+) -> Result<String, SendError> {
+    let text = guard_text(text, SlashPolicy::Refuse).map_err(SendError::Command)?;
+    checkpoint(gate, connection.generation(), ticket).map_err(SendError::Blocked)?;
+    let turn_id =
+        new_turn_id().map_err(|_| SendError::Call(CallError::Write(std::io::ErrorKind::Other)))?;
+    connection
+        .call(
+            "turn/start",
+            json!({
+                "session_id": ticket.session_id,
+                "turn_id": turn_id,
+                "input": [{"kind": "text", "text": text}],
+            }),
+            timeout,
+        )
+        .map_err(SendError::Call)?;
+    Ok(turn_id)
+}
+
+/// A UUID v7: the time in milliseconds, then random bits.
+pub fn new_turn_id() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)?;
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
 }
 
 #[cfg(test)]
@@ -350,8 +538,8 @@ mod tests {
     use super::super::executor::M1_TOOLS;
     use super::super::runtime::{Layout, Owner};
     use super::super::servers::{self, Level, Permission};
-    use super::super::settings::tests::{FakeKeys, config_with, save_key_now, save_settings_now};
-    use super::super::settings::{Account, freshness, read_committed};
+    use super::super::settings::tests::{FakeKeys, config_with, save_key_now};
+    use super::super::settings::{Account, read_committed};
     use super::*;
 
     const SESSION: &str = "_main:api:00000000-0000-4000-8000-000000000001";
@@ -392,8 +580,10 @@ mod tests {
 
     type Answer = Box<dyn Fn(&str, &Value) -> Value + Send>;
 
-    /// A runtime that answers each request with `answer`, and records the methods it was asked.
-    fn runtime(answer: Answer) -> (Connection, Arc<Mutex<Vec<String>>>) {
+    type Asked = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// A runtime that answers each request with `answer`, and records what it was asked.
+    fn runtime(answer: Answer) -> (Connection, Asked) {
         let (client_reads, mut to_client) = io::pipe().unwrap();
         let (from_client, client_writes) = io::pipe().unwrap();
         let (connection, _events) =
@@ -407,7 +597,10 @@ mod tests {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let method = request["method"].as_str().unwrap().to_owned();
                 let result = answer(&method, &request["params"]);
-                record.lock().unwrap().push(method);
+                record
+                    .lock()
+                    .unwrap()
+                    .push((method, request["params"].clone()));
                 let mut reply = serde_json::to_vec(
                     &json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
                 )
@@ -435,6 +628,9 @@ mod tests {
         match method {
             "session/tool_list/set" | "session/tool_list/get" => list(3),
             "peer/tools/register" => registered(params, 1),
+            "session/open" => {
+                json!({"session_id": params["session_id"], "cursor": {"stream": "s1", "seq": 4}})
+            }
             _ => json!({}),
         }
     }
@@ -533,12 +729,35 @@ mod tests {
         }
     }
 
+    fn methods(asked: &Asked) -> Vec<String> {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(m, _)| m.clone())
+            .collect()
+    }
+
+    fn existing(version: i64, after: Option<Cursor>) -> Opening {
+        Opening::Existing {
+            tool_list_version: version,
+            after,
+        }
+    }
+
     #[test]
     fn a_new_session_sets_its_kernel_tools_then_registers() {
         let (connection, asked) = runtime(Box::new(faithful));
         let tools = all_tools();
-        let opened = open(&connection, SESSION, None, &tools, TIMEOUT).unwrap();
+        let opened = open(&connection, SESSION, &Opening::New, &tools, TIMEOUT).unwrap();
         assert_eq!(opened.tool_list_version, 3);
+        assert_eq!(
+            opened.cursor,
+            Some(Cursor {
+                stream: "s1".into(),
+                seq: 4
+            })
+        );
         assert_eq!(
             opened.registration,
             Registration {
@@ -547,7 +766,7 @@ mod tests {
             }
         );
         assert_eq!(
-            *asked.lock().unwrap(),
+            methods(&asked),
             [
                 "session/open",
                 "session/tool_list/set",
@@ -555,29 +774,44 @@ mod tests {
                 "peer/tools/register"
             ]
         );
+        assert_eq!(asked.lock().unwrap()[0].1.get("after"), None);
+    }
 
-        // Reopening checks the saved version and never sets the list again.
+    /// Slice 5 review 3: a reopen checks the saved version, never sets the list, and replays after
+    /// the saved cursor.
+    #[test]
+    fn a_reopen_checks_its_saved_list_and_replays_after_its_cursor() {
+        let tools = all_tools();
+        let cursor = Cursor {
+            stream: "s1".into(),
+            seq: 9,
+        };
         let (connection, asked) = runtime(Box::new(faithful));
-        open(&connection, SESSION, Some(3), &tools, TIMEOUT).unwrap();
+        open(
+            &connection,
+            SESSION,
+            &existing(3, Some(cursor.clone())),
+            &tools,
+            TIMEOUT,
+        )
+        .unwrap();
         assert_eq!(
-            *asked.lock().unwrap(),
+            methods(&asked),
             [
                 "session/open",
                 "session/tool_list/get",
                 "peer/tools/register"
             ]
         );
+        assert_eq!(asked.lock().unwrap()[0].1["after"], json!(cursor));
+
         let (connection, asked) = runtime(Box::new(faithful));
         assert!(matches!(
-            open(&connection, SESSION, Some(2), &tools, TIMEOUT),
+            open(&connection, SESSION, &existing(2, None), &tools, TIMEOUT),
             Err(OpenError::ToolList(_))
         ));
         assert!(
-            !asked
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|m| m == "peer/tools/register"),
+            !methods(&asked).iter().any(|m| m == "peer/tools/register"),
             "nothing is registered on a session whose list changed"
         );
     }
@@ -595,16 +829,10 @@ mod tests {
             _ => faithful(method, params),
         }));
         assert!(matches!(
-            open(&connection, SESSION, None, &tools, TIMEOUT),
+            open(&connection, SESSION, &Opening::New, &tools, TIMEOUT),
             Err(OpenError::ToolList(_))
         ));
-        assert!(
-            !asked
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|m| m == "peer/tools/register")
-        );
+        assert!(!methods(&asked).iter().any(|m| m == "peer/tools/register"));
 
         // The registration answers with more than was permitted.
         let lowered = servers::tools(Permission {
@@ -623,122 +851,288 @@ mod tests {
             _ => faithful(method, params),
         }));
         assert!(matches!(
-            open(&connection, SESSION, None, &lowered, TIMEOUT),
+            open(&connection, SESSION, &Opening::New, &lowered, TIMEOUT),
             Err(OpenError::Registration(_))
         ));
     }
 
-    /// The checkpoint against a real configured snapshot, with fake keys.
-    #[test]
-    fn every_send_passes_the_checkpoint() {
-        let root = tempfile::tempdir().unwrap();
-        let layout = Layout::open(&root.path().join("apps").join("octos")).unwrap();
-        let owner = Owner::acquire(&layout).unwrap().unwrap();
-        let folder = root.path().join("settings");
-        std::fs::create_dir_all(&folder).unwrap();
-        let path = config_with(&folder, "custom", "mock-model", "http://127.0.0.1:9/v1");
-        let keys = FakeKeys::default();
-        save_key_now(&path, &keys, "fake-key", Account::Same).unwrap();
-        let committed = read_committed(&path, &keys).unwrap();
-        let snapshot = owner.configure(&committed).unwrap();
+    /// A configured runtime folder, settings with a fake key, and an index with conversation A
+    /// opened and B created but never opened, for the same identity and recipient.
+    struct World {
+        _root: tempfile::TempDir,
+        layout: Layout,
+        _owner: Owner,
+        settings: std::path::PathBuf,
+        keys: FakeKeys,
+        snapshot: Snapshot,
+        index: Index,
+        identity: Identity,
+        a: String,
+        b: String,
+    }
 
-        let identity: Identity = serde_json::from_value(json!("sha256:web")).unwrap();
-        let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
-        let mut index = Index::load(layout.base()).unwrap();
-        let conversation = index
-            .start("server-1", &identity, snapshot.recipient(), "Custom", 1)
-            .unwrap();
-        let elsewhere = index
-            .start("server-1", &identity, "another-recipient", "Other", 2)
-            .unwrap();
-        let generation = 7;
-        let registration = Some(Registration {
-            generation,
-            version: 1,
-        });
-        let check = |session: &str, identity: &Identity, registration, generation| {
-            checkpoint(
-                &snapshot,
-                &freshness(&path).unwrap(),
-                &index,
-                session,
+    impl World {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let layout = Layout::open(&root.path().join("apps").join("octos")).unwrap();
+            let owner = Owner::acquire(&layout).unwrap().unwrap();
+            let folder = root.path().join("settings");
+            std::fs::create_dir_all(&folder).unwrap();
+            let settings = config_with(&folder, "custom", "mock-model", "http://127.0.0.1:9/v1");
+            let keys = FakeKeys::default();
+            save_key_now(&settings, &keys, "fake-key", Account::Same).unwrap();
+            let snapshot = owner
+                .configure(&read_committed(&settings, &keys).unwrap())
+                .unwrap();
+            let identity: Identity = serde_json::from_value(json!("sha256:web")).unwrap();
+            let mut index = Index::load(layout.base()).unwrap();
+            let a = index
+                .start("server-1", &identity, snapshot.recipient(), "Custom", 1)
+                .unwrap()
+                .session_id;
+            index.opened(&a, 3, None).unwrap();
+            let b = index
+                .start("server-1", &identity, snapshot.recipient(), "Custom", 2)
+                .unwrap()
+                .session_id;
+            Self {
+                _root: root,
+                layout,
+                _owner: owner,
+                settings,
+                keys,
+                snapshot,
+                index,
                 identity,
-                registration,
-                generation,
+                a,
+                b,
+            }
+        }
+
+        fn gate<'a>(
+            &'a self,
+            permitted: &'a BTreeMap<String, ToolClass>,
+            registrations: &'a Registrations,
+        ) -> Gate<'a> {
+            Gate {
+                snapshot: &self.snapshot,
+                layout: &self.layout,
+                settings: &self.settings,
+                index: &self.index,
+                identity: &self.identity,
+                permitted,
+                registrations,
+            }
+        }
+    }
+
+    /// Slice 5 review 3, finding 1: the send path uses the registration the worker holds for the
+    /// requested session on the current connection, and refuses a send queued under an earlier
+    /// version or permission. Nothing is written for a refused send.
+    #[test]
+    fn a_send_uses_the_current_registration_of_its_own_session() {
+        let world = World::new();
+        let (connection, asked) = runtime(Box::new(faithful));
+        let generation = connection.generation();
+        let permitted = all_tools();
+        let mut registrations = Registrations::new(generation);
+        let version = |version| Registration {
+            generation,
+            version,
+        };
+        registrations
+            .record(&world.a, version(1), permitted.clone())
+            .unwrap();
+        let queued_at_v1 = registrations.ticket(&world.a).unwrap();
+        // A is opened again and registered again: version 2.
+        registrations.invalidate(&world.a);
+        registrations
+            .record(&world.a, version(2), permitted.clone())
+            .unwrap();
+        let current = registrations.ticket(&world.a).unwrap();
+        let send = |ticket: &Ticket, registrations: &Registrations, permitted| {
+            start_turn(
+                &connection,
+                &world.gate(permitted, registrations),
+                ticket,
+                "Why is nginx down?",
+                TIMEOUT,
             )
         };
 
-        assert_eq!(
-            check(
-                &conversation.session_id,
-                &identity,
-                registration,
-                generation
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            check(&conversation.session_id, &other, registration, generation),
-            Err(Blocked::Conversation(Refused::PreviousIdentity))
-        );
-        assert_eq!(
-            check(&elsewhere.session_id, &identity, registration, generation),
-            Err(Blocked::Conversation(Refused::OtherRecipient))
-        );
-        assert_eq!(
-            check(&conversation.session_id, &identity, None, generation),
-            Err(Blocked::NotRegistered)
-        );
-        assert_eq!(
-            check(
-                &conversation.session_id,
-                &identity,
-                registration,
-                generation + 1
-            ),
-            Err(Blocked::NotRegistered),
-            "a registration from an earlier runtime connection"
-        );
-
-        // A route change after launch makes the runtime stale; a rotated key too.
-        save_settings_now(&path, |ai| ai.model = "another-model".into()).unwrap();
-        assert_eq!(
-            check(
-                &conversation.session_id,
-                &identity,
-                registration,
-                generation
-            ),
-            Err(Blocked::Stale)
-        );
-        save_key_now(&path, &keys, "fake-key-two", Account::Same).unwrap();
-        assert_eq!(
-            check(
-                &conversation.session_id,
-                &identity,
-                registration,
-                generation
-            ),
-            Err(Blocked::Stale)
-        );
-        // An unfinished key update blocks before anything else.
-        let ai = super::super::settings::current(&path).unwrap();
-        let pending = Freshness {
-            revision: ai.revision,
-            key_generation: ai.key_generation,
-            key_update_pending: true,
+        // Unopened B, even with A's current registration in hand.
+        assert_eq!(registrations.ticket(&world.b), None);
+        let forged = Ticket {
+            session_id: world.b.clone(),
+            ..current.clone()
         };
         assert_eq!(
-            checkpoint(
-                &snapshot,
-                &pending,
-                &index,
-                &conversation.session_id,
-                &identity,
-                registration,
-                generation
-            ),
-            Err(Blocked::KeyPending)
+            send(&forged, &registrations, &permitted),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        // A send queued under version 1.
+        assert_eq!(
+            send(&queued_at_v1, &registrations, &permitted),
+            Err(SendError::Blocked(Blocked::Obsolete))
+        );
+        // The permission was lowered after the send was queued: A must register again first, and
+        // the queued send stays refused afterwards.
+        let lowered = servers::tools(Permission {
+            level: Level::MetadataOnly,
+            send_names: true,
+        });
+        assert_eq!(
+            send(&current, &registrations, &lowered),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        let mut relowered = Registrations::new(generation);
+        relowered
+            .record(&world.a, version(3), lowered.clone())
+            .unwrap();
+        assert_eq!(
+            send(&current, &relowered, &lowered),
+            Err(SendError::Blocked(Blocked::Obsolete))
+        );
+        // A ticket that names the current version with other tools.
+        let other_tools = Ticket {
+            tools: lowered.clone(),
+            ..current.clone()
+        };
+        assert_eq!(
+            send(&other_tools, &registrations, &permitted),
+            Err(SendError::Blocked(Blocked::Obsolete))
+        );
+        // Registrations made on another runtime connection, complete as they are.
+        let mut earlier = Registrations::new(generation + 1);
+        let on_earlier = Registration {
+            generation: generation + 1,
+            version: 2,
+        };
+        earlier
+            .record(&world.a, on_earlier, permitted.clone())
+            .unwrap();
+        let earlier_ticket = earlier.ticket(&world.a).unwrap();
+        assert_eq!(
+            send(&earlier_ticket, &earlier, &permitted),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        // A retired connection's registrations.
+        let mut retired = Registrations::new(generation);
+        retired
+            .record(&world.a, version(2), permitted.clone())
+            .unwrap();
+        retired.retire();
+        assert_eq!(
+            send(&current, &retired, &permitted),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        assert!(
+            retired
+                .record(&world.a, version(4), permitted.clone())
+                .is_err()
+        );
+        // A re-registration that failed leaves nothing to send on.
+        let mut failed = Registrations::new(generation);
+        failed
+            .record(&world.a, version(2), permitted.clone())
+            .unwrap();
+        failed.invalidate(&world.a);
+        assert_eq!(
+            send(&current, &failed, &permitted),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        assert!(
+            !methods(&asked).iter().any(|m| m == "turn/start"),
+            "no refused send wrote a turn"
+        );
+
+        // The positive control: current A.
+        let turn = send(&current, &registrations, &permitted).unwrap();
+        let written = asked.lock().unwrap();
+        let (method, params) = written.last().unwrap();
+        assert_eq!(method, "turn/start");
+        assert_eq!(params["session_id"], json!(world.a));
+        assert_eq!(params["turn_id"], json!(turn));
+        assert_eq!(
+            params["input"],
+            json!([{"kind": "text", "text": "Why is nginx down?"}])
+        );
+        assert_eq!(&turn[14..15], "7", "a UUID v7");
+    }
+
+    /// Slice 5 review 3, finding 2, and the rest of the checkpoint: a changed or missing launch
+    /// profile, settings moved past the snapshot, a pending key update, another identity or
+    /// recipient, and text that would run a command. Nothing is written for any of them.
+    #[test]
+    fn the_send_path_rechecks_profile_settings_and_binding() {
+        let world = World::new();
+        let (connection, asked) = runtime(Box::new(faithful));
+        let generation = connection.generation();
+        let permitted = all_tools();
+        let mut registrations = Registrations::new(generation);
+        registrations
+            .record(
+                &world.a,
+                Registration {
+                    generation,
+                    version: 1,
+                },
+                permitted.clone(),
+            )
+            .unwrap();
+        let ticket = registrations.ticket(&world.a).unwrap();
+        let send = |gate: &Gate, text: &str| start_turn(&connection, gate, &ticket, text, TIMEOUT);
+        let gate = world.gate(&permitted, &registrations);
+        assert!(matches!(
+            send(&gate, "/model gpt"),
+            Err(SendError::Command(_))
+        ));
+
+        let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
+        let elsewhere = Gate {
+            identity: &other,
+            ..world.gate(&permitted, &registrations)
+        };
+        assert_eq!(
+            send(&elsewhere, "hello"),
+            Err(SendError::Blocked(Blocked::Conversation(
+                Refused::PreviousIdentity
+            )))
+        );
+
+        // The launch profile replaced, then removed.
+        let profile = world.layout.profile_path();
+        let original = std::fs::read(&profile).unwrap();
+        std::fs::write(&profile, "{}").unwrap();
+        assert_eq!(
+            send(&gate, "hello"),
+            Err(SendError::Blocked(Blocked::ProfileChanged))
+        );
+        std::fs::remove_file(&profile).unwrap();
+        assert_eq!(
+            send(&gate, "hello"),
+            Err(SendError::Blocked(Blocked::ProfileChanged))
+        );
+        std::fs::write(&profile, &original).unwrap();
+
+        // An unfinished key update, then settings moved past the snapshot.
+        let failing = FakeKeys {
+            fail_writes: true,
+            ..FakeKeys::default()
+        };
+        assert!(save_key_now(&world.settings, &failing, "fake-key-two", Account::Same).is_err());
+        assert_eq!(
+            send(&gate, "hello"),
+            Err(SendError::Blocked(Blocked::KeyPending))
+        );
+        save_key_now(&world.settings, &world.keys, "fake-key-two", Account::Same).unwrap();
+        assert_eq!(
+            send(&gate, "hello"),
+            Err(SendError::Blocked(Blocked::Stale))
+        );
+        assert!(
+            !methods(&asked).iter().any(|m| m == "turn/start"),
+            "no refused send wrote a turn"
         );
     }
 }
