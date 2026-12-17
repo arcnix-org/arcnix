@@ -239,6 +239,22 @@ impl ConfigStore {
         self.replace(&bytes, &mut revision)
     }
 
+    /// Takes the file on disk as this handle's revision if it holds exactly `expected`: a change
+    /// another handle saved, which the caller has applied to its own copy. When the file holds
+    /// anything else, this handle stays behind, and its next save is refused as before.
+    pub fn adopt(&self, expected: &AppConfig) -> Result<bool> {
+        let mut revision = self.revision.lock().unwrap();
+        let _lock = self.write_lock()?;
+        let Some(bytes) = self.read_document()? else {
+            return Ok(false);
+        };
+        if decoded(&bytes).ok().as_ref() != Some(expected) {
+            return Ok(false);
+        }
+        *revision = Revision::of(Some(&bytes));
+        Ok(true)
+    }
+
     // A reviewed restore may replace malformed bytes that ordinary load rejects.
     // Check the exact reviewed preimage and publish its backup under the writer lock.
     pub(crate) fn restore<T>(
@@ -865,6 +881,31 @@ mod tests {
         fs::remove_file(a.path()).unwrap();
         assert!(a.save(&current).is_err());
         assert!(!a.path().exists());
+    }
+
+    #[test]
+    fn a_handle_adopts_only_the_change_it_was_told_about() {
+        let dir = TestDir::new();
+        let app = dir.store();
+        let mut mine = app.load().unwrap();
+        app.save(&mine).unwrap();
+        // Another handle changes one section; the app applies the same change to its copy.
+        let other = dir.store();
+        let mut theirs = other.load().unwrap();
+        theirs.settings.ai.revision = 4;
+        other.save(&theirs).unwrap();
+        let mut told = mine.clone();
+        told.settings.ai.revision = 3;
+        assert!(!app.adopt(&told).unwrap(), "not what is on disk");
+        assert!(app.save(&mine).is_err(), "still behind");
+        told.settings.ai.revision = 4;
+        assert!(app.adopt(&told).unwrap());
+        mine = told;
+        mine.settings.debug_mode = !mine.settings.debug_mode;
+        app.save(&mine).unwrap();
+        assert_eq!(dir.store().load().unwrap(), mine);
+        fs::remove_file(app.path()).unwrap();
+        assert!(!app.adopt(&mine).unwrap());
     }
 
     #[test]

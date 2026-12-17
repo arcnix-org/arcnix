@@ -229,11 +229,35 @@ pub struct AiSettings {
     /// Empty for the preset's endpoint.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub endpoint: String,
+    /// The copilot's settings revision: incremented by every change to provider, model, endpoint
+    /// or key, from any window (design: Configuration freshness).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub revision: u64,
+    /// Incremented by every key write.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub key_generation: u64,
+    /// Set while a key is being written. Left set, a key update did not finish, and the key must
+    /// be entered again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub key_update_pending: bool,
+    /// Incremented when a new key belongs to another account, which makes a new recipient.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub account: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl AiSettings {
     pub fn is_off(&self) -> bool {
         self.provider.is_empty()
+    }
+
+    /// Nothing to save: off, and no copilot counters. Turning the assistant off keeps the
+    /// counters, so a later choice never starts them from zero again.
+    pub fn is_unset(&self) -> bool {
+        *self == Self::default()
     }
 
     pub fn preset(&self) -> Option<&'static Preset> {

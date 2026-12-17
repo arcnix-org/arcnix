@@ -166,7 +166,7 @@ impl Ui {
             let request = bar.request.trim();
             (bar.busy.is_none() && !request.is_empty()).then(|| {
                 (
-                    s.config.settings.ai.clone(),
+                    assistant_ui::Shown::of(&self.store, s),
                     CommandRequest {
                         request: request.to_owned(),
                         system: system(s).to_owned(),
@@ -217,7 +217,7 @@ impl Ui {
         }
         let (settings, system, language) = self.state.with(|s| {
             (
-                s.config.settings.ai.clone(),
+                assistant_ui::Shown::of(&self.store, s),
                 system(s),
                 assistant_ui::reply_language(s),
             )

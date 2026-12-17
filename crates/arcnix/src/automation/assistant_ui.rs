@@ -1,9 +1,18 @@
 //! The AI assistant's settings and the requests it sends. Providers and
 //! prompts are in `arcnix_core::automation::ai`. The API key is kept in the system
 //! keychain, one item per provider, and read only on the request's thread.
+//!
+//! Every change to provider, model, endpoint or key goes through the copilot's
+//! settings module, which keeps the counters a running copilot checks and refuses
+//! a change made against settings another window has changed since.
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arcnix_core::automation::ai::{self, AiSettings, PRESETS};
+use arcnix_core::automation::copilot::settings::{
+    self as copilot_settings, Account, Expected, KeyStore, StaleEdit,
+};
+use arcnix_core::config::store::ConfigStore;
 #[cfg(windows)]
 use keyring_core as keyring;
 use zeroize::Zeroizing;
@@ -82,6 +91,100 @@ fn delete_key(provider: &str) -> anyhow::Result<()> {
     }
 }
 
+/// The system keychain, for the copilot's settings module.
+struct Keychain;
+
+impl KeyStore for Keychain {
+    fn read(&self, provider: &str) -> anyhow::Result<Zeroizing<String>> {
+        read_key(provider)
+    }
+    fn write(&self, provider: &str, key: &str) -> anyhow::Result<()> {
+        write_key(provider, key)
+    }
+    fn delete(&self, provider: &str) -> anyhow::Result<()> {
+        delete_key(provider)
+    }
+}
+
+/// How a change to the AI settings ended, with `settings.ai` as it is on disk afterwards.
+struct Saved {
+    ai: Option<AiSettings>,
+    result: std::result::Result<(), Refusal>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// Another window changed the settings first. Nothing was written.
+    Stale,
+    Failed(String),
+}
+
+/// Runs `save` against the configuration at `path`, on the request's thread, and reads back
+/// what the file holds afterwards, which a failed key update may also have changed.
+fn saved(path: &Path, save: impl FnOnce(&Path) -> anyhow::Result<AppConfig>) -> Saved {
+    match save(path) {
+        Ok(config) => Saved {
+            ai: Some(config.settings.ai),
+            result: Ok(()),
+        },
+        Err(error) => Saved {
+            ai: copilot_settings::current(path).ok(),
+            result: Err(if error.is::<StaleEdit>() {
+                Refusal::Stale
+            } else {
+                Refusal::Failed(format!("{error:#}"))
+            }),
+        },
+    }
+}
+
+/// A provider change: the preset's model and endpoint, and the same counters.
+fn choose_provider(path: &Path, expected: &Expected, provider: &str) -> anyhow::Result<AppConfig> {
+    copilot_settings::save_settings(path, expected, |ai| {
+        copilot_settings::switch_provider(ai, provider)
+    })
+}
+
+/// Saves model and endpoint, with the key if one was typed. Route and key are one key update,
+/// so no request or launch ever pairs the new route with the old key.
+fn save_route_and_key(
+    path: &Path,
+    expected: &Expected,
+    keys: &dyn KeyStore,
+    route: &AiSettings,
+    key: &str,
+) -> anyhow::Result<AppConfig> {
+    let change = |ai: &mut AiSettings| {
+        ai.model.clone_from(&route.model);
+        ai.endpoint.clone_from(&route.endpoint);
+    };
+    if key.is_empty() {
+        return copilot_settings::save_settings(path, expected, change);
+    }
+    // Until Settings asks whether a new key belongs to the same account, it is taken as another
+    // account, so the copilot never sends one account's conversations to another.
+    copilot_settings::save_settings_and_key(path, keys, expected, change, key, Account::Other)
+}
+
+fn remove_key(path: &Path, expected: &Expected, keys: &dyn KeyStore) -> anyhow::Result<AppConfig> {
+    copilot_settings::save_key(path, keys, expected, "", Account::Same)
+}
+
+impl State {
+    /// Takes on AI settings the copilot's settings module saved through its own handle on the
+    /// file. If anything else on disk changed too, `store` stays behind and refuses this window's
+    /// next save, as for any other change made outside it.
+    fn adopt_ai_settings(&mut self, store: &ConfigStore, ai: AiSettings) {
+        if self.config.settings.ai == ai {
+            return;
+        }
+        let mut config = self.config.clone();
+        config.settings.ai = ai;
+        let _ = store.adopt(&config);
+        self.config = config;
+    }
+}
+
 /// Whether the provider is a local server that needs no key, so a keychain
 /// that can't be read doesn't matter. Other providers that may go without a
 /// key (Custom) usually have one, and need to hear the keychain failed.
@@ -94,24 +197,53 @@ fn key_optional(settings: &AiSettings) -> bool {
     settings.preset().is_some_and(|preset| preset.key_optional)
 }
 
-/// Run `work` with a connection made from `settings` and the saved key.
+/// The AI settings a request is made with: what its window shows. When the request reads its
+/// key, they are checked against the file, so the key always belongs to them.
+#[derive(Clone)]
+pub(crate) struct Shown {
+    path: PathBuf,
+    settings: AiSettings,
+}
+
+impl Shown {
+    pub(crate) fn of(store: &ConfigStore, s: &State) -> Self {
+        Self {
+            path: store.path().to_owned(),
+            settings: s.config.settings.ai.clone(),
+        }
+    }
+}
+
+/// Run `work` with a connection made from the shown settings and their key.
 pub(crate) fn with_connection<T>(
-    settings: &AiSettings,
+    shown: &Shown,
     work: impl FnOnce(&ai::Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    with_key(settings, |key| work(&settings.connection(key)?))
+    with_key(shown, |settings, key| work(&settings.connection(key)?))
 }
 
 fn with_key<T>(
-    settings: &AiSettings,
-    work: impl FnOnce(&str) -> anyhow::Result<T>,
+    shown: &Shown,
+    work: impl FnOnce(&AiSettings, &str) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    with_key_from(shown, &Keychain, work)
+}
+
+/// Reads the shown settings and their key as one pair, under `credential-update.lock`, and runs
+/// `work` with them after the lock is released. Settings another window changed since, and an
+/// unfinished key update, are refused before `work` runs.
+fn with_key_from<T>(
+    shown: &Shown,
+    keys: &dyn KeyStore,
+    work: impl FnOnce(&AiSettings, &str) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let (settings, key) =
+        copilot_settings::read_for_request(&shown.path, keys, &Expected::of(&shown.settings))?;
     // A provider that works without a key still works when the keychain
     // can't be read; Settings shows the keychain error unless it's local.
-    let optional = key_optional(settings);
+    let optional = key_optional(&settings);
     let mut keychain = None;
-    let key = match read_key(&settings.provider) {
-        _ if settings.is_off() => Zeroizing::default(),
+    let key = match key {
         Ok(key) => key,
         Err(error) if optional => {
             keychain = Some(error);
@@ -119,7 +251,7 @@ fn with_key<T>(
         }
         Err(error) => return Err(error),
     };
-    work(&key).map_err(|error| {
+    work(&settings, &key).map_err(|error| {
         // Without the key the provider refused: the keychain is the problem.
         let refused = error
             .downcast_ref::<ai::Refused>()
@@ -129,6 +261,11 @@ fn with_key<T>(
             _ => error,
         }
     })
+}
+
+/// A request refused because another window changed the AI settings since its window read them.
+pub(crate) fn refused_as_stale(error: &anyhow::Error) -> bool {
+    error.is::<StaleEdit>()
 }
 
 /// The language replies are written in.
@@ -153,12 +290,113 @@ impl Ui {
     ) {
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(work().map_err(|e| format!("{e:#}")));
+            let result = work().map_err(|e| (refused_as_stale(&e), format!("{e:#}")));
+            let _ = tx.send_blocking(result);
         });
         let ui = self.clone();
         let _ = self.scope.spawn(async move {
             if let Ok(result) = rx.recv().await {
+                let result = result.map_err(|(stale, error)| {
+                    if stale {
+                        ui.reload_ai_settings();
+                    }
+                    error
+                });
                 ui.state.revise(|s| done(s, result));
+            }
+        });
+    }
+
+    /// After a request was refused because another window changed the AI settings: show them as
+    /// they are now, so the next request is made with them knowingly. Drafts in Settings were
+    /// made for the old ones.
+    pub(crate) fn reload_ai_settings(&self) {
+        let Ok(ai) = copilot_settings::current(self.store.path()) else {
+            return;
+        };
+        if self.state.with(|s| s.config.settings.ai == ai) {
+            return;
+        }
+        self.state.revise(|s| {
+            s.adopt_ai_settings(&self.store, ai);
+            let form = form_mut(s);
+            form.model = None;
+            form.endpoint = None;
+            form.key = Zeroizing::default();
+            form.key_saved = None;
+            form.models.clear();
+        });
+        self.check_ai_key();
+    }
+
+    /// Saves a change to the AI settings through the copilot's settings module, on its own
+    /// thread: the module holds `credential-update.lock` and may wait for a key update in another
+    /// window. `save` gets the provider and revision this window shows. When the settings changed
+    /// since, nothing is written, and the form shows them as they are now. Whatever happened,
+    /// this window takes on what the module wrote, so its own later saves keep the counters.
+    fn save_ai(
+        &self,
+        status: &'static str,
+        save: impl FnOnce(&Path, &Expected, &dyn KeyStore) -> anyhow::Result<AppConfig> + Send + 'static,
+        done: impl FnOnce(&Ui) + 'static,
+    ) {
+        if !self.writable.get() {
+            self.state.revise(|s| {
+                form_mut(s).error =
+                    "Settings are read-only. Restore a configuration backup to save changes."
+                        .into();
+            });
+            return;
+        }
+        let path = self.store.path().to_owned();
+        let expected = self.state.with(|s| Expected::of(&s.config.settings.ai));
+        let serial = next_serial();
+        self.state.revise(|s| {
+            let form = form_mut(s);
+            form.busy = Some(serial);
+            form.status = status.into();
+            form.error.clear();
+        });
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(saved(&path, |path| save(path, &expected, &Keychain)));
+        });
+        let ui = self.clone();
+        let _ = self.scope.spawn(async move {
+            let Ok(saved) = rx.recv().await else {
+                return;
+            };
+            if let Some(ai) = saved.ai {
+                ui.state.revise(|s| s.adopt_ai_settings(&ui.store, ai));
+            }
+            if ui.state.with(|s| form(s).busy != Some(serial)) {
+                return;
+            }
+            match saved.result {
+                Ok(()) => {
+                    ui.state.revise(|s| {
+                        let form = form_mut(s);
+                        form.busy = None;
+                        form.status.clear();
+                    });
+                    done(&ui);
+                }
+                Err(Refusal::Stale) => {
+                    // The drafts were made for settings that are gone.
+                    ui.state.revise(|s| {
+                        *form_mut(s) = Form {
+                            error: StaleEdit.to_string(),
+                            ..Form::default()
+                        }
+                    });
+                    ui.check_ai_key();
+                }
+                Err(Refusal::Failed(error)) => ui.state.revise(|s| {
+                    let form = form_mut(s);
+                    form.busy = None;
+                    form.status.clear();
+                    form.error = error;
+                }),
             }
         });
     }
@@ -167,14 +405,14 @@ impl Ui {
         if provider == self.state.with(|s| s.config.settings.ai.provider.clone()) {
             return;
         }
-        self.update_preferences(|settings| {
-            settings.ai = AiSettings {
-                provider,
-                ..Default::default()
-            }
-        });
-        self.state.revise(|s| *form_mut(s) = Form::default());
-        self.check_ai_key();
+        self.save_ai(
+            "Saving…",
+            move |path, expected, _| choose_provider(path, expected, &provider),
+            |ui| {
+                ui.state.revise(|s| *form_mut(s) = Form::default());
+                ui.check_ai_key();
+            },
+        );
     }
 
     /// Learn whether a key is saved for the chosen provider.
@@ -225,83 +463,45 @@ impl Ui {
             self.state.revise(|s| form_mut(s).error = error.to_string());
             return;
         }
-        let provider = settings.provider.clone();
-        self.update_preferences(move |all| all.ai = settings);
-        if !self.state.with(|s| s.settings.error.is_empty()) {
-            return;
-        }
-        self.state.revise(|s| {
-            let form = form_mut(s);
-            form.model = None;
-            form.endpoint = None;
-            form.error.clear();
-            form.status = "Saved".into();
-        });
         let key = Zeroizing::new(key.trim().to_owned());
-        if key.is_empty() {
-            self.state
-                .revise(|s| form_mut(s).key = Zeroizing::default());
-            return;
-        }
-        let serial = next_serial();
-        self.state.revise(|s| {
-            let form = form_mut(s);
-            form.busy = Some(serial);
-            form.key = Zeroizing::default();
-        });
-        self.assistant_request(
-            move || write_key(&provider, &key),
-            move |s, result| {
-                let form = form_mut(s);
-                if form.busy != Some(serial) {
-                    return;
-                }
-                form.busy = None;
-                match result {
-                    Ok(()) => {
+        let keyed = !key.is_empty();
+        self.state
+            .revise(|s| form_mut(s).key = Zeroizing::default());
+        self.save_ai(
+            "Saving…",
+            move |path, expected, keys| save_route_and_key(path, expected, keys, &settings, &key),
+            move |ui| {
+                ui.state.revise(|s| {
+                    let form = form_mut(s);
+                    form.model = None;
+                    form.endpoint = None;
+                    if keyed {
                         form.key_saved = Some(true);
                         // A key check that started earlier would overwrite this.
-                        form.key_check = serial;
+                        form.key_check = next_serial();
                         form.status = "Saved. The API key is in the system keychain.".into();
+                    } else {
+                        form.status = "Saved".into();
                     }
-                    Err(error) => form.error = error,
-                }
+                });
             },
         );
     }
 
     fn remove_ai_key(&self) {
-        let provider = self.state.with(|s| s.config.settings.ai.provider.clone());
-        let serial = next_serial();
-        self.state.revise(|s| {
-            let form = form_mut(s);
-            form.busy = Some(serial);
-            form.status.clear();
-            form.error.clear();
-        });
-        self.assistant_request(
-            move || delete_key(&provider),
-            move |s, result| {
+        self.save_ai("", remove_key, |ui| {
+            ui.state.revise(|s| {
                 let form = form_mut(s);
-                if form.busy != Some(serial) {
-                    return;
-                }
-                form.busy = None;
-                match result {
-                    Ok(()) => {
-                        form.key_saved = Some(false);
-                        // A key check that started earlier would overwrite this.
-                        form.key_check = serial;
-                        form.status = "The API key was removed.".into();
-                    }
-                    Err(error) => form.error = error,
-                }
-            },
-        );
+                form.key_saved = Some(false);
+                // A key check that started earlier would overwrite this.
+                form.key_check = next_serial();
+                form.status = "The API key was removed.".into();
+            });
+        });
     }
 
     fn test_ai_connection(&self) {
-        let settings = self.state.with(|s| s.config.settings.ai.clone());
+        let shown = self.state.with(|s| Shown::of(&self.store, s));
         let serial = next_serial();
         self.state.revise(|s| {
             let form = form_mut(s);
@@ -311,7 +511,7 @@ impl Ui {
         });
         self.assistant_request(
             move || {
-                with_connection(&settings, |connection| {
+                with_connection(&shown, |connection| {
                     // A small budget checks the key, endpoint and model. A
                     // model that spends it all thinking still answered.
                     match ai::complete(
@@ -347,7 +547,7 @@ impl Ui {
     }
 
     fn list_ai_models(&self) {
-        let settings = self.state.with(|s| s.config.settings.ai.clone());
+        let shown = self.state.with(|s| Shown::of(&self.store, s));
         let serial = next_serial();
         self.state.revise(|s| {
             let form = form_mut(s);
@@ -357,7 +557,7 @@ impl Ui {
         });
         self.assistant_request(
             move || {
-                with_key(&settings, |key| {
+                with_key(&shown, |settings, key| {
                     ai::list_models(&settings.model_list_connection(key)?)
                 })
             },
@@ -401,7 +601,7 @@ fn provider_select(ui: &Ui) -> impl Widget + use<> {
         ("Provider", settings::ControlStyle::Dropdown),
         options,
         |s| s.config.settings.ai.provider.clone(),
-        |_| true,
+        |s| form(s).busy.is_none(),
         Ui::choose_ai_provider,
     )
 }
@@ -580,10 +780,360 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
                             .class("subtle")
                             .content(i18n::bind("Save your changes to test them."))
                     }),
+                    when(
+                        state.map(|s| s.config.settings.ai.key_update_pending),
+                        || {
+                            text().class("software-error").content(i18n::bind(
+                                "The last API key change didn't finish. Enter the key again and save.",
+                            ))
+                        },
+                    ),
                 ))
             }),
             settings::feedback(&ui, |s| form(s).status.clone(), "subtle assistant-status"),
             settings::feedback(&ui, |s| form(s).error.clone(), "software-error"),
         )),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Fake keys in memory, never the system keychain, with every change recorded.
+    #[derive(Default)]
+    struct FakeKeys {
+        keys: Mutex<BTreeMap<String, String>>,
+        changes: Mutex<Vec<String>>,
+        fail_writes: bool,
+        fail_reads: bool,
+    }
+
+    impl KeyStore for FakeKeys {
+        fn read(&self, provider: &str) -> anyhow::Result<Zeroizing<String>> {
+            anyhow::ensure!(!self.fail_reads, "The keychain is locked");
+            let keys = self.keys.lock().unwrap();
+            Ok(Zeroizing::new(
+                keys.get(provider).cloned().unwrap_or_default(),
+            ))
+        }
+        fn write(&self, provider: &str, key: &str) -> anyhow::Result<()> {
+            self.changes
+                .lock()
+                .unwrap()
+                .push(format!("write {provider}"));
+            anyhow::ensure!(!self.fail_writes, "The keychain refused the key");
+            self.keys
+                .lock()
+                .unwrap()
+                .insert(provider.into(), key.into());
+            Ok(())
+        }
+        fn delete(&self, provider: &str) -> anyhow::Result<()> {
+            self.changes
+                .lock()
+                .unwrap()
+                .push(format!("delete {provider}"));
+            self.keys.lock().unwrap().remove(provider);
+            Ok(())
+        }
+    }
+
+    impl FakeKeys {
+        fn changes(&self) -> Vec<String> {
+            std::mem::take(&mut *self.changes.lock().unwrap())
+        }
+    }
+
+    /// One Arcnix window: its own handle on the file and its configuration in memory.
+    struct Window {
+        store: ConfigStore,
+        state: State,
+    }
+
+    impl Window {
+        fn open(path: &Path) -> Self {
+            let store = ConfigStore::at(path.to_owned());
+            let state = State::new(store.load().unwrap(), String::new(), String::new());
+            Self { store, state }
+        }
+        fn ai(&self) -> &AiSettings {
+            &self.state.config.settings.ai
+        }
+        /// What Settings → AI assistant does: save through the module, then take on the result.
+        fn save(
+            &mut self,
+            save: impl FnOnce(&Path, &Expected) -> anyhow::Result<AppConfig>,
+        ) -> std::result::Result<(), Refusal> {
+            let expected = Expected::of(self.ai());
+            let saved = saved(self.store.path(), |path| save(path, &expected));
+            if let Some(ai) = saved.ai {
+                self.state.adopt_ai_settings(&self.store, ai);
+            }
+            saved.result
+        }
+        fn choose(&mut self, provider: &str) {
+            self.save(|path, expected| choose_provider(path, expected, provider))
+                .unwrap();
+        }
+        fn save_key(&mut self, keys: &FakeKeys, key: &str) -> std::result::Result<(), Refusal> {
+            let route = self.ai().clone();
+            self.save(|path, expected| save_route_and_key(path, expected, keys, &route, key))
+        }
+        /// Any other preference, saved the ordinary way with the whole configuration.
+        fn toggle_debug_mode(&mut self) -> anyhow::Result<()> {
+            let mut config = self.state.config.clone();
+            config.settings.debug_mode = !config.settings.debug_mode;
+            self.store.save(&config)?;
+            self.state.config = config;
+            Ok(())
+        }
+    }
+
+    fn on_disk(path: &Path) -> AiSettings {
+        copilot_settings::current(path).unwrap()
+    }
+
+    /// A request from `window`: the endpoint and key its network callback would get, if it runs.
+    fn request(window: &Window, keys: &FakeKeys) -> anyhow::Result<(String, String)> {
+        let shown = Shown::of(&window.store, &window.state);
+        with_key_from(&shown, keys, |settings, key| {
+            Ok((settings.endpoint.clone(), key.to_owned()))
+        })
+    }
+
+    fn route(window: &Window, endpoint: &str) -> AiSettings {
+        AiSettings {
+            endpoint: endpoint.into(),
+            ..window.ai().clone()
+        }
+    }
+
+    fn save_route(
+        window: &mut Window,
+        keys: &FakeKeys,
+        endpoint: &str,
+        key: &str,
+    ) -> std::result::Result<(), Refusal> {
+        let route = route(window, endpoint);
+        window.save(|path, expected| save_route_and_key(path, expected, keys, &route, key))
+    }
+
+    const A: &str = "https://a.example.net/v1";
+    const B: &str = "https://b.example.net/v1";
+
+    /// Slice 4 follow-up review, finding 1: Save with a new endpoint and a new key is one key
+    /// update, so the file never holds the new endpoint beside the old key without the flag.
+    #[test]
+    fn save_with_a_key_is_one_key_update() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let keys = FakeKeys::default();
+        let mut a = Window::open(&path);
+        a.choose("custom");
+        save_route(&mut a, &keys, A, "fake-key-a").unwrap();
+        let before = on_disk(&path);
+        save_route(&mut a, &keys, B, "fake-key-b").unwrap();
+        let after = on_disk(&path);
+        assert_eq!(
+            (
+                after.endpoint.as_str(),
+                after.revision,
+                after.key_generation,
+                after.key_update_pending
+            ),
+            (B, before.revision + 1, before.key_generation + 1, false),
+            "one update, not a route save and then a key update"
+        );
+        // A route-only save is still a settings save.
+        save_route(&mut a, &keys, A, "").unwrap();
+        let only_route = on_disk(&path);
+        assert_eq!(
+            (only_route.revision, only_route.key_generation),
+            (after.revision + 1, after.key_generation)
+        );
+        assert_eq!(request(&a, &keys).unwrap(), (A.into(), "fake-key-b".into()));
+    }
+
+    /// Slice 4 follow-up review, finding 2: Test connection, List models, Ask, Explain and
+    /// Investigate read the pair their window shows. A stale or pending request never reaches
+    /// its network callback, and is not sent to the newer settings either.
+    #[test]
+    fn stale_and_pending_requests_never_reach_the_network() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let keys = FakeKeys::default();
+        let mut a = Window::open(&path);
+        a.choose("custom");
+        save_route(&mut a, &keys, A, "fake-key-a").unwrap();
+        assert_eq!(request(&a, &keys).unwrap(), (A.into(), "fake-key-a".into()));
+
+        let mut b = Window::open(&path);
+        save_route(&mut b, &keys, B, "fake-key-b").unwrap();
+        let error = request(&a, &keys).unwrap_err();
+        assert!(refused_as_stale(&error), "{error:#}");
+        assert_eq!(request(&b, &keys).unwrap(), (B.into(), "fake-key-b".into()));
+
+        // B's next replacement fails half-way: no window gets a pair until the key is entered.
+        let failing = FakeKeys {
+            fail_writes: true,
+            ..FakeKeys::default()
+        };
+        assert!(matches!(
+            save_route(&mut b, &failing, A, "fake-key-c"),
+            Err(Refusal::Failed(_))
+        ));
+        assert!(b.ai().key_update_pending, "the window shows the flag");
+        let error = request(&b, &keys).unwrap_err();
+        assert!(
+            error.is::<copilot_settings::KeyUpdatePending>(),
+            "{error:#}"
+        );
+        a.state.adopt_ai_settings(&a.store, on_disk(&path));
+        let error = request(&a, &keys).unwrap_err();
+        assert!(
+            error.is::<copilot_settings::KeyUpdatePending>(),
+            "{error:#}"
+        );
+        save_route(&mut b, &keys, A, "fake-key-c").unwrap();
+        assert_eq!(request(&b, &keys).unwrap(), (A.into(), "fake-key-c".into()));
+    }
+
+    /// A key the keychain cannot give is no obstacle for a provider whose key is optional, and
+    /// models are listed before a model is chosen.
+    #[test]
+    fn optional_keys_and_model_lists_still_work() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let mut a = Window::open(&path);
+        a.choose("ollama");
+        let locked = FakeKeys {
+            fail_reads: true,
+            ..FakeKeys::default()
+        };
+        let shown = Shown::of(&a.store, &a.state);
+        with_key_from(&shown, &locked, |settings, key| {
+            assert!(key.is_empty());
+            settings.model_list_connection(key).map(drop)
+        })
+        .unwrap();
+
+        let keys = FakeKeys::default();
+        a.choose("openai");
+        a.save_key(&keys, "fake-key").unwrap();
+        let shown = Shown::of(&a.store, &a.state);
+        with_key_from(&shown, &keys, |settings, key| {
+            assert!(settings.model.is_empty());
+            settings.model_list_connection(key).map(drop)
+        })
+        .unwrap();
+        let error = with_key_from(&shown, &locked, |_, _| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("locked"), "{error:#}");
+    }
+
+    /// Slice 4 review, through the app's own writers: window A shows OpenAI while window B
+    /// switches to Anthropic and saves its key. A's key and removal are refused untouched, A then
+    /// shows Anthropic, and its other preferences still save with the counters intact.
+    #[test]
+    fn a_stale_window_cannot_write_or_remove_another_providers_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let keys = FakeKeys::default();
+        let mut a = Window::open(&path);
+        a.choose("openai");
+        let mut b = Window::open(&path);
+        b.choose("anthropic");
+        b.save_key(&keys, "fake-key-b").unwrap();
+        assert_eq!(keys.changes(), ["write anthropic"]);
+        let committed = on_disk(&path);
+        let bytes = std::fs::read(&path).unwrap();
+
+        assert_eq!(a.ai().provider, "openai");
+        let mut stale = Window::open(&path);
+        stale.state.config.settings.ai = a.ai().clone();
+        assert_eq!(stale.save_key(&keys, "fake-key-a"), Err(Refusal::Stale));
+        let mut stale_removal = Window::open(&path);
+        stale_removal.state.config.settings.ai = a.ai().clone();
+        assert_eq!(
+            stale_removal.save(|path, expected| remove_key(path, expected, &keys)),
+            Err(Refusal::Stale)
+        );
+        assert_eq!(a.save_key(&keys, "fake-key-a"), Err(Refusal::Stale));
+        assert!(keys.changes().is_empty(), "no keychain change");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing written");
+        assert_eq!(keys.read("anthropic").unwrap().as_str(), "fake-key-b");
+
+        // A was shown the settings as they are, and saves the rest of its preferences as before.
+        assert_eq!(*a.ai(), committed);
+        a.toggle_debug_mode().unwrap();
+        assert_eq!(on_disk(&path), committed, "the counters are kept");
+        a.save_key(&keys, "fake-key-a").unwrap();
+        assert_eq!(keys.changes(), ["write anthropic"]);
+        a.save(|path, expected| remove_key(path, expected, &keys))
+            .unwrap();
+        assert_eq!(keys.changes(), ["delete anthropic"]);
+    }
+
+    /// A same-provider endpoint change in another window makes this window's key edit stale.
+    #[test]
+    fn a_stale_window_cannot_key_another_endpoint() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let keys = FakeKeys::default();
+        let mut a = Window::open(&path);
+        a.choose("custom");
+        let mut b = Window::open(&path);
+        let mut route = b.ai().clone();
+        route.endpoint = "https://two.example.net/v1".into();
+        b.save(|path, expected| save_route_and_key(path, expected, &keys, &route, ""))
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut typed = a.ai().clone();
+        typed.endpoint = "https://one.example.net/v1".into();
+        let result = a.save(|path, expected| {
+            save_route_and_key(path, expected, &keys, &typed, "fake-key-for-one")
+        });
+        assert_eq!(result, Err(Refusal::Stale));
+        assert!(keys.changes().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(a.ai().endpoint, "https://two.example.net/v1");
+    }
+
+    /// Changing providers, and turning the assistant off and on, keeps the counters moving
+    /// forward; a window that missed the change is refused rather than writing old counters.
+    #[test]
+    fn provider_changes_keep_the_counters_and_an_old_window_cannot_reset_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let keys = FakeKeys::default();
+        let mut a = Window::open(&path);
+        a.choose("openai");
+        a.save_key(&keys, "fake-key-a").unwrap();
+        let keyed = on_disk(&path);
+        assert_eq!(
+            (keyed.revision, keyed.key_generation, keyed.account),
+            (2, 1, 1)
+        );
+        let mut old = Window::open(&path);
+        a.choose("anthropic");
+        a.choose("");
+        a.choose("deepseek");
+        let now = on_disk(&path);
+        assert_eq!(
+            (
+                now.provider.as_str(),
+                now.revision,
+                now.key_generation,
+                now.account
+            ),
+            ("deepseek", 5, 1, 1)
+        );
+        assert!(old.toggle_debug_mode().is_err(), "the store refuses it");
+        assert_eq!(on_disk(&path), now);
+        a.toggle_debug_mode().unwrap();
+        assert_eq!(on_disk(&path), now);
+    }
 }

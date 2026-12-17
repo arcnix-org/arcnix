@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
+use crate::automation::copilot;
 use crate::config::model::{AppConfig, new_id};
 use crate::config::store::{self, ConfigStore};
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -206,6 +207,8 @@ pub fn prepare_restore(source: &Loaded, current: &AppConfig, path: &Path) -> Res
     let mut candidate = (*source.config).clone();
     let imported_trust = candidate.trusted_hosts.len();
     candidate.trusted_hosts = current.trusted_hosts.clone();
+    candidate.settings.ai =
+        copilot::settings::restored(&candidate.settings.ai, &current.settings.ai);
     config_bytes(&candidate)?;
     let disk = CurrentFile::capture(path)?;
     ensure!(
@@ -267,6 +270,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD_NO_PAD;
 
     use super::*;
+    use crate::automation::ai::AiSettings;
     use crate::config::model::{AuthMethod, ServerGroup, ServerProfile, TrustedHost};
     struct Root(PathBuf);
     impl Root {
@@ -402,17 +406,44 @@ mod tests {
     #[test]
     fn restore_preserves_local_trust_and_original_bytes_and_refuses_stale_inputs() {
         let root = Root::new();
-        let imported = sample(&root);
+        let mut imported = sample(&root);
+        imported.settings.ai = AiSettings {
+            provider: "openai".into(),
+            model: "gpt-a".into(),
+            revision: 3,
+            key_generation: 1,
+            ..AiSettings::default()
+        };
         let backup = prepare_export(&imported, &root.0, "backup.json").unwrap();
         backup.write().unwrap();
         let source = read(&backup.destination).unwrap();
-        let current = AppConfig::default();
+        let mut current = AppConfig::default();
+        current.settings.ai = AiSettings {
+            provider: "anthropic".into(),
+            revision: 9,
+            key_generation: 4,
+            account: 2,
+            ..AiSettings::default()
+        };
         let store = ConfigStore::at(root.path("config.json"));
         store.save(&current).unwrap();
         let original = fs::read(store.path()).unwrap();
         let plan = prepare_restore(&source, &current, store.path()).unwrap();
         assert_eq!(plan.imported_trust, 1);
         assert!(plan.candidate.trusted_hosts.is_empty());
+        // The backup's route, with the counters of the settings it replaces: the copilot's
+        // freshness never goes back, and the keychain, which is not restored, keeps its generation.
+        assert_eq!(
+            plan.candidate.settings.ai,
+            AiSettings {
+                provider: "openai".into(),
+                model: "gpt-a".into(),
+                revision: 10,
+                key_generation: 4,
+                account: 2,
+                ..AiSettings::default()
+            }
+        );
         let mut changed = current.clone();
         changed.settings.show_hidden_files = !changed.settings.show_hidden_files;
         assert!(plan.apply(&changed, &store).is_err());
