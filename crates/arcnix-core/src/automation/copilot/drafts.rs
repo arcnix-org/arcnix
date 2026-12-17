@@ -108,6 +108,19 @@ impl fmt::Display for Unresolved {
     }
 }
 
+/// The text the runtime makes of a turn's or a steer's input items, as Octos's `prompt_text` does
+/// ([turn_helpers.rs](https://github.com/octos-org/octos/blob/2bf49c1df1b751bf3816768f5e5d46540c7b7241/crates/octos-server/src/api/oup/turn_helpers.rs#L823-L833)):
+/// each non-empty item trimmed, joined with newlines. `None` when no item has text, which the
+/// runtime refuses. Drops and transcripts hold this text, not what the person typed.
+pub fn processed<S: AsRef<str>>(items: &[S]) -> Option<String> {
+    let parts: Vec<&str> = items
+        .iter()
+        .map(|item| item.as_ref().trim())
+        .filter(|item| !item.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 #[derive(Clone, Debug)]
 pub struct Steer {
     pub id: SteerId,
@@ -115,7 +128,10 @@ pub struct Steer {
     /// The runtime connection the steer was written on.
     pub generation: u64,
     pub turn_id: String,
+    /// What the person typed, restored as typed.
     pub text: String,
+    /// The text the runtime holds for it: drops and transcript rows are matched against this.
+    matched: String,
     pub state: SteerState,
     pub unresolved: Option<Unresolved>,
     restored: bool,
@@ -127,6 +143,7 @@ pub struct Draft {
     pub destination: Destination,
     pub turn_id: String,
     pub text: String,
+    matched: String,
     pub origin: DraftOrigin,
     pub state: DraftState,
     pub steer: SteerId,
@@ -196,6 +213,7 @@ impl Ledger {
             generation,
             turn_id: turn_id.to_owned(),
             text: text.to_owned(),
+            matched: processed(&[text]).unwrap_or_default(),
             state: SteerState::Sending,
             unresolved: None,
             restored: false,
@@ -256,7 +274,7 @@ impl Ledger {
                 steer.generation == generation
                     && steer.destination.session_id == dropped.session_id
                     && steer.turn_id == dropped.turn_id
-                    && steer.text == *text
+                    && steer.matched == *text
                     && matches!(steer.state, SteerState::Sending | SteerState::Accepted)
             });
             let Some(index) = pending else {
@@ -322,7 +340,7 @@ impl Ledger {
             .filter(|steer| {
                 consumed.contains(&steer.id) && steer.destination.session_id == session_id
             })
-            .map(|steer| (steer.turn_id.clone(), steer.text.clone()))
+            .map(|steer| (steer.turn_id.clone(), steer.matched.clone()))
             .collect();
         for (turn_id, text) in groups {
             let saved = match &transcript {
@@ -336,7 +354,7 @@ impl Ledger {
                         && steer.state == SteerState::Consumed
                         && steer.destination.session_id == session_id
                         && steer.turn_id == turn_id
-                        && steer.text == text
+                        && steer.matched == text
                 })
                 .collect();
             match saved {
@@ -398,7 +416,12 @@ impl Ledger {
         else {
             return Err(Unresolved::PromptUnknown);
         };
-        let joined = [items.join("\n"), items.join("\n\n"), items.concat()];
+        let joined = [
+            items.join("\n"),
+            items.join("\n\n"),
+            items.concat(),
+            processed(items).unwrap_or_default(),
+        ];
         if items.iter().chain(&joined).any(|prompt| prompt == text) {
             return Err(Unresolved::EqualsPrompt);
         }
@@ -412,13 +435,13 @@ impl Ledger {
             steer.state == SteerState::Persisted
                 && steer.destination.session_id == session_id
                 && steer.turn_id == turn_id
-                && steer.text == text
+                && steer.matched == text
         });
         let drafts = self.drafts.iter().filter(|draft| {
             draft.state == DraftState::AlreadySaved
                 && draft.destination.session_id == session_id
                 && draft.turn_id == turn_id
-                && draft.text == text
+                && draft.matched == text
         });
         steers.count() + drafts.count()
     }
@@ -437,6 +460,7 @@ impl Ledger {
             destination: steer.destination.clone(),
             turn_id: steer.turn_id.clone(),
             text: steer.text.clone(),
+            matched: steer.matched.clone(),
             origin,
             state: if origin == DraftOrigin::Unresolved {
                 DraftState::Unresolved
@@ -753,6 +777,64 @@ mod tests {
             (offered[0].text.as_str(), offered[0].origin),
             ("hello", DraftOrigin::Dropped)
         );
+    }
+
+    /// Slice 1 review, finding 3: the runtime trims what it is sent. A steer typed with spaces or
+    /// a trailing newline is matched by the text the runtime holds, and comes back as typed.
+    #[test]
+    fn steers_are_matched_by_the_text_the_runtime_holds() {
+        assert_eq!(
+            processed(&["  a ", "", " \n", "b\n"]).as_deref(),
+            Some("a\nb")
+        );
+        assert_eq!(processed(&[" ", ""]), None);
+
+        let (mut ledger, at) = (Ledger::default(), destination("a"));
+        let typed = "  stop that \n";
+        let steer = ledger.record_steer(at.clone(), GEN, "T1", typed);
+        ledger.on_steer_answer(steer, true);
+        assert_eq!(
+            ledger.on_steer_dropped(GEN, current(), &drop_of(&at, "T1", &["stop that"])),
+            DropClass::Matched(1)
+        );
+        let offered: Vec<_> = ledger.offered("a").collect();
+        assert_eq!(offered[0].text, typed, "restored as typed");
+
+        // A used steer is found in the transcript by the same text, and not offered again.
+        let consumed = used(&mut ledger, &at, "T2", &["\tcheck the logs  "]);
+        ledger.settle(
+            &at.session_id,
+            &consumed,
+            Ok(&[row("check the logs", Some("T2"))]),
+        );
+        assert_eq!(states(&ledger, &consumed), [SteerState::Persisted]);
+        assert_eq!(ledger.offered("a").count(), 1);
+    }
+
+    /// Slice 1 review, finding 4: a transcript without a readable `messages` list leaves the used
+    /// steers unresolved; a valid empty one makes them drafts to resend.
+    #[test]
+    fn a_malformed_transcript_leaves_steers_unresolved() {
+        use crate::automation::copilot::protocol::user_rows;
+        let (mut ledger, at) = (Ledger::default(), destination("a"));
+        let consumed = used(&mut ledger, &at, "T1", &["one"]);
+        let malformed = user_rows(&serde_json::json!({"messages": {"oops": true}}));
+        ledger.settle(
+            &at.session_id,
+            &consumed,
+            malformed.as_deref().map_err(Clone::clone),
+        );
+        assert_eq!(states(&ledger, &consumed), [SteerState::Unresolved]);
+
+        let consumed = used(&mut ledger, &at, "T2", &["two"]);
+        let empty = user_rows(&serde_json::json!({"messages": []}));
+        ledger.settle(
+            &at.session_id,
+            &consumed,
+            empty.as_deref().map_err(Clone::clone),
+        );
+        assert_ne!(states(&ledger, &consumed), [SteerState::Unresolved]);
+        assert_ne!(states(&ledger, &consumed), [SteerState::Persisted]);
     }
 
     #[test]
