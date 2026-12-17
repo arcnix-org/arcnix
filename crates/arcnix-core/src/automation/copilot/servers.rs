@@ -2,9 +2,15 @@
 //!
 //! A profile keeps its id when its host, port or username is edited, so the copilot binds to a
 //! digest of the profile id, the normalized host, the port, the SSH username and the trusted
-//! host-key fingerprint. Conversations, cards and permissions belong to that identity: an edit or a
-//! replaced host key makes a new one, earlier conversations become read-only history, and the
-//! permissions return to their defaults.
+//! host-key fingerprint. Conversations, cards and permissions belong to that identity. An edit or
+//! a replaced host key makes another identity: the earlier conversations are read-only while the
+//! server has it, and the permissions are the defaults.
+//!
+//! The identity is the digest and nothing else (slice 5 review 2). Editing the profile back to the
+//! same id, address, account and host key is the earlier identity again: its conversations can be
+//! resumed, because tools would again act as the same account on the same verified host. Its saved
+//! permissions apply again too, unless permissions were saved for another identity in between: a
+//! profile keeps one set, for the identity it was last set for.
 //!
 //! The permission level decides which tools a session registers. Lowering it registers the smaller
 //! set; the executor answers open cards that no longer hold and refuses calls to excluded tools
@@ -249,6 +255,36 @@ mod tests {
             serde_json::Value::Null,
             "nothing is saved for a server never set"
         );
+    }
+
+    /// Slice 5 review 2: A → B → A. The edited-back profile is identity A again.
+    #[test]
+    fn an_identity_edited_back_is_that_identity_again() {
+        let (config, mut profile) = setup();
+        let a = identity(&config, &profile).unwrap();
+        let metadata = Permission {
+            level: Level::MetadataOnly,
+            send_names: false,
+        };
+        set_permission(&mut profile, &a, metadata);
+
+        profile.username = "root".into();
+        let b = identity(&config, &profile).unwrap();
+        assert_ne!(b, a);
+        assert_eq!(permission(&profile, &b), Permission::default());
+
+        profile.username = "deploy".into();
+        assert_eq!(identity(&config, &profile).as_ref(), Some(&a));
+        assert_eq!(permission(&profile, &a), metadata, "nothing was set for B");
+
+        // Settings saved for B replace A's: back at A, the defaults hold.
+        let off = Permission {
+            level: Level::Off,
+            send_names: false,
+        };
+        set_permission(&mut profile, &b, off);
+        assert_eq!(permission(&profile, &b), off);
+        assert_eq!(permission(&profile, &a), Permission::default());
     }
 
     #[test]

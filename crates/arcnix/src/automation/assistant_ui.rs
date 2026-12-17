@@ -32,7 +32,8 @@ pub(crate) fn next_serial() -> u64 {
 pub(crate) struct Form {
     model: Option<String>,
     endpoint: Option<String>,
-    key: Zeroizing<String>,
+    /// The typed key, with the same-account answer given for it.
+    draft: KeyDraft,
     /// Whether a key is saved for the provider, once known.
     key_saved: Option<bool>,
     key_check: u64,
@@ -40,14 +41,62 @@ pub(crate) struct Form {
     status: String,
     error: String,
     models: Vec<String>,
-    /// The answer to "Does this key belong to the same account?", asked while the copilot is shown
-    /// and a saved key is replaced. Unanswered counts as another account.
-    same_account: Option<bool>,
+    /// A provider chosen while the copilot is shown, waiting for the person to confirm that new
+    /// copilot conversations start.
+    provider: Option<String>,
 }
 
 impl Form {
     fn dirty(&self) -> bool {
-        self.model.is_some() || self.endpoint.is_some() || !self.key.is_empty()
+        self.model.is_some() || self.endpoint.is_some() || !self.draft.key().is_empty()
+    }
+}
+
+use key_draft::KeyDraft;
+
+/// The typed key and the answer to "Does this key belong to the same account?", given for exactly
+/// that draft (slice 5 review 2, finding 1). The fields are private to this module, so replacing,
+/// clearing, reloading or taking the key for a save always drops the answer: a later key, or a
+/// retry after a failed save, never inherits a Yes given for another draft.
+mod key_draft {
+    use zeroize::Zeroizing;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct KeyDraft {
+        key: Zeroizing<String>,
+        same_account: Option<bool>,
+    }
+
+    impl KeyDraft {
+        pub(crate) fn key(&self) -> &str {
+            &self.key
+        }
+
+        /// The answer given for the key typed now; unanswered counts as another account.
+        pub(crate) fn same_account(&self) -> Option<bool> {
+            self.same_account
+        }
+
+        /// The field's new text. Any change, also back to an earlier text, drops the answer.
+        pub(crate) fn edit(&mut self, key: String) {
+            if *self.key != key {
+                self.key = Zeroizing::new(key);
+                self.same_account = None;
+            }
+        }
+
+        /// The person's answer, for the key typed now. Without a typed key there is nothing to
+        /// answer for.
+        pub(crate) fn answer(&mut self, same: bool) {
+            if !self.key.trim().is_empty() {
+                self.same_account = Some(same);
+            }
+        }
+
+        /// Takes the key and its answer out of the form together, for a save.
+        pub(crate) fn take(&mut self) -> (Zeroizing<String>, Option<bool>) {
+            (std::mem::take(&mut self.key), self.same_account.take())
+        }
     }
 }
 
@@ -63,14 +112,27 @@ pub(crate) fn settings_title() -> &'static str {
 /// Whether Settings asks if the typed key belongs to the same account: only while the copilot is
 /// shown (`asked`) and a key is saved for this provider.
 fn asks_account(form: &Form, asked: bool) -> bool {
-    asked && form.key_saved == Some(true) && !form.key.trim().is_empty()
+    asks_for(form.key_saved, form.draft.key(), asked)
+}
+
+fn asks_for(key_saved: Option<bool>, key: &str, asked: bool) -> bool {
+    asked && key_saved == Some(true) && !key.trim().is_empty()
 }
 
 /// How a typed key relates to the saved one (design: Recipient binding). Only a confirmed answer
 /// makes it a rotation; unanswered, not asked, or the first key, it is another account, so the
 /// copilot never sends one account's conversations to another.
 fn key_account(form: &Form, asked: bool) -> Account {
-    if asks_account(form, asked) && form.same_account == Some(true) {
+    account_for(
+        form.key_saved,
+        form.draft.key(),
+        form.draft.same_account(),
+        asked,
+    )
+}
+
+fn account_for(key_saved: Option<bool>, key: &str, same: Option<bool>, asked: bool) -> Account {
+    if asks_for(key_saved, key, asked) && same == Some(true) {
         Account::Same
     } else {
         Account::Other
@@ -90,14 +152,90 @@ fn edited_settings(s: &State) -> AiSettings {
     settings
 }
 
+/// What choosing `provider` in Settings does.
+#[derive(Debug, PartialEq, Eq)]
+enum ProviderChoice {
+    /// It is the saved provider: nothing to do.
+    Unchanged,
+    /// Save it now: nothing the copilot binds to changes, or the copilot is not shown.
+    Save,
+    /// Ask first: the copilot would get another recipient, so its conversations start afresh
+    /// (slice 5 review 2, finding 2). Choosing a provider saves at once, outside the Save button's
+    /// notice.
+    Confirm,
+}
+
+fn provider_choice(s: &State, provider: &str, asked: bool) -> ProviderChoice {
+    let current = &s.config.settings.ai;
+    if provider == current.provider {
+        return ProviderChoice::Unchanged;
+    }
+    if !asked || provider.is_empty() {
+        // Off sends nothing anywhere, and the same provider later finds its conversations again.
+        return ProviderChoice::Save;
+    }
+    let mut switched = current.clone();
+    copilot_settings::switch_provider(&mut switched, provider);
+    let before = copilot_settings::recipient_of(current, form(s).key_saved == Some(true));
+    match before {
+        Some(before)
+            if copilot_settings::recipient_of(&switched, true).as_deref() != Some(&before) =>
+        {
+            ProviderChoice::Confirm
+        }
+        _ => ProviderChoice::Save,
+    }
+}
+
+/// A provider picked in the list: the provider to save now, if any. One that needs confirming
+/// waits in the form; picking the saved one again cancels it.
+fn pick_provider(s: &mut State, provider: String, asked: bool) -> Option<String> {
+    match provider_choice(s, &provider, asked) {
+        ProviderChoice::Unchanged => {
+            form_mut(s).provider = None;
+            None
+        }
+        ProviderChoice::Save => {
+            form_mut(s).provider = None;
+            Some(provider)
+        }
+        ProviderChoice::Confirm => {
+            form_mut(s).provider = Some(provider);
+            None
+        }
+    }
+}
+
+/// Whether the form changes the endpoint, which a running copilot contacts with the key before
+/// any message is sent (slice 5 review 2, finding 2).
+fn changes_endpoint(s: &State, asked: bool) -> bool {
+    asked
+        && form(s).endpoint.as_deref().is_some_and(|endpoint| {
+            let endpoint = endpoint.trim();
+            !endpoint.is_empty() && endpoint != s.config.settings.ai.endpoint
+        })
+}
+
+/// Drafts made for settings that are gone, after a reload: the typed route, the key and its
+/// answer, and what was known about the saved key.
+fn forget_key_drafts(form: &mut Form) {
+    form.model = None;
+    form.endpoint = None;
+    form.draft.take();
+    form.key_saved = None;
+    form.models.clear();
+    form.provider = None;
+}
+
 /// What Save sends: the edited settings, the typed key, and how that key relates to the saved one.
-fn pending_save(s: &State, asked: bool) -> (AiSettings, Zeroizing<String>, Account) {
-    let form = form(s);
-    (
-        edited_settings(s),
-        Zeroizing::new(form.key.trim().to_owned()),
-        key_account(form, asked),
-    )
+/// The key and its answer leave the form here, so whatever happens to the save, the next key is
+/// asked about again.
+fn take_save(s: &mut State, asked: bool) -> (AiSettings, Zeroizing<String>, Account) {
+    let settings = edited_settings(s);
+    let form = form_mut(s);
+    let (key, same) = form.draft.take();
+    let account = account_for(form.key_saved, &key, same, asked);
+    (settings, Zeroizing::new(key.trim().to_owned()), account)
 }
 
 /// Whether saving the form gives the copilot another recipient, so its conversations start afresh
@@ -105,7 +243,7 @@ fn pending_save(s: &State, asked: bool) -> (AiSettings, Zeroizing<String>, Accou
 fn changes_recipient(s: &State, asked: bool) -> bool {
     let form = form(s);
     let saved_key = form.key_saved == Some(true);
-    let typed = !form.key.trim().is_empty();
+    let typed = !form.draft.key().trim().is_empty();
     let mut edited = edited_settings(s);
     if typed {
         edited.account = copilot_settings::account_after(&edited, key_account(form, asked));
@@ -389,12 +527,7 @@ impl Ui {
         }
         self.state.revise(|s| {
             s.adopt_ai_settings(&self.store, ai);
-            let form = form_mut(s);
-            form.model = None;
-            form.endpoint = None;
-            form.key = Zeroizing::default();
-            form.key_saved = None;
-            form.models.clear();
+            forget_key_drafts(form_mut(s));
         });
         self.check_ai_key();
     }
@@ -472,9 +605,22 @@ impl Ui {
     }
 
     fn choose_ai_provider(&self, provider: String) {
-        if provider == self.state.with(|s| s.config.settings.ai.provider.clone()) {
-            return;
+        if let Some(provider) = self
+            .state
+            .revise(|s| pick_provider(s, provider, COPILOT_PREVIEW))
+        {
+            self.save_provider(provider);
         }
+    }
+
+    /// Switch provider, after the notice that new copilot conversations start.
+    fn confirm_ai_provider(&self) {
+        if let Some(provider) = self.state.revise(|s| form_mut(s).provider.take()) {
+            self.save_provider(provider);
+        }
+    }
+
+    fn save_provider(&self, provider: String) {
         self.save_ai(
             "Saving…",
             move |path, expected, _| choose_provider(path, expected, &provider),
@@ -514,14 +660,12 @@ impl Ui {
     }
 
     fn save_ai_settings(&self) {
-        let (settings, key, account) = self.state.with(|s| pending_save(s, COPILOT_PREVIEW));
-        if let Err(error) = settings.validate() {
+        if let Err(error) = self.state.with(|s| edited_settings(s).validate()) {
             self.state.revise(|s| form_mut(s).error = error.to_string());
             return;
         }
+        let (settings, key, account) = self.state.revise(|s| take_save(s, COPILOT_PREVIEW));
         let keyed = !key.is_empty();
-        self.state
-            .revise(|s| form_mut(s).key = Zeroizing::default());
         self.save_ai(
             "Saving…",
             move |path, expected, keys| {
@@ -532,7 +676,6 @@ impl Ui {
                     let form = form_mut(s);
                     form.model = None;
                     form.endpoint = None;
-                    form.same_account = None;
                     if keyed {
                         form.key_saved = Some(true);
                         // A key check that started earlier would overwrite this.
@@ -658,7 +801,12 @@ fn provider_select(ui: &Ui) -> impl Widget + use<> {
         false,
         ("Provider", settings::ControlStyle::Dropdown),
         options,
-        |s| s.config.settings.ai.provider.clone(),
+        |s| {
+            form(s)
+                .provider
+                .clone()
+                .unwrap_or_else(|| s.config.settings.ai.provider.clone())
+        },
         |s| form(s).busy.is_none(),
         Ui::choose_ai_provider,
     )
@@ -704,20 +852,25 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
     let writable = ui.writable;
     let (model, endpoint, key) = (ui.clone(), ui.clone(), ui.clone());
     let (save, test, list, remove) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
-    let question = ui.clone();
-    let busy = move |s: &State| form(s).busy.is_some();
+    let (question, confirm) = (ui.clone(), ui.clone());
+    let busy = move |s: &State| form(s).busy.is_some() || form(s).provider.is_some();
     settings::panel_with_action(
         &ui,
         navigation::SettingsSection::Assistant,
         settings_title(),
-        Some(
-            "Choose one AI provider for the whole application, shared by all servers. Command generation sends your request, operating system and shell names; Explain sends the text you select. Investigate also sends the displayed server results, including processes, services, disk usage and recent logs. Requests go to your selected provider only when you ask.",
-        ),
+        Some(if COPILOT_PREVIEW {
+            "Choose one AI provider for the whole application, shared by all servers and by the copilot. Ask, Explain and Investigate send their requests only when you ask: command generation sends your request, operating system and shell names; Explain sends the text you select; Investigate also sends the displayed server results, including processes, services, disk usage and recent logs."
+        } else {
+            "Choose one AI provider for the whole application, shared by all servers. Command generation sends your request, operating system and shell names; Explain sends the text you select. Investigate also sends the displayed server results, including processes, services, disk usage and recent logs. Requests go to your selected provider only when you ask."
+        }),
         (),
         col().class("preferences-stack assistant-settings").fill((
             row()
                 .class("preference-select-row preference-item")
                 .fill((text().content(i18n::bind("Provider")), provider_select(&ui))),
+            when(state.map(|s| form(s).provider.is_some()), move || {
+                provider_confirmation(&confirm)
+            }),
             when(state.map(configured), move || {
                 let (model, endpoint, key) = (model.clone(), endpoint.clone(), key.clone());
                 let (save, test, list, remove) =
@@ -802,16 +955,20 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
                                     _ => "Stored in the system keychain",
                                 })
                             }))
-                            .value(state.map(|s| form(s).key.to_string()))
+                            .value(state.map(|s| form(s).draft.key().to_owned()))
                             .on_value_change(move |value| {
-                                key.state
-                                    .revise(|s| form_mut(s).key = Zeroizing::new(value));
+                                key.state.revise(|s| form_mut(s).draft.edit(value));
                             }),
                     ),
                     when(
                         state.map(|s| asks_account(form(s), COPILOT_PREVIEW)),
                         move || same_account_question(&question),
                     ),
+                    when(state.map(|s| changes_endpoint(s, COPILOT_PREVIEW)), || {
+                        text().class("subtle").content(i18n::bind(
+                            "When the copilot starts, it asks this endpoint for its model list and server details, with your API key, before any message is sent. These requests carry no conversation content.",
+                        ))
+                    }),
                     when(
                         state.map(|s| COPILOT_PREVIEW && changes_recipient(s, COPILOT_PREVIEW)),
                         || {
@@ -852,6 +1009,11 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
                             .class("subtle")
                             .content(i18n::bind("Save your changes to test them."))
                     }),
+                    COPILOT_PREVIEW.then(|| {
+                        text().class("subtle").content(i18n::bind(
+                            "Test connection sends one short request, which the provider may bill. List models reads the provider's model list with your API key.",
+                        ))
+                    }),
                     when(
                         state.map(|s| s.config.settings.ai.key_update_pending),
                         || {
@@ -869,6 +1031,27 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
     )
 }
 
+/// The notice before a provider switch that starts new copilot conversations.
+fn provider_confirmation(ui: &Ui) -> impl Widget + use<> {
+    let (yes, no) = (ui.clone(), ui.clone());
+    col().class("preferences-stack").fill((
+        text().class("subtle").content(i18n::bind(
+            "Switching the provider starts new copilot conversations. Earlier ones stay as read-only history, marked with their provider. When the copilot starts, it asks the new provider for its model list, with its API key, before any message is sent.",
+        )),
+        row().class("choice-list").fill((
+            sapid::button()
+                .class("button primary")
+                .label(i18n::bind("Switch provider"))
+                .enabled(ui.state.map(|s| form(s).busy.is_none()))
+                .on_press(move || yes.confirm_ai_provider()),
+            sapid::button()
+                .class("button")
+                .label(i18n::bind("Cancel"))
+                .on_press(move || no.state.revise(|s| form_mut(s).provider = None)),
+        )),
+    ))
+}
+
 /// "Does this key belong to the same account?" Unanswered, the key counts as another account.
 fn same_account_question(ui: &Ui) -> impl Widget + use<> {
     col().class("preferences-stack").fill((
@@ -882,9 +1065,9 @@ fn same_account_question(ui: &Ui) -> impl Widget + use<> {
                     (true, "Same account"),
                     (false, "Another account, or not sure"),
                 ],
-                |s| form(s).same_account == Some(true),
+                |s| form(s).draft.same_account() == Some(true),
                 |s| form(s).busy.is_none(),
-                |ui, same| ui.state.revise(|s| form_mut(s).same_account = Some(same)),
+                |ui, same| ui.state.revise(|s| form_mut(s).draft.answer(same)),
             ),
         )),
         text().class("subtle").content(i18n::bind(
@@ -899,10 +1082,10 @@ fn copilot_disclosures() -> impl Widget {
     col().class("preferences-stack assistant-disclosures").fill((
         text().class("field-label").content(i18n::bind("What the copilot sends")),
         text().class("subtle").content(i18n::bind(
-            "The copilot contacts only the provider chosen here, and only when you send a message or test the connection. Each server's copilot setting decides what it may look at; logs, files and terminal output are sent only after you allow them.",
+            "The copilot contacts only the provider chosen here. When it starts, and when a conversation is first opened, it may ask the provider for its model list and server details. Those requests carry your API key and no conversation content.",
         )),
         text().class("subtle").content(i18n::bind(
-            "Test connection sends one short request, which the provider may bill.",
+            "Your messages are sent when you send them. Each server's copilot setting decides what the copilot may look at; logs, files and terminal output are sent only after you allow them. List models and Test connection also contact the provider.",
         )),
         text().class("field-label").content(i18n::bind("What the copilot keeps")),
         text().class("subtle").content(i18n::bind(
@@ -1049,12 +1232,7 @@ mod tests {
 
     #[test]
     fn the_same_account_question_is_asked_only_for_a_replaced_key_with_the_copilot_shown() {
-        let typed = |key_saved, key: &str, same_account| Form {
-            key_saved,
-            key: Zeroizing::new(key.into()),
-            same_account,
-            ..Form::default()
-        };
+        let typed = typed_form;
         assert!(asks_account(&typed(Some(true), "fake-new", None), true));
         assert!(!asks_account(&typed(Some(true), "fake-new", None), false));
         assert!(
@@ -1101,30 +1279,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("config.json");
         let keys = FakeKeys::default();
-        let mut window = Window::open(&path);
-        window.choose("custom");
-        let first = AiSettings {
-            model: "first-model".into(),
-            ..route(&window, A)
-        };
-        window
-            .save(|path, expected| {
-                save_route_and_key(
-                    path,
-                    expected,
-                    &keys,
-                    &first,
-                    "fake-key-one",
-                    Account::Other,
-                )
-            })
-            .unwrap();
-        let committed = || {
-            copilot_settings::read_committed(&path, &keys)
-                .unwrap()
-                .recipient()
-                .to_owned()
-        };
+        let mut window = window_with_a_key(&path, &keys);
+        let committed = || committed_recipient(&path, &keys);
 
         let cases: [(&str, Option<&str>, Option<bool>, bool); 5] = [
             ("fake-key-two", None, Some(true), false),
@@ -1134,24 +1290,18 @@ mod tests {
             ("", None, None, false),
         ];
         for (key, endpoint, same_account, changes) in cases {
-            {
-                let form = form_mut(&mut window.state);
-                *form = Form {
-                    key_saved: Some(true),
-                    key: Zeroizing::new(key.into()),
-                    endpoint: endpoint.map(Into::into),
-                    model: Some("another-model".into()),
-                    same_account,
-                    ..Form::default()
-                };
-            }
+            *form_mut(&mut window.state) = Form {
+                endpoint: endpoint.map(Into::into),
+                model: Some("another-model".into()),
+                ..typed_form(Some(true), key, same_account)
+            };
             assert_eq!(
                 changes_recipient(&window.state, true),
                 changes,
                 "{key} {endpoint:?} {same_account:?}"
             );
             let before = committed();
-            let (route, key, account) = pending_save(&window.state, true);
+            let (route, key, account) = take_save(&mut window.state, true);
             window
                 .save(|path, expected| {
                     save_route_and_key(path, expected, &keys, &route, &key, account)
@@ -1160,13 +1310,236 @@ mod tests {
             assert_eq!(committed() != before, changes, "{} {endpoint:?}", *key);
         }
         // Without the question every new key is another account.
-        *form_mut(&mut window.state) = Form {
-            key_saved: Some(true),
-            key: Zeroizing::new("fake-key-five".into()),
-            same_account: Some(true),
+        *form_mut(&mut window.state) = typed_form(Some(true), "fake-key-five", Some(true));
+        assert!(changes_recipient(&window.state, false));
+    }
+
+    /// A form with `key` typed and, if given, the answer for it.
+    fn typed_form(key_saved: Option<bool>, key: &str, answer: Option<bool>) -> Form {
+        let mut form = Form {
+            key_saved,
             ..Form::default()
         };
-        assert!(changes_recipient(&window.state, false));
+        form.draft.edit(key.into());
+        if let Some(same) = answer {
+            form.draft.answer(same);
+        }
+        form
+    }
+
+    /// A custom provider with a first key saved, and the form knowing it.
+    fn window_with_a_key(path: &Path, keys: &FakeKeys) -> Window {
+        let mut window = Window::open(path);
+        window.choose("custom");
+        let first = AiSettings {
+            model: "first-model".into(),
+            ..route(&window, A)
+        };
+        window
+            .save(|path, expected| {
+                save_route_and_key(path, expected, keys, &first, "fake-key-one", Account::Other)
+            })
+            .unwrap();
+        form_mut(&mut window.state).key_saved = Some(true);
+        window
+    }
+
+    fn committed_recipient(path: &Path, keys: &FakeKeys) -> String {
+        copilot_settings::read_committed(path, keys)
+            .unwrap()
+            .recipient()
+            .to_owned()
+    }
+
+    /// Saves what the form holds, as Save does.
+    fn save_form(window: &mut Window, keys: &FakeKeys) -> std::result::Result<(), Refusal> {
+        let (route, key, account) = take_save(&mut window.state, true);
+        window
+            .save(|path, expected| save_route_and_key(path, expected, keys, &route, &key, account))
+    }
+
+    /// Slice 5 review 2, finding 1: a Yes belongs to the key it was given for. Clearing and
+    /// retyping, or replacing the text, asks again; so does a reload. Saving the later key without
+    /// a new Yes starts new conversations.
+    #[test]
+    fn a_same_account_answer_belongs_to_the_key_it_was_given_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let keys = FakeKeys::default();
+        let mut window = window_with_a_key(&path, &keys);
+        let account = |window: &Window| key_account(form(&window.state), true);
+        fn draft(window: &mut Window) -> &mut KeyDraft {
+            &mut form_mut(&mut window.state).draft
+        }
+
+        draft(&mut window).edit("fake-replacement-one".into());
+        draft(&mut window).answer(true);
+        assert_eq!(account(&window), Account::Same);
+        // The field reporting the same text again changes nothing.
+        draft(&mut window).edit("fake-replacement-one".into());
+        assert_eq!(account(&window), Account::Same);
+
+        // Clear, then type another key: asked again, and unanswered it is another account.
+        draft(&mut window).edit(String::new());
+        assert!(!asks_account(form(&window.state), true));
+        draft(&mut window).edit("fake-replacement-two".into());
+        assert!(asks_account(form(&window.state), true));
+        assert_eq!(draft(&mut window).same_account(), None);
+        assert_eq!(account(&window), Account::Other);
+
+        // Retyping the very key that was confirmed is a new draft too.
+        draft(&mut window).edit("fake-replacement-one".into());
+        assert_eq!(account(&window), Account::Other);
+
+        // A direct replacement, one keystroke or a paste, drops the answer.
+        draft(&mut window).answer(true);
+        draft(&mut window).edit("fake-replacement-onex".into());
+        assert_eq!(account(&window), Account::Other);
+
+        // A reload after a stale request forgets the draft and its answer.
+        draft(&mut window).answer(true);
+        forget_key_drafts(form_mut(&mut window.state));
+        assert_eq!(
+            (
+                form(&window.state).draft.key(),
+                form(&window.state).draft.same_account()
+            ),
+            ("", None)
+        );
+        draft(&mut window).edit("fake-replacement-three".into());
+        assert_eq!(account(&window), Account::Other);
+
+        // The review's replay: Yes for one key, clear, type another, save without a new Yes.
+        draft(&mut window).edit("fake-replacement-four".into());
+        draft(&mut window).answer(true);
+        draft(&mut window).edit(String::new());
+        draft(&mut window).edit("fake-replacement-five".into());
+        let before = committed_recipient(&path, &keys);
+        save_form(&mut window, &keys).unwrap();
+        assert_ne!(
+            committed_recipient(&path, &keys),
+            before,
+            "the old conversations are not resumable with an unconfirmed key"
+        );
+        assert_eq!(
+            form(&window.state).draft.key(),
+            "",
+            "the save took the draft"
+        );
+    }
+
+    /// Slice 5 review 2, finding 2: choosing a provider saves at once, so a switch that would
+    /// start new copilot conversations waits for the person to confirm it.
+    #[test]
+    fn a_provider_switch_that_starts_new_conversations_is_confirmed_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let keys = FakeKeys::default();
+        let mut window = window_with_a_key(&path, &keys);
+        let recipient = |path: &Path| copilot_settings::recipient_of(&on_disk(path), true);
+        let before = recipient(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+
+        assert_eq!(
+            provider_choice(&window.state, "custom", true),
+            ProviderChoice::Unchanged
+        );
+        assert_eq!(
+            provider_choice(&window.state, "openai", true),
+            ProviderChoice::Confirm
+        );
+        assert_eq!(
+            provider_choice(&window.state, "openai", false),
+            ProviderChoice::Save,
+            "without the copilot it saves at once, as before"
+        );
+        assert_eq!(
+            provider_choice(&window.state, "", true),
+            ProviderChoice::Save,
+            "Off sends nothing anywhere"
+        );
+
+        // Picked, it waits; picking the saved provider again cancels it.
+        assert_eq!(
+            pick_provider(&mut window.state, "openai".into(), true),
+            None
+        );
+        assert_eq!(form(&window.state).provider.as_deref(), Some("openai"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "nothing saved yet");
+        assert_eq!(
+            pick_provider(&mut window.state, "custom".into(), true),
+            None
+        );
+        assert_eq!(form(&window.state).provider, None);
+
+        // Confirmed, the switch does start new conversations.
+        pick_provider(&mut window.state, "openai".into(), true);
+        let confirmed = form_mut(&mut window.state).provider.take().unwrap();
+        window.choose(&confirmed);
+        assert_ne!(recipient(&path), Some(before));
+
+        // Settings without a route have no conversations to lose.
+        let fresh = Window::open(&folder.path().join("fresh.json"));
+        assert_eq!(
+            provider_choice(&fresh.state, "custom", true),
+            ProviderChoice::Save
+        );
+    }
+
+    /// Slice 5 review 2, finding 2: a new endpoint is contacted with the key when the copilot
+    /// starts, before any message, so Settings says so before it is saved.
+    #[test]
+    fn a_new_endpoint_is_explained_before_saving() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let keys = FakeKeys::default();
+        let mut window = window_with_a_key(&path, &keys);
+        let mut edit = |endpoint: Option<&str>| {
+            form_mut(&mut window.state).endpoint = endpoint.map(Into::into);
+            (
+                changes_endpoint(&window.state, true),
+                changes_endpoint(&window.state, false),
+            )
+        };
+        assert_eq!(edit(None), (false, false));
+        assert_eq!(edit(Some(B)), (true, false));
+        assert_eq!(edit(Some(&format!("  {B} "))), (true, false));
+        assert_eq!(edit(Some(A)), (false, false), "the saved endpoint");
+        assert_eq!(edit(Some("   ")), (false, false));
+    }
+
+    /// A save that fails takes the answer with the key, so the retry needs a fresh Yes. A
+    /// confirmed rotation still keeps the recipient.
+    #[test]
+    fn a_retry_after_a_failed_save_asks_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let keys = FakeKeys::default();
+        let mut window = window_with_a_key(&path, &keys);
+        let before = committed_recipient(&path, &keys);
+        let failing = FakeKeys {
+            fail_writes: true,
+            ..FakeKeys::default()
+        };
+
+        *form_mut(&mut window.state) = typed_form(Some(true), "fake-rotated", Some(true));
+        assert!(matches!(
+            save_form(&mut window, &failing),
+            Err(Refusal::Failed(_))
+        ));
+        assert_eq!(form(&window.state).draft.key(), "");
+        assert_eq!(form(&window.state).draft.same_account(), None);
+
+        // The person types the key again: unanswered, it would be another account.
+        form_mut(&mut window.state)
+            .draft
+            .edit("fake-rotated".into());
+        assert_eq!(key_account(form(&window.state), true), Account::Other);
+        // A fresh Yes makes it a rotation that keeps the conversations.
+        form_mut(&mut window.state).draft.answer(true);
+        save_form(&mut window, &keys).unwrap();
+        assert_eq!(committed_recipient(&path, &keys), before);
+        assert_eq!(keys.read("custom").unwrap().as_str(), "fake-rotated");
     }
 
     /// Slice 4 follow-up review, finding 1: Save with a new endpoint and a new key is one key

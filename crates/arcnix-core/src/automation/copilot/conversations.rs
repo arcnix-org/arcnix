@@ -50,8 +50,9 @@ pub struct Conversation {
 pub enum Standing {
     /// Same identity and recipient: it can be resumed with tools.
     Current,
-    /// Made under an earlier identity of the server (an edit or a replaced host key), or the server
-    /// has no verified identity now. Read-only for good.
+    /// Made under another identity of the server (an edit or a replaced host key), or the server
+    /// has no verified identity now. Read-only while that lasts: only the identity it was made
+    /// under, the very same digest, resumes it (see `servers`).
     PreviousIdentity,
     /// Bound to another recipient. Read-only until the person continues it with this provider.
     OtherRecipient,
@@ -164,14 +165,32 @@ impl Index {
         Ok(())
     }
 
-    fn save(&self) -> Result<()> {
-        let document = Document {
+    /// The file's bytes without the newline `replace_document` adds.
+    fn encoded(&self) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Saved<'a> {
+            version: u32,
+            conversations: &'a [Conversation],
+            probes: &'a [Probe],
+        }
+        Ok(serde_json::to_vec_pretty(&Saved {
             version: VERSION,
-            conversations: self.conversations.clone(),
-            probes: self.probes.clone(),
-        };
-        replace_document(&self.path, &serde_json::to_vec_pretty(&document)?)
-            .context("Cannot save the conversation index")
+            conversations: &self.conversations,
+            probes: &self.probes,
+        })?)
+    }
+
+    /// Writes the index, unless the file would be larger than `load` accepts: an index that saves
+    /// must load again (slice 5 review 2, finding 3).
+    fn save(&self) -> Result<()> {
+        let bytes = self.encoded()?;
+        // `replace_document` ends the file with a newline.
+        let file_size = bytes.len() as u64 + 1;
+        ensure!(
+            file_size <= MAX_BYTES,
+            "The conversation index is full. Delete all copilot data to start again."
+        );
+        replace_document(&self.path, &bytes).context("Cannot save the conversation index")
     }
 
     /// Records a new conversation and returns it.
@@ -512,6 +531,36 @@ mod tests {
         );
     }
 
+    /// Slice 5 review 2: A → B → A. At B the conversation made at A is refused and a new one
+    /// starts; back at A, the identity it was made under, it resumes.
+    #[test]
+    fn a_conversation_returns_with_its_identity() {
+        let folder = tempfile::tempdir().unwrap();
+        let (a, b) = (identity("a"), identity("b"));
+        let mut index = Index::load(folder.path()).unwrap();
+        let at_a = index.start("server-1", &a, "r1", "OpenAI", 1).unwrap();
+
+        assert_eq!(
+            index.check(&at_a.session_id, &b, "r1").unwrap_err(),
+            Refused::PreviousIdentity
+        );
+        assert!(index.resume(&b, "r1").is_none());
+        assert!(index.rebind(&at_a.session_id, &b, "r1", "OpenAI").is_err());
+        let at_b = index.start("server-1", &b, "r1", "OpenAI", 2).unwrap();
+        assert_eq!(
+            index.history("server-1", Some(&b), "r1")[1],
+            (at_a.clone(), Standing::PreviousIdentity)
+        );
+
+        let index = Index::load(folder.path()).unwrap();
+        assert_eq!(index.check(&at_a.session_id, &a, "r1"), Ok(&at_a));
+        assert_eq!(index.resume(&a, "r1"), Some(&at_a));
+        assert_eq!(
+            index.check(&at_b.session_id, &a, "r1").unwrap_err(),
+            Refused::PreviousIdentity
+        );
+    }
+
     #[test]
     fn probes_are_kept_hidden_and_never_take_tools() {
         let folder = tempfile::tempdir().unwrap();
@@ -529,6 +578,68 @@ mod tests {
                 .unwrap_err(),
             Refused::Unknown
         );
+    }
+
+    /// Slice 5 review 2, finding 3: a change that would make the file larger than `load` accepts
+    /// is refused, and disk, memory and the next load stay as they were. A change that ends
+    /// exactly at the limit is saved and loads.
+    #[test]
+    fn the_index_never_grows_past_what_loads() {
+        let folder = tempfile::tempdir().unwrap();
+        let web = identity("web");
+        let file = folder.path().join(FILE);
+        let entry = |provider: String| Conversation {
+            session_id: new_session_id().unwrap(),
+            server: "server-1".into(),
+            identity: web.clone(),
+            recipient: "r1".into(),
+            provider,
+            title: String::new(),
+            created: 1,
+            last_used: 1,
+        };
+        let mut index = Index::load(folder.path()).unwrap();
+        // Fill to within one entry of 50 bytes below the limit, then pad one provider name to
+        // exactly 50 bytes below it. Every entry has the same length.
+        let size = |index: &Index| index.encoded().unwrap().len() as u64 + 1;
+        index.conversations.push(entry(String::new()));
+        let one = size(&index);
+        index.conversations.push(entry(String::new()));
+        let per_entry = size(&index) - one;
+        let count = (MAX_BYTES - 50 - (one - per_entry)) / per_entry;
+        while (index.conversations.len() as u64) < count {
+            index.conversations.push(entry(String::new()));
+        }
+        let gap = MAX_BYTES - 50 - size(&index);
+        assert!(gap < per_entry);
+        index.conversations[0].provider = "p".repeat(gap as usize);
+        assert_eq!(size(&index), MAX_BYTES - 50);
+        index.save().unwrap();
+        let target = index.conversations[1].session_id.clone();
+
+        // A title that brings the file to exactly the limit is saved, and loads.
+        index.set_title(&target, "a").unwrap();
+        let fitting = 1 + (MAX_BYTES - size(&index)) as usize;
+        assert!(fitting <= MAX_TITLE_CHARS, "{fitting}");
+        index.set_title(&target, &"a".repeat(fitting)).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().len(), MAX_BYTES);
+        let reloaded = Index::load(folder.path()).unwrap();
+        assert_eq!(
+            reloaded.history("server-1", Some(&web), "r1").len(),
+            index.conversations.len()
+        );
+
+        // One byte more, a new conversation or a probe: refused, with nothing changed.
+        let bytes = fs::read(&file).unwrap();
+        let conversations = index.conversations.clone();
+        assert!(index.set_title(&target, &"a".repeat(fitting + 1)).is_err());
+        assert!(index.start("server-1", &web, "r1", "OpenAI", 2).is_err());
+        assert!(index.start_probe(3).is_err());
+        assert_eq!(index.conversations, conversations);
+        assert_eq!(index.probe_ids().count(), 0);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        let reloaded = Index::load(folder.path()).unwrap();
+        assert_eq!(reloaded.conversations, conversations);
     }
 
     #[cfg(unix)]
