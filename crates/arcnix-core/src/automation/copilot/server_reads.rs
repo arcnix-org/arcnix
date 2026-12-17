@@ -11,7 +11,8 @@
 //!   never reused once closed. A link's session is opened on its first read, never for a read
 //!   already told to stop, and dropped if its read was told to stop while it opened.
 //! - **Closing does not wait.** Closing a link shuts its connection down from the closing thread
-//!   ([`Interrupter`]); a read blocked on it fails at once on its own thread.
+//!   ([`Interrupter`]); a read blocked on it fails on its own thread, at once on Unix and by the
+//!   session's timeout on Windows. Nobody waits for it meanwhile.
 //!
 //! Each tool's read through a session is [`Connect::read`], which [`super::server_tools`] does for
 //! [`SshOpener`]. Until the tools' readers and their safety checks are complete, the desktop

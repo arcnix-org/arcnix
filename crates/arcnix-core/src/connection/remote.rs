@@ -285,7 +285,9 @@ pub struct PendingConnection {
 }
 
 /// Shuts a session's connection down from any thread, at once and without waiting for the
-/// session: a read or command blocked on it then fails promptly. The session is unusable after.
+/// session, which is unusable after. Every later socket call of the session fails at once. One
+/// already waiting on the socket returns at once on Unix; on Windows, where a shutdown does not
+/// wake a waiting call, it returns at the session's timeout (the profile's, 3 to 120 seconds).
 pub struct Interrupter(TcpStream);
 
 impl Interrupter {
@@ -3480,31 +3482,44 @@ mod tests {
         Ok(())
     }
 
-    /// The interrupter shuts the socket down from another thread: a read blocked on it returns at
-    /// once, without waiting for its timeout.
+    /// The interrupter shuts the socket down from another thread. Every later read on it fails at
+    /// once on every system; on Unix a read already blocked on it returns at once too.
     #[test]
-    fn an_interrupter_ends_a_blocked_read_at_once() {
+    fn an_interrupter_ends_reads_on_the_socket_at_once() {
         use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (_server, _) = listener.accept().unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(30)))
-            .unwrap();
-        let interrupter = Interrupter(client.try_clone().unwrap());
-        let blocked = std::thread::spawn(move || {
-            let started = Instant::now();
-            let mut buffer = [0u8; 16];
-            let read = client.read(&mut buffer);
-            (read.map_or(true, |n| n == 0), started.elapsed())
-        });
-        std::thread::sleep(Duration::from_millis(100));
-        interrupter.interrupt();
-        let (ended, waited) = blocked.join().unwrap();
-        assert!(ended, "the read ended without data");
-        assert!(
-            waited < Duration::from_secs(5),
-            "it did not wait for its timeout"
-        );
+        let connect = || {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let server = listener.accept().unwrap().0;
+            client
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            (client, server)
+        };
+        let ended = |read: io::Result<usize>| read.map_or(true, |n| n == 0);
+
+        let (mut client, _server) = connect();
+        Interrupter(client.try_clone().unwrap()).interrupt();
+        let started = Instant::now();
+        assert!(ended(client.read(&mut [0u8; 16])), "no data after it");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        #[cfg(unix)]
+        {
+            let (mut client, _server) = connect();
+            let interrupter = Interrupter(client.try_clone().unwrap());
+            let blocked = std::thread::spawn(move || {
+                let started = Instant::now();
+                (ended(client.read(&mut [0u8; 16])), started.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            interrupter.interrupt();
+            let (ended, waited) = blocked.join().unwrap();
+            assert!(ended, "the blocked read ended without data");
+            assert!(
+                waited < Duration::from_secs(5),
+                "it did not wait for its timeout"
+            );
+        }
     }
 }
