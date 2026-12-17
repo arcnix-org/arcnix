@@ -39,6 +39,9 @@ pub(crate) enum Input {
     /// Ends the loop; in the app it runs until the app exits.
     #[cfg(test)]
     Quit,
+    /// Moves the clock the loop's periodic work sees forward, for limits measured in minutes.
+    #[cfg(test)]
+    Advance(Duration),
 }
 
 /// What the thread reports.
@@ -165,6 +168,9 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
         });
     };
     let mut shown = None;
+    // Only tests move it, with `Input::Advance`.
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut skew = Duration::ZERO;
     loop {
         if let Some(events) = supervisor.take_events() {
             forward(events);
@@ -222,11 +228,13 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             }
             #[cfg(test)]
             Ok(Input::Quit) => break,
+            #[cfg(test)]
+            Ok(Input::Advance(by)) => skew += by,
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         // After every input, and at least once a second under continuous traffic.
-        supervisor.tick(Instant::now());
+        supervisor.tick(Instant::now() + skew);
     }
 }
 
@@ -824,6 +832,215 @@ mod tests {
             quit.elapsed() < Duration::from_secs(2),
             "the loop did not wait for it"
         );
+        gate.release("server-1");
+    }
+
+    /// Slice 6 review 2: the rest of the loop's work while a server read is held on its reader
+    /// thread, through the thread's own loop, with a scripted runtime, fake keys and no server.
+    ///
+    /// 1. Another conversation's card is allowed and its result sent.
+    /// 2. A re-run card expires: it is declined, and the held read past its own deadline is
+    ///    answered `timeout`.
+    /// 3. Stop interrupts the other conversation's turn while a read that ignores its stop holds.
+    /// 4. The 20-minute turn limit interrupts the held read's turn.
+    #[test]
+    fn held_server_reads_leave_consent_expiry_and_stop_working() {
+        use arcnix_core::automation::copilot::connection::Inbound;
+        use arcnix_core::automation::copilot::servers::Level;
+        use arcnix_core::automation::copilot::testing::{Gate, Scripted, until};
+        use arcnix_core::automation::copilot::worker::{RERUN_TTL, TURN_MAX_DURATION};
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("apps").join("octos");
+        let path = settings_at(root.path(), "http://127.0.0.1:9/v1");
+        save_server_as(&path, "deploy", Level::AskBeforeContent);
+        let scripted = Scripted::default();
+        let gate = Arc::new(Gate::default());
+        let (sender, inputs) = mpsc::channel();
+        let (reports, received) = mpsc::channel();
+        let (loop_sender, starter, tools, settings) = (
+            sender.clone(),
+            scripted.clone(),
+            Arc::clone(&gate),
+            path.clone(),
+        );
+        let thread = std::thread::spawn(move || {
+            let layout = Layout::open(&base).unwrap();
+            let owner = Owner::acquire(&layout).unwrap().unwrap();
+            let supervisor = Supervisor::new(owner, settings, Keys, starter, tools);
+            serve(supervisor, &loop_sender, &inputs, &|report| {
+                let _ = reports.send(report);
+            });
+        });
+        let next = |want: &dyn Fn(&Report) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match received.recv_timeout(left) {
+                    Ok(report) if want(&report) => return Some(report),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            None
+        };
+        let Some(Report::Destination(Some(shown))) =
+            next(&|r| matches!(r, Report::Destination(Some(_))))
+        else {
+            panic!("the scripted runtime started")
+        };
+        sender
+            .send(Input::Command(Command::Connected {
+                server: "server-1".into(),
+                generation: Some(1),
+                authenticated: Some(saved_identity(&path)),
+            }))
+            .unwrap();
+        let mut sessions = Vec::new();
+        for text in ["Why is nginx down?", "And the disks?"] {
+            sender
+                .send(Input::Command(Command::Send {
+                    server: "server-1".into(),
+                    session: None,
+                    text: text.into(),
+                    expected: shown.expected("server-1"),
+                }))
+                .unwrap();
+            let Some(Report::Shown { session, .. }) = next(&|r| matches!(r, Report::Shown { .. }))
+            else {
+                panic!("a new conversation")
+            };
+            sessions.push(session);
+        }
+        let (a, b) = (sessions[0].clone(), sessions[1].clone());
+        let (connection, _) = scripted.runtime(0);
+        let turn_of = |session: &str| {
+            scripted
+                .writes(0, "turn/start")
+                .into_iter()
+                .find(|start| start["session_id"] == session)
+                .map(|start| start["turn_id"].clone())
+                .expect("its turn")
+        };
+        let (turn_a, turn_b) = (turn_of(&a), turn_of(&b));
+        let event = |method: &str, params: serde_json::Value| {
+            Input::Event(Event::Inbound(Inbound {
+                generation: connection.generation(),
+                seq: 0,
+                method: method.into(),
+                params,
+                id: None,
+                received: Instant::now(),
+            }))
+        };
+        let args = json!({"path": "/etc/nginx/nginx.conf"});
+        let read = |id: &str, session: &str, turn: &serde_json::Value| {
+            event(
+                "peer/tool/call",
+                json!({
+                    "call_id": id, "session_id": session, "turn_id": turn,
+                    "tool_call_id": format!("tc-{id}"), "name": "arcnix.files.read",
+                    "args_digest": arcnix_core::automation::copilot::canonical::args_digest(&args),
+                    "args": args, "tools_version": 1, "confirm_required": true,
+                    "timeout_ms": 180_000,
+                }),
+            )
+        };
+        let results = || scripted.writes(0, "peer/tool/result");
+        let result = |call_id: &str| {
+            results()
+                .into_iter()
+                .find(|result| result["call_id"] == call_id)
+        };
+        let responded = |approval_id: &str| {
+            scripted
+                .writes(0, "approval/respond")
+                .into_iter()
+                .find(|respond| respond["approval_id"] == approval_id)
+                .map(|respond| respond["decision"].clone())
+        };
+        let interrupted = |turn: &serde_json::Value| {
+            scripted
+                .writes(0, "turn/interrupt")
+                .iter()
+                .any(|interrupt| interrupt["turn_id"] == *turn)
+        };
+
+        // B's card, before anything is held; A's re-run card.
+        sender.send(read("b-0", &b, &turn_b)).unwrap();
+        let carded = |r: &Report| {
+            matches!(r, Report::Views(views) if views.iter().any(|(id, view)| {
+                *id == b && view.cards.iter().any(|card| card.call_id == "b-0")
+            }))
+        };
+        assert!(next(&carded).is_some(), "B's card reached the panel");
+        let approval = json!({
+            "session_id": a, "approval_id": "ap-1", "turn_id": turn_a,
+            "tool_name": "arcnix_files_read", "title": "Run again?", "body": "",
+            "typed_details": {"kind": "host_tool", "host_tool": {
+                "app": "arcnix", "tool": "arcnix.files.read", "args": args, "risk": "read",
+                "outward": true, "calling_kind": "system", "calling_session_id": a,
+                "tool_call_id": "tc-earlier", "outcome_unknown_before": true,
+            }},
+        });
+        sender.send(event("approval/requested", approval)).unwrap();
+        let rerun_card = |r: &Report| {
+            matches!(r, Report::Views(views) if views.iter().any(|(id, view)| {
+                *id == a && view.reruns.iter().any(|rerun| rerun.approval_id == "ap-1")
+            }))
+        };
+        assert!(
+            next(&rerun_card).is_some(),
+            "A's re-run card reached the panel"
+        );
+
+        // A read of A held on its reader thread.
+        let before = gate.entered();
+        gate.hold("server-1");
+        sender.send(read("a-1", &a, &turn_a)).unwrap();
+        until("A's read starts", || gate.entered() == before + 1);
+
+        // 1. B's card is allowed and its result sent.
+        sender
+            .send(Input::Command(Command::Decide {
+                call_id: "b-0".into(),
+                allow: true,
+            }))
+            .unwrap();
+        until("B's result is sent", || result("b-0").is_some());
+        assert!(
+            result("b-0").unwrap().get("data").is_some(),
+            "sent, not refused"
+        );
+        assert_eq!(gate.stopped(), 0, "A's read still held");
+
+        // 2. The re-run card's time runs out.
+        sender.send(Input::Advance(RERUN_TTL)).unwrap();
+        until("the re-run card is declined", || {
+            responded("ap-1").is_some()
+        });
+        assert_eq!(responded("ap-1"), Some(json!("deny")));
+        until("A's read is answered", || result("a-1").is_some());
+        assert_eq!(result("a-1").unwrap()["error"]["kind"], "timeout");
+        until("A's read stops", || gate.stopped() == 1);
+
+        // 3. Stop B while another read of A holds and ignores its stop.
+        gate.set_stubborn(true);
+        sender.send(read("a-2", &a, &turn_a)).unwrap();
+        until("A's next read starts", || gate.entered() == before + 2);
+        sender
+            .send(Input::Command(Command::Stop { session: b.clone() }))
+            .unwrap();
+        until("B's turn is interrupted", || interrupted(&turn_b));
+        assert!(!interrupted(&turn_a), "only B's");
+
+        // 4. A's turn reaches 20 minutes with that read still held.
+        sender.send(Input::Advance(TURN_MAX_DURATION)).unwrap();
+        until("A's turn is interrupted", || interrupted(&turn_a));
+        until("A's read is answered", || result("a-2").is_some());
+
+        sender.send(Input::Quit).unwrap();
+        thread.join().unwrap();
         gate.release("server-1");
     }
 
