@@ -23,6 +23,7 @@
 //! - [`session`]: opening a conversation's session with its tools, and the checkpoint before every
 //!   send.
 //! - [`worker`]: one runtime connection's registrations, turns, steers, cards and transcripts.
+//! - [`host`]: the panel's commands, checked against the saved configuration when handled.
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
@@ -32,6 +33,7 @@ pub mod conversations;
 pub mod drafts;
 pub mod executor;
 pub mod handshake;
+pub mod host;
 pub mod protocol;
 pub mod redaction;
 pub mod runtime;

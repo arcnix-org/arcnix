@@ -711,6 +711,23 @@ impl<H: ToolHost> Worker<H> {
         self.transcripts.get(session_id)
     }
 
+    /// Every opened session, with its server.
+    pub fn sessions(&self) -> Vec<(String, String)> {
+        self.bound
+            .iter()
+            .map(|(session, bound)| (session.clone(), bound.server.clone()))
+            .collect()
+    }
+
+    /// The sessions opened for a server.
+    pub fn sessions_of(&self, server: &str) -> Vec<String> {
+        self.bound
+            .iter()
+            .filter(|(_, bound)| bound.server == server)
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
     pub fn running(&self, session_id: &str) -> Option<&str> {
         self.running.get(session_id).map(String::as_str)
     }
