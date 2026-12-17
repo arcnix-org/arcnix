@@ -60,23 +60,16 @@ pub struct ReadDone {
     pub result: Result<Value, Kind>,
 }
 
-/// Server, account and SSH connection generation.
-type LaneKey = (String, String, Option<u64>);
+/// A lane per identity: server, account, SSH connection generation and the identity it
+/// authenticated.
+type LaneKey = Identity;
 
 fn key(identity: &Identity) -> LaneKey {
-    (
-        identity.server.clone(),
-        identity.account.clone(),
-        identity.ssh_generation,
-    )
+    identity.clone()
 }
 
-fn identity((server, account, ssh_generation): &LaneKey) -> Identity {
-    Identity {
-        server: server.clone(),
-        account: account.clone(),
-        ssh_generation: *ssh_generation,
-    }
+fn identity(key: &LaneKey) -> Identity {
+    key.clone()
 }
 
 struct Lane {
@@ -276,14 +269,11 @@ impl<H: ToolHost> Pool<H> {
         Ok(())
     }
 
-    /// A server's reads may now use only `keep`: its account and SSH generation, or nothing (it
-    /// is disconnected, removed, or its account or trust changed). Every other lane of the server
-    /// closes, with its link.
-    pub fn end_server(&self, server: &str, keep: Option<(&str, u64)>) {
-        self.close_where(|(s, account, generation)| {
-            s == server
-                && keep.is_none_or(|(kept, live)| account != kept || *generation != Some(live))
-        });
+    /// A server's reads may now use only `keep`: the identity connected now, at its account, SSH
+    /// generation and the identity it authenticated, or nothing (it is disconnected, removed, or
+    /// its account or trust changed). Every other lane of the server closes, with its link.
+    pub fn end_server(&self, server: &str, keep: Option<&Identity>) {
+        self.close_where(|lane| lane.server == server && keep != Some(lane));
     }
 
     /// The runtime connection is retired: every lane closes, and every link with it. The next
@@ -459,6 +449,9 @@ pub(crate) mod tests {
             server: server.into(),
             account: account.into(),
             ssh_generation: Some(generation),
+            authenticated: Some(crate::automation::copilot::servers::Identity::from_digest(
+                "authenticated",
+            )),
         }
     }
 
@@ -586,7 +579,7 @@ pub(crate) mod tests {
         pool.submit(other.clone()).unwrap();
         until("both reads start", || gate.entered() == 2);
 
-        pool.end_server("a", Some(("deploy", 2)));
+        pool.end_server("a", Some(&identity("a", 2)));
         assert!(running.cancel.load(Ordering::Acquire));
         assert!(waiting.cancel.load(Ordering::Acquire));
         assert!(!other.cancel.load(Ordering::Acquire));
@@ -606,16 +599,22 @@ pub(crate) mod tests {
         assert_eq!(pool.ready(), 0, "the stopped reads sent nothing");
 
         // Another account on the same server, or no transport at all: the lane closes.
-        pool.end_server("b", Some(("root", 1)));
+        pool.end_server("b", Some(&identity_as("b", "root", 1)));
         assert_eq!(gate.closed()[1..], [identity("b", 1)]);
         pool.submit(ticket("a-4", identity_as("a", "root", 2), later()))
             .unwrap();
         assert_eq!(ids(&pool, 1), ["a-4"]);
-        pool.end_server("a", Some(("root", 2)));
+        pool.end_server("a", Some(&identity_as("a", "root", 2)));
         assert_eq!(gate.closed()[2..], [identity("a", 2)]);
-        pool.end_server("a", None);
+        // Review 2: the same generation, authenticated for an identity no longer saved.
+        let mut moved = identity_as("a", "root", 2);
+        moved.authenticated = Some(crate::automation::copilot::servers::Identity::from_digest(
+            "another host key",
+        ));
+        pool.end_server("a", Some(&moved));
         assert_eq!(gate.closed()[3..], [identity_as("a", "root", 2)]);
         assert!(gate.open_links().is_empty());
+        pool.end_server("a", None);
         pool.close_all();
         assert_eq!(gate.closed().len(), 4, "nothing was left to close");
     }
@@ -659,7 +658,7 @@ pub(crate) mod tests {
             let read = ticket("stuck", identity("a", generation), later());
             pool.submit(read).unwrap();
             until("the read starts", || gate.entered() == generation as usize);
-            pool.end_server("a", Some(("deploy", generation + 1)));
+            pool.end_server("a", Some(&identity("a", generation + 1)));
         }
         assert_eq!(pool.threads(), MAX_THREADS);
         assert_eq!(pool.pending(), 0, "every lane was closed");

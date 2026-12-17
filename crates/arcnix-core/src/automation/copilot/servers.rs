@@ -34,12 +34,25 @@ impl Identity {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// An identity from its digest text, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_digest(digest: &str) -> Self {
+        Self(digest.into())
+    }
 }
 
 /// The identity of `profile`, or `None` while its host key has not been trusted: the copilot works
 /// only with a server whose key Arcnix has verified.
 pub fn identity(config: &AppConfig, profile: &ServerProfile) -> Option<Identity> {
     let fingerprint = config.trusted_fingerprint(&profile.host, profile.port)?;
+    Some(authenticated(profile, fingerprint))
+}
+
+/// The identity an SSH connection authenticated: `profile` as it connected, at the host key it
+/// verified. Reads go through a connection only while this equals the saved [`identity`], so a
+/// connection made for another host, port, account or key never serves them.
+pub fn authenticated(profile: &ServerProfile, fingerprint: &str) -> Identity {
     let fields = json!([
         "arcnix.server-identity.v1",
         profile.id,
@@ -48,7 +61,7 @@ pub fn identity(config: &AppConfig, profile: &ServerProfile) -> Option<Identity>
         profile.username,
         fingerprint,
     ]);
-    Some(Identity(digest(&canonical(&fields))))
+    Identity(digest(&canonical(&fields)))
 }
 
 /// A server's copilot permission level.

@@ -5,8 +5,9 @@
 //! - **Openers.** When a server connection authenticates, the connection layer makes an
 //!   [`SshOpener`] from what it authenticated with: the profile, the pinned host key and the
 //!   secret. The opener is opaque: the copilot can open sessions with it, never read its secret,
-//!   and it never prompts. It serves only reads of its own server, account and SSH generation, and
-//!   is forgotten when that connection ends.
+//!   and it never prompts. It serves only reads of its own server, account, SSH generation and
+//!   authenticated identity (host, port, account and host key), and is forgotten when that
+//!   connection ends.
 //! - **One session per link.** The reader pool names a [`Link`] per server, account and generation,
 //!   never reused once closed. A link's session is opened on its first read, never for a read
 //!   already told to stop, and dropped if its read was told to stop while it opened.
@@ -86,6 +87,10 @@ impl Connect for SshOpener {
             server: self.profile.id.clone(),
             account: self.profile.username.clone(),
             ssh_generation: Some(self.generation),
+            authenticated: Some(super::servers::authenticated(
+                &self.profile,
+                &self.fingerprint,
+            )),
         }
     }
 
@@ -274,11 +279,7 @@ mod tests {
     impl Fake {
         fn new(server: &str, account: &str, generation: u64) -> Self {
             Self {
-                identity: Identity {
-                    server: server.into(),
-                    account: account.into(),
-                    ssh_generation: Some(generation),
-                },
+                identity: identity(server, account, generation),
                 opened: Arc::default(),
                 interrupted: Arc::default(),
                 hold: Mutex::new(None),
@@ -331,6 +332,9 @@ mod tests {
             server: server.into(),
             account: account.into(),
             ssh_generation: Some(generation),
+            authenticated: Some(super::super::servers::Identity::from_digest(
+                "authenticated",
+            )),
         }
     }
 
@@ -364,10 +368,13 @@ mod tests {
         let reads = ServerReads::<Fake>::default();
         reads.connected(Fake::new("a", "deploy", 2));
         let go = AtomicBool::new(false);
+        let mut moved = identity("a", "deploy", 2);
+        moved.authenticated = Some(super::super::servers::Identity::from_digest("another key"));
         for other in [
             identity("a", "deploy", 1),
             identity("a", "root", 2),
             identity("b", "deploy", 2),
+            moved,
         ] {
             assert!(reads.fetch(&read(1, &other, &go)).is_err(), "{other:?}");
             assert!(reads.known_secrets(&other).is_empty());
@@ -427,7 +434,9 @@ mod tests {
         let opener = SshOpener::new(&profile, "SHA256:x", "hunter2-secret", 3);
         let shown = format!("{opener:?}");
         assert!(!shown.contains("hunter2-secret"), "{shown}");
-        assert_eq!(opener.identity(), identity("a", "deploy", 3));
+        let mut expected = identity("a", "deploy", 3);
+        expected.authenticated = Some(super::super::servers::authenticated(&profile, "SHA256:x"));
+        assert_eq!(opener.identity(), expected);
         assert_eq!(opener.secrets(), ["hunter2-secret"]);
     }
 }

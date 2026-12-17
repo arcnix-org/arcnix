@@ -52,8 +52,8 @@ pub(crate) struct Shared {
     /// Where messages go now, as the thread last reported it: what the panel shows, and what a
     /// message is sent for.
     pub(crate) destination: Option<arcnix_core::automation::copilot::host::Destination>,
-    /// Each server's SSH connection generation, as the thread last heard it.
-    pub(crate) connections: HashMap<String, u64>,
+    /// Each server's SSH connection, as the thread last heard it.
+    pub(crate) connections: HashMap<String, super::copilot_thread::Connection>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

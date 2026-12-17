@@ -88,12 +88,23 @@ pub enum ToolClass {
 }
 
 /// A server identity and the SSH connection it is reached through.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Identity {
     pub server: String,
     pub account: String,
     /// The identity's SSH connection generation, or `None` while it is disconnected.
     pub ssh_generation: Option<u64>,
+    /// The server identity that connection authenticated (see [`super::servers::authenticated`]),
+    /// or `None` while it is disconnected. It is `Some` only while it equals the saved identity:
+    /// reads are bound to it, and a connection authenticated for another never serves them.
+    pub authenticated: Option<super::servers::Identity>,
+}
+
+impl Identity {
+    /// Whether reads may go through its connection: connected, as the identity saved now.
+    pub fn connected(&self) -> bool {
+        self.ssh_generation.is_some() && self.authenticated.is_some()
+    }
 }
 
 /// A session's tool registration, on the runtime connection that made it.
@@ -421,7 +432,7 @@ pub enum Admitted {
     /// Answered, refused or ignored at once: nothing to read.
     Done(Handled),
     /// To be read off the caller's thread; the result goes to [`Executor::complete`].
-    Read(ReadTicket),
+    Read(Box<ReadTicket>),
 }
 
 impl Admitted {
@@ -487,6 +498,7 @@ struct Binding {
     server: String,
     account: String,
     ssh_generation: Option<u64>,
+    authenticated: Option<super::servers::Identity>,
     registration: Option<Registration>,
     class: ToolClass,
 }
@@ -618,7 +630,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     ) -> Admitted {
         Admitted::Done(
             match self.admit_inner(generation, params, received.min(now), now) {
-                Ok(ticket) => return Admitted::Read(ticket),
+                Ok(ticket) => return Admitted::Read(Box::new(ticket)),
                 Err(handled) => handled,
             },
         )
@@ -737,6 +749,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 server: binding.server.clone(),
                 account: binding.account.clone(),
                 ssh_generation: binding.ssh_generation,
+                authenticated: binding.authenticated.clone(),
             };
             inner.records.insert(
                 call.call_id.clone(),
@@ -1036,19 +1049,22 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         self.sweep(Instant::now())
     }
 
-    /// The SSH connection of a server identity was lost (`None`) or made again with a new
-    /// generation. Only that identity's open cards are answered.
+    /// The SSH connection of a server identity was lost (`None`), made again with a new
+    /// generation, or no longer serves the identity saved now. Only that identity's open cards
+    /// are answered. `connection` is the generation and the identity it authenticated, and only
+    /// given while that equals the saved one.
     pub fn identity_changed(
         &self,
         server: &str,
         account: &str,
-        ssh_generation: Option<u64>,
+        connection: Option<(u64, super::servers::Identity)>,
     ) -> Vec<String> {
         {
             let mut inner = self.lock();
             for session in inner.context.sessions.values_mut() {
                 if session.identity.server == server && session.identity.account == account {
-                    session.identity.ssh_generation = ssh_generation;
+                    session.identity.ssh_generation = connection.as_ref().map(|c| c.0);
+                    session.identity.authenticated = connection.as_ref().map(|c| c.1.clone());
                 }
             }
         }
@@ -1238,7 +1254,7 @@ impl Inner {
             return Err(Kind::StaleRegistration);
         }
         let class = *session.tools.get(&call.name).ok_or(Kind::NotPermitted)?;
-        if session.identity.ssh_generation.is_none() {
+        if !session.identity.connected() {
             return Err(Kind::NotConnected);
         }
         Ok(Binding {
@@ -1248,6 +1264,7 @@ impl Inner {
             server: session.identity.server.clone(),
             account: session.identity.account.clone(),
             ssh_generation: session.identity.ssh_generation,
+            authenticated: session.identity.authenticated.clone(),
             registration: Some(registration),
             class,
         })
@@ -1269,8 +1286,9 @@ impl Inner {
         {
             return fail(Kind::IdentityChanged);
         }
-        if session.identity.ssh_generation.is_none()
+        if !session.identity.connected()
             || session.identity.ssh_generation != binding.ssh_generation
+            || session.identity.authenticated != binding.authenticated
         {
             return fail(Kind::NotConnected);
         }
@@ -1312,6 +1330,7 @@ impl Binding {
             server: String::new(),
             account: String::new(),
             ssh_generation: None,
+            authenticated: None,
             registration: None,
             class: ToolClass::Metadata,
         }
@@ -1359,12 +1378,18 @@ mod tests {
             .filter(|(_, class)| *class != ToolClass::Content)
             .collect()
     }
+    /// The identity the test servers' connections authenticated.
+    fn auth() -> crate::automation::copilot::servers::Identity {
+        crate::automation::copilot::servers::Identity::from_digest("authenticated-1")
+    }
+
     fn session(server: &str) -> SessionState {
         SessionState {
             identity: Identity {
                 server: server.into(),
                 account: "deploy".into(),
                 ssh_generation: Some(1),
+                authenticated: Some(auth()),
             },
             registration: Some(Registration {
                 generation: G,
@@ -1662,7 +1687,7 @@ mod tests {
                 self.sink.pending.lock().unwrap().insert(call_id.to_owned());
             }
             match self.executor.admit(G, frame, now, now) {
-                Admitted::Read(ticket) => ticket,
+                Admitted::Read(ticket) => *ticket,
                 Admitted::Done(handled) => panic!("expected a read, got {handled:?}"),
             }
         }
@@ -1871,7 +1896,9 @@ mod tests {
         let voided = rig.executor.identity_changed(
             &identity.server,
             &identity.account,
-            identity.ssh_generation.map(|generation| generation + 1),
+            identity
+                .ssh_generation
+                .map(|generation| (generation + 1, auth())),
         );
         assert_eq!(voided, vec![reconnected.call_id.clone()]);
         assert!(reconnected.cancel.load(Ordering::Acquire));
@@ -2144,6 +2171,19 @@ mod tests {
         );
     }
 
+    /// Review 2: a session whose connection has no authenticated identity reads nothing, even with
+    /// a generation.
+    #[test]
+    fn a_call_without_an_authenticated_connection_reads_nothing() {
+        let rig = rig();
+        with_session(&rig.executor, |s| s.identity.authenticated = None);
+        assert_eq!(
+            rig.deliver(&frame("S", DISKS, json!({}))),
+            Handled::Answered(Some(Kind::NotConnected))
+        );
+        assert_eq!(rig.host.reads(), 0);
+    }
+
     // ------------------------------------------------------------ changes against the send (M0
     // C11.12)
 
@@ -2209,7 +2249,21 @@ mod tests {
             ),
             change(
                 "ssh reconnected",
-                |e| e.identity_changed("web-01", "deploy", Some(2)),
+                |e| e.identity_changed("web-01", "deploy", Some((2, auth()))),
+                Some("not_connected"),
+            ),
+            change(
+                "ssh without an authenticated identity",
+                |e| with_session(e, |s| s.identity.authenticated = None),
+                Some("not_connected"),
+            ),
+            // Review 2: the same connection, but authenticated for an identity no longer saved.
+            change(
+                "ssh authenticated for another identity",
+                |e| {
+                    let other = crate::automation::copilot::servers::Identity::from_digest("other");
+                    e.identity_changed("web-01", "deploy", Some((1, other)))
+                },
                 Some("not_connected"),
             ),
         ]
@@ -2277,7 +2331,8 @@ mod tests {
             vec![stale.call_id.clone()]
         );
         assert_eq!(
-            rig.executor.identity_changed("web-02", "deploy", Some(2)),
+            rig.executor
+                .identity_changed("web-02", "deploy", Some((2, auth()))),
             Vec::<String>::new()
         );
         assert_eq!(
@@ -2303,7 +2358,8 @@ mod tests {
         let rig = self::rig();
         let old = asking(rig.deliver(&read_frame("S2")));
         assert_eq!(
-            rig.executor.identity_changed("web-02", "deploy", Some(2)),
+            rig.executor
+                .identity_changed("web-02", "deploy", Some((2, auth()))),
             vec![old.call_id]
         );
         assert_eq!(rig.sink.kinds(), vec![Some("not_connected".to_owned())]);

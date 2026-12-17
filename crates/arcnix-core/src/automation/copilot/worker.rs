@@ -737,10 +737,13 @@ impl<H: ToolHost> Worker<H> {
     }
 
     /// The SSH connection of a server identity was lost or made again.
-    pub fn identity_changed(&mut self, server: &str, account: &str, ssh_generation: Option<u64>) {
-        let voided = self
-            .executor
-            .identity_changed(server, account, ssh_generation);
+    pub fn identity_changed(
+        &mut self,
+        server: &str,
+        account: &str,
+        connection: Option<(u64, super::servers::Identity)>,
+    ) {
+        let voided = self.executor.identity_changed(server, account, connection);
         self.voided(voided);
         let sessions: HashSet<String> = self
             .bound
@@ -904,7 +907,7 @@ impl<H: ToolHost> Worker<H> {
             .admit(self.generation(), params, received, now)
         {
             Admitted::Done(handled) => handled,
-            Admitted::Read(ticket) => match self.pool.submit(ticket.clone()) {
+            Admitted::Read(ticket) => match self.pool.submit((*ticket).clone()) {
                 Ok(()) => Handled::Reading,
                 // Refused before it started: the lane or the pool is full.
                 Err(kind) => self.executor.complete(&ticket, Err(kind), now),
@@ -1173,6 +1176,9 @@ mod tests {
             server: "server-1".into(),
             account: "deploy".into(),
             ssh_generation: Some(1),
+            authenticated: Some(super::super::servers::Identity::from_digest(
+                "authenticated",
+            )),
         }
     }
 

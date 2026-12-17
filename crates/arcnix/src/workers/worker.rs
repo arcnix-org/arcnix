@@ -386,7 +386,13 @@ pub enum Update {
     Operations(crate::operations_worker::Event),
     Terminal(crate::terminal_worker::Event),
     Fingerprint(String),
-    Connected(bool, String),
+    /// Connected: whether SFTP is available, the endpoint, and the server identity this
+    /// connection authenticated (profile as connected, at the host key it verified).
+    Connected(
+        bool,
+        String,
+        arcnix_core::automation::copilot::servers::Identity,
+    ),
     Disconnected,
     Local(PathBuf, Vec<FileEntry>),
     Remote(remote::DirectoryListing),
@@ -1943,6 +1949,11 @@ pub(crate) fn start_with_limiter(
                                 "Connected, but could not save the SSH credential to the system credential store.",
                             ));
                         }
+                        let authenticated =
+                            arcnix_core::automation::copilot::servers::authenticated(
+                                profile,
+                                &fingerprint,
+                            );
                         session_access = Some((fingerprint.clone(), secret.clone()));
                         if let Some(profile) = active_profile.clone() {
                             transfers.attach(
@@ -1963,6 +1974,7 @@ pub(crate) fn start_with_limiter(
                         send(Update::Connected(
                             session.as_ref().is_some_and(|s| s.remote.sftp_available()),
                             profile.endpoint(),
+                            authenticated,
                         ));
                     }
                     Action::Disconnect => {
@@ -2678,7 +2690,7 @@ mod tests {
                 fingerprint,
             },
         )?;
-        assert!(matches!(receive(&rx)?.update, Update::Connected(false, _)));
+        assert!(matches!(receive(&rx)?.update, Update::Connected(false, ..)));
         send(88, 3, Action::MetricsSample(false))?;
         let first = match receive(&rx)?.update {
             Update::Metrics(Ok(snapshot)) => snapshot,
@@ -2802,7 +2814,7 @@ mod tests {
                 fingerprint,
             },
         )?;
-        assert!(matches!(receive(&rx)?.update, Update::Connected(true, _)));
+        assert!(matches!(receive(&rx)?.update, Update::Connected(true, ..)));
         send(77, Action::Remote("/".into()))?;
         match receive(&rx)?.update {
             Update::Remote(remote::DirectoryListing {
@@ -3007,7 +3019,7 @@ mod tests {
                 fingerprint,
             },
         )?;
-        assert!(matches!(receive(&rx)?.update, Update::Connected(true, _)));
+        assert!(matches!(receive(&rx)?.update, Update::Connected(true, ..)));
         send(3, Action::PackageDetect)?;
         assert!(matches!(
             receive(&rx)?.update,

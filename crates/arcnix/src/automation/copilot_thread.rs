@@ -14,6 +14,7 @@ use arcnix_core::automation::copilot::connection::Event;
 use arcnix_core::automation::copilot::executor::{self, ToolHost};
 use arcnix_core::automation::copilot::host::{Command, ConversationView, Destination, Done};
 use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
+use arcnix_core::automation::copilot::servers::Identity;
 use arcnix_core::automation::copilot::settings::KeyStore;
 use arcnix_core::automation::copilot::supervisor::{self, Package, Starter, Supervisor};
 use arcnix_core::software::octos;
@@ -282,19 +283,25 @@ fn apply(s: &mut State, report: Report) {
     }
 }
 
-/// Each connected server's SSH connection generation: its session's epoch, which every connect
-/// advances.
-fn connections(s: &State) -> HashMap<String, u64> {
-    let mut connections: HashMap<String, u64> = s
+/// A server's SSH connection: its generation (the session's epoch, which every connect advances)
+/// and the server identity it authenticated.
+pub(crate) type Connection = (u64, Option<Identity>);
+
+/// Each connected server's SSH connection.
+fn connections(s: &State) -> HashMap<String, Connection> {
+    let mut connections: HashMap<String, Connection> = s
         .parked
         .values()
         .filter(|session| session.connected)
-        .filter_map(|session| Some((session.selected.clone()?, session.epoch)))
+        .filter_map(|session| {
+            let connection = (session.epoch, session.authenticated.clone());
+            Some((session.selected.clone()?, connection))
+        })
         .collect();
     if s.connected
         && let Some(server) = &s.selected
     {
-        connections.insert(server.clone(), s.epoch);
+        connections.insert(server.clone(), (s.epoch, s.authenticated.clone()));
     }
     connections
 }
@@ -307,10 +314,10 @@ fn connection_changes(s: &mut State) -> Vec<Command> {
     }
     let now = connections(s);
     let before = std::mem::replace(&mut s.copilot.connections, now.clone());
-    let mut changes: Vec<(String, Option<u64>)> = now
+    let mut changes: Vec<(String, Option<Connection>)> = now
         .iter()
-        .filter(|(server, epoch)| before.get(*server) != Some(epoch))
-        .map(|(server, epoch)| (server.clone(), Some(*epoch)))
+        .filter(|(server, connection)| before.get(*server) != Some(connection))
+        .map(|(server, connection)| (server.clone(), Some(connection.clone())))
         .chain(
             before
                 .keys()
@@ -321,7 +328,17 @@ fn connection_changes(s: &mut State) -> Vec<Command> {
     changes.sort();
     changes
         .into_iter()
-        .map(|(server, generation)| Command::Connected { server, generation })
+        .map(|(server, connection)| {
+            let (generation, authenticated) = match connection {
+                Some((generation, authenticated)) => (Some(generation), authenticated),
+                None => (None, None),
+            };
+            Command::Connected {
+                server,
+                generation,
+                authenticated,
+            }
+        })
         .collect()
 }
 
@@ -490,7 +507,9 @@ mod tests {
         connection_changes(state)
             .into_iter()
             .map(|command| match command {
-                Command::Connected { server, generation } => (server, generation),
+                Command::Connected {
+                    server, generation, ..
+                } => (server, generation),
                 _ => unreachable!("only connections"),
             })
             .collect()
@@ -600,6 +619,16 @@ mod tests {
         store.save(&config).unwrap();
     }
 
+    /// The identity saved for server-1 at `settings`, which its connections in these tests
+    /// authenticated.
+    fn saved_identity(settings: &Path) -> arcnix_core::automation::copilot::servers::Identity {
+        let config = arcnix_core::config::store::ConfigStore::at(settings.to_path_buf())
+            .load()
+            .unwrap();
+        let profile = config.servers.iter().find(|p| p.id == "server-1").unwrap();
+        arcnix_core::automation::copilot::servers::identity(&config, profile).unwrap()
+    }
+
     /// Slice 6 review 1: a gated server reader through the thread's own loop, with a scripted
     /// runtime, fake keys and no server. While reads are held on their reader threads the loop
     /// keeps working:
@@ -664,6 +693,7 @@ mod tests {
         let connected = Command::Connected {
             server: "server-1".into(),
             generation: Some(1),
+            authenticated: Some(saved_identity(&path)),
         };
         sender.send(Input::Command(connected)).unwrap();
         sender
@@ -772,6 +802,7 @@ mod tests {
             server: "server-1".into(),
             account: "deploy".into(),
             ssh_generation: Some(1),
+            authenticated: Some(saved_identity(&path)),
         };
         until("its connection closes", || {
             gate.closed() == vec![stopped.clone(); 3]

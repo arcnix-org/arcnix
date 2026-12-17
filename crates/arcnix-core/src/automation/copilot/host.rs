@@ -56,10 +56,13 @@ pub enum Command {
         approval_id: String,
         allow: bool,
     },
-    /// The server's SSH connection was made (its generation) or lost (`None`).
+    /// The server's SSH connection was made (its generation, and the server identity it
+    /// authenticated: [`servers::authenticated`]) or lost (`None` for both). Reads go through it
+    /// only while that identity is the one saved for the server.
     Connected {
         server: String,
         generation: Option<u64>,
+        authenticated: Option<Identity>,
     },
     /// The server's settings may have changed: sessions whose tools no longer match are
     /// unregistered until their next message.
@@ -179,24 +182,16 @@ pub struct Host<H: ToolHost> {
     settings: PathBuf,
     /// The provider's name, kept with each new conversation.
     provider: String,
-    ssh: HashMap<String, Option<u64>>,
+    /// Each server's SSH connection: its generation and the identity it authenticated.
+    ssh: HashMap<String, Option<(u64, Identity)>>,
     /// What each registered session was opened for. Any difference from the saved configuration
     /// revokes or renews the registration (slice 5 review 4).
     bindings: HashMap<String, Binding>,
     /// Text a restart interrupted, offered back by session.
     returned: HashMap<String, Vec<String>>,
-    /// What each server's reads may use, as last seen: its saved identity, account and connected
-    /// SSH generation; `None` when it may read through nothing.
-    transports: HashMap<String, Option<Transport>>,
-}
-
-/// A server connection reads may use: the identity (host key included) and account it was
-/// authenticated as, and its SSH generation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Transport {
-    identity: Identity,
-    account: String,
-    generation: u64,
+    /// What each server's reads may use, as last seen: its account and connected SSH generation,
+    /// authenticated as the identity saved; `None` when it may read through nothing.
+    transports: HashMap<String, Option<executor::Identity>>,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -384,11 +379,23 @@ impl<H: ToolHost> Host<H> {
         })
     }
 
-    fn executor_identity(&self, profile: &ServerProfile) -> executor::Identity {
+    /// The server's SSH connection, if it authenticated the identity saved now. One made for
+    /// another host, port, account or host key serves no read until the server connects again.
+    fn connection(&self, target: &Target) -> Option<(u64, Identity)> {
+        self.ssh
+            .get(&target.profile.id)
+            .cloned()
+            .flatten()
+            .filter(|(_, authenticated)| *authenticated == target.identity)
+    }
+
+    fn executor_identity(&self, target: &Target) -> executor::Identity {
+        let connection = self.connection(target);
         executor::Identity {
-            server: profile.id.clone(),
-            account: profile.username.clone(),
-            ssh_generation: self.ssh.get(&profile.id).copied().flatten(),
+            server: target.profile.id.clone(),
+            account: target.profile.username.clone(),
+            ssh_generation: connection.as_ref().map(|(generation, _)| *generation),
+            authenticated: connection.map(|(_, authenticated)| authenticated),
         }
     }
 
@@ -416,7 +423,7 @@ impl<H: ToolHost> Host<H> {
             server: target.profile.id.clone(),
             account: target.profile.username.clone(),
         };
-        let identity = self.executor_identity(&target.profile);
+        let identity = self.executor_identity(target);
         self.worker
             .open(
                 &mut self.index,
@@ -547,15 +554,16 @@ impl<H: ToolHost> Host<H> {
                     .map_err(Refusal::Send)?;
                 Ok(Done::Nothing)
             }
-            Command::Connected { server, generation } => {
-                self.ssh.insert(server.clone(), generation);
+            Command::Connected {
+                server,
+                generation,
+                authenticated,
+            } => {
+                self.ssh
+                    .insert(server.clone(), generation.zip(authenticated));
                 let target = self.target(&server);
                 // Whatever the server's permission or trust now: the old connection goes.
                 self.retire_transports(&server, target.as_ref().ok());
-                if let Ok(target) = target {
-                    self.worker
-                        .identity_changed(&server, &target.profile.username, generation);
-                }
                 Ok(Done::Nothing)
             }
             Command::Refresh { server } => {
@@ -582,27 +590,26 @@ impl<H: ToolHost> Host<H> {
     }
 
     /// Closes every reader connection of `server` that reads may no longer use: any but the
-    /// one of its saved identity and account at the SSH generation connected now. When the server
-    /// is gone, untrusted or Off (`target` is `None`), or disconnected, that is all of them; when
-    /// its identity or account changed, the connection of the same generation closes too, since it
-    /// was authenticated for the old one. It never opens anything and does not wait.
+    /// one of its saved account at the SSH generation connected now, and only if that connection
+    /// authenticated the identity saved now. When the server is gone, untrusted or Off (`target` is
+    /// `None`), or disconnected, that is all of them; when its identity or account changed, the
+    /// connection of the same generation closes too, since it was authenticated for the old one.
+    /// When what reads may use changed, the server's sessions are told, so their open cards and
+    /// reads are answered and no new read is admitted until it connects again as saved. It never
+    /// opens anything and does not wait.
     fn retire_transports(&mut self, server: &str, target: Option<&Target>) {
-        let now = match (target, self.ssh.get(server).copied().flatten()) {
-            (Some(target), Some(generation)) => Some(Transport {
-                identity: target.identity.clone(),
-                account: target.profile.username.clone(),
-                generation,
-            }),
-            _ => None,
-        };
+        let now = target
+            .map(|target| self.executor_identity(target))
+            .filter(executor::Identity::connected);
         let before = self.transports.insert(server.to_owned(), now.clone());
-        let renewed = matches!((&before, &now), (Some(Some(before)), Some(now))
-            if before.identity != now.identity || before.account != now.account);
-        let keep = now
-            .as_ref()
-            .filter(|_| !renewed)
-            .map(|transport| (transport.account.as_str(), transport.generation));
-        self.worker.pool().end_server(server, keep);
+        self.worker.pool().end_server(server, now.as_ref());
+        if let Some(target) = target
+            && before.as_ref() != Some(&now)
+        {
+            let connection = self.connection(target);
+            self.worker
+                .identity_changed(server, &target.profile.username, connection);
+        }
     }
 
     /// Answers the consent cards whose time ran out.
@@ -743,19 +750,30 @@ pub(crate) mod tests {
         level: Level,
         username: &str,
     ) {
+        save_server_at(settings, key, level, username, ("web-01.example.net", 22));
+    }
+
+    /// Saves the server at `address`, trusting host key `key` there.
+    pub(crate) fn save_server_at(
+        settings: &std::path::Path,
+        key: u8,
+        level: Level,
+        username: &str,
+        (address, port): (&str, u16),
+    ) {
         let store = ConfigStore::at(settings.to_path_buf());
         let mut config = store.load().unwrap();
         let mut profile = ServerProfile {
             id: "server-1".into(),
             name: "Web".into(),
-            host: "web-01.example.net".into(),
-            port: 22,
+            host: address.into(),
+            port,
             username: username.into(),
             ..ServerProfile::default()
         };
         config.trusted_hosts.clear();
         config
-            .trust_host(&profile.host, 22, &fingerprint(key))
+            .trust_host(&profile.host, port, &fingerprint(key))
             .unwrap();
         let identity = servers::identity(&config, &profile).unwrap();
         set_permission(
@@ -775,6 +793,16 @@ pub(crate) mod tests {
 
     fn host(level: Level) -> (Host<NoTools>, Asked, tempfile::TempDir) {
         host_with(level, NoTools)
+    }
+
+    /// The server's SSH connection at `generation`, authenticated as the identity saved now.
+    pub(crate) fn connected<H: ToolHost>(host: &Host<H>, server: &str, generation: u64) -> Command {
+        let target = host.target(server).expect("a saved, trusted server");
+        Command::Connected {
+            server: server.into(),
+            generation: Some(generation),
+            authenticated: Some(target.identity),
+        }
     }
 
     fn host_with<H: ToolHost>(level: Level, tools: H) -> (Host<H>, Asked, tempfile::TempDir) {
@@ -954,11 +982,7 @@ pub(crate) mod tests {
     /// A conversation with a pending consent card, on a connected server.
     fn with_a_card() -> (Host<Reads>, Asked, tempfile::TempDir, String) {
         let (mut host, asked, root) = host_with(Level::AskBeforeContent, Reads);
-        host.handle(Command::Connected {
-            server: "server-1".into(),
-            generation: Some(1),
-        })
-        .unwrap();
+        host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
@@ -972,11 +996,7 @@ pub(crate) mod tests {
     /// A host on a gated reader with a conversation on server-1, connected at generation 1.
     fn gated() -> (Host<Gate>, Asked, tempfile::TempDir, String, Arc<Gate>) {
         let (mut host, asked, root) = host_with(Level::AskBeforeContent, Gate::default());
-        host.handle(Command::Connected {
-            server: "server-1".into(),
-            generation: Some(1),
-        })
-        .unwrap();
+        host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
@@ -1055,14 +1075,10 @@ pub(crate) mod tests {
     /// refresh with nothing changed closes nothing.
     #[test]
     fn the_old_transport_closes_whatever_the_server_became() {
-        let identity = executor::Identity {
+        let disconnected = Command::Connected {
             server: "server-1".into(),
-            account: "deploy".into(),
-            ssh_generation: Some(1),
-        };
-        let connected = |generation| Command::Connected {
-            server: "server-1".into(),
-            generation,
+            generation: None,
+            authenticated: None,
         };
         type Change = fn(&mut Host<Gate>);
         let changes: [(&str, Change); 5] = [
@@ -1086,6 +1102,7 @@ pub(crate) mod tests {
         for (change, save) in changes {
             for by_call in [false, true] {
                 let (mut host, _asked, _root, session, gate) = gated();
+                let identity = host.transports["server-1"].clone().expect("connected");
                 host.on_event(read_call(&host, &session, 1));
                 host.finish_reads();
                 assert_eq!(gate.open_links().len(), 1, "{change}");
@@ -1093,7 +1110,7 @@ pub(crate) mod tests {
                 assert!(gate.closed().is_empty(), "{change}: nothing changed yet");
                 save(&mut host);
                 match change {
-                    "reconnected" => drop(host.handle(connected(Some(2)))),
+                    "reconnected" => drop(host.handle(connected(&host, "server-1", 2))),
                     _ if by_call => drop(host.on_event(read_call(&host, &session, 2))),
                     _ => host.refresh_all(),
                 }
@@ -1104,11 +1121,76 @@ pub(crate) mod tests {
                 );
                 assert!(gate.open_links().is_empty(), "{change}");
                 if change == "off, then disconnected" {
-                    host.handle(connected(None)).unwrap();
+                    host.handle(disconnected.clone()).unwrap();
                 }
                 host.refresh_all();
                 assert_eq!(gate.closed().len(), 1, "{change}: closed once");
             }
+        }
+    }
+
+    /// Slice 6 review 2, P1: a connection authenticated for one identity never serves another.
+    /// After a saved change of the host key, the host or the port with no new connection, a new
+    /// conversation's read reaches no reader, and neither does one through a connection reported
+    /// for the old identity. Once the server connects again as saved, it reads.
+    #[test]
+    fn a_changed_identity_needs_a_fresh_authenticated_connection() {
+        let changes: [(&str, u8, (&str, u16)); 3] = [
+            ("host key", 7, ("web-01.example.net", 22)),
+            ("host", 42, ("web-02.example.net", 22)),
+            ("port", 42, ("web-01.example.net", 2222)),
+        ];
+        for (change, key, address) in changes {
+            let (mut host, asked, _root, old, gate) = gated();
+            let before = host.target("server-1").unwrap().identity;
+            host.on_event(read_call(&host, &old, 1));
+            host.finish_reads();
+            assert_eq!(gate.entered(), 1);
+            let settings = host.settings.clone();
+            save_server_at(&settings, key, Level::AskBeforeContent, "deploy", address);
+            host.refresh_all();
+            assert_eq!(gate.closed().len(), 1, "{change}: the old link closes");
+            let Ok(Done::Shown(new)) = host.handle(send(&host, "server-1", None)) else {
+                panic!("{change}: a new conversation");
+            };
+            assert_ne!(new, old);
+            host.on_event(read_call(&host, &new, 2));
+            host.finish_reads();
+            assert_eq!(
+                gate.entered(),
+                1,
+                "{change}: nothing read without a new connection"
+            );
+            assert!(host.view("server-1", &new).cards.is_empty(), "{change}");
+            assert_eq!(
+                kinds(&asked).last(),
+                Some(&serde_json::json!("not_connected"))
+            );
+
+            // A new generation that authenticated the old identity serves nothing either.
+            host.handle(Command::Connected {
+                server: "server-1".into(),
+                generation: Some(2),
+                authenticated: Some(before),
+            })
+            .unwrap();
+            host.on_event(read_call(&host, &new, 3));
+            host.finish_reads();
+            assert_eq!(
+                gate.entered(),
+                1,
+                "{change}: not through a connection for the old one"
+            );
+
+            host.handle(connected(&host, "server-1", 3)).unwrap();
+            host.on_event(read_call(&host, &new, 4));
+            host.finish_reads();
+            assert_eq!(
+                gate.entered(),
+                2,
+                "{change}: a fresh connection as saved reads"
+            );
+            assert_eq!(host.view("server-1", &new).cards.len(), 1, "{change}");
         }
     }
 
@@ -1120,11 +1202,7 @@ pub(crate) mod tests {
         host.on_event(read_call(&host, &session, 1));
         host.finish_reads();
         let old = gate.open_links();
-        host.handle(Command::Connected {
-            server: "server-1".into(),
-            generation: Some(2),
-        })
-        .unwrap();
+        host.handle(connected(&host, "server-1", 2)).unwrap();
         host.on_event(read_call(&host, &session, 2));
         host.finish_reads();
         let new = gate.open_links();
@@ -1143,11 +1221,7 @@ pub(crate) mod tests {
     fn a_read_finishing_after_a_saved_change_sends_nothing_it_read() {
         use super::super::reader::tests::until;
         let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Gate::default());
-        host.handle(Command::Connected {
-            server: "server-1".into(),
-            generation: Some(1),
-        })
-        .unwrap();
+        host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
@@ -1198,11 +1272,7 @@ pub(crate) mod tests {
     fn run_again_checks_the_saved_binding_first() {
         for changed in [true, false] {
             let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Reads);
-            let connected = Command::Connected {
-                server: "server-1".into(),
-                generation: Some(1),
-            };
-            host.handle(connected).unwrap();
+            host.handle(connected(&host, "server-1", 1)).unwrap();
             let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
                 panic!("a new conversation")
             };

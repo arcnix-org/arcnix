@@ -121,8 +121,9 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// The conversations of the last runtime, kept while none runs.
     handover: Option<Handover>,
     checked: Option<Instant>,
-    /// Each server's SSH connection generation, kept across restarts and while no runtime runs.
-    ssh: HashMap<String, Option<u64>>,
+    /// Each server's SSH connection generation and the identity it authenticated, kept across
+    /// restarts and while no runtime runs.
+    ssh: HashMap<String, (Option<u64>, Option<super::servers::Identity>)>,
     /// Where messages go now, while a runtime runs; kept current with the saved configuration.
     destination: Option<Destination>,
     /// The provider, model and endpoint the running runtime was started with.
@@ -254,10 +255,11 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         match self.launch() {
             Ok(mut host) => {
                 // Connections first: the conversations handed over are opened with them.
-                for (server, generation) in &self.ssh {
+                for (server, (generation, authenticated)) in &self.ssh {
                     let connected = Command::Connected {
                         server: server.clone(),
                         generation: *generation,
+                        authenticated: authenticated.clone(),
                     };
                     let _ = host.handle(connected);
                 }
@@ -382,8 +384,14 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
 
     /// Runs a command after the check, so it reaches the runtime of the current settings.
     pub fn handle(&mut self, command: Command) -> Result<Done, Refusal> {
-        if let Command::Connected { server, generation } = &command {
-            self.ssh.insert(server.clone(), *generation);
+        if let Command::Connected {
+            server,
+            generation,
+            authenticated,
+        } = &command
+        {
+            self.ssh
+                .insert(server.clone(), (*generation, authenticated.clone()));
         }
         self.check();
         match &mut self.host {
@@ -524,6 +532,19 @@ mod tests {
     }
 
     /// A message as the panel sends it: for the destination shown now.
+    /// The identity saved for server-1, which its connections in these tests authenticated.
+    fn saved_identity(settings: &std::path::Path) -> super::super::servers::Identity {
+        let config = crate::config::store::ConfigStore::at(settings.to_path_buf())
+            .load()
+            .unwrap();
+        let profile = config
+            .servers
+            .iter()
+            .find(|profile| profile.id == "server-1")
+            .unwrap();
+        super::super::servers::identity(&config, profile).unwrap()
+    }
+
     fn send(supervisor: &Supervisor<NoReads, Scripted, Keys>, session: Option<&str>) -> Command {
         let expected = supervisor.destination().map_or(
             Expected {
@@ -850,6 +871,7 @@ mod tests {
         let connected = |generation| Command::Connected {
             server: "server-1".into(),
             generation: Some(generation),
+            authenticated: Some(saved_identity(&settings)),
         };
         supervisor.handle(connected(4)).unwrap();
         let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
@@ -961,6 +983,7 @@ mod tests {
         let connected = Command::Connected {
             server: "server-1".into(),
             generation: Some(1),
+            authenticated: Some(saved_identity(&settings)),
         };
         supervisor.handle(connected).unwrap();
         let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
