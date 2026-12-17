@@ -20,7 +20,7 @@ use arcnix_core::software::octos;
 use serde_json::Value;
 
 use super::assistant_ui::Keychain;
-use super::copilot_panel::{CardView, Phase, View};
+use super::copilot_panel::{CardView, Phase, RerunView, View};
 use crate::*;
 
 /// How long the thread waits for input before its periodic work.
@@ -79,6 +79,7 @@ fn view_of(view: ConversationView) -> View {
         items: view.items,
         cards: view.cards.iter().map(CardView::of).collect(),
         questions: view.questions,
+        reruns: view.reruns.iter().map(RerunView::of).collect(),
         drafts: view.drafts,
         running: view.running,
         registered: view.registered,
@@ -92,7 +93,7 @@ fn server_of(command: &Command) -> Option<&str> {
         | Command::Answer { server, .. }
         | Command::Connected { server, .. }
         | Command::Refresh { server } => Some(server),
-        Command::Stop { .. } | Command::Decide { .. } => None,
+        Command::Stop { .. } | Command::Decide { .. } | Command::Rerun { .. } => None,
     }
 }
 

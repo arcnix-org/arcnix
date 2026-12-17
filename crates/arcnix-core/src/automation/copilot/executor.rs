@@ -18,9 +18,14 @@
 //!   account, the settings revision, the recipient, the registration, the permission and the card's
 //!   deadline. It happens under the lock every change takes, so a change either comes first and
 //!   nothing is sent, or waits until the result is written.
+//! - **A re-run is bound once (design: Re-run path, stage 2).** A content call that arrives without
+//!   `confirm_required` follows the runtime's own approval to repeat it. It is read only when the
+//!   person allowed that repeat on a re-run card, matched by connection, session, turn, tool call,
+//!   tool and argument digest, and each allowed repeat binds one call. Any other is refused. What
+//!   it reads still opens its own card.
 //! - **Changes void their own work.** A lowered permission, a lost or replaced SSH connection, or
 //!   new settings answer the affected open cards at once. Cards of other servers are untouched.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -414,10 +419,24 @@ struct Record {
     card: Option<Card>,
 }
 
+/// A repeat the person allowed: the call it lets through.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Rerun {
+    pub generation: u64,
+    pub session_id: String,
+    pub turn_id: String,
+    pub tool_call_id: String,
+    pub tool: String,
+    /// The digest of the arguments the person saw.
+    pub args_digest: String,
+}
+
 struct Inner {
     context: Context,
     records: HashMap<String, Record>,
     occurrences: HashMap<Occurrence, String>,
+    /// Allowed repeats, each binding one call.
+    reruns: HashSet<Rerun>,
     /// Each turn's calls and result bytes so far, by session and turn.
     turns: HashMap<(String, String), Usage>,
 }
@@ -441,6 +460,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 context,
                 records: HashMap::new(),
                 occurrences: HashMap::new(),
+                reruns: HashSet::new(),
                 turns: HashMap::new(),
             }),
             host,
@@ -525,11 +545,29 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             let checked = if over {
                 Err(Kind::LimitReached)
             } else if args_digest(&call.args) == call.args_digest {
-                inner.bind(&call, generation).and_then(|binding| {
-                    args::parse(&call.name, &call.args)
+                let bound = inner.bind(&call, generation);
+                let rerun = Rerun {
+                    generation,
+                    session_id: call.session_id.clone(),
+                    turn_id: call.turn_id.clone(),
+                    tool_call_id: call.tool_call_id.clone(),
+                    tool: call.name.clone(),
+                    args_digest: call.args_digest.clone(),
+                };
+                match bound {
+                    // Without the app's confirmation only after an allowed repeat, once.
+                    Ok(binding)
+                        if binding.class == ToolClass::Content
+                            && !call.confirm_required
+                            && !inner.reruns.remove(&rerun) =>
+                    {
+                        Err(Kind::NotApproved)
+                    }
+                    Ok(binding) => args::parse(&call.name, &call.args)
                         .map(|args| (binding, args))
-                        .map_err(|_| Kind::InvalidArgs)
-                })
+                        .map_err(|_| Kind::InvalidArgs),
+                    Err(kind) => Err(kind),
+                }
             } else {
                 Err(Kind::NotApproved)
             };
@@ -701,10 +739,28 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         self.lock().turns.remove(&turn);
     }
 
+    /// The person allowed a repeat: one call matching it may be read without the app's
+    /// confirmation, and still asks before anything is sent.
+    pub fn allow_rerun(&self, rerun: Rerun) {
+        self.lock().reruns.insert(rerun);
+    }
+
+    /// Whether an allowed repeat still waits for its call.
+    pub fn awaits_rerun(&self, rerun: &Rerun) -> bool {
+        self.lock().reruns.contains(rerun)
+    }
+
+    /// Forgets an allowed repeat whose call did not come. The worker forgets each when its card
+    /// ends: on expiry, at the end of its turn, and when its session or SSH connection goes.
+    pub fn forget_rerun(&self, rerun: &Rerun) {
+        self.lock().reruns.remove(rerun);
+    }
+
     pub fn retire(&self) -> Vec<String> {
         let mut inner = self.lock();
         inner.context.retired = true;
         inner.turns.clear();
+        inner.reruns.clear();
         inner.void_where(|_| true)
     }
 

@@ -4553,7 +4553,6 @@ Copilot 已在另一个 Arcnix 窗口中打开。	The copilot is open in another
 这个请求是针对另一台服务器或另一个账号发出的。请拒绝。	This request was made for another server or account. Decline it.
 发出这个请求后 AI 服务商已更改。请拒绝，如有需要再重新询问。	The AI provider changed after this was asked. Decline it, and ask again if needed.
 这个请求已过期。	This request expired.
-Copilot 请求重复一次结果已丢失的服务器查询。该请求已被拒绝；如仍需要，请重新提问。	The copilot asked to repeat a server lookup whose result was lost. It was declined; ask again if you still need it.
 Copilot 请求了一种 Arcnix 不使用的批准。该请求已被拒绝。	The copilot asked for an approval Arcnix does not use. It was declined.
 发送到	Goes to
 Copilot 设置已更改，正在重新启动…	The copilot settings changed. Restarting…
@@ -4566,3 +4565,9 @@ Arcnix 中已没有这台服务器。	This server is no longer in Arcnix.
 此轮已达到 20 分钟的上限，Arcnix 已将其停止。	This turn reached the 20-minute limit, so Arcnix stopped it.
 建议的命令：	Suggested command:
 调整 Copilot 面板宽度	Resize copilot panel
+消息发送后，它的去向发生了变化，因此没有发送。请查看面板后重新发送。	Where this message would go changed after you sent it, so it was not sent. Check the panel and send it again.
+要重新运行吗？上一次的结果未知	Run again? The earlier outcome is unknown
+Copilot 会重新读取。发送任何内容之前，你会先看到它读取的内容。	The copilot reads it again. You see what it read before anything is sent.
+重新运行	Run again
+Copilot 请求重复一次服务器读取，但 Arcnix 无法将其与此对话对应。该请求已被拒绝。	The copilot asked to repeat a server read that Arcnix could not match to this conversation. It was declined.
+重复服务器读取的请求已过期。	The request to repeat a server read expired.

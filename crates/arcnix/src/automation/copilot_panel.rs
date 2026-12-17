@@ -13,7 +13,7 @@ use std::time::Instant;
 use arcnix_core::automation::copilot::executor::Card;
 use arcnix_core::automation::copilot::host::Command;
 use arcnix_core::automation::copilot::servers::Level;
-use arcnix_core::automation::copilot::worker::{Item, Question};
+use arcnix_core::automation::copilot::worker::{Item, Question, RerunCard};
 use arcnix_core::automation::copilot::{
     runtime as copilot_runtime, servers as copilot_servers, settings as copilot_settings,
 };
@@ -74,6 +74,8 @@ pub(crate) struct View {
     pub(crate) items: Vec<Item>,
     pub(crate) cards: Vec<CardView>,
     pub(crate) questions: Vec<Question>,
+    /// Requests to repeat a read whose outcome is unknown.
+    pub(crate) reruns: Vec<RerunView>,
     /// Text the runtime did not keep, offered back for the composer.
     pub(crate) drafts: Vec<String>,
     pub(crate) running: bool,
@@ -184,6 +186,25 @@ pub(crate) fn can_send(status: &Status, view: Option<&View>, composer: &str) -> 
     *status == Status::Ready
         && view.is_none_or(|view| view.read_only.is_none())
         && !composer.trim().is_empty()
+}
+
+/// A re-run card (design: Re-run path): what the copilot asks to read again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RerunView {
+    pub(crate) approval_id: String,
+    pub(crate) tool: String,
+    /// The arguments, as the runtime asked to repeat them.
+    pub(crate) args: String,
+}
+
+impl RerunView {
+    pub(crate) fn of(card: &RerunCard) -> Self {
+        Self {
+            approval_id: card.approval_id.clone(),
+            tool: card.rerun.tool.clone(),
+            args: card.args.to_string(),
+        }
+    }
 }
 
 /// A consent card: the frozen snapshot and destination the executor made, and what the panel
@@ -535,6 +556,10 @@ impl Ui {
         self.copilot_command(Command::Decide { call_id, allow });
     }
 
+    fn copilot_rerun(&self, approval_id: String, allow: bool) {
+        self.copilot_command(Command::Rerun { approval_id, allow });
+    }
+
     fn copilot_answer(&self, question_id: &str, label: Option<String>) {
         let command = self.state.with(|s| {
             let server = s.selected.clone()?;
@@ -744,6 +769,37 @@ fn card_widget(ui: Ui, card: CardView) -> impl Widget {
         ))
 }
 
+/// "Run again?": the read whose outcome is unknown, and what allowing it does.
+fn rerun_widget(ui: Ui, rerun: RerunView) -> impl Widget {
+    let (run, decline) = (ui.clone(), ui);
+    let (run_id, decline_id) = (rerun.approval_id.clone(), rerun.approval_id.clone());
+    col()
+        .class("copilot-card")
+        .name(i18n::bind("Run again? The earlier outcome is unknown"))
+        .fill((
+            text()
+                .class("copilot-card-title")
+                .content(i18n::bind("Run again? The earlier outcome is unknown")),
+            text()
+                .class("subtle")
+                .selectable(true)
+                .content(format!("{} · {}", rerun.tool, rerun.args)),
+            text().class("subtle").content(i18n::bind(
+                "The copilot reads it again. You see what it read before anything is sent.",
+            )),
+            row().class("copilot-card-actions").fill((
+                sapid::button()
+                    .class("button primary")
+                    .label(i18n::bind("Run again"))
+                    .on_press(move || run.copilot_rerun(run_id.clone(), true)),
+                sapid::button()
+                    .class("button")
+                    .label(i18n::bind("Decline"))
+                    .on_press(move || decline.copilot_rerun(decline_id.clone(), false)),
+            )),
+        ))
+}
+
 fn question_widget(ui: Ui, question: Question) -> impl Widget {
     let state = ui.state;
     let options: Vec<String> = question
@@ -816,7 +872,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let (send, stop, cards, questions, drafts) =
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
-    let (returned, restart, sizing) = (ui.clone(), ui.clone(), ui.clone());
+    let (returned, restart, sizing, reruns) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
     col()
         .class("copilot-panel")
         .name(i18n::bind("Copilot"))
@@ -914,6 +970,9 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 each(state.map(|s| view(s).map(|v| v.cards.clone()).unwrap_or_default()))
                     .key(|card| card.call_id.clone())
                     .children(move |item| card_widget(cards.clone(), item.value.get())),
+                each(state.map(|s| view(s).map(|v| v.reruns.clone()).unwrap_or_default()))
+                    .key(|rerun| rerun.approval_id.clone())
+                    .children(move |item| rerun_widget(reruns.clone(), item.value.get())),
                 each(state.map(|s| view(s).map(|v| v.questions.clone()).unwrap_or_default()))
                     .key(|question| question.question_id.clone())
                     .children(move |item| question_widget(questions.clone(), item.value.get())),
@@ -1157,6 +1216,7 @@ mod tests {
         items: Vec::new(),
         cards: Vec::new(),
         questions: Vec::new(),
+        reruns: Vec::new(),
         drafts: Vec::new(),
         running: false,
         registered: false,
@@ -1282,6 +1342,35 @@ mod tests {
         assert!(
             html.contains("docs") && html.contains("chart"),
             "the link text stays"
+        );
+    }
+
+    /// A re-run card shows the tool and the arguments the runtime asked to repeat.
+    #[test]
+    fn a_rerun_card_shows_what_would_be_read_again() {
+        use arcnix_core::automation::copilot::executor::Rerun;
+        let args = serde_json::json!({"path": "/etc/nginx/nginx.conf"});
+        let card = RerunCard {
+            approval_id: "ap-1".into(),
+            rerun: Rerun {
+                generation: 1,
+                session_id: "S".into(),
+                turn_id: "T".into(),
+                tool_call_id: "tc-1".into(),
+                tool: "arcnix.files.read".into(),
+                args_digest: "sha256:x".into(),
+            },
+            args,
+            allowed: false,
+            until: Instant::now(),
+        };
+        assert_eq!(
+            RerunView::of(&card),
+            RerunView {
+                approval_id: "ap-1".into(),
+                tool: "arcnix.files.read".into(),
+                args: r#"{"path":"/etc/nginx/nginx.conf"}"#.into(),
+            }
         );
     }
 

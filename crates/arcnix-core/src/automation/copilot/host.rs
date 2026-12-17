@@ -22,7 +22,7 @@ use super::executor::{self, Card, Decision, ToolClass, ToolHost};
 use super::runtime::{Layout, Snapshot};
 use super::servers::{self, Identity, Level};
 use super::session::{Blocked, SendError};
-use super::worker::{Bound, Carried, Checks, Item, Question, Sent, Worker};
+use super::worker::{Bound, Carried, Checks, Item, Question, RerunCard, Sent, Worker};
 use crate::config::model::ServerProfile;
 use crate::config::store::ConfigStore;
 
@@ -49,6 +49,11 @@ pub enum Command {
         session: String,
         question_id: String,
         answers: Value,
+    },
+    /// The person's answer to a re-run card.
+    Rerun {
+        approval_id: String,
+        allow: bool,
     },
     /// The server's SSH connection was made (its generation) or lost (`None`).
     Connected {
@@ -148,6 +153,8 @@ pub struct ConversationView {
     pub items: Vec<Item>,
     pub cards: Vec<Card>,
     pub questions: Vec<Question>,
+    /// Requests to repeat a read whose outcome is unknown.
+    pub reruns: Vec<RerunCard>,
     pub drafts: Vec<String>,
     pub running: bool,
     /// Whether the session's tools are registered on the current connection.
@@ -485,6 +492,21 @@ impl<H: ToolHost> Host<H> {
                 self.worker.decide(&call_id, decision);
                 Ok(Done::Nothing)
             }
+            Command::Rerun { approval_id, allow } => {
+                if allow {
+                    // Allow lets a read through: the card's session must still hold, as saved now.
+                    let session = self
+                        .worker
+                        .reruns()
+                        .find(|card| card.approval_id == approval_id)
+                        .map(|card| card.rerun.session_id.clone());
+                    if let Some(session) = session {
+                        self.refresh_session(&session);
+                    }
+                }
+                self.worker.rerun(&approval_id, allow, Instant::now());
+                Ok(Done::Nothing)
+            }
             Command::Answer {
                 server,
                 session,
@@ -592,6 +614,12 @@ impl<H: ToolHost> Host<H> {
                 .worker
                 .questions()
                 .filter(|question| question.session_id == session)
+                .cloned()
+                .collect(),
+            reruns: self
+                .worker
+                .reruns()
+                .filter(|card| card.rerun.session_id == session)
                 .cloned()
                 .collect(),
             drafts: self
@@ -892,6 +920,67 @@ pub(crate) mod tests {
             let answered = results(&asked);
             assert_eq!(answered.len(), 1, "{name}");
             assert!(!answered[0].to_string().contains("listen 80"), "{name}");
+        }
+    }
+
+    /// Run again on a re-run card checks the binding as saved first: after a host-key change the
+    /// card ends and the runtime is told no; unchanged, the repeat is approved.
+    #[test]
+    fn run_again_checks_the_saved_binding_first() {
+        for changed in [true, false] {
+            let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Reads);
+            let connected = Command::Connected {
+                server: "server-1".into(),
+                generation: Some(1),
+            };
+            host.handle(connected).unwrap();
+            let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+                panic!("a new conversation")
+            };
+            let turn = host.worker().running(&session).unwrap().to_owned();
+            let args = serde_json::json!({"path": "/etc/nginx/nginx.conf"});
+            host.on_event(Event::Inbound(super::super::connection::Inbound {
+                generation: host.worker().generation(),
+                seq: 0,
+                method: "approval/requested".into(),
+                params: serde_json::json!({
+                    "session_id": session, "approval_id": "ap-1", "turn_id": turn,
+                    "tool_name": "arcnix_files_read", "title": "Run again?", "body": "",
+                    "typed_details": {"kind": "host_tool", "host_tool": {
+                        "app": "arcnix", "tool": "arcnix.files.read", "args": args,
+                        "risk": "read", "outward": true, "calling_session_id": session,
+                        "tool_call_id": "tc-1",
+                    }},
+                }),
+                id: None,
+            }));
+            assert_eq!(host.view("server-1", &session).reruns.len(), 1);
+            if changed {
+                save_server(&host.settings.clone(), 7, Level::AskBeforeContent);
+            }
+            let rerun = Command::Rerun {
+                approval_id: "ap-1".into(),
+                allow: true,
+            };
+            host.handle(rerun).unwrap();
+            let decisions = || {
+                asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(method, _)| method == "approval/respond")
+                    .map(|(_, params)| params["decision"].clone())
+                    .collect::<Vec<_>>()
+            };
+            for _ in 0..200 {
+                if !decisions().is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let expected = if changed { "deny" } else { "approve" };
+            assert_eq!(decisions(), [serde_json::json!(expected)], "{changed}");
+            assert!(host.view("server-1", &session).reruns.is_empty());
         }
     }
 
