@@ -1864,6 +1864,32 @@ impl RemoteSession {
 
     /// A partial listing is suitable for display, but never for a tree operation.
     pub fn browse_dir(&self, path: &str) -> Result<DirectoryListing> {
+        let (listing, _) = self.browse_dir_within(path, usize::MAX, &|| true)?;
+        Ok(listing)
+    }
+
+    /// What `path` resolves to on the server, following links (`realpath`). A path that does not
+    /// exist does not resolve.
+    pub fn resolve_path(&self, path: &str) -> Result<String> {
+        validate_path(path)?;
+        let resolved = self
+            .sftp()?
+            .realpath_bytes(Path::new(path))
+            .context("Cannot resolve remote path")?;
+        let resolved = String::from_utf8(resolved).context("Remote path is not UTF-8")?;
+        validate_path(&resolved)?;
+        Ok(resolved)
+    }
+
+    /// Like [`Self::browse_dir`], but stops taking entries once their names and paths reach
+    /// `limit` bytes, or as soon as `active` turns false (which fails the listing). Returns
+    /// whether every entry was taken; entries are in the server's order.
+    pub fn browse_dir_within(
+        &self,
+        path: &str,
+        limit: usize,
+        active: &dyn Fn() -> bool,
+    ) -> Result<(DirectoryListing, bool)> {
         validate_path(path)?;
         let canonical = self
             .sftp()?
@@ -1874,6 +1900,8 @@ impl RemoteSession {
         validate_path(&canonical)?;
         let mut entries = Vec::new();
         let mut skipped_unsupported = 0;
+        let mut taken = 0usize;
+        let mut complete = true;
         let mut directory = self
             .sftp()?
             .opendir(Path::new(&canonical))
@@ -1881,6 +1909,7 @@ impl RemoteSession {
         while let Some((filename, stat)) =
             next_child(&mut directory).context("Cannot list remote directory")?
         {
+            ensure!(active(), "Listing stopped");
             ensure!(
                 entries.len() + skipped_unsupported < TREE_ENTRY_LIMIT,
                 "目录超过 {TREE_ENTRY_LIMIT} 个项目"
@@ -1890,6 +1919,13 @@ impl RemoteSession {
                 continue;
             };
             let path = format!("{}/{name}", canonical.trim_end_matches('/'));
+            // Each entry's name and path, and room for its other fields.
+            let size = name.len() + path.len() + 64;
+            if taken.saturating_add(size) > limit {
+                complete = false;
+                break;
+            }
+            taken += size;
             validate_path(&path)?;
             let is_symlink = stat.file_type().is_symlink();
             let is_dir = stat.is_dir()
@@ -1910,11 +1946,14 @@ impl RemoteSession {
             });
         }
         crate::files::local::sort_entries(&mut entries);
-        Ok(DirectoryListing {
-            path: canonical,
-            entries,
-            skipped_unsupported,
-        })
+        Ok((
+            DirectoryListing {
+                path: canonical,
+                entries,
+                skipped_unsupported,
+            },
+            complete,
+        ))
     }
     pub fn create_file(&self, path: &str) -> Result<()> {
         validate_path(path)?;

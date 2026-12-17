@@ -1,7 +1,8 @@
 //! The copilot's server reader against the loopback-only tools/sftp_fixture.py server (owner
 //! decision D5): the fixture's test account and temporary files only, no other host.
-//! Run with ARCNIX_TEST_SSH_ADDR=127.0.0.1:<port> cargo test -p arcnix-core --test
-//! copilot_reads_integration -- --ignored.
+//! Run with ARCNIX_TEST_SSH_ADDR=127.0.0.1:<port> and ARCNIX_TEST_FIXTURE=<its ready file>
+//! cargo test -p arcnix-core --test copilot_reads_integration -- --ignored. Tests plant synthetic
+//! files in the fixture's temporary root, under names of their own.
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -179,5 +180,115 @@ fn an_interrupted_session_fails_at_once() -> Result<()> {
     let started = Instant::now();
     assert!(session.exec("uname -s").is_err());
     assert!(started.elapsed() < Duration::from_secs(5));
+    Ok(())
+}
+
+/// The fixture's temporary root, from its ready file.
+fn fixture_root() -> Result<std::path::PathBuf> {
+    let ready = std::env::var("ARCNIX_TEST_FIXTURE").context("Set ARCNIX_TEST_FIXTURE")?;
+    let ready: Value = serde_json::from_slice(&std::fs::read(ready)?)?;
+    let root = ready["root"]
+        .as_str()
+        .context("ready file names its root")?;
+    Ok(root.into())
+}
+
+/// Review 2, P1: paths on the never-sent list are refused before anything is read, whether asked
+/// for directly or reached through a link, and so is any file read through a link. An ordinary
+/// file still reads. Nothing the excluded files hold reaches a result.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires loopback SSH fixture"]
+fn excluded_paths_and_links_are_never_read() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = fixture_root()?;
+    let marker = "SYNTHETIC-EXCLUDED-MARKER";
+    std::fs::create_dir_all(root.join(".ssh"))?;
+    std::fs::write(root.join(".ssh/copilot-marker.txt"), format!("{marker}\n"))?;
+    std::fs::create_dir_all(root.join("copilot-keys"))?;
+    std::fs::write(root.join("copilot-keys/id_ed25519"), format!("{marker}\n"))?;
+    for (link, target) in [
+        ("copilot-to-ssh.txt", ".ssh/copilot-marker.txt"),
+        ("copilot-to-welcome.txt", "welcome.txt"),
+    ] {
+        let _ = std::fs::remove_file(root.join(link));
+        symlink(root.join(target), root.join(link))?;
+    }
+
+    let reads = ServerReads::default();
+    let (opener, identity) = opener(1)?;
+    reads.connected(opener);
+    let read = |path: &str| Args::Read {
+        path: path.into(),
+        start: 1,
+        end: 10,
+    };
+    let positive = fetch(&reads, 1, &identity, &read("/welcome.txt"));
+    assert!(positive.is_ok(), "an ordinary file reads: {positive:?}");
+    for path in [
+        "/.ssh/copilot-marker.txt",
+        "/copilot-to-ssh.txt",
+        "/copilot-to-welcome.txt",
+        "/copilot-keys/id_ed25519",
+        "/copilot-no-such-folder/missing.txt",
+    ] {
+        let result = fetch(&reads, 1, &identity, &read(path));
+        assert!(result.is_err(), "{path}: {result:?}");
+        assert!(!format!("{result:?}").contains(marker), "{path}");
+    }
+    let list = |path: &str| fetch(&reads, 1, &identity, &Args::List { path: path.into() });
+    assert!(list("/.ssh").is_err(), "an excluded folder is not listed");
+    let keys = list("/copilot-keys").unwrap();
+    assert!(!keys.to_string().contains(marker), "names only");
+    Ok(())
+}
+
+/// Review 2, P2: a listing takes entries only up to the read's byte limit, then says there are
+/// more and claims no total; within the limit it is complete and counted.
+#[test]
+#[ignore = "requires loopback SSH fixture"]
+fn a_listing_stops_at_its_read_limit() -> Result<()> {
+    let reads = ServerReads::default();
+    let (opener, identity) = opener(1)?;
+    reads.connected(opener);
+    let list = |limit: usize| {
+        reads.fetch(&Fetch {
+            link: Link(1),
+            args: &Args::List { path: "/".into() },
+            identity: &identity,
+            cancel: &AtomicBool::new(false),
+            limit,
+        })
+    };
+    let whole = list(LIMIT).unwrap();
+    let total = whole["total"].as_u64().expect("complete within the limit");
+    assert!(total >= 2, "{whole}");
+    assert!(whole.get("more").is_none());
+
+    for limit in [1, 100] {
+        let cut = list(limit).unwrap();
+        assert_eq!(cut["more"], true, "{cut}");
+        assert!(cut.get("total").is_none(), "no total is claimed: {cut}");
+        let kept = cut["entries"].as_array().unwrap().len() as u64;
+        assert!(kept < total, "{limit}: {kept} of {total}");
+    }
+    let stopped = reads.fetch(&Fetch {
+        link: Link(1),
+        args: &Args::List { path: "/".into() },
+        identity: &identity,
+        cancel: &AtomicBool::new(true),
+        limit: LIMIT,
+    });
+    assert!(stopped.is_err(), "a stopped read lists nothing");
+
+    // A read told to stop while listing stops at the next entry.
+    let (session, _) = self::opener(2)?.0.open()?;
+    let seen = std::cell::Cell::new(0);
+    let active = || {
+        seen.set(seen.get() + 1);
+        seen.get() < 2
+    };
+    assert!(session.browse_dir_within("/", LIMIT, &active).is_err());
+    assert_eq!(seen.get(), 2, "it stopped at the second entry");
     Ok(())
 }

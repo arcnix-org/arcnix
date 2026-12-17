@@ -24,6 +24,12 @@
 //!   random key this process holds: Arcnix can recognise its own tokens, and nobody can learn or
 //!   guess the file's content from one. A file that is not UTF-8 text is refused.
 //!
+//! **Never read** (design: How consent works, step 2; the never-sent list): before a file is
+//! opened or a folder listed, its path is resolved on the server (`realpath`, following links),
+//! and the path asked for and the path it resolves to are both checked by [`excluded`]. A path
+//! that does not resolve is refused, and so is a file whose path resolves anywhere else, so a
+//! link never leads a read out of the path the person sees on the card.
+//!
 //! The tools that read the desktop (context, terminals) are not read here: they are refused.
 use std::cmp::Ordering;
 use std::sync::OnceLock;
@@ -63,7 +69,17 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
             service_status(&session.inspect_service(unit).map_err(failed)?)
         }
         Args::Disks => Ok(disks(&session.read_disk_inventory().map_err(failed)?)),
-        Args::List { path } => Ok(listing(session.browse_dir(path).map_err(failed)?)),
+        Args::List { path } => {
+            let resolved = session.resolve_path(path).map_err(failed)?;
+            if excluded(path) || excluded(&resolved) {
+                return Err(NEVER_READ.into());
+            }
+            let active = || !read.cancel.load(std::sync::atomic::Ordering::Acquire);
+            let (found, complete) = session
+                .browse_dir_within(&resolved, read.limit, &active)
+                .map_err(failed)?;
+            Ok(listing(found, complete))
+        }
         Args::Logs { unit, lines } => {
             if session.host_os().map_err(failed)? != HostOs::Linux {
                 return Err("Logs need a Linux server with systemd.".into());
@@ -80,6 +96,15 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
             ))
         }
         Args::Read { path, start, end } => {
+            let resolved = session.resolve_path(path).map_err(failed)?;
+            if excluded(path) || excluded(&resolved) {
+                return Err(NEVER_READ.into());
+            }
+            if resolved != *path {
+                return Err(
+                    "The path goes through a link: ask for the path it resolves to.".into(),
+                );
+            }
             let active = || !read.cancel.load(std::sync::atomic::Ordering::Acquire);
             let (bytes, version) = session
                 .read_versioned_file(path, read.limit, &active)
@@ -90,6 +115,46 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
             Err("This tool does not read the server.".into())
         }
     }
+}
+
+const NEVER_READ: &str = "This path is never read.";
+
+/// Whether `path` is on the never-sent list (design: Redaction inside Arcnix, step 3): anything
+/// under a `.ssh` folder (every account's, wherever its home is), the shadow password files and
+/// their backups, `/etc/ssl/private`, and files named like private keys. Checked on the path asked
+/// for and the path it resolves to.
+pub fn excluded(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let components: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    if components.contains(&".ssh") {
+        return true;
+    }
+    if matches!(
+        path,
+        "/etc/shadow" | "/etc/gshadow" | "/etc/shadow-" | "/etc/gshadow-"
+    ) || components.starts_with(&["etc", "ssl", "private"])
+    {
+        return true;
+    }
+    let name = components
+        .last()
+        .copied()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let key_names = [
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_ecdsa_sk",
+        "id_ed25519_sk",
+        "identity",
+    ];
+    key_names.contains(&name.as_str())
+        || (name.starts_with("ssh_host_") && name.ends_with("_key"))
+        || [".key", ".ppk", ".p12", ".pfx"]
+            .iter()
+            .any(|extension| name.ends_with(extension))
 }
 
 /// `{key: rows, ...base}` with as many of `rows`, in order, as fit [`METADATA_BUDGET`], and
@@ -390,14 +455,19 @@ fn entry(entry: &FileEntry) -> Value {
     })
 }
 
-/// A folder's entries: name, type, size and time, folders first, then by name.
-pub fn listing(mut listing: DirectoryListing) -> Value {
+/// A folder's entries: name, type, size and time, folders first, then by name. `complete` is
+/// whether every entry was read: if not, `more` says so and no total is claimed.
+pub fn listing(mut listing: DirectoryListing, complete: bool) -> Value {
     listing
         .entries
         .sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
     let mut base = Map::new();
     base.insert("path".into(), listing.path.clone().into());
-    base.insert("total".into(), listing.entries.len().into());
+    if complete {
+        base.insert("total".into(), listing.entries.len().into());
+    } else {
+        base.insert("more".into(), true.into());
+    }
     if listing.skipped_unsupported > 0 {
         base.insert("unreadable".into(), listing.skipped_unsupported.into());
     }
@@ -409,6 +479,55 @@ mod tests {
     use super::*;
     use crate::automation::copilot::args;
     use crate::observability::disks::{Disk, Partition};
+
+    /// Review 2, P1: the never-sent list, by path asked for or resolved, wherever the home is;
+    /// ordinary neighbours are not on it.
+    #[test]
+    fn the_never_sent_paths_are_excluded() {
+        for path in [
+            "/.ssh/review-marker.txt",
+            "/home/deploy/.ssh/authorized_keys",
+            "/root/.ssh",
+            "/root/.ssh/",
+            "/srv/app/.ssh/config",
+            "/etc/shadow",
+            "/etc/gshadow-",
+            "/etc/ssl/private",
+            "/etc/ssl/private/site.key",
+            "/etc/ssh/ssh_host_ed25519_key",
+            "/home/deploy/backup/id_rsa",
+            "/opt/certs/Client.P12",
+            "/home/deploy/putty.ppk",
+        ] {
+            assert!(excluded(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/etc/passwd",
+            "/etc/shadowsocks.json",
+            "/etc/ssh/ssh_host_ed25519_key.pub",
+            "/home/deploy/.ssh_backup_notes.txt",
+            "/home/deploy/id_rsa.pub",
+            "/etc/ssl/certs/site.pem",
+            "/srv/keys.txt",
+        ] {
+            assert!(!excluded(path), "{path}");
+        }
+    }
+
+    /// Review 2, P2: a listing cut short by its read limit claims no total.
+    #[test]
+    fn an_incomplete_listing_claims_no_total() {
+        let result = listing(
+            DirectoryListing {
+                path: "/srv".into(),
+                entries: Vec::new(),
+                skipped_unsupported: 0,
+            },
+            false,
+        );
+        assert_eq!(result, json!({"path": "/srv", "more": true, "entries": []}));
+    }
 
     fn version(byte: u8) -> Version {
         Version {
@@ -676,15 +795,18 @@ mod tests {
             modified: Some(1_700_000_000),
             permissions: Some(0o600),
         };
-        let result = listing(DirectoryListing {
-            path: "/srv".into(),
-            entries: vec![
-                file("b.txt", false, false),
-                file("z", true, false),
-                file("a", false, true),
-            ],
-            skipped_unsupported: 2,
-        });
+        let result = listing(
+            DirectoryListing {
+                path: "/srv".into(),
+                entries: vec![
+                    file("b.txt", false, false),
+                    file("z", true, false),
+                    file("a", false, true),
+                ],
+                skipped_unsupported: 2,
+            },
+            true,
+        );
         assert_eq!(
             result,
             json!({
