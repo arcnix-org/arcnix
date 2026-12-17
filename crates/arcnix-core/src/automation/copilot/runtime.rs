@@ -663,6 +663,13 @@ impl Owner {
         remove_if_present(&self.layout.runtime())
     }
 
+    /// After an upgrade has started the new version: deletes the older installed versions. Only
+    /// the owner may, with its runtime stopped, so no older version is running.
+    pub fn remove_superseded_runtimes(&self) -> Result<()> {
+        let _stopped = self.stopped()?;
+        crate::software::octos::remove_superseded(&self.layout.base)
+    }
+
     /// Delete all copilot data, with the runtime stopped: everything under `apps/octos/` except
     /// the installed package and the two locks, and a relocated control socket.
     pub fn delete_all(&self, runtime_dir: Option<&Path>) -> Result<()> {
@@ -1248,6 +1255,7 @@ mod tests {
             owner.restore_backup(),
             owner.discard_backup(),
             owner.remove_runtime(),
+            owner.remove_superseded_runtimes(),
             owner.delete_all(None),
         ];
         for refused in refusals {

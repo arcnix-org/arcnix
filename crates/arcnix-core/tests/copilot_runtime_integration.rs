@@ -1,7 +1,9 @@
 //! Contract tests against the pinned Octos runtime, with OpenAI-compatible stubs on loopback.
 //!
-//! `ARCNIX_TEST_OCTOS_BINARY` names the pinned build (octos 2.1.0, commit 2bf49c1d, built with
-//! `--no-default-features --features api`). Every key is fake, and no request leaves loopback.
+//! `ARCNIX_TEST_OCTOS_PACKAGE` names a package of the pinned build from `arcnix-org/octos-build`,
+//! which each test installs into its own folders. Without it, `ARCNIX_TEST_OCTOS_BINARY` names the
+//! executable (octos 2.1.0, commit 2bf49c1d, built with `--no-default-features --features api`).
+//! Every key is fake, and no request leaves loopback.
 #![cfg(unix)]
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -18,6 +20,7 @@ use arcnix_core::automation::copilot::handshake::{self, Capabilities};
 use arcnix_core::automation::copilot::runtime::{
     self, LOCKED_MARKER, Layout, Owner, Route, child_env, command,
 };
+use arcnix_core::software::octos;
 use serde_json::json;
 
 const FAKE_KEY: &str = "fake-key-contract-a";
@@ -142,7 +145,13 @@ fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
     Ok(())
 }
 
-fn binary() -> Result<PathBuf> {
+/// The pinned runtime: installed from the package under `layout`, as the app installs it, or the
+/// executable named directly.
+fn binary(layout: &Layout) -> Result<PathBuf> {
+    if let Some(package) = std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE") {
+        let component = octos::install_local(layout.base(), Path::new(&package), || Ok(()))?;
+        return Ok(component.executable().to_path_buf());
+    }
     let path = PathBuf::from(std::env::var("ARCNIX_TEST_OCTOS_BINARY")?);
     ensure!(path.is_file(), "{} is not a file", path.display());
     Ok(path)
@@ -212,10 +221,10 @@ fn targets(requests: &[Request]) -> Vec<(&str, &str)> {
 #[test]
 #[ignore = "requires ARCNIX_TEST_OCTOS_BINARY, the pinned Octos runtime"]
 fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<()> {
-    let binary = binary()?;
     let (stub, decoy) = (Stub::start()?, Stub::start()?);
     let root = tempfile::tempdir()?;
     let layout = Layout::open(&root.path().join("apps").join("octos"))?;
+    let binary = binary(&layout)?;
     let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
     let route = route(&stub);
     let snapshot = owner.configure(&route, 1, 1, "recipient-contract")?;
@@ -336,11 +345,14 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
     );
 
     // The key reaches the runtime only through its environment: no file under apps/octos holds it.
-    // The control socket is the one entry that cannot be read, and it is skipped by name.
+    // The control socket is the one entry that cannot be read, and it is skipped by name, as is
+    // the installed package, which was built before the key existed.
     let socket = layout.canonical_socket();
     for file in files(layout.base())? {
         let path = layout.base().join(&file);
-        if path == socket && fs::symlink_metadata(&path)?.file_type().is_socket() {
+        if file.starts_with("runtime")
+            || path == socket && fs::symlink_metadata(&path)?.file_type().is_socket()
+        {
             continue;
         }
         let bytes = fs::read(&path).with_context(|| format!("{}", path.display()))?;
@@ -355,10 +367,15 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
         .ok()
         .map(|text| PathBuf::from(text.trim()));
     owner.delete_all(Some(&runtime_dir))?;
-    let left: Vec<_> = fs::read_dir(layout.base())?
-        .map(|entry| entry.map(|entry| entry.file_name()))
+    let left: BTreeSet<_> = fs::read_dir(layout.base())?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?;
-    assert_eq!(left, ["lifecycle.lock"]);
+    // The installed package and its lock stay, when the test installed one.
+    let kept = BTreeSet::from(["install.lock", "lifecycle.lock", "runtime"].map(String::from));
+    assert!(
+        left.contains("lifecycle.lock") && left.is_subset(&kept),
+        "{left:?}"
+    );
     if let Some(socket) = pointer {
         assert!(!socket.exists(), "{} was removed", socket.display());
     }
@@ -368,10 +385,10 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
 #[test]
 #[ignore = "requires ARCNIX_TEST_OCTOS_BINARY, the pinned Octos runtime"]
 fn a_second_server_on_the_same_folders_reports_the_lock() -> Result<()> {
-    let binary = binary()?;
     let stub = Stub::start()?;
     let root = tempfile::tempdir()?;
     let layout = Layout::open(&root.path().join("apps").join("octos"))?;
+    let binary = binary(&layout)?;
     let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
     assert!(
         Owner::acquire(&layout)?.is_none(),
@@ -415,10 +432,10 @@ fn a_second_server_on_the_same_folders_reports_the_lock() -> Result<()> {
 #[test]
 #[ignore = "requires ARCNIX_TEST_OCTOS_BINARY, the pinned Octos runtime"]
 fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
-    let binary = binary()?;
     let stub = Stub::start()?;
     let root = tempfile::tempdir()?;
     let layout = Layout::open(&root.path().join("apps").join("octos"))?;
+    let binary = binary(&layout)?;
     let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
     let route = route(&stub);
     let snapshot = owner.configure(&route, 1, 1, "recipient-contract")?;
