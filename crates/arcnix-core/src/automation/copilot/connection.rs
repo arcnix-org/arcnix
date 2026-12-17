@@ -9,7 +9,7 @@
 //! makes a new connection, so a consumer can refuse anything stamped with an older generation.
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -274,6 +274,38 @@ impl Connection {
 
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
         self.begin(method, params)?.wait(timeout)
+    }
+
+    /// The child's stderr, if it was piped and has not been taken yet.
+    pub fn take_stderr(&self) -> Option<ChildStderr> {
+        self.child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .and_then(|child| child.stderr.take())
+    }
+
+    /// Retires the connection and closes the runtime's input, which asks it to exit. A child that
+    /// has not exited after `grace` is killed. Returns whether it exited by itself.
+    pub fn stop(&self, grace: Duration) -> io::Result<bool> {
+        self.retire();
+        *self.writer.lock().unwrap_or_else(PoisonError::into_inner) = Box::new(io::sink());
+        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(child) = child.as_mut() else {
+            return Ok(true);
+        };
+        let deadline = Instant::now() + grace;
+        loop {
+            if child.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                return Ok(false);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Stops the child process, if this connection started one.
