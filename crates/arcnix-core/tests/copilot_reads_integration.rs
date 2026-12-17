@@ -330,3 +330,21 @@ fn a_key_block_is_redacted_wherever_the_range_cuts_it() -> Result<()> {
     }
     Ok(())
 }
+
+/// Review 2, P2: a reader session whose connection the server dropped is replaced: the read that
+/// met the drop fails, and is not tried again, and the link's next read connects anew.
+#[test]
+#[ignore = "requires loopback SSH fixture"]
+fn a_dropped_connection_is_replaced_on_the_next_read() -> Result<()> {
+    let reads = ServerReads::default();
+    let (opener, identity) = opener(1)?;
+    reads.connected(opener);
+    let list = |path: &str| fetch(&reads, 1, &identity, &Args::List { path: path.into() });
+    assert!(list("/").is_ok());
+    // The fixture closes this session's whole SSH transport when asked to resolve this path.
+    assert!(list("/__fixture_disconnect__").is_err());
+    assert_eq!(reads.open_links(), 0, "the dead session was dropped");
+    assert!(list("/").is_ok(), "the next read connects anew");
+    assert_eq!(reads.open_links(), 1);
+    Ok(())
+}

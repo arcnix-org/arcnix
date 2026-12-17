@@ -93,7 +93,7 @@ jobs:
           ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
             cargo test --locked -p arcnix-core --test copilot_reads_integration \
             -- --ignored --test-threads=1 --color never --format pretty | tee "$RUNNER_TEMP/copilot-reads.log"
-          grep -F "test result: ok. 6 passed" "$RUNNER_TEMP/copilot-reads.log"
+          grep -F "test result: ok. 7 passed" "$RUNNER_TEMP/copilot-reads.log"
       - name: Test process actions through a fish login shell
         run: cargo test --locked -p arcnix-core process_actions --lib
         env:

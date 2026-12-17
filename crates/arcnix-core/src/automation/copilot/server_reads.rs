@@ -45,6 +45,9 @@ pub trait Connect: Send + Sync + 'static {
     fn read(&self, session: &mut Self::Session, read: &Fetch<'_>) -> Result<Value, String>;
     /// Secrets the server's output must never carry to the model: what it authenticated with.
     fn secrets(&self) -> Vec<String>;
+    /// Whether `session` still answers, asked only after one of its reads failed: one that does
+    /// not is dropped, so the link's next read opens a new one.
+    fn alive(&self, session: &mut Self::Session) -> bool;
 }
 
 /// What a server connection authenticated with, for the copilot's own sessions to the same
@@ -112,6 +115,11 @@ impl Connect for SshOpener {
         super::server_tools::read(session, read)
     }
 
+    /// One SFTP round trip, on the channel reads use.
+    fn alive(&self, session: &mut RemoteSession) -> bool {
+        session.resolve_path("/").is_ok()
+    }
+
     fn secrets(&self) -> Vec<String> {
         if self.secret.is_empty() {
             Vec::new()
@@ -124,8 +132,8 @@ impl Connect for SshOpener {
 type Shared<S> = Arc<Mutex<S>>;
 
 enum Slot<S> {
-    /// Its session is being opened, outside the lock.
-    Opening,
+    /// Its session is being opened, outside the lock, by the read holding this token.
+    Opening(u64),
     Open(Shared<S>, Arc<dyn Fn() + Send + Sync>),
 }
 
@@ -133,6 +141,8 @@ enum Slot<S> {
 pub struct ServerReads<C: Connect = SshOpener> {
     openers: Mutex<HashMap<String, Arc<C>>>,
     links: Mutex<HashMap<Link, Slot<C::Session>>>,
+    /// The next opening's token.
+    next: std::sync::atomic::AtomicU64,
 }
 
 impl<C: Connect> Default for ServerReads<C> {
@@ -140,6 +150,7 @@ impl<C: Connect> Default for ServerReads<C> {
         Self {
             openers: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
+            next: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -177,24 +188,33 @@ impl<C: Connect> ServerReads<C> {
 
     /// The link's session, opened now if this is its first read. `None` when the read no longer
     /// wants it, or the link was closed while it opened.
+    ///
+    /// Whatever the open's outcome, the opening slot it put in is taken out again unless the
+    /// session replaces it, so a read stopped or failed while opening leaves the link free for the
+    /// next one. A slot put in by another read (after a close) is left alone.
     fn session(&self, opener: &C, read: &Fetch<'_>) -> Result<Option<Shared<C::Session>>, String> {
-        {
+        let token = {
             let mut links = lock(&self.links);
             if read.cancel.load(Ordering::Acquire) {
                 return Ok(None);
             }
             match links.get(&read.link) {
                 Some(Slot::Open(session, _)) => return Ok(Some(Arc::clone(session))),
-                Some(Slot::Opening) => return Err("The connection is still opening.".into()),
+                Some(Slot::Opening(_)) => return Err("The connection is still opening.".into()),
                 None => {
-                    links.insert(read.link, Slot::Opening);
+                    let token = self.next.fetch_add(1, Ordering::Relaxed);
+                    links.insert(read.link, Slot::Opening(token));
+                    token
                 }
             }
-        }
+        };
         let opened = opener.open();
         let mut links = lock(&self.links);
-        let wanted = matches!(links.get(&read.link), Some(Slot::Opening))
-            && !read.cancel.load(Ordering::Acquire);
+        let ours = matches!(links.get(&read.link), Some(Slot::Opening(t)) if *t == token);
+        if ours {
+            links.remove(&read.link);
+        }
+        let wanted = ours && !read.cancel.load(Ordering::Acquire);
         match opened {
             Ok((session, interrupt)) if wanted => {
                 let session = Arc::new(Mutex::new(session));
@@ -204,19 +224,22 @@ impl<C: Connect> ServerReads<C> {
             }
             Ok((_, interrupt)) => {
                 // Closed or unwanted while it opened: it never serves a read.
-                if wanted {
-                    links.remove(&read.link);
-                }
                 drop(links);
                 interrupt();
                 Ok(None)
             }
-            Err(error) => {
-                if wanted {
-                    links.remove(&read.link);
-                }
-                Err(format!("{error:#}"))
-            }
+            Err(error) => Err(format!("{error:#}")),
+        }
+    }
+
+    /// Drops the link's session if it is still `session`, and shuts its connection down.
+    fn evict(&self, link: Link, session: &Shared<C::Session>) {
+        let mut links = lock(&self.links);
+        if matches!(links.get(&link), Some(Slot::Open(open, _)) if Arc::ptr_eq(open, session))
+            && let Some(Slot::Open(_, interrupt)) = links.remove(&link)
+        {
+            drop(links);
+            interrupt();
         }
     }
 
@@ -238,8 +261,15 @@ impl<C: Connect> ToolHost for ServerReads<C> {
         let Some(session) = self.session(&opener, read)? else {
             return Err("The read is no longer wanted.".into());
         };
-        let mut session = lock(&session);
-        opener.read(&mut session, read)
+        let mut guard = lock(&session);
+        let result = opener.read(&mut guard, read);
+        // A failed read may have lost the connection: a session that no longer answers is dropped,
+        // so the link's next read opens another. The read itself is never tried again.
+        if result.is_err() && (read.cancel.load(Ordering::Acquire) || !opener.alive(&mut guard)) {
+            drop(guard);
+            self.evict(read.link, &session);
+        }
+        result
     }
 
     fn known_secrets(&self, identity: &Identity) -> Vec<String> {
@@ -267,13 +297,17 @@ mod tests {
     use super::*;
     use crate::automation::copilot::executor::Args;
 
-    /// Opens fake sessions, counting opens and interrupts; an open can be held until released.
+    /// Opens fake sessions, counting opens and interrupts; opens can be held until released, in
+    /// turn. Its reads can fail, and its sessions stop answering.
     struct Fake {
         identity: Identity,
         opened: Arc<AtomicUsize>,
         interrupted: Arc<AtomicUsize>,
-        hold: Mutex<Option<mpsc::Receiver<()>>>,
-        entered: Mutex<Option<mpsc::Sender<()>>>,
+        hold: Mutex<Vec<mpsc::Receiver<()>>>,
+        entered: Mutex<Vec<mpsc::Sender<()>>>,
+        failing: AtomicBool,
+        dead: AtomicBool,
+        probes: AtomicUsize,
     }
 
     impl Fake {
@@ -282,8 +316,11 @@ mod tests {
                 identity: identity(server, account, generation),
                 opened: Arc::default(),
                 interrupted: Arc::default(),
-                hold: Mutex::new(None),
-                entered: Mutex::new(None),
+                hold: Mutex::new(Vec::new()),
+                entered: Mutex::new(Vec::new()),
+                failing: AtomicBool::new(false),
+                dead: AtomicBool::new(false),
+                probes: AtomicUsize::new(0),
             }
         }
     }
@@ -294,10 +331,13 @@ mod tests {
             self.identity.clone()
         }
         fn open(&self) -> Result<(u64, Interrupt)> {
-            if let Some(entered) = self.entered.lock().unwrap().take() {
+            // Both taken before it says it entered, so the next open takes the next pair.
+            let hold = self.hold.lock().unwrap().pop();
+            let entered = self.entered.lock().unwrap().pop();
+            if let Some(entered) = entered {
                 let _ = entered.send(());
             }
-            if let Some(hold) = self.hold.lock().unwrap().take() {
+            if let Some(hold) = hold {
                 let _ = hold.recv_timeout(Duration::from_secs(5));
             }
             let n = self.opened.fetch_add(1, Ordering::SeqCst) as u64;
@@ -310,7 +350,14 @@ mod tests {
             ))
         }
         fn read(&self, session: &mut u64, _: &Fetch<'_>) -> Result<Value, String> {
+            if self.failing.load(Ordering::SeqCst) {
+                return Err("read failed".into());
+            }
             Ok(json!({"session": *session}))
+        }
+        fn alive(&self, _: &mut u64) -> bool {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            !self.dead.load(Ordering::SeqCst)
         }
         fn secrets(&self) -> Vec<String> {
             vec!["s3cret".into()]
@@ -396,8 +443,8 @@ mod tests {
         let (opened, interrupted) = (Arc::clone(&fake.opened), Arc::clone(&fake.interrupted));
         let (release, hold) = mpsc::channel();
         let (entered, opening) = mpsc::channel();
-        *fake.hold.lock().unwrap() = Some(hold);
-        *fake.entered.lock().unwrap() = Some(entered);
+        fake.hold.lock().unwrap().push(hold);
+        fake.entered.lock().unwrap().push(entered);
         reads.connected(fake);
         let id = identity("a", "deploy", 1);
 
@@ -421,6 +468,145 @@ mod tests {
             "shut down once it opened"
         );
         assert_eq!(reads.open_links(), 0);
+    }
+
+    /// Review 2, P2: a read stopped while its link's session opens leaves the link free, so the
+    /// next read of it opens one and reads.
+    #[test]
+    fn a_read_stopped_while_opening_frees_its_link() {
+        let reads = Arc::new(ServerReads::<Fake>::default());
+        let fake = Fake::new("a", "deploy", 1);
+        let (opened, interrupted) = (Arc::clone(&fake.opened), Arc::clone(&fake.interrupted));
+        let (release, hold) = mpsc::channel();
+        let (entered, opening) = mpsc::channel();
+        fake.hold.lock().unwrap().push(hold);
+        fake.entered.lock().unwrap().push(entered);
+        reads.connected(fake);
+        let id = identity("a", "deploy", 1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (reader, stop) = (Arc::clone(&reads), Arc::clone(&cancel));
+        let pending =
+            std::thread::spawn(move || reader.fetch(&read(2, &identity("a", "deploy", 1), &stop)));
+        opening.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel.store(true, Ordering::Release);
+        release.send(()).unwrap();
+        assert!(pending.join().unwrap().is_err());
+        assert_eq!(
+            interrupted.load(Ordering::SeqCst),
+            1,
+            "its session shut down"
+        );
+        let go = AtomicBool::new(false);
+        assert_eq!(reads.fetch(&read(2, &id, &go)), Ok(json!({"session": 1})));
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    /// An open that ends after its link was closed and opened again by another read takes out
+    /// only its own slot: the replacement's open finishes and its session serves the link.
+    #[test]
+    fn a_late_open_leaves_its_replacement() {
+        let reads = Arc::new(ServerReads::<Fake>::default());
+        let fake = Fake::new("a", "deploy", 1);
+        let interrupted = Arc::clone(&fake.interrupted);
+        let (first_release, first_hold) = mpsc::channel();
+        let (second_release, second_hold) = mpsc::channel();
+        let (first_entered, first_opening) = mpsc::channel();
+        let (second_entered, second_opening) = mpsc::channel();
+        // Popped from the end: the first open takes the last pushed.
+        fake.hold.lock().unwrap().extend([second_hold, first_hold]);
+        fake.entered
+            .lock()
+            .unwrap()
+            .extend([second_entered, first_entered]);
+        reads.connected(fake);
+        let id = identity("a", "deploy", 1);
+        let spawn = |reads: &Arc<ServerReads<Fake>>| {
+            let reader = Arc::clone(reads);
+            std::thread::spawn(move || {
+                let go = AtomicBool::new(false);
+                reader.fetch(&read(3, &identity("a", "deploy", 1), &go))
+            })
+        };
+        let first = spawn(&reads);
+        first_opening.recv_timeout(Duration::from_secs(5)).unwrap();
+        reads.close(Link(3), &id);
+        let second = spawn(&reads);
+        second_opening.recv_timeout(Duration::from_secs(5)).unwrap();
+        first_release.send(()).unwrap();
+        assert!(first.join().unwrap().is_err(), "closed while it opened");
+        assert_eq!(interrupted.load(Ordering::SeqCst), 1);
+        second_release.send(()).unwrap();
+        assert_eq!(second.join().unwrap(), Ok(json!({"session": 1})));
+        let go = AtomicBool::new(false);
+        assert_eq!(reads.fetch(&read(3, &id, &go)), Ok(json!({"session": 1})));
+        assert_eq!(reads.open_links(), 1);
+    }
+
+    /// Review 2, P2: a failed read whose session no longer answers drops it, and the link's next
+    /// read opens another; the failed read is not tried again. A failure on a session that still
+    /// answers keeps it.
+    #[test]
+    fn a_session_that_stops_answering_is_replaced() {
+        let reads = ServerReads::<Fake>::default();
+        let fake = Fake::new("a", "deploy", 1);
+        let (opened, interrupted) = (Arc::clone(&fake.opened), Arc::clone(&fake.interrupted));
+        reads.connected(fake);
+        let fake = || lock(&reads.openers)["a"].clone();
+        let id = identity("a", "deploy", 1);
+        let go = AtomicBool::new(false);
+        assert_eq!(reads.fetch(&read(1, &id, &go)), Ok(json!({"session": 0})));
+
+        fake().failing.store(true, Ordering::SeqCst);
+        assert!(reads.fetch(&read(1, &id, &go)).is_err());
+        assert_eq!(fake().probes.load(Ordering::SeqCst), 1);
+        fake().failing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            reads.fetch(&read(1, &id, &go)),
+            Ok(json!({"session": 0})),
+            "kept"
+        );
+
+        fake().failing.store(true, Ordering::SeqCst);
+        fake().dead.store(true, Ordering::SeqCst);
+        assert!(reads.fetch(&read(1, &id, &go)).is_err());
+        assert_eq!(
+            fake().probes.load(Ordering::SeqCst),
+            2,
+            "probed once, not read again"
+        );
+        assert_eq!(interrupted.load(Ordering::SeqCst), 1);
+        assert_eq!(reads.open_links(), 0);
+        fake().failing.store(false, Ordering::SeqCst);
+        fake().dead.store(false, Ordering::SeqCst);
+        assert_eq!(reads.fetch(&read(1, &id, &go)), Ok(json!({"session": 1})));
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+    }
+
+    /// Eviction drops only the session it was asked about: one that replaced it on the link stays.
+    #[test]
+    fn eviction_leaves_a_replacement_session() {
+        let reads = ServerReads::<Fake>::default();
+        let fake = Fake::new("a", "deploy", 1);
+        let interrupted = Arc::clone(&fake.interrupted);
+        reads.connected(fake);
+        let id = identity("a", "deploy", 1);
+        let go = AtomicBool::new(false);
+        assert!(reads.fetch(&read(1, &id, &go)).is_ok());
+        let stale: Shared<u64> = Arc::new(Mutex::new(0));
+        reads.evict(Link(1), &stale);
+        assert_eq!(
+            (reads.open_links(), interrupted.load(Ordering::SeqCst)),
+            (1, 0)
+        );
+        let current = match &lock(&reads.links)[&Link(1)] {
+            Slot::Open(session, _) => Arc::clone(session),
+            Slot::Opening(_) => panic!("open"),
+        };
+        reads.evict(Link(1), &current);
+        assert_eq!(
+            (reads.open_links(), interrupted.load(Ordering::SeqCst)),
+            (0, 1)
+        );
     }
 
     /// The opener's debug form never shows its secret.
