@@ -450,6 +450,14 @@ impl<H: ToolHost> Host<H> {
         }
     }
 
+    /// Checks every session's binding against the saved configuration, as Refresh does for one
+    /// server.
+    pub fn refresh_all(&mut self) {
+        for (session, _) in self.worker.sessions() {
+            self.refresh_session(&session);
+        }
+    }
+
     /// Answers the consent cards whose time ran out.
     pub fn tick(&mut self, now: Instant) {
         self.worker.expire_due(now);
@@ -554,7 +562,12 @@ pub(crate) mod tests {
         save_server_as(settings, key, level, "deploy");
     }
 
-    fn save_server_as(settings: &std::path::Path, key: u8, level: Level, username: &str) {
+    pub(crate) fn save_server_as(
+        settings: &std::path::Path,
+        key: u8,
+        level: Level,
+        username: &str,
+    ) {
         let store = ConfigStore::at(settings.to_path_buf());
         let mut config = store.load().unwrap();
         let mut profile = ServerProfile {

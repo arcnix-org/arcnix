@@ -74,6 +74,18 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// The conversations of the last runtime, kept while none runs.
     handover: Option<Handover>,
     checked: Option<Instant>,
+    /// A digest of the configuration file as last checked: a change re-checks every session's
+    /// server binding (identity, account, permission) without waiting for a command.
+    saved: Option<u64>,
+}
+
+/// A digest of the configuration file's bytes, or `None` when it cannot be read.
+fn stamp(settings: &std::path::Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let bytes = std::fs::read(settings).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -95,6 +107,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             down: Some(("The copilot has not started.".into(), None)),
             handover: None,
             checked: None,
+            saved: None,
         }
     }
 
@@ -209,6 +222,13 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         let current = freshness(&self.settings).is_ok_and(|now| snapshot.is_current(&now))
             && snapshot.profile_unchanged(&self.layout);
         if current {
+            let saved = stamp(&self.settings);
+            if saved != self.saved {
+                self.saved = saved;
+                if let Some(host) = &mut self.host {
+                    host.refresh_all();
+                }
+            }
             return false;
         }
         self.terminate("The copilot settings changed. Restarting…");
@@ -299,7 +319,7 @@ mod tests {
 
     use super::super::connection::Inbound;
     use super::super::executor;
-    use super::super::host::tests::save_server;
+    use super::super::host::tests::{save_server, save_server_as};
     use super::super::servers::Level;
     use super::super::session::tests::{Asked, World, faithful, runtime};
     use super::super::settings::Account;
@@ -683,5 +703,21 @@ mod tests {
         supervisor.tick(now + 4 * CHECK_INTERVAL);
         assert_eq!(scripted.attempts.load(Ordering::SeqCst), 3);
         assert_eq!(supervisor.state(), State::Running);
+    }
+
+    /// A server's host key changed in the saved configuration: within the interval, without any
+    /// command, its conversation is revoked and readable only.
+    #[test]
+    fn a_saved_server_change_is_applied_within_the_interval() {
+        let (mut supervisor, _scripted, _keys, settings, _root) = running();
+        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+            panic!("a new conversation")
+        };
+        assert!(view(&supervisor, &session).registered);
+        save_server_as(&settings, 7, Level::AskBeforeContent, "deploy");
+        supervisor.tick(Instant::now() + CHECK_INTERVAL);
+        let after = view(&supervisor, &session);
+        assert!(!after.registered);
+        assert!(after.read_only.is_some());
     }
 }
