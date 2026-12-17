@@ -1864,36 +1864,36 @@ mod tests {
                 .collect()
         };
 
-        // Decision time: one millisecond late, at the deadline, and one millisecond early.
-        for (id, tc) in [
-            ("ap-late", "tc-1"),
-            ("ap-edge", "tc-2"),
-            ("ap-deny", "tc-3"),
-        ] {
+        // Decision time: one millisecond late, exactly at the deadline, and a late Decline. Each
+        // card is asked a second apart, so each answer is the only one due: no case is closed by
+        // another's expiry.
+        let second = Duration::from_secs(1);
+        let cases = [
+            ("ap-late", "tc-1", t0, true, RERUN_TTL + ms),
+            ("ap-edge", "tc-2", t0 + second, true, RERUN_TTL),
+            ("ap-deny", "tc-3", t0 + 2 * second, false, RERUN_TTL + ms),
+        ];
+        for (id, tc, asked_at, ..) in cases {
+            let request = repeat.approval(id, tc, &args);
             at(
                 &mut worker,
                 &mut world,
                 "approval/requested",
-                repeat.approval(id, tc, &args),
-                t0,
+                request,
+                asked_at,
             );
         }
-        assert_eq!(worker.reruns().count(), 3);
-        assert!(
-            !worker.rerun("ap-late", true, t0 + RERUN_TTL + ms),
-            "late allow refused"
-        );
-        // The first late decision expires every due card, each declined once.
-        assert_eq!(worker.reruns().count(), 0);
-        assert!(!worker.rerun("ap-edge", true, t0 + RERUN_TTL));
-        assert!(!worker.rerun("ap-deny", false, t0 + RERUN_TTL + ms));
-        let deny = json!("deny");
-        let mut denied = decisions(&asked, 3);
-        denied.sort_by_key(|(id, _)| id.to_string());
-        assert_eq!(
-            denied,
-            ["ap-deny", "ap-edge", "ap-late"].map(|id| (json!(id), deny.clone()))
-        );
+        for (n, (id, _, asked_at, allow, after)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                worker.reruns().count(),
+                3 - n,
+                "{id}: still open before its answer"
+            );
+            assert!(!worker.rerun(id, allow, asked_at + after), "{id}: refused");
+            assert_eq!(worker.reruns().count(), 2 - n, "{id}: only this card ended");
+            let last = decisions(&asked, n + 1)[n].clone();
+            assert_eq!(last, (json!(id), json!("deny")), "{id}: declined");
+        }
         let notes = worker.transcript(&repeat.session).unwrap().items();
         assert_eq!(notes.last(), Some(&Item::Notice(EXPIRED_RERUN.into())));
         // Nothing was let through by the late allow.
