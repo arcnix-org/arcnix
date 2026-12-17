@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -23,10 +24,11 @@ use super::connection::{CallError, CloseReason, Connection, Event, Inbound};
 use super::conversations::{Cursor, Index, OpenRefused};
 use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
 use super::executor::{
-    self, Card, Context, Decision, Executor, Handled, Kind, ResultSink, SessionState, ToolClass,
-    ToolHost,
+    self, Admitted, Card, Context, Decision, Executor, Handled, Kind, ResultSink, SessionState,
+    ToolClass, ToolHost,
 };
 use super::protocol::{SteerDropped, TurnTerminal, user_rows};
+use super::reader::{Pool, ReadDone};
 use super::runtime::{Layout, Snapshot};
 use super::servers::Identity;
 use super::session::{
@@ -364,11 +366,28 @@ pub struct Worker<H: ToolHost> {
     /// Re-run intents, by approval id.
     reruns: BTreeMap<String, RerunCard>,
     closed: Option<CloseReason>,
+    /// Where admitted reads run. Shared with later runtimes, so its thread bound holds across
+    /// restarts.
+    pool: Arc<Pool<H>>,
+    /// The pool's results, when this worker made the pool itself.
+    completions: Option<Receiver<ReadDone>>,
 }
 
 impl<H: ToolHost> Worker<H> {
-    /// A worker for a runtime that was started and handshaken for `snapshot`.
+    /// A worker for a runtime that was started and handshaken for `snapshot`, with a reader pool
+    /// of its own whose results [`Self::take_completions`] gives.
     pub fn new(connection: Arc<Connection>, snapshot: &Snapshot, host: Arc<H>) -> Self {
+        let pool = Arc::new(Pool::new(host));
+        let completions = pool.take_completions();
+        let mut worker = Self::with_pool(connection, snapshot, pool);
+        worker.completions = completions;
+        worker
+    }
+
+    /// A worker whose reads run in `pool`; its results go wherever the pool's owner sends them,
+    /// back through [`Self::on_read_done`].
+    pub fn with_pool(connection: Arc<Connection>, snapshot: &Snapshot, pool: Arc<Pool<H>>) -> Self {
+        let host = Arc::clone(pool.host());
         let generation = connection.generation();
         let context = Context {
             generation,
@@ -392,7 +411,35 @@ impl<H: ToolHost> Worker<H> {
             questions: BTreeMap::new(),
             reruns: BTreeMap::new(),
             closed: None,
+            pool,
+            completions: None,
         }
+    }
+
+    /// The results of the pool this worker made, once.
+    pub fn take_completions(&mut self) -> Option<Receiver<ReadDone>> {
+        self.completions.take()
+    }
+
+    /// Applies every read result as it arrives, until no read is left. For tests, whose fake reads
+    /// return at once; the copilot's thread never waits for a read.
+    #[cfg(test)]
+    pub(crate) fn finish_reads(&mut self, now: Instant) {
+        while let Some(done) = self.next_read() {
+            self.on_read_done(done, now);
+        }
+    }
+
+    /// The next read result, waiting while reads are pending. For tests.
+    #[cfg(test)]
+    pub(crate) fn next_read(&self) -> Option<ReadDone> {
+        let completions = self.completions.as_ref().expect("the worker made its pool");
+        self.pool.next_done(completions)
+    }
+
+    /// The reader pool.
+    pub fn pool(&self) -> &Arc<Pool<H>> {
+        &self.pool
     }
 
     pub fn generation(&self) -> u64 {
@@ -708,6 +755,8 @@ impl<H: ToolHost> Worker<H> {
             .executor
             .identity_changed(server, account, ssh_generation);
         self.voided(voided);
+        // After the calls: their reads are already told to stop when their connection closes.
+        self.pool.end_generation(server, account, ssh_generation);
         let sessions: HashSet<String> = self
             .bound
             .iter()
@@ -724,6 +773,7 @@ impl<H: ToolHost> Worker<H> {
         self.registrations.retire();
         let voided = self.executor.retire();
         self.voided(voided);
+        self.pool.close_all();
         self.cards.clear();
         self.questions.clear();
         // Nothing more is written on the connection: the runtime's approvals end with it.
@@ -791,23 +841,11 @@ impl<H: ToolHost> Worker<H> {
                         .on_steer_dropped(self.generation(), view, &dropped);
                 }
             }
-            "peer/tool/call" => match self.on_call(&params, now) {
-                Handled::Asking(card) => {
-                    self.cards.insert(card.call_id.clone(), *card);
-                }
-                Handled::Drafted(draft) => {
-                    let transcript = self.transcripts.entry(draft.session_id).or_default();
-                    transcript.items.push(Item::Command {
-                        command: draft.command,
-                        reason: draft.reason,
-                    });
-                }
-                Handled::Answered(Some(Kind::LimitReached)) => {
-                    let turn_id = params.get("turn_id").and_then(Value::as_str);
-                    self.limit_reached(&session_id, turn_id.unwrap_or_default(), CALL_LIMIT_NOTICE);
-                }
-                _ => {}
-            },
+            "peer/tool/call" => {
+                let handled = self.on_call(&params, now);
+                let turn_id = params.get("turn_id").and_then(Value::as_str);
+                self.on_handled(&session_id, turn_id.unwrap_or_default(), handled);
+            }
             "peer/tool/cancel" => {
                 if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
                     self.executor.cancel(call_id);
@@ -867,13 +905,57 @@ impl<H: ToolHost> Worker<H> {
 
     /// A call, and the allowed repeat it used, if any: that intent is done. An allowed repeat
     /// whose dispatch time ran out is forgotten first, so a late call cannot use it.
+    /// Admits a call, and hands a read to the pool: nothing here waits for a server.
     fn on_call(&mut self, params: &Value, now: Instant) -> Handled {
         self.expire_reruns(now);
-        let handled = self.executor.on_call(self.generation(), params);
+        let handled = match self.executor.admit(self.generation(), params, now) {
+            Admitted::Done(handled) => handled,
+            Admitted::Read(ticket) => match self.pool.submit(ticket.clone()) {
+                Ok(()) => Handled::Reading,
+                // Refused before it started: the lane or the pool is full.
+                Err(kind) => self.executor.complete(&ticket, Err(kind), now),
+            },
+        };
         let executor = &self.executor;
         self.reruns
             .retain(|_, card| !card.allowed || executor.awaits_rerun(&card.rerun));
         handled
+    }
+
+    /// A read finished. What it read leaves only through [`Executor::complete`], which checks the
+    /// call is still being read within its deadline and its binding still holds. Returns the
+    /// session it concerned, if any.
+    pub fn on_read_done(&mut self, done: ReadDone, now: Instant) -> Option<String> {
+        if done.ticket.generation != self.generation()
+            || self.closed.is_some()
+            || self.connection.is_retired()
+        {
+            return None;
+        }
+        let ReadDone { ticket, result } = done;
+        let handled = self.executor.complete(&ticket, result, now);
+        self.on_handled(&ticket.session_id, &ticket.turn_id, handled);
+        Some(ticket.session_id)
+    }
+
+    /// Shows what answering a call produced: its card, its draft, or the turn's limit.
+    fn on_handled(&mut self, session_id: &str, turn_id: &str, handled: Handled) {
+        match handled {
+            Handled::Asking(card) => {
+                self.cards.insert(card.call_id.clone(), *card);
+            }
+            Handled::Drafted(draft) => {
+                let transcript = self.transcripts.entry(draft.session_id).or_default();
+                transcript.items.push(Item::Command {
+                    command: draft.command,
+                    reason: draft.reason,
+                });
+            }
+            Handled::Answered(Some(Kind::LimitReached)) => {
+                self.limit_reached(session_id, turn_id, CALL_LIMIT_NOTICE);
+            }
+            _ => {}
+        }
     }
 
     /// The runtime asks for an approval. For an `arcnix.*` content read whose outcome is unknown,
@@ -1075,6 +1157,7 @@ mod tests {
 
     use super::super::canonical::args_digest;
     use super::super::conversations::Opening;
+    use super::super::reader::tests::{Gate, until};
     use super::super::servers::{self, Level, Permission};
     use super::super::session::tests::{
         Answer, Asked, World, all_tools, faithful, methods, runtime,
@@ -1083,7 +1166,12 @@ mod tests {
 
     struct Host;
     impl ToolHost for Host {
-        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(
+            &self,
+            _: &executor::Args,
+            _: &executor::Identity,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<Value, String> {
             Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
@@ -1109,8 +1197,16 @@ mod tests {
 
     /// A worker on a scripted runtime, with conversation A opened with every M1 tool.
     fn opened(world: &mut World, answer: Answer) -> (Worker<Host>, Asked) {
+        opened_with(world, answer, Arc::new(Host))
+    }
+
+    fn opened_with<T: ToolHost>(
+        world: &mut World,
+        answer: Answer,
+        host: Arc<T>,
+    ) -> (Worker<T>, Asked) {
         let (connection, asked) = runtime(answer);
-        let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(Host));
+        let mut worker = Worker::new(Arc::new(connection), &world.snapshot, host);
         let a = world.a.clone();
         let bound = bound(world);
         worker
@@ -1382,6 +1478,7 @@ mod tests {
         };
         for n in [1, 2] {
             worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(n)));
+            worker.finish_reads(Instant::now());
         }
         let cards: Vec<_> = worker.cards().map(|c| c.call_id.clone()).collect();
         assert_eq!(cards, ["call-1", "call-2"]);
@@ -1456,6 +1553,7 @@ mod tests {
         );
 
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(3)));
+        worker.finish_reads(Instant::now());
         worker.on_event(
             &mut world.index,
             inbound(g, "user_question/requested", question("q-2")),
@@ -1600,6 +1698,7 @@ mod tests {
         };
         for n in 0..executor::TURN_MAX_CALLS + 3 {
             worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(n)));
+            worker.finish_reads(Instant::now());
         }
         assert_eq!(notices(&worker, CALL_LIMIT_NOTICE), 1);
         let ended = envelope(
@@ -1703,6 +1802,94 @@ mod tests {
             .collect()
     }
 
+    /// Slice 6: a server read runs on a reader thread, so a read stuck on the server blocks
+    /// nothing here. While one is held, its cancel, its deadline and the runtime's retirement each
+    /// take effect at once; the read is told to stop, its connection is closed on retirement, and
+    /// nothing it read is sent. A read that finishes in time opens its card as before.
+    #[test]
+    fn a_held_read_blocks_nothing_on_the_copilots_thread() {
+        let mut world = World::new();
+        let gate = Arc::new(Gate::default());
+        let (mut worker, asked) = opened_with(&mut world, Box::new(faithful), Arc::clone(&gate));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let Sent::Turn(turn) = worker
+            .send(&checks(&world, &permitted), &ticket, "Why is nginx down?")
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let g = worker.generation();
+        let call = |n: u32, tool: &str, args: Value| {
+            json!({
+                "call_id": format!("call-{n}"), "session_id": a, "turn_id": turn,
+                "tool_call_id": format!("tc-{n}"), "name": tool,
+                "args_digest": args_digest(&args), "args": args, "tools_version": 1,
+                "confirm_required": tool == "arcnix.files.read", "timeout_ms": 180_000,
+            })
+        };
+        let disks = |n| call(n, "arcnix.server.disks", json!({}));
+        let read = |n| {
+            call(
+                n,
+                "arcnix.files.read",
+                json!({"path": "/etc/nginx/nginx.conf"}),
+            )
+        };
+        let results = |asked: &Asked| written(asked, "peer/tool/result");
+        gate.hold("server-1");
+
+        // Cancelled while held: told to stop, answered by nobody.
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", disks(1)));
+        until("the read starts", || gate.entered() == 1);
+        let cancel = json!({"session_id": a, "call_id": "call-1"});
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/cancel", cancel));
+        until("the read stops", || gate.stopped() == 1);
+
+        // Past its deadline while held: answered at once, then told to stop.
+        let t0 = Instant::now();
+        worker.on_event_at(&mut world.index, inbound(g, "peer/tool/call", disks(2)), t0);
+        until("the read starts", || gate.entered() == 2);
+        worker.expire_due(t0 + executor::READ_METADATA - Duration::from_millis(1));
+        assert!(results(&asked).is_empty(), "still within its deadline");
+        worker.expire_due(t0 + executor::READ_METADATA);
+        assert_eq!(errors(&asked, 1), [json!("timeout")]);
+        until("the read stops", || gate.stopped() == 2);
+
+        // A content read held past the time the person needs: insufficient_time, no card.
+        worker.on_event_at(&mut world.index, inbound(g, "peer/tool/call", read(3)), t0);
+        until("the read starts", || gate.entered() == 3);
+        worker.expire_due(t0 + executor::READ_CONTENT);
+        assert_eq!(errors(&asked, 2)[1], json!("timeout"));
+        until("the read stops", || gate.stopped() == 3);
+        assert_eq!(worker.cards().count(), 0);
+
+        // Released in time: its card opens as before.
+        gate.release("server-1");
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", read(4)));
+        worker.finish_reads(Instant::now());
+        let card = worker.cards().next().expect("its consent card");
+        assert_eq!(card.call_id, "call-4");
+
+        // Retired while held: the read is told to stop and its connection closed.
+        gate.hold("server-1");
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", disks(5)));
+        until("the read starts", || gate.entered() == 5);
+        worker.retire();
+        until("the read stops", || gate.stopped() == 4);
+        assert_eq!(gate.closed(), [host_identity()]);
+        until("the reader ends", || worker.pool().threads() == 0);
+        worker.finish_reads(Instant::now());
+        let sent = results(&asked);
+        assert_eq!(
+            sent.len(),
+            2,
+            "only the two late reads were answered: {sent:?}"
+        );
+        assert!(sent.iter().all(|result| result["error"].is_object()));
+    }
+
     /// The re-run path (design: Re-run path). The runtime's request to repeat a content read opens
     /// a card frozen from it. Allowing approves it once and lets exactly one matching call through,
     /// which still opens its own consent card. A call without the app's confirmation that matches
@@ -1715,6 +1902,7 @@ mod tests {
         let args = json!({"path": "/etc/nginx/nginx.conf"});
         let event = |worker: &mut Worker<Host>, world: &mut World, method: &str, params: Value| {
             worker.on_event(&mut world.index, inbound(g, method, params));
+            worker.finish_reads(Instant::now());
         };
 
         // Nothing allowed: a call without the app's confirmation is refused.
@@ -1838,6 +2026,7 @@ mod tests {
                 repeat.call("c-1", "tc-1", &args, false),
             ),
         );
+        worker.finish_reads(Instant::now());
         assert_eq!(errors(&asked, 1), [json!("not_approved")]);
     }
 
@@ -1856,6 +2045,7 @@ mod tests {
         let t0 = Instant::now();
         let at = |worker: &mut Worker<Host>, world: &mut World, method: &str, params, now| {
             worker.on_event_at(&mut world.index, inbound(g, method, params), now);
+            worker.finish_reads(now);
         };
         let decisions = |asked: &Asked, count: usize| -> Vec<(Value, Value)> {
             arrived(asked, "approval/respond", count)
@@ -1998,6 +2188,7 @@ mod tests {
         worker.expire_due(Instant::now() + RERUN_DISPATCH);
         let call = repeat.call("c-2", "tc-2", &args, false);
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+        worker.finish_reads(Instant::now());
         assert_eq!(errors(&asked, 1), [json!("not_approved")]);
 
         // Allowed, then the session's registration was revoked: forgotten. An open card of the
@@ -2016,6 +2207,7 @@ mod tests {
         );
         let call = repeat.call("c-3", "tc-3", &args, false);
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+        worker.finish_reads(Instant::now());
         assert_eq!(worker.cards().count(), 0);
 
         // An open card goes with the SSH connection of its server, declined.

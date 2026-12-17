@@ -27,6 +27,7 @@
 //!   new settings answer the affected open cards at once. Cards of other servers are untouched.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,16 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_millis(180_000);
 pub const REPORT_MARGIN: Duration = Duration::from_secs(10);
 /// The least time assumed between Octos's dispatch and Arcnix's receipt of a call.
 pub const TRANSPORT_ALLOWANCE: Duration = Duration::from_secs(2);
+
+/// How long a metadata read may take, from the call's receipt (design: "Executors still stop
+/// metadata reads after 30 seconds"). Capped by the call's own window.
+pub const READ_METADATA: Duration = Duration::from_secs(30);
+/// How long a content read may take, from the call's receipt (owner decision D3). Capped so that
+/// at least [`MIN_DECISION`] is left for the card.
+pub const READ_CONTENT: Duration = Duration::from_secs(60);
+/// The least time a consent card is left for the person (owner decision D4). A content call that
+/// cannot be read with this much left is refused as `insufficient_time`, unread.
+pub const MIN_DECISION: Duration = Duration::from_secs(30);
 
 /// Host tool calls a turn may make (design: Limits enforced by Arcnix). Later ones are refused
 /// with `limit_reached`, unread.
@@ -132,6 +143,10 @@ pub enum Kind {
     LimitReached,
     Failed,
     Cancelled,
+    /// The read did not finish within its deadline.
+    Timeout,
+    /// Too little of the call's window is left for the person to decide.
+    InsufficientTime,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
@@ -150,6 +165,8 @@ impl Kind {
             Self::LimitReached => "limit_reached",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+            Self::InsufficientTime => "insufficient_time",
         }
     }
 
@@ -176,6 +193,10 @@ impl Kind {
             }
             Self::Failed => "Arcnix could not read this; ask again.",
             Self::Cancelled => "The call was cancelled.",
+            Self::Timeout => "Reading the server took too long; ask for less or try again.",
+            Self::InsufficientTime => {
+                "Too little time was left for the person to decide; ask again."
+            }
         }
     }
 }
@@ -329,12 +350,17 @@ pub enum Silent {
     /// A different or malformed frame under the id of a call still being read or asked. Any reply
     /// under that id would complete the live call, so this frame gets none.
     Conflicting,
+    /// A read finished after its call was answered (its deadline, or its binding no longer held):
+    /// the result is dropped.
+    Late,
 }
 
 /// What the executor did.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Handled {
     Silent(Silent),
+    /// The call was admitted for reading: its result comes through [`Executor::complete`].
+    Reading,
     /// A card is open for the person.
     Asking(Box<Card>),
     /// The result was written: `None` with the data, or the error kind. A written result is not
@@ -365,10 +391,57 @@ pub fn draft_receipt() -> Value {
     serde_json::json!({"shown": true, "ran": false})
 }
 
-/// Reads tool results from a server.
-pub trait ToolHost: Send + Sync {
-    /// Runs the checked `args` on the server `identity` names, through its SSH connection.
-    fn fetch(&self, args: &Args, identity: &Identity) -> Result<Value, String>;
+/// A read admitted by [`Executor::admit`]: what a reader runs, and what binds it. The deadline is
+/// absolute, from the call's receipt, so time spent queued or connecting counts.
+#[derive(Clone, Debug)]
+pub struct ReadTicket {
+    pub call_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    /// The runtime connection the call came on.
+    pub generation: u64,
+    pub identity: Identity,
+    pub args: Args,
+    pub deadline: Instant,
+    /// Set when the call no longer wants its result: cancelled, answered or voided. A reader
+    /// checks it before starting and passes it to the read.
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl ReadTicket {
+    /// Whether the read should not start, or should stop: cancelled, or out of time at `now`.
+    pub fn abandoned(&self, now: Instant) -> bool {
+        self.cancel.load(Ordering::Acquire) || now >= self.deadline
+    }
+}
+
+/// What [`Executor::admit`] decided.
+#[derive(Debug)]
+pub enum Admitted {
+    /// Answered, refused or ignored at once: nothing to read.
+    Done(Handled),
+    /// To be read off the caller's thread; the result goes to [`Executor::complete`].
+    Read(ReadTicket),
+}
+
+impl Admitted {
+    /// What was done at once, if nothing is to be read.
+    pub fn handled(self) -> Option<Handled> {
+        match self {
+            Self::Done(handled) => Some(handled),
+            Self::Read(_) => None,
+        }
+    }
+}
+
+/// Reads tool results from a server. `fetch` blocks and is called on a reader thread, never under
+/// the executor's lock or on the thread that runs the runtime's messages. The other methods must
+/// not block.
+pub trait ToolHost: Send + Sync + 'static {
+    /// Runs the checked `args` on the server `identity` names, through its SSH connection. It
+    /// should stop early, with any result, once `cancel` is set.
+    fn fetch(&self, args: &Args, identity: &Identity, cancel: &AtomicBool)
+    -> Result<Value, String>;
     /// The secrets Arcnix holds for this server and account, removed literally from every result.
     fn known_secrets(&self, identity: &Identity) -> Vec<String>;
     /// The ids of the terminal tabs open on this server and account: a read names one of them or
@@ -376,6 +449,9 @@ pub trait ToolHost: Send + Sync {
     fn terminal_tabs(&self, _identity: &Identity) -> Vec<String> {
         Vec::new()
     }
+    /// Closes whatever connection is kept for `identity`: its SSH generation ended, or the
+    /// runtime connection was retired. A read in progress on it should then fail fast.
+    fn close(&self, _identity: &Identity) {}
 }
 
 /// Writes `peer/tool/result` requests. It is called under the executor's lock, so it must only
@@ -417,6 +493,15 @@ struct Record {
     received: Instant,
     state: State,
     card: Option<Card>,
+    /// While it is read: when the read must have finished, what a late read is answered, and
+    /// the flag that tells the reader to stop.
+    read: Option<Reading>,
+}
+
+struct Reading {
+    deadline: Instant,
+    late: Kind,
+    cancel: Arc<AtomicBool>,
 }
 
 /// A repeat the person allowed: the call it lets through.
@@ -476,14 +561,46 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         self.lock().context.clone()
     }
 
-    /// Handles a `peer/tool/call` read on connection `generation`. A metadata or draft call is read
-    /// and answered at once; a content call returns its card.
+    /// Handles a `peer/tool/call` on connection `generation`, reading in the caller's thread: the
+    /// synchronous form of [`Self::admit`], [`ToolHost::fetch`] and [`Self::complete`]. A metadata
+    /// or draft call is answered at once; a content call returns its card. The copilot's thread
+    /// never uses it: it would wait for the server.
     pub fn on_call(&self, generation: u64, params: &Value) -> Handled {
-        let received = Instant::now();
-        let (call, identity, args) = {
+        match self.admit(generation, params, Instant::now()) {
+            Admitted::Done(handled) => handled,
+            Admitted::Read(ticket) => {
+                let result = self
+                    .host
+                    .fetch(&ticket.args, &ticket.identity, &ticket.cancel)
+                    .map_err(|_| Kind::Failed);
+                self.complete(&ticket, result, Instant::now())
+            }
+        }
+    }
+
+    /// Admits a `peer/tool/call` read on connection `generation` at `now`: validation, the claim,
+    /// the binding, the turn's limits, typed arguments and an allowed repeat, all under the lock
+    /// and without waiting for anything. A call that needs no read is answered or ignored here. A
+    /// read gets its absolute deadline (`timeout` past it, or `insufficient_time` when the person's
+    /// decision time is what limits it) and is returned to be read elsewhere.
+    pub fn admit(&self, generation: u64, params: &Value, now: Instant) -> Admitted {
+        Admitted::Done(match self.admit_inner(generation, params, now) {
+            Ok(ticket) => return Admitted::Read(ticket),
+            Err(handled) => handled,
+        })
+    }
+
+    fn admit_inner(
+        &self,
+        generation: u64,
+        params: &Value,
+        now: Instant,
+    ) -> Result<ReadTicket, Handled> {
+        let received = now;
+        {
             let mut inner = self.lock();
             if generation != inner.context.generation || inner.context.retired {
-                return Handled::Silent(Silent::StaleConnection);
+                return Err(Handled::Silent(Silent::StaleConnection));
             }
             let call = match Call::parse(params) {
                 Ok(call) => call,
@@ -493,12 +610,17 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 }) => {
                     // A refusal under the id of a live call would complete that call.
                     if inner.is_live(&call_id) {
-                        return Handled::Silent(Silent::Conflicting);
+                        return Err(Handled::Silent(Silent::Conflicting));
                     }
-                    return self.write(generation, &session_id, &call_id, Err(Kind::InvalidArgs));
+                    return Err(self.write(
+                        generation,
+                        &session_id,
+                        &call_id,
+                        Err(Kind::InvalidArgs),
+                    ));
                 }
                 Err(Malformed { address: None, .. }) => {
-                    return Handled::Silent(Silent::Unaddressable);
+                    return Err(Handled::Silent(Silent::Unaddressable));
                 }
             };
             let occurrence = call.occurrence();
@@ -510,30 +632,30 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             match (known, inner.occurrences.get(&occurrence)) {
                 (Some(_), _) if live => {
                     let identical = inner.records[&call.call_id].call == call;
-                    return Handled::Silent(if identical {
+                    return Err(Handled::Silent(if identical {
                         Silent::Coalesced
                     } else {
                         Silent::Conflicting
-                    });
+                    }));
                 }
                 // A call_id reused for another call does not own the record it names.
                 (Some(known), _) if known != occurrence => {
-                    return self.write(
+                    return Err(self.write(
                         generation,
                         &call.session_id,
                         &call.call_id,
                         Err(Kind::NotApproved),
-                    );
+                    ));
                 }
-                (Some(_), _) => return self.replay(&inner, generation, &call),
+                (Some(_), _) => return Err(self.replay(&inner, generation, &call)),
                 // A second call_id for one occurrence.
                 (None, Some(_)) => {
-                    return self.write(
+                    return Err(self.write(
                         generation,
                         &call.session_id,
                         &call.call_id,
                         Err(Kind::NotApproved),
-                    );
+                    ));
                 }
                 (None, None) => {}
             }
@@ -590,6 +712,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     received,
                     state: State::Reading,
                     card: None,
+                    read: None,
                 },
             );
             match (problem, args) {
@@ -602,64 +725,135 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                         command,
                         reason,
                     };
-                    return match self.answer(&mut inner, &call.call_id, Ok(draft_receipt())) {
-                        Handled::Answered(None) => Handled::Drafted(Box::new(draft)),
-                        other => other,
-                    };
+                    Err(
+                        match self.answer(&mut inner, &call.call_id, Ok(draft_receipt())) {
+                            Handled::Answered(None) => Handled::Drafted(Box::new(draft)),
+                            other => other,
+                        },
+                    )
                 }
-                (None, Some(args)) => (call, identity, args),
+                (None, Some(args)) => {
+                    // A terminal tab must be this server's.
+                    if let Args::Terminal { tab, .. } = &args
+                        && !self.host.terminal_tabs(&identity).contains(tab)
+                    {
+                        return Err(self.answer(&mut inner, &call.call_id, Err(Kind::InvalidArgs)));
+                    }
+                    let class = inner.records[&call.call_id].binding.class;
+                    let asks = class == ToolClass::Content || call.confirm_required;
+                    let window = deadline(received, call.timeout);
+                    let (deadline, late) = if asks {
+                        let floor = window.checked_sub(MIN_DECISION).unwrap_or(received);
+                        let limit = received + READ_CONTENT;
+                        if floor <= limit {
+                            (floor, Kind::InsufficientTime)
+                        } else {
+                            (limit, Kind::Timeout)
+                        }
+                    } else {
+                        (window.min(received + READ_METADATA), Kind::Timeout)
+                    };
+                    if deadline <= now {
+                        return Err(self.answer(&mut inner, &call.call_id, Err(late)));
+                    }
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let record = inner
+                        .records
+                        .get_mut(&call.call_id)
+                        .expect("the record was just made");
+                    record.read = Some(Reading {
+                        deadline,
+                        late,
+                        cancel: Arc::clone(&cancel),
+                    });
+                    Ok(ReadTicket {
+                        call_id: call.call_id.clone(),
+                        session_id: call.session_id.clone(),
+                        turn_id: call.turn_id.clone(),
+                        generation,
+                        identity,
+                        args,
+                        deadline,
+                        cancel,
+                    })
+                }
                 (problem, _) => {
                     let kind = problem.unwrap_or(Kind::InvalidArgs);
-                    return self.answer(&mut inner, &call.call_id, Err(kind));
+                    Err(self.answer(&mut inner, &call.call_id, Err(kind)))
                 }
             }
-        };
-        // Read outside the lock: it goes over SSH. A terminal tab must be this server's.
-        let result = match &args {
-            Args::Terminal { tab, .. } if !self.host.terminal_tabs(&identity).contains(tab) => {
-                Err(Kind::InvalidArgs)
-            }
-            _ => self.host.fetch(&args, &identity).map_err(|_| Kind::Failed),
-        };
-        let redactor = Redactor::new(self.host.known_secrets(&identity));
-
-        let mut inner = self.lock();
-        match inner.records.get(&call.call_id).map(|record| &record.state) {
-            Some(State::Reading) => {}
-            Some(State::Cancelled) => return Handled::Silent(Silent::Cancelled),
-            _ => return Handled::Silent(Silent::StaleConnection),
         }
+    }
+
+    /// Completes an admitted read with what the reader returned, at `now`. Nothing leaves unless
+    /// the call is still being read on its connection, within its deadline, and its whole binding
+    /// still holds: runtime connection, server and account, SSH generation, registration,
+    /// recipient, settings revision and permission. A content result becomes its card; a metadata
+    /// result is answered, within the turn's bytes.
+    pub fn complete(
+        &self,
+        ticket: &ReadTicket,
+        result: Result<Value, Kind>,
+        now: Instant,
+    ) -> Handled {
+        let call_id = &ticket.call_id;
+        let redactor = Redactor::new(self.host.known_secrets(&ticket.identity));
+        let mut inner = self.lock();
+        let Some(record) = inner.records.get(call_id) else {
+            return Handled::Silent(Silent::StaleConnection);
+        };
+        // Only the ticket the call was admitted with completes it.
+        if !record
+            .read
+            .as_ref()
+            .is_some_and(|read| Arc::ptr_eq(&read.cancel, &ticket.cancel))
+        {
+            return Handled::Silent(Silent::Late);
+        }
+        match &record.state {
+            State::Reading => {}
+            State::Cancelled => return Handled::Silent(Silent::Cancelled),
+            State::Void => return Handled::Silent(Silent::StaleConnection),
+            State::Asking | State::Answered { .. } => return Handled::Silent(Silent::Late),
+        }
+        let read = record.read.as_ref().expect("checked above");
+        if now >= read.deadline {
+            let late = read.late;
+            return self.answer(&mut inner, call_id, Err(late));
+        }
+        let call = record.call.clone();
+        let args = &ticket.args;
         let result = match result {
             Ok(result) => result,
-            Err(kind) => return self.answer(&mut inner, &call.call_id, Err(kind)),
+            Err(kind) => return self.answer(&mut inner, call_id, Err(kind)),
         };
         let (redacted, redactions) = redactor.value(&result);
         // Redacted whole, then held to the tool's limits.
-        let redacted = match args::fit(&args, redacted) {
+        let redacted = match args::fit(args, redacted) {
             Ok(fitted) => fitted,
-            Err(Unfit::Shape) => return self.answer(&mut inner, &call.call_id, Err(Kind::Failed)),
+            Err(Unfit::Shape) => return self.answer(&mut inner, call_id, Err(Kind::Failed)),
             Err(Unfit::TooLarge) => {
-                return self.answer(&mut inner, &call.call_id, Err(Kind::TooLarge));
+                return self.answer(&mut inner, call_id, Err(Kind::TooLarge));
             }
         };
         let snapshot: Arc<str> = canonical(&redacted).into();
-        if let Err(kind) = inner.revalidate(&call.call_id, Instant::now()) {
-            return self.settle(&mut inner, &call.call_id, kind);
+        if let Err(kind) = inner.revalidate(call_id, now) {
+            return self.settle(&mut inner, call_id, kind);
         }
-        let class = inner.records[&call.call_id].binding.class;
+        let class = inner.records[call_id].binding.class;
         let asks = class == ToolClass::Content || call.confirm_required;
         let turn = (call.session_id.clone(), call.turn_id.clone());
         let used = inner.turns.get(&turn).map_or(0, |usage| usage.bytes);
         if used + snapshot.len() > TURN_MAX_RESULT_BYTES {
-            return self.answer(&mut inner, &call.call_id, Err(Kind::LimitReached));
+            return self.answer(&mut inner, call_id, Err(Kind::LimitReached));
         }
         let record = inner
             .records
-            .get_mut(&call.call_id)
+            .get_mut(call_id)
             .expect("the record was just read");
         if !asks {
             let data = serde_json::from_str(&snapshot).expect("a snapshot is JSON");
-            return self.answer(&mut inner, &call.call_id, Ok(data));
+            return self.answer(&mut inner, call_id, Ok(data));
         }
         let card = Card {
             call_id: call.call_id.clone(),
@@ -682,6 +876,11 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
 
     /// The person's decision on an open card.
     pub fn decide(&self, call_id: &str, decision: Decision) -> Handled {
+        self.decide_at(call_id, decision, Instant::now())
+    }
+
+    /// [`Self::decide`] at `now`.
+    pub fn decide_at(&self, call_id: &str, decision: Decision, now: Instant) -> Handled {
         let mut inner = self.lock();
         let Some(record) = inner
             .records
@@ -694,7 +893,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         if decision == Decision::Decline {
             return self.answer(&mut inner, call_id, Err(Kind::Declined));
         }
-        if let Err(kind) = inner.revalidate(call_id, Instant::now()) {
+        if let Err(kind) = inner.revalidate(call_id, now) {
             return self.settle(&mut inner, call_id, kind);
         }
         if digest(&card.content) != card.content_digest {
@@ -710,6 +909,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         match inner.records.get_mut(call_id) {
             Some(record) if matches!(record.state, State::Reading | State::Asking) => {
                 record.state = State::Cancelled;
+                record.stop_reading();
                 true
             }
             _ => false,
@@ -806,18 +1006,31 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         self.sweep(Instant::now())
     }
 
-    /// Answers every open card that no longer holds.
+    /// Answers every open card, and every read in progress, that no longer holds: a read past its
+    /// deadline is answered as late (`timeout` or `insufficient_time`) and told to stop, so a
+    /// stuck reader never keeps a call open.
     fn sweep(&self, now: Instant) -> Vec<String> {
         let mut inner = self.lock();
         let open: Vec<String> = inner
             .records
             .iter()
-            .filter(|(_, record)| record.state == State::Asking)
+            .filter(|(_, record)| matches!(record.state, State::Asking | State::Reading))
             .map(|(call_id, _)| call_id.clone())
             .collect();
         let mut answered = Vec::new();
         for call_id in open {
-            if let Err(kind) = inner.revalidate(&call_id, now) {
+            let record = &inner.records[&call_id];
+            let late = record
+                .read
+                .as_ref()
+                .filter(|read| record.state == State::Reading && now >= read.deadline)
+                .map(|read| read.late);
+            let outcome = match inner.revalidate(&call_id, now) {
+                Err(Revalidation::Connection) => Err(Revalidation::Connection),
+                _ if late.is_some() => Err(Revalidation::Kind(late.expect("checked"))),
+                other => other,
+            };
+            if let Err(kind) = outcome {
                 self.settle(&mut inner, &call_id, kind);
                 answered.push(call_id);
             }
@@ -831,6 +1044,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             Revalidation::Connection => {
                 if let Some(record) = inner.records.get_mut(call_id) {
                     record.state = State::Void;
+                    record.stop_reading();
                 }
                 Handled::Silent(Silent::StaleConnection)
             }
@@ -869,6 +1083,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             delivered: !matches!(handled, Handled::Undelivered(_)),
         };
         record.card = None;
+        record.stop_reading();
         handled
     }
 
@@ -949,6 +1164,7 @@ impl Inner {
             if matches!(record.state, State::Reading | State::Asking) && affected(record) {
                 record.state = State::Void;
                 record.card = None;
+                record.stop_reading();
                 voided.push(call_id.clone());
             }
         }
@@ -1025,6 +1241,15 @@ impl Inner {
             return fail(Kind::Expired);
         }
         Ok(())
+    }
+}
+
+impl Record {
+    /// Tells a reader still working for this call to stop: its result is no longer wanted.
+    fn stop_reading(&self) {
+        if let Some(read) = &self.read {
+            read.cancel.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -1125,7 +1350,12 @@ mod tests {
         tabs: Mutex<HashMap<String, Vec<String>>>,
     }
     impl ToolHost for Host {
-        fn fetch(&self, args: &Args, identity: &Identity) -> Result<Value, String> {
+        fn fetch(
+            &self,
+            args: &Args,
+            identity: &Identity,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<Value, String> {
             let tool = args.tool();
             let hold = self.hold.lock().unwrap().take();
             if let Some((entered, release)) = hold {
@@ -1332,11 +1562,22 @@ mod tests {
             rig.executor.decide(&declined.call_id, Decision::Decline),
             Handled::Answered(Some(Kind::Declined))
         );
+        // A window too short to leave the person time is refused unread (owner decision D4).
+        let reads = rig.host.reads();
         let mut short = read_frame("S");
         short["timeout_ms"] = json!(50);
-        let expired = asking(rig.deliver(&short));
         assert_eq!(
-            rig.executor.decide(&expired.call_id, Decision::Allow),
+            rig.deliver(&short),
+            Handled::Answered(Some(Kind::InsufficientTime))
+        );
+        assert_eq!(rig.host.reads(), reads, "nothing was read");
+        let expired = asking(rig.deliver(&read_frame("S")));
+        assert_eq!(
+            rig.executor.decide_at(
+                &expired.call_id,
+                Decision::Allow,
+                expired.expires + Duration::from_millis(1)
+            ),
             Handled::Answered(Some(Kind::Expired))
         );
         let swept = asking(rig.deliver(&read_frame("S")));
@@ -1354,9 +1595,213 @@ mod tests {
             rig.executor.decide(&revoked.call_id, Decision::Allow),
             Handled::Silent(Silent::NotPending)
         );
-        let kinds =
-            ["declined", "expired", "expired", "not_permitted"].map(|kind| Some(kind.to_owned()));
+        let kinds = [
+            "declined",
+            "insufficient_time",
+            "expired",
+            "expired",
+            "not_permitted",
+        ]
+        .map(|kind| Some(kind.to_owned()));
         assert_eq!(rig.sink.kinds(), kinds);
+        assert!(!rig.sink.body().contains("A-web01"));
+    }
+
+    // ------------------------------------------------------------ admitted reads (slice 6)
+
+    impl Rig {
+        /// Admits a frame at `now`, as Octos delivers it, for a read.
+        fn admitted(&self, frame: &Value, now: Instant) -> ReadTicket {
+            if let Some(call_id) = frame.get("call_id").and_then(Value::as_str) {
+                self.sink.pending.lock().unwrap().insert(call_id.to_owned());
+            }
+            match self.executor.admit(G, frame, now) {
+                Admitted::Read(ticket) => ticket,
+                Admitted::Done(handled) => panic!("expected a read, got {handled:?}"),
+            }
+        }
+        fn results_for(&self, call_id: &str) -> usize {
+            let sent = self.results().into_iter();
+            sent.filter(|params| params["call_id"] == call_id).count()
+        }
+        fn results(&self) -> Vec<Value> {
+            self.sink.results()
+        }
+    }
+
+    fn read_value() -> Result<Value, Kind> {
+        Ok(json!({"lines": ["A-web01"], "version": "v1"}))
+    }
+
+    fn windowed(mut frame: Value, ms: u64) -> Value {
+        frame["timeout_ms"] = json!(ms);
+        frame
+    }
+
+    /// D3 and D4: a read's deadline is absolute from the call's receipt. A metadata read gets 30
+    /// seconds; a content read 60, but never so long that less than 30 seconds are left for the
+    /// person, and is refused unread when even that is gone. A result at or past the deadline is
+    /// answered as late, whatever it holds.
+    #[test]
+    fn a_read_completes_only_before_its_deadline() {
+        let ms = Duration::from_millis(1);
+        let t0 = Instant::now();
+        let disks = || frame("S", DISKS, json!({}));
+        for (frame, deadline, late) in [
+            (disks(), t0 + READ_METADATA, Kind::Timeout),
+            // A call window shorter than the metadata deadline caps it: 20 seconds less the
+            // transport allowance and the report margin.
+            (
+                windowed(disks(), 20_000),
+                t0 + Duration::from_secs(8),
+                Kind::Timeout,
+            ),
+            (read_frame("S"), t0 + READ_CONTENT, Kind::Timeout),
+            // 102 seconds less 12 of margins: both limits fall at 60, and the person's time is
+            // what the call is refused for.
+            (
+                windowed(read_frame("S"), 102_000),
+                t0 + READ_CONTENT,
+                Kind::InsufficientTime,
+            ),
+            // 80 seconds less 12 of margins leave 38 to read and 30 to decide.
+            (
+                windowed(read_frame("S"), 80_000),
+                t0 + Duration::from_secs(38),
+                Kind::InsufficientTime,
+            ),
+        ] {
+            let rig = rig();
+            let ticket = rig.admitted(&frame, t0);
+            assert_eq!(ticket.deadline, deadline);
+            let on_time = rig.admitted(&frame_again(&frame), t0);
+            let in_time = rig.executor.complete(&on_time, read_value(), deadline - ms);
+            assert!(
+                matches!(in_time, Handled::Answered(None) | Handled::Asking(_)),
+                "{in_time:?}"
+            );
+            let at = rig.executor.complete(&ticket, read_value(), deadline);
+            assert_eq!(at, Handled::Answered(Some(late)));
+            assert!(ticket.cancel.load(Ordering::Acquire), "told to stop");
+            assert!(!rig.sink.body().contains("A-web01") || frame["name"] == DISKS);
+        }
+        // A window that leaves 30 seconds or less to decide is refused unread; a window within its
+        // margins is answered late at once.
+        let rig = rig();
+        let short = windowed(frame("S", DISKS, json!({})), 12_000);
+        assert_eq!(
+            rig.executor.admit(G, &short, t0).handled(),
+            Some(Handled::Answered(Some(Kind::Timeout)))
+        );
+        for ms in [42_000, 30_000] {
+            let frame = windowed(read_frame("S"), ms);
+            assert_eq!(
+                rig.executor.admit(G, &frame, t0).handled(),
+                Some(Handled::Answered(Some(Kind::InsufficientTime)))
+            );
+        }
+        let frame = windowed(read_frame("S"), 42_001);
+        assert!(matches!(
+            rig.executor.admit(G, &frame, t0),
+            Admitted::Read(_)
+        ));
+    }
+
+    /// The same call under a new id and occurrence.
+    fn frame_again(frame: &Value) -> Value {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut again = frame.clone();
+        again["call_id"] = json!(format!("call-{n}"));
+        again["tool_call_id"] = json!(format!("tc-{n}"));
+        again["turn_id"] = json!(format!("T-{n}"));
+        again
+    }
+
+    /// A read the sweep reaches past its deadline is answered then, and told to stop: a stuck
+    /// reader never keeps a call open. Its result, if it comes, is dropped, as is a cancelled or
+    /// retired call's.
+    #[test]
+    fn a_late_cancelled_or_retired_read_sends_nothing_more() {
+        let rig = rig();
+        let t0 = Instant::now();
+        let ticket = rig.admitted(&frame("S", DISKS, json!({})), t0);
+        assert!(
+            rig.executor
+                .expire_due(t0 + READ_METADATA - Duration::from_millis(1))
+                .is_empty(),
+            "still within its deadline"
+        );
+        assert_eq!(
+            rig.executor.expire_due(t0 + READ_METADATA),
+            vec![ticket.call_id.clone()]
+        );
+        assert!(ticket.cancel.load(Ordering::Acquire));
+        assert_eq!(rig.sink.kinds(), [Some("timeout".to_owned())]);
+        assert_eq!(
+            rig.executor.complete(&ticket, read_value(), t0),
+            Handled::Silent(Silent::Late)
+        );
+        assert_eq!(rig.results_for(&ticket.call_id), 1);
+
+        let content = rig.admitted(&read_frame("S"), t0);
+        assert_eq!(
+            rig.executor.expire_due(t0 + READ_CONTENT),
+            vec![content.call_id.clone()]
+        );
+        assert_eq!(rig.sink.kinds()[1], Some("timeout".to_owned()));
+
+        let cancelled = rig.admitted(&read_frame("S"), t0);
+        assert!(rig.executor.cancel(&cancelled.call_id));
+        assert!(cancelled.cancel.load(Ordering::Acquire));
+        assert_eq!(
+            rig.executor.complete(&cancelled, read_value(), t0),
+            Handled::Silent(Silent::Cancelled)
+        );
+        assert_eq!(rig.results_for(&cancelled.call_id), 0);
+
+        let retired = rig.admitted(&read_frame("S"), t0);
+        rig.executor.retire();
+        assert!(retired.cancel.load(Ordering::Acquire));
+        assert_eq!(
+            rig.executor.complete(&retired, read_value(), t0),
+            Handled::Silent(Silent::StaleConnection)
+        );
+        assert_eq!(rig.results_for(&retired.call_id), 0);
+        assert!(!rig.sink.body().contains("A-web01"));
+    }
+
+    /// A binding change while a read is in progress answers it at once: the permission was
+    /// revoked, or the server's SSH connection was made again. Its result is dropped.
+    #[test]
+    fn a_binding_change_during_a_read_answers_it_at_once() {
+        let rig = rig();
+        let t0 = Instant::now();
+        let revoked = rig.admitted(&read_frame("S"), t0);
+        assert_eq!(
+            with_session(&rig.executor, |state| state.tools = metadata_only()),
+            vec![revoked.call_id.clone()]
+        );
+        assert!(revoked.cancel.load(Ordering::Acquire));
+        assert_eq!(rig.sink.kinds(), [Some("not_permitted".to_owned())]);
+        assert_eq!(
+            rig.executor.complete(&revoked, read_value(), t0),
+            Handled::Silent(Silent::Late)
+        );
+
+        let rig = rig_with(context());
+        let reconnected = rig.admitted(&read_frame("S"), t0);
+        let identity = reconnected.identity.clone();
+        let voided = rig.executor.identity_changed(
+            &identity.server,
+            &identity.account,
+            identity.ssh_generation.map(|generation| generation + 1),
+        );
+        assert_eq!(voided, vec![reconnected.call_id.clone()]);
+        assert!(reconnected.cancel.load(Ordering::Acquire));
+        assert!(matches!(
+            rig.executor.complete(&reconnected, read_value(), t0),
+            Handled::Silent(_)
+        ));
         assert!(!rig.sink.body().contains("A-web01"));
     }
 

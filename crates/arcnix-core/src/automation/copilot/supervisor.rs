@@ -26,6 +26,7 @@ use super::connection::{Connection, Event};
 use super::conversations::Index;
 use super::executor::ToolHost;
 use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
+use super::reader::{Pool, ReadDone};
 use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
 use super::settings::{self, Committed, Freshness, KeyStore, freshness, read_committed};
@@ -105,7 +106,11 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     settings: PathBuf,
     keys: K,
     starter: S,
-    tools: Arc<H>,
+    /// Where server reads run: one pool for every runtime this supervisor starts, so its thread
+    /// bound holds across restarts.
+    pool: Arc<Pool<H>>,
+    /// The pool's results, until the caller takes them.
+    reads: Option<Receiver<ReadDone>>,
     host: Option<Host<H>>,
     stop: Option<Box<dyn FnOnce()>>,
     /// The new runtime's messages, until the caller takes them.
@@ -143,13 +148,16 @@ fn text(error: impl std::fmt::Display) -> String {
 
 impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     pub fn new(owner: Owner, settings: PathBuf, keys: K, starter: S, tools: Arc<H>) -> Self {
+        let pool = Arc::new(Pool::new(tools));
+        let reads = pool.take_completions();
         Self {
             layout: owner.layout().clone(),
             owner,
             settings,
             keys,
             starter,
-            tools,
+            pool,
+            reads,
             host: None,
             stop: None,
             events: None,
@@ -204,6 +212,33 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.events.take()
     }
 
+    /// The results of server reads, once, for the caller to deliver through [`Self::on_read_done`].
+    pub fn take_reads(&mut self) -> Option<Receiver<ReadDone>> {
+        self.reads.take()
+    }
+
+    /// A server read finished. Like a call, it waits for the check: a runtime that is no longer
+    /// current gets nothing, and a result for a runtime no longer running is dropped.
+    pub fn on_read_done(&mut self, done: ReadDone, now: Instant) -> Option<String> {
+        self.check();
+        self.host.as_mut()?.on_read_done(done, now)
+    }
+
+    /// The reader pool.
+    pub fn pool(&self) -> &Arc<Pool<H>> {
+        &self.pool
+    }
+
+    /// Applies every read result as it arrives, until no read is left. For tests.
+    #[cfg(test)]
+    pub(crate) fn finish_reads(&mut self) {
+        let reads = self.reads.take().expect("the results were not taken");
+        while let Some(done) = self.pool.next_done(&reads) {
+            self.on_read_done(done, Instant::now());
+        }
+        self.reads = Some(reads);
+    }
+
     /// Configure and Start from the committed settings, then show the earlier conversations.
     pub fn start(&mut self) -> Result<(), String> {
         self.checked = Some(Instant::now());
@@ -239,10 +274,10 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         }
         let snapshot = self.owner.configure(&committed).map_err(text)?;
         let started = self.starter.start(&self.owner, &snapshot, &committed)?;
-        let worker = Worker::new(
+        let worker = Worker::with_pool(
             Arc::clone(&started.connection),
             &snapshot,
-            Arc::clone(&self.tools),
+            Arc::clone(&self.pool),
         );
         let index = match Index::load(self.layout.base()) {
             Ok(index) => index,
@@ -419,7 +454,12 @@ mod tests {
     /// Reads one line of any file range; every other read fails.
     struct NoReads;
     impl ToolHost for NoReads {
-        fn fetch(&self, args: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(
+            &self,
+            args: &executor::Args,
+            _: &executor::Identity,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<Value, String> {
             match args {
                 executor::Args::Read { .. } => {
                     Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
@@ -776,6 +816,7 @@ mod tests {
             }),
             id: None,
         }));
+        supervisor.finish_reads();
         assert_eq!(scripted.starts(), 2);
         std::thread::sleep(Duration::from_millis(100));
         assert!(scripted.writes(0, "peer/tool/result").is_empty());
@@ -882,6 +923,7 @@ mod tests {
             }),
             id: None,
         }));
+        supervisor.finish_reads();
         // The reader was asked, and this test's reader reads nothing.
         assert_eq!(first_result_kind(&scripted, n), json!("failed"));
     }
@@ -982,6 +1024,7 @@ mod tests {
             }),
             id: None,
         }));
+        supervisor.finish_reads();
         let views = supervisor.views_changed().unwrap();
         assert_eq!(views[0].1.cards.len(), 1);
         assert!(supervisor.views_changed().is_none(), "nothing new");

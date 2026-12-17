@@ -19,6 +19,7 @@ use serde_json::Value;
 use super::connection::Event;
 use super::conversations::Index;
 use super::executor::{self, Card, Decision, ToolClass, ToolHost};
+use super::reader::ReadDone;
 use super::runtime::{Layout, Snapshot};
 use super::servers::{self, Identity, Level};
 use super::session::{Blocked, SendError};
@@ -587,6 +588,26 @@ impl<H: ToolHost> Host<H> {
         self.worker.on_event(&mut self.index, event)
     }
 
+    /// A read finished. Its session's binding is checked against the saved configuration first,
+    /// as for a call, so a server or permission change saved while it was read is applied before
+    /// anything it read can leave.
+    pub fn on_read_done(&mut self, done: ReadDone, now: Instant) -> Option<String> {
+        if done.ticket.generation != self.worker.generation() {
+            return None;
+        }
+        let session = done.ticket.session_id.clone();
+        self.refresh_session(&session);
+        self.worker.on_read_done(done, now)
+    }
+
+    /// Applies every read result as it arrives, until no read is left. For tests.
+    #[cfg(test)]
+    pub(crate) fn finish_reads(&mut self) {
+        while let Some(done) = self.worker.next_read() {
+            self.on_read_done(done, Instant::now());
+        }
+    }
+
     /// A conversation as the panel shows it, read-only when it is not the server's current
     /// identity's or not bound to the runtime's recipient.
     pub fn view(&self, server: &str, session: &str) -> ConversationView {
@@ -645,7 +666,12 @@ pub(crate) mod tests {
 
     struct NoTools;
     impl ToolHost for NoTools {
-        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(
+            &self,
+            _: &executor::Args,
+            _: &executor::Identity,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<Value, String> {
             Err("not in this test".into())
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
@@ -834,7 +860,12 @@ pub(crate) mod tests {
     /// A server read that succeeds, so content calls open cards.
     struct Reads;
     impl ToolHost for Reads {
-        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(
+            &self,
+            _: &executor::Args,
+            _: &executor::Identity,
+            _cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<Value, String> {
             Ok(serde_json::json!({"lines": ["listen 80;"], "version": "v1"}))
         }
         fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
@@ -842,7 +873,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn read_call(host: &Host<Reads>, session: &str, n: u32) -> Event {
+    fn read_call<H: ToolHost>(host: &Host<H>, session: &str, n: u32) -> Event {
         let args = serde_json::json!({"path": "/etc/nginx/nginx.conf"});
         Event::Inbound(super::super::connection::Inbound {
             generation: host.worker().generation(),
@@ -892,8 +923,38 @@ pub(crate) mod tests {
         };
         let call = read_call(&host, &session, 1);
         host.on_event(call);
+        host.finish_reads();
         assert_eq!(host.view("server-1", &session).cards.len(), 1);
         (host, asked, root, session)
+    }
+
+    /// Slice 6: what a read returns is checked against the saved configuration before it can
+    /// leave. An account change saved while the server was read, with no tick or command since,
+    /// answers the call without a card and without anything it read.
+    #[test]
+    fn a_read_finishing_after_a_saved_change_sends_nothing_it_read() {
+        use super::super::reader::tests::{Gate, until};
+        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Gate::default());
+        host.handle(Command::Connected {
+            server: "server-1".into(),
+            generation: Some(1),
+        })
+        .unwrap();
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        let gate = Arc::clone(host.worker().pool().host());
+        gate.hold("server-1");
+        host.on_event(read_call(&host, &session, 1));
+        until("the read starts", || gate.entered() == 1);
+        save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
+        gate.release("server-1");
+        host.finish_reads();
+        assert!(host.view("server-1", &session).cards.is_empty());
+        let sent = results(&asked);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["error"].is_object(), "{sent:?}");
+        assert!(!sent[0].to_string().contains("server-1"));
     }
 
     /// Slice 5 review 4: a host key or account change with the same permissions revokes the
@@ -1005,6 +1066,7 @@ pub(crate) mod tests {
         save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
         let call = read_call(&host, &session, 2);
         host.on_event(call);
+        host.finish_reads();
         assert!(host.view("server-1", &session).cards.is_empty());
         assert!(
             results(&asked)

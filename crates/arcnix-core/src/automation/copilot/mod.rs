@@ -12,6 +12,7 @@
 //! - [`args`]: the tools' typed arguments, and the limits each result is held to.
 //! - [`executor`]: the answers to the runtime's tool calls, with consent on a frozen, redacted
 //!   snapshot and revalidation in the step that sends;
+//! - [`reader`]: the server reads, on threads of their own, by lane, with deadlines and bounds;
 //! - [`redaction`] and [`canonical`]: what every result passes through before it is sent, and the
 //!   encodings its digests use;
 //! - [`runtime`]: the runtime's private folders, the `_main` profile, the cleared environment, the
@@ -38,6 +39,7 @@ pub mod executor;
 pub mod handshake;
 pub mod host;
 pub mod protocol;
+pub mod reader;
 pub mod redaction;
 pub mod runtime;
 pub mod servers;

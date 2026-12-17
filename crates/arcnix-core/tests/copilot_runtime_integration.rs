@@ -598,7 +598,12 @@ fn getrandom(bytes: &mut [u8]) {
 /// Reads nothing: the conversation in these tests never reaches a server.
 struct NoReads;
 impl ToolHost for NoReads {
-    fn fetch(&self, _: &Args, _: &Reader) -> Result<Value, String> {
+    fn fetch(
+        &self,
+        _: &Args,
+        _: &Reader,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Value, String> {
         Err("not in this test".into())
     }
     fn known_secrets(&self, _: &Reader) -> Vec<String> {

@@ -7,12 +7,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use arcnix_core::automation::copilot::connection::Event;
 use arcnix_core::automation::copilot::executor::{self, ToolHost};
 use arcnix_core::automation::copilot::host::{Command, ConversationView, Destination, Done};
+use arcnix_core::automation::copilot::reader::ReadDone;
 use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
 use arcnix_core::automation::copilot::settings::KeyStore;
 use arcnix_core::automation::copilot::supervisor::{self, Package, Starter, Supervisor};
@@ -30,6 +32,8 @@ const IDLE: Duration = Duration::from_millis(250);
 pub(crate) enum Input {
     Command(Command),
     Event(Event),
+    /// A server read finished on a reader thread.
+    ReadDone(ReadDone),
     /// The person asked to start again after a stop or failure.
     Restart,
     /// Ends the loop; in the app it runs until the app exits.
@@ -62,10 +66,15 @@ enum Report {
     },
 }
 
-/// Server reads arrive in slice 6.
+/// Real server reads stay off until slice 6's safety checks are done: every read fails.
 struct NoServerReads;
 impl ToolHost for NoServerReads {
-    fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+    fn fetch(
+        &self,
+        _: &executor::Args,
+        _: &executor::Identity,
+        _: &AtomicBool,
+    ) -> Result<Value, String> {
         Err("Reading servers is not available yet.".into())
     }
     fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
@@ -144,6 +153,18 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
     report: &impl Fn(Report),
 ) {
     let _ = supervisor.start();
+    // Reads finish on reader threads; their results wait here with everything else. The pool
+    // bounds how many reads are pending, so these are bounded too.
+    if let Some(reads) = supervisor.take_reads() {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            for done in reads {
+                if sender.send(Input::ReadDone(done)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     let forward = |events: mpsc::Receiver<Event>| {
         let sender = sender.clone();
         std::thread::spawn(move || {
@@ -203,6 +224,9 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             }
             Ok(Input::Event(event)) => {
                 supervisor.on_event(event);
+            }
+            Ok(Input::ReadDone(done)) => {
+                supervisor.on_read_done(done, Instant::now());
             }
             Ok(Input::Restart) => {
                 let _ = supervisor.restart();
