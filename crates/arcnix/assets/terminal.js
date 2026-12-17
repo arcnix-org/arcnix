@@ -418,8 +418,50 @@
         }
         acknowledge(current);
     }
+    let lastCapture=0;
+    // The copilot's read of a tab's text, asked by Rust in .terminal-capture and answered in
+    // .terminal-capture-reply: the newest lines (64 KiB at most), and up to 200 lines or 16 KiB
+    // before them, which Rust redacts the lines with. Wrapped rows are joined into their lines.
+    // Context is left out when unknown: nothing before fits, or scrollback may have dropped lines.
+    function capture() {
+        const source=document.querySelector(".terminal-capture"),reply=document.querySelector(".terminal-capture-reply");
+        if(!source||!reply)return;
+        let request;
+        try{request=JSON.parse(source.textContent||"null");}catch(_){return;}
+        if(!request||!(request.request>lastCapture))return;
+        lastCapture=request.request;
+        const current=engines.get(`${request.epoch}:${request.tab}`);
+        let answer={request:request.request,missing:true};
+        if(current){
+            const buffer=current.term.buffer.active,rows=[],size=text=>new TextEncoder().encode(text).length+1;
+            for(let i=0;i<buffer.length;i++){
+                const line=buffer.getLine(i);
+                if(!line)continue;
+                const text=line.translateToString(true);
+                if(line.isWrapped&&rows.length)rows[rows.length-1]+=text;else rows.push(text);
+            }
+            let end=rows.length;
+            while(end>0&&rows[end-1].trim()==="")end--;
+            let start=Math.max(0,end-request.lines),bytes=0;
+            for(let i=start;i<end;i++)bytes+=size(rows[i]);
+            while(start<end&&bytes>65536)bytes-=size(rows[start++]);
+            const before=[];
+            bytes=0;
+            for(let i=start-1;i>=0&&before.length<200;i--){
+                bytes+=size(rows[i]);
+                if(bytes>16384)break;
+                before.unshift(rows[i]);
+            }
+            const trimmed=buffer.length>=current.term.options.scrollback+current.term.rows;
+            answer={request:request.request,lines:rows.slice(start,end)};
+            if(before.length>0||(start===0&&!trimmed))answer.before=before;
+        }
+        reply.value=JSON.stringify(answer);
+        reply.dispatchEvent(new Event("input",{bubbles:true}));
+    }
     function scan() {
         scheduled=false;
+        capture();
         const source=document.querySelector(".terminal-state"),surface=document.querySelector(".terminal-surface");
         const epochs=JSON.parse(document.querySelector(".terminal-workspace-epochs")?.textContent || "[]");
         for(const current of engines.values())if(!epochs.includes(current.epoch))dispose(current);

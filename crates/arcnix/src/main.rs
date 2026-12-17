@@ -414,6 +414,8 @@ define_state! {
     }
     shared {
         config: AppConfig = config,
+        // The copilot's terminal capture `terminal.js` is asked for, if any.
+        terminal_capture: Option<automation::copilot_desktop::Capture> = None,
         pgadmin_component: pgadmin_ui::ComponentState = Default::default(),
         copilot: copilot_panel::Shared = Default::default(),
         group: Option<String> = None,
@@ -2434,9 +2436,14 @@ fn app(ui: Ui) -> impl Widget {
             }
         })
         .fill((
-            text().class("terminal-workspace-epochs hidden").content(
-                state.map(|s| serde_json::to_string(&s.connected_epochs()).unwrap_or_default()),
-            ),
+            // What terminal.js reads and answers outside the terminal windows.
+            col().class("terminal-bridges").fill((
+                text().class("terminal-workspace-epochs hidden").content(
+                    state.map(|s| serde_json::to_string(&s.connected_epochs()).unwrap_or_default()),
+                ),
+                automation::copilot_desktop::capture_request(state),
+                automation::copilot_desktop::capture_reply(ui.clone()),
+            )),
             #[cfg(not(windows))]
             input()
                 .class("system-theme-input hidden")

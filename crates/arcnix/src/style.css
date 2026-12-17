@@ -3895,3 +3895,4 @@ button,
 .copilot-card-warning { color: #b45309; }
 .copilot-card-actions, .copilot-composer, .copilot-draft { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .copilot-input { flex: 1; min-height: 56px; }
+.terminal-bridges{display:none!important}

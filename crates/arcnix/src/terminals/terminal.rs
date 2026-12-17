@@ -124,11 +124,26 @@ impl TerminalState {
     }
     /// Adds a background tab with `id`, for tests outside this module.
     #[cfg(test)]
-    pub(crate) fn add_tab_for_test(&mut self, id: u64) {
+    pub(crate) fn add_tab_for_test(&mut self, id: u64, unshown_output: bool) {
+        let mut packets = VecDeque::new();
+        if unshown_output {
+            packets.push_back(Packet {
+                id: 1,
+                data: STANDARD.encode("waiting"),
+                bytes: 7,
+            });
+        }
         self.background.push(SessionState {
             id,
+            packets,
             ..SessionState::default()
         });
+    }
+
+    /// Whether everything tab `id` printed has reached its xterm: none of its output waits here.
+    pub(crate) fn tab_output_shown(&self, id: u64) -> bool {
+        self.session(id)
+            .is_some_and(|session| session.packets.is_empty())
     }
 
     /// The ids of this server's terminal tabs, for the copilot to address one.
