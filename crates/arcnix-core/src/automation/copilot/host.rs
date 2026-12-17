@@ -67,6 +67,8 @@ pub enum Refusal {
     Index(String),
     Open(String),
     Send(SendError),
+    /// No runtime runs: why.
+    Stopped(String),
 }
 
 impl Refusal {
@@ -79,7 +81,9 @@ impl Refusal {
             Self::Off => {
                 "The copilot is off for this server. Turn it on in the server's settings.".into()
             }
-            Self::Config(error) | Self::Index(error) | Self::Open(error) => error.clone(),
+            Self::Config(error) | Self::Index(error) | Self::Open(error) | Self::Stopped(error) => {
+                error.clone()
+            }
             Self::Send(SendError::Blocked(blocked)) => blocked.message().into(),
             Self::Send(SendError::Command(error)) => error.to_string(),
             Self::Send(SendError::Call(error)) => error.to_string(),
@@ -144,6 +148,31 @@ struct Binding {
 pub struct Handover {
     carried: Vec<Carried>,
     returned: HashMap<String, Vec<String>>,
+}
+
+impl Handover {
+    /// The conversations as they were, while no runtime runs: nothing is registered or running.
+    pub fn views(&self) -> Vec<(String, ConversationView)> {
+        self.carried
+            .iter()
+            .map(|carried| {
+                let drafts = self
+                    .returned
+                    .get(&carried.session)
+                    .into_iter()
+                    .flatten()
+                    .chain(&carried.interrupted)
+                    .cloned()
+                    .collect();
+                let view = ConversationView {
+                    items: carried.transcript.items().to_vec(),
+                    drafts,
+                    ..ConversationView::default()
+                };
+                (carried.session.clone(), view)
+            })
+            .collect()
+    }
 }
 
 fn now() -> i64 {
@@ -495,7 +524,7 @@ impl<H: ToolHost> Host<H> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::super::servers::{Permission, set_permission};
@@ -521,7 +550,7 @@ mod tests {
     }
 
     /// Saves the server with `level` for its identity at host key `key`.
-    fn save_server(settings: &std::path::Path, key: u8, level: Level) {
+    pub(crate) fn save_server(settings: &std::path::Path, key: u8, level: Level) {
         save_server_as(settings, key, level, "deploy");
     }
 

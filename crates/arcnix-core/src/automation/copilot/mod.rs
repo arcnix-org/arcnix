@@ -24,6 +24,7 @@
 //!   send.
 //! - [`worker`]: one runtime connection's registrations, turns, steers, cards and transcripts.
 //! - [`host`]: the panel's commands, checked against the saved configuration when handled.
+//! - [`supervisor`]: the runtime across settings changes: the check, termination and restart.
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
@@ -40,6 +41,7 @@ pub mod runtime;
 pub mod servers;
 pub mod session;
 pub mod settings;
+pub mod supervisor;
 pub mod text_policy;
 pub mod tool_list;
 pub mod worker;

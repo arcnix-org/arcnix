@@ -1,0 +1,687 @@
+//! The runtime across settings changes (design: Configuration freshness; slice 5 review 4).
+//!
+//! The supervisor holds the lifecycle lock for as long as the copilot runs, and the one host of
+//! the current runtime. Its caller checks it after every input it handles and at least once a
+//! second, so continuous event traffic cannot postpone the check. When the saved settings move
+//! past the running snapshot (revision, key generation, a pending key update) or the launch
+//! profile changed, it:
+//!
+//! 1. terminates the runtime at once, so it can start no further provider request, and retires the
+//!    connection: no result, answer or turn is written to it again, and its consent cards and
+//!    questions end;
+//! 2. runs Configure and Start from the committed settings, unless they are not valid yet (a key
+//!    update that did not finish, a missing key), in which case it waits for the next change;
+//! 3. shows the earlier conversations again and opens those that may continue. Recipient binding
+//!    decides: a conversation of another recipient or identity stays readable only. The text of an
+//!    interrupted turn is offered back, never resent.
+//!
+//! A runtime that stops by itself is not restarted on its own: the panel offers Restart.
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use super::connection::{Connection, Event};
+use super::conversations::Index;
+use super::executor::ToolHost;
+use super::host::{Command, ConversationView, Done, Handover, Host, Refusal};
+use super::runtime::{Layout, Owner, Snapshot};
+use super::session::Blocked;
+use super::settings::{Committed, Freshness, KeyStore, freshness, read_committed};
+use super::worker::Worker;
+
+/// How often, at least, the settings are compared with the running snapshot.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Starts a runtime for a configured snapshot. The app runs the pinned package; tests run a
+/// scripted one.
+pub trait Starter {
+    fn start(
+        &mut self,
+        owner: &Owner,
+        snapshot: &Snapshot,
+        committed: &Committed,
+    ) -> Result<Started, String>;
+}
+
+pub struct Started {
+    pub connection: Arc<Connection>,
+    pub events: Receiver<Event>,
+    /// Terminates the runtime at once and reaps it.
+    pub stop: Box<dyn FnOnce()>,
+}
+
+/// Whether the copilot runs, and why not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Running,
+    Down(String),
+}
+
+pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
+    owner: Owner,
+    layout: Layout,
+    settings: PathBuf,
+    keys: K,
+    starter: S,
+    tools: Arc<H>,
+    host: Option<Host<H>>,
+    stop: Option<Box<dyn FnOnce()>>,
+    /// The new runtime's messages, until the caller takes them.
+    events: Option<Receiver<Event>>,
+    /// Why it is down, and the settings it failed at: it tries again when they change.
+    down: Option<(String, Option<Freshness>)>,
+    /// The conversations of the last runtime, kept while none runs.
+    handover: Option<Handover>,
+    checked: Option<Instant>,
+}
+
+fn text(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
+    pub fn new(owner: Owner, settings: PathBuf, keys: K, starter: S, tools: Arc<H>) -> Self {
+        Self {
+            layout: owner.layout().clone(),
+            owner,
+            settings,
+            keys,
+            starter,
+            tools,
+            host: None,
+            stop: None,
+            events: None,
+            down: Some(("The copilot has not started.".into(), None)),
+            handover: None,
+            checked: None,
+        }
+    }
+
+    pub fn state(&self) -> State {
+        match &self.down {
+            Some((reason, _)) => State::Down(reason.clone()),
+            None => State::Running,
+        }
+    }
+
+    pub fn host(&self) -> Option<&Host<H>> {
+        self.host.as_ref()
+    }
+
+    /// The recipient of the running runtime.
+    pub fn recipient(&self) -> Option<&str> {
+        self.host.as_ref().map(|host| host.snapshot().recipient())
+    }
+
+    /// The messages of a runtime started since the last call, for the caller to deliver.
+    pub fn take_events(&mut self) -> Option<Receiver<Event>> {
+        self.events.take()
+    }
+
+    /// Configure and Start from the committed settings, then show the earlier conversations.
+    pub fn start(&mut self) -> Result<(), String> {
+        self.checked = Some(Instant::now());
+        match self.launch() {
+            Ok(mut host) => {
+                if let Some(handover) = self.handover.take() {
+                    host.adopt(handover);
+                }
+                self.host = Some(host);
+                self.down = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.down = Some((error.clone(), freshness(&self.settings).ok()));
+                Err(error)
+            }
+        }
+    }
+
+    fn launch(&mut self) -> Result<Host<H>, String> {
+        let committed = read_committed(&self.settings, &self.keys).map_err(text)?;
+        if committed.freshness().key_update_pending {
+            return Err(Blocked::KeyPending.message().into());
+        }
+        let snapshot = self.owner.configure(&committed).map_err(text)?;
+        let started = self.starter.start(&self.owner, &snapshot, &committed)?;
+        let worker = Worker::new(
+            Arc::clone(&started.connection),
+            &snapshot,
+            Arc::clone(&self.tools),
+        );
+        let index = match Index::load(self.layout.base()) {
+            Ok(index) => index,
+            Err(error) => {
+                (started.stop)();
+                return Err(text(error));
+            }
+        };
+        let provider = committed
+            .settings()
+            .preset()
+            .map(|preset| preset.label.to_owned())
+            .unwrap_or_default();
+        self.stop = Some(started.stop);
+        self.events = Some(started.events);
+        Ok(Host::new(
+            worker,
+            index,
+            snapshot,
+            self.layout.clone(),
+            self.settings.clone(),
+            provider,
+        ))
+    }
+
+    /// Terminates the runtime at once, keeping its conversations for the next start.
+    fn terminate(&mut self, reason: &str) {
+        if let Some(host) = self.host.take() {
+            self.handover = Some(host.retire());
+        }
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+        self.events = None;
+        self.down = Some((reason.into(), freshness(&self.settings).ok()));
+    }
+
+    /// Configuration freshness. Returns whether the runtime was stopped or started.
+    pub fn check(&mut self) -> bool {
+        self.check_at(Instant::now())
+    }
+
+    fn check_at(&mut self, now: Instant) -> bool {
+        self.checked = Some(now);
+        let Some(host) = &self.host else {
+            // Down: start again once the settings changed since the last attempt.
+            let now = freshness(&self.settings).ok();
+            if matches!(&self.down, Some((_, seen)) if seen.is_some() && *seen == now) {
+                return false;
+            }
+            return self.start().is_ok();
+        };
+        if host.worker().closed().is_some() {
+            self.terminate("The copilot stopped. Restart it to continue.");
+            return true;
+        }
+        let snapshot = host.snapshot();
+        let current = freshness(&self.settings).is_ok_and(|now| snapshot.is_current(&now))
+            && snapshot.profile_unchanged(&self.layout);
+        if current {
+            return false;
+        }
+        self.terminate("The copilot settings changed. Restarting…");
+        let _ = self.start();
+        true
+    }
+
+    /// The check, when the last one is at least [`CHECK_INTERVAL`] old.
+    pub fn maybe_check(&mut self, now: Instant) -> bool {
+        let due = self
+            .checked
+            .is_none_or(|checked| now.saturating_duration_since(checked) >= CHECK_INTERVAL);
+        due && self.check_at(now)
+    }
+
+    /// Starts again on the person's request, whatever stopped it.
+    pub fn restart(&mut self) -> Result<(), String> {
+        if self.host.is_some() {
+            self.terminate("Restarting the copilot…");
+        }
+        self.start()
+    }
+
+    /// Runs a command after the check, so it reaches the runtime of the current settings.
+    pub fn handle(&mut self, command: Command) -> Result<Done, Refusal> {
+        self.check();
+        match &mut self.host {
+            Some(host) => host.handle(command),
+            None => Err(Refusal::Stopped(
+                self.down
+                    .as_ref()
+                    .map(|(reason, _)| reason.clone())
+                    .unwrap_or_default(),
+            )),
+        }
+    }
+
+    /// Applies a runtime message. A tool call waits for the check: a runtime that is no longer
+    /// current gets no answer.
+    pub fn on_event(&mut self, event: Event) -> Option<String> {
+        if let Event::Inbound(inbound) = &event
+            && inbound.method == "peer/tool/call"
+        {
+            self.check();
+        }
+        self.host.as_mut()?.on_event(event)
+    }
+
+    /// The periodic work: expired cards, and the check when due.
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(host) = &mut self.host {
+            host.tick(now);
+        }
+        self.maybe_check(now);
+    }
+
+    /// Every conversation the panel can show, by session: the running host's, or while none
+    /// runs, the last runtime's, read-only.
+    pub fn views(&self) -> Vec<(String, ConversationView)> {
+        match (&self.host, &self.handover) {
+            (Some(host), _) => host.views(),
+            (None, Some(handover)) => handover.views(),
+            (None, None) => Vec::new(),
+        }
+    }
+}
+
+impl<H: ToolHost, S: Starter, K: KeyStore> Drop for Supervisor<H, S, K> {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            drop(host.retire());
+        }
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, mpsc};
+
+    use serde_json::{Value, json};
+    use zeroize::Zeroizing;
+
+    use super::super::connection::Inbound;
+    use super::super::executor;
+    use super::super::host::tests::save_server;
+    use super::super::servers::Level;
+    use super::super::session::tests::{Asked, World, faithful, runtime};
+    use super::super::settings::Account;
+    use super::super::settings::tests::{FakeKeys, save_key_now, save_settings_now};
+    use super::super::worker::Item;
+    use super::*;
+
+    struct NoReads;
+    impl ToolHost for NoReads {
+        fn fetch(&self, _: &str, _: &Value, _: &executor::Identity) -> Result<Value, String> {
+            Err("not in this test".into())
+        }
+        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    type Launched = (Arc<Connection>, Asked);
+
+    /// Scripted runtimes: each start records its connection and what was written to it.
+    #[derive(Clone, Default)]
+    struct Scripted {
+        started: Arc<Mutex<Vec<Launched>>>,
+        stops: Arc<AtomicUsize>,
+        attempts: Arc<AtomicUsize>,
+        failing: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Starter for Scripted {
+        fn start(&mut self, _: &Owner, _: &Snapshot, _: &Committed) -> Result<Started, String> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.failing.load(Ordering::SeqCst) {
+                return Err("the runtime did not start".into());
+            }
+            let (connection, asked) = runtime(Box::new(faithful));
+            let connection = Arc::new(connection);
+            self.started
+                .lock()
+                .unwrap()
+                .push((Arc::clone(&connection), asked));
+            let (stops, stopped) = (Arc::clone(&self.stops), Arc::clone(&connection));
+            Ok(Started {
+                connection,
+                events: mpsc::channel().1,
+                stop: Box::new(move || {
+                    stopped.retire();
+                    stops.fetch_add(1, Ordering::SeqCst);
+                }),
+            })
+        }
+    }
+    impl Scripted {
+        fn starts(&self) -> usize {
+            self.started.lock().unwrap().len()
+        }
+        fn runtime(&self, n: usize) -> (Arc<Connection>, Asked) {
+            self.started.lock().unwrap()[n].clone()
+        }
+        fn writes(&self, n: usize, method: &str) -> Vec<Value> {
+            self.runtime(n)
+                .1
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == method)
+                .map(|(_, params)| params.clone())
+                .collect()
+        }
+        fn written(&self, n: usize) -> usize {
+            self.runtime(n).1.lock().unwrap().len()
+        }
+    }
+
+    /// The test's keys, shared with the supervisor.
+    #[derive(Clone)]
+    struct Keys(Rc<RefCell<FakeKeys>>);
+    impl KeyStore for Keys {
+        fn read(&self, provider: &str) -> anyhow::Result<Zeroizing<String>> {
+            self.0.borrow().read(provider)
+        }
+        fn write(&self, provider: &str, key: &str) -> anyhow::Result<()> {
+            self.0.borrow().write(provider, key)
+        }
+        fn delete(&self, provider: &str) -> anyhow::Result<()> {
+            self.0.borrow().delete(provider)
+        }
+    }
+
+    type Running = (
+        Supervisor<NoReads, Scripted, Keys>,
+        Scripted,
+        Keys,
+        PathBuf,
+        tempfile::TempDir,
+    );
+
+    fn running() -> Running {
+        let World {
+            _root,
+            _owner,
+            settings,
+            keys,
+            ..
+        } = World::new();
+        save_server(&settings, 42, Level::AskBeforeContent);
+        let scripted = Scripted::default();
+        let keys = Keys(Rc::new(RefCell::new(keys)));
+        let mut supervisor = Supervisor::new(
+            _owner,
+            settings.clone(),
+            keys.clone(),
+            scripted.clone(),
+            Arc::new(NoReads),
+        );
+        supervisor.start().unwrap();
+        (supervisor, scripted, keys, settings, _root)
+    }
+
+    fn send(session: Option<&str>) -> Command {
+        Command::Send {
+            server: "server-1".into(),
+            session: session.map(str::to_owned),
+            text: "Why is nginx down?".into(),
+        }
+    }
+
+    fn envelope(
+        generation: u64,
+        session: &str,
+        turn: &str,
+        seq: u64,
+        kind: &str,
+        data: Value,
+    ) -> Event {
+        Event::Inbound(Inbound {
+            generation,
+            seq,
+            method: "projection/envelope".into(),
+            params: json!({
+                "session_id": session, "thread_id": turn, "turn_id": turn, "seq": seq,
+                "payload": {"type": kind, "data": data},
+            }),
+            id: None,
+        })
+    }
+
+    fn view(supervisor: &Supervisor<NoReads, Scripted, Keys>, session: &str) -> ConversationView {
+        supervisor
+            .views()
+            .into_iter()
+            .find(|(s, _)| s == session)
+            .map(|(_, view)| view)
+            .unwrap()
+    }
+
+    /// A model change while idle: the runtime is terminated and started again from the committed
+    /// settings. The recipient is the same, so the conversation is opened again on the new
+    /// runtime and continues there; nothing more is written to the old one.
+    #[test]
+    fn a_model_change_while_idle_restarts_and_the_conversation_continues() {
+        let (mut supervisor, scripted, _keys, settings, _root) = running();
+        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+            panic!("a new conversation")
+        };
+        let (first, _) = scripted.runtime(0);
+        let turn = scripted.writes(0, "turn/start")[0]["turn_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ended = envelope(
+            first.generation(),
+            &session,
+            &turn,
+            1,
+            "turn_terminal",
+            json!({"outcome": "completed"}),
+        );
+        supervisor.on_event(ended);
+        let recipient = supervisor.recipient().unwrap().to_owned();
+
+        save_settings_now(&settings, |ai| ai.model = "other-model".into()).unwrap();
+        supervisor.tick(Instant::now() + CHECK_INTERVAL);
+        assert_eq!(scripted.starts(), 2);
+        assert_eq!(scripted.stops.load(Ordering::SeqCst), 1);
+        assert!(first.is_retired());
+        assert_eq!(supervisor.state(), State::Running);
+        assert_eq!(supervisor.recipient(), Some(recipient.as_str()));
+        let before = scripted.written(0);
+
+        assert!(
+            view(&supervisor, &session).registered,
+            "opened again at once"
+        );
+        assert!(matches!(
+            supervisor.handle(send(Some(&session))),
+            Ok(Done::Shown(_))
+        ));
+        assert_eq!(scripted.writes(1, "turn/start").len(), 1);
+        assert_eq!(
+            scripted.written(0),
+            before,
+            "nothing more to the old runtime"
+        );
+    }
+
+    /// An endpoint change while a reply streams in, with events arriving continuously: the check
+    /// still runs within the interval. The old runtime's question ends, its later events change
+    /// nothing, the interrupted prompt is offered back, and the conversation of the old recipient
+    /// stays readable only.
+    #[test]
+    fn an_endpoint_change_during_streaming_restarts_within_the_interval() {
+        let (mut supervisor, scripted, _keys, settings, _root) = running();
+        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+            panic!("a new conversation")
+        };
+        let (first, _) = scripted.runtime(0);
+        let g = first.generation();
+        let turn = scripted.writes(0, "turn/start")[0]["turn_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        supervisor.on_event(Event::Inbound(Inbound {
+            generation: g,
+            seq: 0,
+            method: "user_question/requested".into(),
+            params: json!({"session_id": session, "question_id": "q-1", "turn_id": turn,
+                           "title": "Which?", "body": "", "questions": []}),
+            id: None,
+        }));
+        assert_eq!(view(&supervisor, &session).questions.len(), 1);
+
+        // The last check is the clock's start, whatever time the setup took.
+        let start = Instant::now();
+        supervisor.check_at(start);
+        let mut restarted_at = None;
+        for n in 1..=8u64 {
+            let delta = envelope(
+                g,
+                &session,
+                &turn,
+                n,
+                "assistant_delta",
+                json!({"text": "x", "assistant_segment_id": "s1"}),
+            );
+            supervisor.on_event(delta);
+            if n == 2 {
+                save_settings_now(&settings, |ai| {
+                    ai.endpoint = "http://127.0.0.1:10/v1".into()
+                })
+                .unwrap();
+            }
+            supervisor.tick(start + Duration::from_millis(300 * n));
+            if restarted_at.is_none() && scripted.starts() == 2 {
+                restarted_at = Some(n);
+            }
+        }
+        // Changed at 600 ms; the first tick a second after the start's check restarts.
+        assert_eq!(restarted_at, Some(4));
+        assert!(first.is_retired());
+
+        let after = view(&supervisor, &session);
+        assert!(
+            after.questions.is_empty(),
+            "the old runtime's question ended"
+        );
+        assert!(!after.running && !after.registered);
+        assert!(after.read_only.is_some(), "another recipient");
+        assert_eq!(
+            after.drafts,
+            ["Why is nginx down?"],
+            "offered back, not resent"
+        );
+        let text: String = after
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Reply { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            text, "xxxx",
+            "the deltas before the restart, and none of the old runtime's after it"
+        );
+        assert!(matches!(after.items.last(), Some(Item::Notice(_))));
+
+        assert!(supervisor.handle(send(Some(&session))).is_err());
+        assert!(scripted.writes(1, "turn/start").is_empty());
+        assert!(
+            matches!(supervisor.handle(send(None)), Ok(Done::Shown(other)) if other != session)
+        );
+        assert_eq!(scripted.writes(1, "turn/start").len(), 1);
+        assert!(scripted.writes(0, "user_question/respond").is_empty());
+    }
+
+    /// A key update that did not finish: the runtime is terminated and none starts until the key
+    /// is entered again; then it starts at once.
+    #[test]
+    fn a_pending_key_update_waits_for_the_key() {
+        let (mut supervisor, scripted, keys, settings, _root) = running();
+        let failing = FakeKeys {
+            fail_writes: true,
+            ..FakeKeys::default()
+        };
+        assert!(save_key_now(&settings, &failing, "fake-key-two", Account::Same).is_err());
+        let now = Instant::now();
+        supervisor.tick(now + CHECK_INTERVAL);
+        assert_eq!(scripted.stops.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(supervisor.state(), State::Down(reason) if reason.contains("again in Settings"))
+        );
+        supervisor.tick(now + 2 * CHECK_INTERVAL);
+        assert_eq!(scripted.starts(), 1, "no attempt until the settings change");
+        assert!(matches!(
+            supervisor.handle(send(None)),
+            Err(Refusal::Stopped(_))
+        ));
+
+        save_key_now(&settings, &*keys.0.borrow(), "fake-key-two", Account::Same).unwrap();
+        supervisor.tick(now + 3 * CHECK_INTERVAL);
+        assert_eq!(scripted.starts(), 2);
+        assert_eq!(supervisor.state(), State::Running);
+    }
+
+    /// Between ticks, a tool call and a send each run the check first: a call from the runtime of
+    /// the old settings gets no answer, and a send after the launch profile was replaced reaches
+    /// only the runtime started for it.
+    #[test]
+    fn calls_and_sends_between_ticks_reach_only_a_current_runtime() {
+        let (mut supervisor, scripted, _keys, settings, _root) = running();
+        let Ok(Done::Shown(session)) = supervisor.handle(send(None)) else {
+            panic!("a new conversation")
+        };
+        let (first, _) = scripted.runtime(0);
+        save_settings_now(&settings, |ai| ai.model = "other-model".into()).unwrap();
+        let args = json!({});
+        supervisor.on_event(Event::Inbound(Inbound {
+            generation: first.generation(),
+            seq: 0,
+            method: "peer/tool/call".into(),
+            params: json!({
+                "call_id": "call-1", "session_id": session, "turn_id": "T", "tool_call_id": "tc-1",
+                "name": "arcnix.server.processes", "args_digest": super::super::canonical::args_digest(&args),
+                "args": args, "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
+            }),
+            id: None,
+        }));
+        assert_eq!(scripted.starts(), 2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(scripted.writes(0, "peer/tool/result").is_empty());
+
+        let layout = supervisor.host().unwrap().snapshot().clone();
+        let profile = supervisor.layout.profile_path();
+        std::fs::write(&profile, "{}").unwrap();
+        assert!(!layout.profile_unchanged(&supervisor.layout));
+        assert!(matches!(
+            supervisor.handle(send(Some(&session))),
+            Ok(Done::Shown(_))
+        ));
+        assert_eq!(scripted.starts(), 3, "the profile was configured again");
+        assert!(scripted.writes(1, "turn/start").is_empty());
+        assert_eq!(scripted.writes(2, "turn/start").len(), 1);
+    }
+
+    /// A start that fails is not tried again until the settings change, or the person restarts.
+    #[test]
+    fn a_failed_start_waits_for_a_change_or_restart() {
+        let (mut supervisor, scripted, _keys, settings, _root) = running();
+        scripted.failing.store(true, Ordering::SeqCst);
+        assert!(supervisor.restart().is_err());
+        assert_eq!(
+            supervisor.state(),
+            State::Down("the runtime did not start".into())
+        );
+        let now = Instant::now();
+        for n in 1..=3 {
+            supervisor.tick(now + n * CHECK_INTERVAL);
+        }
+        assert_eq!(scripted.attempts.load(Ordering::SeqCst), 2, "no retry loop");
+        scripted.failing.store(false, Ordering::SeqCst);
+        save_settings_now(&settings, |ai| ai.model = "other-model".into()).unwrap();
+        supervisor.tick(now + 4 * CHECK_INTERVAL);
+        assert_eq!(scripted.attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(supervisor.state(), State::Running);
+    }
+}
