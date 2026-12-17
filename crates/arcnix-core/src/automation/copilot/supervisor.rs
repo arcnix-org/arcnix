@@ -26,7 +26,7 @@ use super::connection::{Connection, Event};
 use super::conversations::Index;
 use super::executor::ToolHost;
 use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
-use super::runtime::{self, Layout, Owner, Snapshot};
+use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
 use super::settings::{self, Committed, Freshness, KeyStore, freshness, read_committed};
 use super::worker::Worker;
@@ -68,7 +68,7 @@ impl Starter for Package {
     ) -> Result<Started, String> {
         // Octos's socket folder exists on Unix only; elsewhere the runtime starts without one.
         #[cfg(unix)]
-        let directory = runtime::runtime_dir().ok();
+        let directory = super::runtime::runtime_dir().ok();
         #[cfg(not(unix))]
         let directory: Option<PathBuf> = None;
         let (mut runtime, _) = owner
