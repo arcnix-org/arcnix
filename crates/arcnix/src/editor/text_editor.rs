@@ -142,11 +142,16 @@ fn markdown(path: &str) -> bool {
         })
 }
 
-fn render_markdown(source: &str) -> Option<Arc<str>> {
+/// The Markdown features rendered, here and in copilot replies.
+pub(crate) const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_STRIKETHROUGH);
+
+/// Markdown as HTML. Raw HTML is shown as text, and links and images are left out, so what is
+/// rendered can neither load nor open anything. `None` past 2 MiB of HTML.
+pub(crate) fn render_markdown(source: &str) -> Option<Arc<str>> {
     let mut output = String::new();
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
-    let events = Parser::new_ext(source, options).filter_map(|event| match event {
+    let events = Parser::new_ext(source, MARKDOWN_OPTIONS).filter_map(|event| match event {
         MarkdownEvent::Html(text) | MarkdownEvent::InlineHtml(text) => {
             Some(MarkdownEvent::Text(text))
         }

@@ -2888,6 +2888,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                     include_str!("../assets/pdf-reader.js"),
                     include_str!("../assets/vendor/codemirror/modes.js"),
                     include_str!("../assets/text-editor-events.js"),
+                    include_str!("../assets/copilot-panel.js"),
                     include_str!("../assets/desktop-motion.js"),
                     include_str!("../assets/desktop-shortcuts.js"),
                     include_str!("../assets/vendor/xterm/xterm.js"),

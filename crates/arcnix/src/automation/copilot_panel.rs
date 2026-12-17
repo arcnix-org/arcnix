@@ -362,6 +362,69 @@ fn item_text(item: &Item) -> String {
     }
 }
 
+/// A part of a reply: prose as rendered HTML, or a top-level code block's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    Prose(String),
+    Code(String),
+}
+
+/// A reply split at its top-level code blocks, which are shown as text with Copy. Prose goes
+/// through the editor's renderer: a reply cannot load or open anything. A code block inside a
+/// list or quote stays in its prose.
+fn parts(text: &str) -> Vec<Part> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let prose = |source: &str| {
+        (!source.trim().is_empty()).then(|| {
+            let html = crate::editor::text_editor::render_markdown(source).map(|h| h.to_string());
+            Part::Prose(html.unwrap_or_else(|| {
+                // Too large to render: shown as text.
+                let mut escaped = String::new();
+                pulldown_cmark::html::push_html(
+                    &mut escaped,
+                    std::iter::once(Event::Text(source.into())),
+                );
+                escaped
+            }))
+        })
+    };
+    let mut parts = Vec::new();
+    let (mut from, mut depth) = (0, 0usize);
+    let mut code: Option<String> = None;
+    let options = crate::editor::text_editor::MARKDOWN_OPTIONS;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) if depth == 0 => {
+                parts.extend(prose(&text[from..range.start]));
+                code = Some(String::new());
+            }
+            Event::End(TagEnd::CodeBlock) if code.is_some() => {
+                parts.extend(code.take().map(Part::Code));
+                from = range.end;
+            }
+            Event::Text(chunk) => {
+                if let Some(code) = &mut code {
+                    code.push_str(&chunk);
+                }
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if from < text.len() {
+        parts.extend(prose(&text[from..]));
+    }
+    parts
+}
+
+fn reply_parts(item: &Item) -> Vec<(usize, Part)> {
+    match item {
+        Item::Reply { text, .. } => parts(text).into_iter().enumerate().collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn item_class(item: &Item) -> &'static str {
     match item {
         Item::User {
@@ -492,6 +555,39 @@ impl Ui {
 
 fn text_widget(content: String) -> impl Widget {
     text().class("subtle").content(content)
+}
+
+/// Prose is injected by `copilot-panel.js` from its hidden source; a code block is text with
+/// Copy, which the script also handles.
+fn part_widget(part: Part) -> impl Widget {
+    let (prose, code) = match part {
+        Part::Prose(html) => (Some(html), None),
+        Part::Code(text) => (None, Some(text)),
+    };
+    col().fill((
+        prose.map(|html| {
+            col().class("copilot-markdown-host").fill((
+                text().class("copilot-markdown-source hidden").content(html),
+                col().class("markdown-preview copilot-markdown"),
+            ))
+        }),
+        code.map(|text| {
+            col().class("copilot-code").fill((
+                sapid::button()
+                    .class("button copilot-copy")
+                    .label(i18n::bind("Copy"))
+                    .on_press(|| {}),
+                text_code(text),
+            ))
+        }),
+    ))
+}
+
+fn text_code(code: String) -> impl Widget {
+    text()
+        .class("copilot-code-text")
+        .selectable(true)
+        .content(code)
 }
 
 /// The Copilot button for the server tab bar.
@@ -726,10 +822,21 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 .key(|(index, _)| *index)
                 .children(|item| {
                     let entry = item.value;
-                    text()
+                    let reply = |item: &Item| matches!(item, Item::Reply { .. });
+                    col()
                         .class(entry.map(|(_, item)| item_class(item).to_owned()))
-                        .selectable(true)
-                        .content(entry.map(|(_, item)| item_text(item)))
+                        .fill((
+                            when(entry.map(move |(_, item)| !reply(item)), move || {
+                                text()
+                                    .selectable(true)
+                                    .content(entry.map(|(_, item)| item_text(item)))
+                            }),
+                            when(entry.map(move |(_, item)| reply(item)), move || {
+                                each(entry.map(|(_, item)| reply_parts(item)))
+                                    .key(|(index, part)| (*index, matches!(part, Part::Code(_))))
+                                    .children(|part| part_widget(part.value.get().1))
+                            }),
+                        ))
                 }),
             ),
             col().class("copilot-cards").fill((
@@ -1058,5 +1165,52 @@ mod tests {
         for path in ["/srv/app/env.md", "/etc/hosts", ""] {
             assert!(card(path, at).warning.is_none(), "{path}");
         }
+    }
+
+    fn prose(part: &Part) -> &str {
+        match part {
+            Part::Prose(html) => html,
+            Part::Code(_) => panic!("prose expected"),
+        }
+    }
+
+    /// Top-level code blocks become text with Copy; prose around them is rendered.
+    #[test]
+    fn replies_split_at_top_level_code_blocks() {
+        let reply = "Restart it:\n\n```sh\nsystemctl restart nginx\n```\n\nThen check **status**.";
+        let split = parts(reply);
+        assert_eq!(split.len(), 3);
+        assert_eq!(prose(&split[0]).trim(), "<p>Restart it:</p>");
+        assert_eq!(split[1], Part::Code("systemctl restart nginx\n".into()));
+        assert_eq!(
+            prose(&split[2]).trim(),
+            "<p>Then check <strong>status</strong>.</p>"
+        );
+
+        // Inside a list it stays in place, rendered.
+        let nested = parts("1. List them:\n\n   ```sh\n   ls -l\n   ```\n2. Read one.");
+        assert_eq!(nested.len(), 1);
+        assert!(prose(&nested[0]).contains("<pre><code"));
+
+        // While streaming, an unclosed block is still code.
+        assert_eq!(parts("```sh\nls"), [Part::Code("ls".into())]);
+        assert!(parts("").is_empty());
+    }
+
+    /// A reply can neither load nor open anything: raw HTML is text, links and images are left
+    /// out with their addresses.
+    #[test]
+    fn replies_render_without_html_links_or_images() {
+        let reply = "<img src=x onerror=alert(1)> [docs](https://example.invalid/a) \
+                     ![chart](https://example.invalid/track.png) <script>x()</script>";
+        let html = parts(reply).iter().map(prose).collect::<String>();
+        assert!(html.contains("&lt;img"));
+        for absent in ["<img", "<script", "<a ", "href", "example.invalid"] {
+            assert!(!html.contains(absent), "{absent} in {html}");
+        }
+        assert!(
+            html.contains("docs") && html.contains("chart"),
+            "the link text stays"
+        );
     }
 }

@@ -3861,6 +3861,12 @@ button,
 .copilot-item { white-space: pre-wrap; overflow-wrap: anywhere; }
 .copilot-user { align-self: flex-end; max-width: 85%; padding: 6px 8px; border-radius: 8px; background: var(--nav-bg); }
 .copilot-user.pending { opacity: .7; }
+.copilot-reply { white-space: normal; gap: 6px; }
+.copilot-markdown { max-width: none; min-height: 0; padding: 0; line-height: 1.5; }
+.copilot-code { position: relative; border-radius: 5px; background: var(--input); }
+.copilot-code-text { display: block; overflow: auto; padding: 9px 12px; white-space: pre; font: var(--font-code) 'Cascadia Code', Consolas, monospace; }
+.copilot-copy { position: absolute; top: 4px; right: 4px; padding: 2px 8px; font-size: 12px; }
+.copilot-copy.copied { opacity: .6; }
 .copilot-cards { display: flex; flex-direction: column; gap: 8px; flex: none; max-height: 45%; overflow: auto; }
 .copilot-card { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
 .copilot-card-content { max-height: 200px; overflow: auto; white-space: pre-wrap; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
