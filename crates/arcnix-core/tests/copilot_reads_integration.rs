@@ -293,3 +293,40 @@ fn a_listing_stops_at_its_read_limit() -> Result<()> {
     assert_eq!(seen.get(), 2, "it stopped at the second entry");
     Ok(())
 }
+
+/// Review 2, P1: a key block in a server file shows nothing of itself once redacted the way the
+/// executor redacts a content result, whether the range holds all of it or one line inside it;
+/// ordinary lines around it stay.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires loopback SSH fixture"]
+fn a_key_block_is_redacted_wherever_the_range_cuts_it() -> Result<()> {
+    use arcnix_core::automation::copilot::redaction::Redactor;
+    let marker = "SYNTHETICMULTILINEMARKERONLYXYZ";
+    std::fs::write(
+        fixture_root()?.join("copilot-multiline.txt"),
+        format!(
+            "ordinary before\n-----BEGIN PRIVATE KEY-----\n{marker}AAAA\n{marker}BBBB\n\
+             -----END PRIVATE KEY-----\nordinary after\n"
+        ),
+    )?;
+    let reads = ServerReads::default();
+    let (opener, identity) = opener(1)?;
+    reads.connected(opener);
+    for (start, end) in [(1, 6), (2, 5), (3, 3), (4, 6)] {
+        let args = Args::Read {
+            path: "/copilot-multiline.txt".into(),
+            start,
+            end,
+        };
+        let raw = fetch(&reads, 1, &identity, &args).unwrap();
+        let (redacted, _) = Redactor::new(Vec::new()).content(&raw).unwrap();
+        let fitted = args::fit(&args, redacted).unwrap().to_string();
+        assert!(!fitted.contains(marker), "{start}-{end}: {fitted}");
+        assert!(!fitted.contains("context"), "{start}-{end}");
+        if end == 6 {
+            assert!(fitted.contains("ordinary after"), "{fitted}");
+        }
+    }
+    Ok(())
+}

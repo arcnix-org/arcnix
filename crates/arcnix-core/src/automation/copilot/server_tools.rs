@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use super::args::{Args, RESULT_BUDGET, SERVICE_FIELD_MAX_BYTES};
 use super::canonical::canonical;
 use super::executor::Fetch;
+use super::redaction::{CONTEXT_AFTER, CONTEXT_BEFORE};
 use crate::automation::operations::Service;
 use crate::config::model::FileEntry;
 use crate::connection::host::HostOs;
@@ -84,15 +85,11 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
             if session.host_os().map_err(failed)? != HostOs::Linux {
                 return Err("Logs need a Linux server with systemd.".into());
             }
-            let query = LogQuery {
-                source: LogSource::Journal,
-                unit: unit.clone().unwrap_or_default(),
-                priority: None,
-                period: JournalPeriod::Boot,
-                limit: usize::try_from(*lines).map_err(|_| "Too many lines.".to_owned())?,
-            };
-            Ok(log_lines(
-                &session.read_system_logs(&query).map_err(failed)?,
+            let lines = usize::try_from(*lines).map_err(|_| "Too many lines.".to_owned())?;
+            let query = log_query(unit.as_deref(), lines);
+            Ok(with_log_context(
+                log_lines(&session.read_system_logs(&query).map_err(failed)?),
+                lines,
             ))
         }
         Args::Read { path, start, end } => {
@@ -227,8 +224,80 @@ pub fn version_token(path: &str, version: &Version) -> Result<String, String> {
     Ok(format!("v1.{hex}"))
 }
 
+/// Lines of context on each side of a content range, at most (design: How consent works, step 3).
+pub const CONTEXT_LINES: usize = 200;
+/// Bytes of context on each side of a content range, at most.
+pub const CONTEXT_BYTES: usize = 16 * 1024;
+
+/// The whole lines of `side` nearest the range (its end, if `before`), within the context limits.
+/// `None` if the nearest line alone is over them: unknown context, which the redactor treats as
+/// text that continues.
+fn context(side: &[&str], before: bool) -> Option<Vec<String>> {
+    let mut taken: Vec<String> = Vec::new();
+    let mut bytes = 0;
+    let lines: Box<dyn Iterator<Item = &&str>> = if before {
+        Box::new(side.iter().rev())
+    } else {
+        Box::new(side.iter())
+    };
+    for line in lines.take(CONTEXT_LINES) {
+        bytes += line.len() + 1;
+        if bytes > CONTEXT_BYTES {
+            if taken.is_empty() {
+                return None;
+            }
+            break;
+        }
+        taken.push((*line).to_owned());
+    }
+    if before {
+        taken.reverse();
+    }
+    Some(taken)
+}
+
+/// The journal for this boot, newest `lines` entries and up to [`CONTEXT_LINES`] older ones, which
+/// are the context the lines are redacted with.
+pub fn log_query(unit: Option<&str>, lines: usize) -> LogQuery {
+    LogQuery {
+        source: LogSource::Journal,
+        unit: unit.unwrap_or_default().to_owned(),
+        priority: None,
+        period: JournalPeriod::Boot,
+        limit: lines + CONTEXT_LINES,
+    }
+}
+
+/// Splits the oldest entries beyond the `lines` asked for off into the context before them. The
+/// newest entry is the journal's end for now, so nothing follows.
+pub fn with_log_context(mut result: Value, lines: usize) -> Value {
+    let Some(Value::Array(all)) = result.get_mut("lines") else {
+        return result;
+    };
+    let all: Vec<String> = std::mem::take(all)
+        .into_iter()
+        .filter_map(|line| line.as_str().map(str::to_owned))
+        .collect();
+    let split = all.len().saturating_sub(lines);
+    let (older, asked) = all.split_at(split);
+    let older: Vec<&str> = older.iter().map(String::as_str).collect();
+    result["lines"] = json!(asked);
+    // Fewer entries than asked for plus context: the journal (for this boot) starts here.
+    let before = if all.len() < lines + CONTEXT_LINES {
+        context(&older, true)
+    } else {
+        context(&older, true).filter(|before| !before.is_empty())
+    };
+    if let Some(before) = before {
+        result[CONTEXT_BEFORE] = json!(before);
+    }
+    result[CONTEXT_AFTER] = json!([]);
+    result
+}
+
 /// Lines `start` to `end` of a text file, counted from 1, with the file's line count and version
-/// token. A range past the end returns the lines there are.
+/// token, and the lines around them as context for redaction. A range past the end returns the
+/// lines there are.
 pub fn file_range(
     path: &str,
     bytes: &[u8],
@@ -257,6 +326,12 @@ pub fn file_range(
     });
     if !lines.is_empty() {
         result["end"] = (first + lines.len()).into();
+        if let Some(before) = context(&all[..first], true) {
+            result[CONTEXT_BEFORE] = json!(before);
+        }
+        if let Some(after) = context(&all[last..], false) {
+            result[CONTEXT_AFTER] = json!(after);
+        }
     }
     Ok(result)
 }
@@ -593,6 +668,71 @@ mod tests {
             .collect();
         assert_ne!(token, format!("v1.{unkeyed}"));
         assert!(!token.contains(&"01".repeat(32)), "not the content's hash");
+    }
+
+    /// A file range carries the whole lines around it as context, up to 200 lines or 16 KiB a
+    /// side, and an empty side at the file's start or end. A side whose nearest line alone is over
+    /// the limit is left out (unknown).
+    #[test]
+    fn a_file_range_carries_its_context() {
+        let text: String = (1..=500).map(|n| format!("line {n}\n")).collect();
+        let range = file_range("/a", text.as_bytes(), &version(1), 250, 251).unwrap();
+        let before = range[CONTEXT_BEFORE].as_array().unwrap();
+        let after = range[CONTEXT_AFTER].as_array().unwrap();
+        assert_eq!((before.len(), after.len()), (CONTEXT_LINES, CONTEXT_LINES));
+        assert_eq!(
+            (before[199].as_str(), after[0].as_str()),
+            (Some("line 249"), Some("line 252"))
+        );
+        let edges = file_range("/a", text.as_bytes(), &version(1), 1, 500).unwrap();
+        assert_eq!(
+            (edges[CONTEXT_BEFORE].clone(), edges[CONTEXT_AFTER].clone()),
+            (json!([]), json!([]))
+        );
+
+        let wide = "w".repeat(1000);
+        let text = format!(
+            "{}middle\n{}huge\n",
+            format!("{wide}\n").repeat(40),
+            "h".repeat(CONTEXT_BYTES)
+        );
+        let range = file_range("/a", text.as_bytes(), &version(1), 41, 41).unwrap();
+        assert_eq!(range["lines"], json!(["middle"]));
+        let before = range[CONTEXT_BEFORE].as_array().unwrap();
+        assert!(!before.is_empty() && before.len() < 40, "held to 16 KiB");
+        assert!(
+            range.get(CONTEXT_AFTER).is_none(),
+            "one line over the limit: unknown"
+        );
+        let past = file_range("/a", b"one\n", &version(1), 5, 9).unwrap();
+        assert!(
+            past.get(CONTEXT_BEFORE).is_none(),
+            "nothing read, nothing to redact"
+        );
+    }
+
+    /// Logs are read with up to 200 older entries, which become the context before the lines
+    /// asked for; fewer than that means the journal starts there.
+    #[test]
+    fn log_lines_carry_older_entries_as_context() {
+        let lines =
+            |n: usize| json!({"lines": (1..=n).map(|i| format!("e{i}")).collect::<Vec<_>>()});
+        let full = with_log_context(lines(CONTEXT_LINES + 3), 3);
+        assert_eq!(full["lines"], json!(["e201", "e202", "e203"]));
+        assert_eq!(
+            full[CONTEXT_BEFORE].as_array().unwrap().len(),
+            CONTEXT_LINES
+        );
+        assert_eq!(full[CONTEXT_AFTER], json!([]));
+        let query = log_query(Some("nginx.service"), 3);
+        assert_eq!(
+            (query.limit, query.unit.as_str()),
+            (3 + CONTEXT_LINES, "nginx.service")
+        );
+        assert!(matches!(query.period, JournalPeriod::Boot));
+        let short = with_log_context(lines(2), 3);
+        assert_eq!(short["lines"], json!(["e1", "e2"]));
+        assert_eq!(short[CONTEXT_BEFORE], json!([]), "the journal starts here");
     }
 
     /// Log entries become lines of time, unit and message, oldest first.

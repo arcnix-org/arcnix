@@ -36,7 +36,7 @@ use serde_json::{Map, Value, json};
 pub use super::args::Args;
 use super::args::{self, Unfit};
 use super::canonical::{args_digest, canonical, digest};
-use super::redaction::Redactor;
+use super::redaction::{Ambiguous, Redactor};
 
 /// The window of a call that names none: the registration's `call_timeout_ms`.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_millis(180_000);
@@ -158,6 +158,8 @@ pub enum Kind {
     Timeout,
     /// Too little of the call's window is left for the person to decide.
     InsufficientTime,
+    /// The range asked for cuts through a secret, and nothing else would be left of it.
+    AmbiguousRange,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
@@ -178,6 +180,7 @@ impl Kind {
             Self::Cancelled => "cancelled",
             Self::Timeout => "timeout",
             Self::InsufficientTime => "insufficient_time",
+            Self::AmbiguousRange => "ambiguous_range",
         }
     }
 
@@ -207,6 +210,10 @@ impl Kind {
             Self::Timeout => "Reading the server took too long; ask for less or try again.",
             Self::InsufficientTime => {
                 "Too little time was left for the person to decide; ask again."
+            }
+            Self::AmbiguousRange => {
+                "The range cuts through redacted text and holds nothing else; ask for a different \
+                 range."
             }
         }
     }
@@ -880,7 +887,17 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 return self.answer(&mut inner, call_id, Err(kind));
             }
         };
-        let (redacted, redactions) = redactor.value(&result);
+        // Content is redacted as one text with the context the reader sent, then cut back to the
+        // range (see `redaction`); the context goes no further.
+        let (redacted, redactions) = match inner.records[call_id].binding.class {
+            ToolClass::Content => match redactor.content(&result) {
+                Ok(redacted) => redacted,
+                Err(Ambiguous) => {
+                    return self.answer(&mut inner, call_id, Err(Kind::AmbiguousRange));
+                }
+            },
+            ToolClass::Metadata | ToolClass::Draft => redactor.value(&result),
+        };
         // Redacted whole, then held to the tool's limits.
         let redacted = match args::fit(args, redacted) {
             Ok(fitted) => fitted,
@@ -1929,6 +1946,43 @@ mod tests {
         );
     }
 
+    /// Review 2, P1: a range holding one line of a key block, whose other lines the reader sent as
+    /// context, shows the person nothing of it; the card is exactly what is sent, without the
+    /// context. A range of nothing but a cut-off key is refused, with no card.
+    #[test]
+    fn a_range_inside_a_key_block_shows_nothing_of_it() {
+        let rig = rig();
+        let body = "SYNTHETICMARKERONLYXABCDEFGH0345";
+        rig.host.data.lock().unwrap().insert(
+            "web-01".into(),
+            json!({
+                "lines": [body],
+                "context_before": ["ordinary", "-----BEGIN PRIVATE KEY-----"],
+                "context_after": ["-----END PRIVATE KEY-----", "after"],
+                "version": "v1",
+            }),
+        );
+        let card = asking(rig.deliver(&read_frame("S")));
+        assert!(!card.content.contains("SYNTHETIC"), "{}", card.content);
+        assert!(!card.content.contains("context") && !card.content.contains("ordinary"));
+        assert_eq!(&*card.content, r#"{"lines":["[redacted]"],"version":"v1"}"#);
+        rig.executor.decide(&card.call_id, Decision::Allow);
+        assert_eq!(
+            digest(&canonical(&rig.sink.results()[0]["data"])),
+            card.content_digest
+        );
+
+        rig.host.data.lock().unwrap().insert(
+            "web-01".into(),
+            json!({"lines": [body], "context_before": [body], "context_after": [body]}),
+        );
+        assert_eq!(
+            rig.deliver(&read_frame("S")),
+            Handled::Answered(Some(Kind::AmbiguousRange))
+        );
+        assert!(!rig.sink.body().contains("SYNTHETIC"));
+    }
+
     #[test]
     fn an_unreadable_source_asks_nothing() {
         let rig = rig();
@@ -2686,7 +2740,8 @@ mod tests {
     #[test]
     fn a_turn_receives_at_most_its_result_bytes() {
         let rig = rig();
-        let line = "x".repeat(60_000);
+        // Prose-like (it has spaces), so it is never taken for part of a cut-off key.
+        let line = "x ".repeat(30_000);
         rig.host
             .data
             .lock()
