@@ -16,6 +16,8 @@
 //! - [`runtime`]: the runtime's private folders, the `_main` profile, the cleared environment, the
 //!   lifecycle lock and the run command;
 //! - [`handshake`]: `client_hello` and the checks before any session.
+//! - [`settings`]: the provider route, the recipient, and the counters that keep the runtime
+//!   current, with one writer for keys.
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
@@ -27,5 +29,6 @@ pub mod handshake;
 pub mod protocol;
 pub mod redaction;
 pub mod runtime;
+pub mod settings;
 pub mod text_policy;
 pub mod tool_list;

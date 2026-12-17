@@ -261,7 +261,7 @@ pub struct AppSettings {
     /// The AI assistant's provider; its API key is in the system keychain.
     #[serde(
         default,
-        skip_serializing_if = "crate::automation::ai::AiSettings::is_off"
+        skip_serializing_if = "crate::automation::ai::AiSettings::is_unset"
     )]
     pub ai: crate::automation::ai::AiSettings,
 }

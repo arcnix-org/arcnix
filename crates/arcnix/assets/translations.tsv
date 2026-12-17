@@ -4321,6 +4321,9 @@ API 密钥	API key
 无法从系统钥匙串读取 API 密钥：{}	Cannot read the API key from the system keychain: {}
 无法将 API 密钥保存到系统钥匙串：{}	Cannot save the API key in the system keychain: {}
 无法从系统钥匙串删除 API 密钥：{}	Cannot remove the API key from the system keychain: {}
+AI 设置已在另一个窗口中更改，现已重新载入。请再试一次。	The AI settings were changed in another window. They were reloaded: try again.
+上次的 API 密钥更改未完成。请重新输入密钥并保存。	The last API key change didn't finish. Enter the key again and save.
+API 密钥更新期间 AI 设置发生了更改	The AI settings changed during a key update
 未知的 AI 服务商	Unknown AI provider
 请输入不超过 128 个字符的模型名称	Enter a model name of up to 128 characters
 请输入不超过 512 个字符的接口地址	Enter an endpoint of up to 512 characters

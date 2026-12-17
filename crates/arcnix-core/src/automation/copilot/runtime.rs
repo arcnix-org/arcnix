@@ -26,6 +26,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::connection::{Connection, Event};
 use super::handshake::{self, Capabilities};
+use super::settings::{Committed, Freshness};
 use crate::config::store::replace_document;
 
 /// The only profile. Host-scoped mode boots it alone.
@@ -234,6 +235,29 @@ impl Snapshot {
         digest_file(&layout.profile_path()).is_ok_and(|digest| digest == self.profile)
     }
 
+    /// Whether `committed` is the input this snapshot was configured from.
+    fn configured_from(&self, committed: &Committed) -> bool {
+        let read = committed.freshness();
+        (
+            read.revision,
+            read.key_generation,
+            committed.recipient(),
+            committed.route(),
+        ) == (
+            self.settings_revision,
+            self.key_generation,
+            self.recipient.as_str(),
+            &self.route,
+        )
+    }
+
+    /// Whether the settings on disk are still at this snapshot's revision and key generation, with
+    /// no key update pending.
+    pub fn is_current(&self, now: &Freshness) -> bool {
+        !now.key_update_pending
+            && (now.revision, now.key_generation) == (self.settings_revision, self.key_generation)
+    }
+
     /// Start's check, before anything is spawned: the three files are still the ones Configure
     /// wrote, and `_main.json` names this snapshot's route.
     fn check(&self, layout: &Layout) -> Result<()> {
@@ -420,6 +444,10 @@ pub enum StartError {
     MissingKey,
     /// Another server holds the instance folder, for example a leftover child.
     Locked,
+    /// The settings changed after Configure: configure again. Nothing was spawned.
+    Stale,
+    /// A key update did not finish. Nothing was spawned until the key is entered again.
+    KeyPending,
     Failed(anyhow::Error),
 }
 impl fmt::Display for StartError {
@@ -429,6 +457,10 @@ impl fmt::Display for StartError {
                 f.write_str("The API key for this provider is missing. Enter it in Settings.")
             }
             Self::Locked => f.write_str("The copilot is open in another Arcnix window."),
+            Self::Stale => f.write_str("The copilot settings changed. It starts again with them."),
+            Self::KeyPending => f.write_str(
+                "The API key was being changed when Arcnix stopped. Enter it again in Settings.",
+            ),
             Self::Failed(error) => write!(f, "{error:#}"),
         }
     }
@@ -524,14 +556,9 @@ impl Owner {
 
     /// Configure, with the runtime stopped: writes `config.json`, `_main.json` and `AGENTS.md`,
     /// validates the result, and records the launch snapshot (design: Profile lifecycle, 2–7).
-    pub fn configure(
-        &self,
-        route: &Route,
-        settings_revision: u64,
-        key_generation: u64,
-        recipient: &str,
-    ) -> Result<Snapshot> {
+    pub fn configure(&self, committed: &Committed) -> Result<Snapshot> {
         let _stopped = self.stopped()?;
+        let route = committed.route();
         let layout = &self.layout;
         layout.create()?;
         replace_document(&layout.config_path(), CONFIG_JSON.as_bytes())?;
@@ -551,30 +578,43 @@ impl Owner {
         replace_document(&layout.profile_path(), &bytes)?;
         validate(layout)?;
         replace_document(&layout.agents_path(), AGENTS_TEXT.as_bytes())?;
+        let read = committed.freshness();
         Ok(Snapshot {
             profile: digest_file(&layout.profile_path())?,
             config: digest_file(&layout.config_path())?,
             agents: digest_file(&layout.agents_path())?,
-            settings_revision,
-            key_generation,
-            recipient: recipient.to_owned(),
+            settings_revision: read.revision,
+            key_generation: read.key_generation,
+            recipient: committed.recipient().to_owned(),
             route: route.clone(),
         })
     }
 
-    /// Start: runs the run command for the route `snapshot` records. Nothing is spawned while a
-    /// runtime this owner started still runs, for a keyed route without a key, or when the
-    /// configured files changed since `snapshot` was taken. The handshake is the caller's next
-    /// step.
+    /// Start: runs the run command for the route `snapshot` records, with the key `committed` read
+    /// for it. Nothing is spawned while a runtime this owner started still runs, when `committed`
+    /// is not the input `snapshot` was configured from, when the settings have moved past it or a
+    /// key update is pending, for a keyed route without a key, or when the configured files
+    /// changed. The handshake is the caller's next step.
     pub fn start(
         &self,
         binary: &Path,
         snapshot: &Snapshot,
-        key: Option<&str>,
+        committed: &Committed,
         runtime_dir: Option<&Path>,
     ) -> Result<Runtime, StartError> {
         let mut running = self.stopped()?;
+        if !snapshot.configured_from(committed) {
+            return Err(StartError::Stale);
+        }
+        let now = committed.current()?;
+        if now.key_update_pending {
+            return Err(StartError::KeyPending);
+        }
+        if !snapshot.is_current(&now) {
+            return Err(StartError::Stale);
+        }
         let route = &snapshot.route;
+        let key = committed.key();
         if route.keyed && key.is_none_or(str::is_empty) {
             return Err(StartError::MissingKey);
         }
@@ -600,11 +640,11 @@ impl Owner {
         &self,
         binary: &Path,
         snapshot: &Snapshot,
-        key: Option<&str>,
+        committed: &Committed,
         runtime_dir: Option<&Path>,
         version: &str,
     ) -> Result<(Runtime, Capabilities), StartError> {
-        let runtime = self.start(binary, snapshot, key, runtime_dir)?;
+        let runtime = self.start(binary, snapshot, committed, runtime_dir)?;
         let route = &snapshot.route;
         match handshake::handshake(&runtime.connection, version, route, HANDSHAKE_TIMEOUT) {
             Ok(capabilities) => Ok((runtime, capabilities)),
@@ -943,6 +983,8 @@ impl Restarts {
 
 #[cfg(test)]
 mod tests {
+    use super::super::settings::tests::{FakeKeys, config_with, save_key_now, save_settings_now};
+    use super::super::settings::{Account, read_committed};
     use super::*;
 
     fn keyed() -> Route {
@@ -959,6 +1001,34 @@ mod tests {
         let layout = Layout::open(&root.path().join("apps").join("octos")).unwrap();
         let owner = Owner::acquire(&layout).unwrap().unwrap();
         (root, owner)
+    }
+
+    /// Settings for the [`keyed`] route with a fake key, in `root/settings/`, as a person would
+    /// save them.
+    struct Settings {
+        path: PathBuf,
+        keys: FakeKeys,
+    }
+    impl Settings {
+        fn new(root: &Path) -> Self {
+            let folder = root.join("settings");
+            fs::create_dir_all(&folder).unwrap();
+            let path = config_with(&folder, "custom", "mock-model", "http://127.0.0.1:9/v1");
+            let keys = FakeKeys::default();
+            save_key_now(&path, &keys, "fake-key", Account::Same).unwrap();
+            Self { path, keys }
+        }
+        fn committed(&self) -> Committed {
+            read_committed(&self.path, &self.keys).unwrap()
+        }
+        fn model(&self, model: &str) {
+            save_settings_now(&self.path, |ai| ai.model = model.into()).unwrap();
+        }
+    }
+
+    /// Committed settings for the [`keyed`] route, for tests that only configure.
+    fn committed(root: &Path) -> Committed {
+        Settings::new(root).committed()
     }
 
     #[test]
@@ -993,9 +1063,11 @@ mod tests {
 
     #[test]
     fn configure_writes_exactly_the_three_files_and_records_them() {
-        let (_root, owner) = owner();
+        let (root, owner) = owner();
+        let settings = Settings::new(root.path());
         let layout = owner.layout().clone();
-        let snapshot = owner.configure(&keyed(), 4, 2, "recipient-a").unwrap();
+        let committed = settings.committed();
+        let snapshot = owner.configure(&committed).unwrap();
         assert_eq!(
             fs::read_to_string(layout.config_path()).unwrap(),
             format!("{CONFIG_JSON}\n")
@@ -1012,18 +1084,18 @@ mod tests {
         );
         assert_eq!(
             (snapshot.settings_revision, snapshot.key_generation),
-            (4, 2)
+            (2, 1),
+            "one settings save and one key update"
         );
-        assert_eq!(snapshot.recipient, "recipient-a");
+        assert_eq!(snapshot.recipient, committed.recipient());
+        assert_eq!(snapshot.route, keyed());
         assert!(snapshot.profile_unchanged(&layout));
         assert_eq!(snapshot.agents, digest_file(&layout.agents_path()).unwrap());
         // created_at survives a reconfiguration; the profile is replaced as a whole.
         let created = written["created_at"].clone();
-        let other = Route {
-            model: "other-model".into(),
-            ..keyed()
-        };
-        let again = owner.configure(&other, 5, 2, "recipient-a").unwrap();
+        settings.model("other-model");
+        let again = owner.configure(&settings.committed()).unwrap();
+        assert_eq!(again.settings_revision, 3);
         let rewritten: Value =
             serde_json::from_slice(&fs::read(layout.profile_path()).unwrap()).unwrap();
         assert_eq!(rewritten["created_at"], created);
@@ -1049,12 +1121,13 @@ mod tests {
 
     #[test]
     fn configure_refuses_what_it_did_not_write() {
-        let (_root, owner) = owner();
+        let (root, owner) = owner();
+        let committed = committed(root.path());
         let layout = owner.layout().clone();
-        owner.configure(&keyed(), 1, 1, "r").unwrap();
+        owner.configure(&committed).unwrap();
         let leftover = layout.state().join("profiles").join(".arcnix-config-0.tmp");
         fs::write(&leftover, "partial").unwrap();
-        owner.configure(&keyed(), 1, 1, "r").unwrap();
+        owner.configure(&committed).unwrap();
         assert!(
             !leftover.exists(),
             "a temporary file from an interrupted write is removed"
@@ -1072,11 +1145,11 @@ mod tests {
         ];
         for (path, name) in cases {
             fs::write(&path, "{}").unwrap();
-            let error = owner.configure(&keyed(), 1, 1, "r").unwrap_err();
+            let error = owner.configure(&committed).unwrap_err();
             assert!(format!("{error:#}").contains(name), "{error:#}");
             fs::remove_file(&path).unwrap();
         }
-        owner.configure(&keyed(), 1, 1, "r").unwrap();
+        owner.configure(&committed).unwrap();
     }
 
     #[test]
@@ -1161,69 +1234,100 @@ mod tests {
     }
 
     #[test]
-    fn a_keyed_route_without_a_key_spawns_nothing() {
-        let (_root, owner) = owner();
+    fn a_route_without_its_key_is_never_committed_and_a_keyless_one_spawns() {
+        let (root, owner) = owner();
+        let folder = root.path().join("settings");
+        fs::create_dir_all(&folder).unwrap();
+        let path = config_with(&folder, "mistral", "", "");
+        let error = read_committed(&path, &FakeKeys::default()).unwrap_err();
+        assert!(error.to_string().contains("API key"), "{error}");
+        // Custom without a key is the keyless `local` route, and gets as far as spawning.
+        let path = config_with(&folder, "custom", "mock-model", "http://127.0.0.1:9/v1");
+        let keyless = read_committed(&path, &FakeKeys::default()).unwrap();
+        assert_eq!((keyless.route().keyed, keyless.key()), (false, None));
+        let snapshot = owner.configure(&keyless).unwrap();
         let missing = Path::new("/nonexistent/octos");
-        let snapshot = owner.configure(&keyed(), 1, 1, "recipient-a").unwrap();
-        for key in [None, Some("")] {
-            assert!(matches!(
-                owner.start(missing, &snapshot, key, None),
-                Err(StartError::MissingKey)
-            ));
-        }
-        let keyless = Route {
-            keyed: false,
-            ..keyed()
-        };
-        let snapshot = owner.configure(&keyless, 2, 1, "recipient-a").unwrap();
-        let error = owner.start(missing, &snapshot, None, None).unwrap_err();
+        let error = owner.start(missing, &snapshot, &keyless, None).unwrap_err();
         assert!(
             matches!(&error, StartError::Failed(error) if error.downcast_ref::<io::Error>().is_some()),
-            "a keyless route gets as far as spawning: {error}"
+            "{error}"
         );
         assert!(!owner.is_running());
     }
 
-    /// `/bin/true` would start, so only Start's own check stops it.
+    /// `/usr/bin/true` would start, so only Start's own checks stop it (slice 3 review: a route
+    /// change between Configure and launch starts no child).
     #[cfg(unix)]
     #[test]
-    fn start_runs_only_the_files_and_route_configure_recorded() {
-        let (_root, owner) = owner();
-        let layout = owner.layout().clone();
+    fn start_runs_only_the_configured_and_still_current_settings() {
+        let (root, owner) = owner();
+        let settings = Settings::new(root.path());
         let would_start = Path::new("/usr/bin/true");
-        let first = owner.configure(&keyed(), 1, 1, "recipient-a").unwrap();
-        let other = Route {
-            model: "other-model".into(),
-            ..keyed()
+        let refused = |snapshot: &Snapshot, committed: &Committed| {
+            let error = owner
+                .start(would_start, snapshot, committed, None)
+                .map(drop)
+                .unwrap_err();
+            assert!(!owner.is_running(), "nothing was spawned: {error}");
+            error
         };
-        let second = owner.configure(&other, 2, 1, "recipient-a").unwrap();
-        let error = owner
-            .start(would_start, &first, Some("fake-key"), None)
-            .unwrap_err();
-        assert!(error.to_string().contains("changed after"), "{error}");
-        assert!(!owner.is_running(), "nothing was spawned");
 
-        // A snapshot cannot name a route its files do not hold.
-        let mut forged = second.clone();
-        forged.route = keyed();
-        let error = owner
-            .start(would_start, &forged, Some("fake-key"), None)
-            .unwrap_err();
-        assert!(error.to_string().contains("another route"), "{error}");
+        // The route changes between Configure and launch.
+        let committed = settings.committed();
+        let snapshot = owner.configure(&committed).unwrap();
+        settings.model("other-model");
+        assert!(matches!(refused(&snapshot, &committed), StartError::Stale));
 
-        for path in [layout.config_path(), layout.agents_path()] {
+        // The key is rotated in another window.
+        let committed = settings.committed();
+        let snapshot = owner.configure(&committed).unwrap();
+        save_key_now(&settings.path, &settings.keys, "fake-key-2", Account::Same).unwrap();
+        assert!(matches!(refused(&snapshot, &committed), StartError::Stale));
+
+        // A key update died half-way.
+        let committed = settings.committed();
+        let snapshot = owner.configure(&committed).unwrap();
+        let failing = FakeKeys {
+            fail_writes: true,
+            ..FakeKeys::default()
+        };
+        save_key_now(&settings.path, &failing, "fake-key-3", Account::Same).unwrap_err();
+        assert!(matches!(
+            refused(&snapshot, &committed),
+            StartError::KeyPending
+        ));
+        save_key_now(&settings.path, &settings.keys, "fake-key-3", Account::Same).unwrap();
+
+        // The snapshot must come from the input it is launched with, in both directions: an older
+        // input would launch with the key it read.
+        let older = settings.committed();
+        let snapshot = owner.configure(&older).unwrap();
+        save_key_now(&settings.path, &settings.keys, "fake-key-4", Account::Same).unwrap();
+        let newer = settings.committed();
+        assert!(matches!(refused(&snapshot, &newer), StartError::Stale));
+        let snapshot = owner.configure(&newer).unwrap();
+        assert!(matches!(refused(&snapshot, &older), StartError::Stale));
+
+        // The configured files changed on disk.
+        let layout = owner.layout().clone();
+        for path in [
+            layout.config_path(),
+            layout.agents_path(),
+            layout.profile_path(),
+        ] {
             let original = fs::read(&path).unwrap();
             fs::write(&path, "changed").unwrap();
-            let error = owner
-                .start(would_start, &second, Some("fake-key"), None)
-                .unwrap_err();
+            let error = refused(&snapshot, &newer);
             assert!(error.to_string().contains("changed after"), "{error}");
             fs::write(&path, original).unwrap();
         }
-        assert!(!owner.is_running(), "nothing was spawned");
-        let runtime = owner
-            .start(would_start, &second, Some("fake-key"), None)
-            .unwrap();
+        // A snapshot whose digests match cannot name a route its files do not hold.
+        let mut forged = snapshot.clone();
+        forged.route.model = "forged-model".into();
+        let error = forged.check(&layout).unwrap_err();
+        assert!(error.to_string().contains("another route"), "{error}");
+
+        let runtime = owner.start(would_start, &snapshot, &newer, None).unwrap();
         assert!(owner.is_running());
         runtime.stop(Duration::from_secs(5)).unwrap();
         assert!(!owner.is_running());
@@ -1240,17 +1344,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_lock_is_held_until_the_child_has_exited() {
-        let (_root, owner) = owner();
+        let (root, owner) = owner();
+        let committed = committed(root.path());
         let layout = owner.layout().clone();
-        let snapshot = owner.configure(&keyed(), 1, 1, "recipient-a").unwrap();
+        let snapshot = owner.configure(&committed).unwrap();
         // It ignores its input closing, so only a kill ends it.
         let binary = stand_in(&layout, "exec /bin/sleep 30\n");
-        let runtime = owner
-            .start(binary, &snapshot, Some("fake-key"), None)
-            .unwrap();
+        let runtime = owner.start(binary, &snapshot, &committed, None).unwrap();
         assert!(owner.is_running());
         let refusals = [
-            owner.configure(&keyed(), 2, 1, "recipient-a").map(drop),
+            owner.configure(&committed).map(drop),
             owner.back_up(),
             owner.restore_backup(),
             owner.discard_backup(),
@@ -1263,7 +1366,7 @@ mod tests {
             assert!(error.contains("Stop it first"), "{error}");
         }
         let second = owner
-            .start(binary, &snapshot, Some("fake-key"), None)
+            .start(binary, &snapshot, &committed, None)
             .unwrap_err();
         assert!(second.to_string().contains("Stop it first"), "{second}");
 
@@ -1278,23 +1381,22 @@ mod tests {
             .expect("the child was reaped, so the lock is free");
 
         // Dropping a runtime kills and reaps its child before the lock is let go.
-        let snapshot = owner.configure(&keyed(), 2, 1, "recipient-a").unwrap();
-        let runtime = owner
-            .start(binary, &snapshot, Some("fake-key"), None)
-            .unwrap();
+        let snapshot = owner.configure(&committed).unwrap();
+        let runtime = owner.start(binary, &snapshot, &committed, None).unwrap();
         drop(owner);
         drop(runtime);
         let owner = Owner::acquire(&layout).unwrap().expect("the lock is free");
         assert!(!owner.is_running());
-        owner.configure(&keyed(), 3, 1, "recipient-a").unwrap();
+        owner.configure(&committed).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn a_failed_start_is_judged_by_its_own_output() {
-        let (_root, owner) = owner();
+        let (root, owner) = owner();
+        let committed = committed(root.path());
         let layout = owner.layout().clone();
-        let snapshot = owner.configure(&keyed(), 1, 1, "recipient-a").unwrap();
+        let snapshot = owner.configure(&committed).unwrap();
         fs::create_dir_all(layout.logs()).unwrap();
         fs::write(
             layout.log_path(),
@@ -1303,7 +1405,7 @@ mod tests {
         .unwrap();
         let binary = stand_in(&layout, "echo silent start failure >&2; exit 1\n");
         let silent = owner
-            .launch(binary, &snapshot, Some("fake-key"), None, "test")
+            .launch(binary, &snapshot, &committed, None, "test")
             .unwrap_err();
         assert!(matches!(silent, StartError::Failed(_)), "{silent}");
         assert!(silent.to_string().contains("silent start failure"));
@@ -1311,7 +1413,7 @@ mod tests {
 
         let binary = stand_in(&layout, &format!("echo {LOCKED_MARKER} >&2; exit 1\n"));
         let held = owner
-            .launch(binary, &snapshot, Some("fake-key"), None, "test")
+            .launch(binary, &snapshot, &committed, None, "test")
             .unwrap_err();
         assert!(matches!(held, StartError::Locked), "{held}");
         // The persistent log keeps every run.
@@ -1333,8 +1435,9 @@ mod tests {
     #[test]
     fn delete_all_keeps_the_package_and_locks_and_removes_only_its_socket() {
         let (root, owner) = owner();
+        let committed = committed(root.path());
         let layout = owner.layout().clone();
-        owner.configure(&keyed(), 1, 1, "r").unwrap();
+        owner.configure(&committed).unwrap();
         fs::create_dir_all(layout.runtime().join("2.1.0")).unwrap();
         fs::write(layout.base().join("install.lock"), "").unwrap();
         fs::write(layout.base().join("conversations.json"), "{}").unwrap();
@@ -1363,7 +1466,7 @@ mod tests {
             Owner::acquire(&layout).unwrap().is_none(),
             "the lock is still held"
         );
-        owner.configure(&keyed(), 2, 1, "r").unwrap();
+        owner.configure(&committed).unwrap();
     }
 
     #[cfg(unix)]
@@ -1396,9 +1499,10 @@ mod tests {
 
     #[test]
     fn an_upgrade_backup_restores_and_then_goes() {
-        let (_root, owner) = owner();
+        let (root, owner) = owner();
+        let settings = Settings::new(root.path());
         let layout = owner.layout().clone();
-        owner.configure(&keyed(), 1, 1, "r").unwrap();
+        owner.configure(&settings.committed()).unwrap();
         let conversation = layout.data_dir().join("sessions").join("one.jsonl");
         fs::create_dir_all(conversation.parent().unwrap()).unwrap();
         fs::write(&conversation, "before").unwrap();
@@ -1407,17 +1511,8 @@ mod tests {
         // The upgrade's Configure and start change things, then fail.
         fs::write(&conversation, "after").unwrap();
         fs::write(layout.instance().join("new-file"), "x").unwrap();
-        owner
-            .configure(
-                &Route {
-                    model: "other".into(),
-                    ..keyed()
-                },
-                2,
-                1,
-                "r",
-            )
-            .unwrap();
+        settings.model("other");
+        owner.configure(&settings.committed()).unwrap();
         owner.restore_backup().unwrap();
         assert_eq!(fs::read_to_string(&conversation).unwrap(), "before");
         assert!(!layout.instance().join("new-file").exists());

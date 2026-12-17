@@ -18,10 +18,14 @@ use anyhow::{Context, Result, ensure};
 use arcnix_core::automation::copilot::connection::Connection;
 use arcnix_core::automation::copilot::handshake::{self, Capabilities};
 use arcnix_core::automation::copilot::runtime::{
-    self, LOCKED_MARKER, Layout, Owner, Route, child_env, command,
+    self, LOCKED_MARKER, Layout, Owner, child_env, command,
+};
+use arcnix_core::automation::copilot::settings::{
+    self, Account, Committed, Expected, KeyStore, read_committed, save_key, save_settings,
 };
 use arcnix_core::software::octos;
 use serde_json::json;
+use zeroize::Zeroizing;
 
 const FAKE_KEY: &str = "fake-key-contract-a";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -157,14 +161,53 @@ fn binary(layout: &Layout) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn route(stub: &Stub) -> Route {
-    Route {
-        family: "custom".into(),
-        model: "mock-model".into(),
-        base_url: Some(stub.base_url.clone()),
-        api_type: Some("openai".into()),
-        keyed: true,
+/// The one fake key, as the keychain would hold it.
+struct FakeKey;
+impl KeyStore for FakeKey {
+    fn read(&self, _provider: &str) -> Result<Zeroizing<String>> {
+        Ok(Zeroizing::new(FAKE_KEY.into()))
     }
+    fn write(&self, _provider: &str, key: &str) -> Result<()> {
+        ensure!(key == FAKE_KEY, "only the fake key");
+        Ok(())
+    }
+    fn delete(&self, _provider: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Custom (OpenAI-compatible) at the stub with the fake key, saved and committed the way Settings
+/// does it, in `root/settings/`.
+fn settings_for(stub: &Stub, root: &Path) -> Result<Committed> {
+    let folder = root.join("settings");
+    fs::create_dir_all(&folder)?;
+    let path = folder.join("config.json");
+    let shown = Expected::of(&settings::current(&path)?);
+    let saved = save_settings(&path, &shown, |ai| {
+        ai.provider = "custom".into();
+        ai.model = "mock-model".into();
+        ai.endpoint = stub.base_url.clone();
+    })?;
+    let expected = Expected::of(&saved.settings.ai);
+    save_key(&path, &FakeKey, &expected, FAKE_KEY, Account::Same)?;
+    let committed = read_committed(&path, &FakeKey)?;
+    let route = committed.route();
+    ensure!(
+        (
+            route.family.as_str(),
+            route.api_type.as_deref(),
+            route.keyed
+        ) == ("custom", Some("openai"), true),
+        "{route:?}"
+    );
+    Ok(committed)
+}
+
+/// A second configuration of the same settings, after the first was spent on a broken profile.
+fn reconfigured(committed: &Committed, root: &Path) -> Result<Committed> {
+    let path = root.join("settings").join("config.json");
+    ensure!(settings::freshness(&path)? == committed.freshness());
+    read_committed(&path, &FakeKey)
 }
 
 /// Everything under `root` that is not a folder, relative to it. A folder that cannot be read
@@ -226,10 +269,11 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
     let layout = Layout::open(&root.path().join("apps").join("octos"))?;
     let binary = binary(&layout)?;
     let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
-    let route = route(&stub);
-    let snapshot = owner.configure(&route, 1, 1, "recipient-contract")?;
+    let committed = settings_for(&stub, root.path())?;
+    let route = committed.route().clone();
+    let snapshot = owner.configure(&committed)?;
     let runtime_dir = runtime::runtime_dir()?;
-    let runtime = owner.start(&binary, &snapshot, Some(FAKE_KEY), Some(&runtime_dir))?;
+    let runtime = owner.start(&binary, &snapshot, &committed, Some(&runtime_dir))?;
 
     let capabilities = handshake::handshake(&runtime.connection, "contract", &route, TIMEOUT);
     let capabilities = match capabilities {
@@ -394,10 +438,11 @@ fn a_second_server_on_the_same_folders_reports_the_lock() -> Result<()> {
         Owner::acquire(&layout)?.is_none(),
         "Arcnix's own lock comes first"
     );
-    let route = route(&stub);
-    let snapshot = owner.configure(&route, 1, 1, "recipient-contract")?;
+    let committed = settings_for(&stub, root.path())?;
+    let route = committed.route().clone();
+    let snapshot = owner.configure(&committed)?;
     let runtime_dir = runtime::runtime_dir()?;
-    let first = owner.start(&binary, &snapshot, Some(FAKE_KEY), Some(&runtime_dir))?;
+    let first = owner.start(&binary, &snapshot, &committed, Some(&runtime_dir))?;
     handshake::handshake(&first.connection, "contract", &route, TIMEOUT)?;
 
     // A leftover child, started past Arcnix's lock: Octos's own lock refuses it.
@@ -422,7 +467,7 @@ fn a_second_server_on_the_same_folders_reports_the_lock() -> Result<()> {
     assert!(stopped.by_itself);
     // With the first runtime gone, the folders start again, and the runtime left the configured
     // files as they were.
-    let again = owner.start(&binary, &snapshot, Some(FAKE_KEY), Some(&runtime_dir))?;
+    let again = owner.start(&binary, &snapshot, &committed, Some(&runtime_dir))?;
     handshake::handshake(&again.connection, "contract", &route, TIMEOUT)?;
     again.stop(Duration::from_secs(10))?;
     owner.delete_all(Some(&runtime_dir))?;
@@ -437,8 +482,9 @@ fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
     let layout = Layout::open(&root.path().join("apps").join("octos"))?;
     let binary = binary(&layout)?;
     let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
-    let route = route(&stub);
-    let snapshot = owner.configure(&route, 1, 1, "recipient-contract")?;
+    let committed = settings_for(&stub, root.path())?;
+    let route = committed.route().clone();
+    let snapshot = owner.configure(&committed)?;
     fs::write(layout.profile_path(), b"{\"id\": \"_main\"}")?;
     let runtime_dir = runtime::runtime_dir()?;
     // Launch refuses the changed profile before anything is spawned.
@@ -446,7 +492,7 @@ fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
         .launch(
             &binary,
             &snapshot,
-            Some(FAKE_KEY),
+            &committed,
             Some(&runtime_dir),
             "contract",
         )
@@ -469,11 +515,12 @@ fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
     );
 
     // The stopped runtime released the instance folder: a good profile starts again.
-    let snapshot = owner.configure(&route, 2, 1, "recipient-contract")?;
+    let committed = reconfigured(&committed, root.path())?;
+    let snapshot = owner.configure(&committed)?;
     let (again, _) = owner.launch(
         &binary,
         &snapshot,
-        Some(FAKE_KEY),
+        &committed,
         Some(&runtime_dir),
         "contract",
     )?;
