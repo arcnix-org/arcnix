@@ -119,7 +119,11 @@ fn launch(
         Ok(snapshot) => snapshot,
         Err(error) => return failed(format!("{error:#}")),
     };
+    // Octos's socket folder exists on Unix only; elsewhere the runtime is started without one.
+    #[cfg(unix)]
     let directory = runtime::runtime_dir().ok();
+    #[cfg(not(unix))]
+    let directory: Option<PathBuf> = None;
     let (runtime, _) = match owner.launch(
         component.executable(),
         &snapshot,
