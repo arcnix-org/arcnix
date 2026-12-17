@@ -1,0 +1,1210 @@
+//! The worker: one runtime connection's conversations, turns and cards (design: Panel, Turns,
+//! Notifications and what the panel does, Host tools).
+//!
+//! The worker owns everything that must agree with the connection:
+//!
+//! - each session's registration ([`Registrations`]), the only one the send path accepts;
+//! - the executor that answers `peer/tool/call` and holds the consent cards;
+//! - the steers and drafts ledger;
+//! - the running turn of each session, and each session's transcript as the panel shows it.
+//!
+//! Every write that reaches the model goes through [`session::start_turn`] or the same checkpoint:
+//! sends, steers and question answers. A message from another connection is ignored. When the
+//! connection ends, every registration, card and question goes with it.
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::connection::{CallError, CloseReason, Connection, Event, Inbound};
+use super::conversations::{Cursor, Index, OpenRefused};
+use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
+use super::executor::{
+    self, Card, Context, Decision, Executor, Handled, ResultSink, SessionState, ToolClass, ToolHost,
+};
+use super::protocol::{SteerDropped, TurnTerminal, user_rows};
+use super::runtime::{Layout, Snapshot};
+use super::servers::Identity;
+use super::session::{
+    self, Blocked, Gate, OpenError, Registrations, SendError, Ticket, checkpoint,
+};
+use super::text_policy::{SlashPolicy, guard_text};
+
+/// How long the worker waits for an answer to a request it makes during a turn.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One entry of a conversation as the panel shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    /// What the person sent. `confirmed` once the runtime's `user_message` for its turn arrived.
+    User {
+        turn_id: String,
+        text: String,
+        confirmed: bool,
+    },
+    /// The reply: streamed into its segment, then replaced by the persisted text.
+    Reply {
+        segment: String,
+        text: String,
+        done: bool,
+    },
+    /// The model's reasoning, shown collapsed.
+    Thinking { turn_id: String, text: String },
+    Tool {
+        tool_call_id: String,
+        name: String,
+        /// `None` while it runs; then `complete`, `error`, `skipped` or `aborted`.
+        ended: Option<String>,
+        duration_ms: Option<u64>,
+    },
+    /// The end of a turn: `completed`, `errored`, `interrupted` or `rate_limited`.
+    Ended {
+        turn_id: String,
+        outcome: String,
+        error: Option<String>,
+        tokens: Option<(u64, u64)>,
+    },
+    /// Something the worker tells the person.
+    Notice(String),
+}
+
+/// What applying an envelope did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// Applied; the cursor to remember when the envelope carried one.
+    Applied(Option<Cursor>),
+    /// At or below the highest `seq` already applied on its thread.
+    Duplicate,
+    /// A payload the panel does not show, or one it cannot read.
+    Ignored,
+}
+
+/// A conversation's entries, deduplicated by thread and sequence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transcript {
+    items: Vec<Item>,
+    applied: HashMap<String, u64>,
+}
+
+impl Transcript {
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    fn sent(&mut self, turn_id: &str, text: &str) {
+        self.items.push(Item::User {
+            turn_id: turn_id.to_owned(),
+            text: text.to_owned(),
+            confirmed: false,
+        });
+    }
+
+    fn notice(&mut self, text: &str) {
+        self.items.push(Item::Notice(text.to_owned()));
+    }
+
+    /// Applies one `projection/envelope` notification.
+    pub fn apply(&mut self, params: &Value) -> Applied {
+        let (Some(thread), Some(seq), Some(turn_id), Some(payload)) = (
+            params.get("thread_id").and_then(Value::as_str),
+            params.get("seq").and_then(Value::as_u64),
+            params.get("turn_id").and_then(Value::as_str),
+            params.get("payload"),
+        ) else {
+            return Applied::Ignored;
+        };
+        if self.applied.get(thread).is_some_and(|&last| seq <= last) {
+            return Applied::Duplicate;
+        }
+        let data = payload.get("data").unwrap_or(&Value::Null);
+        let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::to_owned);
+        let shown = match payload.get("type").and_then(Value::as_str) {
+            Some("user_message") => {
+                let text = text("text").unwrap_or_default();
+                let optimistic = self.items.iter_mut().find(|item| {
+                    matches!(item, Item::User { turn_id: t, confirmed: false, .. } if t == turn_id)
+                });
+                match optimistic {
+                    Some(Item::User { confirmed, .. }) => *confirmed = true,
+                    _ => self.items.push(Item::User {
+                        turn_id: turn_id.to_owned(),
+                        text,
+                        confirmed: true,
+                    }),
+                }
+                true
+            }
+            Some(kind @ ("assistant_delta" | "assistant_persisted")) => {
+                let (Some(segment), Some(part)) = (text("assistant_segment_id"), text("text"))
+                else {
+                    return Applied::Ignored;
+                };
+                let persisted = kind == "assistant_persisted";
+                let existing = self
+                    .items
+                    .iter_mut()
+                    .find(|item| matches!(item, Item::Reply { segment: s, .. } if *s == segment));
+                match existing {
+                    Some(Item::Reply { done: true, .. }) => {}
+                    Some(Item::Reply { text, done, .. }) => {
+                        if persisted {
+                            *text = part;
+                            *done = true;
+                        } else {
+                            text.push_str(&part);
+                        }
+                    }
+                    _ => self.items.push(Item::Reply {
+                        segment,
+                        text: part,
+                        done: persisted,
+                    }),
+                }
+                true
+            }
+            Some("reasoning_delta") => {
+                let part = text("text").unwrap_or_default();
+                match self.items.last_mut() {
+                    Some(Item::Thinking { turn_id: t, text }) if t == turn_id => {
+                        text.push_str(&part);
+                    }
+                    _ => self.items.push(Item::Thinking {
+                        turn_id: turn_id.to_owned(),
+                        text: part,
+                    }),
+                }
+                true
+            }
+            Some("tool_start") => match (text("tool_call_id"), text("name")) {
+                (Some(tool_call_id), Some(name)) => {
+                    self.items.push(Item::Tool {
+                        tool_call_id,
+                        name,
+                        ended: None,
+                        duration_ms: None,
+                    });
+                    true
+                }
+                _ => false,
+            },
+            Some("tool_end") => {
+                let id = text("tool_call_id");
+                let tool = self.items.iter_mut().rev().find(|item| {
+                    matches!(item, Item::Tool { tool_call_id, ended: None, .. } if Some(tool_call_id) == id.as_ref())
+                });
+                if let Some(Item::Tool {
+                    ended, duration_ms, ..
+                }) = tool
+                {
+                    *ended = Some(text("status").unwrap_or_else(|| "complete".into()));
+                    *duration_ms = data.get("duration_ms").and_then(Value::as_u64);
+                }
+                true
+            }
+            Some("turn_terminal") => {
+                let usage = data.get("token_usage");
+                let count = |key: &str| {
+                    usage
+                        .and_then(|usage| usage.get(key))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                };
+                self.items.push(Item::Ended {
+                    turn_id: turn_id.to_owned(),
+                    outcome: text("outcome").unwrap_or_else(|| "completed".into()),
+                    error: data
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    tokens: usage.map(|_| (count("input_tokens"), count("output_tokens"))),
+                });
+                true
+            }
+            _ => false,
+        };
+        if !shown {
+            return Applied::Ignored;
+        }
+        self.applied.insert(thread.to_owned(), seq);
+        Applied::Applied(
+            params
+                .get("cursor")
+                .and_then(|cursor| serde_json::from_value(cursor.clone()).ok()),
+        )
+    }
+}
+
+/// A question the model asked with `ask_user_question`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub question_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub title: String,
+    pub body: String,
+    /// The structured questions, as the runtime sent them.
+    pub questions: Value,
+}
+
+/// Writes `peer/tool/result` on the connection the call came from, and nowhere else.
+pub struct Sink(Arc<Connection>);
+
+impl ResultSink for Sink {
+    fn write_result(&self, generation: u64, params: Value) -> Result<(), String> {
+        if generation != self.0.generation() {
+            return Err("the runtime connection was replaced".into());
+        }
+        // The answer is read by the connection; nothing waits for it here.
+        self.0
+            .begin("peer/tool/result", params)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// What the send path checks, apart from what the worker holds.
+pub struct Checks<'a> {
+    pub snapshot: &'a Snapshot,
+    pub layout: &'a Layout,
+    pub settings: &'a Path,
+    pub index: &'a Index,
+    pub identity: &'a Identity,
+    pub permitted: &'a BTreeMap<String, ToolClass>,
+}
+
+/// Where a conversation's messages go, for its drafts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub conversation: String,
+    pub server: String,
+    pub account: String,
+}
+
+/// Why a conversation could not be opened.
+#[derive(Debug)]
+pub enum OpenFailed {
+    Refused(OpenRefused),
+    Open(OpenError),
+    /// The index could not record the open.
+    Index(String),
+    /// The connection was retired, or replaced while the session was opening.
+    Retired,
+}
+
+/// What a send did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// A new turn.
+    Turn(String),
+    /// The running turn took the text as a steer.
+    Steered,
+    /// The running turn refused the steer; the text is a draft in the composer's list.
+    SteerRefused,
+}
+
+pub struct Worker<H: ToolHost> {
+    connection: Arc<Connection>,
+    registrations: Registrations,
+    executor: Executor<H, Sink>,
+    ledger: Ledger,
+    /// The running turn of each session.
+    running: HashMap<String, String>,
+    transcripts: HashMap<String, Transcript>,
+    bound: HashMap<String, Bound>,
+    cards: BTreeMap<String, Card>,
+    questions: BTreeMap<String, Question>,
+    closed: Option<CloseReason>,
+}
+
+impl<H: ToolHost> Worker<H> {
+    /// A worker for a runtime that was started and handshaken for `snapshot`.
+    pub fn new(connection: Arc<Connection>, snapshot: &Snapshot, host: Arc<H>) -> Self {
+        let generation = connection.generation();
+        let context = Context {
+            generation,
+            retired: false,
+            revision: snapshot.settings_revision(),
+            recipient: snapshot.recipient().to_owned(),
+            sessions: HashMap::new(),
+        };
+        let sink = Arc::new(Sink(Arc::clone(&connection)));
+        Self {
+            registrations: Registrations::new(generation),
+            executor: Executor::new(context, host, sink),
+            connection,
+            ledger: Ledger::default(),
+            running: HashMap::new(),
+            transcripts: HashMap::new(),
+            bound: HashMap::new(),
+            cards: BTreeMap::new(),
+            questions: BTreeMap::new(),
+            closed: None,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.connection.generation()
+    }
+
+    /// Why the connection ended, once it has.
+    pub fn closed(&self) -> Option<CloseReason> {
+        self.closed
+    }
+
+    /// Opens a conversation's session and registers `tools` for it. Any earlier registration of
+    /// the session is invalidated first, and stays so when this fails.
+    pub fn open(
+        &mut self,
+        index: &mut Index,
+        session_id: &str,
+        bound: Bound,
+        identity: executor::Identity,
+        tools: BTreeMap<String, ToolClass>,
+    ) -> Result<(), OpenFailed> {
+        self.unregister(session_id, &identity, &tools);
+        if self.closed.is_some() || self.connection.is_retired() {
+            return Err(OpenFailed::Retired);
+        }
+        let opening = index.opening(session_id).map_err(OpenFailed::Refused)?;
+        let opened = session::open(&self.connection, session_id, &opening, &tools, CALL_TIMEOUT)
+            .map_err(OpenFailed::Open)?;
+        index
+            .opened(session_id, opened.tool_list_version, opened.cursor)
+            .map_err(|error| OpenFailed::Index(error.to_string()))?;
+        self.registrations
+            .record(session_id, opened.registration, tools.clone())
+            .map_err(|_| OpenFailed::Retired)?;
+        self.voided(self.executor.session_changed(
+            session_id,
+            Some(SessionState {
+                identity,
+                registration: Some(opened.registration),
+                tools,
+            }),
+        ));
+        self.bound.insert(session_id.to_owned(), bound);
+        self.transcripts.entry(session_id.to_owned()).or_default();
+        Ok(())
+    }
+
+    /// The server's permission or identity changed: the session's registration no longer holds,
+    /// and its open cards are answered. Open the session again to register what is allowed now.
+    pub fn unregister(
+        &mut self,
+        session_id: &str,
+        identity: &executor::Identity,
+        tools: &BTreeMap<String, ToolClass>,
+    ) {
+        self.registrations.invalidate(session_id);
+        let state = SessionState {
+            identity: identity.clone(),
+            registration: None,
+            tools: tools.clone(),
+        };
+        self.voided(self.executor.session_changed(session_id, Some(state)));
+    }
+
+    /// What a send captures when the person presses Send.
+    pub fn ticket(&self, session_id: &str) -> Option<Ticket> {
+        self.registrations.ticket(session_id)
+    }
+
+    fn gate<'a>(&'a self, checks: &'a Checks) -> Gate<'a> {
+        Gate {
+            snapshot: checks.snapshot,
+            layout: checks.layout,
+            settings: checks.settings,
+            index: checks.index,
+            identity: checks.identity,
+            permitted: checks.permitted,
+            registrations: &self.registrations,
+        }
+    }
+
+    /// Sends `text`: a new turn, or a steer when the session's turn is still running.
+    pub fn send(
+        &mut self,
+        checks: &Checks,
+        ticket: &Ticket,
+        text: &str,
+    ) -> Result<Sent, SendError> {
+        let session_id = ticket.session_id.as_str();
+        if let Some(turn_id) = self.running.get(session_id).cloned() {
+            return self.steer(checks, ticket, &turn_id, text);
+        }
+        let turn_id = session::start_turn(
+            &self.connection,
+            &self.gate(checks),
+            ticket,
+            text,
+            CALL_TIMEOUT,
+        )?;
+        self.ledger
+            .record_prompt(session_id, &turn_id, vec![text.to_owned()]);
+        self.running.insert(session_id.to_owned(), turn_id.clone());
+        self.transcripts
+            .entry(session_id.to_owned())
+            .or_default()
+            .sent(&turn_id, text);
+        Ok(Sent::Turn(turn_id))
+    }
+
+    fn steer(
+        &mut self,
+        checks: &Checks,
+        ticket: &Ticket,
+        turn_id: &str,
+        text: &str,
+    ) -> Result<Sent, SendError> {
+        let text = guard_text(text, SlashPolicy::Refuse).map_err(SendError::Command)?;
+        checkpoint(&self.gate(checks), self.generation(), ticket).map_err(SendError::Blocked)?;
+        let session_id = ticket.session_id.as_str();
+        let destination = self.destination(session_id, checks.snapshot.recipient());
+        let id = self
+            .ledger
+            .record_steer(destination, self.generation(), turn_id, &text);
+        let answer = self.connection.call(
+            "turn/steer",
+            json!({
+                "session_id": session_id,
+                "expected_turn_id": turn_id,
+                "require_active": true,
+                "input": [{"kind": "text", "text": text}],
+            }),
+            CALL_TIMEOUT,
+        );
+        let accepted = answer
+            .as_ref()
+            .is_ok_and(|answer| answer.get("steered") == Some(&Value::Bool(true)));
+        match self.ledger.on_steer_answer(id, accepted) {
+            SteerAnswer::Refused(_) => Ok(Sent::SteerRefused),
+            SteerAnswer::ConsumedLate => {
+                self.settle(session_id, &[id]);
+                Ok(Sent::Steered)
+            }
+            SteerAnswer::Waiting => Ok(Sent::Steered),
+        }
+    }
+
+    fn destination(&self, session_id: &str, recipient: &str) -> Destination {
+        let bound = self.bound.get(session_id);
+        Destination {
+            conversation: bound.map(|b| b.conversation.clone()).unwrap_or_default(),
+            session_id: session_id.to_owned(),
+            recipient: recipient.to_owned(),
+            server: bound.map(|b| b.server.clone()).unwrap_or_default(),
+            account: bound.map(|b| b.account.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Asks the runtime to stop the session's running turn.
+    pub fn interrupt(&self, session_id: &str) -> Result<(), CallError> {
+        let Some(turn_id) = self.running.get(session_id) else {
+            return Ok(());
+        };
+        self.connection
+            .call(
+                "turn/interrupt",
+                json!({"session_id": session_id, "turn_id": turn_id}),
+                CALL_TIMEOUT,
+            )
+            .map(drop)
+    }
+
+    /// Answers a question card, after the same checkpoint as a send.
+    pub fn answer(
+        &mut self,
+        checks: &Checks,
+        ticket: &Ticket,
+        question_id: &str,
+        answers: Value,
+    ) -> Result<(), SendError> {
+        match self.questions.get(question_id) {
+            Some(question) if question.session_id == ticket.session_id => {}
+            _ => return Err(SendError::Blocked(Blocked::Obsolete)),
+        }
+        checkpoint(&self.gate(checks), self.generation(), ticket).map_err(SendError::Blocked)?;
+        self.questions.remove(question_id);
+        self.connection
+            .call(
+                "user_question/respond",
+                json!({
+                    "session_id": ticket.session_id,
+                    "question_id": question_id,
+                    "answers": answers,
+                }),
+                CALL_TIMEOUT,
+            )
+            .map(drop)
+            .map_err(SendError::Call)
+    }
+
+    /// The person's answer to a consent card.
+    pub fn decide(&mut self, call_id: &str, decision: Decision) -> Handled {
+        self.cards.remove(call_id);
+        self.executor.decide(call_id, decision)
+    }
+
+    /// Answers the cards whose time ran out.
+    pub fn expire_due(&mut self, now: Instant) {
+        let expired = self.executor.expire_due(now);
+        self.voided(expired);
+    }
+
+    /// The SSH connection of a server identity was lost or made again.
+    pub fn identity_changed(&mut self, server: &str, account: &str, ssh_generation: Option<u64>) {
+        let voided = self
+            .executor
+            .identity_changed(server, account, ssh_generation);
+        self.voided(voided);
+    }
+
+    /// The connection is being replaced: nothing more is written on it, and nothing it held
+    /// carries over.
+    pub fn retire(&mut self) {
+        self.connection.retire();
+        self.registrations.retire();
+        let voided = self.executor.retire();
+        self.voided(voided);
+        self.cards.clear();
+        self.questions.clear();
+        self.running.clear();
+    }
+
+    fn voided(&mut self, call_ids: Vec<String>) {
+        for call_id in call_ids {
+            self.cards.remove(&call_id);
+        }
+    }
+
+    fn settle(&mut self, session_id: &str, consumed: &[super::drafts::SteerId]) {
+        let rows = self
+            .connection
+            .call(
+                "session/hydrate",
+                json!({"session_id": session_id}),
+                CALL_TIMEOUT,
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|hydrate| user_rows(&hydrate));
+        self.ledger
+            .settle(session_id, consumed, rows.as_deref().map_err(Clone::clone));
+    }
+
+    /// Applies what the runtime sent. Messages from another connection are ignored. Returns the
+    /// session it concerned, if any.
+    pub fn on_event(&mut self, index: &mut Index, event: Event) -> Option<String> {
+        let inbound = match event {
+            Event::Closed { generation, reason } => {
+                if generation == self.generation() {
+                    self.closed = Some(reason);
+                    self.retire();
+                }
+                return None;
+            }
+            Event::Inbound(inbound) if inbound.generation == self.generation() => inbound,
+            Event::Inbound(_) => return None,
+        };
+        if self.closed.is_some() || self.connection.is_retired() {
+            return None;
+        }
+        let Inbound { method, params, .. } = inbound;
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)?;
+        match method.as_str() {
+            "projection/envelope" => self.on_envelope(index, &session_id, &params),
+            "turn/steer_dropped" => {
+                if let Some(dropped) = SteerDropped::parse(&params) {
+                    let view = ConnectionView {
+                        generation: self.generation(),
+                        retired: self.connection.is_retired(),
+                    };
+                    self.ledger
+                        .on_steer_dropped(self.generation(), view, &dropped);
+                }
+            }
+            "peer/tool/call" => {
+                if let Handled::Asking(card) = self.executor.on_call(self.generation(), &params) {
+                    self.cards.insert(card.call_id.clone(), *card);
+                }
+            }
+            "peer/tool/cancel" => {
+                if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
+                    self.executor.cancel(call_id);
+                    self.cards.remove(call_id);
+                }
+            }
+            "user_question/requested" => {
+                let text = |key: &str| {
+                    params
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let question = Question {
+                    question_id: text("question_id"),
+                    session_id: session_id.clone(),
+                    turn_id: text("turn_id"),
+                    title: text("title"),
+                    body: text("body"),
+                    questions: params.get("questions").cloned().unwrap_or(Value::Null),
+                };
+                if !question.question_id.is_empty() {
+                    self.questions
+                        .insert(question.question_id.clone(), question);
+                }
+            }
+            "approval/requested" => self.decline_approval(&session_id, &params),
+            _ => return None,
+        }
+        Some(session_id)
+    }
+
+    fn on_envelope(&mut self, index: &mut Index, session_id: &str, params: &Value) {
+        let transcript = self.transcripts.entry(session_id.to_owned()).or_default();
+        if let Applied::Applied(Some(cursor)) = transcript.apply(params) {
+            // The cursor only says where replay resumes; failing to save it replays more.
+            let _ = index.advance(session_id, cursor);
+        }
+        let Some(terminal) = TurnTerminal::from_envelope(params) else {
+            return;
+        };
+        if self.running.get(session_id) == Some(&terminal.turn_id) {
+            self.running.remove(session_id);
+        }
+        let consumed =
+            self.ledger
+                .on_turn_terminal(self.generation(), session_id, &terminal.turn_id);
+        if !consumed.is_empty() {
+            self.settle(session_id, &consumed);
+        }
+    }
+
+    /// The M1 tools never ask the runtime for approval. A request for an `arcnix.*` tool asks to
+    /// run a call again whose outcome is unknown; until the re-run card exists it is declined, and
+    /// the person is told. Any other kind is declined too.
+    fn decline_approval(&mut self, session_id: &str, params: &Value) {
+        let Some(approval_id) = params.get("approval_id").and_then(Value::as_str) else {
+            return;
+        };
+        let _ = self.connection.begin(
+            "approval/respond",
+            json!({"session_id": session_id, "approval_id": approval_id, "decision": "deny"}),
+        );
+        let message = if params.pointer("/typed_details/host_tool").is_some() {
+            "The copilot asked to repeat a server lookup whose result was lost. It was declined; ask again if you still need it."
+        } else {
+            "The copilot asked for an approval Arcnix does not use. It was declined."
+        };
+        self.transcripts
+            .entry(session_id.to_owned())
+            .or_default()
+            .notice(message);
+    }
+
+    pub fn transcript(&self, session_id: &str) -> Option<&Transcript> {
+        self.transcripts.get(session_id)
+    }
+
+    pub fn running(&self, session_id: &str) -> Option<&str> {
+        self.running.get(session_id).map(String::as_str)
+    }
+
+    pub fn cards(&self) -> impl Iterator<Item = &Card> {
+        self.cards.values()
+    }
+
+    pub fn questions(&self) -> impl Iterator<Item = &Question> {
+        self.questions.values()
+    }
+
+    /// The drafts offered for a conversation.
+    pub fn drafts<'a>(&'a self, conversation: &'a str) -> impl Iterator<Item = &'a Draft> {
+        self.ledger.offered(conversation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::super::canonical::args_digest;
+    use super::super::conversations::Opening;
+    use super::super::servers::{self, Level, Permission};
+    use super::super::session::tests::{
+        Answer, Asked, World, all_tools, faithful, methods, runtime,
+    };
+    use super::*;
+
+    struct Host;
+    impl ToolHost for Host {
+        fn fetch(&self, _: &str, _: &Value, _: &executor::Identity) -> Result<Value, String> {
+            Ok(json!({"lines": ["listen 80;"]}))
+        }
+        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn host_identity() -> executor::Identity {
+        executor::Identity {
+            server: "server-1".into(),
+            account: "deploy".into(),
+            ssh_generation: Some(1),
+        }
+    }
+
+    fn bound(world: &World) -> Bound {
+        Bound {
+            conversation: world.a.clone(),
+            server: "server-1".into(),
+            account: "deploy".into(),
+        }
+    }
+
+    /// A worker on a scripted runtime, with conversation A opened with every M1 tool.
+    fn opened(world: &mut World, answer: Answer) -> (Worker<Host>, Asked) {
+        let (connection, asked) = runtime(answer);
+        let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(Host));
+        let a = world.a.clone();
+        let bound = bound(world);
+        worker
+            .open(&mut world.index, &a, bound, host_identity(), all_tools())
+            .unwrap();
+        (worker, asked)
+    }
+
+    fn checks<'a>(world: &'a World, permitted: &'a BTreeMap<String, ToolClass>) -> Checks<'a> {
+        Checks {
+            snapshot: &world.snapshot,
+            layout: &world.layout,
+            settings: &world.settings,
+            index: &world.index,
+            identity: &world.identity,
+            permitted,
+        }
+    }
+
+    fn inbound(generation: u64, method: &str, params: Value) -> Event {
+        Event::Inbound(Inbound {
+            generation,
+            seq: 0,
+            method: method.into(),
+            params,
+            id: None,
+        })
+    }
+
+    fn envelope(session: &str, turn: &str, seq: u64, kind: &str, data: Value) -> Value {
+        json!({
+            "session_id": session, "thread_id": turn, "turn_id": turn, "seq": seq,
+            "cursor": {"stream": session, "seq": 100 + seq},
+            "payload": {"type": kind, "data": data},
+        })
+    }
+
+    fn written(asked: &Asked, method: &str) -> Vec<Value> {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, params)| params.clone())
+            .collect()
+    }
+
+    /// What was written without waiting for its answer, once `count` requests arrived.
+    fn arrived(asked: &Asked, method: &str, count: usize) -> Vec<Value> {
+        for _ in 0..200 {
+            if written(asked, method).len() >= count {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        written(asked, method)
+    }
+
+    /// A turn: the optimistic message, the streamed reply replaced by its persisted text, a tool
+    /// card, and the terminal with its usage. Replays and other connections change nothing; the
+    /// cursor is kept for the next reopen.
+    #[test]
+    fn a_turn_streams_into_its_transcript_once() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let Sent::Turn(turn) = worker
+            .send(&checks(&world, &permitted), &ticket, "Why is nginx down?")
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        assert_eq!(written(&asked, "turn/start").len(), 1);
+        assert_eq!(worker.running(&a), Some(turn.as_str()));
+
+        let g = worker.generation();
+        let frames = [
+            envelope(
+                &a,
+                &turn,
+                1,
+                "user_message",
+                json!({"text": "Why is nginx down?"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                2,
+                "assistant_delta",
+                json!({"text": "Let me ", "assistant_segment_id": "s1"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                3,
+                "assistant_delta",
+                json!({"text": "check.", "assistant_segment_id": "s1"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                3,
+                "assistant_delta",
+                json!({"text": "check.", "assistant_segment_id": "s1"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                4,
+                "tool_start",
+                json!({"tool_call_id": "tc-1", "name": "arcnix_server_services"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                5,
+                "tool_end",
+                json!({"tool_call_id": "tc-1", "status": "complete", "duration_ms": 40}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                6,
+                "assistant_persisted",
+                json!({"text": "Let me check. It stopped.", "assistant_segment_id": "s1", "meta": {}}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                7,
+                "turn_terminal",
+                json!({"outcome": "completed", "token_usage": {"input_tokens": 10, "output_tokens": 2}}),
+            ),
+            // Replays after the terminal.
+            envelope(
+                &a,
+                &turn,
+                1,
+                "user_message",
+                json!({"text": "Why is nginx down?"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                4,
+                "tool_start",
+                json!({"tool_call_id": "tc-1", "name": "arcnix_server_services"}),
+            ),
+        ];
+        for frame in frames {
+            worker.on_event(&mut world.index, inbound(g, "projection/envelope", frame));
+        }
+        worker.on_event(
+            &mut world.index,
+            inbound(
+                g + 1,
+                "projection/envelope",
+                envelope(&a, &turn, 8, "user_message", json!({"text": "forged"})),
+            ),
+        );
+        assert_eq!(
+            worker.transcript(&a).unwrap().items(),
+            [
+                Item::User {
+                    turn_id: turn.clone(),
+                    text: "Why is nginx down?".into(),
+                    confirmed: true
+                },
+                Item::Reply {
+                    segment: "s1".into(),
+                    text: "Let me check. It stopped.".into(),
+                    done: true
+                },
+                Item::Tool {
+                    tool_call_id: "tc-1".into(),
+                    name: "arcnix_server_services".into(),
+                    ended: Some("complete".into()),
+                    duration_ms: Some(40)
+                },
+                Item::Ended {
+                    turn_id: turn.clone(),
+                    outcome: "completed".into(),
+                    error: None,
+                    tokens: Some((10, 2))
+                },
+            ]
+        );
+        assert_eq!(worker.running(&a), None);
+        assert_eq!(
+            world.index.opening(&a),
+            Ok(Opening::Existing {
+                tool_list_version: 3,
+                after: Some(Cursor {
+                    stream: a.clone(),
+                    seq: 107
+                }),
+            })
+        );
+    }
+
+    /// Text sent while a turn runs steers it, after the same checks as a send. A refused steer is a
+    /// draft for its conversation, and text that would run a command is never written.
+    #[test]
+    fn a_send_during_a_turn_steers_it() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(
+            &mut world,
+            Box::new(|method, params| match method {
+                "turn/steer" => json!({"steered": false}),
+                _ => faithful(method, params),
+            }),
+        );
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let checks = super::tests::checks(&world, &permitted);
+        let Sent::Turn(turn) = worker.send(&checks, &ticket, "Check nginx").unwrap() else {
+            panic!("a new turn")
+        };
+        assert!(matches!(
+            worker.send(&checks, &ticket, "/model other"),
+            Err(SendError::Command(_))
+        ));
+        let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
+        let elsewhere = Checks {
+            identity: &other,
+            ..super::tests::checks(&world, &permitted)
+        };
+        assert!(matches!(
+            worker.send(&elsewhere, &ticket, "and the disk"),
+            Err(SendError::Blocked(Blocked::Conversation(_)))
+        ));
+        assert_eq!(
+            worker.send(&checks, &ticket, "and the disk"),
+            Ok(Sent::SteerRefused)
+        );
+        let steers = written(&asked, "turn/steer");
+        assert_eq!(steers.len(), 1);
+        assert_eq!(
+            steers[0],
+            json!({"session_id": a, "expected_turn_id": turn, "require_active": true,
+                   "input": [{"kind": "text", "text": "and the disk"}]})
+        );
+        let drafts: Vec<_> = worker.drafts(&a).map(|d| d.text.clone()).collect();
+        assert_eq!(drafts, ["and the disk"]);
+        assert_eq!(written(&asked, "turn/start").len(), 1);
+    }
+
+    /// Cards and questions belong to the connection: content calls open a card, cancels and
+    /// decisions close it, an approval request is declined with a notice, a question is answered
+    /// after the checkpoint, and the connection's end takes everything with it.
+    #[test]
+    fn cards_and_questions_end_with_their_connection() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let g = worker.generation();
+        let permitted = all_tools();
+        let call = |n: u32| {
+            let args = json!({"path": "/etc/nginx/nginx.conf"});
+            json!({
+                "call_id": format!("call-{n}"), "session_id": a, "turn_id": "T",
+                "tool_call_id": format!("tc-{n}"), "name": "arcnix.files.read",
+                "args_digest": args_digest(&args), "args": args, "tools_version": 1,
+                "confirm_required": true, "timeout_ms": 180_000,
+            })
+        };
+        for n in [1, 2] {
+            worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(n)));
+        }
+        let cards: Vec<_> = worker.cards().map(|c| c.call_id.clone()).collect();
+        assert_eq!(cards, ["call-1", "call-2"]);
+        let card = worker.cards().next().unwrap();
+        assert_eq!(card.server, "server-1");
+        assert_eq!(card.recipient, world.snapshot.recipient());
+        worker.on_event(
+            &mut world.index,
+            inbound(
+                g,
+                "peer/tool/cancel",
+                json!({"session_id": a, "call_id": "call-2"}),
+            ),
+        );
+        assert!(matches!(
+            worker.decide("call-1", Decision::Decline),
+            Handled::Answered(Some(_))
+        ));
+        assert_eq!(worker.cards().count(), 0);
+        let results = arrived(&asked, "peer/tool/result", 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["call_id"], "call-1");
+
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "approval/requested", json!({
+                "session_id": a, "approval_id": "ap-1", "turn_id": "T", "tool_name": "arcnix_files_read",
+                "title": "Run again?", "body": "", "typed_details": {"host_tool": {}},
+            })),
+        );
+        assert_eq!(
+            arrived(&asked, "approval/respond", 1),
+            [json!({"session_id": a, "approval_id": "ap-1", "decision": "deny"})]
+        );
+        assert!(matches!(
+            worker.transcript(&a).unwrap().items().last(),
+            Some(Item::Notice(_))
+        ));
+
+        let question = |id: &str| {
+            json!({"session_id": a, "question_id": id, "turn_id": "T", "title": "Which?",
+                   "body": "Pick one", "questions": []})
+        };
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("q-1")),
+        );
+        let ticket = worker.ticket(&a).unwrap();
+        let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
+        let elsewhere = Checks {
+            identity: &other,
+            ..checks(&world, &permitted)
+        };
+        assert!(matches!(
+            worker.answer(&elsewhere, &ticket, "q-1", json!([])),
+            Err(SendError::Blocked(Blocked::Conversation(_)))
+        ));
+        assert_eq!(worker.questions().count(), 1, "still waiting for an answer");
+        worker
+            .answer(
+                &checks(&world, &permitted),
+                &ticket,
+                "q-1",
+                json!([{"free_text": "web"}]),
+            )
+            .unwrap();
+        assert_eq!(written(&asked, "user_question/respond").len(), 1);
+        assert_eq!(
+            worker.answer(&checks(&world, &permitted), &ticket, "q-1", json!([])),
+            Err(SendError::Blocked(Blocked::Obsolete)),
+            "answered once"
+        );
+
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(3)));
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("q-2")),
+        );
+        worker.on_event(
+            &mut world.index,
+            Event::Closed {
+                generation: g,
+                reason: CloseReason::EndOfStream,
+            },
+        );
+        assert_eq!(worker.cards().count(), 0);
+        assert_eq!(worker.questions().count(), 0);
+        assert_eq!(worker.ticket(&a), None);
+        assert_eq!(
+            worker.send(&checks(&world, &permitted), &ticket, "hello"),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        let bound = bound(&world);
+        assert!(matches!(
+            worker.open(&mut world.index, &a, bound, host_identity(), all_tools()),
+            Err(OpenFailed::Retired)
+        ));
+        assert_eq!(written(&asked, "turn/start").len(), 0);
+    }
+
+    /// A permission change unregisters the session at once: a send queued before it stays
+    /// refused, and a new send waits until the session is registered with the new tools.
+    #[test]
+    fn a_permission_change_holds_sends_until_registered_again() {
+        let mut world = World::new();
+        let versions = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&versions);
+        let (mut worker, asked) = opened(
+            &mut world,
+            Box::new(move |method, params| match method {
+                "peer/tools/register" => {
+                    let mut version = counter.lock().unwrap();
+                    *version += 1;
+                    super::super::session::tests::registered(params, *version)
+                }
+                _ => faithful(method, params),
+            }),
+        );
+        let a = world.a.clone();
+        let queued = worker.ticket(&a).unwrap();
+        // The SSH identity behind the session changed; its tools did not.
+        worker.unregister(&a, &host_identity(), &all_tools());
+        assert_eq!(
+            worker.send(&checks(&world, &all_tools()), &queued, "hello"),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        let lowered = servers::tools(Permission {
+            level: Level::MetadataOnly,
+            send_names: true,
+        });
+        worker.unregister(&a, &host_identity(), &lowered);
+        assert_eq!(
+            worker.send(&checks(&world, &lowered), &queued, "hello"),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        let bound = bound(&world);
+        worker
+            .open(
+                &mut world.index,
+                &a,
+                bound,
+                host_identity(),
+                lowered.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            worker.send(&checks(&world, &lowered), &queued, "hello"),
+            Err(SendError::Blocked(Blocked::Obsolete))
+        );
+        let current = worker.ticket(&a).unwrap();
+        assert_eq!(current.registration.version, 2);
+        assert!(matches!(
+            worker.send(&checks(&world, &lowered), &current, "hello"),
+            Ok(Sent::Turn(_))
+        ));
+        assert_eq!(written(&asked, "turn/start").len(), 1);
+        assert_eq!(
+            methods(&asked)
+                .iter()
+                .filter(|m| *m == "session/tool_list/set")
+                .count(),
+            0,
+            "an opened conversation's list is never set again"
+        );
+    }
+}

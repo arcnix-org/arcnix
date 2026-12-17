@@ -529,7 +529,7 @@ pub fn new_turn_id() -> Result<String, getrandom::Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{self, BufRead, BufReader, Write};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -542,11 +542,11 @@ mod tests {
     use super::super::settings::{Account, read_committed};
     use super::*;
 
-    const SESSION: &str = "_main:api:00000000-0000-4000-8000-000000000001";
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    pub(crate) const SESSION: &str = "_main:api:00000000-0000-4000-8000-000000000001";
+    pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
     /// What a faithful runtime answers to `peer/tools/register`.
-    fn registered(params: &Value, version: i64) -> Value {
+    pub(crate) fn registered(params: &Value, version: i64) -> Value {
         let tools: Vec<Value> = params["tools"]
             .as_array()
             .unwrap()
@@ -578,12 +578,12 @@ mod tests {
         })
     }
 
-    type Answer = Box<dyn Fn(&str, &Value) -> Value + Send>;
+    pub(crate) type Answer = Box<dyn Fn(&str, &Value) -> Value + Send>;
 
-    type Asked = Arc<Mutex<Vec<(String, Value)>>>;
+    pub(crate) type Asked = Arc<Mutex<Vec<(String, Value)>>>;
 
     /// A runtime that answers each request with `answer`, and records what it was asked.
-    fn runtime(answer: Answer) -> (Connection, Asked) {
+    pub(crate) fn runtime(answer: Answer) -> (Connection, Asked) {
         let (client_reads, mut to_client) = io::pipe().unwrap();
         let (from_client, client_writes) = io::pipe().unwrap();
         let (connection, _events) =
@@ -614,7 +614,7 @@ mod tests {
         (connection, asked)
     }
 
-    fn faithful(method: &str, params: &Value) -> Value {
+    pub(crate) fn faithful(method: &str, params: &Value) -> Value {
         let list = |version| {
             json!({
                 "session_id": params["session_id"],
@@ -635,7 +635,7 @@ mod tests {
         }
     }
 
-    fn all_tools() -> BTreeMap<String, ToolClass> {
+    pub(crate) fn all_tools() -> BTreeMap<String, ToolClass> {
         servers::tools(Permission::default())
     }
 
@@ -729,7 +729,7 @@ mod tests {
         }
     }
 
-    fn methods(asked: &Asked) -> Vec<String> {
+    pub(crate) fn methods(asked: &Asked) -> Vec<String> {
         asked
             .lock()
             .unwrap()
@@ -858,21 +858,21 @@ mod tests {
 
     /// A configured runtime folder, settings with a fake key, and an index with conversation A
     /// opened and B created but never opened, for the same identity and recipient.
-    struct World {
-        _root: tempfile::TempDir,
-        layout: Layout,
-        _owner: Owner,
-        settings: std::path::PathBuf,
-        keys: FakeKeys,
-        snapshot: Snapshot,
-        index: Index,
-        identity: Identity,
-        a: String,
-        b: String,
+    pub(crate) struct World {
+        pub(crate) _root: tempfile::TempDir,
+        pub(crate) layout: Layout,
+        pub(crate) _owner: Owner,
+        pub(crate) settings: std::path::PathBuf,
+        pub(crate) keys: FakeKeys,
+        pub(crate) snapshot: Snapshot,
+        pub(crate) index: Index,
+        pub(crate) identity: Identity,
+        pub(crate) a: String,
+        pub(crate) b: String,
     }
 
     impl World {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let layout = Layout::open(&root.path().join("apps").join("octos")).unwrap();
             let owner = Owner::acquire(&layout).unwrap().unwrap();
@@ -909,7 +909,7 @@ mod tests {
             }
         }
 
-        fn gate<'a>(
+        pub(crate) fn gate<'a>(
             &'a self,
             permitted: &'a BTreeMap<String, ToolClass>,
             registrations: &'a Registrations,
