@@ -14,11 +14,22 @@
 //!   says how many. The budget keeps room for redaction to lengthen the result, which the executor
 //!   then holds to the tool's limits.
 //!
-//! Content tools (logs, a file's lines) and the tools that read the desktop (context, terminals)
-//! are not read here yet: they are refused.
+//! Content results are lines, which the executor then holds to the tool's line and byte limits
+//! once the person allows them:
+//!
+//! - **Logs** are the journal of the current boot on a Linux server, newest kept, one unit's or
+//!   every unit's. Other systems are refused for now.
+//! - **A file's lines** come from a versioned read of the whole file (at most the read limit), so
+//!   the range and its version token describe one state of the file. The token is keyed with a
+//!   random key this process holds: Arcnix can recognise its own tokens, and nobody can learn or
+//!   guess the file's content from one. A file that is not UTF-8 text is refused.
+//!
+//! The tools that read the desktop (context, terminals) are not read here: they are refused.
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::args::{Args, RESULT_BUDGET, SERVICE_FIELD_MAX_BYTES};
 use super::canonical::canonical;
@@ -27,17 +38,19 @@ use crate::automation::operations::Service;
 use crate::config::model::FileEntry;
 use crate::connection::host::HostOs;
 use crate::connection::remote::{DirectoryListing, RemoteSession};
+use crate::files::text_files::Version;
 use crate::observability::disks::{Filesystem, Snapshot, Space};
 use crate::observability::host_capabilities::{
-    DiskInventoryReader, ProcessInventoryReader, ServiceReader,
+    DiskInventoryReader, ProcessInventoryReader, ServiceReader, SystemLogReader,
 };
 use crate::observability::processes::Process;
+use crate::observability::system_logs::{JournalPeriod, LogQuery, LogSnapshot, LogSource};
 
 /// A metadata result's size before redaction, at most: the rest of the result budget is room for
 /// redaction to lengthen it.
 pub const METADATA_BUDGET: usize = RESULT_BUDGET - 8 * 1024;
 
-/// One tool's read through `session`. Only the metadata tools read the server yet.
+/// One tool's read through `session`.
 pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> {
     let failed = |error: anyhow::Error| format!("{error:#}");
     match read.args {
@@ -51,8 +64,27 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
         }
         Args::Disks => Ok(disks(&session.read_disk_inventory().map_err(failed)?)),
         Args::List { path } => Ok(listing(session.browse_dir(path).map_err(failed)?)),
-        Args::Logs { .. } | Args::Read { .. } => {
-            Err("Reading content is not available yet.".into())
+        Args::Logs { unit, lines } => {
+            if session.host_os().map_err(failed)? != HostOs::Linux {
+                return Err("Logs need a Linux server with systemd.".into());
+            }
+            let query = LogQuery {
+                source: LogSource::Journal,
+                unit: unit.clone().unwrap_or_default(),
+                priority: None,
+                period: JournalPeriod::Boot,
+                limit: usize::try_from(*lines).map_err(|_| "Too many lines.".to_owned())?,
+            };
+            Ok(log_lines(
+                &session.read_system_logs(&query).map_err(failed)?,
+            ))
+        }
+        Args::Read { path, start, end } => {
+            let active = || !read.cancel.load(std::sync::atomic::Ordering::Acquire);
+            let (bytes, version) = session
+                .read_versioned_file(path, read.limit, &active)
+                .map_err(failed)?;
+            file_range(path, &bytes, &version, *start, *end)
         }
         Args::Context | Args::Terminal { .. } | Args::Draft { .. } => {
             Err("This tool does not read the server.".into())
@@ -83,6 +115,85 @@ fn fit_rows(base: Map<String, Value>, key: &str, rows: Vec<Value>) -> Value {
         result["omitted"] = omitted.into();
     }
     result
+}
+
+/// The log entries as lines, oldest first: time, unit and message.
+pub fn log_lines(snapshot: &LogSnapshot) -> Value {
+    let lines: Vec<Value> = snapshot
+        .entries
+        .iter()
+        .map(|entry| {
+            let source: Vec<&str> = [entry.timestamp.as_deref(), entry.unit.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            let line = if source.is_empty() {
+                entry.message.clone()
+            } else {
+                format!("{}: {}", source.join(" "), entry.message)
+            };
+            Value::from(line)
+        })
+        .collect();
+    json!({"lines": lines})
+}
+
+/// The key of this process's version tokens.
+fn token_key() -> Result<&'static [u8; 32], String> {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    if let Some(key) = KEY.get() {
+        return Ok(key);
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|error| format!("Cannot make a version key: {error}"))?;
+    Ok(KEY.get_or_init(|| key))
+}
+
+/// The token of `path` at `version`: keyed, so it names the state without revealing it.
+pub fn version_token(path: &str, version: &Version) -> Result<String, String> {
+    let encoded = serde_json::to_vec(version).map_err(|error| error.to_string())?;
+    let mut hash = Sha256::new();
+    hash.update(token_key()?);
+    hash.update((path.len() as u64).to_be_bytes());
+    hash.update(path.as_bytes());
+    hash.update(&encoded);
+    let digest = hash.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("v1.{hex}"))
+}
+
+/// Lines `start` to `end` of a text file, counted from 1, with the file's line count and version
+/// token. A range past the end returns the lines there are.
+pub fn file_range(
+    path: &str,
+    bytes: &[u8],
+    version: &Version,
+    start: u64,
+    end: u64,
+) -> Result<Value, String> {
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text = std::str::from_utf8(text).map_err(|_| "The file is not UTF-8 text.".to_owned())?;
+    if text.contains('\0') {
+        return Err("The file is not text.".into());
+    }
+    let all: Vec<&str> = text
+        .split_inclusive('\n')
+        .map(|line| line.trim_end_matches('\n').trim_end_matches('\r'))
+        .collect();
+    let first = usize::try_from(start.max(1) - 1).unwrap_or(usize::MAX);
+    let last = usize::try_from(end).unwrap_or(usize::MAX).min(all.len());
+    let lines: Vec<&str> = all.get(first..last).unwrap_or_default().to_vec();
+    let mut result = json!({
+        "path": path,
+        "start": start,
+        "total_lines": all.len(),
+        "lines": lines,
+        "version": version_token(path, version)?,
+    });
+    if !lines.is_empty() {
+        result["end"] = (first + lines.len()).into();
+    }
+    Ok(result)
 }
 
 fn cpu(process: &Process) -> f64 {
@@ -298,6 +409,102 @@ mod tests {
     use super::*;
     use crate::automation::copilot::args;
     use crate::observability::disks::{Disk, Partition};
+
+    fn version(byte: u8) -> Version {
+        Version {
+            hash: [byte; 32],
+            size: 3,
+            modified: Some(1),
+            mode: 0o644,
+            uid: Some(0),
+            gid: Some(0),
+        }
+    }
+
+    /// A file range is the lines asked for, counted from 1, past the end cut to what there is,
+    /// with a BOM and CRLF removed; the executor accepts it with its version token. Binary files
+    /// are refused.
+    #[test]
+    fn a_file_range_is_its_lines_and_version() {
+        let bytes = b"\xef\xbb\xbfone\r\ntwo\nthree\nfour";
+        let range = file_range("/etc/a.conf", bytes, &version(1), 2, 3).unwrap();
+        assert_eq!(range["lines"], json!(["two", "three"]));
+        assert_eq!(
+            (range["start"].clone(), range["end"].clone()),
+            (json!(2), json!(3))
+        );
+        assert_eq!(range["total_lines"], 4);
+        let first = file_range("/etc/a.conf", bytes, &version(1), 1, 1).unwrap();
+        assert_eq!(first["lines"], json!(["one"]), "without its BOM and CR");
+        let past = file_range("/etc/a.conf", bytes, &version(1), 3, 99).unwrap();
+        assert_eq!(past["lines"], json!(["three", "four"]));
+        assert_eq!(past["end"], 4);
+        let beyond = file_range("/etc/a.conf", bytes, &version(1), 9, 12).unwrap();
+        assert_eq!(beyond["lines"], json!([]));
+        assert!(beyond.get("end").is_none());
+        let read = Args::Read {
+            path: "/etc/a.conf".into(),
+            start: 2,
+            end: 3,
+        };
+        assert!(args::fit(&read, range).is_ok());
+        assert!(file_range("/a", b"\xff\xfe", &version(1), 1, 2).is_err());
+        assert!(file_range("/a", b"a\0b", &version(1), 1, 2).is_err());
+    }
+
+    /// A version token names one path at one version, never the same for another, and is not the
+    /// content's hash: nobody can check a guess of the content against it.
+    #[test]
+    fn a_version_token_names_its_state_without_revealing_it() {
+        let token = version_token("/etc/a.conf", &version(1)).unwrap();
+        assert_eq!(token, version_token("/etc/a.conf", &version(1)).unwrap());
+        assert_ne!(token, version_token("/etc/b.conf", &version(1)).unwrap());
+        assert_ne!(token, version_token("/etc/a.conf", &version(2)).unwrap());
+        assert!(token.len() <= args::VERSION_MAX_BYTES);
+        // Without the key, anyone could recompute it from a guess of the file.
+        let path = "/etc/a.conf";
+        let mut unkeyed = Sha256::new();
+        unkeyed.update((path.len() as u64).to_be_bytes());
+        unkeyed.update(path.as_bytes());
+        unkeyed.update(serde_json::to_vec(&version(1)).unwrap());
+        let unkeyed: String = unkeyed
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_ne!(token, format!("v1.{unkeyed}"));
+        assert!(!token.contains(&"01".repeat(32)), "not the content's hash");
+    }
+
+    /// Log entries become lines of time, unit and message, oldest first.
+    #[test]
+    fn log_entries_become_lines() {
+        use crate::observability::system_logs::LogEntry;
+        let entry = |timestamp: Option<&str>, unit: Option<&str>, message: &str| LogEntry {
+            timestamp: timestamp.map(Into::into),
+            unit: unit.map(Into::into),
+            priority: Some(3),
+            message: message.into(),
+        };
+        let snapshot = LogSnapshot {
+            source: LogSource::Journal,
+            entries: vec![
+                entry(Some("12:00:01"), Some("nginx.service"), "started"),
+                entry(None, None, "bare"),
+            ],
+            warnings: vec!["SECRET-WARNING".into()],
+        };
+        let lines = log_lines(&snapshot);
+        assert_eq!(
+            lines,
+            json!({"lines": ["12:00:01 nginx.service: started", "bare"]})
+        );
+        let logs = Args::Logs {
+            unit: None,
+            lines: 100,
+        };
+        assert!(args::fit(&logs, lines).is_ok());
+    }
 
     fn process(pid: u32, cpu: Option<f64>, resident: u64) -> Process {
         Process {

@@ -60,11 +60,11 @@ fn fetch(
     })
 }
 
-/// Every metadata tool reads the fixture through one session per link, and its result is what the
-/// executor accepts. Content and desktop tools are refused without reading.
+/// Every server tool reads the fixture through one session per link, and its result is what the
+/// executor accepts. The tools that read the desktop are refused without reading.
 #[test]
 #[ignore = "requires loopback SSH fixture"]
-fn metadata_tools_read_the_server_through_their_link() -> Result<()> {
+fn server_tools_read_the_server_through_their_link() -> Result<()> {
     let reads = ServerReads::default();
     let (opener, identity) = opener(1)?;
     reads.connected(opener);
@@ -76,6 +76,15 @@ fn metadata_tools_read_the_server_through_their_link() -> Result<()> {
         },
         Args::Disks,
         Args::List { path: "/".into() },
+        Args::Logs {
+            unit: None,
+            lines: 10,
+        },
+        Args::Read {
+            path: "/welcome.txt".into(),
+            start: 1,
+            end: 10,
+        },
     ];
     for tool in &tools {
         let result = fetch(&reads, 1, &identity, tool)
@@ -85,22 +94,38 @@ fn metadata_tools_read_the_server_through_their_link() -> Result<()> {
         let text = result.to_string();
         assert!(!text.contains(SECRET), "{}: {text}", tool.tool());
     }
-    assert_eq!(reads.open_links(), 1, "one session served every read");
     let status = fetch(&reads, 1, &identity, &tools[2]).unwrap();
     assert_eq!(status["unit"], "nginx.service");
     assert_eq!(status["main_pid"], 123);
 
+    let logs = fetch(&reads, 1, &identity, &tools[5]).unwrap();
+    assert_eq!(logs["lines"].as_array().map(Vec::len), Some(2));
+    let one = Args::Logs {
+        unit: Some("ssh.service".into()),
+        lines: 10,
+    };
+    let one = fetch(&reads, 1, &identity, &one).unwrap();
+    assert_eq!(one["lines"].as_array().map(Vec::len), Some(1));
+    assert!(one["lines"][0].as_str().unwrap().contains("ssh.service"));
+
+    let file = fetch(&reads, 1, &identity, &tools[6]).unwrap();
+    assert!(!file["lines"].as_array().unwrap().is_empty());
+    let again = fetch(&reads, 1, &identity, &tools[6]).unwrap();
+    assert_eq!(file["version"], again["version"], "one state, one token");
+    let missing = Args::Read {
+        path: "/no-such-file.txt".into(),
+        start: 1,
+        end: 2,
+    };
+    assert!(fetch(&reads, 1, &identity, &missing).is_err());
+    assert_eq!(reads.open_links(), 1, "one session served every read");
+
     for refused in [
-        Args::Logs {
-            unit: None,
+        Args::Context,
+        Args::Terminal {
+            tab: "t".into(),
             lines: 10,
         },
-        Args::Read {
-            path: "/a".into(),
-            start: 1,
-            end: 2,
-        },
-        Args::Context,
     ] {
         assert!(fetch(&reads, 1, &identity, &refused).is_err());
     }
