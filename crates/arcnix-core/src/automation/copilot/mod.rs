@@ -20,6 +20,8 @@
 //!   current, with one writer for keys.
 //! - [`servers`]: the server identity digest and each server's permission level and tools.
 //! - [`conversations`]: the conversation index, with each conversation's identity and recipient.
+//! - [`session`]: opening a conversation's session with its tools, and the checkpoint before every
+//!   send.
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
@@ -33,6 +35,7 @@ pub mod protocol;
 pub mod redaction;
 pub mod runtime;
 pub mod servers;
+pub mod session;
 pub mod settings;
 pub mod text_policy;
 pub mod tool_list;
