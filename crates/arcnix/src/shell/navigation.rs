@@ -34,7 +34,7 @@ impl SettingsSection {
             Self::Files => "Files",
             Self::Transfers => "Transfers",
             Self::Monitoring => "Monitoring",
-            Self::Assistant => "AI assistant",
+            Self::Assistant => assistant_ui::settings_title(),
             Self::Logging => "Logging",
             Self::Updates => "Updates",
             Self::About => "About",

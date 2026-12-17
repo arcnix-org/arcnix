@@ -8,3 +8,48 @@ pub(crate) mod scripts_ui;
 pub(crate) mod task_records_ui;
 pub(crate) mod task_refresh_ui;
 pub(crate) mod task_target_picker;
+
+/// Whether this build shows the copilot (the `copilot-preview` feature). Off in every release until
+/// the M1 acceptance criteria pass on macOS ARM64 (R-2). Only what a person can reach depends on
+/// it: the copilot's code is built and tested in every build.
+pub(crate) const COPILOT_PREVIEW: bool = cfg!(feature = "copilot-preview");
+
+#[cfg(test)]
+mod tests {
+    /// R-2: no build the workflows make, released or not, shows the copilot before the M1 criteria
+    /// pass, and nothing turns the preview on by default.
+    #[test]
+    fn no_workflow_or_default_enables_the_copilot_preview() {
+        for (name, workflow) in [
+            (
+                "ci.yml",
+                include_str!("../../../../.github/workflows/ci.yml"),
+            ),
+            (
+                "release.yml",
+                include_str!("../../../../.github/workflows/release.yml"),
+            ),
+            (
+                "workbench.yml",
+                include_str!("../../../../.github/workflows/workbench.yml"),
+            ),
+        ] {
+            assert!(
+                !workflow.contains("copilot-preview") && !workflow.contains("--all-features"),
+                "{name} must not build the copilot preview"
+            );
+        }
+        let manifest = include_str!("../../Cargo.toml");
+        let features = manifest
+            .split("[features]")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .unwrap_or_default();
+        assert!(
+            features
+                .lines()
+                .all(|line| !line.trim_start().starts_with("default")),
+            "the desktop crate has no default features"
+        );
+    }
+}

@@ -4486,3 +4486,15 @@ Nice 值	Nice
 仍然继续	Continue anyway
 只有在信任此服务器且指纹与预期一致时才继续。阿牛桌面会在关闭前允许此站点使用这张证书；证书不同时会再次询问。	Continue only if you trust this server and the fingerprint is the one you expect. Arcnix allows this certificate for this site until it closes; a different certificate asks again.
 调查会向你选择的 AI 服务商发送所显示的服务器结果，包括最近的日志。	Investigate sends the displayed server results, including recent logs, to your selected AI provider.
+Copilot	Copilot
+这个密钥属于同一个账号吗？	Does this key belong to the same account?
+同一账号	Same account
+其他账号或不确定	Another account, or not sure
+同一账号下 Copilot 对话会继续。其他账号会开始新的对话，之前的对话保留为只读历史。	Copilot conversations continue with the same account. Another account starts new ones, and earlier conversations stay as read-only history.
+保存后将开始新的 Copilot 对话。之前的对话保留为只读历史，并标注其服务商。	Saving this starts new copilot conversations. Earlier ones stay as read-only history, marked with their provider.
+Copilot 发送的内容	What the copilot sends
+Copilot 只联系这里选择的服务商，并且只在你发送消息或测试连接时联系。每台服务器的 Copilot 设置决定它可以查看哪些内容；日志、文件和终端输出只有在你允许后才会发送。	The copilot contacts only the provider chosen here, and only when you send a message or test the connection. Each server's copilot setting decides what it may look at; logs, files and terminal output are sent only after you allow them.
+测试连接会发送一个简短请求，服务商可能会对此计费。	Test connection sends one short request, which the provider may bill.
+Copilot 保存的内容	What the copilot keeps
+对话及其标题和摘要，以及你允许发送的结果，都保存在这台电脑上，直到你使用“删除全部 Copilot 数据”。暂不支持删除单个对话。	Conversations, their titles and summaries, and the results you allowed are stored on this computer until you use Delete all copilot data. Deleting a single conversation isn't available.
+提问、解释和调查照常工作，Copilot 的发送规则不适用于它们。	Ask, Explain and Investigate keep working as before. The copilot's rules for what is sent don't apply to them.

@@ -327,9 +327,7 @@ fn update_key(
         ensure!(!ai.is_off(), "Choose an AI provider in Settings");
         ai.revision += 1;
         ai.key_update_pending = true;
-        if account == Account::Other {
-            ai.account += 1;
-        }
+        ai.account = account_after(ai, account);
         ai.validate()
     })?;
     let provider = &pending.settings.ai.provider;
@@ -456,6 +454,23 @@ pub fn recipient(settings: &AiSettings, route: &Route) -> Result<String> {
     };
     let identity = json!([route.family, endpoint, model, settings.account]).to_string();
     Ok(format!("{:x}", Sha256::digest(identity)))
+}
+
+/// The account counter a key update leaves: the same for a rotation, the next for another
+/// account.
+pub fn account_after(settings: &AiSettings, account: Account) -> u64 {
+    match account {
+        Account::Same => settings.account,
+        Account::Other => settings.account + 1,
+    }
+}
+
+/// The recipient `settings` would have, saved as they are with a key (`keyed`) or without one;
+/// `None` when they make no route. Settings use it to say, before saving, that a change starts
+/// copilot conversations afresh.
+pub fn recipient_of(settings: &AiSettings, keyed: bool) -> Option<String> {
+    let route = route(settings, keyed).ok()?;
+    recipient(settings, &route).ok()
 }
 
 #[cfg(test)]
@@ -720,6 +735,45 @@ pub(crate) mod tests {
             (keyless.route().family.as_str(), keyless.key()),
             ("local", None)
         );
+    }
+
+    #[test]
+    fn the_predicted_recipient_is_the_one_each_save_commits() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://llm.example.net/v1");
+        let keys = FakeKeys::default();
+        let predict = |account: Option<Account>, keyed: bool| {
+            let mut ai = current(&path).unwrap();
+            if let Some(account) = account {
+                ai.account = account_after(&ai, account);
+            }
+            recipient_of(&ai, keyed).unwrap()
+        };
+        let committed = || read_committed(&path, &keys).unwrap().recipient().to_owned();
+
+        // The first key moves Custom from the keyless route to the keyed one.
+        let expected = predict(Some(Account::Other), true);
+        assert_ne!(expected, predict(None, false));
+        save_key_now(&path, &keys, "fake-key-one", Account::Other).unwrap();
+        assert_eq!(committed(), expected);
+
+        let expected = predict(Some(Account::Same), true);
+        save_key_now(&path, &keys, "fake-key-two", Account::Same).unwrap();
+        assert_eq!(committed(), expected, "a rotation keeps it");
+
+        let expected = predict(Some(Account::Other), true);
+        assert_ne!(expected, committed());
+        save_key_now(&path, &keys, "fake-key-three", Account::Other).unwrap();
+        assert_eq!(committed(), expected, "another account changes it");
+
+        // A model change on a direct provider keeps it; an endpoint path change does not.
+        let mut ai = current(&path).unwrap();
+        ai.model = "m2".into();
+        assert_eq!(recipient_of(&ai, true).unwrap(), committed());
+        ai.endpoint = "https://llm.example.net/v2".into();
+        assert_ne!(recipient_of(&ai, true).unwrap(), committed());
+        ai.model.clear();
+        assert_eq!(recipient_of(&ai, true), None, "no route, no recipient");
     }
 
     #[test]

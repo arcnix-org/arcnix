@@ -25,7 +25,7 @@ pub const FILE: &str = "conversations.json";
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Titles are one line of at most this many characters.
-pub const MAX_TITLE_CHARS: usize = 80;
+pub const MAX_TITLE_CHARS: usize = 60;
 
 /// A conversation as the index records it. Titles are the only conversation text kept here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
