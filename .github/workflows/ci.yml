@@ -67,7 +67,7 @@ jobs:
       - run: /usr/bin/python3 -m unittest discover -s tools -p test_files_explorer_drop.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - name: Check SFTP directory listings and editor reader lifetimes on loopback
+      - name: Check SFTP directory listings, editor reader lifetimes and copilot reads on loopback
         shell: bash
         timeout-minutes: 5
         run: |
@@ -89,6 +89,10 @@ jobs:
             # libtest also exits successfully when the exact filter matches no tests.
             grep -Fx "test $scenario ... ok" "$RUNNER_TEMP/sftp.log"
           done
+          # The copilot's server reader, through its own sessions to the same fixture.
+          ARCNIX_TEST_SSH_ADDR="$address" cargo test --locked -p arcnix-core --test copilot_reads_integration \
+            -- --ignored --test-threads=1 --color never --format pretty | tee "$RUNNER_TEMP/copilot-reads.log"
+          grep -F "test result: ok. 3 passed" "$RUNNER_TEMP/copilot-reads.log"
       - name: Test process actions through a fish login shell
         run: cargo test --locked -p arcnix-core process_actions --lib
         env:

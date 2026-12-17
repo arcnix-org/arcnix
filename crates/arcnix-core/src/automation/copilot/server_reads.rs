@@ -13,9 +13,9 @@
 //! - **Closing does not wait.** Closing a link shuts its connection down from the closing thread
 //!   ([`Interrupter`]); a read blocked on it fails at once on its own thread.
 //!
-//! Each tool's read through a session is [`Connect::read`]. Until the tools' readers and their
-//! safety checks are complete, [`SshOpener`] refuses every read, and the desktop does not use this
-//! host: real server reads stay off.
+//! Each tool's read through a session is [`Connect::read`], which [`super::server_tools`] does for
+//! [`SshOpener`]. Until the tools' readers and their safety checks are complete, the desktop
+//! neither makes openers nor uses this host: real server reads stay off.
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::Ordering;
@@ -102,8 +102,8 @@ impl Connect for SshOpener {
         Ok((session, Box::new(interrupt)))
     }
 
-    fn read(&self, _: &mut RemoteSession, _: &Fetch<'_>) -> Result<Value, String> {
-        Err("Reading servers is not available yet.".into())
+    fn read(&self, session: &mut RemoteSession, read: &Fetch<'_>) -> Result<Value, String> {
+        super::server_tools::read(session, read)
     }
 
     fn secrets(&self) -> Vec<String> {
