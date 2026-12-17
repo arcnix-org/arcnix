@@ -184,6 +184,7 @@ fn an_interrupted_session_fails_at_once() -> Result<()> {
 }
 
 /// The fixture's temporary root, from its ready file.
+#[cfg(unix)]
 fn fixture_root() -> Result<std::path::PathBuf> {
     let ready = std::env::var("ARCNIX_TEST_FIXTURE").context("Set ARCNIX_TEST_FIXTURE")?;
     let ready: Value = serde_json::from_slice(&std::fs::read(ready)?)?;
