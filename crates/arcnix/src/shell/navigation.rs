@@ -721,9 +721,20 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                                 move || port_forwarding_ui::page(ui.clone())
                             },
                         ),
-                        when(state.map(|s| !s.local_wsl_selected()), move || {
-                            server_desktop::desktop(ui.clone())
+                        when(state.map(|s| !s.local_wsl_selected()), {
+                            let ui = ui.clone();
+                            move || server_desktop::desktop(ui.clone())
                         }),
+                        when(
+                            state.map(|s| {
+                                COPILOT_PREVIEW
+                                    && s.navigation == Page::Servers
+                                    && !s.local_wsl_selected()
+                                    && s.selected.is_some()
+                                    && s.copilot_panel.open
+                            }),
+                            move || copilot_panel::panel_widget(ui.clone()),
+                        ),
                     )),
                 )),
                 transfer_progress,

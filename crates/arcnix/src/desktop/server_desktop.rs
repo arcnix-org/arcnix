@@ -995,7 +995,8 @@ impl Ui {
 
 pub(crate) fn tabs(ui: Ui) -> impl Widget {
     let state = ui.state;
-    row().class("workbench-tabs").fill(
+    let copilot = ui.clone();
+    row().class("workbench-tabs").fill((
         each(state.map(|s| s.workbench.tabs.clone()))
             .key(|tab| *tab as u8)
             .children(move |item| {
@@ -1049,7 +1050,10 @@ pub(crate) fn tabs(ui: Ui) -> impl Widget {
                         }),
                     ))
             }),
-    )
+        when(COPILOT_PREVIEW, move || {
+            copilot_panel::toggle(copilot.clone())
+        }),
+    ))
 }
 
 fn fullscreen_action(ui: Ui, exit: bool) -> impl Widget {

@@ -382,6 +382,7 @@ define_state! {
         desktop_uploads: HashSet<String> = Default::default(),
         workspace_page: WorkspacePage = WorkspacePage::Desktop,
         workbench: server_desktop::Workbench = Default::default(),
+        copilot_panel: copilot_panel::Panel = Default::default(),
         #[cfg(any(windows, target_os = "linux"))]
         web_browser: web_browser::Browser = Default::default(),
         server_apps: server_apps_ui::DesktopState = Default::default(),
@@ -412,6 +413,7 @@ define_state! {
     shared {
         config: AppConfig = config,
         pgadmin_component: pgadmin_ui::ComponentState = Default::default(),
+        copilot: copilot_panel::Shared = Default::default(),
         group: Option<String> = None,
         collapsed_groups: HashSet<String> = HashSet::new(),
         search: String = String::new(),

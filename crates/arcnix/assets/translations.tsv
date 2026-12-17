@@ -4515,3 +4515,44 @@ Copilot 可以查看进程、服务和磁盘，并建议由你运行的命令。
 Copilot 可以查看进程、服务、磁盘和文件夹列表，建议命令，并请求读取日志、文件和终端输出。每一项都会先展示给你，只有在你允许后才会发送。	The copilot can look up processes, services, disks and folder listings, suggest commands, and ask to read logs, files and terminal output. Each one is shown to you first and sent only if you allow it.
 Copilot 可以查看进程、服务和磁盘，建议命令，并请求列出文件夹或读取日志、文件和终端输出。每一项都会先展示给你，只有在你允许后才会发送。	The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output. Each one is shown to you first and sent only if you allow it.
 关闭后，Copilot 看到的是“这台服务器”而不是服务器名称，账号和路径也会以占位符代替。列出文件夹时会先询问，“仅元数据”则不能列出文件夹。	When this is off, the copilot sees "this server" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first, and Metadata only cannot list folders.
+新对话	New conversation
+关闭 Copilot	Close Copilot
+给 Copilot 发消息	Message the copilot
+询问关于这台服务器的问题	Ask about this server
+发送	Send
+补充	Steer
+输入 token	Tokens in
+输出	out
+思考：	Thinking:
+运行中	running
+完成	complete
+出错	error
+已跳过	skipped
+已中止	aborted
+出错	errored
+已中断	interrupted
+已达到速率限制	rate_limited
+要把这些内容发送给 AI 服务商吗？	Send this to the AI provider?
+处遮盖	redactions
+拒绝	Decline
+问题	Question
+你的回答	Your answer
+回答	Answer
+放回输入框编辑	Edit in composer
+Copilot 没有运行。	The copilot is not running.
+Copilot 暂不支持这个平台。	The copilot is not available on this platform yet.
+尚未安装 Copilot 运行时。	The copilot runtime is not installed.
+在设置中选择 AI 服务商后即可使用 Copilot。	Choose an AI provider in Settings to use the copilot.
+这台服务器的 Copilot 已关闭。可在服务器设置中开启。	The copilot is off for this server. Turn it on in the server's settings.
+先连接一次这台服务器并信任其主机密钥，才能使用 Copilot。	Connect to this server once and trust its host key to use the copilot.
+Copilot 已在另一个 Arcnix 窗口中打开。	The copilot is open in another Arcnix window.
+正在启动 Copilot…	Starting the copilot…
+这台服务器未连接。之前的消息仍可查看。	This server is not connected. Earlier messages stay readable.
+正在重新连接 Copilot 的工具…	Reconnecting the copilot's tools…
+这个文件名看起来可能包含机密信息。请先检查内容再决定是否允许。	This file's name suggests it holds secrets. Check the content before allowing.
+这个请求是针对另一台服务器或另一个账号发出的。请拒绝。	This request was made for another server or account. Decline it.
+发出这个请求后 AI 服务商已更改。请拒绝，如有需要再重新询问。	The AI provider changed after this was asked. Decline it, and ask again if needed.
+这个请求已过期。	This request expired.
+Copilot 请求重复一次结果已丢失的服务器查询。该请求已被拒绝；如仍需要，请重新提问。	The copilot asked to repeat a server lookup whose result was lost. It was declined; ask again if you still need it.
+Copilot 请求了一种 Arcnix 不使用的批准。该请求已被拒绝。	The copilot asked for an approval Arcnix does not use. It was declined.
+发送到	Goes to

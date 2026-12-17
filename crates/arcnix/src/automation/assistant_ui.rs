@@ -301,7 +301,7 @@ fn delete_key(provider: &str) -> anyhow::Result<()> {
 }
 
 /// The system keychain, for the copilot's settings module.
-struct Keychain;
+pub(crate) struct Keychain;
 
 impl KeyStore for Keychain {
     fn read(&self, provider: &str) -> anyhow::Result<Zeroizing<String>> {
