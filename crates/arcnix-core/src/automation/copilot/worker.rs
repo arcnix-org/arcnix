@@ -661,22 +661,7 @@ impl<H: ToolHost> Worker<H> {
     pub fn expire_due(&mut self, now: Instant) {
         let expired = self.executor.expire_due(now);
         self.voided(expired);
-        let due: Vec<(String, String)> = self
-            .reruns
-            .values()
-            .filter(|card| card.until <= now)
-            .map(|card| (card.approval_id.clone(), card.rerun.session_id.clone()))
-            .collect();
-        for (approval_id, session_id) in due {
-            let allowed = self
-                .reruns
-                .get(&approval_id)
-                .is_some_and(|card| card.allowed);
-            self.end_rerun(&approval_id);
-            if !allowed {
-                self.note(&session_id, EXPIRED_RERUN);
-            }
-        }
+        self.expire_reruns(now);
         let over: Vec<(String, String)> = self
             .running
             .iter()
@@ -693,6 +678,27 @@ impl<H: ToolHost> Worker<H> {
             let params = json!({"session_id": session_id, "turn_id": turn_id});
             let _ = self.connection.begin("turn/interrupt", params);
             self.limit_reached(&session_id, &turn_id, TIME_LIMIT_NOTICE);
+        }
+    }
+
+    /// Ends the re-run intents whose time ran out at `now`: an open card is declined and noted, an
+    /// allowed repeat is forgotten. Run before any decision or call that a deadline governs, not
+    /// only on the periodic sweep, so a late answer or call never finds an intent still open.
+    fn expire_reruns(&mut self, now: Instant) {
+        let due: Vec<(String, String, bool)> = self
+            .reruns
+            .values()
+            .filter(|card| card.until <= now)
+            .map(|card| {
+                let session_id = card.rerun.session_id.clone();
+                (card.approval_id.clone(), session_id, card.allowed)
+            })
+            .collect();
+        for (approval_id, session_id, allowed) in due {
+            self.end_rerun(&approval_id);
+            if !allowed {
+                self.note(&session_id, EXPIRED_RERUN);
+            }
         }
     }
 
@@ -749,6 +755,11 @@ impl<H: ToolHost> Worker<H> {
     /// Applies what the runtime sent. Messages from another connection are ignored. Returns the
     /// session it concerned, if any.
     pub fn on_event(&mut self, index: &mut Index, event: Event) -> Option<String> {
+        self.on_event_at(index, event, Instant::now())
+    }
+
+    /// [`Worker::on_event`], with the deadlines it checks taken at `now`.
+    pub fn on_event_at(&mut self, index: &mut Index, event: Event, now: Instant) -> Option<String> {
         let inbound = match event {
             Event::Closed { generation, reason } => {
                 if generation == self.generation() {
@@ -780,7 +791,7 @@ impl<H: ToolHost> Worker<H> {
                         .on_steer_dropped(self.generation(), view, &dropped);
                 }
             }
-            "peer/tool/call" => match self.on_call(&params) {
+            "peer/tool/call" => match self.on_call(&params, now) {
                 Handled::Asking(card) => {
                     self.cards.insert(card.call_id.clone(), *card);
                 }
@@ -824,7 +835,7 @@ impl<H: ToolHost> Worker<H> {
                         .insert(question.question_id.clone(), question);
                 }
             }
-            "approval/requested" => self.on_approval(&session_id, &params, Instant::now()),
+            "approval/requested" => self.on_approval(&session_id, &params, now),
             _ => return None,
         }
         Some(session_id)
@@ -854,8 +865,10 @@ impl<H: ToolHost> Worker<H> {
         }
     }
 
-    /// A call, and the allowed repeat it used, if any: that intent is done.
-    fn on_call(&mut self, params: &Value) -> Handled {
+    /// A call, and the allowed repeat it used, if any: that intent is done. An allowed repeat
+    /// whose dispatch time ran out is forgotten first, so a late call cannot use it.
+    fn on_call(&mut self, params: &Value, now: Instant) -> Handled {
+        self.expire_reruns(now);
         let handled = self.executor.on_call(self.generation(), params);
         let executor = &self.executor;
         self.reruns
@@ -942,8 +955,10 @@ impl<H: ToolHost> Worker<H> {
     }
 
     /// The person's answer to a re-run card. Allowing lets one matching call through, which still
-    /// asks before anything it reads is sent. Returns whether the card was open.
+    /// asks before anything it reads is sent. Returns whether the card was open. A card whose time
+    /// ran out at `now` is declined as expired, whatever the answer, even if no sweep ran since.
     pub fn rerun(&mut self, approval_id: &str, allow: bool, now: Instant) -> bool {
+        self.expire_reruns(now);
         let Some(card) = self.reruns.get(approval_id).filter(|card| !card.allowed) else {
             return false;
         };
@@ -1824,6 +1839,131 @@ mod tests {
             ),
         );
         assert_eq!(errors(&asked, 1), [json!("not_approved")]);
+    }
+
+    /// Review 6: the deadlines hold at the moment of the decision and of the call, with no sweep
+    /// in between. An answer at or after the card's time declines it as expired, whatever was
+    /// chosen, and lets nothing through; an answer just in time is taken. An allowed repeat whose
+    /// call comes at or after its dispatch time is forgotten before the call can use it; a call
+    /// just in time is let through to its own consent card.
+    #[test]
+    fn repeat_deadlines_hold_without_a_sweep() {
+        let args = json!({"path": "/etc/nginx/nginx.conf"});
+        let ms = Duration::from_millis(1);
+        let mut world = World::new();
+        let (mut worker, asked, repeat) = repeating(&mut world);
+        let g = worker.generation();
+        let t0 = Instant::now();
+        let at = |worker: &mut Worker<Host>, world: &mut World, method: &str, params, now| {
+            worker.on_event_at(&mut world.index, inbound(g, method, params), now);
+        };
+        let decisions = |asked: &Asked, count: usize| -> Vec<(Value, Value)> {
+            arrived(asked, "approval/respond", count)
+                .into_iter()
+                .map(|params| (params["approval_id"].clone(), params["decision"].clone()))
+                .collect()
+        };
+
+        // Decision time: one millisecond late, at the deadline, and one millisecond early.
+        for (id, tc) in [
+            ("ap-late", "tc-1"),
+            ("ap-edge", "tc-2"),
+            ("ap-deny", "tc-3"),
+        ] {
+            at(
+                &mut worker,
+                &mut world,
+                "approval/requested",
+                repeat.approval(id, tc, &args),
+                t0,
+            );
+        }
+        assert_eq!(worker.reruns().count(), 3);
+        assert!(
+            !worker.rerun("ap-late", true, t0 + RERUN_TTL + ms),
+            "late allow refused"
+        );
+        // The first late decision expires every due card, each declined once.
+        assert_eq!(worker.reruns().count(), 0);
+        assert!(!worker.rerun("ap-edge", true, t0 + RERUN_TTL));
+        assert!(!worker.rerun("ap-deny", false, t0 + RERUN_TTL + ms));
+        let deny = json!("deny");
+        let mut denied = decisions(&asked, 3);
+        denied.sort_by_key(|(id, _)| id.to_string());
+        assert_eq!(
+            denied,
+            ["ap-deny", "ap-edge", "ap-late"].map(|id| (json!(id), deny.clone()))
+        );
+        let notes = worker.transcript(&repeat.session).unwrap().items();
+        assert_eq!(notes.last(), Some(&Item::Notice(EXPIRED_RERUN.into())));
+        // Nothing was let through by the late allow.
+        let late_call = repeat.call("c-late", "tc-1", &args, false);
+        at(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            late_call,
+            t0 + RERUN_TTL + ms,
+        );
+        assert_eq!(errors(&asked, 1), [json!("not_approved")]);
+        assert_eq!(worker.cards().count(), 0);
+
+        // On-time control: allowed one millisecond before the deadline.
+        let t1 = t0 + RERUN_TTL;
+        at(
+            &mut worker,
+            &mut world,
+            "approval/requested",
+            repeat.approval("ap-on", "tc-4", &args),
+            t1,
+        );
+        let allowed_at = t1 + RERUN_TTL - ms;
+        assert!(worker.rerun("ap-on", true, allowed_at));
+        assert_eq!(decisions(&asked, 4)[3], (json!("ap-on"), json!("approve")));
+
+        // Dispatch time: the call comes exactly at its deadline, with no sweep since the answer.
+        let call = repeat.call("c-edge", "tc-4", &args, false);
+        at(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            call,
+            allowed_at + RERUN_DISPATCH,
+        );
+        assert_eq!(errors(&asked, 2)[1], json!("not_approved"));
+        assert_eq!(worker.cards().count(), 0, "no consent card for a late call");
+        // The permission was not left behind for a later call either.
+        let call = repeat.call("c-again", "tc-4", &args, false);
+        at(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            call,
+            allowed_at + RERUN_DISPATCH,
+        );
+        assert_eq!(errors(&asked, 3)[2], json!("not_approved"));
+
+        // On-time control: the call comes one millisecond before its deadline.
+        let t2 = allowed_at + RERUN_DISPATCH;
+        at(
+            &mut worker,
+            &mut world,
+            "approval/requested",
+            repeat.approval("ap-in", "tc-5", &args),
+            t2,
+        );
+        assert!(worker.rerun("ap-in", true, t2));
+        let call = repeat.call("c-in", "tc-5", &args, false);
+        at(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            call,
+            t2 + RERUN_DISPATCH - ms,
+        );
+        let card = worker.cards().next().expect("its own consent card");
+        assert_eq!(card.call_id, "c-in");
+        assert_eq!(errors(&asked, 3).len(), 3, "nothing sent before consent");
     }
 
     /// A re-run card ends with what it was asked under: its time, its turn, the session's
