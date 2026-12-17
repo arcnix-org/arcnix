@@ -244,18 +244,19 @@ pub fn switch_provider(ai: &mut AiSettings, provider: &str) {
 }
 
 /// The AI settings a configuration restore writes: the backup's provider, model and endpoint, with
-/// the counters of the settings it replaces. The keychain is not restored, so key generation,
-/// pending flag and account stay as they are, and the revision only moves forward: a restore
-/// never makes a runtime started from older settings look current again.
+/// the local key generation and account. An interrupted update on either side requires a new
+/// key decision: a backup can contain a new endpoint whose key was never written.
 pub fn restored(backup: &AiSettings, current: &AiSettings) -> AiSettings {
     let route = |ai: &AiSettings| (ai.provider.clone(), ai.model.clone(), ai.endpoint.clone());
+    let pending = current.key_update_pending || backup.key_update_pending;
+    let changed = route(backup) != route(current) || pending != current.key_update_pending;
     AiSettings {
         provider: backup.provider.clone(),
         model: backup.model.clone(),
         endpoint: backup.endpoint.clone(),
-        revision: current.revision + u64::from(route(backup) != route(current)),
+        revision: current.revision + u64::from(changed),
         key_generation: current.key_generation,
-        key_update_pending: current.key_update_pending,
+        key_update_pending: pending,
         account: current.account,
     }
 }
@@ -990,6 +991,13 @@ pub(crate) mod tests {
             ..current.clone()
         };
         assert_eq!(restored(&same_route, &current), current);
+        let ready = AiSettings {
+            key_update_pending: false,
+            ..current.clone()
+        };
+        let blocked = restored(&same_route, &ready);
+        assert!(blocked.key_update_pending);
+        assert_eq!(blocked.revision, ready.revision + 1);
     }
 
     /// Holds a key write: it says it has started, then waits to be released.
@@ -1146,6 +1154,64 @@ pub(crate) mod tests {
         assert_eq!(
             pair(&read_committed(&path, &keys).unwrap()),
             ("https://c.example.net/v1".into(), Some("fake-key-b".into()))
+        );
+    }
+
+    #[test]
+    fn restoring_an_interrupted_save_cannot_pair_the_new_endpoint_with_the_local_key() {
+        use crate::maintenance::configuration_backups as backups;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://a.example.net/v1");
+        let mut keys = FakeKeys::default();
+        save_key_now(&path, &keys, "fake-key-a", Account::Other).unwrap();
+        keys.fail_writes = true;
+        save_settings_and_key(
+            &path,
+            &keys,
+            &fresh(&path),
+            |ai| ai.endpoint = "https://b.example.net/v1".into(),
+            "fake-key-b",
+            Account::Other,
+        )
+        .unwrap_err();
+        let store = ConfigStore::at(path.clone());
+        let export =
+            backups::prepare_export(&store.load().unwrap(), folder.path(), "pending.json").unwrap();
+        export.write().unwrap();
+
+        keys.fail_writes = false;
+        save_settings_and_key(
+            &path,
+            &keys,
+            &fresh(&path),
+            |ai| ai.endpoint = "https://a.example.net/v1".into(),
+            "fake-key-a",
+            Account::Other,
+        )
+        .unwrap();
+        let local = store.load().unwrap();
+        assert!(!local.settings.ai.key_update_pending);
+        let backup = backups::read(&export.destination).unwrap();
+        backups::prepare_restore(&backup, &local, &path)
+            .unwrap()
+            .apply(&local, &store)
+            .unwrap();
+        assert!(
+            read_for_request(&path, &keys, &fresh(&path))
+                .unwrap_err()
+                .is::<KeyUpdatePending>()
+        );
+        assert!(
+            read_committed(&path, &keys)
+                .unwrap_err()
+                .is::<KeyUpdatePending>()
+        );
+
+        save_key_now(&path, &keys, "fake-key-b", Account::Other).unwrap();
+        assert_eq!(
+            pair(&read_committed(&path, &keys).unwrap()),
+            ("https://b.example.net/v1".into(), Some("fake-key-b".into()))
         );
     }
 
