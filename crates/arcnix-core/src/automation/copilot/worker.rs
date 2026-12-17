@@ -293,6 +293,16 @@ pub enum OpenFailed {
     Retired,
 }
 
+/// A conversation as a restart hands it to the next worker.
+#[derive(Clone, Debug)]
+pub struct Carried {
+    pub session: String,
+    pub bound: Bound,
+    pub transcript: Transcript,
+    /// The text of the turn the restart interrupted, offered back to the person.
+    pub interrupted: Option<String>,
+}
+
 /// What a send did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sent {
@@ -404,6 +414,49 @@ impl<H: ToolHost> Worker<H> {
             tools: tools.clone(),
         };
         self.voided(self.executor.session_changed(session_id, Some(state)));
+    }
+
+    /// The session may not use its tools any more (its server identity or account changed, or the
+    /// server became unavailable): its registration is gone and its open cards are answered
+    /// without sending anything. Its transcript stays readable.
+    pub fn revoke(&mut self, session_id: &str) {
+        self.registrations.invalidate(session_id);
+        self.voided(self.executor.session_changed(session_id, None));
+    }
+
+    /// What a restart carries over for a session: its server, its transcript, and the text of a
+    /// turn the restart interrupts.
+    pub fn carry(&self) -> Vec<Carried> {
+        self.bound
+            .iter()
+            .map(|(session, bound)| {
+                let transcript = self.transcripts.get(session).cloned().unwrap_or_default();
+                let interrupted = self.running.get(session).and_then(|turn| {
+                    transcript.items().iter().find_map(|item| match item {
+                        Item::User { turn_id, text, .. } if turn_id == turn => Some(text.clone()),
+                        _ => None,
+                    })
+                });
+                Carried {
+                    session: session.clone(),
+                    bound: bound.clone(),
+                    transcript,
+                    interrupted,
+                }
+            })
+            .collect()
+    }
+
+    /// Shows a carried conversation again, before or without opening its session.
+    pub fn adopt(&mut self, carried: Carried) {
+        let mut transcript = carried.transcript;
+        if carried.interrupted.is_some() {
+            transcript.notice(
+                "The copilot restarted with the new settings, and the reply was interrupted.",
+            );
+        }
+        self.transcripts.insert(carried.session.clone(), transcript);
+        self.bound.insert(carried.session, carried.bound);
     }
 
     /// What a send captures when the person presses Send.
@@ -717,6 +770,11 @@ impl<H: ToolHost> Worker<H> {
             .iter()
             .map(|(session, bound)| (session.clone(), bound.server.clone()))
             .collect()
+    }
+
+    /// The server a session was opened or shown for.
+    pub fn server_of(&self, session_id: &str) -> Option<String> {
+        self.bound.get(session_id).map(|bound| bound.server.clone())
     }
 
     /// The sessions opened for a server.

@@ -17,7 +17,7 @@ use super::executor::{self, Card, Decision, ToolClass, ToolHost};
 use super::runtime::{Layout, Snapshot};
 use super::servers::{self, Identity, Level};
 use super::session::{Blocked, SendError};
-use super::worker::{Bound, Checks, Item, Question, Sent, Worker};
+use super::worker::{Bound, Carried, Checks, Item, Question, Sent, Worker};
 use crate::config::model::ServerProfile;
 use crate::config::store::ConfigStore;
 
@@ -125,6 +125,25 @@ pub struct Host<H: ToolHost> {
     /// The provider's name, kept with each new conversation.
     provider: String,
     ssh: HashMap<String, Option<u64>>,
+    /// What each registered session was opened for. Any difference from the saved configuration
+    /// revokes or renews the registration (slice 5 review 4).
+    bindings: HashMap<String, Binding>,
+    /// Text a restart interrupted, offered back by session.
+    returned: HashMap<String, Vec<String>>,
+}
+
+/// A session's registration binding: the server identity, account and tools it was opened with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Binding {
+    identity: Identity,
+    account: String,
+    tools: BTreeMap<String, ToolClass>,
+}
+
+/// What a restart hands to the next host.
+pub struct Handover {
+    carried: Vec<Carried>,
+    returned: HashMap<String, Vec<String>>,
 }
 
 fn now() -> i64 {
@@ -150,6 +169,70 @@ impl<H: ToolHost> Host<H> {
             settings,
             provider,
             ssh: HashMap::new(),
+            bindings: HashMap::new(),
+            returned: HashMap::new(),
+        }
+    }
+
+    /// Retires this host's connection: its registrations, cards and questions end, and nothing more
+    /// is written on it. Its conversations are handed to the next host.
+    pub fn retire(mut self) -> Handover {
+        let carried = self.worker.carry();
+        self.worker.retire();
+        Handover {
+            carried,
+            returned: self.returned,
+        }
+    }
+
+    /// Shows the conversations of the host before a restart, and opens again those that may
+    /// continue: the server's identity and the recipient are still theirs.
+    pub fn adopt(&mut self, handover: Handover) {
+        self.returned = handover.returned;
+        let sessions: Vec<String> = handover
+            .carried
+            .iter()
+            .map(|carried| carried.session.clone())
+            .collect();
+        for carried in handover.carried {
+            if let Some(text) = &carried.interrupted {
+                self.returned
+                    .entry(carried.session.clone())
+                    .or_default()
+                    .push(text.clone());
+            }
+            self.worker.adopt(carried);
+        }
+        for session in sessions {
+            self.refresh_session(&session);
+        }
+    }
+
+    /// Checks a session's binding against the saved configuration and the recipient. A session
+    /// that may not continue is revoked: no registration, its cards answered without sending. One
+    /// whose identity, account or tools changed is registered again with what holds now.
+    fn refresh_session(&mut self, session: &str) {
+        let Some(server) = self.worker.server_of(session) else {
+            return;
+        };
+        let target = match self.target(&server) {
+            Ok(target)
+                if self
+                    .index
+                    .check(session, &target.identity, self.snapshot.recipient())
+                    .is_ok() =>
+            {
+                target
+            }
+            _ => {
+                self.bindings.remove(session);
+                self.worker.revoke(session);
+                return;
+            }
+        };
+        if self.ensure_open(session, &target).is_err() {
+            self.bindings.remove(session);
+            self.worker.revoke(session);
         }
     }
 
@@ -196,13 +279,20 @@ impl<H: ToolHost> Host<H> {
         self.index
             .check(session, &target.identity, self.snapshot.recipient())
             .map_err(|refused| Refusal::Send(SendError::Blocked(Blocked::Conversation(refused))))?;
-        if self
-            .worker
-            .ticket(session)
-            .is_some_and(|ticket| ticket.tools == target.tools)
+        let binding = Binding {
+            identity: target.identity.clone(),
+            account: target.profile.username.clone(),
+            tools: target.tools.clone(),
+        };
+        if self.bindings.get(session) == Some(&binding)
+            && self
+                .worker
+                .ticket(session)
+                .is_some_and(|ticket| ticket.tools == target.tools)
         {
             return Ok(());
         }
+        self.bindings.remove(session);
         let bound = Bound {
             conversation: session.to_owned(),
             server: target.profile.id.clone(),
@@ -217,7 +307,9 @@ impl<H: ToolHost> Host<H> {
                 identity,
                 target.tools.clone(),
             )
-            .map_err(|error| Refusal::Open(format!("{error:?}")))
+            .map_err(|error| Refusal::Open(format!("{error:?}")))?;
+        self.bindings.insert(session.to_owned(), binding);
+        Ok(())
     }
 
     pub fn handle(&mut self, command: Command) -> Result<Done, Refusal> {
@@ -272,6 +364,15 @@ impl<H: ToolHost> Host<H> {
             }
             Command::Decide { call_id, allow } => {
                 let decision = if allow {
+                    // Allow sends: the card's session must still hold, as saved now.
+                    let session = self
+                        .worker
+                        .cards()
+                        .find(|card| card.call_id == call_id)
+                        .map(|card| card.session_id.clone());
+                    if let Some(session) = session {
+                        self.refresh_session(&session);
+                    }
                     Decision::Allow
                 } else {
                     Decision::Decline
@@ -312,30 +413,8 @@ impl<H: ToolHost> Host<H> {
                 Ok(Done::Nothing)
             }
             Command::Refresh { server } => {
-                let now = self.target(&server).ok();
                 for session in self.worker.sessions_of(&server) {
-                    let holds = now.as_ref().is_some_and(|target| {
-                        self.worker
-                            .ticket(&session)
-                            .is_some_and(|ticket| ticket.tools == target.tools)
-                    });
-                    if !holds {
-                        let (identity, tools) = match &now {
-                            Some(target) => (
-                                self.executor_identity(&target.profile),
-                                target.tools.clone(),
-                            ),
-                            None => (
-                                executor::Identity {
-                                    server: server.clone(),
-                                    account: String::new(),
-                                    ssh_generation: None,
-                                },
-                                BTreeMap::new(),
-                            ),
-                        };
-                        self.worker.unregister(&session, &identity, &tools);
-                    }
+                    self.refresh_session(&session);
                 }
                 Ok(Done::Nothing)
             }
@@ -359,7 +438,17 @@ impl<H: ToolHost> Host<H> {
             .collect()
     }
 
+    /// Applies what the runtime sent. A tool call is answered only after its session's binding
+    /// was checked against the saved configuration.
     pub fn on_event(&mut self, event: Event) -> Option<String> {
+        if let Event::Inbound(inbound) = &event
+            && inbound.method == "peer/tool/call"
+            && inbound.generation == self.worker.generation()
+            && let Some(session) = inbound.params.get("session_id").and_then(Value::as_str)
+        {
+            let session = session.to_owned();
+            self.refresh_session(&session);
+        }
         self.worker.on_event(&mut self.index, event)
     }
 
@@ -396,6 +485,7 @@ impl<H: ToolHost> Host<H> {
                 .worker
                 .drafts(session)
                 .map(|draft| draft.text.clone())
+                .chain(self.returned.get(session).into_iter().flatten().cloned())
                 .collect(),
             running: self.worker.running(session).is_some(),
             registered: self.worker.ticket(session).is_some(),
@@ -432,6 +522,10 @@ mod tests {
 
     /// Saves the server with `level` for its identity at host key `key`.
     fn save_server(settings: &std::path::Path, key: u8, level: Level) {
+        save_server_as(settings, key, level, "deploy");
+    }
+
+    fn save_server_as(settings: &std::path::Path, key: u8, level: Level, username: &str) {
         let store = ConfigStore::at(settings.to_path_buf());
         let mut config = store.load().unwrap();
         let mut profile = ServerProfile {
@@ -439,7 +533,7 @@ mod tests {
             name: "Web".into(),
             host: "web-01.example.net".into(),
             port: 22,
-            username: "deploy".into(),
+            username: username.into(),
             ..ServerProfile::default()
         };
         config.trusted_hosts.clear();
@@ -463,10 +557,14 @@ mod tests {
     type Asked = super::super::session::tests::Asked;
 
     fn host(level: Level) -> (Host<NoTools>, Asked, tempfile::TempDir) {
+        host_with(level, NoTools)
+    }
+
+    fn host_with<H: ToolHost>(level: Level, tools: H) -> (Host<H>, Asked, tempfile::TempDir) {
         let world = World::new();
         save_server(&world.settings, 42, level);
         let (connection, asked) = runtime(Box::new(faithful));
-        let worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(NoTools));
+        let worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(tools));
         let World {
             _root,
             layout,
@@ -539,18 +637,16 @@ mod tests {
         save_server(&host.settings.clone(), 42, Level::MetadataOnly);
         host.handle(send("server-1", Some(&session))).unwrap();
         assert_eq!(registered_tools(&asked), [10, 7]);
-        // Raised, then refreshed: unregistered at once, registered again with the next message.
+        // Raised, then refreshed: registered again at once with the new tools (review 4).
         save_server(&host.settings.clone(), 42, Level::AskBeforeContent);
         host.handle(Command::Refresh {
             server: "server-1".into(),
         })
         .unwrap();
-        assert!(
-            !host.view("server-1", &session).registered,
-            "unregistered at once"
-        );
-        host.handle(send("server-1", Some(&session))).unwrap();
+        assert!(host.view("server-1", &session).registered);
         assert_eq!(registered_tools(&asked), [10, 7, 10]);
+        host.handle(send("server-1", Some(&session))).unwrap();
+        assert_eq!(registered_tools(&asked), [10, 7, 10], "nothing to renew");
 
         save_server(&host.settings.clone(), 42, Level::Off);
         let before = asked.lock().unwrap().len();
@@ -582,5 +678,135 @@ mod tests {
             host.handle(send("server-1", None)),
             Ok(Done::Shown(other)) if other != session
         ));
+    }
+
+    /// A server read that succeeds, so content calls open cards.
+    struct Reads;
+    impl ToolHost for Reads {
+        fn fetch(&self, _: &str, _: &Value, _: &executor::Identity) -> Result<Value, String> {
+            Ok(serde_json::json!({"lines": ["listen 80;"]}))
+        }
+        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn read_call(host: &Host<Reads>, session: &str, n: u32) -> Event {
+        let args = serde_json::json!({"path": "/etc/nginx/nginx.conf"});
+        Event::Inbound(super::super::connection::Inbound {
+            generation: host.worker().generation(),
+            seq: 0,
+            method: "peer/tool/call".into(),
+            params: serde_json::json!({
+                "call_id": format!("call-{n}"), "session_id": session, "turn_id": "T",
+                "tool_call_id": format!("tc-{n}"), "name": "arcnix.files.read",
+                "args_digest": super::super::canonical::args_digest(&args), "args": args,
+                "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
+            }),
+            id: None,
+        })
+    }
+
+    fn results(asked: &Asked) -> Vec<Value> {
+        for _ in 0..200 {
+            if asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "peer/tool/result")
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "peer/tool/result")
+            .map(|(_, params)| params.clone())
+            .collect()
+    }
+
+    /// A conversation with a pending consent card, on a connected server.
+    fn with_a_card() -> (Host<Reads>, Asked, tempfile::TempDir, String) {
+        let (mut host, asked, root) = host_with(Level::AskBeforeContent, Reads);
+        host.handle(Command::Connected {
+            server: "server-1".into(),
+            generation: Some(1),
+        })
+        .unwrap();
+        let Ok(Done::Shown(session)) = host.handle(send("server-1", None)) else {
+            panic!("a new conversation")
+        };
+        let call = read_call(&host, &session, 1);
+        host.on_event(call);
+        assert_eq!(host.view("server-1", &session).cards.len(), 1);
+        (host, asked, root, session)
+    }
+
+    /// Slice 5 review 4: a host key or account change with the same permissions revokes the
+    /// session's registration and answers its open cards without sending their content. The
+    /// conversation stays readable.
+    #[test]
+    fn an_identity_change_revokes_registration_and_cards() {
+        for (name, key, username) in [("host key", 7, "deploy"), ("account", 42, "root")] {
+            let (mut host, asked, _root, session) = with_a_card();
+            save_server_as(
+                &host.settings.clone(),
+                key,
+                Level::AskBeforeContent,
+                username,
+            );
+            host.handle(Command::Refresh {
+                server: "server-1".into(),
+            })
+            .unwrap();
+            let view = host.view("server-1", &session);
+            assert!(view.cards.is_empty(), "{name}");
+            assert!(!view.registered, "{name}");
+            assert!(view.read_only.is_some(), "{name}");
+            let answered = results(&asked);
+            assert_eq!(answered.len(), 1, "{name}");
+            assert!(!answered[0].to_string().contains("listen 80"), "{name}");
+        }
+    }
+
+    /// Without a Refresh, a tool call and an Allow each check the binding as saved first.
+    #[test]
+    fn calls_and_allow_check_the_saved_binding_first() {
+        // Allow on a card whose server changed host key: nothing of it is sent.
+        let (mut host, asked, _root, session) = with_a_card();
+        save_server(&host.settings.clone(), 7, Level::AskBeforeContent);
+        host.handle(Command::Decide {
+            call_id: "call-1".into(),
+            allow: true,
+        })
+        .unwrap();
+        let answered = results(&asked);
+        assert_eq!(answered.len(), 1);
+        assert!(!answered[0].to_string().contains("listen 80"));
+        assert!(host.view("server-1", &session).cards.is_empty());
+
+        // A new call after an account change opens no card, and the earlier card is answered.
+        let (mut host, asked, _root, session) = with_a_card();
+        save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
+        let call = read_call(&host, &session, 2);
+        host.on_event(call);
+        assert!(host.view("server-1", &session).cards.is_empty());
+        assert!(
+            results(&asked)
+                .iter()
+                .all(|result| !result.to_string().contains("listen 80"))
+        );
+
+        // The control: Allow with the binding unchanged sends the snapshot.
+        let (mut host, asked, _root, _) = with_a_card();
+        host.handle(Command::Decide {
+            call_id: "call-1".into(),
+            allow: true,
+        })
+        .unwrap();
+        assert!(results(&asked)[0].to_string().contains("listen 80"));
     }
 }
