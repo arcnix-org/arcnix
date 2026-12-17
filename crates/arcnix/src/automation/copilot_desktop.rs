@@ -390,7 +390,8 @@ mod tests {
     #[test]
     fn a_server_no_longer_held_as_bound_answers_nothing() {
         let (state, identity) = connected(true);
-        let mut changes: Vec<(&str, Box<dyn Fn(&mut State, &mut Identity)>)> = vec![
+        type Change = Box<dyn Fn(&mut State, &mut Identity)>;
+        let mut changes: Vec<(&str, Change)> = vec![
             ("disconnected", Box::new(|s, _| s.connected = false)),
             ("reconnected", Box::new(|s, _| s.epoch = 5)),
             (

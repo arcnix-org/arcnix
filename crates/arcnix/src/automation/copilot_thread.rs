@@ -845,10 +845,13 @@ mod tests {
     /// thread, through the thread's own loop, with a scripted runtime, fake keys and no server.
     ///
     /// 1. Another conversation's card is allowed and its result sent.
-    /// 2. A re-run card expires: it is declined, and the held read past its own deadline is
-    ///    answered `timeout`.
-    /// 3. Stop interrupts the other conversation's turn while a read that ignores its stop holds.
-    /// 4. The 20-minute turn limit interrupts the held read's turn.
+    /// 2. Stop interrupts the other conversation's turn, and only it.
+    /// 3. A re-run card expires and is declined; the held read, past its own deadline, is answered
+    ///    `timeout` and its connection cut, though its reader ignores the stop.
+    /// 4. The 20-minute turn limit interrupts the held read's turn, its reader still stuck.
+    ///
+    /// No call starts after the clock moves: its deadline, from the real clock, would already be
+    /// past in the loop's view.
     #[test]
     fn held_server_reads_leave_consent_expiry_and_stop_working() {
         use arcnix_core::automation::copilot::connection::Inbound;
@@ -1020,7 +1023,16 @@ mod tests {
         );
         assert_eq!(gate.stopped(), 0, "A's read still held");
 
-        // 2. The re-run card's time runs out.
+        // 2. Stop B while A's read holds; from here on that read ignores its stop.
+        sender
+            .send(Input::Command(Command::Stop { session: b.clone() }))
+            .unwrap();
+        until("B's turn is interrupted", || interrupted(&turn_b));
+        assert!(!interrupted(&turn_a), "only B's");
+        gate.set_stubborn(true);
+
+        // 3. The re-run card's time runs out: declined, and the held read, past its own deadline,
+        //    answered and its connection cut, though its reader is still stuck.
         sender.send(Input::Advance(RERUN_TTL)).unwrap();
         until("the re-run card is declined", || {
             responded("ap-1").is_some()
@@ -1028,22 +1040,13 @@ mod tests {
         assert_eq!(responded("ap-1"), Some(json!("deny")));
         until("A's read is answered", || result("a-1").is_some());
         assert_eq!(result("a-1").unwrap()["error"]["kind"], "timeout");
-        until("A's read stops", || gate.stopped() == 1);
+        until("its connection is cut", || !gate.closed().is_empty());
+        assert_eq!(gate.stopped(), 0, "the reader is still stuck");
 
-        // 3. Stop B while another read of A holds and ignores its stop.
-        gate.set_stubborn(true);
-        sender.send(read("a-2", &a, &turn_a)).unwrap();
-        until("A's next read starts", || gate.entered() == before + 2);
-        sender
-            .send(Input::Command(Command::Stop { session: b.clone() }))
-            .unwrap();
-        until("B's turn is interrupted", || interrupted(&turn_b));
-        assert!(!interrupted(&turn_a), "only B's");
-
-        // 4. A's turn reaches 20 minutes with that read still held.
+        // 4. A's turn reaches 20 minutes with that reader still stuck.
         sender.send(Input::Advance(TURN_MAX_DURATION)).unwrap();
         until("A's turn is interrupted", || interrupted(&turn_a));
-        until("A's read is answered", || result("a-2").is_some());
+        assert_eq!(gate.stopped(), 0);
 
         sender.send(Input::Quit).unwrap();
         thread.join().unwrap();
