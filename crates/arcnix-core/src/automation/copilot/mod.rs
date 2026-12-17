@@ -1,0 +1,19 @@
+//! The copilot's client side of the Octos UI Protocol (OUP).
+//!
+//! Arcnix runs the Octos runtime as a child process and speaks OUP to it over stdio. This module
+//! holds the parts that do not depend on the UI:
+//!
+//! - [`protocol`]: frames and the few typed messages Arcnix reads;
+//! - [`connection`]: one connection to the runtime, with line framing, request ids and routing;
+//! - [`tool_list`]: the checks on a session's tool list before any turn;
+//! - [`text_policy`]: what happens to text that the runtime would run as a command;
+//! - [`drafts`]: steers and drafts, so text the runtime did not keep is offered back exactly once
+//!   and never sent twice.
+//!
+//! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
+//! safety schedules that cover it.
+pub mod connection;
+pub mod drafts;
+pub mod protocol;
+pub mod text_policy;
+pub mod tool_list;
