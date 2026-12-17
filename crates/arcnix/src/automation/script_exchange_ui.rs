@@ -187,7 +187,7 @@ impl Ui {
     fn browse_script_bundle(&self) {
         let current = self.state.with(|s| s.scripts.exchange.path.clone());
         let initial = if current.is_empty() {
-            std::env::var_os("USERPROFILE").map(PathBuf::from)
+            std::env::home_dir()
         } else {
             Some(PathBuf::from(current))
         };

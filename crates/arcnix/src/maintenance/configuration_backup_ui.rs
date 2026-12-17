@@ -249,7 +249,9 @@ impl Ui {
                 s.settings.configuration_backup.path.clone()
             }
         });
-        let initial = (!current.is_empty()).then(|| PathBuf::from(current));
+        let initial = (!current.is_empty())
+            .then(|| PathBuf::from(current))
+            .or_else(std::env::home_dir);
         let result = if folder {
             file_picker::folder(
                 initial.as_deref(),
