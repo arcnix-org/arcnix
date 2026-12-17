@@ -694,6 +694,7 @@ impl<H: ToolHost> Worker<H> {
     pub fn expire_due(&mut self, now: Instant) {
         let expired = self.executor.expire_due(now);
         self.voided(expired);
+        self.pool.cut_abandoned(now);
         self.expire_reruns(now);
         let over: Vec<(String, String)> = self
             .running
@@ -839,6 +840,7 @@ impl<H: ToolHost> Worker<H> {
                 if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
                     self.executor.cancel(call_id);
                     self.cards.remove(call_id);
+                    self.pool.cut_abandoned(now);
                 }
             }
             "user_question/requested" => {
@@ -1828,12 +1830,13 @@ mod tests {
         let results = |asked: &Asked| written(asked, "peer/tool/result");
         gate.hold("server-1");
 
-        // Cancelled while held: told to stop, answered by nobody.
+        // Cancelled while held: told to stop, its connection cut, answered by nobody.
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", disks(1)));
         until("the read starts", || gate.entered() == 1);
         let cancel = json!({"session_id": a, "call_id": "call-1"});
         worker.on_event(&mut world.index, inbound(g, "peer/tool/cancel", cancel));
         until("the read stops", || gate.stopped() == 1);
+        assert_eq!(gate.closed().len(), 1, "cut at the cancel");
 
         // Past its deadline while held: answered at once, then told to stop.
         let t0 = Instant::now();
@@ -1844,6 +1847,7 @@ mod tests {
         worker.expire_due(t0 + executor::READ_METADATA);
         assert_eq!(errors(&asked, 1), [json!("timeout")]);
         until("the read stops", || gate.stopped() == 2);
+        assert_eq!(gate.closed().len(), 2, "cut at its deadline");
 
         // A content read held past the time the person needs: insufficient_time, no card.
         worker.on_event_at(&mut world.index, inbound(g, "peer/tool/call", read(3)), t0);
@@ -1851,6 +1855,7 @@ mod tests {
         worker.expire_due(t0 + executor::READ_CONTENT);
         assert_eq!(errors(&asked, 2)[1], json!("timeout"));
         until("the read stops", || gate.stopped() == 3);
+        assert_eq!(gate.closed().len(), 3);
         assert_eq!(worker.cards().count(), 0);
 
         // Released in time: its card opens as before.
@@ -1866,7 +1871,7 @@ mod tests {
         until("the read starts", || gate.entered() == 5);
         worker.retire();
         until("the read stops", || gate.stopped() == 4);
-        assert_eq!(gate.closed(), [host_identity()]);
+        assert_eq!(gate.closed(), vec![host_identity(); 4]);
         until("the reader ends", || worker.pool().threads() == 0);
         worker.finish_reads(Instant::now());
         let sent = results(&asked);

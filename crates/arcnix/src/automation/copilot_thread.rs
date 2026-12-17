@@ -605,8 +605,10 @@ mod tests {
     /// keeps working:
     ///
     /// 0. (not held) a read's result comes back through the loop's wakeup and opens its card;
-    /// 1. a cancel stops a held read at once, and nothing is answered for it;
-    /// 2. with no input at all, the idle tick answers a held read past its deadline as `timeout`;
+    /// 1. a cancel stops a held read at once and cuts its connection, and nothing is answered for
+    ///    it;
+    /// 2. with no input at all, the idle tick answers a held read past its deadline as `timeout`,
+    ///    and cuts its connection;
     /// 3. the turn's call limit is reached and answered while the lane is full and held, with the
     ///    calls beyond the lane refused at once;
     /// 4. Restart retires the runtime: its held reads are told to stop and their connection is
@@ -733,6 +735,7 @@ mod tests {
         let cancel = json!({"session_id": session, "call_id": "call-1"});
         sender.send(event("peer/tool/cancel", cancel)).unwrap();
         until("the read stops", || gate.stopped() == 1);
+        until("its connection is cut", || gate.closed().len() == 1);
 
         // 2. Held past its deadline with no input: 12.3 s less 12 s of margins leave 300 ms.
         sender.send(disks(2, 12_300)).unwrap();
@@ -740,6 +743,7 @@ mod tests {
         until("the idle tick answers it", || kind("call-2").is_some());
         assert_eq!(kind("call-2"), Some(json!("timeout")));
         until("the read stops", || gate.stopped() == 2);
+        until("its connection is cut", || gate.closed().len() == 2);
         assert_eq!(kind("call-1"), None, "a cancelled call is not answered");
 
         // 3. The turn's call limit while the lane is full and held.
@@ -770,7 +774,7 @@ mod tests {
             ssh_generation: Some(1),
         };
         until("its connection closes", || {
-            gate.closed() == [stopped.clone()]
+            gate.closed() == vec![stopped.clone(); 3]
         });
         assert!(gate.open_links().is_empty());
         let answered = results().len();

@@ -317,6 +317,41 @@ impl<H: ToolHost> Pool<H> {
         }
     }
 
+    /// Cuts the reads in progress that are no longer wanted at `now` (cancelled, answered, or past
+    /// their deadline): each one's link closes, which stops its connection without waiting for
+    /// it. The lane's waiting reads move to a new link and thread, so they never wait behind it;
+    /// one that cannot get a thread is dropped unread, and the executor answers it at its deadline.
+    pub fn cut_abandoned(&self, now: Instant) {
+        let mut cut = Vec::new();
+        let mut moved = Vec::new();
+        {
+            let mut lanes = self.shared.lock();
+            let keys: Vec<LaneKey> = lanes
+                .lanes
+                .iter()
+                .filter(|(_, lane)| lane.running.as_ref().is_some_and(|t| t.abandoned(now)))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in keys {
+                if let Some(mut lane) = lanes.lanes.remove(&key) {
+                    if let Some(running) = &lane.running {
+                        running.cancel.store(true, Ordering::Release);
+                    }
+                    moved.extend(lane.waiting.drain(..));
+                }
+                if let Some(link) = lanes.links.remove(&key) {
+                    cut.push((key, link));
+                }
+            }
+        }
+        for (key, link) in cut {
+            self.shared.host.close(link, &identity(&key));
+        }
+        for ticket in moved {
+            let _ = self.submit(ticket);
+        }
+    }
+
     /// Reader threads alive, including any stuck in a read after their lane closed.
     pub fn threads(&self) -> usize {
         self.shared.threads.load(Ordering::Acquire)
@@ -644,6 +679,50 @@ pub(crate) mod tests {
     /// room, and give up when their call no longer wants the result. However many wait, one
     /// wakeup is pending; a take that leaves some behind wakes the thread again (Slice 6 review
     /// 1, replacing the unbounded relay).
+    /// A read in progress that was cancelled or ran out of time has its link closed at the next
+    /// cut, even while its reader ignores its stop. The lane's waiting reads go on through a new
+    /// link and thread, and a read still wanted is never cut.
+    #[test]
+    fn an_unwanted_read_in_progress_is_cut_and_its_lane_goes_on() {
+        for expired in [false, true] {
+            let (pool, gate) = pool();
+            gate.hold("web-01");
+            gate.set_stubborn(true);
+            let now = Instant::now();
+            let deadline = now + Duration::from_secs(30);
+            let first = ticket("first", identity("web-01", 1), deadline);
+            pool.submit(first.clone()).unwrap();
+            until("the first read starts", || gate.entered() == 1);
+            let old = gate.open_links();
+            pool.submit(ticket("second", identity("web-01", 1), later()))
+                .unwrap();
+            pool.cut_abandoned(now);
+            assert!(gate.closed().is_empty(), "a wanted read is never cut");
+            let at = if expired {
+                deadline
+            } else {
+                first.cancel.store(true, Ordering::Release);
+                now
+            };
+            pool.cut_abandoned(at);
+            assert_eq!(gate.closed(), [identity("web-01", 1)], "expired {expired}");
+            assert_eq!(gate.closed_links(), old);
+            assert!(
+                first.cancel.load(Ordering::Acquire),
+                "its reader is told to stop"
+            );
+            until("the waiting read starts", || gate.entered() == 2);
+            let new = gate.open_links();
+            assert_eq!(new.len(), 1);
+            assert_ne!(new, old, "on a new link");
+            gate.release("web-01");
+            let done = pool.next_done().expect("the waiting read goes on");
+            assert_eq!(done.ticket.call_id, "second");
+            assert!(pool.next_done().is_none(), "the cut read sends nothing");
+            until("both threads end", || pool.threads() == 0);
+        }
+    }
+
     #[test]
     fn results_stay_bounded_until_taken() {
         let (pool, _gate) = pool();
