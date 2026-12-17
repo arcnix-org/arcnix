@@ -1,5 +1,6 @@
 pub(crate) mod assistant_ui;
 pub(crate) mod copilot_panel;
+pub(crate) mod copilot_reads;
 pub(crate) mod copilot_servers_ui;
 pub(crate) mod copilot_thread;
 pub(crate) mod operations;

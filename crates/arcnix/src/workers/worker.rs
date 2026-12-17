@@ -820,6 +820,9 @@ pub(crate) fn start_with_limiter(
         struct Connected {
             editor: EditorSession,
             remote: RemoteSession,
+            /// The copilot's opener for this connection, if server reads are on: dropped with
+            /// it, whatever ends the connection.
+            _reader: Option<crate::automation::copilot_reads::Registration>,
         }
         let mut session: Option<Connected> = None;
         let mut saved_login: Option<(crate::ssh_credentials::Key, zeroize::Zeroizing<String>)> =
@@ -1916,9 +1919,18 @@ pub(crate) fn start_with_limiter(
                         };
                         match connection.authenticate(&secret, &fingerprint) {
                             Ok(remote) => {
+                                // The connection it replaces forgets only its own epoch's
+                                // opener when it drops, so this one stays.
+                                let reader = crate::automation::copilot_reads::connected(
+                                    profile,
+                                    &fingerprint,
+                                    &secret,
+                                    epoch,
+                                );
                                 session = Some(Connected {
                                     editor: EditorSession::default(),
                                     remote,
+                                    _reader: reader,
                                 })
                             }
                             Err(error) => {
@@ -1992,7 +2004,7 @@ pub(crate) fn start_with_limiter(
                         if epoch != active_epoch {
                             anyhow::bail!("连接已切换，操作已忽略");
                         }
-                        let Connected { remote, editor } = session
+                        let Connected { remote, editor, .. } = session
                             .as_mut()
                             .ok_or_else(|| anyhow::anyhow!("请先连接服务器"))?;
                         match action {
@@ -2815,6 +2827,19 @@ mod tests {
             },
         )?;
         assert!(matches!(receive(&rx)?.update, Update::Connected(true, ..)));
+        // The copilot can read this connection only if server reads are on, at its epoch.
+        let readable = || {
+            crate::automation::copilot_reads::connections()
+                .into_iter()
+                .filter(|(server, _)| server == "worker-fixture")
+                .collect::<Vec<_>>()
+        };
+        let expected = if crate::automation::copilot_reads::SERVER_READS {
+            vec![("worker-fixture".to_owned(), Some(77))]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(readable(), expected);
         send(77, Action::Remote("/".into()))?;
         match receive(&rx)?.update {
             Update::Remote(remote::DirectoryListing {
@@ -2871,6 +2896,7 @@ mod tests {
             matches!(lost.update, Update::ConnectionLost(_)),
             "socket loss must clear connected state"
         );
+        assert!(readable().is_empty(), "a lost connection leaves no reader");
         send(
             77,
             Action::transfer(

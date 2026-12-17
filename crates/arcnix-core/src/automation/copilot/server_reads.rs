@@ -179,6 +179,16 @@ impl<C: Connect> ServerReads<C> {
         }
     }
 
+    /// The servers with an opener, and the SSH generation each was authenticated at.
+    pub fn connections(&self) -> Vec<(String, Option<u64>)> {
+        let mut connections: Vec<_> = lock(&self.openers)
+            .iter()
+            .map(|(server, opener)| (server.clone(), opener.identity().ssh_generation))
+            .collect();
+        connections.sort();
+        connections
+    }
+
     /// The opener for exactly `identity`: its server, account and generation.
     fn opener(&self, identity: &Identity) -> Option<Arc<C>> {
         let openers = lock(&self.openers);

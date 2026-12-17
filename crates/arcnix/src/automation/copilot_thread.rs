@@ -11,14 +11,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use arcnix_core::automation::copilot::connection::Event;
-use arcnix_core::automation::copilot::executor::{self, ToolHost};
+use arcnix_core::automation::copilot::executor::ToolHost;
 use arcnix_core::automation::copilot::host::{Command, ConversationView, Destination, Done};
 use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
 use arcnix_core::automation::copilot::servers::Identity;
 use arcnix_core::automation::copilot::settings::KeyStore;
 use arcnix_core::automation::copilot::supervisor::{self, Package, Starter, Supervisor};
 use arcnix_core::software::octos;
-use serde_json::Value;
 
 use super::assistant_ui::Keychain;
 use super::copilot_panel::{CardView, Phase, RerunView, View};
@@ -67,17 +66,6 @@ enum Report {
         text: Option<String>,
         message: String,
     },
-}
-
-/// Real server reads stay off until slice 6's safety checks are done: every read fails.
-struct NoServerReads;
-impl ToolHost for NoServerReads {
-    fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
-        Err("Reading servers is not available yet.".into())
-    }
-    fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-        Vec::new()
-    }
 }
 
 /// Starts the pinned package.
@@ -137,7 +125,8 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
         executable: component.executable().to_path_buf(),
         version: env!("CARGO_PKG_VERSION").into(),
     };
-    let supervisor = Supervisor::new(owner, settings, Keychain, starter, Arc::new(NoServerReads));
+    let tools = super::copilot_reads::tool_host();
+    let supervisor = Supervisor::new(owner, settings, Keychain, starter, tools);
     serve(supervisor, &sender, &inputs, &report);
 }
 
@@ -413,8 +402,21 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
+    use arcnix_core::automation::copilot::executor;
+
     use super::*;
     use crate::{AppConfig, ServerSession};
+
+    /// A host that reads nothing, for tests: every read fails.
+    struct NoServerReads;
+    impl ToolHost for NoServerReads {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<serde_json::Value, String> {
+            Err("Reading servers is not available yet.".into())
+        }
+        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
+            Vec::new()
+        }
+    }
 
     fn state_with_b_parked() -> State {
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
