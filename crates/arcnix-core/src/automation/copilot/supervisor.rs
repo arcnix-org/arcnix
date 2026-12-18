@@ -133,6 +133,9 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// A digest of the configuration file as last checked: a change re-checks every session's
     /// server binding (identity, account, permission) without waiting for a command.
     saved: Option<u64>,
+    /// Whether a provider outside [`settings::COPILOT_PRESETS`] may start the runtime: only test
+    /// harnesses that send every request to loopback.
+    any_provider: bool,
 }
 
 /// A digest of the configuration file's bytes, or `None` when it cannot be read.
@@ -169,7 +172,17 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             label: String::new(),
             shown: None,
             saved: None,
+            any_provider: false,
         }
+    }
+
+    /// Lets every preset start the runtime, for tests whose providers are loopback stubs (the
+    /// synthetic matrix, contract and thread tests). Never in a release build.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_any_provider(mut self) -> Self {
+        self.any_provider = true;
+        self
     }
 
     pub fn state(&self) -> State {
@@ -280,6 +293,11 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
 
     fn launch(&mut self) -> Result<Host<H>, String> {
         let committed = read_committed(&self.settings, &self.keys).map_err(text)?;
+        // Owner decision 10: only the presets of the first release start the copilot. The key
+        // read above is never delivered for another one, and nothing switches provider.
+        if !self.any_provider {
+            settings::available(committed.settings()).map_err(text)?;
+        }
         if committed.freshness().key_update_pending {
             return Err(Blocked::KeyPending.message().into());
         }
@@ -529,9 +547,61 @@ mod tests {
             keys.clone(),
             scripted.clone(),
             Arc::new(NoReads),
-        );
+        )
+        .with_any_provider();
         supervisor.start().unwrap();
         (supervisor, scripted, keys, settings, _root)
+    }
+
+    /// Owner decision 10: a preset outside the first release's four never starts the runtime and
+    /// is never swapped for another; a supported one starts. The settings stay as saved.
+    #[test]
+    fn only_the_first_releases_providers_start_the_copilot() {
+        let World {
+            _root,
+            _owner,
+            settings,
+            keys,
+            ..
+        } = World::new();
+        let scripted = Scripted::default();
+        let keys = Keys(Rc::new(RefCell::new(keys)));
+        let mut supervisor = Supervisor::new(
+            _owner,
+            settings.clone(),
+            keys.clone(),
+            scripted.clone(),
+            Arc::new(NoReads),
+        );
+        let error = supervisor.start().unwrap_err();
+        assert!(error.contains("does not work with Custom"), "{error}");
+        assert!(
+            error.contains("DeepSeek, OpenAI, Anthropic or Gemini"),
+            "{error}"
+        );
+        assert_eq!(
+            scripted.attempts.load(Ordering::SeqCst),
+            0,
+            "nothing launched"
+        );
+        assert_eq!(supervisor.state(), State::Down(error));
+        let saved = crate::config::store::ConfigStore::at(settings.clone())
+            .load()
+            .unwrap()
+            .settings
+            .ai;
+        assert_eq!(saved.provider, "custom", "nothing switched provider");
+
+        save_settings_now(&settings, |ai| {
+            ai.provider = "deepseek".into();
+            ai.model = "deepseek-chat".into();
+            ai.endpoint = String::new();
+        })
+        .unwrap();
+        save_key_now(&settings, &*keys.0.borrow(), "fake-key", Account::Same).unwrap();
+        supervisor.start().unwrap();
+        assert_eq!(supervisor.state(), State::Running);
+        assert_eq!(scripted.attempts.load(Ordering::SeqCst), 1);
     }
 
     /// A message as the panel sends it: for the destination shown now.

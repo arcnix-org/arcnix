@@ -703,7 +703,8 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
         executable,
         version: "contract".into(),
     };
-    let mut supervisor = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads));
+    let mut supervisor = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads))
+        .with_any_provider();
     supervisor.start().map_err(anyhow::Error::msg)?;
     let mut events = Vec::new();
     pump(&mut supervisor, &mut events);

@@ -562,7 +562,8 @@ fn run(preset: &Preset, package: &Path, endpoint: &Endpoint) -> Result<Outcome> 
         FakeKey(preset.keyed),
         package,
         Arc::new(Processes),
-    );
+    )
+    .with_any_provider();
     let before = endpoint.seen().len();
     let mut outcome = Outcome {
         preset: format!(

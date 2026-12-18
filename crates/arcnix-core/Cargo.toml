@@ -17,6 +17,16 @@ bundled-wallpapers = []
 # The copilot's test doubles (`automation::copilot::testing`), for the desktop's tests.
 test-support = []
 
+# Through the pinned runtime with loopback stubs only: they start the copilot with any preset
+# (`Supervisor::with_any_provider`) and redirect routes to loopback, which only test-support has.
+[[test]]
+name = "copilot_runtime_integration"
+required-features = ["test-support"]
+
+[[test]]
+name = "copilot_provider_matrix"
+required-features = ["test-support"]
+
 [dependencies]
 trash.workspace = true
 percent-encoding.workspace = true

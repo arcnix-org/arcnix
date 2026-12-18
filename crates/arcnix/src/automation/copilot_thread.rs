@@ -1322,7 +1322,8 @@ mod tests {
         let thread = std::thread::spawn(move || {
             let layout = Layout::open(&base).unwrap();
             let owner = Owner::acquire(&layout).unwrap().unwrap();
-            let supervisor = Supervisor::new(owner, settings, Keys, starter, tools);
+            let supervisor =
+                Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
             serve(supervisor, &loop_sender, &inputs, &|report| {
                 let _ = reports.send(report);
             });
@@ -1518,7 +1519,8 @@ mod tests {
         let thread = std::thread::spawn(move || {
             let layout = Layout::open(&base).unwrap();
             let owner = Owner::acquire(&layout).unwrap().unwrap();
-            let supervisor = Supervisor::new(owner, settings, Keys, starter, tools);
+            let supervisor =
+                Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
             serve(supervisor, &loop_sender, &inputs, &|report| {
                 let _ = reports.send(report);
             });
@@ -1739,7 +1741,8 @@ mod tests {
             let layout = Layout::open(&base).unwrap();
             let owner = Owner::acquire(&layout).unwrap().unwrap();
             let tools = Arc::new(NoServerReads);
-            let supervisor = Supervisor::new(owner, settings, Keys, package, tools);
+            let supervisor =
+                Supervisor::new(owner, settings, Keys, package, tools).with_any_provider();
             serve(supervisor, &loop_sender, &inputs, &|report| {
                 let first_views = matches!(report, Report::Views(_));
                 let _ = reports.send(report);

@@ -305,7 +305,7 @@ fn start_thread(
         let layout = Layout::open(&base).unwrap();
         let owner = Owner::acquire(&layout).unwrap().unwrap();
         let tools = super::super::copilot_reads::tool_host();
-        let supervisor = Supervisor::new(owner, settings, Keys, starter, tools);
+        let supervisor = Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
         serve(supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });

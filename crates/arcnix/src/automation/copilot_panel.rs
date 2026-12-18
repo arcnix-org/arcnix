@@ -521,7 +521,8 @@ pub(crate) fn current_status(s: &State) -> Status {
         validated: copilot_runtime::validated_platform(),
         installed: s.copilot.installed,
         provider: (!ai.is_off()).then(|| {
-            copilot_settings::route(ai, true)
+            copilot_settings::available(ai)
+                .and_then(|()| copilot_settings::route(ai, true))
                 .map(drop)
                 .map_err(|error| format!("{error:#}"))
         }),
@@ -2528,6 +2529,34 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Owner decision 10: a provider outside the first release's four makes the panel say why,
+    /// in both languages; one of the four does not.
+    #[test]
+    fn an_unavailable_provider_is_explained_in_the_panel() {
+        use arcnix_core::config::model::Language::SimplifiedChinese;
+
+        let mut state = State::new(crate::AppConfig::default(), String::new(), String::new());
+        state.copilot.installed = true;
+        state.config.settings.ai.provider = "ollama".into();
+        state.config.settings.ai.model = "llama3".into();
+        let Status::Unavailable(reason) = current_status(&state) else {
+            panic!("{:?}", current_status(&state))
+        };
+        assert!(
+            reason.starts_with("The copilot does not work with Ollama"),
+            "{reason}"
+        );
+        assert_eq!(
+            crate::shared::i18n::translate_for(&reason, SimplifiedChinese),
+            "Copilot 暂不支持 Ollama（本机）。请在设置中选择 DeepSeek、OpenAI、Anthropic 或 Gemini 后使用。提问、解释和调查仍可使用 Ollama（本机）。"
+        );
+        assert_eq!(state.config.settings.ai.provider, "ollama", "not switched");
+
+        state.config.settings.ai.provider = "deepseek".into();
+        state.config.settings.ai.model = "deepseek-chat".into();
+        assert!(!matches!(current_status(&state), Status::Unavailable(_)));
+    }
 
     fn ready<'a>(phase: &'a Phase, view: Option<&'a View>) -> Inputs<'a> {
         Inputs {
