@@ -2,8 +2,8 @@
 //! runs the panel's commands and the runtime's messages one at a time, checks the settings after
 //! each of them and at least once a second, and reports to the panels.
 //!
-//! Reading servers is not part of this slice: every server tool call is answered as not connected,
-//! so no content leaves the computer and no consent card opens yet.
+//! Server reads go through [`super::copilot_reads`]: in Copilot Preview, the connections the SSH
+//! worker authenticated; elsewhere none, and every server tool call is answered as not available.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -403,6 +403,10 @@ impl Ui {
         });
     }
 }
+
+#[cfg(all(test, feature = "copilot-preview"))]
+#[path = "copilot_smoke.rs"]
+mod smoke;
 
 #[cfg(test)]
 mod tests {

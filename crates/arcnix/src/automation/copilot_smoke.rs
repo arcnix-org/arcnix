@@ -1,0 +1,791 @@
+//! The full-application smoke test of server reads (Slice 6 review 6), Copilot Preview only.
+//!
+//! The app's own pieces, run together:
+//! - the pinned Octos runtime (`ARCNIX_TEST_OCTOS_PACKAGE`) under the copilot thread's loop;
+//! - the SSH worker authenticating to the loopback fixture (`ARCNIX_TEST_SSH_ADDR`,
+//!   `ARCNIX_TEST_FIXTURE`), which registers the copilot's reader as in the app;
+//! - the desktop bridge, answered through the functions the UI answers it with;
+//! - consent given with the command the card's buttons send.
+//!
+//! A scripted provider on loopback asks for one tool per turn and keeps every request: the checks
+//! read what it received. Only the synthetic key and fixture account are used; the markers are new
+//! each run and appear in no prompt or argument.
+//!
+//! Not covered: the WebView. The test gives `terminal.js`'s reply (the native WKWebView check of
+//! review 4 covers that side), and the panel is not drawn.
+
+use std::collections::{HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::SocketAddr;
+
+use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
+use arcnix_core::automation::copilot::settings::{
+    Account, Expected as SavedAs, current, save_key, save_settings,
+};
+use arcnix_core::automation::copilot::worker::Item;
+use arcnix_core::config::model::{AuthMethod, ServerProfile};
+use arcnix_core::config::store::ConfigStore;
+use arcnix_core::connection::host::HostOs;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::automation::copilot_desktop::smoke as desktop;
+use crate::workers::worker::{self, Action, Request, Response, Update};
+
+const KEY: &str = "fake-key-smoke";
+/// The fixture account's synthetic password: the login secret the reader's redaction is given.
+const LOGIN: &str = "arcnix-test";
+const SERVER: &str = "smoke-fixture";
+const ASK: &str = "Please check the server.";
+const WAIT: Duration = Duration::from_secs(60);
+
+struct Keys;
+impl KeyStore for Keys {
+    fn read(&self, _: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+        Ok(zeroize::Zeroizing::new(KEY.into()))
+    }
+    fn write(&self, _: &str, key: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(key == KEY, "only the fake key");
+        Ok(())
+    }
+    fn delete(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// An OpenAI-compatible provider on loopback. Each completion with tools whose last message is
+/// not a tool result calls the next queued tool, named as the request's tools name it; after a
+/// tool result it answers in text. It keeps every completion's body.
+struct Provider {
+    url: String,
+    bodies: Arc<Mutex<Vec<Value>>>,
+    calls: Arc<Mutex<VecDeque<(String, String, Value)>>>,
+}
+
+use std::sync::Mutex;
+
+/// A tool's name without separators, as any spelling of it compares.
+fn plain(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+impl Provider {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let calls: Arc<Mutex<VecDeque<(String, String, Value)>>> = Arc::default();
+        let (kept, queued) = (Arc::clone(&bodies), Arc::clone(&calls));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    let _ = reader.read_line(&mut header);
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                if !line.starts_with("POST") {
+                    let list = json!({"object": "list",
+                        "data": [{"id": "mock-model", "object": "model"}]})
+                    .to_string();
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.0 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{list}",
+                            list.len()
+                        )
+                        .as_bytes(),
+                    );
+                    continue;
+                }
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                kept.lock().unwrap().push(body.clone());
+                let tools: Vec<&str> = body["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tool| tool["function"]["name"].as_str())
+                    .collect();
+                let last = body["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .and_then(|message| message["role"].as_str())
+                    .unwrap_or_default();
+                let delta = if tools.is_empty() || last == "tool" {
+                    None
+                } else {
+                    queued.lock().unwrap().pop_front()
+                }
+                .and_then(|(id, want, args)| {
+                    let name = tools
+                        .iter()
+                        .find(|name| plain(name).ends_with(&plain(&want)))?;
+                    Some(
+                        json!({"role": "assistant", "tool_calls": [{"index": 0, "id": id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args.to_string()}}]}),
+                    )
+                });
+                let (delta, finish) = match delta {
+                    Some(delta) => (delta, "tool_calls"),
+                    None => (json!({"role": "assistant", "content": "Done."}), "stop"),
+                };
+                let chunk = |delta: Value, finish: Value| {
+                    json!({"id": "smoke", "object": "chat.completion.chunk", "model": "mock-model",
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+                };
+                let tail = json!({"id": "smoke", "object": "chat.completion.chunk",
+                    "model": "mock-model", "choices": [],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}});
+                let events = format!(
+                    "data: {}\n\ndata: {}\n\ndata: {tail}\n\ndata: [DONE]\n\n",
+                    chunk(delta, Value::Null),
+                    chunk(json!({}), finish.into())
+                );
+                let _ = stream.write_all(
+                    format!("HTTP/1.0 200 OK\r\ncontent-type: text/event-stream\r\n\r\n{events}")
+                        .as_bytes(),
+                );
+            }
+        });
+        Self { url, bodies, calls }
+    }
+
+    fn queue(&self, id: &str, tool: &str, args: Value) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push_back((id.into(), tool.into(), args));
+    }
+
+    /// Everything it received, as text.
+    fn received(&self) -> String {
+        self.bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The tool result it received for call `id`, as the model reads it.
+    fn result(&self, id: &str) -> Option<String> {
+        self.bodies.lock().unwrap().iter().find_map(|body| {
+            body["messages"].as_array()?.iter().find_map(|message| {
+                (message["role"] == "tool" && message["tool_call_id"] == id).then(|| match &message
+                    ["content"]
+                {
+                    Value::String(text) => text.clone(),
+                    Value::Array(parts) => parts
+                        .iter()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(""),
+                    other => other.to_string(),
+                })
+            })
+        })
+    }
+}
+
+/// The app's side: the thread's reports, the latest views, and the UI state the desktop bridge
+/// is answered from.
+struct App {
+    inputs: Sender<Input>,
+    reports: Receiver<Report>,
+    views: HashMap<String, View>,
+    destination: Option<Destination>,
+    state: State,
+    terminal: Vec<String>,
+}
+
+impl App {
+    /// One step: answers a desktop read waiting, then takes one report.
+    fn pump(&mut self) -> Option<Report> {
+        let lines = self.terminal.clone();
+        desktop::answer_next(&self.state, Duration::ZERO, &move |request, _| {
+            json!({"request": request, "lines": lines, "before": ["$ history | tail -1"]})
+                .to_string()
+        });
+        let report = self.reports.recv_timeout(Duration::from_millis(20)).ok()?;
+        match &report {
+            Report::Views(views) => {
+                for (session, view) in views {
+                    self.views.insert(session.clone(), view.clone());
+                }
+            }
+            Report::Destination(destination) => self.destination.clone_from(destination),
+            Report::Refused { message, .. } => panic!("refused: {message}"),
+            _ => {}
+        }
+        Some(report)
+    }
+
+    fn until<T>(
+        &mut self,
+        what: &str,
+        mut found: impl FnMut(&Self, Option<&Report>) -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            let report = self.pump();
+            if let Some(value) = found(self, report.as_ref()) {
+                return value;
+            }
+        }
+        panic!("timed out waiting for {what}")
+    }
+
+    fn ended(&self, session: Option<&String>) -> usize {
+        session
+            .and_then(|session| self.views.get(session))
+            .map_or(0, |view| {
+                view.items
+                    .iter()
+                    .filter(|item| matches!(item, Item::Ended { .. }))
+                    .count()
+            })
+    }
+}
+
+/// One turn: the provider calls `tool` with `args`; a consent card, if one opens, is answered
+/// with `decide`. Returns the card and what the provider received as the tool's result.
+fn turn(
+    app: &mut App,
+    provider: &Provider,
+    session: &mut Option<String>,
+    id: &str,
+    tool: &str,
+    args: Value,
+    decide: Option<bool>,
+) -> (Option<CardView>, String) {
+    provider.queue(id, tool, args);
+    let before = app.ended(session.as_ref());
+    let expected = app
+        .destination
+        .as_ref()
+        .expect("a destination")
+        .expected(SERVER);
+    app.inputs
+        .send(Input::Command(Command::Send {
+            server: SERVER.into(),
+            session: session.clone(),
+            text: ASK.into(),
+            expected,
+        }))
+        .unwrap();
+    if session.is_none() {
+        *session = Some(app.until("the conversation", |_, report| match report {
+            Some(Report::Shown { session, .. }) => Some(session.clone()),
+            _ => None,
+        }));
+    }
+    let shown = session.clone().unwrap();
+    let card = decide.map(|allow| {
+        let card = app.until("a consent card", |app, _| {
+            app.views.get(&shown)?.cards.first().cloned()
+        });
+        assert!(
+            provider.result(id).is_none(),
+            "{tool}: nothing is sent before the person decides"
+        );
+        app.inputs
+            .send(Input::Command(Command::Decide {
+                call_id: card.call_id.clone(),
+                allow,
+            }))
+            .unwrap();
+        card
+    });
+    if decide.is_none() {
+        assert!(
+            app.views
+                .get(&shown)
+                .is_none_or(|view| view.cards.is_empty()),
+            "{tool}: no card"
+        );
+    }
+    app.until("the turn's end", |app, _| {
+        (app.ended(Some(&shown)) > before).then_some(())
+    });
+    let outcome = app.views[&shown]
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            Item::Ended { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        });
+    assert_eq!(outcome.as_deref(), Some("completed"), "{tool}");
+    let result = provider
+        .result(id)
+        .unwrap_or_else(|| panic!("{tool}: the provider received no result"));
+    (card, result)
+}
+
+/// What the model receives of an allowed card: its content exactly, except that the pinned
+/// runtime masks long hexadecimal runs (here, a file's version token) as `[hex-redacted]` before
+/// the provider sees them. It may only take away: any other difference fails.
+fn as_the_runtime_sends(card: &str) -> String {
+    let mut out = String::new();
+    let mut run = String::new();
+    for c in card.chars().chain(std::iter::once('\0')) {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+            continue;
+        }
+        if run.len() >= 32 {
+            out.push_str("[hex-redacted]");
+        } else {
+            out.push_str(&run);
+        }
+        run.clear();
+        if c != '\0' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Path-like values an automatic response carries, which the names policy hides.
+fn originals(value: &Value, into: &mut HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let named = matches!(
+                    key.as_str(),
+                    "path" | "mounts" | "source" | "target" | "program" | "pool" | "stores"
+                );
+                match value {
+                    Value::String(text) if named && text.contains('/') && text != "/" => {
+                        into.insert(text.clone());
+                    }
+                    Value::Array(items) if named => {
+                        for item in items {
+                            if let Some(text) = item.as_str()
+                                && text.contains('/')
+                                && text != "/"
+                            {
+                                into.insert(text.to_owned());
+                            }
+                        }
+                    }
+                    _ => originals(value, into),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| originals(item, into)),
+        _ => {}
+    }
+}
+
+fn fixture() -> (SocketAddr, PathBuf) {
+    let addr: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")
+        .expect("start the loopback fixture and set ARCNIX_TEST_SSH_ADDR")
+        .parse()
+        .unwrap();
+    assert!(addr.ip().is_loopback(), "the fixture must be loopback-only");
+    let ready = std::env::var("ARCNIX_TEST_FIXTURE").expect("set ARCNIX_TEST_FIXTURE");
+    let ready: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+    (addr, PathBuf::from(ready["root"].as_str().unwrap()))
+}
+
+fn receive(responses: &async_channel::Receiver<Response>) -> Response {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match responses.try_recv() {
+            Ok(response) => return response,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => panic!("worker: {error}"),
+        }
+    }
+}
+
+/// Saves the fixture server at Ask before content, with names sent as given.
+fn save_server(path: &Path, profile: &ServerProfile, fingerprint: &str, send_names: bool) {
+    let store = ConfigStore::at(path.to_path_buf());
+    let mut config = store.load().unwrap();
+    if config
+        .trusted_fingerprint(&profile.host, profile.port)
+        .is_none()
+    {
+        config
+            .trust_host(&profile.host, profile.port, fingerprint)
+            .unwrap();
+    }
+    let mut profile = profile.clone();
+    let identity = servers::identity(&config, &profile).unwrap();
+    let permission = Permission {
+        level: Level::AskBeforeContent,
+        send_names,
+    };
+    set_permission(&mut profile, &identity, permission);
+    config.servers.retain(|saved| saved.id != profile.id);
+    config.servers.push(profile);
+    store.save(&config).unwrap();
+}
+
+/// The UI as it is with the fixture server selected and connected at `epoch`, its terminal tab 1
+/// shown, from the settings at `path`.
+fn ui_state(path: &Path, epoch: u64, authenticated: &Identity) -> State {
+    let config = ConfigStore::at(path.to_path_buf()).load().unwrap();
+    let mut state = State::new(config, String::new(), String::new());
+    state.selected = Some(SERVER.into());
+    state.connected = true;
+    state.epoch = epoch;
+    state.authenticated = Some(authenticated.clone());
+    state.remote_path = "/srv".into();
+    state.remote_ready = true;
+    state.workspace_page = WorkspacePage::Terminal;
+    state.metrics.remote_platform = Some(HostOs::Linux);
+    state.terminal.add_tab_for_test(1, false);
+    state
+}
+
+/// Slice 6 review 6: the whole read path, names sent and then not.
+///
+/// Names on: the context, processes, disks and a listing go automatically, with their names. A
+/// file read declined sends nothing of it; allowed, exactly the card's redacted preview, the login
+/// secret masked. A log read and a terminal read are sent as previewed. A command draft runs
+/// nothing.
+///
+/// Names off (the server's setting changed, a new conversation): the context, processes and disks
+/// carry none of the names or paths seen with names on, and a listing waits for consent; declined,
+/// nothing of it is sent.
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the loopback SSH fixture"]
+fn the_preview_reads_through_the_runtime_with_consent() {
+    const { assert!(super::super::copilot_reads::SERVER_READS) };
+    let package =
+        std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE").expect("set ARCNIX_TEST_OCTOS_PACKAGE");
+    let (addr, root) = fixture();
+    let run = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let (file_mark, dir_mark, terminal_mark) = (
+        format!("SMKFILE{run}"),
+        format!("SMKDIR{run}"),
+        format!("SMKTERM{run}"),
+    );
+    // The fixture's journal line, which nothing sent names.
+    let log_mark = "Fixture service warning";
+    let srv = root.join("srv");
+    std::fs::create_dir_all(srv.join("smoke")).unwrap();
+    std::fs::create_dir_all(srv.join(&dir_mark)).unwrap();
+    let config_file = srv.join("smoke").join("app.conf");
+    std::fs::write(
+        &config_file,
+        format!("# smoke\ngreeting = {file_mark}\nlogin = {LOGIN}\n"),
+    )
+    .unwrap();
+
+    let provider = Provider::start();
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("config.json");
+    let saved = save_settings(
+        &settings,
+        &SavedAs::of(&current(&settings).unwrap()),
+        |ai| {
+            ai.provider = "custom".into();
+            ai.model = "mock-model".into();
+            ai.endpoint = provider.url.clone();
+        },
+    )
+    .unwrap();
+    save_key(
+        &settings,
+        &Keys,
+        &SavedAs::of(&saved.settings.ai),
+        KEY,
+        Account::Same,
+    )
+    .unwrap();
+
+    // The SSH worker, as the app connects a server: probe, trust, authenticate.
+    let profile = ServerProfile {
+        id: SERVER.into(),
+        name: "Smoke fixture".into(),
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        username: "arcnix".into(),
+        auth: AuthMethod::Password,
+        ..Default::default()
+    };
+    let epoch = 91;
+    let (requests, responses) = worker::start();
+    let send = |action| {
+        requests
+            .send(Request {
+                epoch,
+                serial: epoch,
+                action,
+            })
+            .unwrap()
+    };
+    send(Action::Probe(profile.clone().into(), None));
+    let Update::Fingerprint(fingerprint) = receive(&responses).update else {
+        panic!("a host key to trust")
+    };
+    save_server(&settings, &profile, &fingerprint, true);
+    send(Action::Authenticate {
+        login: crate::worker::Login::Manual {
+            secret: zeroize::Zeroizing::new(LOGIN.into()),
+            remember: false,
+        },
+        fingerprint: fingerprint.clone(),
+    });
+    assert!(matches!(
+        receive(&responses).update,
+        Update::Connected(true, ..)
+    ));
+    let authenticated = servers::authenticated(&profile, &fingerprint);
+
+    // The copilot's thread, as `run` starts it, with Preview's reader.
+    let base = home.path().join("apps").join("octos");
+    let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
+    let starter = Package {
+        executable: component.executable().to_path_buf(),
+        version: "smoke".into(),
+    };
+    let (inputs, received) = mpsc::channel();
+    let (reports, taken) = mpsc::channel();
+    let loop_inputs = inputs.clone();
+    let loop_settings = settings.clone();
+    let thread = std::thread::spawn(move || {
+        let layout = Layout::open(&base).unwrap();
+        let owner = Owner::acquire(&layout).unwrap().unwrap();
+        let tools = super::super::copilot_reads::tool_host();
+        let supervisor = Supervisor::new(owner, loop_settings, Keys, starter, tools);
+        serve(supervisor, &loop_inputs, &received, &|report| {
+            let _ = reports.send(report);
+        });
+    });
+    let mut app = App {
+        inputs,
+        reports: taken,
+        views: HashMap::new(),
+        destination: None,
+        state: ui_state(&settings, epoch, &authenticated),
+        terminal: vec![
+            "$ echo ready".into(),
+            terminal_mark.clone(),
+            LOGIN.into(),
+            "$".into(),
+        ],
+    };
+    desktop::set_tabs(&app.state);
+    app.until("the runtime", |app, _| {
+        app.destination.is_some().then_some(())
+    });
+    app.inputs
+        .send(Input::Command(Command::Connected {
+            server: SERVER.into(),
+            generation: Some(epoch),
+            authenticated: Some(authenticated.clone()),
+        }))
+        .unwrap();
+
+    // Names on.
+    let mut session = None;
+    let calls = std::cell::Cell::new(0);
+    let next = |tool: &str| {
+        calls.set(calls.get() + 1);
+        (format!("call_smoke_{}", calls.get()), tool.to_owned())
+    };
+    let mut seen = HashSet::new();
+    let automatic = |app: &mut App, session: &mut Option<String>, tool: &str, args: Value| {
+        let (id, tool) = next(tool);
+        turn(app, &provider, session, &id, &tool, args, None).1
+    };
+    let context = automatic(&mut app, &mut session, "arcnix.context.get", json!({}));
+    assert!(
+        context.contains("Smoke fixture") && context.contains("arcnix"),
+        "{context}"
+    );
+    for tool in ["arcnix.server.processes", "arcnix.server.disks"] {
+        let result = automatic(&mut app, &mut session, tool, json!({}));
+        originals(
+            &serde_json::from_str(&result).unwrap_or_default(),
+            &mut seen,
+        );
+    }
+    assert!(!seen.is_empty(), "the fixture's responses name paths");
+    let listing = automatic(
+        &mut app,
+        &mut session,
+        "arcnix.files.list",
+        json!({"path": "/srv"}),
+    );
+    assert!(listing.contains(&dir_mark), "{listing}");
+
+    let read = json!({"path": "/srv/smoke/app.conf", "start": 1, "end": 20});
+    let (id, tool) = next("arcnix.files.read");
+    let (card, declined) = turn(
+        &mut app,
+        &provider,
+        &mut session,
+        &id,
+        &tool,
+        read.clone(),
+        Some(false),
+    );
+    assert!(
+        card.unwrap().content.contains(&file_mark),
+        "the preview shows it"
+    );
+    assert!(!declined.contains(&file_mark), "{declined}");
+    assert!(
+        !provider.received().contains(&file_mark),
+        "declined content is never sent"
+    );
+
+    let (id, tool) = next("arcnix.files.read");
+    let (card, allowed) = turn(
+        &mut app,
+        &provider,
+        &mut session,
+        &id,
+        &tool,
+        read,
+        Some(true),
+    );
+    let card = card.unwrap();
+    assert_eq!(
+        allowed,
+        as_the_runtime_sends(&card.content),
+        "exactly the preview"
+    );
+    assert!(
+        allowed.contains("[hex-redacted]") && card.content.contains("\"version\":\"v1."),
+        "the runtime masks the version token: {allowed}"
+    );
+    assert!(card.content.contains(&file_mark) && card.redactions > 0);
+
+    let (id, tool) = next("arcnix.server.logs");
+    let (card, logs) = turn(
+        &mut app,
+        &provider,
+        &mut session,
+        &id,
+        &tool,
+        json!({"lines": 10}),
+        Some(true),
+    );
+    assert_eq!(
+        logs,
+        as_the_runtime_sends(&card.unwrap().content),
+        "exactly the preview"
+    );
+    assert!(logs.contains(log_mark), "{logs}");
+
+    let (id, tool) = next("arcnix.terminal.read");
+    let (card, terminal) = turn(
+        &mut app,
+        &provider,
+        &mut session,
+        &id,
+        &tool,
+        json!({"tab": "1", "lines": 20}),
+        Some(true),
+    );
+    let card = card.unwrap();
+    assert_eq!(
+        terminal,
+        as_the_runtime_sends(&card.content),
+        "exactly the preview"
+    );
+    assert!(terminal.contains(&terminal_mark), "{terminal}");
+    assert!(card.redactions > 0, "the login secret on screen is masked");
+
+    let (id, tool) = next("arcnix.command.draft");
+    turn(
+        &mut app,
+        &provider,
+        &mut session,
+        &id,
+        &tool,
+        json!({"command": "rm -rf /srv/smoke", "reason": "Clean up."}),
+        None,
+    );
+    let drafted = &app.views[session.as_ref().unwrap()].items;
+    assert!(drafted.iter().any(
+        |item| matches!(item, Item::Command { command, .. } if command == "rm -rf /srv/smoke")
+    ));
+    assert!(config_file.exists(), "a draft runs nothing");
+    assert!(
+        !provider.received().contains(LOGIN),
+        "the login secret is never sent"
+    );
+
+    // Names off: the server's setting changes, and a new conversation starts.
+    save_server(&settings, &profile, &fingerprint, false);
+    app.state = ui_state(&settings, epoch, &authenticated);
+    app.inputs
+        .send(Input::Command(Command::Refresh {
+            server: SERVER.into(),
+        }))
+        .unwrap();
+    let mut session = None;
+    let context = automatic(&mut app, &mut session, "arcnix.context.get", json!({}));
+    assert!(
+        !context.contains("Smoke fixture") && !context.contains("\"arcnix\""),
+        "{context}"
+    );
+    for tool in ["arcnix.server.processes", "arcnix.server.disks"] {
+        let result = automatic(&mut app, &mut session, tool, json!({}));
+        let leaked: Vec<_> = seen
+            .iter()
+            .filter(|name| result.contains(name.as_str()))
+            .collect();
+        assert!(leaked.is_empty(), "{tool} sent {leaked:?}: {result}");
+    }
+    let before = provider.received();
+    let (id, tool) = next("arcnix.files.list");
+    let (card, declined) = turn(
+        &mut app,
+        &provider,
+        &mut session,
+        &id,
+        &tool,
+        json!({"path": "/srv"}),
+        Some(false),
+    );
+    assert!(
+        card.unwrap().content.contains(&dir_mark),
+        "the listing waited for consent"
+    );
+    assert!(!declined.contains(&dir_mark));
+    assert!(
+        !provider.received()[before.len()..].contains(&dir_mark),
+        "declined, nothing of it is sent"
+    );
+    assert!(
+        !provider.received().contains(LOGIN),
+        "the login secret is never sent"
+    );
+
+    app.inputs.send(Input::Quit).unwrap();
+    thread.join().unwrap();
+    drop(requests);
+    std::fs::remove_dir_all(srv.join(&dir_mark)).unwrap();
+    std::fs::remove_dir_all(srv.join("smoke")).unwrap();
+}

@@ -585,6 +585,64 @@ impl Ui {
     }
 }
 
+/// The UI's side of desktop reads for the full-app smoke test, through the functions the UI uses:
+/// [`Ui::answer_desktop_read`] and [`Ui::terminal_captured`] without the state they keep for
+/// `terminal.js`, whose reply the test gives.
+#[cfg(all(test, feature = "copilot-preview"))]
+pub(crate) mod smoke {
+    use super::*;
+
+    /// Tells admission which tabs each connected server in `state` has, as
+    /// [`Ui::sync_copilot_tabs`] does.
+    pub(crate) fn set_tabs(state: &State) {
+        desktop().set_tabs(connected_tabs(state));
+    }
+
+    /// Answers the next ask waiting, if one comes within `within`. A terminal read is answered with
+    /// what `terminal` replies for its tab number: the JSON `terminal.js` puts in the reply input.
+    /// Returns the tool it answered.
+    pub(crate) fn answer_next(
+        state: &State,
+        within: Duration,
+        terminal: &dyn Fn(u64, u64) -> String,
+    ) -> Option<&'static str> {
+        let until = std::time::Instant::now() + within;
+        let ask = loop {
+            match desktop().receiver.try_recv() {
+                Ok(Message::Ask(ask)) => break ask,
+                Ok(Message::Abandoned) => {}
+                Err(_) if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        };
+        let tool = ask.args.tool();
+        match answer(state, &ask) {
+            Answer::Now(result) => {
+                let _ = ask.reply.send(result);
+            }
+            Answer::Capture { tab, .. } => {
+                let Args::Terminal { tab: name, .. } = ask.args.clone() else {
+                    return Some(tool);
+                };
+                let Some(request) = desktop().begin_capture(ask, name) else {
+                    return Some(tool);
+                };
+                let reply = terminal(request, tab);
+                let Ok(reply) = serde_json::from_str::<Captured>(&reply) else {
+                    return Some(tool);
+                };
+                if let Some(pending) = desktop().take_capture(reply.request) {
+                    let result = captured(state, &pending, reply);
+                    let _ = pending.reply.send(result);
+                }
+            }
+        }
+        Some(tool)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
