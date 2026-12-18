@@ -1,0 +1,2135 @@
+//! The worker: one runtime connection's conversations, turns and cards (design: Panel, Turns,
+//! Notifications and what the panel does, Host tools).
+//!
+//! The worker owns everything that must agree with the connection:
+//!
+//! - each session's registration ([`Registrations`]), the only one the send path accepts;
+//! - the executor that answers `peer/tool/call` and holds the consent cards;
+//! - the steers and drafts ledger;
+//! - the running turn of each session, and each session's transcript as the panel shows it.
+//!
+//! Every write that reaches the model goes through [`session::start_turn`] or the same checkpoint:
+//! sends, steers and question answers. A message from another connection is ignored. When the
+//! connection ends, every registration, card and question goes with it.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use super::canonical::args_digest;
+use super::connection::{CallError, CloseReason, Connection, Event, Inbound};
+use super::conversations::{Cursor, Index, OpenRefused};
+use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
+use super::executor::{
+    self, Card, Context, Decision, Executor, Handled, Kind, ResultSink, SessionState, ToolClass,
+    ToolHost,
+};
+use super::protocol::{SteerDropped, TurnTerminal, user_rows};
+use super::runtime::{Layout, Snapshot};
+use super::servers::Identity;
+use super::session::{
+    self, Blocked, Gate, OpenError, Registrations, SendError, Ticket, checkpoint,
+};
+use super::text_policy::{SlashPolicy, guard_text};
+
+/// How long the worker waits for an answer to a request it makes during a turn.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a turn may run, waiting for the person included (design: Limits enforced by Arcnix).
+/// At the limit Arcnix interrupts it.
+pub const TURN_MAX_DURATION: Duration = Duration::from_secs(20 * 60);
+/// The notices of a reached limit.
+pub const CALL_LIMIT_NOTICE: &str = "This turn reached the limit of 24 tool calls or 512 KiB of results, so Arcnix refused later calls.";
+pub const TIME_LIMIT_NOTICE: &str = "This turn reached the 20-minute limit, so Arcnix stopped it.";
+/// How long a re-run card waits for the person: the runtime's own approval time.
+pub const RERUN_TTL: Duration = Duration::from_secs(session::APPROVAL_TTL_SECS);
+/// How long an allowed repeat waits for its call.
+pub const RERUN_DISPATCH: Duration = executor::DEFAULT_CALL_TIMEOUT;
+const UNMATCHED_RERUN: &str = "The copilot asked to repeat a server read that Arcnix could not match to this conversation. It was declined.";
+const OTHER_APPROVAL: &str =
+    "The copilot asked for an approval Arcnix does not use. It was declined.";
+const EXPIRED_RERUN: &str = "The request to repeat a server read expired.";
+
+/// One entry of a conversation as the panel shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    /// What the person sent. `confirmed` once the runtime's `user_message` for its turn arrived.
+    User {
+        turn_id: String,
+        text: String,
+        confirmed: bool,
+    },
+    /// The reply: streamed into its segment, then replaced by the persisted text.
+    Reply {
+        segment: String,
+        text: String,
+        done: bool,
+    },
+    /// The model's reasoning, shown collapsed.
+    Thinking { turn_id: String, text: String },
+    Tool {
+        tool_call_id: String,
+        name: String,
+        /// `None` while it runs; then `complete`, `error`, `skipped` or `aborted`.
+        ended: Option<String>,
+        duration_ms: Option<u64>,
+    },
+    /// The end of a turn: `completed`, `errored`, `interrupted` or `rate_limited`.
+    Ended {
+        turn_id: String,
+        outcome: String,
+        error: Option<String>,
+        tokens: Option<(u64, u64)>,
+    },
+    /// A command the model suggested; nothing ran.
+    Command { command: String, reason: String },
+    /// Something the worker tells the person.
+    Notice(String),
+}
+
+/// What applying an envelope did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// Applied; the cursor to remember when the envelope carried one.
+    Applied(Option<Cursor>),
+    /// At or below the highest `seq` already applied on its thread.
+    Duplicate,
+    /// A payload the panel does not show, or one it cannot read.
+    Ignored,
+}
+
+/// A conversation's entries, deduplicated by thread and sequence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Transcript {
+    items: Vec<Item>,
+    applied: HashMap<String, u64>,
+}
+
+impl Transcript {
+    fn from_history(data: &Value) -> Result<Self, String> {
+        let rows = data["messages"]
+            .as_array()
+            .ok_or("Missing conversation messages.")?;
+        let mut transcript = Self::default();
+        for (index, row) in rows.iter().enumerate() {
+            let role = row["role"].as_str().ok_or("Missing message role.")?;
+            if !matches!(role, "user" | "assistant") {
+                continue;
+            }
+            let text = row["content"]
+                .as_str()
+                .ok_or("Missing message content.")?
+                .to_owned();
+            let item = if role == "user" {
+                Item::User {
+                    turn_id: row["thread_id"].as_str().unwrap_or_default().to_owned(),
+                    text,
+                    confirmed: true,
+                }
+            } else {
+                Item::Reply {
+                    segment: format!("history-{index}"),
+                    text,
+                    done: true,
+                }
+            };
+            transcript.items.push(item);
+        }
+        Ok(transcript)
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    fn sent(&mut self, turn_id: &str, text: &str) {
+        self.items.push(Item::User {
+            turn_id: turn_id.to_owned(),
+            text: text.to_owned(),
+            confirmed: false,
+        });
+    }
+
+    fn notice(&mut self, text: &str) {
+        self.items.push(Item::Notice(text.to_owned()));
+    }
+
+    /// Applies one `projection/envelope` notification.
+    pub fn apply(&mut self, params: &Value) -> Applied {
+        let (Some(thread), Some(seq), Some(turn_id), Some(payload)) = (
+            params.get("thread_id").and_then(Value::as_str),
+            params.get("seq").and_then(Value::as_u64),
+            params.get("turn_id").and_then(Value::as_str),
+            params.get("payload"),
+        ) else {
+            return Applied::Ignored;
+        };
+        if self.applied.get(thread).is_some_and(|&last| seq <= last) {
+            return Applied::Duplicate;
+        }
+        let data = payload.get("data").unwrap_or(&Value::Null);
+        let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::to_owned);
+        let shown = match payload.get("type").and_then(Value::as_str) {
+            Some("user_message") => {
+                let text = text("text").unwrap_or_default();
+                let optimistic = self.items.iter_mut().find(|item| {
+                    matches!(item, Item::User { turn_id: t, confirmed: false, .. } if t == turn_id)
+                });
+                match optimistic {
+                    Some(Item::User { confirmed, .. }) => *confirmed = true,
+                    _ => self.items.push(Item::User {
+                        turn_id: turn_id.to_owned(),
+                        text,
+                        confirmed: true,
+                    }),
+                }
+                true
+            }
+            Some(kind @ ("assistant_delta" | "assistant_persisted")) => {
+                let (Some(segment), Some(part)) = (text("assistant_segment_id"), text("text"))
+                else {
+                    return Applied::Ignored;
+                };
+                let persisted = kind == "assistant_persisted";
+                let existing = self
+                    .items
+                    .iter_mut()
+                    .find(|item| matches!(item, Item::Reply { segment: s, .. } if *s == segment));
+                match existing {
+                    Some(Item::Reply { done: true, .. }) => {}
+                    Some(Item::Reply { text, done, .. }) => {
+                        if persisted {
+                            *text = part;
+                            *done = true;
+                        } else {
+                            text.push_str(&part);
+                        }
+                    }
+                    _ => self.items.push(Item::Reply {
+                        segment,
+                        text: part,
+                        done: persisted,
+                    }),
+                }
+                true
+            }
+            Some("reasoning_delta") => {
+                let part = text("text").unwrap_or_default();
+                match self.items.last_mut() {
+                    Some(Item::Thinking { turn_id: t, text }) if t == turn_id => {
+                        text.push_str(&part);
+                    }
+                    _ => self.items.push(Item::Thinking {
+                        turn_id: turn_id.to_owned(),
+                        text: part,
+                    }),
+                }
+                true
+            }
+            Some("tool_start") => match (text("tool_call_id"), text("name")) {
+                (Some(tool_call_id), Some(name)) => {
+                    self.items.push(Item::Tool {
+                        tool_call_id,
+                        name,
+                        ended: None,
+                        duration_ms: None,
+                    });
+                    true
+                }
+                _ => false,
+            },
+            Some("tool_end") => {
+                let id = text("tool_call_id");
+                let tool = self.items.iter_mut().rev().find(|item| {
+                    matches!(item, Item::Tool { tool_call_id, ended: None, .. } if Some(tool_call_id) == id.as_ref())
+                });
+                if let Some(Item::Tool {
+                    ended, duration_ms, ..
+                }) = tool
+                {
+                    *ended = Some(text("status").unwrap_or_else(|| "complete".into()));
+                    *duration_ms = data.get("duration_ms").and_then(Value::as_u64);
+                }
+                true
+            }
+            Some("turn_terminal") => {
+                let usage = data.get("token_usage");
+                let count = |key: &str| {
+                    usage
+                        .and_then(|usage| usage.get(key))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                };
+                self.items.push(Item::Ended {
+                    turn_id: turn_id.to_owned(),
+                    outcome: text("outcome").unwrap_or_else(|| "completed".into()),
+                    error: data
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    tokens: usage.map(|_| (count("input_tokens"), count("output_tokens"))),
+                });
+                true
+            }
+            _ => false,
+        };
+        if !shown {
+            return Applied::Ignored;
+        }
+        self.applied.insert(thread.to_owned(), seq);
+        Applied::Applied(
+            params
+                .get("cursor")
+                .and_then(|cursor| serde_json::from_value(cursor.clone()).ok()),
+        )
+    }
+}
+
+/// A question the model asked with `ask_user_question`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub question_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub title: String,
+    pub body: String,
+    /// The structured questions, as the runtime sent them.
+    pub questions: Value,
+}
+
+/// The runtime asks to repeat a content read whose outcome is unknown (design: Re-run path, stage
+/// 1): the intent, frozen from its `approval/requested`, and the card the panel shows for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RerunCard {
+    pub approval_id: String,
+    /// The call it lets through once allowed.
+    pub rerun: executor::Rerun,
+    pub args: Value,
+    /// Allowed: the card is gone and the call is awaited.
+    pub allowed: bool,
+    /// Until when it can be answered, or once allowed, until when its call may come.
+    pub until: Instant,
+}
+
+/// Writes `peer/tool/result` on the connection the call came from, and nowhere else.
+pub struct Sink(Arc<Connection>);
+
+impl ResultSink for Sink {
+    fn write_result(&self, generation: u64, params: Value) -> Result<(), String> {
+        if generation != self.0.generation() {
+            return Err("the runtime connection was replaced".into());
+        }
+        // The answer is read by the connection; nothing waits for it here.
+        self.0
+            .begin("peer/tool/result", params)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// What the send path checks, apart from what the worker holds.
+pub struct Checks<'a> {
+    pub snapshot: &'a Snapshot,
+    pub layout: &'a Layout,
+    pub settings: &'a Path,
+    pub index: &'a Index,
+    pub identity: &'a Identity,
+    pub permitted: &'a BTreeMap<String, ToolClass>,
+}
+
+/// Where a conversation's messages go, for its drafts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bound {
+    pub conversation: String,
+    pub server: String,
+    pub account: String,
+}
+
+/// Why a conversation could not be opened.
+#[derive(Debug)]
+pub enum OpenFailed {
+    Refused(OpenRefused),
+    Open(OpenError),
+    /// The index could not record the open.
+    Index(String),
+    /// The connection was retired, or replaced while the session was opening.
+    Retired,
+}
+
+/// A conversation as a restart hands it to the next worker.
+#[derive(Clone, Debug)]
+pub struct Carried {
+    pub session: String,
+    pub bound: Bound,
+    pub transcript: Transcript,
+    /// The text of the turn the restart interrupted, offered back to the person.
+    pub interrupted: Option<String>,
+}
+
+/// What a send did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// A new turn.
+    Turn(String),
+    /// The running turn took the text as a steer.
+    Steered,
+    /// The running turn refused the steer; the text is a draft in the composer's list.
+    SteerRefused,
+}
+
+pub struct Worker<H: ToolHost> {
+    connection: Arc<Connection>,
+    registrations: Registrations,
+    executor: Executor<H, Sink>,
+    pub(super) ledger: Ledger,
+    /// The running turn of each session.
+    running: HashMap<String, String>,
+    /// When each session's running turn started.
+    since: HashMap<String, Instant>,
+    /// Each turn's reached limits, by notice, so each is noted once.
+    limited: HashSet<(String, &'static str)>,
+    transcripts: HashMap<String, Transcript>,
+    bound: HashMap<String, Bound>,
+    cards: BTreeMap<String, Card>,
+    questions: BTreeMap<String, Question>,
+    /// Re-run intents, by approval id.
+    reruns: BTreeMap<String, RerunCard>,
+    closed: Option<CloseReason>,
+}
+
+impl<H: ToolHost> Worker<H> {
+    /// A worker for a runtime that was started and handshaken for `snapshot`.
+    pub fn new(connection: Arc<Connection>, snapshot: &Snapshot, host: Arc<H>) -> Self {
+        let generation = connection.generation();
+        let context = Context {
+            generation,
+            retired: false,
+            revision: snapshot.settings_revision(),
+            recipient: snapshot.recipient().to_owned(),
+            sessions: HashMap::new(),
+        };
+        let sink = Arc::new(Sink(Arc::clone(&connection)));
+        Self {
+            registrations: Registrations::new(generation),
+            executor: Executor::new(context, host, sink),
+            connection,
+            ledger: Ledger::default(),
+            running: HashMap::new(),
+            since: HashMap::new(),
+            limited: HashSet::new(),
+            transcripts: HashMap::new(),
+            bound: HashMap::new(),
+            cards: BTreeMap::new(),
+            questions: BTreeMap::new(),
+            reruns: BTreeMap::new(),
+            closed: None,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.connection.generation()
+    }
+
+    /// Why the connection ended, once it has.
+    pub fn closed(&self) -> Option<CloseReason> {
+        self.closed
+    }
+
+    /// Opens a conversation's session and registers `tools` for it. Any earlier registration of
+    /// the session is invalidated first, and stays so when this fails.
+    pub fn open(
+        &mut self,
+        index: &mut Index,
+        session_id: &str,
+        bound: Bound,
+        identity: executor::Identity,
+        tools: BTreeMap<String, ToolClass>,
+    ) -> Result<(), OpenFailed> {
+        self.unregister(session_id, &identity, &tools);
+        if self.closed.is_some() || self.connection.is_retired() {
+            return Err(OpenFailed::Retired);
+        }
+        let opening = index.opening(session_id).map_err(OpenFailed::Refused)?;
+        let opened = session::open(&self.connection, session_id, &opening, &tools, CALL_TIMEOUT)
+            .map_err(OpenFailed::Open)?;
+        index
+            .opened(session_id, opened.tool_list_version, opened.cursor)
+            .map_err(|error| OpenFailed::Index(error.to_string()))?;
+        self.registrations
+            .record(session_id, opened.registration, tools.clone())
+            .map_err(|_| OpenFailed::Retired)?;
+        self.voided(self.executor.session_changed(
+            session_id,
+            Some(SessionState {
+                identity,
+                registration: Some(opened.registration),
+                tools,
+            }),
+        ));
+        self.bound.insert(session_id.to_owned(), bound);
+        self.transcripts.entry(session_id.to_owned()).or_default();
+        Ok(())
+    }
+
+    /// The server's permission or identity changed: the session's registration no longer holds,
+    /// and its open cards are answered. Open the session again to register what is allowed now.
+    pub fn unregister(
+        &mut self,
+        session_id: &str,
+        identity: &executor::Identity,
+        tools: &BTreeMap<String, ToolClass>,
+    ) {
+        self.registrations.invalidate(session_id);
+        let state = SessionState {
+            identity: identity.clone(),
+            registration: None,
+            tools: tools.clone(),
+        };
+        self.voided(self.executor.session_changed(session_id, Some(state)));
+    }
+
+    /// The session may not use its tools any more (its server identity or account changed, or the
+    /// server became unavailable): its registration is gone and its open cards are answered
+    /// without sending anything. Its transcript stays readable.
+    pub fn revoke(&mut self, session_id: &str) {
+        self.registrations.invalidate(session_id);
+        self.voided(self.executor.session_changed(session_id, None));
+        self.end_reruns(|card| card.rerun.session_id == session_id);
+    }
+
+    /// What a restart carries over for a session: its server, its transcript, and the text of a
+    /// turn the restart interrupts.
+    pub fn carry(&self) -> Vec<Carried> {
+        self.bound
+            .iter()
+            .map(|(session, bound)| {
+                let transcript = self.transcripts.get(session).cloned().unwrap_or_default();
+                let interrupted = self.running.get(session).and_then(|turn| {
+                    transcript.items().iter().find_map(|item| match item {
+                        Item::User { turn_id, text, .. } if turn_id == turn => Some(text.clone()),
+                        _ => None,
+                    })
+                });
+                Carried {
+                    session: session.clone(),
+                    bound: bound.clone(),
+                    transcript,
+                    interrupted,
+                }
+            })
+            .collect()
+    }
+
+    /// Read the local transcript without opening a session or registering any tools.
+    pub(super) fn history(&self, session: &str) -> Result<Transcript, String> {
+        let data = self
+            .connection
+            .call(
+                "session/hydrate",
+                json!({"session_id": session}),
+                CALL_TIMEOUT,
+            )
+            .map_err(|error| error.to_string())?;
+        Transcript::from_history(&data)
+    }
+
+    /// Shows a carried conversation again, before or without opening its session.
+    pub fn adopt(&mut self, carried: Carried) {
+        let mut transcript = carried.transcript;
+        if carried.interrupted.is_some() {
+            transcript.notice(
+                "The copilot restarted with the new settings, and the reply was interrupted.",
+            );
+        }
+        self.transcripts.insert(carried.session.clone(), transcript);
+        self.bound.insert(carried.session, carried.bound);
+    }
+
+    /// What a send captures when the person presses Send.
+    pub fn ticket(&self, session_id: &str) -> Option<Ticket> {
+        self.registrations.ticket(session_id)
+    }
+
+    fn gate<'a>(&'a self, checks: &'a Checks) -> Gate<'a> {
+        Gate {
+            snapshot: checks.snapshot,
+            layout: checks.layout,
+            settings: checks.settings,
+            index: checks.index,
+            identity: checks.identity,
+            permitted: checks.permitted,
+            registrations: &self.registrations,
+        }
+    }
+
+    /// Sends `text`: a new turn, or a steer when the session's turn is still running.
+    pub fn send(
+        &mut self,
+        checks: &Checks,
+        ticket: &Ticket,
+        text: &str,
+    ) -> Result<Sent, SendError> {
+        let session_id = ticket.session_id.as_str();
+        if let Some(turn_id) = self.running.get(session_id).cloned() {
+            return self.steer(checks, ticket, &turn_id, text);
+        }
+        let turn_id = session::start_turn(
+            &self.connection,
+            &self.gate(checks),
+            ticket,
+            text,
+            CALL_TIMEOUT,
+        )?;
+        self.ledger
+            .record_prompt(session_id, &turn_id, vec![text.to_owned()]);
+        self.running.insert(session_id.to_owned(), turn_id.clone());
+        self.since.insert(session_id.to_owned(), Instant::now());
+        self.transcripts
+            .entry(session_id.to_owned())
+            .or_default()
+            .sent(&turn_id, text);
+        Ok(Sent::Turn(turn_id))
+    }
+
+    fn steer(
+        &mut self,
+        checks: &Checks,
+        ticket: &Ticket,
+        turn_id: &str,
+        text: &str,
+    ) -> Result<Sent, SendError> {
+        let text = guard_text(text, SlashPolicy::Refuse).map_err(SendError::Command)?;
+        checkpoint(&self.gate(checks), self.generation(), ticket).map_err(SendError::Blocked)?;
+        let session_id = ticket.session_id.as_str();
+        let destination = self.destination(session_id, checks.snapshot.recipient());
+        let id = self
+            .ledger
+            .record_steer(destination, self.generation(), turn_id, &text);
+        let answer = self.connection.call(
+            "turn/steer",
+            json!({
+                "session_id": session_id,
+                "expected_turn_id": turn_id,
+                "require_active": true,
+                "input": [{"kind": "text", "text": text}],
+            }),
+            CALL_TIMEOUT,
+        );
+        let accepted = answer
+            .as_ref()
+            .is_ok_and(|answer| answer.get("steered") == Some(&Value::Bool(true)));
+        match self.ledger.on_steer_answer(id, accepted) {
+            SteerAnswer::Refused(_) => Ok(Sent::SteerRefused),
+            SteerAnswer::ConsumedLate => {
+                self.settle(session_id, &[id]);
+                Ok(Sent::Steered)
+            }
+            SteerAnswer::Waiting => Ok(Sent::Steered),
+        }
+    }
+
+    fn destination(&self, session_id: &str, recipient: &str) -> Destination {
+        let bound = self.bound.get(session_id);
+        Destination {
+            conversation: bound.map(|b| b.conversation.clone()).unwrap_or_default(),
+            session_id: session_id.to_owned(),
+            recipient: recipient.to_owned(),
+            server: bound.map(|b| b.server.clone()).unwrap_or_default(),
+            account: bound.map(|b| b.account.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Asks the runtime to stop the session's running turn.
+    pub fn interrupt(&self, session_id: &str) -> Result<(), CallError> {
+        let Some(turn_id) = self.running.get(session_id) else {
+            return Ok(());
+        };
+        self.connection
+            .call(
+                "turn/interrupt",
+                json!({"session_id": session_id, "turn_id": turn_id}),
+                CALL_TIMEOUT,
+            )
+            .map(drop)
+    }
+
+    /// Answers a question card, after the same checkpoint as a send.
+    pub fn answer(
+        &mut self,
+        checks: &Checks,
+        ticket: &Ticket,
+        question_id: &str,
+        answers: Value,
+    ) -> Result<(), SendError> {
+        match self.questions.get(question_id) {
+            Some(question)
+                if question.session_id == ticket.session_id
+                    && self.running.get(&ticket.session_id) == Some(&question.turn_id) => {}
+            _ => return Err(SendError::Blocked(Blocked::Obsolete)),
+        }
+        checkpoint(&self.gate(checks), self.generation(), ticket).map_err(SendError::Blocked)?;
+        self.questions.remove(question_id);
+        self.connection
+            .call(
+                "user_question/respond",
+                json!({
+                    "session_id": ticket.session_id,
+                    "question_id": question_id,
+                    "answers": answers,
+                }),
+                CALL_TIMEOUT,
+            )
+            .map(drop)
+            .map_err(SendError::Call)
+    }
+
+    /// The person's answer to a consent card.
+    pub fn decide(&mut self, call_id: &str, decision: Decision) -> Handled {
+        let card = self.cards.remove(call_id);
+        let handled = self.executor.decide(call_id, decision);
+        if let (Some(card), Handled::Answered(Some(Kind::LimitReached))) = (card, &handled) {
+            self.limit_reached(&card.session_id, &card.turn_id, CALL_LIMIT_NOTICE);
+        }
+        handled
+    }
+
+    /// Notes once per turn that it reached a limit.
+    fn limit_reached(&mut self, session_id: &str, turn_id: &str, notice: &'static str) {
+        if self.limited.insert((turn_id.to_owned(), notice)) {
+            self.transcripts
+                .entry(session_id.to_owned())
+                .or_default()
+                .notice(notice);
+        }
+    }
+
+    /// Answers the cards whose time ran out.
+    pub fn expire_due(&mut self, now: Instant) {
+        let expired = self.executor.expire_due(now);
+        self.voided(expired);
+        self.expire_reruns(now);
+        let over: Vec<(String, String)> = self
+            .running
+            .iter()
+            .filter(|(session, turn)| {
+                !self.limited.contains(&((*turn).clone(), TIME_LIMIT_NOTICE))
+                    && self.since.get(*session).is_some_and(|since| {
+                        now.saturating_duration_since(*since) >= TURN_MAX_DURATION
+                    })
+            })
+            .map(|(session, turn)| (session.clone(), turn.clone()))
+            .collect();
+        for (session_id, turn_id) in over {
+            // Written without waiting: the answer and the terminal frame arrive as events.
+            let params = json!({"session_id": session_id, "turn_id": turn_id});
+            let _ = self.connection.begin("turn/interrupt", params);
+            self.limit_reached(&session_id, &turn_id, TIME_LIMIT_NOTICE);
+        }
+    }
+
+    /// Ends the re-run intents whose time ran out at `now`: an open card is declined and noted, an
+    /// allowed repeat is forgotten. Run before any decision or call that a deadline governs, not
+    /// only on the periodic sweep, so a late answer or call never finds an intent still open.
+    fn expire_reruns(&mut self, now: Instant) {
+        let due: Vec<(String, String, bool)> = self
+            .reruns
+            .values()
+            .filter(|card| card.until <= now)
+            .map(|card| {
+                let session_id = card.rerun.session_id.clone();
+                (card.approval_id.clone(), session_id, card.allowed)
+            })
+            .collect();
+        for (approval_id, session_id, allowed) in due {
+            self.end_rerun(&approval_id);
+            if !allowed {
+                self.note(&session_id, EXPIRED_RERUN);
+            }
+        }
+    }
+
+    /// The SSH connection of a server identity was lost or made again.
+    pub fn identity_changed(&mut self, server: &str, account: &str, ssh_generation: Option<u64>) {
+        let voided = self
+            .executor
+            .identity_changed(server, account, ssh_generation);
+        self.voided(voided);
+        let sessions: HashSet<String> = self
+            .bound
+            .iter()
+            .filter(|(_, bound)| bound.server == server && bound.account == account)
+            .map(|(session, _)| session.clone())
+            .collect();
+        self.end_reruns(|card| sessions.contains(&card.rerun.session_id));
+    }
+
+    /// The connection is being replaced: nothing more is written on it, and nothing it held
+    /// carries over.
+    pub fn retire(&mut self) {
+        self.connection.retire();
+        self.registrations.retire();
+        let voided = self.executor.retire();
+        self.voided(voided);
+        self.cards.clear();
+        self.questions.clear();
+        // Nothing more is written on the connection: the runtime's approvals end with it.
+        self.reruns.clear();
+        self.running.clear();
+        self.since.clear();
+    }
+
+    fn voided(&mut self, call_ids: Vec<String>) {
+        for call_id in call_ids {
+            self.cards.remove(&call_id);
+        }
+    }
+
+    fn settle(&mut self, session_id: &str, consumed: &[super::drafts::SteerId]) {
+        let rows = self
+            .connection
+            .call(
+                "session/hydrate",
+                json!({"session_id": session_id}),
+                CALL_TIMEOUT,
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|hydrate| user_rows(&hydrate));
+        self.ledger
+            .settle(session_id, consumed, rows.as_deref().map_err(Clone::clone));
+    }
+
+    /// Applies what the runtime sent. Messages from another connection are ignored. Returns the
+    /// session it concerned, if any.
+    pub fn on_event(&mut self, index: &mut Index, event: Event) -> Option<String> {
+        self.on_event_at(index, event, Instant::now())
+    }
+
+    /// [`Worker::on_event`], with the deadlines it checks taken at `now`.
+    pub fn on_event_at(&mut self, index: &mut Index, event: Event, now: Instant) -> Option<String> {
+        let inbound = match event {
+            Event::Closed { generation, reason } => {
+                if generation == self.generation() {
+                    self.closed = Some(reason);
+                    self.retire();
+                }
+                return None;
+            }
+            Event::Inbound(inbound) if inbound.generation == self.generation() => inbound,
+            Event::Inbound(_) => return None,
+        };
+        if self.closed.is_some() || self.connection.is_retired() {
+            return None;
+        }
+        let Inbound { method, params, .. } = inbound;
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)?;
+        match method.as_str() {
+            "projection/envelope" => self.on_envelope(index, &session_id, &params),
+            "turn/steer_dropped" => {
+                if let Some(dropped) = SteerDropped::parse(&params) {
+                    let view = ConnectionView {
+                        generation: self.generation(),
+                        retired: self.connection.is_retired(),
+                    };
+                    self.ledger
+                        .on_steer_dropped(self.generation(), view, &dropped);
+                }
+            }
+            "peer/tool/call" => match self.on_call(&params, now) {
+                Handled::Asking(card) => {
+                    self.cards.insert(card.call_id.clone(), *card);
+                }
+                Handled::Drafted(draft) => {
+                    let transcript = self.transcripts.entry(draft.session_id).or_default();
+                    transcript.items.push(Item::Command {
+                        command: draft.command,
+                        reason: draft.reason,
+                    });
+                }
+                Handled::Answered(Some(Kind::LimitReached)) => {
+                    let turn_id = params.get("turn_id").and_then(Value::as_str);
+                    self.limit_reached(&session_id, turn_id.unwrap_or_default(), CALL_LIMIT_NOTICE);
+                }
+                _ => {}
+            },
+            "peer/tool/cancel" => {
+                if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
+                    self.executor.cancel(call_id);
+                    self.cards.remove(call_id);
+                }
+            }
+            "user_question/requested" => {
+                let text = |key: &str| {
+                    params
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let question = Question {
+                    question_id: text("question_id"),
+                    session_id: session_id.clone(),
+                    turn_id: text("turn_id"),
+                    title: text("title"),
+                    body: text("body"),
+                    questions: params.get("questions").cloned().unwrap_or(Value::Null),
+                };
+                if !question.question_id.is_empty()
+                    && self.running.get(&session_id) == Some(&question.turn_id)
+                {
+                    self.questions
+                        .insert(question.question_id.clone(), question);
+                }
+            }
+            "approval/requested" => self.on_approval(&session_id, &params, now),
+            _ => return None,
+        }
+        Some(session_id)
+    }
+
+    fn on_envelope(&mut self, index: &mut Index, session_id: &str, params: &Value) {
+        let transcript = self.transcripts.entry(session_id.to_owned()).or_default();
+        if let Applied::Applied(Some(cursor)) = transcript.apply(params) {
+            // The cursor only says where replay resumes; failing to save it replays more.
+            let _ = index.advance(session_id, cursor);
+        }
+        let Some(terminal) = TurnTerminal::from_envelope(params) else {
+            return;
+        };
+        if self.running.get(session_id) == Some(&terminal.turn_id) {
+            self.running.remove(session_id);
+            self.since.remove(session_id);
+        }
+        self.questions
+            .retain(|_, q| q.session_id != session_id || q.turn_id != terminal.turn_id);
+        self.executor.turn_ended(session_id, &terminal.turn_id);
+        let turn = terminal.turn_id.clone();
+        self.end_reruns(|card| card.rerun.session_id == session_id && card.rerun.turn_id == turn);
+        let consumed =
+            self.ledger
+                .on_turn_terminal(self.generation(), session_id, &terminal.turn_id);
+        if !consumed.is_empty() {
+            self.settle(session_id, &consumed);
+        }
+    }
+
+    /// A call, and the allowed repeat it used, if any: that intent is done. An allowed repeat
+    /// whose dispatch time ran out is forgotten first, so a late call cannot use it.
+    fn on_call(&mut self, params: &Value, now: Instant) -> Handled {
+        self.expire_reruns(now);
+        let handled = self.executor.on_call(self.generation(), params);
+        let executor = &self.executor;
+        self.reruns
+            .retain(|_, card| !card.allowed || executor.awaits_rerun(&card.rerun));
+        handled
+    }
+
+    /// The runtime asks for an approval. For an `arcnix.*` content read whose outcome is unknown,
+    /// the re-run card: its intent is frozen from the request after checking it belongs to this
+    /// connection, the session's registered tools and its running turn. Anything else is declined,
+    /// and the person is told.
+    fn on_approval(&mut self, session_id: &str, params: &Value, now: Instant) {
+        let Some(approval_id) = params
+            .get("approval_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        match self.rerun_of(session_id, params) {
+            Ok((rerun, args)) => {
+                let card = RerunCard {
+                    approval_id: approval_id.to_owned(),
+                    rerun,
+                    args,
+                    allowed: false,
+                    until: now + RERUN_TTL,
+                };
+                self.reruns.insert(approval_id.to_owned(), card);
+            }
+            Err(message) => {
+                self.respond(session_id, approval_id, false);
+                self.note(session_id, message);
+            }
+        }
+    }
+
+    fn rerun_of(
+        &self,
+        session_id: &str,
+        params: &Value,
+    ) -> Result<(executor::Rerun, Value), &'static str> {
+        let host_tool = params
+            .pointer("/typed_details/host_tool")
+            .ok_or(OTHER_APPROVAL)?;
+        let text = |value: &Value, key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .ok_or(UNMATCHED_RERUN)
+        };
+        let turn_id = text(params, "turn_id")?;
+        let tool = text(host_tool, "tool")?;
+        let tool_call_id = text(host_tool, "tool_call_id")?;
+        let args = host_tool
+            .get("args")
+            .filter(|args| args.is_object())
+            .ok_or(UNMATCHED_RERUN)?;
+        let content = self
+            .ticket(session_id)
+            .is_some_and(|ticket| ticket.tools.get(&tool) == Some(&ToolClass::Content));
+        let ambiguous = self.reruns.values().any(|card| {
+            card.rerun.session_id == session_id && card.rerun.tool_call_id == tool_call_id
+        });
+        if text(host_tool, "calling_session_id")? != session_id
+            || !content
+            || self.running.get(session_id) != Some(&turn_id)
+            || ambiguous
+            || super::args::parse(&tool, args).is_err()
+        {
+            return Err(UNMATCHED_RERUN);
+        }
+        let rerun = executor::Rerun {
+            generation: self.generation(),
+            session_id: session_id.to_owned(),
+            turn_id,
+            tool_call_id,
+            tool,
+            args_digest: args_digest(args),
+        };
+        Ok((rerun, args.clone()))
+    }
+
+    /// The person's answer to a re-run card. Allowing lets one matching call through, which still
+    /// asks before anything it reads is sent. Returns whether the card was open. A card whose time
+    /// ran out at `now` is declined as expired, whatever the answer, even if no sweep ran since.
+    pub fn rerun(&mut self, approval_id: &str, allow: bool, now: Instant) -> bool {
+        self.expire_reruns(now);
+        let Some(card) = self.reruns.get(approval_id).filter(|card| !card.allowed) else {
+            return false;
+        };
+        let session_id = card.rerun.session_id.clone();
+        // The host checked the session's binding first; the call that follows is bound again.
+        if allow {
+            let rerun = card.rerun.clone();
+            self.executor.allow_rerun(rerun);
+            if let Some(card) = self.reruns.get_mut(approval_id) {
+                card.allowed = true;
+                card.until = now + RERUN_DISPATCH;
+            }
+        } else {
+            self.reruns.remove(approval_id);
+        }
+        self.respond(&session_id, approval_id, allow);
+        true
+    }
+
+    /// Ends the re-run intents `matching` selects: an open card is declined, an allowed repeat is
+    /// forgotten. The worker alone ends them: on expiry, at the end of their turn, and when their
+    /// session, SSH connection or runtime connection goes.
+    fn end_reruns(&mut self, matching: impl Fn(&RerunCard) -> bool) {
+        let ended: Vec<String> = self
+            .reruns
+            .values()
+            .filter(|card| matching(card))
+            .map(|card| card.approval_id.clone())
+            .collect();
+        for approval_id in ended {
+            self.end_rerun(&approval_id);
+        }
+    }
+
+    fn end_rerun(&mut self, approval_id: &str) {
+        let Some(card) = self.reruns.remove(approval_id) else {
+            return;
+        };
+        if card.allowed {
+            self.executor.forget_rerun(&card.rerun);
+        } else {
+            self.respond(&card.rerun.session_id, approval_id, false);
+        }
+    }
+
+    fn respond(&self, session_id: &str, approval_id: &str, approve: bool) {
+        let decision = if approve { "approve" } else { "deny" };
+        // Written without waiting: the runtime's answer arrives as an event.
+        let _ = self.connection.begin(
+            "approval/respond",
+            json!({"session_id": session_id, "approval_id": approval_id, "decision": decision}),
+        );
+    }
+
+    fn note(&mut self, session_id: &str, message: &str) {
+        self.transcripts
+            .entry(session_id.to_owned())
+            .or_default()
+            .notice(message);
+    }
+
+    /// The re-run cards waiting for the person.
+    pub fn reruns(&self) -> impl Iterator<Item = &RerunCard> {
+        self.reruns.values().filter(|card| !card.allowed)
+    }
+
+    pub fn transcript(&self, session_id: &str) -> Option<&Transcript> {
+        self.transcripts.get(session_id)
+    }
+
+    /// Every opened session, with its server.
+    pub fn sessions(&self) -> Vec<(String, String)> {
+        self.bound
+            .iter()
+            .map(|(session, bound)| (session.clone(), bound.server.clone()))
+            .collect()
+    }
+
+    /// The server a session was opened or shown for.
+    pub fn server_of(&self, session_id: &str) -> Option<String> {
+        self.bound.get(session_id).map(|bound| bound.server.clone())
+    }
+
+    /// The sessions opened for a server.
+    pub fn sessions_of(&self, server: &str) -> Vec<String> {
+        self.bound
+            .iter()
+            .filter(|(_, bound)| bound.server == server)
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
+    pub fn running(&self, session_id: &str) -> Option<&str> {
+        self.running.get(session_id).map(String::as_str)
+    }
+
+    pub fn cards(&self) -> impl Iterator<Item = &Card> {
+        self.cards.values()
+    }
+
+    pub fn questions(&self) -> impl Iterator<Item = &Question> {
+        self.questions.values()
+    }
+
+    /// The drafts offered for a conversation.
+    pub fn drafts<'a>(&'a self, conversation: &'a str) -> impl Iterator<Item = &'a Draft> {
+        self.ledger.offered(conversation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::super::canonical::args_digest;
+    use super::super::conversations::Opening;
+    use super::super::servers::{self, Level, Permission};
+    use super::super::session::tests::{
+        Answer, Asked, World, all_tools, faithful, methods, runtime,
+    };
+    use super::*;
+
+    struct Host;
+    impl ToolHost for Host {
+        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+            Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
+        }
+        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    fn host_identity() -> executor::Identity {
+        executor::Identity {
+            server: "server-1".into(),
+            account: "deploy".into(),
+            ssh_generation: Some(1),
+        }
+    }
+
+    fn bound(world: &World) -> Bound {
+        Bound {
+            conversation: world.a.clone(),
+            server: "server-1".into(),
+            account: "deploy".into(),
+        }
+    }
+
+    /// A worker on a scripted runtime, with conversation A opened with every M1 tool.
+    fn opened(world: &mut World, answer: Answer) -> (Worker<Host>, Asked) {
+        let (connection, asked) = runtime(answer);
+        let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(Host));
+        let a = world.a.clone();
+        let bound = bound(world);
+        worker
+            .open(&mut world.index, &a, bound, host_identity(), all_tools())
+            .unwrap();
+        (worker, asked)
+    }
+
+    fn checks<'a>(world: &'a World, permitted: &'a BTreeMap<String, ToolClass>) -> Checks<'a> {
+        Checks {
+            snapshot: &world.snapshot,
+            layout: &world.layout,
+            settings: &world.settings,
+            index: &world.index,
+            identity: &world.identity,
+            permitted,
+        }
+    }
+
+    fn inbound(generation: u64, method: &str, params: Value) -> Event {
+        Event::Inbound(Inbound {
+            generation,
+            seq: 0,
+            method: method.into(),
+            params,
+            id: None,
+        })
+    }
+
+    fn envelope(session: &str, turn: &str, seq: u64, kind: &str, data: Value) -> Value {
+        json!({
+            "session_id": session, "thread_id": turn, "turn_id": turn, "seq": seq,
+            "cursor": {"stream": session, "seq": 100 + seq},
+            "payload": {"type": kind, "data": data},
+        })
+    }
+
+    fn written(asked: &Asked, method: &str) -> Vec<Value> {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, params)| params.clone())
+            .collect()
+    }
+
+    /// What was written without waiting for its answer, once `count` requests arrived.
+    fn arrived(asked: &Asked, method: &str, count: usize) -> Vec<Value> {
+        for _ in 0..200 {
+            if written(asked, method).len() >= count {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        written(asked, method)
+    }
+
+    /// A turn: the optimistic message, the streamed reply replaced by its persisted text, a tool
+    /// card, and the terminal with its usage. Replays and other connections change nothing; the
+    /// cursor is kept for the next reopen.
+    #[test]
+    fn a_turn_streams_into_its_transcript_once() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let Sent::Turn(turn) = worker
+            .send(&checks(&world, &permitted), &ticket, "Why is nginx down?")
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        assert_eq!(written(&asked, "turn/start").len(), 1);
+        assert_eq!(worker.running(&a), Some(turn.as_str()));
+
+        let g = worker.generation();
+        let frames = [
+            envelope(
+                &a,
+                &turn,
+                1,
+                "user_message",
+                json!({"text": "Why is nginx down?"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                2,
+                "assistant_delta",
+                json!({"text": "Let me ", "assistant_segment_id": "s1"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                3,
+                "assistant_delta",
+                json!({"text": "check.", "assistant_segment_id": "s1"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                3,
+                "assistant_delta",
+                json!({"text": "check.", "assistant_segment_id": "s1"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                4,
+                "tool_start",
+                json!({"tool_call_id": "tc-1", "name": "arcnix_server_services"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                5,
+                "tool_end",
+                json!({"tool_call_id": "tc-1", "status": "complete", "duration_ms": 40}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                6,
+                "assistant_persisted",
+                json!({"text": "Let me check. It stopped.", "assistant_segment_id": "s1", "meta": {}}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                7,
+                "turn_terminal",
+                json!({"outcome": "completed", "token_usage": {"input_tokens": 10, "output_tokens": 2}}),
+            ),
+            // Replays after the terminal.
+            envelope(
+                &a,
+                &turn,
+                1,
+                "user_message",
+                json!({"text": "Why is nginx down?"}),
+            ),
+            envelope(
+                &a,
+                &turn,
+                4,
+                "tool_start",
+                json!({"tool_call_id": "tc-1", "name": "arcnix_server_services"}),
+            ),
+        ];
+        for frame in frames {
+            worker.on_event(&mut world.index, inbound(g, "projection/envelope", frame));
+        }
+        worker.on_event(
+            &mut world.index,
+            inbound(
+                g + 1,
+                "projection/envelope",
+                envelope(&a, &turn, 8, "user_message", json!({"text": "forged"})),
+            ),
+        );
+        assert_eq!(
+            worker.transcript(&a).unwrap().items(),
+            [
+                Item::User {
+                    turn_id: turn.clone(),
+                    text: "Why is nginx down?".into(),
+                    confirmed: true
+                },
+                Item::Reply {
+                    segment: "s1".into(),
+                    text: "Let me check. It stopped.".into(),
+                    done: true
+                },
+                Item::Tool {
+                    tool_call_id: "tc-1".into(),
+                    name: "arcnix_server_services".into(),
+                    ended: Some("complete".into()),
+                    duration_ms: Some(40)
+                },
+                Item::Ended {
+                    turn_id: turn.clone(),
+                    outcome: "completed".into(),
+                    error: None,
+                    tokens: Some((10, 2))
+                },
+            ]
+        );
+        assert_eq!(worker.running(&a), None);
+        assert_eq!(
+            world.index.opening(&a),
+            Ok(Opening::Existing {
+                tool_list_version: 3,
+                after: Some(Cursor {
+                    stream: a.clone(),
+                    seq: 107
+                }),
+            })
+        );
+    }
+
+    /// Text sent while a turn runs steers it, after the same checks as a send. A refused steer is a
+    /// draft for its conversation, and text that would run a command is never written.
+    #[test]
+    fn a_send_during_a_turn_steers_it() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(
+            &mut world,
+            Box::new(|method, params| match method {
+                "turn/steer" => json!({"steered": false}),
+                _ => faithful(method, params),
+            }),
+        );
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let checks = super::tests::checks(&world, &permitted);
+        let Sent::Turn(turn) = worker.send(&checks, &ticket, "Check nginx").unwrap() else {
+            panic!("a new turn")
+        };
+        assert!(matches!(
+            worker.send(&checks, &ticket, "/model other"),
+            Err(SendError::Command(_))
+        ));
+        let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
+        let elsewhere = Checks {
+            identity: &other,
+            ..super::tests::checks(&world, &permitted)
+        };
+        assert!(matches!(
+            worker.send(&elsewhere, &ticket, "and the disk"),
+            Err(SendError::Blocked(Blocked::Conversation(_)))
+        ));
+        assert_eq!(
+            worker.send(&checks, &ticket, "and the disk"),
+            Ok(Sent::SteerRefused)
+        );
+        let steers = written(&asked, "turn/steer");
+        assert_eq!(steers.len(), 1);
+        assert_eq!(
+            steers[0],
+            json!({"session_id": a, "expected_turn_id": turn, "require_active": true,
+                   "input": [{"kind": "text", "text": "and the disk"}]})
+        );
+        let drafts: Vec<_> = worker.drafts(&a).map(|d| d.text.clone()).collect();
+        assert_eq!(drafts, ["and the disk"]);
+        assert_eq!(written(&asked, "turn/start").len(), 1);
+    }
+
+    /// Cards and questions belong to the connection: content calls open a card, cancels and
+    /// decisions close it, an approval request is declined with a notice, a question is answered
+    /// after the checkpoint, and the connection's end takes everything with it.
+    #[test]
+    fn cards_and_questions_end_with_their_connection() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let g = worker.generation();
+        let permitted = all_tools();
+        let call = |n: u32| {
+            let args = json!({"path": "/etc/nginx/nginx.conf"});
+            json!({
+                "call_id": format!("call-{n}"), "session_id": a, "turn_id": "T",
+                "tool_call_id": format!("tc-{n}"), "name": "arcnix.files.read",
+                "args_digest": args_digest(&args), "args": args, "tools_version": 1,
+                "confirm_required": true, "timeout_ms": 180_000,
+            })
+        };
+        for n in [1, 2] {
+            worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(n)));
+        }
+        let cards: Vec<_> = worker.cards().map(|c| c.call_id.clone()).collect();
+        assert_eq!(cards, ["call-1", "call-2"]);
+        let card = worker.cards().next().unwrap();
+        assert_eq!(card.server, "server-1");
+        assert_eq!(card.recipient, world.snapshot.recipient());
+        worker.on_event(
+            &mut world.index,
+            inbound(
+                g,
+                "peer/tool/cancel",
+                json!({"session_id": a, "call_id": "call-2"}),
+            ),
+        );
+        assert!(matches!(
+            worker.decide("call-1", Decision::Decline),
+            Handled::Answered(Some(_))
+        ));
+        assert_eq!(worker.cards().count(), 0);
+        let results = arrived(&asked, "peer/tool/result", 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["call_id"], "call-1");
+
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "approval/requested", json!({
+                "session_id": a, "approval_id": "ap-1", "turn_id": "T", "tool_name": "arcnix_files_read",
+                "title": "Run again?", "body": "", "typed_details": {"host_tool": {}},
+            })),
+        );
+        assert_eq!(
+            arrived(&asked, "approval/respond", 1),
+            [json!({"session_id": a, "approval_id": "ap-1", "decision": "deny"})]
+        );
+        assert!(matches!(
+            worker.transcript(&a).unwrap().items().last(),
+            Some(Item::Notice(_))
+        ));
+
+        worker.running.insert(a.clone(), "T".into());
+        let question = |id: &str| {
+            json!({"session_id": a, "question_id": id, "turn_id": "T", "title": "Which?",
+                   "body": "Pick one", "questions": []})
+        };
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("q-1")),
+        );
+        let ticket = worker.ticket(&a).unwrap();
+        let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
+        let elsewhere = Checks {
+            identity: &other,
+            ..checks(&world, &permitted)
+        };
+        assert!(matches!(
+            worker.answer(&elsewhere, &ticket, "q-1", json!([])),
+            Err(SendError::Blocked(Blocked::Conversation(_)))
+        ));
+        assert_eq!(worker.questions().count(), 1, "still waiting for an answer");
+        worker
+            .answer(
+                &checks(&world, &permitted),
+                &ticket,
+                "q-1",
+                json!([{"free_text": "web"}]),
+            )
+            .unwrap();
+        assert_eq!(written(&asked, "user_question/respond").len(), 1);
+        assert_eq!(
+            worker.answer(&checks(&world, &permitted), &ticket, "q-1", json!([])),
+            Err(SendError::Blocked(Blocked::Obsolete)),
+            "answered once"
+        );
+
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("old")),
+        );
+        assert_eq!(worker.questions().count(), 1);
+        worker.running.insert(a.clone(), "next".into());
+        assert_eq!(
+            worker.answer(&checks(&world, &permitted), &ticket, "old", json!([])),
+            Err(SendError::Blocked(Blocked::Obsolete))
+        );
+        let terminal = envelope(
+            &a,
+            "T",
+            1,
+            "turn_terminal",
+            json!({"outcome":"interrupted"}),
+        );
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "projection/envelope", terminal),
+        );
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("late")),
+        );
+        assert_eq!(worker.questions().count(), 0);
+        assert_eq!(written(&asked, "user_question/respond").len(), 1);
+        worker.running.insert(a.clone(), "T".into());
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(3)));
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("q-2")),
+        );
+        worker.on_event(
+            &mut world.index,
+            Event::Closed {
+                generation: g,
+                reason: CloseReason::EndOfStream,
+            },
+        );
+        assert_eq!(worker.cards().count(), 0);
+        assert_eq!(worker.questions().count(), 0);
+        assert_eq!(worker.ticket(&a), None);
+        assert_eq!(
+            worker.send(&checks(&world, &permitted), &ticket, "hello"),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        let bound = bound(&world);
+        assert!(matches!(
+            worker.open(&mut world.index, &a, bound, host_identity(), all_tools()),
+            Err(OpenFailed::Retired)
+        ));
+        assert_eq!(written(&asked, "turn/start").len(), 0);
+    }
+
+    /// A permission change unregisters the session at once: a send queued before it stays
+    /// refused, and a new send waits until the session is registered with the new tools.
+    #[test]
+    fn a_permission_change_holds_sends_until_registered_again() {
+        let mut world = World::new();
+        let versions = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&versions);
+        let (mut worker, asked) = opened(
+            &mut world,
+            Box::new(move |method, params| match method {
+                "peer/tools/register" => {
+                    let mut version = counter.lock().unwrap();
+                    *version += 1;
+                    super::super::session::tests::registered(params, *version)
+                }
+                _ => faithful(method, params),
+            }),
+        );
+        let a = world.a.clone();
+        let queued = worker.ticket(&a).unwrap();
+        // The SSH identity behind the session changed; its tools did not.
+        worker.unregister(&a, &host_identity(), &all_tools());
+        assert_eq!(
+            worker.send(&checks(&world, &all_tools()), &queued, "hello"),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        let lowered = servers::tools(Permission {
+            level: Level::MetadataOnly,
+            send_names: true,
+        });
+        worker.unregister(&a, &host_identity(), &lowered);
+        assert_eq!(
+            worker.send(&checks(&world, &lowered), &queued, "hello"),
+            Err(SendError::Blocked(Blocked::NotRegistered))
+        );
+        let bound = bound(&world);
+        worker
+            .open(
+                &mut world.index,
+                &a,
+                bound,
+                host_identity(),
+                lowered.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            worker.send(&checks(&world, &lowered), &queued, "hello"),
+            Err(SendError::Blocked(Blocked::Obsolete))
+        );
+        let current = worker.ticket(&a).unwrap();
+        assert_eq!(current.registration.version, 2);
+        assert!(matches!(
+            worker.send(&checks(&world, &lowered), &current, "hello"),
+            Ok(Sent::Turn(_))
+        ));
+        assert_eq!(written(&asked, "turn/start").len(), 1);
+        assert_eq!(
+            methods(&asked)
+                .iter()
+                .filter(|m| *m == "session/tool_list/set")
+                .count(),
+            0,
+            "an opened conversation's list is never set again"
+        );
+    }
+
+    /// A turn runs at most 20 minutes, waiting for the person included: then Arcnix interrupts it
+    /// once and says so. A call refused for the turn's limits is noted once.
+    #[test]
+    fn a_turn_is_stopped_at_its_time_limit() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let start = Instant::now();
+        let Sent::Turn(turn) = worker
+            .send(&checks(&world, &permitted), &ticket, "Why is nginx down?")
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let notices = |worker: &Worker<Host>, text: &str| {
+            let transcript = worker.transcript(&a).unwrap();
+            transcript
+                .items()
+                .iter()
+                .filter(|item| **item == Item::Notice(text.into()))
+                .count()
+        };
+        // The interrupt is written without waiting; the notice says whether it was.
+        worker.expire_due(start + TURN_MAX_DURATION - Duration::from_secs(1));
+        assert_eq!(
+            notices(&worker, TIME_LIMIT_NOTICE),
+            0,
+            "still within the limit"
+        );
+        let late = Instant::now() + TURN_MAX_DURATION;
+        worker.expire_due(late);
+        worker.expire_due(late + Duration::from_secs(5));
+        assert_eq!(
+            arrived(&asked, "turn/interrupt", 1),
+            [json!({"session_id": a, "turn_id": turn})]
+        );
+        assert_eq!(notices(&worker, TIME_LIMIT_NOTICE), 1);
+
+        let g = worker.generation();
+        let call = |n: u32| {
+            let args = json!({});
+            json!({
+                "call_id": format!("call-{n}"), "session_id": a, "turn_id": turn,
+                "tool_call_id": format!("tc-{n}"), "name": "arcnix.server.disks",
+                "args_digest": args_digest(&args), "args": args, "tools_version": 1,
+                "confirm_required": false, "timeout_ms": 180_000,
+            })
+        };
+        for n in 0..executor::TURN_MAX_CALLS + 3 {
+            worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(n)));
+        }
+        assert_eq!(notices(&worker, CALL_LIMIT_NOTICE), 1);
+        let ended = envelope(
+            &a,
+            &turn,
+            1,
+            "turn_terminal",
+            json!({"outcome": "interrupted"}),
+        );
+        worker.on_event(&mut world.index, inbound(g, "projection/envelope", ended));
+        assert_eq!(worker.running(&a), None);
+        worker.expire_due(late + TURN_MAX_DURATION);
+        assert_eq!(
+            written(&asked, "turn/interrupt").len(),
+            1,
+            "an ended turn is left alone"
+        );
+    }
+
+    /// A command draft appears once in its conversation, and nothing runs.
+    #[test]
+    fn a_command_draft_appears_in_its_conversation() {
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let g = worker.generation();
+        let args = json!({"command": "journalctl -u nginx -n 50", "reason": "The last errors."});
+        let call = json!({
+            "call_id": "call-1", "session_id": a, "turn_id": "T", "tool_call_id": "tc-1",
+            "name": "arcnix.command.draft", "args_digest": args_digest(&args), "args": args,
+            "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
+        });
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call.clone()));
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+        let commands: Vec<_> = worker
+            .transcript(&a)
+            .unwrap()
+            .items()
+            .iter()
+            .filter(|item| matches!(item, Item::Command { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            commands,
+            [Item::Command {
+                command: "journalctl -u nginx -n 50".into(),
+                reason: "The last errors.".into()
+            }]
+        );
+        let results = arrived(&asked, "peer/tool/result", 2);
+        assert_eq!(results[0]["data"], executor::draft_receipt());
+        assert_eq!(worker.cards().count(), 0);
+    }
+
+    /// An `approval/requested` for a content read whose outcome is unknown, and the calls that
+    /// may follow it.
+    struct Repeat {
+        session: String,
+        turn: String,
+    }
+    impl Repeat {
+        fn approval(&self, id: &str, tool_call_id: &str, args: &Value) -> Value {
+            json!({
+                "session_id": self.session, "approval_id": id, "turn_id": self.turn,
+                "tool_name": "arcnix_files_read", "title": "Run again?", "body": "",
+                "typed_details": {"kind": "host_tool", "host_tool": {
+                    "app": "arcnix", "tool": "arcnix.files.read", "args": args, "risk": "read",
+                    "outward": true, "calling_kind": "system", "calling_session_id": self.session,
+                    "tool_call_id": tool_call_id, "outcome_unknown_before": true,
+                }},
+            })
+        }
+        fn call(&self, call_id: &str, tool_call_id: &str, args: &Value, confirm: bool) -> Value {
+            json!({
+                "call_id": call_id, "session_id": self.session, "turn_id": self.turn,
+                "tool_call_id": tool_call_id, "name": "arcnix.files.read",
+                "args_digest": args_digest(args), "args": args, "tools_version": 1,
+                "confirm_required": confirm, "timeout_ms": 180_000,
+            })
+        }
+    }
+
+    fn repeating(world: &mut World) -> (Worker<Host>, Asked, Repeat) {
+        let (mut worker, asked) = opened(world, Box::new(faithful));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let Sent::Turn(turn) = worker
+            .send(&checks(world, &permitted), &ticket, "Read nginx.conf")
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        (worker, asked, Repeat { session: a, turn })
+    }
+
+    fn errors(asked: &Asked, count: usize) -> Vec<Value> {
+        arrived(asked, "peer/tool/result", count)
+            .into_iter()
+            .map(|params| params["error"]["kind"].clone())
+            .collect()
+    }
+
+    /// The re-run path (design: Re-run path). The runtime's request to repeat a content read opens
+    /// a card frozen from it. Allowing approves it once and lets exactly one matching call through,
+    /// which still opens its own consent card. A call without the app's confirmation that matches
+    /// no allowed repeat is refused, and so is a second call for the same repeat.
+    #[test]
+    fn a_repeated_read_is_asked_again_and_bound_once() {
+        let mut world = World::new();
+        let (mut worker, asked, repeat) = repeating(&mut world);
+        let g = worker.generation();
+        let args = json!({"path": "/etc/nginx/nginx.conf"});
+        let event = |worker: &mut Worker<Host>, world: &mut World, method: &str, params: Value| {
+            worker.on_event(&mut world.index, inbound(g, method, params));
+        };
+
+        // Nothing allowed: a call without the app's confirmation is refused.
+        event(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            repeat.call("c-0", "tc-0", &args, false),
+        );
+        assert_eq!(errors(&asked, 1), [json!("not_approved")]);
+        assert_eq!(worker.cards().count(), 0);
+
+        event(
+            &mut worker,
+            &mut world,
+            "approval/requested",
+            repeat.approval("ap-1", "tc-1", &args),
+        );
+        let cards: Vec<_> = worker.reruns().collect();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].rerun.tool, "arcnix.files.read");
+        assert_eq!(cards[0].args, args);
+        assert!(
+            arrived(&asked, "approval/respond", 0).is_empty(),
+            "waits for the person"
+        );
+
+        assert!(worker.rerun("ap-1", true, Instant::now()));
+        assert_eq!(
+            arrived(&asked, "approval/respond", 1),
+            [json!({"session_id": repeat.session, "approval_id": "ap-1", "decision": "approve"})]
+        );
+        assert_eq!(worker.reruns().count(), 0, "answered");
+        assert!(!worker.rerun("ap-1", true, Instant::now()), "answered once");
+
+        // Other arguments, or another tool call, do not match the allowed repeat.
+        let other = json!({"path": "/etc/passwd"});
+        event(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            repeat.call("c-1", "tc-1", &other, false),
+        );
+        event(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            repeat.call("c-2", "tc-9", &args, false),
+        );
+        assert_eq!(
+            errors(&asked, 3)[1..],
+            [json!("not_approved"), json!("not_approved")]
+        );
+
+        // The matching call is read, and asks before anything is sent.
+        event(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            repeat.call("c-3", "tc-1", &args, false),
+        );
+        let card = worker.cards().next().expect("its own consent card");
+        assert_eq!(card.call_id, "c-3");
+        assert_eq!(errors(&asked, 3).len(), 3, "nothing sent yet");
+
+        // A second call for the same repeat is refused.
+        event(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            repeat.call("c-4", "tc-1", &args, false),
+        );
+        assert_eq!(errors(&asked, 4)[3], json!("not_approved"));
+    }
+
+    /// A re-run card is declined, without asking the person, when it cannot be matched: another
+    /// session, a tool the session does not hold as content, another turn, invalid arguments, or a
+    /// second request for the same tool call. Declining a card answers deny and lets nothing
+    /// through.
+    #[test]
+    fn a_repeat_that_does_not_match_is_declined() {
+        let mut world = World::new();
+        let (mut worker, asked, repeat) = repeating(&mut world);
+        let g = worker.generation();
+        let args = json!({"path": "/etc/nginx/nginx.conf"});
+        let mut requests = Vec::new();
+        let mut other_session = repeat.approval("ap-s", "tc-s", &args);
+        other_session["typed_details"]["host_tool"]["calling_session_id"] = json!("elsewhere");
+        requests.push(other_session);
+        let mut metadata = repeat.approval("ap-m", "tc-m", &json!({}));
+        metadata["typed_details"]["host_tool"]["tool"] = json!("arcnix.server.disks");
+        requests.push(metadata);
+        let mut other_turn = repeat.approval("ap-t", "tc-t", &args);
+        other_turn["turn_id"] = json!("T-old");
+        requests.push(other_turn);
+        requests.push(repeat.approval("ap-a", "tc-a", &json!({"path": "relative"})));
+        requests.push(repeat.approval("ap-1", "tc-1", &args));
+        requests.push(repeat.approval("ap-2", "tc-1", &args));
+        for request in requests {
+            worker.on_event(&mut world.index, inbound(g, "approval/requested", request));
+        }
+        let denied: Vec<_> = arrived(&asked, "approval/respond", 5)
+            .into_iter()
+            .map(|params| (params["approval_id"].clone(), params["decision"].clone()))
+            .collect();
+        let deny = json!("deny");
+        assert_eq!(
+            denied,
+            ["ap-s", "ap-m", "ap-t", "ap-a", "ap-2"].map(|id| (json!(id), deny.clone()))
+        );
+        assert_eq!(worker.reruns().count(), 1);
+
+        assert!(worker.rerun("ap-1", false, Instant::now()));
+        let answered = arrived(&asked, "approval/respond", 6);
+        assert_eq!(answered[5]["decision"], "deny");
+        worker.on_event(
+            &mut world.index,
+            inbound(
+                g,
+                "peer/tool/call",
+                repeat.call("c-1", "tc-1", &args, false),
+            ),
+        );
+        assert_eq!(errors(&asked, 1), [json!("not_approved")]);
+    }
+
+    /// Review 6: the deadlines hold at the moment of the decision and of the call, with no sweep
+    /// in between. An answer at or after the card's time declines it as expired, whatever was
+    /// chosen, and lets nothing through; an answer just in time is taken. An allowed repeat whose
+    /// call comes at or after its dispatch time is forgotten before the call can use it; a call
+    /// just in time is let through to its own consent card.
+    #[test]
+    fn repeat_deadlines_hold_without_a_sweep() {
+        let args = json!({"path": "/etc/nginx/nginx.conf"});
+        let ms = Duration::from_millis(1);
+        let mut world = World::new();
+        let (mut worker, asked, repeat) = repeating(&mut world);
+        let g = worker.generation();
+        let t0 = Instant::now();
+        let at = |worker: &mut Worker<Host>, world: &mut World, method: &str, params, now| {
+            worker.on_event_at(&mut world.index, inbound(g, method, params), now);
+        };
+        let decisions = |asked: &Asked, count: usize| -> Vec<(Value, Value)> {
+            arrived(asked, "approval/respond", count)
+                .into_iter()
+                .map(|params| (params["approval_id"].clone(), params["decision"].clone()))
+                .collect()
+        };
+
+        // Decision time: one millisecond late, exactly at the deadline, and a late Decline. Each
+        // card is asked a second apart, so each answer is the only one due: no case is closed by
+        // another's expiry.
+        let second = Duration::from_secs(1);
+        let cases = [
+            ("ap-late", "tc-1", t0, true, RERUN_TTL + ms),
+            ("ap-edge", "tc-2", t0 + second, true, RERUN_TTL),
+            ("ap-deny", "tc-3", t0 + 2 * second, false, RERUN_TTL + ms),
+        ];
+        for (id, tc, asked_at, ..) in cases {
+            let request = repeat.approval(id, tc, &args);
+            at(
+                &mut worker,
+                &mut world,
+                "approval/requested",
+                request,
+                asked_at,
+            );
+        }
+        for (n, (id, _, asked_at, allow, after)) in cases.into_iter().enumerate() {
+            assert_eq!(
+                worker.reruns().count(),
+                3 - n,
+                "{id}: still open before its answer"
+            );
+            assert!(!worker.rerun(id, allow, asked_at + after), "{id}: refused");
+            assert_eq!(worker.reruns().count(), 2 - n, "{id}: only this card ended");
+            let last = decisions(&asked, n + 1)[n].clone();
+            assert_eq!(last, (json!(id), json!("deny")), "{id}: declined");
+        }
+        let notes = worker.transcript(&repeat.session).unwrap().items();
+        assert_eq!(notes.last(), Some(&Item::Notice(EXPIRED_RERUN.into())));
+        // Nothing was let through by the late allow.
+        let late_call = repeat.call("c-late", "tc-1", &args, false);
+        at(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            late_call,
+            t0 + RERUN_TTL + ms,
+        );
+        assert_eq!(errors(&asked, 1), [json!("not_approved")]);
+        assert_eq!(worker.cards().count(), 0);
+
+        // On-time control: allowed one millisecond before the deadline.
+        let t1 = t0 + RERUN_TTL;
+        at(
+            &mut worker,
+            &mut world,
+            "approval/requested",
+            repeat.approval("ap-on", "tc-4", &args),
+            t1,
+        );
+        let allowed_at = t1 + RERUN_TTL - ms;
+        assert!(worker.rerun("ap-on", true, allowed_at));
+        assert_eq!(decisions(&asked, 4)[3], (json!("ap-on"), json!("approve")));
+
+        // Dispatch time: the call comes exactly at its deadline, with no sweep since the answer.
+        let call = repeat.call("c-edge", "tc-4", &args, false);
+        at(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            call,
+            allowed_at + RERUN_DISPATCH,
+        );
+        assert_eq!(errors(&asked, 2)[1], json!("not_approved"));
+        assert_eq!(worker.cards().count(), 0, "no consent card for a late call");
+        // The permission was not left behind for a later call either.
+        let call = repeat.call("c-again", "tc-4", &args, false);
+        at(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            call,
+            allowed_at + RERUN_DISPATCH,
+        );
+        assert_eq!(errors(&asked, 3)[2], json!("not_approved"));
+
+        // On-time control: the call comes one millisecond before its deadline.
+        let t2 = allowed_at + RERUN_DISPATCH;
+        at(
+            &mut worker,
+            &mut world,
+            "approval/requested",
+            repeat.approval("ap-in", "tc-5", &args),
+            t2,
+        );
+        assert!(worker.rerun("ap-in", true, t2));
+        let call = repeat.call("c-in", "tc-5", &args, false);
+        at(
+            &mut worker,
+            &mut world,
+            "peer/tool/call",
+            call,
+            t2 + RERUN_DISPATCH - ms,
+        );
+        let card = worker.cards().next().expect("its own consent card");
+        assert_eq!(card.call_id, "c-in");
+        assert_eq!(errors(&asked, 3).len(), 3, "nothing sent before consent");
+    }
+
+    /// A re-run card ends with what it was asked under: its time, its turn, the session's
+    /// registration, the server's SSH connection and the runtime connection. An allowed repeat
+    /// whose call did not come is forgotten.
+    #[test]
+    fn a_repeat_ends_with_its_time_turn_and_connection() {
+        let args = json!({"path": "/etc/nginx/nginx.conf"});
+        let start = Instant::now();
+
+        // Unanswered past its time: declined and noted.
+        let mut world = World::new();
+        let (mut worker, asked, repeat) = repeating(&mut world);
+        let g = worker.generation();
+        let request = repeat.approval("ap-1", "tc-1", &args);
+        worker.on_event(&mut world.index, inbound(g, "approval/requested", request));
+        worker.expire_due(start + RERUN_TTL - Duration::from_secs(5));
+        assert_eq!(worker.reruns().count(), 1);
+        worker.expire_due(Instant::now() + RERUN_TTL);
+        assert_eq!(worker.reruns().count(), 0);
+        assert_eq!(
+            arrived(&asked, "approval/respond", 1)[0]["decision"],
+            "deny"
+        );
+        let notes = worker.transcript(&repeat.session).unwrap().items();
+        assert_eq!(notes.last(), Some(&Item::Notice(EXPIRED_RERUN.into())));
+
+        // Allowed, but its call did not come in time: forgotten.
+        let request = repeat.approval("ap-2", "tc-2", &args);
+        worker.on_event(&mut world.index, inbound(g, "approval/requested", request));
+        assert!(worker.rerun("ap-2", true, start));
+        worker.expire_due(Instant::now() + RERUN_DISPATCH);
+        let call = repeat.call("c-2", "tc-2", &args, false);
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+        assert_eq!(errors(&asked, 1), [json!("not_approved")]);
+
+        // Allowed, then the session's registration was revoked: forgotten. An open card of the
+        // session is declined.
+        let request = repeat.approval("ap-3", "tc-3", &args);
+        worker.on_event(&mut world.index, inbound(g, "approval/requested", request));
+        assert!(worker.rerun("ap-3", true, Instant::now()));
+        let request = repeat.approval("ap-7", "tc-7", &args);
+        worker.on_event(&mut world.index, inbound(g, "approval/requested", request));
+        worker.revoke(&repeat.session);
+        assert_eq!(worker.reruns().count(), 0);
+        let answered = arrived(&asked, "approval/respond", 4);
+        assert_eq!(
+            (&answered[3]["approval_id"], &answered[3]["decision"]),
+            (&json!("ap-7"), &json!("deny"))
+        );
+        let call = repeat.call("c-3", "tc-3", &args, false);
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+        assert_eq!(worker.cards().count(), 0);
+
+        // An open card goes with the SSH connection of its server, declined.
+        let mut world = World::new();
+        let (mut worker, asked, repeat) = repeating(&mut world);
+        let g = worker.generation();
+        let request = repeat.approval("ap-4", "tc-4", &args);
+        worker.on_event(&mut world.index, inbound(g, "approval/requested", request));
+        worker.identity_changed("server-1", "deploy", None);
+        assert_eq!(worker.reruns().count(), 0);
+        assert_eq!(
+            arrived(&asked, "approval/respond", 1)[0]["decision"],
+            "deny"
+        );
+
+        // And with its turn.
+        let request = repeat.approval("ap-5", "tc-5", &args);
+        worker.on_event(&mut world.index, inbound(g, "approval/requested", request));
+        assert_eq!(worker.reruns().count(), 1);
+        let outcome = json!({"outcome": "completed"});
+        let terminal = envelope(&repeat.session, &repeat.turn, 1, "turn_terminal", outcome);
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "projection/envelope", terminal),
+        );
+        assert_eq!(worker.reruns().count(), 0, "its turn ended");
+
+        // A retired connection writes nothing more, and keeps no card.
+        let mut world = World::new();
+        let (mut worker, _asked, repeat) = repeating(&mut world);
+        let g = worker.generation();
+        let request = repeat.approval("ap-6", "tc-6", &args);
+        worker.on_event(&mut world.index, inbound(g, "approval/requested", request));
+        worker.retire();
+        assert_eq!(worker.reruns().count(), 0);
+    }
+}

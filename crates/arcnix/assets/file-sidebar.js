@@ -8,11 +8,16 @@
         const frame = body.querySelector(server ? '.server-explorer' : '.files-sidebar-frame');
         const input = body.querySelector(server ? '.server-sidebar-width-input' : '.files-sidebar-width-input');
         const scale = body.getBoundingClientRect().width / body.offsetWidth || 1;
-        return {
-            frame, input, scale, width: frame.getBoundingClientRect().width / scale,
-            min: server ? 176 : 104,
-            max: Math.min(server ? 480 : 420, Math.floor(body.clientWidth * (server ? 0.45 : 0.48))),
-        };
+        const width = frame.getBoundingClientRect().width / scale;
+        let max = Math.min(server ? 480 : 420, Math.floor(body.clientWidth * (server ? 0.45 : 0.48)));
+        // A docked copilot panel and the workspace keep 660 px between them (style.css): the
+        // server sidebar may grow only into what the main panel has beyond that.
+        const main = server && body.querySelector(':scope > .main-panel');
+        const panel = main?.querySelector('.copilot-panel');
+        if (panel && getComputedStyle(panel).position !== 'absolute') {
+            max = Math.min(max, Math.floor(width + main.getBoundingClientRect().width / scale - 660));
+        }
+        return {frame, input, scale, width, min: server ? 176 : 104, max: Math.max(server ? 176 : 104, max)};
     }
     function bounded(value, {min, max}) {
         return Math.max(min, Math.min(max, Math.round(value)));

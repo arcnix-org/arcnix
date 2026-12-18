@@ -18,15 +18,22 @@
 //!   account, the settings revision, the recipient, the registration, the permission and the card's
 //!   deadline. It happens under the lock every change takes, so a change either comes first and
 //!   nothing is sent, or waits until the result is written.
+//! - **A re-run is bound once (design: Re-run path, stage 2).** A content call that arrives without
+//!   `confirm_required` follows the runtime's own approval to repeat it. It is read only when the
+//!   person allowed that repeat on a re-run card, matched by connection, session, turn, tool call,
+//!   tool and argument digest, and each allowed repeat binds one call. Any other is refused. What
+//!   it reads still opens its own card.
 //! - **Changes void their own work.** A lowered permission, a lost or replaced SSH connection, or
 //!   new settings answer the affected open cards at once. Cards of other servers are untouched.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+pub use super::args::Args;
+use super::args::{self, Unfit};
 use super::canonical::{args_digest, canonical, digest};
 use super::redaction::Redactor;
 
@@ -36,6 +43,13 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_millis(180_000);
 pub const REPORT_MARGIN: Duration = Duration::from_secs(10);
 /// The least time assumed between Octos's dispatch and Arcnix's receipt of a call.
 pub const TRANSPORT_ALLOWANCE: Duration = Duration::from_secs(2);
+
+/// Host tool calls a turn may make (design: Limits enforced by Arcnix). Later ones are refused
+/// with `limit_reached`, unread.
+pub const TURN_MAX_CALLS: u32 = 24;
+/// Result bytes a turn may receive, measured on the compact encoding sent. A result that would go
+/// past it is refused with `limit_reached`, and no card asks for it.
+pub const TURN_MAX_RESULT_BYTES: usize = 512 * 1024;
 
 /// The tools M1 registers.
 pub const M1_TOOLS: [&str; 10] = [
@@ -110,8 +124,12 @@ pub enum Kind {
     Declined,
     Expired,
     NotApproved,
-    /// The call frame itself is malformed.
+    /// The call frame or its arguments are malformed.
     InvalidArgs,
+    /// The result does not fit the result limit.
+    TooLarge,
+    /// The turn used its calls or result bytes.
+    LimitReached,
     Failed,
     Cancelled,
 }
@@ -128,6 +146,8 @@ impl Kind {
             Self::Expired => "expired",
             Self::NotApproved => "not_approved",
             Self::InvalidArgs => "invalid_args",
+            Self::TooLarge => "too_large",
+            Self::LimitReached => "limit_reached",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
@@ -146,7 +166,14 @@ impl Kind {
             Self::Declined => "The person declined.",
             Self::Expired => "The request expired before the person allowed it.",
             Self::NotApproved => "Arcnix did not approve this call.",
-            Self::InvalidArgs => "The call is malformed.",
+            Self::InvalidArgs => {
+                "The arguments do not match the tool's declaration; check its limits and ask again."
+            }
+            Self::TooLarge => "The result is too large; ask for less.",
+            Self::LimitReached => {
+                "This turn reached Arcnix's limit of tool calls or result size; answer with what \
+                 you have."
+            }
             Self::Failed => "Arcnix could not read this; ask again.",
             Self::Cancelled => "The call was cancelled.",
         }
@@ -265,6 +292,8 @@ type Occurrence = (String, String, String, String);
 pub struct Card {
     pub call_id: String,
     pub session_id: String,
+    /// The turn that made the call.
+    pub turn_id: String,
     pub tool: String,
     pub args: Value,
     pub server: String,
@@ -316,14 +345,37 @@ pub enum Handled {
     Undelivered(Option<Kind>),
     /// A repeated delivery was answered with a receipt or the earlier error kind.
     Replayed(Option<Kind>),
+    /// A command draft was answered at once with its receipt; the panel shows it.
+    Drafted(Box<CommandDraft>),
+}
+
+/// A command the model suggested, for the person to review. Nothing runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandDraft {
+    pub call_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    /// One checked line: see [`super::args`].
+    pub command: String,
+    pub reason: String,
+}
+
+/// What the model gets for a draft: it was shown, and nothing ran.
+pub fn draft_receipt() -> Value {
+    serde_json::json!({"shown": true, "ran": false})
 }
 
 /// Reads tool results from a server.
 pub trait ToolHost: Send + Sync {
-    /// Runs `tool` with `args` on the server `identity` names, through its SSH connection.
-    fn fetch(&self, tool: &str, args: &Value, identity: &Identity) -> Result<Value, String>;
+    /// Runs the checked `args` on the server `identity` names, through its SSH connection.
+    fn fetch(&self, args: &Args, identity: &Identity) -> Result<Value, String>;
     /// The secrets Arcnix holds for this server and account, removed literally from every result.
     fn known_secrets(&self, identity: &Identity) -> Vec<String>;
+    /// The ids of the terminal tabs open on this server and account: a read names one of them or
+    /// is refused. None, unless the host says otherwise.
+    fn terminal_tabs(&self, _identity: &Identity) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Writes `peer/tool/result` requests. It is called under the executor's lock, so it must only
@@ -367,10 +419,32 @@ struct Record {
     card: Option<Card>,
 }
 
+/// A repeat the person allowed: the call it lets through.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Rerun {
+    pub generation: u64,
+    pub session_id: String,
+    pub turn_id: String,
+    pub tool_call_id: String,
+    pub tool: String,
+    /// The digest of the arguments the person saw.
+    pub args_digest: String,
+}
+
 struct Inner {
     context: Context,
     records: HashMap<String, Record>,
     occurrences: HashMap<Occurrence, String>,
+    /// Allowed repeats, each binding one call.
+    reruns: HashSet<Rerun>,
+    /// Each turn's calls and result bytes so far, by session and turn.
+    turns: HashMap<(String, String), Usage>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Usage {
+    calls: u32,
+    bytes: usize,
 }
 
 pub struct Executor<H, S> {
@@ -386,6 +460,8 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 context,
                 records: HashMap::new(),
                 occurrences: HashMap::new(),
+                reruns: HashSet::new(),
+                turns: HashMap::new(),
             }),
             host,
             sink,
@@ -404,7 +480,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     /// and answered at once; a content call returns its card.
     pub fn on_call(&self, generation: u64, params: &Value) -> Handled {
         let received = Instant::now();
-        let (call, identity) = {
+        let (call, identity, args) = {
             let mut inner = self.lock();
             if generation != inner.context.generation || inner.context.retired {
                 return Handled::Silent(Silent::StaleConnection);
@@ -461,14 +537,46 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 }
                 (None, None) => {}
             }
-            let binding = if args_digest(&call.args) == call.args_digest {
-                inner.bind(&call, generation)
+            let turn = (call.session_id.clone(), call.turn_id.clone());
+            let usage = inner.turns.entry(turn).or_default();
+            usage.calls += 1;
+            let over = usage.calls > TURN_MAX_CALLS || usage.bytes >= TURN_MAX_RESULT_BYTES;
+            // Typed arguments are checked before anything is read.
+            let checked = if over {
+                Err(Kind::LimitReached)
+            } else if args_digest(&call.args) == call.args_digest {
+                let bound = inner.bind(&call, generation);
+                let rerun = Rerun {
+                    generation,
+                    session_id: call.session_id.clone(),
+                    turn_id: call.turn_id.clone(),
+                    tool_call_id: call.tool_call_id.clone(),
+                    tool: call.name.clone(),
+                    args_digest: call.args_digest.clone(),
+                };
+                match bound {
+                    // Without the app's confirmation only after an allowed repeat, once.
+                    Ok(binding)
+                        if binding.class == ToolClass::Content
+                            && !call.confirm_required
+                            && !inner.reruns.remove(&rerun) =>
+                    {
+                        Err(Kind::NotApproved)
+                    }
+                    Ok(binding) => args::parse(&call.name, &call.args)
+                        .map(|args| (binding, args))
+                        .map_err(|_| Kind::InvalidArgs),
+                    Err(kind) => Err(kind),
+                }
             } else {
                 Err(Kind::NotApproved)
             };
-            let problem = binding.as_ref().err().copied();
+            let problem = checked.as_ref().err().copied();
             inner.occurrences.insert(occurrence, call.call_id.clone());
-            let binding = binding.unwrap_or_else(|_| Binding::refused(generation));
+            let (binding, args) = match checked {
+                Ok((binding, args)) => (binding, Some(args)),
+                Err(_) => (Binding::refused(generation), None),
+            };
             let identity = Identity {
                 server: binding.server.clone(),
                 account: binding.account.clone(),
@@ -484,14 +592,35 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     card: None,
                 },
             );
-            if let Some(kind) = problem {
-                return self.answer(&mut inner, &call.call_id, Err(kind));
+            match (problem, args) {
+                // A draft reads nothing: it is answered at once and shown.
+                (None, Some(Args::Draft { command, reason })) => {
+                    let draft = CommandDraft {
+                        call_id: call.call_id.clone(),
+                        session_id: call.session_id.clone(),
+                        turn_id: call.turn_id.clone(),
+                        command,
+                        reason,
+                    };
+                    return match self.answer(&mut inner, &call.call_id, Ok(draft_receipt())) {
+                        Handled::Answered(None) => Handled::Drafted(Box::new(draft)),
+                        other => other,
+                    };
+                }
+                (None, Some(args)) => (call, identity, args),
+                (problem, _) => {
+                    let kind = problem.unwrap_or(Kind::InvalidArgs);
+                    return self.answer(&mut inner, &call.call_id, Err(kind));
+                }
             }
-            (call, identity)
         };
-
-        // Read outside the lock: it goes over SSH.
-        let result = self.host.fetch(&call.name, &call.args, &identity);
+        // Read outside the lock: it goes over SSH. A terminal tab must be this server's.
+        let result = match &args {
+            Args::Terminal { tab, .. } if !self.host.terminal_tabs(&identity).contains(tab) => {
+                Err(Kind::InvalidArgs)
+            }
+            _ => self.host.fetch(&args, &identity).map_err(|_| Kind::Failed),
+        };
         let redactor = Redactor::new(self.host.known_secrets(&identity));
 
         let mut inner = self.lock();
@@ -500,19 +629,34 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             Some(State::Cancelled) => return Handled::Silent(Silent::Cancelled),
             _ => return Handled::Silent(Silent::StaleConnection),
         }
-        let Ok(result) = result else {
-            return self.answer(&mut inner, &call.call_id, Err(Kind::Failed));
+        let result = match result {
+            Ok(result) => result,
+            Err(kind) => return self.answer(&mut inner, &call.call_id, Err(kind)),
         };
         let (redacted, redactions) = redactor.value(&result);
+        // Redacted whole, then held to the tool's limits.
+        let redacted = match args::fit(&args, redacted) {
+            Ok(fitted) => fitted,
+            Err(Unfit::Shape) => return self.answer(&mut inner, &call.call_id, Err(Kind::Failed)),
+            Err(Unfit::TooLarge) => {
+                return self.answer(&mut inner, &call.call_id, Err(Kind::TooLarge));
+            }
+        };
         let snapshot: Arc<str> = canonical(&redacted).into();
         if let Err(kind) = inner.revalidate(&call.call_id, Instant::now()) {
             return self.settle(&mut inner, &call.call_id, kind);
+        }
+        let class = inner.records[&call.call_id].binding.class;
+        let asks = class == ToolClass::Content || call.confirm_required;
+        let turn = (call.session_id.clone(), call.turn_id.clone());
+        let used = inner.turns.get(&turn).map_or(0, |usage| usage.bytes);
+        if used + snapshot.len() > TURN_MAX_RESULT_BYTES {
+            return self.answer(&mut inner, &call.call_id, Err(Kind::LimitReached));
         }
         let record = inner
             .records
             .get_mut(&call.call_id)
             .expect("the record was just read");
-        let asks = record.binding.class == ToolClass::Content || call.confirm_required;
         if !asks {
             let data = serde_json::from_str(&snapshot).expect("a snapshot is JSON");
             return self.answer(&mut inner, &call.call_id, Ok(data));
@@ -520,6 +664,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let card = Card {
             call_id: call.call_id.clone(),
             session_id: call.session_id.clone(),
+            turn_id: call.turn_id.clone(),
             tool: call.name.clone(),
             args: call.args.clone(),
             server: record.binding.server.clone(),
@@ -588,9 +733,34 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
 
     /// The current connection is being replaced: nothing more is sent on it. Returns the call ids
     /// voided.
+    /// A turn ended: its usage is forgotten.
+    pub fn turn_ended(&self, session_id: &str, turn_id: &str) {
+        let turn = (session_id.to_owned(), turn_id.to_owned());
+        self.lock().turns.remove(&turn);
+    }
+
+    /// The person allowed a repeat: one call matching it may be read without the app's
+    /// confirmation, and still asks before anything is sent.
+    pub fn allow_rerun(&self, rerun: Rerun) {
+        self.lock().reruns.insert(rerun);
+    }
+
+    /// Whether an allowed repeat still waits for its call.
+    pub fn awaits_rerun(&self, rerun: &Rerun) -> bool {
+        self.lock().reruns.contains(rerun)
+    }
+
+    /// Forgets an allowed repeat whose call did not come. The worker forgets each when its card
+    /// ends: on expiry, at the end of its turn, and when its session or SSH connection goes.
+    pub fn forget_rerun(&self, rerun: &Rerun) {
+        self.lock().reruns.remove(rerun);
+    }
+
     pub fn retire(&self) -> Vec<String> {
         let mut inner = self.lock();
         inner.context.retired = true;
+        inner.turns.clear();
+        inner.reruns.clear();
         inner.void_where(|_| true)
     }
 
@@ -670,6 +840,23 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
 
     /// Records a call's answer and writes it, under the lock.
     fn answer(&self, inner: &mut Inner, call_id: &str, outcome: Result<Value, Kind>) -> Handled {
+        let call = &inner.records[call_id].call;
+        let turn = (call.session_id.clone(), call.turn_id.clone());
+        // Within the turn's bytes, counted as they are sent; cards open at once can both fit
+        // alone, so this is checked again here.
+        let outcome = match outcome {
+            Ok(data) => {
+                let size = canonical(&data).len();
+                let usage = inner.turns.entry(turn).or_default();
+                if usage.bytes + size > TURN_MAX_RESULT_BYTES {
+                    Err(Kind::LimitReached)
+                } else {
+                    usage.bytes += size;
+                    Ok(data)
+                }
+            }
+            refused => refused,
+        };
         let record = inner
             .records
             .get_mut(call_id)
@@ -934,9 +1121,12 @@ mod tests {
         fetched: Mutex<Vec<(String, String)>>,
         /// Holds the next read until released.
         hold: Mutex<Option<Pause>>,
+        /// Each server's terminal tabs.
+        tabs: Mutex<HashMap<String, Vec<String>>>,
     }
     impl ToolHost for Host {
-        fn fetch(&self, tool: &str, _args: &Value, identity: &Identity) -> Result<Value, String> {
+        fn fetch(&self, args: &Args, identity: &Identity) -> Result<Value, String> {
+            let tool = args.tool();
             let hold = self.hold.lock().unwrap().take();
             if let Some((entered, release)) = hold {
                 let _ = entered.send(());
@@ -955,10 +1145,14 @@ mod tests {
                 .unwrap()
                 .get(&identity.server)
                 .cloned()
-                .unwrap_or(json!({"ok": true})))
+                .unwrap_or(json!({"lines": []})))
         }
         fn known_secrets(&self, _identity: &Identity) -> Vec<String> {
             vec!["s3cr3t-value".to_owned(), "k3y".to_owned()]
+        }
+        fn terminal_tabs(&self, identity: &Identity) -> Vec<String> {
+            let tabs = self.tabs.lock().unwrap();
+            tabs.get(&identity.server).cloned().unwrap_or_default()
         }
     }
     impl Host {
@@ -966,7 +1160,7 @@ mod tests {
             self.data
                 .lock()
                 .unwrap()
-                .insert(server.into(), json!({"content": content}));
+                .insert(server.into(), json!({"lines": [content], "version": "v1"}));
         }
         fn reads(&self) -> usize {
             self.fetched.lock().unwrap().len()
@@ -1112,7 +1306,11 @@ mod tests {
             );
             let sent = rig.sink.results();
             assert_eq!(sent.len(), 1, "{change}");
-            assert_eq!(sent[0]["data"], json!({"content": "A-web01"}), "{change}");
+            assert_eq!(
+                sent[0]["data"],
+                json!({"lines": ["A-web01"], "version": "v1"}),
+                "{change}"
+            );
             assert_eq!(
                 digest(&canonical(&sent[0]["data"])),
                 card.content_digest,
@@ -1120,7 +1318,7 @@ mod tests {
             );
             assert_eq!(
                 (rig.host.reads(), &*card.content),
-                (1, r#"{"content":"A-web01"}"#),
+                (1, r#"{"lines":["A-web01"],"version":"v1"}"#),
                 "{change}"
             );
         }
@@ -1221,7 +1419,10 @@ mod tests {
             .collect();
         assert_eq!(
             data,
-            [json!({"content": "A-web01"}), json!({"content": "A-web02"})]
+            [
+                json!({"lines": ["A-web01"], "version": "v1"}),
+                json!({"lines": ["A-web02"], "version": "v1"})
+            ]
         );
     }
 
@@ -1241,7 +1442,7 @@ mod tests {
             .map(|params| {
                 (
                     params["call_id"].as_str().unwrap().to_owned(),
-                    params["data"]["content"].clone(),
+                    params["data"]["lines"][0].clone(),
                 )
             })
             .collect();
@@ -1348,7 +1549,7 @@ mod tests {
         }
         // The panel's copy of the card is not what is sent.
         let mut copy = card.clone();
-        copy.content = r#"{"content":"edited"}"#.into();
+        copy.content = r#"{"lines":["edited"],"version":"v1"}"#.into();
         assert_eq!(
             rig.executor.decide(&copy.call_id, Decision::Allow),
             Handled::Answered(None)
@@ -1360,7 +1561,10 @@ mod tests {
             .filter(|params| params["ok"] == json!(true))
             .collect();
         assert_eq!(data.len(), 1);
-        assert_eq!(data[0]["data"], json!({"content": "A-web01"}));
+        assert_eq!(
+            data[0]["data"],
+            json!({"lines": ["A-web01"], "version": "v1"})
+        );
         assert_eq!(rig.host.reads(), 1);
         assert!(rig.sink.late().is_empty(), "{:?}", rig.sink.late());
     }
@@ -1534,7 +1738,7 @@ mod tests {
             assert_eq!(changing.join().unwrap(), Vec::<String>::new(), "{label}");
             let sent = rig.sink.results();
             assert_eq!(
-                (sent.len(), &sent[0]["data"]["content"]),
+                (sent.len(), &sent[0]["data"]["lines"][0]),
                 (1, &json!("A-web01")),
                 "{label}"
             );
@@ -1606,7 +1810,7 @@ mod tests {
         let card = asking(rig.deliver(&read_frame("S")));
         assert_eq!(
             &*card.content,
-            r#"{"content":"uses [redacted:known] and abc"}"#
+            r#"{"lines":["uses [redacted:known] and abc"],"version":"v1"}"#
         );
         rig.executor.decide(&card.call_id, Decision::Allow);
         assert!(!rig.sink.body().contains("k3y"));
@@ -1632,7 +1836,7 @@ mod tests {
         );
         let sent = rig.sink.results();
         assert_eq!(
-            (sent.len(), &sent[0]["data"]["content"]),
+            (sent.len(), &sent[0]["data"]["lines"][0]),
             (1, &json!("A-web01"))
         );
         // While the first delivery is still being read.
@@ -1750,5 +1954,236 @@ mod tests {
         let answered = asking(rig.deliver(&read_frame("S")));
         rig.executor.decide(&answered.call_id, Decision::Allow);
         assert!(!rig.executor.cancel(&answered.call_id));
+    }
+
+    /// Slice 5 review 3: typed arguments are checked before anything is read. Every refusal is
+    /// `invalid_args`, and the server is never asked.
+    #[test]
+    fn invalid_arguments_are_refused_before_any_read() {
+        let rig = rig();
+        let cases = [
+            ("arcnix.server.processes", json!({"server": "web-02"})),
+            ("arcnix.server.service_status", json!({"unit": ""})),
+            ("arcnix.server.service_status", json!({"unit": "--all"})),
+            ("arcnix.files.list", json!({"path": "relative/dir"})),
+            (
+                "arcnix.files.read",
+                json!({"path": "/f", "start": 9, "end": 8}),
+            ),
+            (
+                "arcnix.files.read",
+                json!({"path": "/f", "start": 1, "end": 501}),
+            ),
+            ("arcnix.server.logs", json!({"lines": 501})),
+            ("arcnix.server.logs", json!({"lines": "100"})),
+            ("arcnix.terminal.read", json!({"tab": "t-1", "lines": 201})),
+            (
+                "arcnix.command.draft",
+                json!({"command": "ls\nrm -rf ~", "reason": "x"}),
+            ),
+            (
+                "arcnix.command.draft",
+                json!({"command": "ls", "reason": "x", "run": true}),
+            ),
+        ];
+        for (tool, args) in &cases {
+            assert_eq!(
+                rig.deliver(&frame("S", tool, args.clone())),
+                Handled::Answered(Some(Kind::InvalidArgs)),
+                "{tool} {args}"
+            );
+        }
+        assert_eq!(rig.host.reads(), 0);
+        assert_eq!(
+            rig.sink.kinds(),
+            vec![Some("invalid_args".to_owned()); cases.len()]
+        );
+    }
+
+    /// A terminal read names one of its own server's tabs: another server's tab is refused before
+    /// the read, and so is any tab while the host lists none.
+    #[test]
+    fn a_terminal_tab_must_belong_to_the_calls_server() {
+        let rig = rig();
+        let terminal =
+            |session: &str, tab: &str| frame(session, "arcnix.terminal.read", json!({"tab": tab}));
+        assert_eq!(
+            rig.deliver(&terminal("S", "tab-1")),
+            Handled::Answered(Some(Kind::InvalidArgs)),
+            "no tabs listed"
+        );
+        rig.host.tabs.lock().unwrap().extend([
+            ("web-01".to_owned(), vec!["tab-1".to_owned()]),
+            ("web-02".to_owned(), vec!["tab-2".to_owned()]),
+        ]);
+        assert_eq!(
+            rig.deliver(&terminal("S", "tab-2")),
+            Handled::Answered(Some(Kind::InvalidArgs)),
+            "web-02's tab from web-01's session"
+        );
+        assert_eq!(rig.host.reads(), 0);
+        let card = asking(rig.deliver(&terminal("S", "tab-1")));
+        assert_eq!(card.server, "web-01");
+        assert_eq!(rig.host.reads(), 1);
+    }
+
+    /// Results are held to their limits after redaction: the lines asked for, newest kept for
+    /// logs; a result of the wrong shape fails, and metadata over the result limit is refused.
+    #[test]
+    fn results_are_held_to_their_limits() {
+        let rig = rig();
+        let many: Vec<String> = (0..600).map(|n| format!("line {n} k3y")).collect();
+        rig.host
+            .data
+            .lock()
+            .unwrap()
+            .insert("web-01".into(), json!({"lines": many}));
+        let card = asking(rig.deliver(&frame("S", "arcnix.server.logs", json!({}))));
+        let content: Value = serde_json::from_str(&card.content).unwrap();
+        let lines = content["lines"].as_array().unwrap();
+        assert_eq!(lines.len() as u64, args::LOG_LINES_DEFAULT);
+        assert_eq!(lines[0], json!("line 500 [redacted:known]"));
+        assert_eq!(content["omitted_lines"], json!(500));
+
+        rig.host
+            .data
+            .lock()
+            .unwrap()
+            .insert("web-01".into(), json!({"text": "not lines"}));
+        assert_eq!(
+            rig.deliver(&frame("S", "arcnix.server.logs", json!({}))),
+            Handled::Answered(Some(Kind::Failed))
+        );
+        rig.host.data.lock().unwrap().insert(
+            "web-01".into(),
+            json!({"processes": vec!["x".repeat(100); 1_000]}),
+        );
+        assert_eq!(
+            rig.deliver(&frame("S", "arcnix.server.processes", json!({}))),
+            Handled::Answered(Some(Kind::TooLarge))
+        );
+        let status = json!({"active_state": "failed", "description": "free text"});
+        rig.host
+            .data
+            .lock()
+            .unwrap()
+            .insert("web-01".into(), status);
+        assert_eq!(
+            rig.deliver(&frame(
+                "S",
+                "arcnix.server.service_status",
+                json!({"unit": "nginx.service"})
+            )),
+            Handled::Answered(Some(Kind::Failed))
+        );
+    }
+
+    fn in_turn(turn: &str, mut frame: Value) -> Value {
+        frame["turn_id"] = json!(turn);
+        frame
+    }
+
+    /// A turn makes at most 24 host tool calls: later ones are refused unread. Another turn has
+    /// its own count, and an ended turn's count is forgotten.
+    #[test]
+    fn a_turn_makes_at_most_its_calls() {
+        let rig = rig();
+        let call = |turn: &str| in_turn(turn, frame("S", DISKS, json!({})));
+        for _ in 0..TURN_MAX_CALLS {
+            assert_eq!(rig.deliver(&call("T")), Handled::Answered(None));
+        }
+        assert_eq!(
+            rig.deliver(&call("T")),
+            Handled::Answered(Some(Kind::LimitReached))
+        );
+        assert_eq!(rig.host.reads(), TURN_MAX_CALLS as usize);
+        assert_eq!(rig.deliver(&call("T2")), Handled::Answered(None));
+        rig.executor.turn_ended("S", "T");
+        assert_eq!(rig.deliver(&call("T")), Handled::Answered(None));
+    }
+
+    /// A turn receives at most 512 KiB of results. A result that would go past it is refused, no
+    /// card asks for one that cannot be sent, and of two cards that each fit alone only the first
+    /// allowed is sent.
+    #[test]
+    fn a_turn_receives_at_most_its_result_bytes() {
+        let rig = rig();
+        let line = "x".repeat(60_000);
+        rig.host
+            .data
+            .lock()
+            .unwrap()
+            .insert("web-01".into(), json!({"lines": [line], "version": "v1"}));
+        let size = canonical(&json!({"lines": [line], "version": "v1"})).len();
+        let fit = TURN_MAX_RESULT_BYTES / size;
+        assert_eq!(fit, 8);
+        for _ in 0..fit - 2 {
+            assert_eq!(
+                rig.deliver(&in_turn("T", frame("S", DISKS, json!({})))),
+                Handled::Answered(None)
+            );
+        }
+        let first = asking(rig.deliver(&in_turn("T", read_frame("S"))));
+        let second = asking(rig.deliver(&in_turn("T", read_frame("S"))));
+        assert_eq!(
+            rig.executor.decide(&first.call_id, Decision::Allow),
+            Handled::Answered(None)
+        );
+        assert_eq!(
+            rig.deliver(&in_turn("T", frame("S", DISKS, json!({})))),
+            Handled::Answered(None)
+        );
+        assert_eq!(
+            rig.executor.decide(&second.call_id, Decision::Allow),
+            Handled::Answered(Some(Kind::LimitReached)),
+            "both would not fit"
+        );
+        assert_eq!(
+            rig.deliver(&in_turn("T", read_frame("S"))),
+            Handled::Answered(Some(Kind::LimitReached)),
+            "no card for what cannot be sent"
+        );
+        assert_eq!(
+            rig.deliver(&in_turn("T", frame("S", DISKS, json!({})))),
+            Handled::Answered(Some(Kind::LimitReached))
+        );
+        let sent: usize = rig
+            .sink
+            .results()
+            .iter()
+            .filter_map(|result| result.get("data"))
+            .map(|data| canonical(data).len())
+            .sum();
+        assert!(sent <= TURN_MAX_RESULT_BYTES);
+        assert_eq!(sent, fit * size);
+    }
+
+    /// A command draft reads nothing and runs nothing: it is answered at once with a receipt and
+    /// shown. A repeated delivery gets the receipt again, not a second draft.
+    #[test]
+    fn a_command_draft_is_shown_and_answered_at_once() {
+        let rig = rig();
+        let draft = frame(
+            "S",
+            "arcnix.command.draft",
+            json!({"command": "systemctl status nginx", "reason": "To see why it stopped."}),
+        );
+        let Handled::Drafted(shown) = rig.deliver(&draft) else {
+            panic!("a draft")
+        };
+        assert_eq!(
+            (
+                shown.session_id.as_str(),
+                shown.command.as_str(),
+                shown.reason.as_str()
+            ),
+            ("S", "systemctl status nginx", "To see why it stopped.")
+        );
+        assert_eq!(shown.turn_id, draft["turn_id"].as_str().unwrap());
+        assert_eq!(rig.host.reads(), 0);
+        assert_eq!(rig.sink.results().len(), 1);
+        assert_eq!(rig.sink.results()[0]["data"], draft_receipt());
+        assert_eq!(rig.deliver(&draft), Handled::Replayed(None));
+        assert_eq!(rig.host.reads(), 0);
     }
 }

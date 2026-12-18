@@ -626,7 +626,7 @@ impl Owner {
             .take_stderr()
             .map(|stderr| log_stderr(stderr, self.layout.log_path()));
         Ok(Runtime {
-            connection,
+            connection: Arc::new(connection),
             events,
             log,
             lease: Arc::clone(&self.lease),
@@ -836,7 +836,8 @@ fn validate(layout: &Layout) -> Result<()> {
 /// `lifecycle.lock` until its child has been reaped: by [`Runtime::stop`], or by dropping it,
 /// which kills the child.
 pub struct Runtime {
-    pub connection: Connection,
+    /// Shared with the worker's result writer.
+    pub connection: Arc<Connection>,
     pub events: Receiver<Event>,
     /// Copies stderr to the log, and returns this child's last 2 KiB.
     log: Option<JoinHandle<Vec<u8>>>,

@@ -1,0 +1,873 @@
+//! The copilot's thread (preview only). It holds the lifecycle lock through a [`Supervisor`],
+//! runs the panel's commands and the runtime's messages one at a time, checks the settings after
+//! each of them and at least once a second, and reports to the panels.
+//!
+//! Reading servers is not part of this slice: every server tool call is answered as not connected,
+//! so no content leaves the computer and no consent card opens yet.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use arcnix_core::automation::copilot::connection::Event;
+use arcnix_core::automation::copilot::executor::{self, ToolHost};
+use arcnix_core::automation::copilot::host::{Command, ConversationView, Destination, Done};
+use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
+use arcnix_core::automation::copilot::settings::KeyStore;
+use arcnix_core::automation::copilot::supervisor::{self, Package, Starter, Supervisor};
+use arcnix_core::software::octos;
+use serde_json::Value;
+
+use super::assistant_ui::Keychain;
+use super::copilot_panel::{CardView, Phase, RerunView, View};
+use crate::*;
+
+/// How long the thread waits for input before its periodic work.
+const IDLE: Duration = Duration::from_millis(250);
+
+/// What the thread acts on, in order.
+pub(crate) enum Input {
+    Command(Command, u64),
+    Event(Event),
+    /// The person asked to start again after a stop or failure.
+    Restart,
+    /// Ends the loop; in the app it runs until the app exits.
+    #[cfg(test)]
+    Quit,
+}
+
+/// What the thread reports.
+enum Report {
+    Installed(bool),
+    /// The thread accepts input.
+    Ready(Sender<Input>),
+    /// The thread ended: the next opening starts a new one.
+    Exited,
+    Phase(Phase),
+    /// Where messages go now; `None` while no runtime runs.
+    Destination(Option<Destination>),
+    Views(HashMap<String, View>),
+    /// The conversation a server's panel should show.
+    Empty {
+        server: String,
+        revision: u64,
+    },
+    History {
+        server: String,
+        revision: u64,
+        entries: Vec<copilot_panel::HistoryEntry>,
+    },
+    Shown {
+        revision: u64,
+        server: String,
+        session: String,
+    },
+    /// A command did nothing. A refused send's text goes back to its panel.
+    Refused {
+        revision: u64,
+        server: String,
+        session: Option<String>,
+        text: Option<String>,
+        message: String,
+    },
+}
+
+/// Server reads arrive in slice 6.
+struct NoServerReads;
+impl ToolHost for NoServerReads {
+    fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+        Err("Reading servers is not available yet.".into())
+    }
+    fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Starts the pinned package.
+fn view_of(view: ConversationView) -> View {
+    View {
+        items: view.items,
+        cards: view.cards.iter().map(CardView::of).collect(),
+        questions: view.questions,
+        reruns: view.reruns.iter().map(RerunView::of).collect(),
+        drafts: view.drafts,
+        running: view.running,
+        registered: view.registered,
+        read_only: view.read_only,
+    }
+}
+
+fn server_of(command: &Command) -> Option<&str> {
+    match command {
+        Command::History { server }
+        | Command::Show { server, .. }
+        | Command::Send { server, .. }
+        | Command::Answer { server, .. }
+        | Command::Connected { server, .. }
+        | Command::Refresh { server } => Some(server),
+        Command::Stop { .. } | Command::Decide { .. } | Command::Rerun { .. } => None,
+    }
+}
+
+fn phase_of(state: &supervisor::State) -> Phase {
+    match state {
+        supervisor::State::Running => Phase::Running,
+        supervisor::State::Down(reason) => Phase::Failed(reason.clone()),
+    }
+}
+
+fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
+    let Some(component) = octos::installed(base) else {
+        report(Report::Installed(false));
+        report(Report::Exited);
+        return;
+    };
+    report(Report::Installed(true));
+    let owner = match Layout::open(base).and_then(|layout| Owner::acquire(&layout)) {
+        Ok(Some(owner)) => owner,
+        Ok(None) => {
+            report(Report::Phase(Phase::Elsewhere));
+            report(Report::Exited);
+            return;
+        }
+        Err(error) => {
+            report(Report::Phase(Phase::Failed(format!("{error:#}"))));
+            report(Report::Exited);
+            return;
+        }
+    };
+    let (sender, inputs) = mpsc::channel();
+    report(Report::Ready(sender.clone()));
+    let starter = Package {
+        executable: component.executable().to_path_buf(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    let supervisor = Supervisor::new(owner, settings, Keychain, starter, Arc::new(NoServerReads));
+    serve(supervisor, &sender, &inputs, &report);
+}
+
+/// Runs the panel's commands and the runtime's messages one at a time, until the app goes away.
+/// After each, and after each quiet [`IDLE`], it reports what changed: the phase, where messages
+/// go, and the conversations, whatever changed them.
+fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
+    mut supervisor: Supervisor<H, S, K>,
+    sender: &Sender<Input>,
+    inputs: &Receiver<Input>,
+    report: &impl Fn(Report),
+) {
+    let _ = supervisor.start();
+    let forward = |events: mpsc::Receiver<Event>| {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            for event in events {
+                if sender.send(Input::Event(event)).is_err() {
+                    return;
+                }
+            }
+        });
+    };
+    let mut shown = None;
+    loop {
+        if let Some(events) = supervisor.take_events() {
+            forward(events);
+        }
+        let state = (supervisor.state(), supervisor.destination().cloned());
+        if shown.as_ref() != Some(&state) {
+            report(Report::Phase(phase_of(&state.0)));
+            report(Report::Destination(state.1.clone()));
+            shown = Some(state);
+        }
+        // Whatever changed them: an input, or the periodic work after a timeout.
+        if let Some(views) = supervisor.views_changed() {
+            report(Report::Views(
+                views
+                    .into_iter()
+                    .map(|(session, view)| (session, view_of(view)))
+                    .collect(),
+            ));
+        }
+        match inputs.recv_timeout(IDLE) {
+            Ok(Input::Command(command, revision)) => {
+                let opening = matches!(command, Command::Show { .. });
+                let server = server_of(&command).map(str::to_owned);
+                let sent = match &command {
+                    Command::Send { session, text, .. } => Some((session.clone(), text.clone())),
+                    _ => None,
+                };
+                match supervisor.handle(command) {
+                    Ok(Done::Shown(session)) => {
+                        if let Some(server) = server {
+                            report(Report::Shown {
+                                server,
+                                session,
+                                revision,
+                            });
+                        }
+                    }
+                    Ok(Done::History(entries)) => {
+                        if let Some(server) = server {
+                            report(Report::History {
+                                server,
+                                revision,
+                                entries,
+                            });
+                        }
+                    }
+                    Ok(Done::Nothing) => {
+                        if opening && let Some(server) = server {
+                            report(Report::Empty { server, revision });
+                        }
+                    }
+                    Err(refusal) => {
+                        if let Some(server) = server {
+                            let (session, text) = sent.unzip();
+                            report(Report::Refused {
+                                revision,
+                                server,
+                                session: session.flatten(),
+                                text,
+                                message: refusal.message(),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Input::Event(event)) => {
+                supervisor.on_event(event);
+            }
+            Ok(Input::Restart) => {
+                let _ = supervisor.restart();
+            }
+            #[cfg(test)]
+            Ok(Input::Quit) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        // After every input, and at least once a second under continuous traffic.
+        supervisor.tick(Instant::now());
+    }
+}
+
+/// Puts text back into a composer without losing what is there: appended on a new line.
+pub(crate) fn put_back(composer: &mut String, text: &str) {
+    if composer.trim().is_empty() {
+        *composer = text.to_owned();
+    } else {
+        composer.push('\n');
+        composer.push_str(text);
+    }
+}
+
+fn apply(s: &mut State, report: Report) {
+    match report {
+        Report::Installed(installed) => s.copilot.installed = installed,
+        // A new thread hears every connection again.
+        Report::Ready(commands) => {
+            s.copilot.commands = Some(commands);
+            s.copilot.connections.clear();
+        }
+        Report::Exited => s.copilot.commands = None,
+        Report::Phase(phase) => s.copilot.phase = phase,
+        Report::Destination(destination) => {
+            if let Some(destination) = &destination {
+                s.copilot.recipient = destination.recipient.clone();
+            }
+            s.copilot.destination = destination;
+        }
+        Report::Views(views) => s.copilot.views = Arc::new(views),
+        Report::History {
+            server,
+            revision,
+            entries,
+        } => {
+            if let Some(panel) = server_panel(s, &server)
+                && panel.revision == revision
+            {
+                panel.history = Some(entries);
+            }
+        }
+        Report::Empty { server, revision } => {
+            if let Some(panel) = server_panel(s, &server)
+                && panel.revision == revision
+            {
+                panel.selecting = false;
+            }
+        }
+        Report::Shown {
+            server,
+            session,
+            revision,
+        } => {
+            if let Some(panel) = server_panel(s, &server)
+                && panel.revision == revision
+            {
+                panel.selecting = false;
+                panel.conversation = Some(session);
+            }
+        }
+        Report::Refused {
+            revision,
+            server,
+            session,
+            text,
+            message,
+        } => {
+            if let Some(panel) = server_panel(s, &server) {
+                if panel.revision == revision {
+                    panel.selecting = false;
+                    panel.error = message;
+                }
+                if let Some(text) = text {
+                    // Back where it was written, unless the person has written something since.
+                    if panel.revision == revision
+                        && panel.composer.trim().is_empty()
+                        && panel.conversation == session
+                    {
+                        panel.composer = text;
+                    } else {
+                        panel.returned.push(text);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Each connected server's SSH connection generation: its session's epoch, which every connect
+/// advances.
+fn connections(s: &State) -> HashMap<String, u64> {
+    let mut connections: HashMap<String, u64> = s
+        .parked
+        .values()
+        .filter(|session| session.connected)
+        .filter_map(|session| Some((session.selected.clone()?, session.epoch)))
+        .collect();
+    if s.connected
+        && let Some(server) = &s.selected
+    {
+        connections.insert(server.clone(), s.epoch);
+    }
+    connections
+}
+
+/// What changed since the thread last heard, as commands, now recorded as heard. A connection
+/// that ended or was replaced voids its server's cards in the executor.
+fn connection_changes(s: &mut State) -> Vec<Command> {
+    if s.copilot.commands.is_none() {
+        return Vec::new();
+    }
+    let now = connections(s);
+    let before = std::mem::replace(&mut s.copilot.connections, now.clone());
+    let mut changes: Vec<(String, Option<u64>)> = now
+        .iter()
+        .filter(|(server, epoch)| before.get(*server) != Some(epoch))
+        .map(|(server, epoch)| (server.clone(), Some(*epoch)))
+        .chain(
+            before
+                .keys()
+                .filter(|server| !now.contains_key(*server))
+                .map(|server| (server.clone(), None)),
+        )
+        .collect();
+    changes.sort();
+    changes
+        .into_iter()
+        .map(|(server, generation)| Command::Connected { server, generation })
+        .collect()
+}
+
+/// A server's panel, wherever its session is kept.
+fn server_panel<'a>(s: &'a mut State, server: &str) -> Option<&'a mut copilot_panel::Panel> {
+    if s.selected.as_deref() == Some(server) {
+        return Some(&mut s.copilot_panel);
+    }
+    s.parked
+        .get_mut(&Some(server.to_owned()))
+        .map(|session| &mut session.copilot_panel)
+}
+
+impl Ui {
+    /// Tells the copilot's thread which servers are connected, and on which connection, when that
+    /// changed.
+    pub(crate) fn sync_copilot_connections(&self) {
+        let (commands, changes) = self
+            .state
+            .revise(|s| (s.copilot.commands.clone(), connection_changes(s)));
+        if let Some(commands) = commands {
+            for change in changes {
+                let _ = commands.send(Input::Command(change, 0));
+            }
+        }
+    }
+
+    /// Starts the copilot's thread, or asks it to start the runtime again after a stop. Only the
+    /// preview calls this.
+    pub(crate) fn start_copilot(&self) {
+        let (commands, phase) = self
+            .state
+            .with(|s| (s.copilot.commands.clone(), s.copilot.phase.clone()));
+        if let Some(commands) = commands {
+            if matches!(phase, Phase::Failed(_)) {
+                let _ = commands.send(Input::Restart);
+            }
+            return;
+        }
+        if matches!(phase, Phase::Starting) || !runtime::validated_platform() {
+            return;
+        }
+        let Ok(root) = self.store.local_data_root() else {
+            return;
+        };
+        let base = root.join("apps").join("octos");
+        let settings = self.store.path().to_path_buf();
+        self.state.revise(|s| s.copilot.phase = Phase::Starting);
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            run(&base, settings, |report| {
+                let _ = tx.send_blocking(report);
+            })
+        });
+        let ui = self.clone();
+        let _ = self.scope.spawn(async move {
+            while let Ok(report) = rx.recv().await {
+                ui.state.revise(|s| apply(s, report));
+                ui.sync_copilot_connections();
+                ui.resume_copilot();
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AppConfig, ServerSession};
+
+    fn state_with_b_parked() -> State {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        state.selected = Some("A".into());
+        let mut parked = ServerSession::new(String::new());
+        parked.selected = Some("B".into());
+        state.parked.insert(Some("B".into()), parked);
+        state
+    }
+
+    /// A report for a server lands in that server's panel, whether it is in front or parked, and
+    /// the thread's end takes the panel's way to send with it.
+    #[test]
+    fn reports_reach_their_servers_panel() {
+        let mut state = state_with_b_parked();
+        apply(
+            &mut state,
+            Report::Shown {
+                revision: 0,
+                server: "B".into(),
+                session: "S-B".into(),
+            },
+        );
+        apply(
+            &mut state,
+            Report::Shown {
+                revision: 0,
+                server: "C".into(),
+                session: "S-C".into(),
+            },
+        );
+        assert_eq!(state.copilot_panel.conversation, None);
+        let b = &state.parked[&Some("B".into())].copilot_panel;
+        assert_eq!(b.conversation.as_deref(), Some("S-B"));
+
+        let destination = Destination {
+            recipient: "r1".into(),
+            label: "Custom · m · e".into(),
+            generation: 1,
+            identities: Default::default(),
+        };
+        apply(&mut state, Report::Destination(Some(destination.clone())));
+        assert_eq!(state.copilot.destination.as_ref(), Some(&destination));
+        assert_eq!(state.copilot.recipient, "r1");
+        apply(&mut state, Report::Destination(None));
+        assert_eq!(state.copilot.destination, None, "nothing to send for");
+
+        let (commands, _inputs) = mpsc::channel();
+        apply(&mut state, Report::Ready(commands));
+        apply(&mut state, Report::Phase(Phase::Failed("stopped".into())));
+        assert!(state.copilot.commands.is_some(), "a stop keeps the thread");
+        apply(&mut state, Report::Exited);
+        assert!(state.copilot.commands.is_none());
+    }
+
+    #[test]
+    fn new_conversation_ignores_late_selection_and_preserves_refused_text() {
+        let mut state = state_with_b_parked();
+        state.copilot_panel.new_conversation();
+        apply(
+            &mut state,
+            Report::Shown {
+                server: "A".into(),
+                session: "old".into(),
+                revision: 0,
+            },
+        );
+        apply(&mut state, refused("A", None));
+        assert_eq!(state.copilot_panel.conversation, None);
+        assert!(state.copilot_panel.composer.is_empty());
+        assert_eq!(state.copilot_panel.returned, ["Why is nginx down?"]);
+    }
+
+    fn refused(server: &str, session: Option<&str>) -> Report {
+        Report::Refused {
+            revision: 0,
+            server: server.into(),
+            session: session.map(str::to_owned),
+            text: Some("Why is nginx down?".into()),
+            message: "The copilot settings changed.".into(),
+        }
+    }
+
+    /// Slice 5 review 4: a refused send's text returns to the panel it was written in. It fills
+    /// an empty composer on the same conversation; otherwise it waits beside newer edits, and it is
+    /// never sent again on its own.
+    #[test]
+    fn refused_text_returns_without_overwriting_newer_edits() {
+        let mut state = state_with_b_parked();
+        state.copilot_panel.conversation = Some("S-A".into());
+        apply(&mut state, refused("A", Some("S-A")));
+        assert_eq!(state.copilot_panel.composer, "Why is nginx down?");
+        assert_eq!(state.copilot_panel.error, "The copilot settings changed.");
+
+        state.copilot_panel.composer = "a newer question".into();
+        apply(&mut state, refused("A", Some("S-A")));
+        assert_eq!(state.copilot_panel.composer, "a newer question");
+        assert_eq!(state.copilot_panel.returned, ["Why is nginx down?"]);
+
+        // The panel moved to another conversation: kept aside, not put into the new one.
+        state.copilot_panel.composer.clear();
+        state.copilot_panel.conversation = Some("S-A2".into());
+        apply(&mut state, refused("A", Some("S-A")));
+        assert!(state.copilot_panel.composer.is_empty());
+        assert_eq!(state.copilot_panel.returned.len(), 2);
+
+        // A parked server's text goes to its own panel.
+        apply(&mut state, refused("B", None));
+        let b = &state.parked[&Some("B".into())].copilot_panel;
+        assert_eq!(b.composer, "Why is nginx down?");
+        assert_eq!(state.copilot_panel.returned.len(), 2);
+
+        let mut composer = "newer".to_owned();
+        put_back(&mut composer, "older");
+        assert_eq!(composer, "newer\nolder");
+    }
+
+    fn heard(state: &mut State) -> Vec<(String, Option<u64>)> {
+        connection_changes(state)
+            .into_iter()
+            .map(|command| match command {
+                Command::Connected { server, generation } => (server, generation),
+                _ => unreachable!("only connections"),
+            })
+            .collect()
+    }
+
+    /// The executor learns each server's connection: a connect, a reconnect (a new epoch) and a
+    /// disconnect, in front or parked, each once; a new thread hears them all again.
+    #[test]
+    fn connections_reach_the_copilot_once_per_change() {
+        let mut state = state_with_b_parked();
+        state.connected = true;
+        state.epoch = 3;
+        assert!(heard(&mut state).is_empty(), "no thread to tell");
+
+        let (commands, _inputs) = mpsc::channel();
+        apply(&mut state, Report::Ready(commands.clone()));
+        assert_eq!(heard(&mut state), [("A".to_owned(), Some(3))]);
+        assert!(heard(&mut state).is_empty());
+
+        let b = state.parked.get_mut(&Some("B".into())).unwrap();
+        b.connected = true;
+        b.epoch = 5;
+        assert_eq!(heard(&mut state), [("B".to_owned(), Some(5))]);
+
+        state.epoch = 7;
+        assert_eq!(
+            heard(&mut state),
+            [("A".to_owned(), Some(7))],
+            "reconnected"
+        );
+        state.parked.get_mut(&Some("B".into())).unwrap().connected = false;
+        assert_eq!(heard(&mut state), [("B".to_owned(), None)]);
+
+        apply(&mut state, Report::Exited);
+        apply(&mut state, Report::Ready(commands));
+        assert_eq!(heard(&mut state), [("A".to_owned(), Some(7))]);
+    }
+
+    /// Slice 5 review 5, with the pinned runtime from `ARCNIX_TEST_OCTOS_PACKAGE`, fake keys and
+    /// two loopback providers, through the thread's own loop and command channel.
+    ///
+    /// 1. The loop is held at its first Views report under A while a first message is queued and
+    ///    endpoint B is saved. Released, it returns the text as refused, and neither provider
+    ///    receives a completion. Sent again for the destination now shown, it reaches B only.
+    /// 2. A username change saved with no input after it reaches the panel as a read-only view.
+    #[test]
+    #[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE, the pinned Octos package"]
+    fn the_thread_binds_messages_and_reports_idle_changes() {
+        use std::sync::Mutex;
+
+        use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
+        use arcnix_core::automation::copilot::settings::{
+            Account, Expected, current, save_key, save_settings,
+        };
+        use arcnix_core::automation::copilot::worker::Item;
+        use arcnix_core::config::model::ServerProfile;
+        use arcnix_core::config::store::ConfigStore;
+        use arcnix_core::software::octos;
+
+        const KEY: &str = "fake-key-thread";
+        struct Keys;
+        impl KeyStore for Keys {
+            fn read(&self, _: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+                Ok(zeroize::Zeroizing::new(KEY.into()))
+            }
+            fn write(&self, _: &str, key: &str) -> anyhow::Result<()> {
+                anyhow::ensure!(key == KEY, "only the fake key");
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let Some(package) = std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE") else {
+            panic!("set ARCNIX_TEST_OCTOS_PACKAGE");
+        };
+        let (a, b) = (Provider::start(), Provider::start());
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("apps").join("octos");
+        let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
+        let path = root.path().join("config.json");
+        let saved = save_settings(&path, &Expected::of(&current(&path).unwrap()), |ai| {
+            ai.provider = "custom".into();
+            ai.model = "mock-model".into();
+            ai.endpoint = a.url.clone();
+        })
+        .unwrap();
+        save_key(
+            &path,
+            &Keys,
+            &Expected::of(&saved.settings.ai),
+            KEY,
+            Account::Same,
+        )
+        .unwrap();
+        let save_server = |username: &str| {
+            let store = ConfigStore::at(path.clone());
+            let mut config = store.load().unwrap();
+            let mut profile = ServerProfile {
+                id: "server-1".into(),
+                name: "Web".into(),
+                host: "web-01.example.net".into(),
+                port: 22,
+                username: username.into(),
+                ..ServerProfile::default()
+            };
+            if config.trusted_hosts.is_empty() {
+                use base64::Engine;
+                let key = base64::engine::general_purpose::STANDARD_NO_PAD.encode([42u8; 32]);
+                config
+                    .trust_host(&profile.host, 22, &format!("SHA256:{key}"))
+                    .unwrap();
+            }
+            let identity = servers::identity(&config, &profile).unwrap();
+            let permission = Permission {
+                level: Level::MetadataOnly,
+                send_names: true,
+            };
+            set_permission(&mut profile, &identity, permission);
+            config.servers.retain(|p| p.id != profile.id);
+            config.servers.push(profile);
+            store.save(&config).unwrap();
+        };
+        save_server("deploy");
+
+        let package = Package {
+            executable: component.executable().to_path_buf(),
+            version: "thread-test".into(),
+        };
+        let settings = path.clone();
+        let (sender, inputs) = mpsc::channel();
+        let (reports, received) = mpsc::channel();
+        // The consumer is held at the first Views report until the test releases it.
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(Some(held));
+        let loop_sender = sender.clone();
+        let thread = std::thread::spawn(move || {
+            let layout = Layout::open(&base).unwrap();
+            let owner = Owner::acquire(&layout).unwrap().unwrap();
+            let tools = Arc::new(NoServerReads);
+            let supervisor = Supervisor::new(owner, settings, Keys, package, tools);
+            serve(supervisor, &loop_sender, &inputs, &|report| {
+                let first_views = matches!(report, Report::Views(_));
+                let _ = reports.send(report);
+                if first_views && let Some(held) = held.lock().unwrap().take() {
+                    let _ = held.recv();
+                }
+            });
+        });
+        let next = |want: &dyn Fn(&Report) -> bool, within: Duration| {
+            let deadline = Instant::now() + within;
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match received.recv_timeout(left) {
+                    Ok(report) if want(&report) => return Some(report),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            None
+        };
+        let destination = |report: &Report| matches!(report, Report::Destination(Some(_)));
+        let Some(Report::Destination(Some(shown))) = next(&destination, Duration::from_secs(30))
+        else {
+            panic!("the runtime started under A")
+        };
+        assert!(next(&|r| matches!(r, Report::Views(_)), Duration::from_secs(5)).is_some());
+
+        // Held: queue a first message, then save B.
+        let marker = format!("queued-{}", std::process::id());
+        let send = |expected| {
+            Input::Command(
+                Command::Send {
+                    server: "server-1".into(),
+                    session: None,
+                    text: format!("Is {marker} up?"),
+                    expected,
+                },
+                0,
+            )
+        };
+        sender.send(send(shown.expected("server-1"))).unwrap();
+        save_settings(&path, &Expected::of(&current(&path).unwrap()), |ai| {
+            ai.endpoint = b.url.clone();
+        })
+        .unwrap();
+        release.send(()).unwrap();
+
+        let refused = next(
+            &|r| matches!(r, Report::Refused { text: Some(text), .. } if text.contains(&marker)),
+            Duration::from_secs(30),
+        );
+        assert!(refused.is_some(), "the queued text came back");
+        let Some(Report::Destination(Some(now))) = next(&destination, Duration::from_secs(30))
+        else {
+            panic!("the runtime restarted under B")
+        };
+        assert_ne!(now.recipient, shown.recipient);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!((a.completions(), b.completions()), (0, 0));
+
+        sender.send(send(now.expected("server-1"))).unwrap();
+        let Some(Report::Shown { session, .. }) = next(
+            &|r| matches!(r, Report::Shown { .. }),
+            Duration::from_secs(30),
+        ) else {
+            panic!("the fresh message was sent")
+        };
+        let done = |r: &Report| {
+            matches!(r, Report::Views(views) if views.iter().any(|(id, view)| {
+                *id == session && !view.running && view.items.iter().any(|item| {
+                    matches!(item, Item::Reply { done: true, .. })
+                })
+            }))
+        };
+        assert!(
+            next(&done, Duration::from_secs(30)).is_some(),
+            "the turn finished"
+        );
+        assert_eq!((a.completions(), b.completions()), (0, 1));
+        assert!(b.carried(&marker));
+
+        // Idle: a username change with no input after it.
+        save_server("root");
+        let read_only = |r: &Report| {
+            matches!(r, Report::Views(views) if views.iter().any(|(id, view)| {
+                *id == session && view.read_only.is_some()
+            }))
+        };
+        assert!(
+            next(&read_only, Duration::from_secs(3)).is_some(),
+            "the identity change reached the panel without an input"
+        );
+        sender.send(Input::Quit).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// An OpenAI-compatible provider on loopback: the model list, and one streamed reply to each
+    /// completion. It counts completions and keeps their bodies.
+    struct Provider {
+        url: String,
+        bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Provider {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let kept = Arc::clone(&bodies);
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line);
+                    let mut length = 0;
+                    loop {
+                        let mut header = String::new();
+                        let _ = reader.read_line(&mut header);
+                        if header.trim().is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    let _ = reader.read_exact(&mut body);
+                    let reply = if line.starts_with("POST") {
+                        kept.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&body).into_owned());
+                        let chunk = serde_json::json!({"id": "s", "object": "chat.completion.chunk",
+                            "model": "mock-model", "choices": [{"index": 0,
+                            "delta": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]});
+                        format!(
+                            "HTTP/1.0 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n"
+                        )
+                    } else {
+                        let list = serde_json::json!({"object": "list",
+                            "data": [{"id": "mock-model", "object": "model"}]})
+                        .to_string();
+                        format!(
+                            "HTTP/1.0 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{list}",
+                            list.len()
+                        )
+                    };
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            Self { url, bodies }
+        }
+        fn completions(&self) -> usize {
+            self.bodies.lock().unwrap().len()
+        }
+        fn carried(&self, marker: &str) -> bool {
+            self.bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|body| body.contains(marker))
+        }
+    }
+}

@@ -195,25 +195,34 @@ pub struct UserRow {
     pub thread_id: Option<String>,
 }
 
-/// The user rows of a `session/hydrate` answer, in order.
-pub fn user_rows(hydrate: &Value) -> Vec<UserRow> {
-    hydrate
-        .get("messages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|row| row.get("role").and_then(Value::as_str) == Some("user"))
-        .map(|row| UserRow {
-            content: row
-                .get("content")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            thread_id: row
-                .get("thread_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        })
-        .collect()
+/// The user rows of a `session/hydrate` answer, in order. An answer without a `messages` array,
+/// or with a row whose role cannot be read, is an error, not an empty transcript: a steer is then
+/// left unresolved rather than judged against nothing (slice 1 review, finding 4). A valid empty
+/// array is an empty transcript.
+pub fn user_rows(hydrate: &Value) -> Result<Vec<UserRow>, String> {
+    let messages = match hydrate.get("messages") {
+        Some(Value::Array(messages)) => messages,
+        Some(_) => return Err("its messages are not a list".into()),
+        None => return Err("it has no messages".into()),
+    };
+    let mut rows = Vec::new();
+    for row in messages {
+        match row.get("role").and_then(Value::as_str) {
+            Some("user") => rows.push(UserRow {
+                content: row
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                thread_id: row
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }),
+            Some(_) => {}
+            None => return Err("a message has no role".into()),
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -317,7 +326,7 @@ mod tests {
             {"role": "user", "content": "no turn"},
         ]});
         assert_eq!(
-            user_rows(&hydrate),
+            user_rows(&hydrate).unwrap(),
             vec![
                 UserRow {
                     content: Some("hi".into()),
@@ -333,6 +342,15 @@ mod tests {
                 },
             ]
         );
-        assert!(user_rows(&json!({})).is_empty());
+        assert_eq!(user_rows(&json!({"messages": []})), Ok(Vec::new()));
+        for malformed in [
+            json!({}),
+            json!({"messages": null}),
+            json!({"messages": {"role": "user"}}),
+            json!({"messages": [{"content": "no role"}]}),
+            json!({"messages": ["text"]}),
+        ] {
+            assert!(user_rows(&malformed).is_err(), "{malformed}");
+        }
     }
 }

@@ -1,0 +1,877 @@
+//! The M1 tools' arguments and results, checked on the computer (design: Tools; slice 5 review 3).
+//!
+//! A successful registration shows only that Octos took the declarations. The model can still
+//! send any JSON, so every call's arguments are parsed into [`Args`] before anything is read, and a
+//! reader sees only those typed values:
+//!
+//! - Every field has one JSON type, and a field the tool does not declare refuses the call. No tool
+//!   has a server argument: a call acts on the server its session is bound to, so a `server` field
+//!   is refused like any other unknown one.
+//! - Identifiers are not empty and stay within their byte limits. A unit is a systemd unit name; a
+//!   path is absolute; a terminal tab must be one of this server's tabs, checked by the executor
+//!   before the read.
+//! - Ranges have the defaults and inclusive bounds below, stated in each declaration as well.
+//! - A command draft is one line of at most 8 KiB with no control or invisible formatting
+//!   character, and so is its reason, at most 1 KiB.
+//!
+//! [`fit`] then holds each result to its tool's limits, after redaction: the line count asked for,
+//! the tool's byte limit and the result limit with its 1 KiB margin. Logs and terminals keep their
+//! newest lines, a file range its first ones, and the result says how many it left out. A file
+//! range also carries the file's `version` token (design: Tools), which a later edit names. A
+//! service's status is only the structured fields listed in [`SERVICE_FIELDS`].
+use std::fmt;
+
+use serde_json::{Map, Value};
+
+use super::canonical::canonical;
+
+/// `arcnix.server.logs`: lines returned when `lines` is not given, and the most it may ask for.
+pub const LOG_LINES_DEFAULT: u64 = 100;
+pub const LOG_LINES_MAX: u64 = 500;
+/// The log text kept, at most: 64 KiB.
+pub const LOG_MAX_BYTES: usize = 65_536;
+/// `arcnix.files.read`: the range is `start..=end`, counted from line 1. Without `start` it begins
+/// at line 1; without `end` it covers [`FILE_LINES_DEFAULT`] lines; it covers at most
+/// [`FILE_LINES_MAX`].
+pub const FILE_LINES_DEFAULT: u64 = 200;
+pub const FILE_LINES_MAX: u64 = 500;
+/// The file text kept, at most: 64 KiB.
+pub const FILE_MAX_BYTES: usize = 65_536;
+/// `arcnix.terminal.read`: the last lines of the tab.
+pub const TERMINAL_LINES_DEFAULT: u64 = 100;
+pub const TERMINAL_LINES_MAX: u64 = 200;
+/// The terminal text kept, at most: 16 KiB.
+pub const TERMINAL_MAX_BYTES: usize = 16_384;
+/// A result's compact encoding stays 1 KiB below the registration's `max_result_bytes`.
+pub const RESULT_BUDGET: usize = super::session::MAX_RESULT_BYTES as usize - 1_024;
+
+pub const UNIT_MAX_BYTES: usize = 256;
+pub const PATH_MAX_BYTES: usize = 4_096;
+pub const TAB_MAX_BYTES: usize = 128;
+pub const COMMAND_MAX_BYTES: usize = 8_192;
+pub const REASON_MAX_BYTES: usize = 1_024;
+/// A file version token, at most.
+pub const VERSION_MAX_BYTES: usize = 128;
+/// A text field of a service's status, at most.
+pub const SERVICE_FIELD_MAX_BYTES: usize = 256;
+
+/// The fields `arcnix.server.service_status` may return, each a string, an integer, a boolean or
+/// null. A unit's description, its file and its log lines are not among them.
+pub const SERVICE_FIELDS: [&str; 8] = [
+    "unit",
+    "load_state",
+    "active_state",
+    "sub_state",
+    "unit_file_state",
+    "since",
+    "main_pid",
+    "exit_status",
+];
+
+/// A call's arguments, as the reader gets them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Args {
+    Context,
+    Processes,
+    Services,
+    ServiceStatus { unit: String },
+    Disks,
+    List { path: String },
+    Logs { unit: Option<String>, lines: u64 },
+    Read { path: String, start: u64, end: u64 },
+    Terminal { tab: String, lines: u64 },
+    Draft { command: String, reason: String },
+}
+
+impl Args {
+    /// The tool these arguments are for.
+    pub fn tool(&self) -> &'static str {
+        match self {
+            Self::Context => "arcnix.context.get",
+            Self::Processes => "arcnix.server.processes",
+            Self::Services => "arcnix.server.services",
+            Self::ServiceStatus { .. } => "arcnix.server.service_status",
+            Self::Disks => "arcnix.server.disks",
+            Self::List { .. } => "arcnix.files.list",
+            Self::Logs { .. } => "arcnix.server.logs",
+            Self::Read { .. } => "arcnix.files.read",
+            Self::Terminal { .. } => "arcnix.terminal.read",
+            Self::Draft { .. } => "arcnix.command.draft",
+        }
+    }
+
+    /// For content tools: the most lines, the most text bytes, and whether the newest are kept.
+    fn lines(&self) -> Option<(u64, usize, bool)> {
+        match self {
+            Self::Logs { lines, .. } => Some((*lines, LOG_MAX_BYTES, true)),
+            Self::Read { start, end, .. } => Some((end - start + 1, FILE_MAX_BYTES, false)),
+            Self::Terminal { lines, .. } => Some((*lines, TERMINAL_MAX_BYTES, true)),
+            _ => None,
+        }
+    }
+}
+
+/// Why a call's arguments were refused. The model gets only `invalid_args`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Invalid {
+    UnknownTool,
+    NotAnObject,
+    /// A field the tool does not declare.
+    Unknown(String),
+    Missing(&'static str),
+    Type(&'static str),
+    Empty(&'static str),
+    TooLong(&'static str),
+    /// A control or invisible formatting character, or one a unit name cannot hold.
+    Characters(&'static str),
+    NotAbsolute(&'static str),
+    Range(&'static str),
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownTool => f.write_str("not an M1 tool"),
+            Self::NotAnObject => f.write_str("the arguments are not an object"),
+            Self::Unknown(field) => write!(f, "{field:?} is not an argument of this tool"),
+            Self::Missing(field) => write!(f, "{field} is missing"),
+            Self::Type(field) => write!(f, "{field} has the wrong type"),
+            Self::Empty(field) => write!(f, "{field} is empty"),
+            Self::TooLong(field) => write!(f, "{field} is too long"),
+            Self::Characters(field) => write!(f, "{field} has characters it cannot hold"),
+            Self::NotAbsolute(field) => write!(f, "{field} is not an absolute path"),
+            Self::Range(field) => write!(f, "{field} is out of range"),
+        }
+    }
+}
+
+/// The fields each tool declares.
+fn declared(tool: &str) -> Option<&'static [&'static str]> {
+    Some(match tool {
+        "arcnix.context.get"
+        | "arcnix.server.processes"
+        | "arcnix.server.services"
+        | "arcnix.server.disks" => &[],
+        "arcnix.server.service_status" => &["unit"],
+        "arcnix.files.list" => &["path"],
+        "arcnix.server.logs" => &["unit", "lines"],
+        "arcnix.files.read" => &["path", "start", "end"],
+        "arcnix.terminal.read" => &["tab", "lines"],
+        "arcnix.command.draft" => &["command", "reason"],
+        _ => return None,
+    })
+}
+
+/// Parses a call's arguments for `tool`.
+pub fn parse(tool: &str, args: &Value) -> Result<Args, Invalid> {
+    let declared = declared(tool).ok_or(Invalid::UnknownTool)?;
+    let object = args.as_object().ok_or(Invalid::NotAnObject)?;
+    if let Some(field) = object.keys().find(|key| !declared.contains(&key.as_str())) {
+        return Err(Invalid::Unknown(field.clone()));
+    }
+    let fields = Fields(object);
+    Ok(match tool {
+        "arcnix.context.get" => Args::Context,
+        "arcnix.server.processes" => Args::Processes,
+        "arcnix.server.services" => Args::Services,
+        "arcnix.server.disks" => Args::Disks,
+        "arcnix.server.service_status" => Args::ServiceStatus {
+            unit: required(fields.unit("unit")?, "unit")?,
+        },
+        "arcnix.files.list" => Args::List {
+            path: required(fields.path("path")?, "path")?,
+        },
+        "arcnix.server.logs" => Args::Logs {
+            unit: fields.unit("unit")?,
+            lines: fields.count("lines", LOG_LINES_DEFAULT, LOG_LINES_MAX)?,
+        },
+        "arcnix.files.read" => {
+            let path = required(fields.path("path")?, "path")?;
+            let start = fields.integer("start")?.unwrap_or(1);
+            if start < 1 {
+                return Err(Invalid::Range("start"));
+            }
+            let end = match fields.integer("end")? {
+                Some(end) => end,
+                None => start.saturating_add(FILE_LINES_DEFAULT - 1),
+            };
+            if end < start || end - start >= FILE_LINES_MAX {
+                return Err(Invalid::Range("end"));
+            }
+            Args::Read { path, start, end }
+        }
+        "arcnix.terminal.read" => {
+            let tab = required(fields.text("tab", TAB_MAX_BYTES)?, "tab")?;
+            Args::Terminal {
+                tab,
+                lines: fields.count("lines", TERMINAL_LINES_DEFAULT, TERMINAL_LINES_MAX)?,
+            }
+        }
+        "arcnix.command.draft" => Args::Draft {
+            command: required(fields.text("command", COMMAND_MAX_BYTES)?, "command")?,
+            reason: required(fields.text("reason", REASON_MAX_BYTES)?, "reason")?,
+        },
+        _ => return Err(Invalid::UnknownTool),
+    })
+}
+
+fn required<T>(value: Option<T>, field: &'static str) -> Result<T, Invalid> {
+    value.ok_or(Invalid::Missing(field))
+}
+
+/// Characters no argument may hold: controls (line breaks, tabs, ESC, NUL) and the invisible
+/// formatting characters that can make a line read differently from what it is.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}')
+}
+
+struct Fields<'a>(&'a Map<String, Value>);
+
+impl Fields<'_> {
+    /// A one-line text: present, a string, not blank, within `max` bytes, nothing hidden.
+    fn text(&self, field: &'static str, max: usize) -> Result<Option<String>, Invalid> {
+        let Some(value) = self.0.get(field) else {
+            return Ok(None);
+        };
+        let text = value.as_str().ok_or(Invalid::Type(field))?;
+        if text.trim().is_empty() {
+            return Err(Invalid::Empty(field));
+        }
+        if text.len() > max {
+            return Err(Invalid::TooLong(field));
+        }
+        if text.chars().any(hidden) {
+            return Err(Invalid::Characters(field));
+        }
+        Ok(Some(text.to_owned()))
+    }
+
+    /// A systemd unit name: letters, digits and `:_.@\-`, not starting with `-`.
+    fn unit(&self, field: &'static str) -> Result<Option<String>, Invalid> {
+        let unit = self.text(field, UNIT_MAX_BYTES)?;
+        if let Some(unit) = &unit {
+            let allowed = |c: char| c.is_ascii_alphanumeric() || ":_.@\\-".contains(c);
+            if unit.starts_with('-') || !unit.chars().all(allowed) {
+                return Err(Invalid::Characters(field));
+            }
+        }
+        Ok(unit)
+    }
+
+    fn path(&self, field: &'static str) -> Result<Option<String>, Invalid> {
+        let path = self.text(field, PATH_MAX_BYTES)?;
+        if path.as_ref().is_some_and(|path| !path.starts_with('/')) {
+            return Err(Invalid::NotAbsolute(field));
+        }
+        Ok(path)
+    }
+
+    /// A JSON integer of at least 0.
+    fn integer(&self, field: &'static str) -> Result<Option<u64>, Invalid> {
+        match self.0.get(field) {
+            None => Ok(None),
+            Some(Value::Number(number)) if number.is_i64() || number.is_u64() => {
+                number.as_u64().map(Some).ok_or(Invalid::Range(field))
+            }
+            Some(_) => Err(Invalid::Type(field)),
+        }
+    }
+
+    /// A line count in `1..=max`, or `default`.
+    fn count(&self, field: &'static str, default: u64, max: u64) -> Result<u64, Invalid> {
+        match self.integer(field)? {
+            None => Ok(default),
+            Some(count) if (1..=max).contains(&count) => Ok(count),
+            Some(_) => Err(Invalid::Range(field)),
+        }
+    }
+}
+
+/// Why a result was not sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfit {
+    /// It does not have its tool's shape: a reader's fault.
+    Shape,
+    /// It does not fit the result limit even with its content cut.
+    TooLarge,
+}
+
+/// Holds a redacted result to its tool's limits; see the module's documentation.
+pub fn fit(args: &Args, mut result: Value) -> Result<Value, Unfit> {
+    match args {
+        Args::ServiceStatus { .. } => check_service(&result)?,
+        Args::Read { .. } => check_version(&result)?,
+        _ => {}
+    }
+    if let Some((most, bytes, newest)) = args.lines() {
+        cut_lines(&mut result, most, bytes, newest)?;
+    }
+    if canonical(&result).len() > RESULT_BUDGET {
+        return Err(Unfit::TooLarge);
+    }
+    Ok(result)
+}
+
+/// A file range names the version it was read at: a token, not empty, nothing hidden.
+fn check_version(result: &Value) -> Result<(), Unfit> {
+    match result.get("version").and_then(Value::as_str) {
+        Some(token)
+            if !token.is_empty()
+                && token.len() <= VERSION_MAX_BYTES
+                && !token.chars().any(hidden) =>
+        {
+            Ok(())
+        }
+        _ => Err(Unfit::Shape),
+    }
+}
+
+fn check_service(result: &Value) -> Result<(), Unfit> {
+    let object = result.as_object().ok_or(Unfit::Shape)?;
+    for (field, value) in object {
+        let fits = match value {
+            Value::String(text) => {
+                text.len() <= SERVICE_FIELD_MAX_BYTES && !text.chars().any(hidden)
+            }
+            Value::Number(_) | Value::Bool(_) | Value::Null => true,
+            Value::Array(_) | Value::Object(_) => false,
+        };
+        if !SERVICE_FIELDS.contains(&field.as_str()) || !fits {
+            return Err(Unfit::Shape);
+        }
+    }
+    Ok(())
+}
+
+/// A content result is an object whose `lines` are strings. Lines are dropped from the end that is
+/// not kept until the count, the text and the encoding all fit; `omitted_lines` says how many.
+fn cut_lines(result: &mut Value, most: u64, bytes: usize, newest: bool) -> Result<(), Unfit> {
+    let lines = result
+        .get("lines")
+        .and_then(Value::as_array)
+        .filter(|lines| lines.iter().all(Value::is_string))
+        .ok_or(Unfit::Shape)?
+        .clone();
+    if result.get("omitted_lines").is_some() {
+        return Err(Unfit::Shape);
+    }
+    let size = |line: &Value| line.as_str().map_or(0, |line| line.len() + 1);
+    let mut kept: std::collections::VecDeque<Value> = lines.into();
+    let mut text: usize = kept.iter().map(size).sum();
+    let mut omitted = 0u64;
+    let drop = |kept: &mut std::collections::VecDeque<Value>| {
+        if newest {
+            kept.pop_front()
+        } else {
+            kept.pop_back()
+        }
+    };
+    while kept.len() as u64 > most || text > bytes {
+        let line = drop(&mut kept).expect("over a limit means lines are left");
+        text -= size(&line);
+        omitted += 1;
+    }
+    let encoded = |line: &Value| canonical(line).len() + 1;
+    let set = |result: &mut Value, kept: &std::collections::VecDeque<Value>, omitted: u64| {
+        result["lines"] = Value::Array(kept.iter().cloned().collect());
+        if omitted > 0 {
+            result["omitted_lines"] = omitted.into();
+        }
+        canonical(result).len()
+    };
+    let mut length = set(result, &kept, omitted);
+    // Each dropped line takes its encoding and a comma with it; the final length is measured.
+    while length > RESULT_BUDGET && !kept.is_empty() {
+        while length > RESULT_BUDGET
+            && let Some(line) = drop(&mut kept)
+        {
+            length = length.saturating_sub(encoded(&line));
+            omitted += 1;
+        }
+        length = set(result, &kept, omitted);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const ALL: [&str; 10] = super::super::executor::M1_TOOLS;
+
+    fn valid(tool: &str) -> Value {
+        match tool {
+            "arcnix.server.service_status" => json!({"unit": "nginx.service"}),
+            "arcnix.files.list" => json!({"path": "/etc/nginx"}),
+            "arcnix.files.read" => json!({"path": "/etc/nginx/nginx.conf"}),
+            "arcnix.terminal.read" => json!({"tab": "tab-1"}),
+            "arcnix.command.draft" => {
+                json!({"command": "systemctl status nginx", "reason": "To see why it stopped."})
+            }
+            _ => json!({}),
+        }
+    }
+
+    /// Each tool takes its documented arguments, and nothing else: no server selector, no field of
+    /// another tool.
+    #[test]
+    fn unknown_fields_and_server_selectors_are_refused() {
+        for tool in ALL {
+            assert_eq!(parse(tool, &valid(tool)).map(|args| args.tool()), Ok(tool));
+            for field in ["server", "server_id", "host", "target", "path_or_unit"] {
+                let mut args = valid(tool);
+                args[field] = json!("web-02");
+                assert_eq!(
+                    parse(tool, &args),
+                    Err(Invalid::Unknown(field.into())),
+                    "{tool}"
+                );
+            }
+        }
+        assert_eq!(
+            parse("arcnix.server.run", &json!({})),
+            Err(Invalid::UnknownTool)
+        );
+        assert_eq!(
+            parse("arcnix.server.processes", &json!([])),
+            Err(Invalid::NotAnObject)
+        );
+    }
+
+    /// Identifiers are typed, not empty, within their limits and free of hidden characters.
+    #[test]
+    fn identifiers_are_checked() {
+        let cases: [(&str, Value, Invalid); 16] = [
+            (
+                "arcnix.server.service_status",
+                json!({}),
+                Invalid::Missing("unit"),
+            ),
+            (
+                "arcnix.server.service_status",
+                json!({"unit": ""}),
+                Invalid::Empty("unit"),
+            ),
+            (
+                "arcnix.server.service_status",
+                json!({"unit": "  "}),
+                Invalid::Empty("unit"),
+            ),
+            (
+                "arcnix.server.service_status",
+                json!({"unit": 7}),
+                Invalid::Type("unit"),
+            ),
+            (
+                "arcnix.server.service_status",
+                json!({"unit": "--all"}),
+                Invalid::Characters("unit"),
+            ),
+            (
+                "arcnix.server.service_status",
+                json!({"unit": "a b"}),
+                Invalid::Characters("unit"),
+            ),
+            (
+                "arcnix.server.service_status",
+                json!({"unit": "a;id"}),
+                Invalid::Characters("unit"),
+            ),
+            (
+                "arcnix.server.service_status",
+                json!({"unit": "a".repeat(257)}),
+                Invalid::TooLong("unit"),
+            ),
+            (
+                "arcnix.server.logs",
+                json!({"unit": ""}),
+                Invalid::Empty("unit"),
+            ),
+            (
+                "arcnix.files.list",
+                json!({"path": "etc"}),
+                Invalid::NotAbsolute("path"),
+            ),
+            (
+                "arcnix.files.list",
+                json!({"path": "/etc\n/passwd"}),
+                Invalid::Characters("path"),
+            ),
+            (
+                "arcnix.files.list",
+                json!({"path": format!("/{}", "a".repeat(4096))}),
+                Invalid::TooLong("path"),
+            ),
+            (
+                "arcnix.files.read",
+                json!({"path": null}),
+                Invalid::Type("path"),
+            ),
+            (
+                "arcnix.terminal.read",
+                json!({"tab": ""}),
+                Invalid::Empty("tab"),
+            ),
+            (
+                "arcnix.terminal.read",
+                json!({"lines": 5}),
+                Invalid::Missing("tab"),
+            ),
+            (
+                "arcnix.terminal.read",
+                json!({"tab": "t\u{202E}1"}),
+                Invalid::Characters("tab"),
+            ),
+        ];
+        for (tool, args, problem) in cases {
+            assert_eq!(parse(tool, &args), Err(problem), "{tool} {args}");
+        }
+        assert_eq!(
+            parse(
+                "arcnix.server.service_status",
+                &json!({"unit": "getty@tty1.service"})
+            ),
+            Ok(Args::ServiceStatus {
+                unit: "getty@tty1.service".into()
+            })
+        );
+        assert_eq!(
+            parse("arcnix.files.list", &json!({"path": "/srv/my site"})),
+            Ok(Args::List {
+                path: "/srv/my site".into()
+            })
+        );
+    }
+
+    /// Ranges are inclusive, with the documented defaults and limits.
+    #[test]
+    fn ranges_have_documented_defaults_and_inclusive_bounds() {
+        let read = |mut args: Value| {
+            args["path"] = json!("/f");
+            parse("arcnix.files.read", &args)
+        };
+        let range = |start, end| {
+            Ok(Args::Read {
+                path: "/f".into(),
+                start,
+                end,
+            })
+        };
+        assert_eq!(read(json!({})), range(1, FILE_LINES_DEFAULT));
+        assert_eq!(
+            read(json!({"start": 41})),
+            range(41, 41 + FILE_LINES_DEFAULT - 1)
+        );
+        assert_eq!(read(json!({"start": 7, "end": 7})), range(7, 7));
+        assert_eq!(
+            read(json!({"end": FILE_LINES_MAX})),
+            range(1, FILE_LINES_MAX)
+        );
+        assert_eq!(
+            read(json!({"end": FILE_LINES_MAX + 1})),
+            Err(Invalid::Range("end"))
+        );
+        assert_eq!(
+            read(json!({"start": 10, "end": 9})),
+            Err(Invalid::Range("end"))
+        );
+        assert_eq!(read(json!({"start": 0})), Err(Invalid::Range("start")));
+        assert_eq!(read(json!({"start": -1})), Err(Invalid::Range("start")));
+        assert_eq!(read(json!({"start": 1.5})), Err(Invalid::Type("start")));
+        assert_eq!(read(json!({"start": "1"})), Err(Invalid::Type("start")));
+        assert_eq!(
+            read(json!({"start": u64::MAX})),
+            range(u64::MAX, u64::MAX),
+            "no overflow"
+        );
+
+        let logs = |args: Value| parse("arcnix.server.logs", &args);
+        assert_eq!(
+            logs(json!({})),
+            Ok(Args::Logs {
+                unit: None,
+                lines: LOG_LINES_DEFAULT
+            })
+        );
+        assert_eq!(
+            logs(json!({"lines": 1})),
+            Ok(Args::Logs {
+                unit: None,
+                lines: 1
+            })
+        );
+        assert_eq!(
+            logs(json!({"lines": LOG_LINES_MAX})),
+            Ok(Args::Logs {
+                unit: None,
+                lines: LOG_LINES_MAX
+            })
+        );
+        assert_eq!(logs(json!({"lines": 0})), Err(Invalid::Range("lines")));
+        assert_eq!(
+            logs(json!({"lines": LOG_LINES_MAX + 1})),
+            Err(Invalid::Range("lines"))
+        );
+
+        let terminal =
+            |lines: Value| parse("arcnix.terminal.read", &json!({"tab": "t", "lines": lines}));
+        assert_eq!(
+            terminal(json!(TERMINAL_LINES_MAX)),
+            Ok(Args::Terminal {
+                tab: "t".into(),
+                lines: TERMINAL_LINES_MAX
+            })
+        );
+        assert_eq!(
+            terminal(json!(TERMINAL_LINES_MAX + 1)),
+            Err(Invalid::Range("lines"))
+        );
+        assert_eq!(
+            parse("arcnix.terminal.read", &json!({"tab": "t"})),
+            Ok(Args::Terminal {
+                tab: "t".into(),
+                lines: TERMINAL_LINES_DEFAULT
+            })
+        );
+    }
+
+    /// A command draft is one line without control or invisible characters, within 8 KiB.
+    #[test]
+    fn command_drafts_are_one_control_free_line() {
+        let draft = |command: &str| {
+            parse(
+                "arcnix.command.draft",
+                &json!({"command": command, "reason": "why"}),
+            )
+        };
+        assert!(draft("journalctl -u nginx --since today").is_ok());
+        assert!(draft(&"x".repeat(COMMAND_MAX_BYTES)).is_ok());
+        for command in [
+            "ls\nrm -rf /tmp/x",
+            "ls\r",
+            "ls\tx",
+            "printf '\u{1b}[2J'",
+            "a\u{0}b",
+            "echo \u{202E}txt.exe",
+            "rm\u{200B} -rf",
+            "\u{FEFF}ls",
+        ] {
+            assert_eq!(
+                draft(command),
+                Err(Invalid::Characters("command")),
+                "{command:?}"
+            );
+        }
+        assert_eq!(draft(" "), Err(Invalid::Empty("command")));
+        assert_eq!(
+            draft(&"x".repeat(COMMAND_MAX_BYTES + 1)),
+            Err(Invalid::TooLong("command"))
+        );
+        assert_eq!(
+            parse(
+                "arcnix.command.draft",
+                &json!({"command": "ls", "reason": "a\nb"})
+            ),
+            Err(Invalid::Characters("reason"))
+        );
+        assert_eq!(
+            parse("arcnix.command.draft", &json!({"command": "ls"})),
+            Err(Invalid::Missing("reason"))
+        );
+    }
+
+    fn lines(n: usize, width: usize) -> Value {
+        json!({"lines": (0..n).map(|i| format!("{i:0width$}")).collect::<Vec<_>>()})
+    }
+
+    /// Results hold to the count asked for and the byte limits: logs and terminals keep the newest
+    /// lines, a file range its first ones, and the cut is stated.
+    #[test]
+    fn results_keep_to_line_and_byte_limits() {
+        let logs = Args::Logs {
+            unit: None,
+            lines: 3,
+        };
+        let kept = fit(&logs, lines(5, 2)).unwrap();
+        assert_eq!(
+            kept,
+            json!({"lines": ["02", "03", "04"], "omitted_lines": 2})
+        );
+        assert_eq!(
+            fit(&logs, lines(3, 2)).unwrap(),
+            lines(3, 2),
+            "nothing cut, nothing said"
+        );
+
+        let read = Args::Read {
+            path: "/f".into(),
+            start: 1,
+            end: 3,
+        };
+        let mut file = lines(5, 2);
+        file["version"] = json!("v7");
+        assert_eq!(
+            fit(&read, file).unwrap(),
+            json!({"lines": ["00", "01", "02"], "omitted_lines": 2, "version": "v7"})
+        );
+        // A file range without a usable version token is not sent.
+        let tokens = [
+            None,
+            Some(json!("")),
+            Some(json!(7)),
+            Some(json!("v\n1")),
+            Some(json!("x".repeat(VERSION_MAX_BYTES + 1))),
+        ];
+        for token in tokens {
+            let mut file = lines(2, 2);
+            if let Some(token) = token {
+                file["version"] = token;
+            }
+            assert_eq!(fit(&read, file), Err(Unfit::Shape));
+        }
+
+        // 200 lines of 99 bytes: 20,000 bytes of text, more than a terminal's 16 KiB.
+        let terminal = Args::Terminal {
+            tab: "t".into(),
+            lines: TERMINAL_LINES_MAX,
+        };
+        let kept = fit(&terminal, lines(200, 99)).unwrap();
+        let text: usize = kept["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l.as_str().unwrap().len() + 1)
+            .sum();
+        assert!(text <= TERMINAL_MAX_BYTES);
+        assert_eq!(
+            kept["lines"].as_array().unwrap().len(),
+            TERMINAL_MAX_BYTES / 100
+        );
+        assert_eq!(
+            kept["lines"][0],
+            json!(format!("{:099}", 200 - TERMINAL_MAX_BYTES / 100))
+        );
+
+        // Escaping makes the encoding longer than the text: the result limit still holds.
+        let quotes = json!({"lines": vec!["\"".repeat(200); 400]});
+        let kept = fit(
+            &Args::Logs {
+                unit: None,
+                lines: 500,
+            },
+            quotes,
+        )
+        .unwrap();
+        assert!(canonical(&kept).len() <= RESULT_BUDGET);
+        assert!(kept["omitted_lines"].as_u64().unwrap() > 0);
+
+        // Not the shape of a content result.
+        for result in [
+            json!({"content": "x"}),
+            json!({"lines": [1]}),
+            json!({"lines": ["a"], "omitted_lines": 0}),
+            json!("x"),
+        ] {
+            assert_eq!(fit(&logs, result), Err(Unfit::Shape));
+        }
+        // Metadata is never cut: too large is refused.
+        let huge = json!({"processes": vec!["x".repeat(100); 1_000]});
+        assert_eq!(fit(&Args::Processes, huge), Err(Unfit::TooLarge));
+    }
+
+    /// A service's status is only its structured fields.
+    #[test]
+    fn service_status_is_structured_fields_only() {
+        let status = Args::ServiceStatus {
+            unit: "nginx.service".into(),
+        };
+        let good = json!({"unit": "nginx.service", "load_state": "loaded", "active_state": "failed",
+            "sub_state": "failed", "unit_file_state": "enabled", "since": "2026-12-16T08:00:00Z",
+            "main_pid": null, "exit_status": 1});
+        assert_eq!(fit(&status, good.clone()), Ok(good));
+        for result in [
+            json!({"description": "A web server"}),
+            json!({"active_state": "failed", "log": ["line"]}),
+            json!({"active_state": {"nested": true}}),
+            json!({"active_state": "failed\nexposed"}),
+            json!({"active_state": "x".repeat(SERVICE_FIELD_MAX_BYTES + 1)}),
+            json!(["loaded"]),
+        ] {
+            assert_eq!(fit(&status, result), Err(Unfit::Shape));
+        }
+    }
+
+    /// What the provider is told and what is checked are the same: the declared properties are the
+    /// fields parsed, none selects a server, and the stated limits are the enforced ones.
+    #[test]
+    fn declarations_state_the_checked_fields_and_limits() {
+        let tools = ALL
+            .iter()
+            .map(|tool| {
+                (
+                    (*tool).to_owned(),
+                    super::super::executor::ToolClass::Metadata,
+                )
+            })
+            .collect();
+        let params = super::super::session::register_params("S", &tools);
+        for declaration in params["tools"].as_array().unwrap() {
+            let tool = declaration["name"].as_str().unwrap();
+            let schema = &declaration["input_schema"];
+            assert_eq!(schema["additionalProperties"], json!(false), "{tool}");
+            let properties: Vec<&str> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let mut fields = declared(tool).unwrap().to_vec();
+            fields.sort_unstable();
+            assert_eq!(properties, fields, "{tool}");
+            assert!(
+                !properties
+                    .iter()
+                    .any(|p| p.contains("server") || p.contains("host"))
+            );
+        }
+        let property = |tool: &str, field: &str| {
+            params["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|declaration| declaration["name"] == tool)
+                .unwrap()["input_schema"]["properties"][field]
+                .clone()
+        };
+        let logs = property("arcnix.server.logs", "lines");
+        assert_eq!(
+            (logs["maximum"].as_u64(), logs["default"].as_u64()),
+            (Some(LOG_LINES_MAX), Some(LOG_LINES_DEFAULT))
+        );
+        let terminal = property("arcnix.terminal.read", "lines");
+        assert_eq!(
+            (terminal["maximum"].as_u64(), terminal["default"].as_u64()),
+            (Some(TERMINAL_LINES_MAX), Some(TERMINAL_LINES_DEFAULT))
+        );
+        let command = property("arcnix.command.draft", "command");
+        assert_eq!(
+            command["maxLength"].as_u64(),
+            Some(COMMAND_MAX_BYTES as u64)
+        );
+        let end = property("arcnix.files.read", "end");
+        assert!(
+            end["description"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("start + {}", FILE_LINES_DEFAULT - 1))
+        );
+    }
+}

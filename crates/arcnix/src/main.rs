@@ -382,6 +382,7 @@ define_state! {
         desktop_uploads: HashSet<String> = Default::default(),
         workspace_page: WorkspacePage = WorkspacePage::Desktop,
         workbench: server_desktop::Workbench = Default::default(),
+        copilot_panel: copilot_panel::Panel = Default::default(),
         #[cfg(any(windows, target_os = "linux"))]
         web_browser: web_browser::Browser = Default::default(),
         server_apps: server_apps_ui::DesktopState = Default::default(),
@@ -412,6 +413,7 @@ define_state! {
     shared {
         config: AppConfig = config,
         pgadmin_component: pgadmin_ui::ComponentState = Default::default(),
+        copilot: copilot_panel::Shared = Default::default(),
         group: Option<String> = None,
         collapsed_groups: HashSet<String> = HashSet::new(),
         search: String = String::new(),
@@ -1178,6 +1180,7 @@ impl Ui {
                 .spawn(async move {
                     while let Ok(response) = rx.recv().await {
                         ui.route_worker_response(&server, serial, response);
+                        ui.sync_copilot_connections();
                     }
                 })
                 .is_err()
@@ -2885,6 +2888,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                     include_str!("../assets/pdf-reader.js"),
                     include_str!("../assets/vendor/codemirror/modes.js"),
                     include_str!("../assets/text-editor-events.js"),
+                    include_str!("../assets/copilot-panel.js"),
                     include_str!("../assets/desktop-motion.js"),
                     include_str!("../assets/desktop-shortcuts.js"),
                     include_str!("../assets/vendor/xterm/xterm.js"),

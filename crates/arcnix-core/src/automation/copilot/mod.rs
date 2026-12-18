@@ -9,6 +9,7 @@
 //! - [`text_policy`]: what happens to text that the runtime would run as a command;
 //! - [`drafts`]: steers and drafts, so text the runtime did not keep is offered back exactly once
 //!   and never sent twice;
+//! - [`args`]: the tools' typed arguments, and the limits each result is held to.
 //! - [`executor`]: the answers to the runtime's tool calls, with consent on a frozen, redacted
 //!   snapshot and revalidation in the step that sends;
 //! - [`redaction`] and [`canonical`]: what every result passes through before it is sent, and the
@@ -18,17 +19,31 @@
 //! - [`handshake`]: `client_hello` and the checks before any session.
 //! - [`settings`]: the provider route, the recipient, and the counters that keep the runtime
 //!   current, with one writer for keys.
+//! - [`servers`]: the server identity digest and each server's permission level and tools.
+//! - [`conversations`]: the conversation index, with each conversation's identity and recipient.
+//! - [`session`]: opening a conversation's session with its tools, and the checkpoint before every
+//!   send.
+//! - [`worker`]: one runtime connection's registrations, turns, steers, cards and transcripts.
+//! - [`host`]: the panel's commands, checked against the saved configuration when handled.
+//! - [`supervisor`]: the runtime across settings changes: the check, termination and restart.
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
+pub mod args;
 pub mod canonical;
 pub mod connection;
+pub mod conversations;
 pub mod drafts;
 pub mod executor;
 pub mod handshake;
+pub mod host;
 pub mod protocol;
 pub mod redaction;
 pub mod runtime;
+pub mod servers;
+pub mod session;
 pub mod settings;
+pub mod supervisor;
 pub mod text_policy;
 pub mod tool_list;
+pub mod worker;

@@ -1789,7 +1789,7 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 .server-overview .overview-edit{position:absolute;top:22px;right:22px;width:32px!important;height:32px!important;min-width:32px!important;padding:7px!important}
 .workbench-tab .desktop-fullscreen-toggle{width:25px!important;height:25px!important;min-width:25px!important;margin-right:3px;padding:5px!important}
 .navigation-shell.desktop-fullscreen>.navigation-rail,.navigation-shell.desktop-fullscreen>.sidebar,.navigation-shell.desktop-fullscreen>.server-sidebar-splitter,.navigation-shell.desktop-fullscreen>.main-panel>.page-header{display:none!important}
-.navigation-shell.desktop-fullscreen>.main-panel>.workspace-content{padding:0;gap:0}
+.navigation-shell.desktop-fullscreen>.main-panel>.workspace-dock>.workspace-content{padding:0;gap:0}
 .desktop-menubar :is(.desktop-fullscreen-exit, .desktop-menubar-pin){width:28px!important;height:28px!important;min-width:28px!important;padding:5px!important;color:#e4f4f8!important}
 .desktop-menubar :is(.desktop-fullscreen-exit, .desktop-menubar-pin):hover{background:#ffffff16!important}
 .desktop-menubar .desktop-menubar-pin[aria-pressed="true"]{color:var(--desktop-active)!important;background:#ffffff16!important}
@@ -3851,3 +3851,50 @@ button,
 .terminal-command:hover .terminal-command-run, .terminal-command:hover .terminal-command-save, .terminal-command:focus-within .terminal-command-run, .terminal-command:focus-within .terminal-command-save { opacity: 1; }
 .terminal-commands-toggle.active { background: var(--accent-bg) !important; }
 @media (max-width: 700px) { .terminal-commands { width: 220px; } }
+
+/* Copilot panel (copilot-preview only) */
+.workspace-dock { display: flex !important; flex-direction: row; flex: 1; min-width: 0; min-height: 0; }
+.copilot-panel { position: relative; flex: none; max-width: min(60%, calc(100% - 360px)); min-width: 300px; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--surface); border-left: 1px solid var(--line); }
+.navigation-shell.desktop-fullscreen .copilot-panel { display: none !important; }
+/* While docked, the workspace (360 px) and the panel (300 px) need 660 px together. The server
+   sidebar gives way first, down to its minimum; its saved width is kept and returns when the panel
+   closes. A window too narrow even then gets the compact fallback: the panel covers the
+   workspace's right edge. */
+.navigation-shell:has(.copilot-panel) > .server-explorer { flex-shrink: 1; }
+.navigation-shell:has(.copilot-panel) > .main-panel { min-width: 660px; }
+@media (max-width: 899px) {
+  .navigation-shell:has(.copilot-panel) > .main-panel { min-width: 0; }
+  .workspace-dock { position: relative; }
+  .copilot-panel { position: absolute; top: 0; right: 0; bottom: 0; z-index: 30; max-width: 100%; box-shadow: -4px 0 12px rgba(0, 0, 0, .08); }
+}
+/* The Copilot toggle has its own slot beside the scrolling tabs, so it is never scrolled away. In
+   a narrow header it shows its icon only. */
+.page-header.workspace-header { container: workspace-header / inline-size; }
+.workspace-header > .copilot-toggle { flex: none; height: 34px; border-radius: 7px; }
+.workspace-header > .copilot-toggle > .action-glyph { display: block; }
+@container workspace-header (max-width: 640px) { .copilot-toggle-label { display: none; } }
+.copilot-splitter { position: absolute; top: 0; bottom: 0; left: -4px; width: 8px; cursor: col-resize; z-index: 1; }
+.copilot-splitter:focus-visible { outline: 2px solid var(--accent); }
+.copilot-header { display: flex; align-items: center; gap: 8px; flex: none; }
+.copilot-actions { display: flex; flex-direction: column; gap: 4px; }
+.copilot-history { display: flex; flex-direction: column; gap: 4px; max-height: 35%; overflow: auto; }
+.copilot-history .button { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.copilot-header-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.copilot-title, .copilot-card-title { font-weight: 600; }
+.copilot-conversation { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; overflow: auto; }
+.copilot-item { white-space: pre-wrap; overflow-wrap: anywhere; }
+.copilot-user { align-self: flex-end; max-width: 85%; padding: 6px 8px; border-radius: 8px; background: var(--nav-bg); }
+.copilot-user.pending { opacity: .7; }
+.copilot-reply { white-space: normal; gap: 6px; }
+.copilot-markdown { max-width: none; min-height: 0; padding: 0; line-height: 1.5; }
+.copilot-code { position: relative; border-radius: 5px; background: var(--input); }
+.copilot-code-text { display: block; overflow: auto; padding: 9px 12px; white-space: pre; font: var(--font-code) 'Cascadia Code', Consolas, monospace; }
+.copilot-copy { position: absolute; top: 4px; right: 4px; padding: 2px 8px; font-size: 12px; }
+.copilot-copy.copied { opacity: .6; }
+.copilot-command { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+.copilot-cards { display: flex; flex-direction: column; gap: 8px; flex: none; max-height: 45%; overflow: auto; }
+.copilot-card { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+.copilot-card-content { max-height: 200px; overflow: auto; white-space: pre-wrap; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+.copilot-card-warning { color: #b45309; }
+.copilot-card-actions, .copilot-composer, .copilot-draft { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.copilot-input { flex: 1; min-height: 56px; }

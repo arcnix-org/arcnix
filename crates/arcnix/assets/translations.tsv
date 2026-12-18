@@ -4486,3 +4486,89 @@ Nice 值	Nice
 仍然继续	Continue anyway
 只有在信任此服务器且指纹与预期一致时才继续。阿牛桌面会在关闭前允许此站点使用这张证书；证书不同时会再次询问。	Continue only if you trust this server and the fingerprint is the one you expect. Arcnix allows this certificate for this site until it closes; a different certificate asks again.
 调查会向你选择的 AI 服务商发送所显示的服务器结果，包括最近的日志。	Investigate sends the displayed server results, including recent logs, to your selected AI provider.
+Copilot	Copilot
+这个密钥属于同一个账号吗？	Does this key belong to the same account?
+同一账号	Same account
+其他账号或不确定	Another account, or not sure
+同一账号下 Copilot 对话会继续。其他账号会开始新的对话，之前的对话保留为只读历史。	Copilot conversations continue with the same account. Another account starts new ones, and earlier conversations stay as read-only history.
+保存后将开始新的 Copilot 对话。之前的对话保留为只读历史，并标注其服务商。	Saving this starts new copilot conversations. Earlier ones stay as read-only history, marked with their provider.
+Copilot 发送的内容	What the copilot sends
+Copilot 保存的内容	What the copilot keeps
+对话及其标题和摘要，以及你允许发送的结果，都保存在这台电脑上，直到你使用“删除全部 Copilot 数据”。暂不支持删除单个对话。	Conversations, their titles and summaries, and the results you allowed are stored on this computer until you use Delete all copilot data. Deleting a single conversation isn't available.
+提问、解释和调查照常工作，Copilot 的发送规则不适用于它们。	Ask, Explain and Investigate keep working as before. The copilot's rules for what is sent don't apply to them.
+为整个主程序选择一个 AI 服务商，所有服务器和 Copilot 共用。提问、解释和调查只在你提问时发送请求：生成命令时会发送你的请求、操作系统和 shell 名称；解释时会发送你选择的文本；调查还会发送所显示的服务器结果，包括进程、服务、磁盘使用情况和最近的日志。	Choose one AI provider for the whole application, shared by all servers and by the copilot. Ask, Explain and Investigate send their requests only when you ask: command generation sends your request, operating system and shell names; Explain sends the text you select; Investigate also sends the displayed server results, including processes, services, disk usage and recent logs.
+Copilot 启动时，会在发送任何消息之前使用你的 API 密钥向这个端点读取模型列表和服务器信息。这些请求不包含对话内容。	When the copilot starts, it asks this endpoint for its model list and server details, with your API key, before any message is sent. These requests carry no conversation content.
+测试连接会发送一个简短请求，服务商可能会对此计费。列出模型会使用你的 API 密钥读取服务商的模型列表。	Test connection sends one short request, which the provider may bill. List models reads the provider's model list with your API key.
+Copilot 只联系这里选择的服务商。它在启动时以及首次打开对话时，可能会向服务商读取模型列表和服务器信息。这些请求带有你的 API 密钥，不包含对话内容。	The copilot contacts only the provider chosen here. When it starts, and when a conversation is first opened, it may ask the provider for its model list and server details. Those requests carry your API key and no conversation content.
+你的消息在你发送时才会发出。每台服务器的 Copilot 设置决定 Copilot 可以查看哪些内容；日志、文件和终端输出只有在你允许后才会发送。列出模型和测试连接也会联系服务商。	Your messages are sent when you send them. Each server's copilot setting decides what the copilot may look at; logs, files and terminal output are sent only after you allow them. List models and Test connection also contact the provider.
+切换服务商会开始新的 Copilot 对话。之前的对话保留为只读历史，并标注其服务商。Copilot 启动时，会在发送任何消息之前使用新服务商的 API 密钥读取其模型列表。	Switching the provider starts new copilot conversations. Earlier ones stay as read-only history, marked with their provider. When the copilot starts, it asks the new provider for its model list, with its API key, before any message is sent.
+切换服务商	Switch provider
+Copilot 权限	Copilot access
+仅元数据	Metadata only
+读取内容前询问	Ask before reading content
+Copilot 在这台服务器上没有可用工具。	The copilot has no tools on this server.
+Copilot 可以查看进程、服务、磁盘和文件夹列表，并建议由你运行的命令。它不能读取日志、文件或终端输出。	The copilot can look up processes, services, disks and folder listings, and suggest commands for you to run. It cannot read logs, files or terminal output.
+自动发送名称和路径	Send names and paths automatically
+这些设置属于这台服务器的地址、账号和主机密钥。更改其中任何一项都会恢复默认设置。	These settings belong to this server's address, account and host key. Changing any of them starts again from the defaults.
+请先连接这台服务器一次，让 Arcnix 验证其主机密钥，然后即可选择 Copilot 设置。	Connect to this server once so Arcnix can verify its host key. Then you can choose its copilot settings.
+Copilot 可以查看进程、服务和磁盘，并建议由你运行的命令。它不能列出文件夹，也不能读取日志、文件或终端输出。	The copilot can look up processes, services and disks, and suggest commands for you to run. It cannot list folders or read logs, files or terminal output.
+Copilot 可以查看进程、服务、磁盘和文件夹列表，建议命令，并请求读取日志、文件和终端输出。每一项都会先展示给你，只有在你允许后才会发送。	The copilot can look up processes, services, disks and folder listings, suggest commands, and ask to read logs, files and terminal output. Each one is shown to you first and sent only if you allow it.
+Copilot 可以查看进程、服务和磁盘，建议命令，并请求列出文件夹或读取日志、文件和终端输出。每一项都会先展示给你，只有在你允许后才会发送。	The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output. Each one is shown to you first and sent only if you allow it.
+关闭后，Copilot 看到的是“这台服务器”而不是服务器名称，账号和路径也会以占位符代替。列出文件夹时会先询问，“仅元数据”则不能列出文件夹。	When this is off, the copilot sees "this server" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first, and Metadata only cannot list folders.
+新对话	New conversation
+暂无对话。	No conversations yet.
+关闭 Copilot	Close Copilot
+给 Copilot 发消息	Message the copilot
+询问关于这台服务器的问题	Ask about this server
+发送	Send
+补充	Steer
+输入 token	Tokens in
+输出	out
+思考：	Thinking:
+运行中	running
+完成	complete
+出错	error
+已跳过	skipped
+已中止	aborted
+出错	errored
+已中断	interrupted
+已达到速率限制	rate_limited
+要把这些内容发送给 AI 服务商吗？	Send this to the AI provider?
+处遮盖	redactions
+拒绝	Decline
+问题	Question
+你的回答	Your answer
+回答	Answer
+放回输入框编辑	Edit in composer
+Copilot 没有运行。	The copilot is not running.
+Copilot 暂不支持这个平台。	The copilot is not available on this platform yet.
+尚未安装 Copilot 运行时。	The copilot runtime is not installed.
+在设置中选择 AI 服务商后即可使用 Copilot。	Choose an AI provider in Settings to use the copilot.
+这台服务器的 Copilot 已关闭。可在服务器设置中开启。	The copilot is off for this server. Turn it on in the server's settings.
+先连接一次这台服务器并信任其主机密钥，才能使用 Copilot。	Connect to this server once and trust its host key to use the copilot.
+Copilot 已在另一个 Arcnix 窗口中打开。	The copilot is open in another Arcnix window.
+正在启动 Copilot…	Starting the copilot…
+这台服务器未连接。之前的消息仍可查看。	This server is not connected. Earlier messages stay readable.
+正在重新连接 Copilot 的工具…	Reconnecting the copilot's tools…
+这个文件名看起来可能包含机密信息。请先检查内容再决定是否允许。	This file's name suggests it holds secrets. Check the content before allowing.
+这个请求是针对另一台服务器或另一个账号发出的。请拒绝。	This request was made for another server or account. Decline it.
+发出这个请求后 AI 服务商已更改。请拒绝，如有需要再重新询问。	The AI provider changed after this was asked. Decline it, and ask again if needed.
+这个请求已过期。	This request expired.
+Copilot 请求了一种 Arcnix 不使用的批准。该请求已被拒绝。	The copilot asked for an approval Arcnix does not use. It was declined.
+发送到	Goes to
+Copilot 设置已更改，正在重新启动…	The copilot settings changed. Restarting…
+Copilot 已停止。请重新启动后继续。	The copilot stopped. Restart it to continue.
+正在重新启动 Copilot…	Restarting the copilot…
+Copilot 已按新设置重新启动，回复被中断。	The copilot restarted with the new settings, and the reply was interrupted.
+Copilot 尚未启动。	The copilot has not started.
+Arcnix 中已没有这台服务器。	This server is no longer in Arcnix.
+此轮已达到 24 次工具调用或 512 KiB 结果的上限，Arcnix 拒绝了之后的调用。	This turn reached the limit of 24 tool calls or 512 KiB of results, so Arcnix refused later calls.
+此轮已达到 20 分钟的上限，Arcnix 已将其停止。	This turn reached the 20-minute limit, so Arcnix stopped it.
+建议的命令：	Suggested command:
+调整 Copilot 面板宽度	Resize copilot panel
+消息发送后，它的去向发生了变化，因此没有发送。请查看面板后重新发送。	Where this message would go changed after you sent it, so it was not sent. Check the panel and send it again.
+要重新运行吗？上一次的结果未知	Run again? The earlier outcome is unknown
+Copilot 会重新读取。发送任何内容之前，你会先看到它读取的内容。	The copilot reads it again. You see what it read before anything is sent.
+重新运行	Run again
+Copilot 请求重复一次服务器读取，但 Arcnix 无法将其与此对话对应。该请求已被拒绝。	The copilot asked to repeat a server read that Arcnix could not match to this conversation. It was declined.
+重复服务器读取的请求已过期。	The request to repeat a server read expired.

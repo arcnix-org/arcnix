@@ -831,12 +831,18 @@ pub(crate) fn server_connection(ui: Ui) -> impl Widget {
 }
 pub(crate) fn server_tabs(ui: Ui) -> impl Widget {
     row().class("server-editor-tabs").fill(
-        each(vec![
-            (0, "General"),
-            (1, "Files"),
-            (2, "Connection"),
-            (3, "Labels"),
-        ])
+        each({
+            let mut tabs = vec![
+                (0, "General"),
+                (1, "Files"),
+                (2, "Connection"),
+                (3, "Labels"),
+            ];
+            if COPILOT_PREVIEW {
+                tabs.push((4, "Copilot"));
+            }
+            tabs
+        })
         .key(|(id, _)| *id)
         .children(move |item| {
             let (id, name) = item.value.get();
