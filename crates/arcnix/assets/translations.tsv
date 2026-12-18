@@ -4642,6 +4642,7 @@ Arcnix 从不发送此文件。	Arcnix never sends this file.
 此路径经过链接，Arcnix 不会发送。请对它指向的文件使用“询问 Copilot”。	This path goes through a link, so Arcnix does not send it. Ask Copilot on the file it leads to.
 Arcnix 无法在服务器上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on the server, so it does not send it.
 由于服务商或服务器连接已变更，Arcnix 丢弃了“询问 Copilot”添加的内容。请重新询问 Copilot 来添加。	Arcnix dropped what Ask Copilot added, because the provider or the server connection changed. Ask Copilot again to add it.
+由于无法确定接收方服务商，Arcnix 丢弃了“询问 Copilot”添加的内容。服务商显示后，请重新询问 Copilot。	Arcnix dropped what Ask Copilot added, because it could not tell which provider would receive it. Ask Copilot again now that the provider is shown.
 Arcnix 无法读取该文件：	Arcnix could not read the file:
 选中内容过大，无法读取（最大 64 KiB）。	The selection is too large to read (64 KiB maximum).
 Arcnix 未连接到此服务器，无法对附件脱敏。请重新连接后再发送。	Arcnix is not connected to this server, so it cannot redact the attachments. Reconnect and send again.

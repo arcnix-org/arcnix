@@ -75,9 +75,10 @@ pub(crate) struct Asked {
 /// attached for that destination or not at all, never moved to another one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Bound {
-    /// The recipient this window last knew. Empty before the copilot first ran in it: then the
-    /// recipient the runtime first reports is the one the panel showed.
-    pub(crate) recipient: String,
+    /// The recipient the panel showed when it was chosen: the runtime's while one runs, otherwise
+    /// the one this window's settings name (review 5). `None` when that cannot be known; such an
+    /// item is attached nowhere, and the person is asked to add it again.
+    pub(crate) recipient: Option<String>,
     /// The server identity the session had authenticated.
     pub(crate) identity: Option<arcnix_core::automation::copilot::servers::Identity>,
 }
@@ -86,22 +87,30 @@ impl Bound {
     /// What the selected session is asked for now.
     pub(crate) fn now(s: &State) -> Self {
         Self {
-            recipient: s.copilot.recipient.clone(),
+            recipient: intended_recipient(s),
             identity: s.authenticated.clone(),
         }
     }
 
     /// Whether what was asked for this destination may be attached for `expected`.
     fn fits(&self, expected: &arcnix_core::automation::copilot::host::Expected) -> bool {
-        (self.recipient.is_empty() || self.recipient == expected.recipient)
+        self.recipient.as_deref() == Some(expected.recipient.as_str())
             && self.identity.is_some()
             && self.identity == expected.identity
     }
+}
 
-    /// Whether the recipient changed since, to `recipient`.
-    fn moved_from(&self, recipient: &str) -> bool {
-        !self.recipient.is_empty() && self.recipient != recipient
+/// The recipient the panel's header names now (see `recipient_label`): the running runtime's
+/// destination, or else the one this window's settings make. Settings make one recipient for
+/// every preset whether a key is saved or not, except Custom, whose keyed and keyless routes
+/// differ; while no runtime says which, its recipient is not known.
+fn intended_recipient(s: &State) -> Option<String> {
+    if let Some(destination) = &s.copilot.destination {
+        return Some(destination.recipient.clone());
     }
+    let ai = &s.config.settings.ai;
+    let keyed = copilot_settings::recipient_of(ai, true)?;
+    (copilot_settings::recipient_of(ai, false).as_deref() == Some(keyed.as_str())).then_some(keyed)
 }
 
 /// An Ask Copilot file check or read the server has not answered yet.
@@ -117,19 +126,42 @@ pub(crate) struct Reading {
 
 /// Said when Ask Copilot items were dropped rather than moved to another destination.
 pub(crate) const DROPPED: &str = "Arcnix dropped what Ask Copilot added, because the provider or the server connection changed. Ask Copilot again to add it.";
+/// Said when Ask Copilot items were dropped because the panel could not tell which provider
+/// they would go to.
+pub(crate) const UNKNOWN_RECIPIENT: &str = "Arcnix dropped what Ask Copilot added, because it could not tell which provider would receive it. Ask Copilot again now that the provider is shown.";
 
-/// Drops what this panel's Ask Copilot items were chosen for another recipient than
-/// `recipient`, and says so.
+/// The notice for items dropped from a panel: any chosen while the recipient was unknown, or
+/// else moved ones.
+fn dropped_notice<'a>(bounds: impl IntoIterator<Item = &'a Bound>) -> Option<&'static str> {
+    let mut notice = None;
+    for bound in bounds {
+        if bound.recipient.is_none() {
+            return Some(UNKNOWN_RECIPIENT);
+        }
+        notice = Some(DROPPED);
+    }
+    notice
+}
+
+/// Drops this panel's Ask Copilot items that were not chosen for `recipient`, waiting or still
+/// being read, and says so. An item whose recipient was not known is dropped too: it is never
+/// taken for whichever recipient comes first.
 pub(crate) fn drop_moved(panel: &mut Panel, recipient: &str) {
-    let before = panel.waiting.len() + panel.reading.len();
-    panel
-        .waiting
-        .retain(|asked| !asked.bound.moved_from(recipient));
-    panel
-        .reading
-        .retain(|read| !read.bound.moved_from(recipient));
-    if panel.waiting.len() + panel.reading.len() < before {
-        panel.error = DROPPED.into();
+    let kept = |bound: &Bound| bound.recipient.as_deref() == Some(recipient);
+    let (waiting, dropped): (Vec<Asked>, Vec<Asked>) = std::mem::take(&mut panel.waiting)
+        .into_iter()
+        .partition(|asked| kept(&asked.bound));
+    let (reading, unread): (Vec<Reading>, Vec<Reading>) = std::mem::take(&mut panel.reading)
+        .into_iter()
+        .partition(|read| kept(&read.bound));
+    panel.waiting = waiting;
+    panel.reading = reading;
+    let bounds = dropped
+        .iter()
+        .map(|asked| &asked.bound)
+        .chain(unread.iter().map(|read| &read.bound));
+    if let Some(notice) = dropped_notice(bounds) {
+        panel.error = notice.into();
     }
 }
 
@@ -507,8 +539,8 @@ pub(crate) fn attach_commands(s: &mut State) -> Vec<Command> {
     let (fit, moved): (Vec<Asked>, Vec<Asked>) = std::mem::take(&mut panel.waiting)
         .into_iter()
         .partition(|asked| asked.bound.fits(&expected));
-    if !moved.is_empty() {
-        panel.error = DROPPED.into();
+    if let Some(notice) = dropped_notice(moved.iter().map(|asked| &asked.bound)) {
+        panel.error = notice.into();
     }
     fit.into_iter()
         .map(|asked| Command::Attach {

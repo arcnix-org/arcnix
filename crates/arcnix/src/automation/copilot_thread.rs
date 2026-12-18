@@ -549,6 +549,14 @@ mod tests {
         }
     }
 
+    /// Settings for `provider` and `model`, as this window would show them; their recipient.
+    fn configure(s: &mut State, provider: &str, model: &str) -> String {
+        s.config.settings.ai.provider = provider.into();
+        s.config.settings.ai.model = model.into();
+        arcnix_core::automation::copilot::settings::recipient_of(&s.config.settings.ai, true)
+            .unwrap()
+    }
+
     /// Ask Copilot chose something for the selected server, as the panel does: for the
     /// destination this window knows now.
     fn ask(s: &mut State, marker: &str) {
@@ -568,6 +576,166 @@ mod tests {
         s.copilot.phase = Phase::Running;
     }
 
+    #[test]
+    fn review5_unchanged_first_recipient_still_works() {
+        use arcnix_core::automation::copilot::settings::recipient_of;
+        let mut s = state_with_b_parked();
+        s.authenticated = Some(identity("a"));
+        s.config.settings.ai.provider = "deepseek".into();
+        s.config.settings.ai.model = "deepseek-chat".into();
+        let first = recipient_of(&s.config.settings.ai, true).unwrap();
+        ask(&mut s, "SYNTHETIC-UNCHANGED");
+        running(&mut s);
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for(&first, "a"))),
+        );
+        assert_eq!(attached_for(&mut s), [first]);
+    }
+
+    #[test]
+    fn review5_first_ask_uses_the_configured_recipient() {
+        use arcnix_core::automation::copilot::settings::recipient_of;
+        let mut s = state_with_b_parked();
+        s.authenticated = Some(identity("a"));
+        s.config.settings.ai.provider = "deepseek".into();
+        s.config.settings.ai.model = "deepseek-chat".into();
+        let first = recipient_of(&s.config.settings.ai, true).unwrap();
+        ask(&mut s, "SYNTHETIC-FIRST");
+        s.config.settings.ai.provider = "openai".into();
+        s.config.settings.ai.model = "gpt-4o".into();
+        let second = recipient_of(&s.config.settings.ai, true).unwrap();
+        assert_ne!(first, second);
+        running(&mut s);
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for(&second, "a"))),
+        );
+        assert!(
+            attached_for(&mut s).is_empty(),
+            "first pending item rebound to a different provider"
+        );
+    }
+
+    #[test]
+    fn review5_inflight_read_does_not_cross_two_reported_destinations() {
+        use copilot_panel::{Bound, Reading, file_answer};
+        let mut s = state_with_b_parked();
+        s.authenticated = Some(identity("a"));
+        use arcnix_core::automation::copilot::settings::recipient_of;
+        s.config.settings.ai.provider = "deepseek".into();
+        s.config.settings.ai.model = "deepseek-chat".into();
+        let first = recipient_of(&s.config.settings.ai, true).unwrap();
+        let bound = Bound::now(&s);
+        s.copilot_panel.reading.push(Reading {
+            serial: 7,
+            source: arcnix_core::automation::copilot::attachments::Source::File,
+            path: "/srv/app.conf".into(),
+            draft: None,
+            bound,
+        });
+        running(&mut s);
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for(&first, "a"))),
+        );
+        apply(&mut s, Report::Destination(None));
+        s.config.settings.ai.provider = "openai".into();
+        s.config.settings.ai.model = "gpt-4o".into();
+        let second = recipient_of(&s.config.settings.ai, true).unwrap();
+        assert_ne!(first, second);
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for(&second, "a"))),
+        );
+        if let Some(asked) = file_answer(&mut s, 7, Ok(Ok(b"SYNTHETIC-READ".to_vec()))) {
+            s.copilot_panel.waiting.push(asked);
+        }
+        assert!(
+            attached_for(&mut s).is_empty(),
+            "a read pending across r1 and r2 was attached to r2"
+        );
+    }
+
+    /// Review 5: on the window's first start, what Ask Copilot chose is bound to the recipient
+    /// the header shows from this window's settings. If settings name another provider by the
+    /// time the runtime reports one, it is dropped from every server's panel, still being read
+    /// or waiting, and said so.
+    #[test]
+    fn first_start_items_keep_the_recipient_the_header_showed() {
+        use copilot_panel::{Reading, file_answer};
+        let mut s = state_with_b_parked();
+        s.authenticated = Some(identity("a"));
+        configure(&mut s, "deepseek", "deepseek-chat");
+        ask(&mut s, "SYNTHETIC-ACTIVE");
+        let bound = s.copilot_panel.waiting[0].bound.clone();
+        let parked = &mut s.parked.get_mut(&Some("B".into())).unwrap().copilot_panel;
+        parked.waiting = s.copilot_panel.waiting.clone();
+        parked.reading.push(Reading {
+            serial: 3,
+            source: arcnix_core::automation::copilot::attachments::Source::File,
+            path: "/srv/app.conf".into(),
+            draft: None,
+            bound,
+        });
+        let other = configure(&mut s, "openai", "gpt-4o");
+        running(&mut s);
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for(&other, "a"))),
+        );
+        assert!(attached_for(&mut s).is_empty());
+        let parked = &s.parked[&Some("B".into())].copilot_panel;
+        assert!(parked.waiting.is_empty() && parked.reading.is_empty());
+        assert_eq!(parked.error, copilot_panel::DROPPED);
+        assert_eq!(s.copilot_panel.error, copilot_panel::DROPPED);
+        // The parked read's answer, when it comes, adds nothing.
+        let parked = &mut s.parked.get_mut(&Some("B".into())).unwrap();
+        std::mem::swap(&mut s.copilot_panel, &mut parked.copilot_panel);
+        assert!(file_answer(&mut s, 3, Ok(Ok(b"SYNTHETIC-READ".to_vec()))).is_none());
+    }
+
+    /// Review 5: Custom's keyed and keyless routes make different recipients, and whether a key
+    /// is saved is not known while no runtime runs. What Ask Copilot chose then is bound to no
+    /// recipient: it is attached to none, and the person is asked to add it again. While the
+    /// runtime runs, its destination is the one shown, and the item goes there.
+    #[test]
+    fn an_unknown_recipient_is_never_a_wildcard() {
+        let mut s = state_with_b_parked();
+        s.authenticated = Some(identity("a"));
+        s.config.settings.ai.provider = "custom".into();
+        s.config.settings.ai.model = "m".into();
+        s.config.settings.ai.endpoint = "http://127.0.0.1:9/v1".into();
+        let keyed =
+            arcnix_core::automation::copilot::settings::recipient_of(&s.config.settings.ai, true)
+                .unwrap();
+        ask(&mut s, "SYNTHETIC-CUSTOM");
+        assert_eq!(s.copilot_panel.waiting[0].bound.recipient, None);
+        let parked = &mut s.parked.get_mut(&Some("B".into())).unwrap().copilot_panel;
+        parked.waiting = s.copilot_panel.waiting.clone();
+        running(&mut s);
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for(&keyed, "a"))),
+        );
+        assert!(
+            attached_for(&mut s).is_empty(),
+            "not taken for the first recipient"
+        );
+        assert_eq!(s.copilot_panel.error, copilot_panel::UNKNOWN_RECIPIENT);
+        assert_eq!(
+            s.parked[&Some("B".into())].copilot_panel.error,
+            copilot_panel::UNKNOWN_RECIPIENT
+        );
+        assert!(s.parked[&Some("B".into())].copilot_panel.waiting.is_empty());
+
+        // Running: the destination is known, and what is chosen now goes to it.
+        s.copilot_panel.error.clear();
+        ask(&mut s, "SYNTHETIC-KNOWN");
+        assert_eq!(attached_for(&mut s), [keyed]);
+        assert!(s.copilot_panel.error.is_empty());
+    }
+
     fn attached_for(s: &mut State) -> Vec<String> {
         copilot_panel::attach_commands(s)
             .into_iter()
@@ -584,10 +752,8 @@ mod tests {
     fn pending_ask_does_not_move_to_a_new_recipient() {
         let mut s = state_with_b_parked();
         s.authenticated = Some(identity("a"));
-        apply(
-            &mut s,
-            Report::Destination(Some(destination_for("r1", "a"))),
-        );
+        let r1 = configure(&mut s, "deepseek", "deepseek-chat");
+        apply(&mut s, Report::Destination(Some(destination_for(&r1, "a"))));
         s.copilot_panel.open = true;
         apply(&mut s, Report::Destination(None));
         ask(&mut s, "SYNTHETIC-PENDING-MARKER");
@@ -619,34 +785,27 @@ mod tests {
     fn pending_asks_go_to_the_destination_they_were_asked_for() {
         let mut s = state_with_b_parked();
         s.authenticated = Some(identity("a"));
+        let r1 = configure(&mut s, "deepseek", "deepseek-chat");
+        let r1 = r1.as_str();
         ask(&mut s, "FIRST");
         running(&mut s);
         assert!(
             attached_for(&mut s).is_empty(),
             "nothing before a destination"
         );
-        apply(
-            &mut s,
-            Report::Destination(Some(destination_for("r1", "a"))),
-        );
-        assert_eq!(attached_for(&mut s), ["r1"], "first start");
+        apply(&mut s, Report::Destination(Some(destination_for(r1, "a"))));
+        assert_eq!(attached_for(&mut s), [r1], "first start");
 
         apply(&mut s, Report::Destination(None));
         ask(&mut s, "AGAIN");
-        apply(
-            &mut s,
-            Report::Destination(Some(destination_for("r1", "a"))),
-        );
-        assert_eq!(attached_for(&mut s), ["r1"], "the same recipient");
+        apply(&mut s, Report::Destination(Some(destination_for(r1, "a"))));
+        assert_eq!(attached_for(&mut s), [r1], "the same recipient");
         assert!(s.copilot_panel.error.is_empty());
 
         // The server's identity changed (another host key): dropped, not moved.
         ask(&mut s, "MOVED");
         s.authenticated = Some(identity("b"));
-        apply(
-            &mut s,
-            Report::Destination(Some(destination_for("r1", "b"))),
-        );
+        apply(&mut s, Report::Destination(Some(destination_for(r1, "b"))));
         assert!(attached_for(&mut s).is_empty());
         assert!(s.copilot_panel.waiting.is_empty());
         assert_eq!(s.copilot_panel.error, copilot_panel::DROPPED);
@@ -662,7 +821,7 @@ mod tests {
         use copilot_panel::{Bound, Reading, file_answer};
         let mut s = state_with_b_parked();
         let asked_for = Bound {
-            recipient: "r1".into(),
+            recipient: Some("r1".into()),
             identity: Some(identity("a")),
         };
         let reading = |serial, draft: Option<&str>| Reading {
