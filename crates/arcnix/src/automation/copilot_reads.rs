@@ -1,8 +1,11 @@
 //! The copilot's reads of connected servers, behind one switch.
 //!
-//! **Off** ([`SERVER_READS`] is false, as in every build until the owner approves real reads):
-//! the desktop makes no reader and copies no secret, and every server read is answered that
-//! reading servers is not available yet.
+//! [`SERVER_READS`] is on exactly in Copilot Preview builds (the `copilot-preview` feature),
+//! as the owner approved on Dec 17, 2026, with synthetic credentials and loopback fixtures until
+//! R-1 passes. Default builds, which show no copilot, keep it off.
+//!
+//! **Off:** the desktop makes no reader and copies no secret, and every server read is answered
+//! that reading servers is not available yet.
 //!
 //! **On:** when the SSH worker authenticates a server, it registers an [`SshOpener`] for that
 //! connection: the profile as connected, the host key it verified, the secret it used and its
@@ -25,8 +28,9 @@ use arcnix_core::automation::copilot::server_reads::{ServerReads, SshOpener};
 use arcnix_core::config::model::ServerProfile;
 use serde_json::Value;
 
-/// Whether the copilot reads servers. Off until the owner approves real reads.
-pub(crate) const SERVER_READS: bool = false;
+/// Whether the copilot reads servers: only in builds that show it. A default build registers no
+/// opener and keeps no copy of a login secret.
+pub(crate) const SERVER_READS: bool = super::COPILOT_PREVIEW;
 
 fn readers() -> &'static Arc<ServerReads> {
     static READERS: OnceLock<Arc<ServerReads>> = OnceLock::new();
@@ -150,31 +154,23 @@ mod tests {
         }
     }
 
-    /// Off, as built: an authenticated connection registers nothing, and the copilot's host reads
-    /// nothing and knows no secret.
-    #[test]
-    fn off_nothing_is_registered_and_nothing_read() {
-        const {
-            assert!(
-                !SERVER_READS,
-                "real reads stay off until the owner approves them"
-            )
-        };
-        let own = Arc::new(ServerReads::default());
-        let registered = register(false, &own, &profile("a"), "SHA256:x", "s3cret", 1);
-        assert!(registered.is_none());
-        assert!(own.connections().is_empty());
-        assert!(connected(&profile("a"), "SHA256:x", "s3cret", 1).is_none());
-        assert!(readers().connections().is_empty());
-
-        let host = tool_host();
-        assert!(matches!(*host, Reads::Off));
-        let identity = executor::Identity {
+    fn identity() -> executor::Identity {
+        executor::Identity {
             server: "a".into(),
             account: "deploy".into(),
             ssh_generation: Some(1),
             authenticated: None,
-        };
+        }
+    }
+
+    /// Off, in either build: nothing is registered, nothing read, and no secret known.
+    #[test]
+    fn the_off_path_registers_and_reads_nothing() {
+        let own = Arc::new(ServerReads::default());
+        let registered = register(false, &own, &profile("a"), "SHA256:x", "s3cret", 1);
+        assert!(registered.is_none());
+        assert!(own.connections().is_empty());
+        let identity = identity();
         let read = executor::Fetch {
             link: Link(1),
             args: &Args::Processes,
@@ -183,8 +179,29 @@ mod tests {
             registration: &OnceLock::new(),
             limit: 1024,
         };
-        assert!(host.fetch(&read).is_err());
-        assert!(host.known_secrets(&identity, None).is_none());
+        assert!(Reads::Off.fetch(&read).is_err());
+        assert!(Reads::Off.known_secrets(&identity, None).is_none());
+        assert!(Reads::Off.terminal_tabs(&identity).is_empty());
+    }
+
+    /// A default build, which shows no copilot, never reads servers: an authenticated connection
+    /// registers nothing, and the host is off.
+    #[cfg(not(feature = "copilot-preview"))]
+    #[test]
+    fn a_default_build_never_reads_servers() {
+        const { assert!(!SERVER_READS, "only Copilot Preview reads servers") };
+        assert!(connected(&profile("a"), "SHA256:x", "s3cret", 1).is_none());
+        assert!(readers().connections().is_empty());
+        assert!(matches!(*tool_host(), Reads::Off));
+    }
+
+    /// Copilot Preview reads servers (owner approval, Dec 17, 2026). The worker's loopback test
+    /// reads through it for real, and checks the refusal once the connection is lost.
+    #[cfg(feature = "copilot-preview")]
+    #[test]
+    fn the_preview_reads_servers() {
+        const { assert!(SERVER_READS, "Copilot Preview reads servers") };
+        assert!(matches!(*tool_host(), Reads::On(_)));
     }
 
     /// On: a connection's opener lives as long as its registration, and a late end of an older

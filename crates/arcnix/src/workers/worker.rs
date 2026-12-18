@@ -2807,7 +2807,7 @@ mod tests {
             })
             .map_err(|_| anyhow::anyhow!("worker request channel closed"))
         };
-        send(77, Action::Probe(profile.into(), None))?;
+        send(77, Action::Probe(profile.clone().into(), None))?;
         let response = receive(&rx)?;
         assert_eq!(response.epoch, 77);
         let fingerprint = match response.update {
@@ -2823,7 +2823,7 @@ mod tests {
                     secret: zeroize::Zeroizing::new("arcnix-test".into()),
                     remember: false,
                 },
-                fingerprint,
+                fingerprint: fingerprint.clone(),
             },
         )?;
         assert!(matches!(receive(&rx)?.update, Update::Connected(true, ..)));
@@ -2840,6 +2840,39 @@ mod tests {
             Vec::new()
         };
         assert_eq!(readable(), expected);
+        // Through the copilot's own tool host: Copilot Preview reads the fixture through the
+        // registered connection; a default build refuses without registering anything.
+        use arcnix_core::automation::copilot::args::Args;
+        use arcnix_core::automation::copilot::executor::{Fetch, Link, ToolHost};
+        use arcnix_core::automation::copilot::server_reads::{Connect, SshOpener};
+        let identity = SshOpener::new(&profile, &fingerprint, "arcnix-test", 77).identity();
+        let host = crate::automation::copilot_reads::tool_host();
+        let probe = || {
+            let registration = std::sync::OnceLock::new();
+            let read = host.fetch(&Fetch {
+                identity: &identity,
+                link: Link(17),
+                args: &Args::Read {
+                    path: "/welcome.txt".into(),
+                    start: 1,
+                    end: 3,
+                },
+                cancel: &AtomicBool::new(false),
+                registration: &registration,
+                limit: 4096,
+            });
+            (read, registration.get().copied())
+        };
+        let (read, registration) = probe();
+        if crate::automation::copilot_reads::SERVER_READS {
+            assert_eq!(read.unwrap()["lines"][0], "Arcnix SFTP fixture");
+            assert_eq!(
+                host.known_secrets(&identity, registration),
+                Some(vec!["arcnix-test".to_owned()])
+            );
+        } else {
+            assert!(read.is_err() && registration.is_none());
+        }
         send(77, Action::Remote("/".into()))?;
         match receive(&rx)?.update {
             Update::Remote(remote::DirectoryListing {
@@ -2897,6 +2930,10 @@ mod tests {
             "socket loss must clear connected state"
         );
         assert!(readable().is_empty(), "a lost connection leaves no reader");
+        // Its secrets are gone with it, and its reads are refused.
+        assert_eq!(host.known_secrets(&identity, registration), None);
+        assert!(probe().0.is_err());
+        host.close(Link(17), &identity);
         send(
             77,
             Action::transfer(

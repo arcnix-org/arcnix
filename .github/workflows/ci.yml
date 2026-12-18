@@ -94,6 +94,27 @@ jobs:
             cargo test --locked -p arcnix-core --test copilot_reads_integration \
             -- --ignored --test-threads=1 --color never --format pretty | tee "$RUNNER_TEMP/copilot-reads.log"
           grep -F "test result: ok. 7 passed" "$RUNNER_TEMP/copilot-reads.log"
+      - name: Check that a default build's desktop worker registers no copilot reader
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          ready="$RUNNER_TEMP/worker-ready.json"
+          /usr/bin/python3 tools/sftp_fixture.py --ready "$ready" &
+          fixture=$!
+          trap 'kill "$fixture" 2>/dev/null || true; wait "$fixture" || true' EXIT
+          for _ in {1..150}; do
+            kill -0 "$fixture"
+            if jq -e '.address' "$ready" >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          address=$(jq -er '.address' "$ready")
+          # A default build authenticates, registers nothing for the copilot and reads nothing.
+          # No workflow builds the preview (R-2), so its reads through this test run locally.
+          ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
+            cargo test --locked -p arcnix --bin arcnix \
+            worker_bridge_authenticates_browses_and_rejects_wrong_server \
+            -- --ignored --color never --format pretty | tee "$RUNNER_TEMP/worker-reads.log"
+          grep -F "test result: ok. 1 passed" "$RUNNER_TEMP/worker-reads.log"
       - name: Test process actions through a fish login shell
         run: cargo test --locked -p arcnix-core process_actions --lib
         env:
