@@ -4516,6 +4516,7 @@ Copilot 可以查看进程、服务、磁盘和文件夹列表，建议命令，
 Copilot 可以查看进程、服务和磁盘，建议命令，并请求列出文件夹或读取日志、文件和终端输出。每一项都会先展示给你，只有在你允许后才会发送。	The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output. Each one is shown to you first and sent only if you allow it.
 关闭后，Copilot 看到的是“这台服务器”而不是服务器名称，账号和路径也会以占位符代替。列出文件夹时会先询问，“仅元数据”则不能列出文件夹。	When this is off, the copilot sees "this server" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first, and Metadata only cannot list folders.
 新对话	New conversation
+暂无对话。	No conversations yet.
 关闭 Copilot	Close Copilot
 给 Copilot 发消息	Message the copilot
 询问关于这台服务器的问题	Ask about this server

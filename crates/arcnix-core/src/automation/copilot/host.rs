@@ -17,7 +17,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use super::connection::Event;
-use super::conversations::Index;
+use super::conversations::{Index, Standing};
 use super::executor::{self, Card, Decision, ToolClass, ToolHost};
 use super::runtime::{Layout, Snapshot};
 use super::servers::{self, Identity, Level};
@@ -29,6 +29,14 @@ use crate::config::store::ConfigStore;
 /// What the panel asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    History {
+        server: String,
+    },
+    /// No selection means resume the latest compatible conversation, if any.
+    Show {
+        server: String,
+        session: Option<String>,
+    },
     /// Sends text in `session`, or in a new conversation with the server when `session` is `None`.
     Send {
         server: String,
@@ -139,9 +147,18 @@ impl Refusal {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub session: String,
+    pub provider: String,
+    pub title: String,
+    pub read_only: bool,
+}
+
 /// What a handled command means for the panel.
 #[derive(Debug, PartialEq)]
 pub enum Done {
+    History(Vec<HistoryEntry>),
     /// Show this conversation: it was used or started.
     Shown(String),
     Nothing,
@@ -196,6 +213,7 @@ struct Binding {
 
 /// What a restart hands to the next host.
 pub struct Handover {
+    ledger: super::drafts::Ledger,
     carried: Vec<Carried>,
     returned: HashMap<String, Vec<String>>,
 }
@@ -211,6 +229,11 @@ impl Handover {
                     .get(&carried.session)
                     .into_iter()
                     .flatten()
+                    .chain(
+                        self.ledger
+                            .offered(&carried.session)
+                            .map(|draft| &draft.text),
+                    )
                     .chain(&carried.interrupted)
                     .cloned()
                     .collect();
@@ -259,6 +282,7 @@ impl<H: ToolHost> Host<H> {
         let carried = self.worker.carry();
         self.worker.retire();
         Handover {
+            ledger: self.worker.ledger,
             carried,
             returned: self.returned,
         }
@@ -267,6 +291,7 @@ impl<H: ToolHost> Host<H> {
     /// Shows the conversations of the host before a restart, and opens again those that may
     /// continue: the server's identity and the recipient are still theirs.
     pub fn adopt(&mut self, handover: Handover) {
+        self.worker.ledger = handover.ledger;
         self.returned = handover.returned;
         let sessions: Vec<String> = handover
             .carried
@@ -414,8 +439,95 @@ impl<H: ToolHost> Host<H> {
         Ok(())
     }
 
+    /// Selection is local. Only a compatible session can be opened for further turns.
+    fn show(&mut self, server: String, session: Option<String>) -> Result<Done, Refusal> {
+        let target = self.target(&server).ok();
+        let identity = target.as_ref().map(|t| &t.identity);
+        let recipient = self.snapshot.recipient();
+        let (selected, register) = if let Some(id) = session {
+            // Only this server's indexed conversations can be hydrated, never probes.
+            let (conversation, standing) = self
+                .index
+                .history(&server, identity, recipient)
+                .into_iter()
+                .find(|(c, _)| c.session_id == id)
+                .ok_or_else(|| {
+                    Refusal::Index(super::conversations::Refused::Unknown.message().into())
+                })?;
+            (
+                id,
+                standing == Standing::Current && conversation.tool_list_version.is_some(),
+            )
+        } else {
+            let Some(identity) = identity else {
+                return Ok(Done::Nothing);
+            };
+            let Some(latest) = self.index.resume(identity, recipient) else {
+                return Ok(Done::Nothing);
+            };
+            // An interrupted first open must not hide the previous usable session.
+            let id = if latest.tool_list_version.is_some() {
+                latest.session_id.clone()
+            } else {
+                let Some((previous, _)) = self
+                    .index
+                    .history(&server, Some(identity), recipient)
+                    .into_iter()
+                    .find(|(c, standing)| {
+                        *standing == Standing::Current && c.tool_list_version.is_some()
+                    })
+                else {
+                    return Ok(Done::Nothing);
+                };
+                previous.session_id
+            };
+            (id, true)
+        };
+        if self.worker.server_of(&selected).is_none() {
+            let transcript = self.worker.history(&selected).map_err(Refusal::Open)?;
+            self.worker.adopt(Carried {
+                session: selected.clone(),
+                bound: Bound {
+                    conversation: selected.clone(),
+                    server,
+                    account: target
+                        .as_ref()
+                        .map(|t| t.profile.username.clone())
+                        .unwrap_or_default(),
+                },
+                transcript,
+                interrupted: None,
+            });
+        }
+        if let Some(target) = target
+            && register
+        {
+            self.ensure_open(&selected, &target)?;
+        } else {
+            self.bindings.remove(&selected);
+            self.worker.revoke(&selected);
+        }
+        Ok(Done::Shown(selected))
+    }
+
     pub fn handle(&mut self, command: Command) -> Result<Done, Refusal> {
         match command {
+            Command::History { server } => {
+                let identity = self.target(&server).ok().map(|t| t.identity);
+                let entries = self
+                    .index
+                    .history(&server, identity.as_ref(), self.snapshot.recipient())
+                    .into_iter()
+                    .map(|(c, standing)| HistoryEntry {
+                        session: c.session_id,
+                        provider: c.provider,
+                        title: c.title,
+                        read_only: standing != Standing::Current || c.tool_list_version.is_none(),
+                    })
+                    .collect();
+                Ok(Done::History(entries))
+            }
+            Command::Show { server, session } => self.show(server, session),
             Command::Send {
                 server,
                 session,
@@ -432,6 +544,7 @@ impl<H: ToolHost> Host<H> {
                 {
                     return Err(Refusal::Moved);
                 }
+                let new = session.is_none();
                 let session = match session {
                     Some(session) => session,
                     None => {
@@ -462,6 +575,9 @@ impl<H: ToolHost> Host<H> {
                 };
                 match self.worker.send(&checks, &ticket, &text) {
                     Ok(Sent::Turn(_) | Sent::Steered | Sent::SteerRefused) => {
+                        if new {
+                            let _ = self.index.set_title(&session, &text);
+                        }
                         let _ = self.index.touch(&session, now());
                         Ok(Done::Shown(session))
                     }
@@ -595,8 +711,9 @@ impl<H: ToolHost> Host<H> {
                 .index
                 .check(session, &target.identity, self.snapshot.recipient())
                 .err()
-                .map(|refused| refused.message()),
-            Err(_) => None,
+                .map(|refused| refused.message())
+                .or_else(|| self.index.opening(session).err().map(|e| e.message())),
+            Err(_) => Some("Read-only"),
         };
         ConversationView {
             items: self
@@ -742,6 +859,117 @@ pub(crate) mod tests {
             text: "Why is nginx down?".into(),
             expected,
         }
+    }
+
+    #[test]
+    fn history_restores_local_messages_and_registers_only_current_sessions() {
+        let (mut host, _, _root) = host(Level::AskBeforeContent);
+        let server = "server-1";
+        let show = |session| Command::Show {
+            server: server.into(),
+            session,
+        };
+        assert_eq!(host.handle(show(None)), Ok(Done::Nothing));
+        let Ok(Done::Shown(current)) = host.handle(send(&host, server, None)) else {
+            panic!()
+        };
+        let identity = host.target(server).unwrap().identity;
+        let old = host
+            .index
+            .start(server, &identity, "old-recipient", "Other", now())
+            .unwrap()
+            .session_id;
+        host.index.opened(&old, 3, None).unwrap();
+        let probe = host.index.start_probe(now()).unwrap();
+        // Cold start, with no in-memory transcript or registrations.
+        host.index = Index::load(host.layout.base()).unwrap();
+        let (connection, asked) = runtime(Box::new(|method, params| match method {
+            "session/hydrate" => serde_json::json!({"messages":[
+                {"role":"user","content":"question","thread_id":"first"},
+                {"role":"assistant","content":"answer"}
+            ]}),
+            _ => faithful(method, params),
+        }));
+        host.worker = Worker::new(Arc::new(connection), &host.snapshot, Arc::new(NoTools));
+        host.bindings.clear();
+        let Ok(Done::History(entries)) = host.handle(Command::History {
+            server: server.into(),
+        }) else {
+            panic!()
+        };
+        // World also seeds two conversations for an earlier identity of this profile.
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.iter().filter(|entry| !entry.read_only).count(), 1);
+        assert!(!entries.iter().any(|entry| entry.session == probe));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.session == old && e.read_only && e.provider == "Other")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.session == current && !e.read_only && e.title == "Why is nginx down?")
+        );
+        assert!(host.handle(show(Some(probe))).is_err());
+        assert!(
+            host.handle(Command::Show {
+                server: "server-2".into(),
+                session: Some(current.clone())
+            })
+            .is_err()
+        );
+        assert!(methods(&asked).is_empty());
+        assert_eq!(
+            host.handle(show(Some(old.clone()))),
+            Ok(Done::Shown(old.clone()))
+        );
+        assert_eq!(methods(&asked), ["session/hydrate"]);
+        let view = host.view(server, &old);
+        assert!(view.read_only.is_some() && !view.registered);
+        assert!(
+            matches!(&view.items[..], [Item::User {text:q,..}, Item::Reply {text:a,done:true,..}] if q=="question" && a=="answer")
+        );
+        host.index
+            .start(
+                server,
+                &identity,
+                host.snapshot.recipient(),
+                "Custom",
+                now() + 10,
+            )
+            .unwrap();
+        assert_eq!(host.handle(show(None)), Ok(Done::Shown(current.clone())));
+        assert!(host.view(server, &current).registered);
+        assert_eq!(registered_tools(&asked), [10]);
+        assert!(!methods(&asked).iter().any(|m| m.starts_with("turn/")));
+    }
+
+    #[test]
+    fn refused_steers_survive_a_restart_without_resending() {
+        let (mut first, _, _root) = host(Level::AskBeforeContent);
+        let Ok(Done::Shown(session)) = first.handle(send(&first, "server-1", None)) else {
+            panic!()
+        };
+        let mut steer = send(&first, "server-1", Some(&session));
+        if let Command::Send { text, .. } = &mut steer {
+            *text = "keep me".into();
+        }
+        first.handle(steer).unwrap();
+        let handover = first.retire();
+        assert!(
+            handover.views()[0]
+                .1
+                .drafts
+                .contains(&"keep me".to_string())
+        );
+        let (mut second, asked, _other) = host(Level::AskBeforeContent);
+        second.adopt(handover);
+        assert_eq!(
+            second.worker.drafts(&session).next().unwrap().text,
+            "keep me"
+        );
+        assert!(!methods(&asked).iter().any(|m| m.starts_with("turn/")));
     }
 
     #[test]

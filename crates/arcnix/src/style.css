@@ -3876,6 +3876,9 @@ button,
 .copilot-splitter { position: absolute; top: 0; bottom: 0; left: -4px; width: 8px; cursor: col-resize; z-index: 1; }
 .copilot-splitter:focus-visible { outline: 2px solid var(--accent); }
 .copilot-header { display: flex; align-items: center; gap: 8px; flex: none; }
+.copilot-actions { display: flex; flex-direction: column; gap: 4px; }
+.copilot-history { display: flex; flex-direction: column; gap: 4px; max-height: 35%; overflow: auto; }
+.copilot-history .button { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .copilot-header-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .copilot-title, .copilot-card-title { font-weight: 600; }
 .copilot-conversation { display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; overflow: auto; }

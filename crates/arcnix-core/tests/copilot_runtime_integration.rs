@@ -697,7 +697,7 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
     let path = root.path().join("settings").join("config.json");
     save_server(&path)?;
     let package = Package {
-        executable,
+        executable: executable.clone(),
         version: "contract".into(),
     };
     let mut supervisor = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads));
@@ -764,5 +764,23 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
         .count();
     assert_eq!(carrying, 1, "B: {:?}", targets(&after_b));
     drop(supervisor);
+
+    // A cold start has only the saved index and the runtime's local transcript.
+    let owner = Owner::acquire(&layout)?.context("the copilot is free again")?;
+    let package = Package {
+        executable,
+        version: "contract".into(),
+    };
+    let mut cold = Supervisor::new(owner, path, FakeKey, package, Arc::new(NoReads));
+    cold.start().map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        cold.handle(Command::Show {
+            server: "server-1".into(),
+            session: None
+        }),
+        Ok(Done::Shown(session.clone()))
+    );
+    assert!(replied(&cold), "restored transcript: {:?}", cold.views());
+    assert_eq!(b.completions().len(), 1, "resuming must not resend");
     Ok(())
 }

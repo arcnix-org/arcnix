@@ -28,7 +28,7 @@ const IDLE: Duration = Duration::from_millis(250);
 
 /// What the thread acts on, in order.
 pub(crate) enum Input {
-    Command(Command),
+    Command(Command, u64),
     Event(Event),
     /// The person asked to start again after a stop or failure.
     Restart,
@@ -49,12 +49,23 @@ enum Report {
     Destination(Option<Destination>),
     Views(HashMap<String, View>),
     /// The conversation a server's panel should show.
+    Empty {
+        server: String,
+        revision: u64,
+    },
+    History {
+        server: String,
+        revision: u64,
+        entries: Vec<copilot_panel::HistoryEntry>,
+    },
     Shown {
+        revision: u64,
         server: String,
         session: String,
     },
     /// A command did nothing. A refused send's text goes back to its panel.
     Refused {
+        revision: u64,
         server: String,
         session: Option<String>,
         text: Option<String>,
@@ -89,7 +100,9 @@ fn view_of(view: ConversationView) -> View {
 
 fn server_of(command: &Command) -> Option<&str> {
     match command {
-        Command::Send { server, .. }
+        Command::History { server }
+        | Command::Show { server, .. }
+        | Command::Send { server, .. }
         | Command::Answer { server, .. }
         | Command::Connected { server, .. }
         | Command::Refresh { server } => Some(server),
@@ -175,7 +188,8 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             ));
         }
         match inputs.recv_timeout(IDLE) {
-            Ok(Input::Command(command)) => {
+            Ok(Input::Command(command, revision)) => {
+                let opening = matches!(command, Command::Show { .. });
                 let server = server_of(&command).map(str::to_owned);
                 let sent = match &command {
                     Command::Send { session, text, .. } => Some((session.clone(), text.clone())),
@@ -184,14 +198,32 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
                 match supervisor.handle(command) {
                     Ok(Done::Shown(session)) => {
                         if let Some(server) = server {
-                            report(Report::Shown { server, session });
+                            report(Report::Shown {
+                                server,
+                                session,
+                                revision,
+                            });
                         }
                     }
-                    Ok(Done::Nothing) => {}
+                    Ok(Done::History(entries)) => {
+                        if let Some(server) = server {
+                            report(Report::History {
+                                server,
+                                revision,
+                                entries,
+                            });
+                        }
+                    }
+                    Ok(Done::Nothing) => {
+                        if opening && let Some(server) = server {
+                            report(Report::Empty { server, revision });
+                        }
+                    }
                     Err(refusal) => {
                         if let Some(server) = server {
                             let (session, text) = sent.unzip();
                             report(Report::Refused {
+                                revision,
                                 server,
                                 session: session.flatten(),
                                 text,
@@ -244,22 +276,54 @@ fn apply(s: &mut State, report: Report) {
             s.copilot.destination = destination;
         }
         Report::Views(views) => s.copilot.views = Arc::new(views),
-        Report::Shown { server, session } => {
-            if let Some(panel) = server_panel(s, &server) {
+        Report::History {
+            server,
+            revision,
+            entries,
+        } => {
+            if let Some(panel) = server_panel(s, &server)
+                && panel.revision == revision
+            {
+                panel.history = Some(entries);
+            }
+        }
+        Report::Empty { server, revision } => {
+            if let Some(panel) = server_panel(s, &server)
+                && panel.revision == revision
+            {
+                panel.selecting = false;
+            }
+        }
+        Report::Shown {
+            server,
+            session,
+            revision,
+        } => {
+            if let Some(panel) = server_panel(s, &server)
+                && panel.revision == revision
+            {
+                panel.selecting = false;
                 panel.conversation = Some(session);
             }
         }
         Report::Refused {
+            revision,
             server,
             session,
             text,
             message,
         } => {
             if let Some(panel) = server_panel(s, &server) {
-                panel.error = message;
+                if panel.revision == revision {
+                    panel.selecting = false;
+                    panel.error = message;
+                }
                 if let Some(text) = text {
                     // Back where it was written, unless the person has written something since.
-                    if panel.composer.trim().is_empty() && panel.conversation == session {
+                    if panel.revision == revision
+                        && panel.composer.trim().is_empty()
+                        && panel.conversation == session
+                    {
                         panel.composer = text;
                     } else {
                         panel.returned.push(text);
@@ -332,7 +396,7 @@ impl Ui {
             .revise(|s| (s.copilot.commands.clone(), connection_changes(s)));
         if let Some(commands) = commands {
             for change in changes {
-                let _ = commands.send(Input::Command(change));
+                let _ = commands.send(Input::Command(change, 0));
             }
         }
     }
@@ -369,6 +433,7 @@ impl Ui {
             while let Ok(report) = rx.recv().await {
                 ui.state.revise(|s| apply(s, report));
                 ui.sync_copilot_connections();
+                ui.resume_copilot();
             }
         });
     }
@@ -396,6 +461,7 @@ mod tests {
         apply(
             &mut state,
             Report::Shown {
+                revision: 0,
                 server: "B".into(),
                 session: "S-B".into(),
             },
@@ -403,6 +469,7 @@ mod tests {
         apply(
             &mut state,
             Report::Shown {
+                revision: 0,
                 server: "C".into(),
                 session: "S-C".into(),
             },
@@ -431,8 +498,27 @@ mod tests {
         assert!(state.copilot.commands.is_none());
     }
 
+    #[test]
+    fn new_conversation_ignores_late_selection_and_preserves_refused_text() {
+        let mut state = state_with_b_parked();
+        state.copilot_panel.new_conversation();
+        apply(
+            &mut state,
+            Report::Shown {
+                server: "A".into(),
+                session: "old".into(),
+                revision: 0,
+            },
+        );
+        apply(&mut state, refused("A", None));
+        assert_eq!(state.copilot_panel.conversation, None);
+        assert!(state.copilot_panel.composer.is_empty());
+        assert_eq!(state.copilot_panel.returned, ["Why is nginx down?"]);
+    }
+
     fn refused(server: &str, session: Option<&str>) -> Report {
         Report::Refused {
+            revision: 0,
             server: server.into(),
             session: session.map(str::to_owned),
             text: Some("Why is nginx down?".into()),
@@ -650,12 +736,15 @@ mod tests {
         // Held: queue a first message, then save B.
         let marker = format!("queued-{}", std::process::id());
         let send = |expected| {
-            Input::Command(Command::Send {
-                server: "server-1".into(),
-                session: None,
-                text: format!("Is {marker} up?"),
-                expected,
-            })
+            Input::Command(
+                Command::Send {
+                    server: "server-1".into(),
+                    session: None,
+                    text: format!("Is {marker} up?"),
+                    expected,
+                },
+                0,
+            )
         };
         sender.send(send(shown.expected("server-1"))).unwrap();
         save_settings(&path, &Expected::of(&current(&path).unwrap()), |ai| {

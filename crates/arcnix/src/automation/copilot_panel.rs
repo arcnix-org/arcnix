@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use arcnix_core::automation::copilot::executor::Card;
 use arcnix_core::automation::copilot::host::Command;
+pub(crate) use arcnix_core::automation::copilot::host::HistoryEntry;
 use arcnix_core::automation::copilot::servers::Level;
 use arcnix_core::automation::copilot::worker::{Item, Question, RerunCard};
 use arcnix_core::automation::copilot::{
@@ -28,6 +29,10 @@ use crate::*;
 #[derive(Clone, Default)]
 pub(crate) struct Panel {
     pub(crate) open: bool,
+    pub(crate) revision: u64,
+    pub(crate) selecting: bool,
+    pub(crate) history: Option<Vec<HistoryEntry>>,
+    initialized: bool,
     pub(crate) composer: String,
     /// The conversation shown: its session id. `None` starts a new one with the next message.
     pub(crate) conversation: Option<String>,
@@ -36,6 +41,17 @@ pub(crate) struct Panel {
     pub(crate) error: String,
     /// Refused text that could not go back into the composer without overwriting newer edits.
     pub(crate) returned: Vec<String>,
+}
+
+impl Panel {
+    pub(crate) fn new_conversation(&mut self) {
+        self.revision += 1;
+        self.initialized = true;
+        self.selecting = false;
+        self.conversation = None;
+        self.history = None;
+        self.error.clear();
+    }
 }
 
 /// The runtime as every panel sees it: one runtime serves all servers.
@@ -316,6 +332,11 @@ fn server(s: &State) -> Option<(&ServerProfile, Option<Level>)> {
 }
 
 pub(crate) fn current_status(s: &State) -> Status {
+    if (panel(s).selecting || (panel(s).conversation.is_some() && view(s).is_none()))
+        && matches!(s.copilot.phase, Phase::Running)
+    {
+        return Status::Reconnecting;
+    }
     let ai = &s.config.settings.ai;
     let (trusted, level) = match server(s) {
         Some((_, Some(level))) => (true, level),
@@ -510,15 +531,48 @@ impl Ui {
         });
         if open && COPILOT_PREVIEW {
             self.start_copilot();
+            self.resume_copilot();
         }
     }
 
+    pub(crate) fn resume_copilot(&self) {
+        if self.state.with(|s| {
+            panel(s).open
+                && !panel(s).initialized
+                && s.copilot.destination.is_some()
+                && s.copilot.commands.is_some()
+        }) {
+            self.select_copilot(None);
+        }
+    }
+
+    fn select_copilot(&self, session: Option<String>) {
+        let Some(server) = self.state.with(|s| s.selected.clone()) else {
+            return;
+        };
+        self.state.revise(|s| {
+            let p = panel_mut(s);
+            p.revision += 1;
+            p.initialized = true;
+            p.selecting = true;
+            p.history = None;
+            p.error.clear();
+        });
+        self.copilot_command(Command::Show { server, session });
+    }
+
     fn copilot_command(&self, command: Command) -> bool {
-        let sender = self.state.with(|s| s.copilot.commands.clone());
-        let sent = sender
-            .is_some_and(|sender| sender.send(copilot_thread::Input::Command(command)).is_ok());
+        let (sender, revision) = self
+            .state
+            .with(|s| (s.copilot.commands.clone(), panel(s).revision));
+        let sent = sender.is_some_and(|sender| {
+            sender
+                .send(copilot_thread::Input::Command(command, revision))
+                .is_ok()
+        });
         if !sent {
             self.state.revise(|s| {
+                panel_mut(s).selecting = false;
                 panel_mut(s).error = "The copilot is not running.".into();
             });
         }
@@ -539,6 +593,7 @@ impl Ui {
         {
             self.state.revise(|s| {
                 let panel = panel_mut(s);
+                panel.selecting = panel.conversation.is_none();
                 panel.composer.clear();
                 panel.error.clear();
             });
@@ -590,9 +645,7 @@ impl Ui {
 
     fn copilot_new_conversation(&self) {
         self.state.revise(|s| {
-            let panel = panel_mut(s);
-            panel.conversation = None;
-            panel.error.clear();
+            panel_mut(s).new_conversation();
         });
     }
 }
@@ -601,37 +654,40 @@ fn text_widget(content: String) -> impl Widget {
     text().class("subtle").content(content)
 }
 
+fn part_content(part: Cage<(usize, Part)>) -> Bond<String> {
+    part.map(|(_, p)| match p {
+        Part::Code(s) | Part::Prose(s) => s.clone(),
+    })
+}
+
 /// Prose is injected by `copilot-panel.js` from its hidden source; a code block is text with
 /// Copy, which the script also handles.
-fn part_widget(part: Part) -> impl Widget {
-    let (prose, code) = match part {
-        Part::Prose(html) => (Some(html), None),
-        Part::Code(text) => (None, Some(text)),
-    };
+fn part_widget(part: Cage<(usize, Part)>) -> impl Widget {
+    // The key fixes the kind. The value keeps changing as the reply streams.
+    let is_code = part.with(|(_, p)| matches!(p, Part::Code(_)));
+    let content = part_content(part);
     col().fill((
-        prose.map(|html| {
+        (!is_code).then(|| {
             col().class("copilot-markdown-host").fill((
-                text().class("copilot-markdown-source hidden").content(html),
+                text()
+                    .class("copilot-markdown-source hidden")
+                    .content(content),
                 col().class("markdown-preview copilot-markdown"),
             ))
         }),
-        code.map(|text| {
+        is_code.then(|| {
             col().class("copilot-code").fill((
                 sapid::button()
                     .class("button copilot-copy")
                     .label(i18n::bind("Copy"))
                     .on_press(|| {}),
-                text_code(text),
+                text()
+                    .class("copilot-code-text")
+                    .selectable(true)
+                    .content(content),
             ))
         }),
     ))
-}
-
-fn text_code(code: String) -> impl Widget {
-    text()
-        .class("copilot-code-text")
-        .selectable(true)
-        .content(code)
 }
 
 /// The panel's width in pixels: the default, and the bounds of its splitter.
@@ -871,6 +927,8 @@ fn question_widget(ui: Ui, question: Question) -> impl Widget {
 /// The panel, docked beside the server's workspace.
 pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
     let state = ui.state;
+    let history = ui.clone();
+    let choose = ui.clone();
     let (new, close, compose, submit, dismiss) =
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let (send, stop, cards, questions, drafts) =
@@ -898,10 +956,23 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     }))),
                     text().class("subtle").content(state.map(recipient_label)),
                 )),
-                sapid::button()
-                    .class("button")
-                    .label(i18n::bind("New conversation"))
-                    .on_press(move || new.copilot_new_conversation()),
+                col().class("copilot-actions").fill((
+                    sapid::button()
+                        .class("button")
+                        .label(i18n::bind("History"))
+                        .on_press(move || {
+                            if history.state.with(|s| panel(s).history.is_some()) {
+                                history.state.revise(|s| panel_mut(s).history = None);
+                            } else if let Some(server) = history.state.with(|s| s.selected.clone())
+                            {
+                                history.copilot_command(Command::History { server });
+                            }
+                        }),
+                    sapid::button()
+                        .class("button")
+                        .label(i18n::bind("New conversation"))
+                        .on_press(move || new.copilot_new_conversation()),
+                )),
                 icon_action("Close Copilot", Icon::Close)
                     .class("icon-button")
                     .on_press(move || close.toggle_copilot()),
@@ -937,6 +1008,41 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         })))
                 },
             ),
+            when(state.map(|s| panel(s).history.is_some()), move || {
+                let choose = choose.clone();
+                col().class("copilot-history").fill((
+                    when(
+                        state.map(|s| panel(s).history.as_ref().is_some_and(Vec::is_empty)),
+                        || {
+                            text()
+                                .class("subtle")
+                                .content(i18n::bind("No conversations yet."))
+                        },
+                    ),
+                    each(state.map(|s| panel(s).history.clone().unwrap_or_default()))
+                        .key(|entry| entry.session.clone())
+                        .children(move |row| {
+                            let choose = choose.clone();
+                            let id = row.value.get().session;
+                            col().fill((
+                                sapid::button()
+                                    .class("button")
+                                    .label(row.value.map(|entry| {
+                                        let title = if entry.title.is_empty() {
+                                            &entry.session
+                                        } else {
+                                            &entry.title
+                                        };
+                                        format!("{} · {title}", entry.provider)
+                                    }))
+                                    .on_press(move || choose.select_copilot(Some(id.clone()))),
+                                when(row.value.map(|entry| entry.read_only), || {
+                                    text().class("subtle").content(i18n::bind("Read-only"))
+                                }),
+                            ))
+                        }),
+                ))
+            }),
             col().class("copilot-conversation").fill(
                 each(state.map(|s| {
                     view(s)
@@ -963,7 +1069,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                                         .key(|(index, part)| {
                                             (*index, matches!(part, Part::Code(_)))
                                         })
-                                        .children(|part| part_widget(part.value.get().1))
+                                        .children(|part| part_widget(part.value))
                                 },
                             ),
                         ))
@@ -979,23 +1085,27 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 each(state.map(|s| view(s).map(|v| v.questions.clone()).unwrap_or_default()))
                     .key(|question| question.question_id.clone())
                     .children(move |item| question_widget(questions.clone(), item.value.get())),
-                each(state.map(|s| view(s).map(|v| v.drafts.clone()).unwrap_or_default()))
-                    .key(|draft| draft.clone())
-                    .children(move |item| {
-                        let draft = item.value.get();
-                        let ui = drafts.clone();
-                        row().class("copilot-draft").fill((
-                            text().class("subtle").content(draft.clone()),
-                            sapid::button()
-                                .class("button")
-                                .label(i18n::bind("Edit in composer"))
-                                .on_press(move || {
-                                    ui.state.revise(|s| {
-                                        copilot_thread::put_back(&mut panel_mut(s).composer, &draft)
-                                    });
-                                }),
-                        ))
-                    }),
+                each(state.map(|s| {
+                    view(s)
+                        .map(|v| v.drafts.iter().cloned().enumerate().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                }))
+                .key(|draft| draft.clone())
+                .children(move |item| {
+                    let (_, draft) = item.value.get();
+                    let ui = drafts.clone();
+                    row().class("copilot-draft").fill((
+                        text().class("subtle").content(draft.clone()),
+                        sapid::button()
+                            .class("button")
+                            .label(i18n::bind("Edit in composer"))
+                            .on_press(move || {
+                                ui.state.revise(|s| {
+                                    copilot_thread::put_back(&mut panel_mut(s).composer, &draft)
+                                });
+                            }),
+                    ))
+                }),
                 each(state.map(|s| {
                     panel(s)
                         .returned
@@ -1309,6 +1419,22 @@ mod tests {
     }
 
     /// Top-level code blocks become text with Copy; prose around them is rendered.
+    #[test]
+    fn streamed_parts_keep_the_same_binding_through_the_final_reply() {
+        let runtime = glory::Runtime::new();
+        let scope = runtime.scope();
+        for kind in [Part::Prose as fn(String) -> Part, Part::Code] {
+            let row = scope.cage((0, kind("first".into())));
+            let content = part_content(row);
+            assert_eq!(content.get(), "first");
+            for value in ["first delta", "persisted replacement"] {
+                row.revise(|row| row.1 = kind(value.into()));
+                runtime.flush().unwrap();
+                assert_eq!(content.get(), value);
+            }
+        }
+    }
+
     #[test]
     fn replies_split_at_top_level_code_blocks() {
         let reply = "Restart it:\n\n```sh\nsystemctl restart nginx\n```\n\nThen check **status**.";

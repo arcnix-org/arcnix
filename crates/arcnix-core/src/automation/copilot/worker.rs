@@ -107,6 +107,38 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    fn from_history(data: &Value) -> Result<Self, String> {
+        let rows = data["messages"]
+            .as_array()
+            .ok_or("Missing conversation messages.")?;
+        let mut transcript = Self::default();
+        for (index, row) in rows.iter().enumerate() {
+            let role = row["role"].as_str().ok_or("Missing message role.")?;
+            if !matches!(role, "user" | "assistant") {
+                continue;
+            }
+            let text = row["content"]
+                .as_str()
+                .ok_or("Missing message content.")?
+                .to_owned();
+            let item = if role == "user" {
+                Item::User {
+                    turn_id: row["thread_id"].as_str().unwrap_or_default().to_owned(),
+                    text,
+                    confirmed: true,
+                }
+            } else {
+                Item::Reply {
+                    segment: format!("history-{index}"),
+                    text,
+                    done: true,
+                }
+            };
+            transcript.items.push(item);
+        }
+        Ok(transcript)
+    }
+
     pub fn items(&self) -> &[Item] {
         &self.items
     }
@@ -350,7 +382,7 @@ pub struct Worker<H: ToolHost> {
     connection: Arc<Connection>,
     registrations: Registrations,
     executor: Executor<H, Sink>,
-    ledger: Ledger,
+    pub(super) ledger: Ledger,
     /// The running turn of each session.
     running: HashMap<String, String>,
     /// When each session's running turn started.
@@ -489,6 +521,19 @@ impl<H: ToolHost> Worker<H> {
             .collect()
     }
 
+    /// Read the local transcript without opening a session or registering any tools.
+    pub(super) fn history(&self, session: &str) -> Result<Transcript, String> {
+        let data = self
+            .connection
+            .call(
+                "session/hydrate",
+                json!({"session_id": session}),
+                CALL_TIMEOUT,
+            )
+            .map_err(|error| error.to_string())?;
+        Transcript::from_history(&data)
+    }
+
     /// Shows a carried conversation again, before or without opening its session.
     pub fn adopt(&mut self, carried: Carried) {
         let mut transcript = carried.transcript;
@@ -618,7 +663,9 @@ impl<H: ToolHost> Worker<H> {
         answers: Value,
     ) -> Result<(), SendError> {
         match self.questions.get(question_id) {
-            Some(question) if question.session_id == ticket.session_id => {}
+            Some(question)
+                if question.session_id == ticket.session_id
+                    && self.running.get(&ticket.session_id) == Some(&question.turn_id) => {}
             _ => return Err(SendError::Blocked(Blocked::Obsolete)),
         }
         checkpoint(&self.gate(checks), self.generation(), ticket).map_err(SendError::Blocked)?;
@@ -830,7 +877,9 @@ impl<H: ToolHost> Worker<H> {
                     body: text("body"),
                     questions: params.get("questions").cloned().unwrap_or(Value::Null),
                 };
-                if !question.question_id.is_empty() {
+                if !question.question_id.is_empty()
+                    && self.running.get(&session_id) == Some(&question.turn_id)
+                {
                     self.questions
                         .insert(question.question_id.clone(), question);
                 }
@@ -854,6 +903,8 @@ impl<H: ToolHost> Worker<H> {
             self.running.remove(session_id);
             self.since.remove(session_id);
         }
+        self.questions
+            .retain(|_, q| q.session_id != session_id || q.turn_id != terminal.turn_id);
         self.executor.turn_ended(session_id, &terminal.turn_id);
         let turn = terminal.turn_id.clone();
         self.end_reruns(|card| card.rerun.session_id == session_id && card.rerun.turn_id == turn);
@@ -1421,6 +1472,7 @@ mod tests {
             Some(Item::Notice(_))
         ));
 
+        worker.running.insert(a.clone(), "T".into());
         let question = |id: &str| {
             json!({"session_id": a, "question_id": id, "turn_id": "T", "title": "Which?",
                    "body": "Pick one", "questions": []})
@@ -1455,6 +1507,34 @@ mod tests {
             "answered once"
         );
 
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("old")),
+        );
+        assert_eq!(worker.questions().count(), 1);
+        worker.running.insert(a.clone(), "next".into());
+        assert_eq!(
+            worker.answer(&checks(&world, &permitted), &ticket, "old", json!([])),
+            Err(SendError::Blocked(Blocked::Obsolete))
+        );
+        let terminal = envelope(
+            &a,
+            "T",
+            1,
+            "turn_terminal",
+            json!({"outcome":"interrupted"}),
+        );
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "projection/envelope", terminal),
+        );
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("late")),
+        );
+        assert_eq!(worker.questions().count(), 0);
+        assert_eq!(written(&asked, "user_question/respond").len(), 1);
+        worker.running.insert(a.clone(), "T".into());
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(3)));
         worker.on_event(
             &mut world.index,
