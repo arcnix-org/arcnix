@@ -228,7 +228,18 @@ pub(crate) struct CardView {
     pub(crate) warning: Option<&'static str>,
 }
 
+/// Said on a card whose content was cut (F2): what Allow sends is not the whole.
+const PARTIAL: &str = "partial: part of it was left out";
+
 impl CardView {
+    /// Whether the content says it was cut (the result's `truncated` report).
+    fn truncated(&self) -> bool {
+        serde_json::from_str::<Value>(&self.content)
+            .ok()
+            .and_then(|content| content.get("truncated").and_then(Value::as_bool))
+            == Some(true)
+    }
+
     pub(crate) fn of(card: &Card) -> Self {
         let path = card
             .args
@@ -1024,11 +1035,16 @@ fn card_widget(ui: Ui, card: CardView) -> impl Widget {
                 .selectable(true)
                 .content(card.content.to_string()),
             text().class("subtle").content(format!(
-                "{} {} · {} {}",
+                "{} {} · {} {}{}",
                 card.size(),
                 i18n::translate("bytes"),
                 card.redactions,
-                i18n::translate("redactions")
+                i18n::translate("redactions"),
+                if card.truncated() {
+                    format!(" · {}", i18n::translate(PARTIAL))
+                } else {
+                    String::new()
+                }
             )),
             text().class("subtle").content(
                 state.map(|s| format!("{} {}", i18n::translate("Goes to"), recipient_label(s))),
@@ -1673,6 +1689,18 @@ mod tests {
             redactions: 2,
             expires,
         })
+    }
+
+    /// F2: a card says when what Allow sends was cut, from the result's own report.
+    #[test]
+    fn a_cut_result_is_said_to_be_partial() {
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut cut = card("/var/log/syslog", later);
+        assert!(!cut.truncated(), "text that is not a report");
+        cut.content = Arc::from(r#"{"lines":["a"],"redacted":0,"truncated":true}"#);
+        assert!(cut.truncated());
+        cut.content = Arc::from(r#"{"lines":["a"],"redacted":0,"truncated":false}"#);
+        assert!(!cut.truncated());
     }
 
     /// Allow is offered only while the card's frozen server, account and recipient are still the

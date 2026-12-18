@@ -680,6 +680,12 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         "the runtime masks the version token: {allowed}"
     );
     assert!(card.content.contains(&file_mark) && card.redactions > 0);
+    // F2: the report reaches the provider as previewed, counting the redactions the card shows.
+    assert!(
+        allowed.contains(&format!("\"redacted\":{}", card.redactions))
+            && allowed.contains("\"truncated\":false"),
+        "the report reaches the provider: {allowed}"
+    );
 
     let (id, tool) = next("arcnix.server.logs");
     let (card, logs) = turn(

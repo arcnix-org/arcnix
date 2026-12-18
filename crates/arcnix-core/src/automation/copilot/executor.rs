@@ -961,9 +961,23 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             },
             ToolClass::Metadata | ToolClass::Draft => redactor.value(&result),
         };
-        // Redacted whole, then held to the tool's limits.
-        let redacted = match args::fit(args, redacted) {
-            Ok(fitted) => fitted,
+        // Redacted whole, then held to the tool's limits, then said how partial it is: the card
+        // previews exactly what the model would get, the report included.
+        let class = inner.records[call_id].binding.class;
+        let (redacted, redactions) = match args::fit(args, redacted) {
+            Ok(mut fitted) => {
+                // Counted in what is sent: the card and the report agree.
+                let redactions = match class {
+                    ToolClass::Content => {
+                        args::visible_redactions(args, &result, &fitted, redactions)
+                    }
+                    ToolClass::Metadata | ToolClass::Draft => redactions,
+                };
+                if class != ToolClass::Draft {
+                    args::report(&mut fitted, redactions);
+                }
+                (fitted, redactions)
+            }
             Err(Unfit::Shape) => return self.answer(&mut inner, call_id, Err(Kind::Failed)),
             Err(Unfit::TooLarge) => {
                 return self.answer(&mut inner, call_id, Err(Kind::TooLarge));
@@ -1710,7 +1724,7 @@ mod tests {
             assert_eq!(sent.len(), 1, "{change}");
             assert_eq!(
                 sent[0]["data"],
-                json!({"lines": ["A-web01"], "version": "v1"}),
+                json!({"lines": ["A-web01"], "redacted": 0, "truncated": false, "version": "v1"}),
                 "{change}"
             );
             assert_eq!(
@@ -1720,7 +1734,10 @@ mod tests {
             );
             assert_eq!(
                 (rig.host.reads(), &*card.content),
-                (1, r#"{"lines":["A-web01"],"version":"v1"}"#),
+                (
+                    1,
+                    r#"{"lines":["A-web01"],"redacted":0,"truncated":false,"version":"v1"}"#
+                ),
                 "{change}"
             );
         }
@@ -1802,7 +1819,7 @@ mod tests {
     }
 
     fn read_value() -> Result<Value, Kind> {
-        Ok(json!({"lines": ["A-web01"], "version": "v1"}))
+        Ok(json!({"lines": ["A-web01"], "redacted": 0, "truncated": false, "version": "v1"}))
     }
 
     fn windowed(mut frame: Value, ms: u64) -> Value {
@@ -2049,7 +2066,10 @@ mod tests {
         let card = asking(rig.deliver(&read_frame("S")));
         assert!(!card.content.contains("SYNTHETIC"), "{}", card.content);
         assert!(!card.content.contains("context") && !card.content.contains("ordinary"));
-        assert_eq!(&*card.content, r#"{"lines":["[redacted]"],"version":"v1"}"#);
+        assert_eq!(
+            &*card.content,
+            r#"{"lines":["[redacted]"],"redacted":1,"truncated":false,"version":"v1"}"#
+        );
         rig.executor.decide(&card.call_id, Decision::Allow);
         assert_eq!(
             digest(&canonical(&rig.sink.results()[0]["data"])),
@@ -2107,8 +2127,8 @@ mod tests {
         assert_eq!(
             data,
             [
-                json!({"lines": ["A-web01"], "version": "v1"}),
-                json!({"lines": ["A-web02"], "version": "v1"})
+                json!({"lines": ["A-web01"], "redacted": 0, "truncated": false, "version": "v1"}),
+                json!({"lines": ["A-web02"], "redacted": 0, "truncated": false, "version": "v1"})
             ]
         );
     }
@@ -2250,7 +2270,7 @@ mod tests {
         assert_eq!(data.len(), 1);
         assert_eq!(
             data[0]["data"],
-            json!({"lines": ["A-web01"], "version": "v1"})
+            json!({"lines": ["A-web01"], "redacted": 0, "truncated": false, "version": "v1"})
         );
         assert_eq!(rig.host.reads(), 1);
         assert!(rig.sink.late().is_empty(), "{:?}", rig.sink.late());
@@ -2526,7 +2546,7 @@ mod tests {
         let card = asking(rig.deliver(&read_frame("S")));
         assert_eq!(
             &*card.content,
-            r#"{"lines":["uses [redacted:known] and abc"],"version":"v1"}"#
+            r#"{"lines":["uses [redacted:known] and abc"],"redacted":1,"truncated":false,"version":"v1"}"#
         );
         rig.executor.decide(&card.call_id, Decision::Allow);
         assert!(!rig.sink.body().contains("k3y"));
@@ -2760,6 +2780,10 @@ mod tests {
         assert_eq!(lines.len() as u64, args::LOG_LINES_DEFAULT);
         assert_eq!(lines[0], json!("line 500 [redacted:known]"));
         assert_eq!(content["omitted_lines"], json!(500));
+        // F2: the report counts what is sent, and the card agrees.
+        assert_eq!(content["truncated"], json!(true));
+        assert_eq!(content["redacted"], json!(args::LOG_LINES_DEFAULT));
+        assert_eq!(card.redactions as u64, args::LOG_LINES_DEFAULT);
 
         rig.host
             .data
@@ -2831,7 +2855,10 @@ mod tests {
             .lock()
             .unwrap()
             .insert("web-01".into(), json!({"lines": [line], "version": "v1"}));
-        let size = canonical(&json!({"lines": [line], "version": "v1"})).len();
+        let size = canonical(
+            &json!({"lines": [line], "redacted": 0, "truncated": false, "version": "v1"}),
+        )
+        .len();
         let fit = TURN_MAX_RESULT_BYTES / size;
         assert_eq!(fit, 8);
         for _ in 0..fit - 2 {

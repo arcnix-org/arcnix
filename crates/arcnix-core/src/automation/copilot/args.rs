@@ -325,6 +325,92 @@ pub enum Unfit {
     TooLarge,
 }
 
+/// Room [`fit`] leaves under [`RESULT_BUDGET`] for [`report`]'s two fields.
+const REPORT_ROOM: usize = 64;
+
+/// What [`fit`] holds a result to, leaving room for [`report`].
+const FIT_BUDGET: usize = RESULT_BUDGET - REPORT_ROOM;
+
+/// Says on a fitted result how partial it is (design: Redaction inside Arcnix, step 4), so
+/// neither the person, on the card, nor the model mistakes it for the whole:
+///
+/// - `redacted`: how many redactions Arcnix made preparing it, as the card counts them;
+/// - `truncated`: whether anything read was left out: lines or rows past a limit (`omitted_lines`,
+///   `omitted`), a listing stopped at its read limit (`more`), or entries it could not show
+///   (`unreadable`).
+///
+/// A result that is not an object (none is, today) is left as it is.
+pub fn report(result: &mut Value, redacted: usize) {
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    let counted = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    };
+    let truncated = counted("omitted_lines")
+        || counted("omitted")
+        || counted("unreadable")
+        || object.get("more").and_then(Value::as_bool) == Some(true);
+    object.insert("redacted".into(), redacted.into());
+    object.insert("truncated".into(), truncated.into());
+}
+
+/// How many places of `fitted`, a content result as sent, Arcnix hid: content is redacted whole
+/// and then cut, so the redactor's own count includes what the cut left out. Counted as the
+/// redaction marks each kept line gained over the same line as read (a line the server wrote
+/// with such a mark already does not count), and the same for the result's other text. A result
+/// without lines counts as `fallback`, the redactor's count.
+pub fn visible_redactions(args: &Args, read: &Value, fitted: &Value, fallback: usize) -> usize {
+    let lines = |value: &Value| -> Option<Vec<String>> {
+        value
+            .get("lines")?
+            .as_array()?
+            .iter()
+            .map(|line| line.as_str().map(str::to_owned))
+            .collect()
+    };
+    let (Some((_, _, newest)), Some(read_lines), Some(kept)) =
+        (args.lines(), lines(read), lines(fitted))
+    else {
+        return fallback;
+    };
+    let marks = |text: &str| text.matches("[redacted").count();
+    // The kept lines are the read's lines at one end, one for one.
+    let offset = if newest {
+        read_lines.len().saturating_sub(kept.len())
+    } else {
+        0
+    };
+    let in_lines: usize = kept
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let before = read_lines.get(offset + index).map_or(0, |line| marks(line));
+            marks(line).saturating_sub(before)
+        })
+        .sum();
+    let others = |value: &Value| -> usize {
+        value.as_object().map_or(0, |object| {
+            object
+                .iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "lines"
+                            | super::redaction::CONTEXT_BEFORE
+                            | super::redaction::CONTEXT_AFTER
+                    )
+                })
+                .map(|(key, value)| marks(key) + marks(&canonical(value)))
+                .sum()
+        })
+    };
+    in_lines + others(fitted).saturating_sub(others(read))
+}
+
 /// Holds a redacted result to its tool's limits; see the module's documentation.
 pub fn fit(args: &Args, mut result: Value) -> Result<Value, Unfit> {
     match args {
@@ -335,7 +421,7 @@ pub fn fit(args: &Args, mut result: Value) -> Result<Value, Unfit> {
     if let Some((most, bytes, newest)) = args.lines() {
         cut_lines(&mut result, most, bytes, newest)?;
     }
-    if canonical(&result).len() > RESULT_BUDGET {
+    if canonical(&result).len() > FIT_BUDGET {
         return Err(Unfit::TooLarge);
     }
     Ok(result)
@@ -410,8 +496,8 @@ fn cut_lines(result: &mut Value, most: u64, bytes: usize, newest: bool) -> Resul
     };
     let mut length = set(result, &kept, omitted);
     // Each dropped line takes its encoding and a comma with it; the final length is measured.
-    while length > RESULT_BUDGET && !kept.is_empty() {
-        while length > RESULT_BUDGET
+    while length > FIT_BUDGET && !kept.is_empty() {
+        while length > FIT_BUDGET
             && let Some(line) = drop(&mut kept)
         {
             length = length.saturating_sub(encoded(&line));
@@ -429,6 +515,72 @@ mod tests {
     use super::*;
 
     const ALL: [&str; 10] = super::super::executor::M1_TOOLS;
+
+    /// F2: every partial view says so, and nothing else does.
+    #[test]
+    fn the_report_says_how_partial_a_result_is() {
+        let report = |mut value: Value, redacted: usize| {
+            super::report(&mut value, redacted);
+            value
+        };
+        for (partial, value) in [
+            (false, json!({"lines": ["a"]})),
+            (false, json!({"lines": ["a"], "omitted_lines": 0})),
+            (true, json!({"lines": ["a"], "omitted_lines": 2})),
+            (false, json!({"processes": [], "omitted": 0})),
+            (true, json!({"processes": [], "omitted": 3})),
+            (true, json!({"path": "/", "entries": [], "more": true})),
+            (false, json!({"path": "/", "entries": [], "total": 0})),
+            (
+                true,
+                json!({"path": "/", "entries": [], "total": 1, "unreadable": 1}),
+            ),
+        ] {
+            let reported = report(value.clone(), 2);
+            assert_eq!(reported["truncated"], json!(partial), "{value}");
+            assert_eq!(reported["redacted"], json!(2), "{value}");
+        }
+        assert_eq!(
+            report(json!(["not an object"]), 1),
+            json!(["not an object"])
+        );
+    }
+
+    /// F2: content is counted in the lines sent, at the end the tool keeps, and a mark the
+    /// server wrote itself is not counted; a result without lines keeps the redactor's count.
+    #[test]
+    fn redactions_are_counted_in_what_is_sent() {
+        let logs = Args::Logs {
+            unit: None,
+            lines: 2,
+        };
+        let read = json!({"lines": ["k3y 1", "k3y 2", "[redacted] by the server", "k3y 4"]});
+        let fitted = json!({
+            "lines": ["[redacted] by the server", "[redacted:known] 4"],
+            "omitted_lines": 2,
+        });
+        assert_eq!(visible_redactions(&logs, &read, &fitted, 3), 1);
+        let file = Args::Read {
+            path: "/a".into(),
+            start: 1,
+            end: 2,
+        };
+        let fitted = json!({
+            "lines": ["[redacted:known] 1", "[redacted:known] 2"],
+            "omitted_lines": 2,
+            "version": "v1",
+        });
+        assert_eq!(visible_redactions(&file, &read, &fitted, 3), 2);
+        assert_eq!(
+            visible_redactions(
+                &Args::Disks,
+                &json!({"disks": []}),
+                &json!({"disks": []}),
+                5
+            ),
+            5
+        );
+    }
 
     fn valid(tool: &str) -> Value {
         match tool {
@@ -793,7 +945,7 @@ mod tests {
             quotes,
         )
         .unwrap();
-        assert!(canonical(&kept).len() <= RESULT_BUDGET);
+        assert!(canonical(&kept).len() <= FIT_BUDGET);
         assert!(kept["omitted_lines"].as_u64().unwrap() > 0);
 
         // Not the shape of a content result.
