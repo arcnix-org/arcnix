@@ -417,8 +417,8 @@ mod tests {
         fn fetch(&self, _: &executor::Fetch<'_>) -> Result<serde_json::Value, String> {
             Err("Reading servers is not available yet.".into())
         }
-        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-            Vec::new()
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
     }
 

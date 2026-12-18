@@ -41,6 +41,7 @@ pub mod drafts;
 pub mod executor;
 pub mod handshake;
 pub mod host;
+pub mod names;
 pub mod protocol;
 pub mod reader;
 pub mod redaction;

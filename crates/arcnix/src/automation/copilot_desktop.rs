@@ -17,15 +17,20 @@
 //! asked to show the tab. Only one capture is asked at a time: a newer one replaces it, and the
 //! older read fails.
 //!
+//! A read the copilot stops waiting for (cancelled, answered or out of time) is abandoned: the UI
+//! answers nothing for it and asks `terminal.js` for nothing, the capture it was waiting for is
+//! dropped, and the request is taken back from `terminal.js`. At most [`QUEUE`] asks wait for the
+//! UI; past that, reads are refused.
+//!
 //! The context holds structured fields only (design: Context sent with each message): the
 //! server's system, the focused window's kind, and the server's terminal tabs; and, while the
-//! server's Send names and paths automatically is on, its display name, the SSH account and the
-//! focused folder. With the switch off, the server is "this server", an account other than
-//! `root` is `user-1`, and no path or tab name is sent.
+//! server's Send names and paths automatically is on, its display name, the SSH account and,
+//! while a Files window has the focus, its folder. With the switch off, the server is "this
+//! server", an account other than `root` is `user-1`, and no path or tab name is sent.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
 use arcnix_core::automation::copilot::args::Args;
@@ -43,12 +48,30 @@ pub(crate) struct Ask {
     identity: Identity,
     args: Args,
     reply: mpsc::Sender<Result<Value, String>>,
+    /// Set once its reader stopped waiting.
+    abandoned: Arc<AtomicBool>,
 }
+
+impl Ask {
+    fn abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Acquire)
+    }
+}
+
+/// What reaches the UI from the reader threads.
+pub(crate) enum Message {
+    Ask(Ask),
+    /// A reader stopped waiting: a capture asked for it is obsolete.
+    Abandoned,
+}
+
+/// The most messages waiting for the UI.
+const QUEUE: usize = 16;
 
 /// The way from the copilot's reader threads to the UI.
 pub(crate) struct Desktop {
-    asks: async_channel::Sender<Ask>,
-    receiver: async_channel::Receiver<Ask>,
+    asks: async_channel::Sender<Message>,
+    receiver: async_channel::Receiver<Message>,
     /// Each connected server's tabs, as the UI last reported them, for admission. The UI checks
     /// the tab again when it answers.
     tabs: Mutex<HashMap<String, (u64, Vec<String>)>>,
@@ -72,6 +95,7 @@ struct Pending {
     identity: Identity,
     tab: String,
     reply: mpsc::Sender<Result<Value, String>>,
+    abandoned: Arc<AtomicBool>,
 }
 
 /// `terminal.js`'s answer.
@@ -100,7 +124,7 @@ const POLL: Duration = Duration::from_millis(50);
 
 impl Desktop {
     fn new() -> Self {
-        let (asks, receiver) = async_channel::unbounded();
+        let (asks, receiver) = async_channel::bounded(QUEUE);
         Self {
             asks,
             receiver,
@@ -110,19 +134,33 @@ impl Desktop {
         }
     }
 
-    /// Asks the UI, and waits for its answer while the read is wanted.
+    /// Asks the UI, and waits for its answer while the read is wanted. However it returns, the
+    /// ask is abandoned then, so the UI does nothing more for it.
     pub(crate) fn ask(&self, read: &Fetch<'_>) -> Result<Value, String> {
+        if read.cancel.load(Ordering::Acquire) {
+            return Err("The read is no longer wanted.".into());
+        }
         let (reply, answer) = mpsc::channel();
+        let abandoned = Arc::new(AtomicBool::new(false));
         let ask = Ask {
             identity: read.identity.clone(),
             args: read.args.clone(),
             reply,
+            abandoned: Arc::clone(&abandoned),
         };
-        self.asks
-            .send_blocking(ask)
-            .map_err(|_| "The desktop is not running.".to_owned())?;
+        let _abandon = Abandon {
+            desktop: self,
+            abandoned,
+        };
+        self.asks.try_send(Message::Ask(ask)).map_err(|error| {
+            if error.is_full() {
+                "The desktop is busy: ask again shortly.".to_owned()
+            } else {
+                "The desktop is not running.".to_owned()
+            }
+        })?;
         loop {
-            if read.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            if read.cancel.load(Ordering::Acquire) {
                 return Err("The read is no longer wanted.".into());
             }
             match answer.recv_timeout(POLL) {
@@ -144,22 +182,42 @@ impl Desktop {
         }
     }
 
-    /// Waits for `terminal.js` to capture for `pending`'s read, under a new request number. A
-    /// capture still waiting is dropped, and its reader fails.
-    fn begin_capture(
-        &self,
-        identity: Identity,
-        tab: String,
-        reply: mpsc::Sender<Result<Value, String>>,
-    ) -> u64 {
+    /// Waits for `terminal.js` to capture for `ask`, a terminal read of `tab`, under a new
+    /// request number. A capture still waiting is dropped, and its reader fails. `None` if the
+    /// ask was abandoned meanwhile: nothing waits for it then.
+    fn begin_capture(&self, ask: Ask, tab: String) -> Option<u64> {
         let request = self.next.fetch_add(1, Ordering::Relaxed);
+        let abandoned = Arc::clone(&ask.abandoned);
         *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {
             request,
-            identity,
+            identity: ask.identity,
             tab,
-            reply,
+            reply: ask.reply,
+            abandoned: Arc::clone(&abandoned),
         });
-        request
+        // Its reader marks it before it drops what waits for it, so one of the two sees the other.
+        if abandoned.load(Ordering::Acquire) {
+            self.take_capture(request);
+            return None;
+        }
+        Some(request)
+    }
+
+    /// The request of the capture waiting, if any.
+    fn waiting(&self) -> Option<u64> {
+        let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.as_ref().map(|pending| pending.request)
+    }
+
+    /// Drops the capture waiting for an ask now abandoned.
+    fn drop_abandoned(&self, abandoned: &Arc<AtomicBool>) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(&pending.abandoned, abandoned))
+        {
+            *pending = None;
+        }
     }
 
     /// The capture waiting under `request`, if it is still the one waiting.
@@ -173,6 +231,22 @@ impl Desktop {
 
     fn set_tabs(&self, now: HashMap<String, (u64, Vec<String>)>) {
         *self.tabs.lock().unwrap_or_else(PoisonError::into_inner) = now;
+    }
+}
+
+/// Abandons an ask when its reader stops waiting, whatever the reason.
+struct Abandon<'a> {
+    desktop: &'a Desktop,
+    abandoned: Arc<AtomicBool>,
+}
+
+impl Drop for Abandon<'_> {
+    fn drop(&mut self) {
+        self.abandoned.store(true, Ordering::Release);
+        self.desktop.drop_abandoned(&self.abandoned);
+        // So the UI takes the request back from terminal.js; if the queue is full, the UI looks at
+        // the next message anyway.
+        let _ = self.desktop.asks.try_send(Message::Abandoned);
     }
 }
 
@@ -312,7 +386,12 @@ fn context(s: &State, identity: &Identity) -> Result<Value, String> {
         context.insert("system".into(), system.into());
     }
     context.insert("window".into(), window(live.page).into());
-    if permission.send_names && live.remote_ready && live.remote_path.starts_with('/') {
+    // The folder of the Files window, only while that window has the focus.
+    if permission.send_names
+        && matches!(live.page, WorkspacePage::Files(_))
+        && live.remote_ready
+        && live.remote_path.starts_with('/')
+    {
         context.insert("folder".into(), live.remote_path.into());
     }
     context.insert("terminal_tabs".into(), json!(tabs(&live)));
@@ -347,8 +426,11 @@ fn tab_of(s: &State, identity: &Identity, tab: &str) -> Result<(u64, u64), Strin
     Ok((live.epoch, number))
 }
 
-/// The answer to an ask, now.
+/// The answer to an ask, now. An abandoned ask gets none, and asks `terminal.js` for nothing.
 fn answer(s: &State, ask: &Ask) -> Answer {
+    if ask.abandoned() {
+        return Answer::Now(Err("The read is no longer wanted.".into()));
+    }
     match &ask.args {
         Args::Context => Answer::Now(context(s, &ask.identity)),
         Args::Terminal { tab, lines } => match tab_of(s, &ask.identity, tab) {
@@ -431,10 +513,26 @@ impl Ui {
         let ui = self.clone();
         let receiver = desktop().receiver.clone();
         let _ = self.scope.spawn(async move {
-            while let Ok(ask) = receiver.recv().await {
-                ui.answer_desktop_read(ask);
+            while let Ok(message) = receiver.recv().await {
+                ui.take_back_obsolete_capture();
+                if let Message::Ask(ask) = message {
+                    ui.answer_desktop_read(ask);
+                }
             }
         });
+    }
+
+    /// Takes back from `terminal.js` a capture nobody waits for any more.
+    fn take_back_obsolete_capture(&self) {
+        let waiting = desktop().waiting();
+        let obsolete = self.state.with(|s| {
+            s.terminal_capture
+                .as_ref()
+                .is_some_and(|capture| Some(capture.request) != waiting)
+        });
+        if obsolete {
+            self.state.revise(|s| s.terminal_capture = None);
+        }
     }
 
     fn answer_desktop_read(&self, ask: Ask) {
@@ -443,10 +541,12 @@ impl Ui {
                 let _ = ask.reply.send(result);
             }
             Answer::Capture { epoch, tab, lines } => {
-                let Args::Terminal { tab: name, .. } = ask.args else {
+                let Args::Terminal { tab: name, .. } = ask.args.clone() else {
                     return;
                 };
-                let request = desktop().begin_capture(ask.identity, name, ask.reply);
+                let Some(request) = desktop().begin_capture(ask, name) else {
+                    return;
+                };
                 self.state.revise(|s| {
                     s.terminal_capture = Some(Capture {
                         request,
@@ -547,6 +647,7 @@ mod tests {
             identity: identity.clone(),
             args,
             reply: mpsc::channel().0,
+            abandoned: Arc::default(),
         }
     }
 
@@ -554,11 +655,20 @@ mod tests {
     /// they are sent automatically.
     #[test]
     fn the_context_holds_structured_fields() {
-        let (state, identity) = connected(true);
+        let (mut state, identity) = connected(true);
         assert_eq!(
             answer(&state, &ask(&identity, Args::Context)),
             Answer::Now(Ok(json!({
                 "server": "Web", "account": "deploy", "system": "Linux", "window": "terminal",
+                "terminal_tabs": ["1", "2", "3"],
+            }))),
+            "no folder: the Files window is not in focus"
+        );
+        state.workspace_page = WorkspacePage::Files(1);
+        assert_eq!(
+            answer(&state, &ask(&identity, Args::Context)),
+            Answer::Now(Ok(json!({
+                "server": "Web", "account": "deploy", "system": "Linux", "window": "files",
                 "folder": "/srv/app", "terminal_tabs": ["1", "2", "3"],
             })))
         );
@@ -688,6 +798,7 @@ mod tests {
             identity: identity.clone(),
             tab: tab.into(),
             reply: mpsc::channel().0,
+            abandoned: Arc::default(),
         }
     }
 
@@ -752,6 +863,26 @@ mod tests {
         .unwrap();
         let (redacted, _) = Redactor::new(Vec::new()).content(&captured).unwrap();
         assert_eq!(redacted["lines"], json!(["[redacted]", "[redacted]", "$"]));
+
+        // Review 3, P1: a known secret of two lines, its first in the context, its second shown.
+        let captured = super::captured(
+            &state,
+            &pending(&identity, "1"),
+            Captured {
+                request: 1,
+                missing: false,
+                lines: vec!["syntheticsecond".into(), "$ echo ok".into(), "ok".into()],
+                before: Some(vec!["$ cat token".into(), "syntheticfirst".into()]),
+            },
+        )
+        .unwrap();
+        let known = Redactor::new(["syntheticfirst\r\nsyntheticsecond".to_owned()]);
+        let (redacted, _) = known.content(&captured).unwrap();
+        assert_eq!(
+            redacted,
+            json!({"tab": "1", "lines": ["[redacted:known]", "$ echo ok", "ok"]}),
+            "the context goes no further"
+        );
     }
 
     /// One capture waits at a time: a newer one drops the older, whose reader then fails, and an
@@ -761,9 +892,13 @@ mod tests {
         let (_, identity) = connected(true);
         let desktop = Desktop::new();
         let (first, first_answer) = mpsc::channel();
-        let older = desktop.begin_capture(identity.clone(), "1".into(), first);
+        let mut older = ask(&identity, terminal("1"));
+        older.reply = first;
+        let older = desktop.begin_capture(older, "1".into()).unwrap();
         let (second, _second_answer) = mpsc::channel();
-        let newer = desktop.begin_capture(identity, "2".into(), second);
+        let mut newer = ask(&identity, terminal("2"));
+        newer.reply = second;
+        let newer = desktop.begin_capture(newer, "2".into()).unwrap();
         assert!(newer > older);
         assert!(matches!(
             first_answer.recv_timeout(Duration::from_millis(10)),
@@ -787,17 +922,21 @@ mod tests {
         assert!(desktop.terminal_tabs(&old).is_empty());
 
         let go = AtomicBool::new(false);
+        let served = OnceLock::new();
         let fetch = |cancel| Fetch {
             link: Link(1),
             args: &Args::Context,
             identity: &identity,
             cancel,
+            registration: &served,
             limit: 1024,
         };
         // The reader asks from its own thread; the UI (here) answers.
         std::thread::scope(|scope| {
             let reader = scope.spawn(|| desktop.ask(&fetch(&go)));
-            let ask = desktop.receiver.recv_blocking().unwrap();
+            let Message::Ask(ask) = desktop.receiver.recv_blocking().unwrap() else {
+                panic!("an ask")
+            };
             let Answer::Now(result) = answer(&state, &ask) else {
                 panic!("the context is answered now")
             };
@@ -809,6 +948,135 @@ mod tests {
         assert!(
             desktop.ask(&fetch(&stopped)).is_err(),
             "no answer is awaited"
+        );
+        assert!(
+            matches!(desktop.receiver.try_recv(), Ok(Message::Abandoned)),
+            "the first reader's end"
+        );
+        assert!(desktop.receiver.is_empty(), "a stopped read asks nothing");
+    }
+
+    /// A desktop with server-1 held as in [`connected`], and a reader asking it to read tab 1 from
+    /// its own thread, until `cancel` is set.
+    fn asking(
+        desktop: &Arc<Desktop>,
+        identity: &Identity,
+        cancel: &Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<Result<Value, String>> {
+        let (desktop, identity, cancel) =
+            (Arc::clone(desktop), identity.clone(), Arc::clone(cancel));
+        std::thread::spawn(move || {
+            desktop.ask(&Fetch {
+                link: Link(1),
+                args: &terminal("1"),
+                identity: &identity,
+                cancel: &cancel,
+                registration: &OnceLock::new(),
+                limit: 1024,
+            })
+        })
+    }
+
+    fn next_ask(desktop: &Desktop) -> Ask {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match desktop.receiver.try_recv() {
+                Ok(Message::Ask(ask)) => return ask,
+                Ok(Message::Abandoned) => {}
+                Err(_) => {
+                    assert!(std::time::Instant::now() < until, "nothing was asked");
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    /// Review 3, P2 (the reviewer's probe): a read cancelled while its ask waits for the UI asks
+    /// `terminal.js` for nothing once the UI gets to it, and leaves nothing waiting.
+    #[test]
+    fn a_read_cancelled_before_the_ui_takes_it_captures_nothing() {
+        let (state, identity) = connected(true);
+        let desktop = Arc::new(Desktop::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader = asking(&desktop, &identity, &cancel);
+        let stale = next_ask(&desktop);
+        cancel.store(true, Ordering::Release);
+        assert!(reader.join().unwrap().is_err());
+        assert!(matches!(answer(&state, &stale), Answer::Now(Err(_))));
+        assert!(desktop.begin_capture(stale, "1".into()).is_none());
+        assert_eq!(desktop.waiting(), None, "nothing waits for it");
+        assert!(matches!(
+            desktop.receiver.try_recv(),
+            Ok(Message::Abandoned)
+        ));
+    }
+
+    /// A read abandoned while its capture waits for `terminal.js` drops it, so the UI takes the
+    /// request back; it never drops a newer capture that replaced it.
+    #[test]
+    fn an_abandoned_capture_is_dropped_and_never_displaces_a_newer_one() {
+        let (state, identity) = connected(true);
+        let desktop = Arc::new(Desktop::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reader = asking(&desktop, &identity, &cancel);
+        let ask = next_ask(&desktop);
+        assert!(matches!(answer(&state, &ask), Answer::Capture { .. }));
+        let request = desktop.begin_capture(ask, "1".into()).unwrap();
+        assert_eq!(desktop.waiting(), Some(request));
+        cancel.store(true, Ordering::Release);
+        assert!(reader.join().unwrap().is_err());
+        assert_eq!(desktop.waiting(), None, "dropped by its reader");
+        assert!(
+            desktop.take_capture(request).is_none(),
+            "a late reply finds nothing"
+        );
+
+        // An older reader that gives up after a newer read replaced its capture leaves the newer.
+        let older_cancel = Arc::new(AtomicBool::new(false));
+        let older = asking(&desktop, &identity, &older_cancel);
+        let older_ask = next_ask(&desktop);
+        desktop.begin_capture(older_ask, "1".into()).unwrap();
+        let newer_cancel = Arc::new(AtomicBool::new(false));
+        let newer = asking(&desktop, &identity, &newer_cancel);
+        let newer_ask = next_ask(&desktop);
+        let newer_request = desktop.begin_capture(newer_ask, "1".into()).unwrap();
+        assert!(older.join().unwrap().is_err(), "replaced");
+        older_cancel.store(true, Ordering::Release);
+        assert_eq!(desktop.waiting(), Some(newer_request));
+        newer_cancel.store(true, Ordering::Release);
+        assert!(newer.join().unwrap().is_err());
+        assert_eq!(desktop.waiting(), None);
+    }
+
+    /// At most [`QUEUE`] messages wait for the UI; past that a read is refused at once.
+    #[test]
+    fn asks_waiting_for_the_ui_are_bounded() {
+        let (_, identity) = connected(true);
+        let desktop = Desktop::new();
+        for _ in 0..QUEUE {
+            desktop.asks.try_send(Message::Abandoned).unwrap();
+        }
+        // Stopped after a while, so a queue that took it fails the test rather than wait forever.
+        let stop = AtomicBool::new(false);
+        let refused = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs(2));
+                stop.store(true, Ordering::Release);
+            });
+            desktop.ask(&Fetch {
+                link: Link(1),
+                args: &Args::Context,
+                identity: &identity,
+                cancel: &stop,
+                registration: &OnceLock::new(),
+                limit: 1024,
+            })
+        });
+        assert!(refused.unwrap_err().contains("busy"));
+        assert_eq!(
+            desktop.receiver.len(),
+            QUEUE,
+            "refused before it was queued"
         );
     }
 }

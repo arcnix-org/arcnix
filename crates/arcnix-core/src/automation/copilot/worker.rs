@@ -1166,8 +1166,8 @@ mod tests {
         fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
             Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
         }
-        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-            Vec::new()
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
     }
 

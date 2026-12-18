@@ -249,8 +249,8 @@ impl ToolHost for Gate {
         }
         Ok(json!({"lines": [server.clone(), "x".repeat(size)], "version": "v1"}))
     }
-    fn known_secrets(&self, _: &Identity) -> Vec<String> {
-        Vec::new()
+    fn known_secrets(&self, _: &Identity, _: Option<u64>) -> Option<Vec<String>> {
+        Some(Vec::new())
     }
     fn close(&self, link: Link, identity: &Identity) {
         self.open.lock().unwrap().remove(&link);

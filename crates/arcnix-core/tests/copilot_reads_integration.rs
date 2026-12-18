@@ -4,6 +4,7 @@
 //! cargo test -p arcnix-core --test copilot_reads_integration -- --ignored. Tests plant synthetic
 //! files in the fixture's temporary root, under names of their own.
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,7 @@ fn fetch(
         args,
         identity,
         cancel: &cancel,
+        registration: &OnceLock::new(),
         limit: LIMIT,
     })
 }
@@ -68,7 +70,7 @@ fn fetch(
 fn server_tools_read_the_server_through_their_link() -> Result<()> {
     let reads = ServerReads::default();
     let (opener, identity) = opener(1)?;
-    reads.connected(opener);
+    let registration = reads.connected(opener);
     let tools = [
         Args::Processes,
         Args::Services,
@@ -130,7 +132,10 @@ fn server_tools_read_the_server_through_their_link() -> Result<()> {
     ] {
         assert!(fetch(&reads, 1, &identity, &refused).is_err());
     }
-    assert_eq!(reads.known_secrets(&identity), [SECRET]);
+    assert_eq!(
+        reads.known_secrets(&identity, Some(registration)),
+        Some(vec![SECRET.to_owned()])
+    );
     Ok(())
 }
 
@@ -258,6 +263,7 @@ fn a_listing_stops_at_its_read_limit() -> Result<()> {
             args: &Args::List { path: "/".into() },
             identity: &identity,
             cancel: &AtomicBool::new(false),
+            registration: &OnceLock::new(),
             limit,
         })
     };
@@ -278,6 +284,7 @@ fn a_listing_stops_at_its_read_limit() -> Result<()> {
         args: &Args::List { path: "/".into() },
         identity: &identity,
         cancel: &AtomicBool::new(true),
+        registration: &OnceLock::new(),
         limit: LIMIT,
     });
     assert!(stopped.is_err(), "a stopped read lists nothing");

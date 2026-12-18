@@ -10,7 +10,10 @@
 //! own sessions through it. The registration lives with the worker's connection: when the
 //! connection ends, for whatever reason, the opener of that epoch is forgotten, and with it the
 //! secret. The context and terminal tools are answered by the UI instead, through
-//! [`super::copilot_desktop`], behind the same switch. No sudo password is held: Arcnix asks for
+//! [`super::copilot_desktop`], behind the same switch, bound like server reads to the
+//! registration live when they were asked: a result is redacted with that registration's secrets,
+//! and is not sent once it is gone, even before the copilot hears that the connection ended. No
+//! sudo password is held: Arcnix asks for
 //! one for each action and never keeps it, so the login secret is the only one the copilot's
 //! redaction is given.
 
@@ -34,13 +37,13 @@ fn readers() -> &'static Arc<ServerReads> {
 pub(crate) struct Registration {
     readers: Arc<ServerReads>,
     server: String,
-    epoch: u64,
+    number: u64,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        // Only this epoch's: a later connection's opener stays.
-        self.readers.disconnected(&self.server, self.epoch);
+        // Only this one: a later connection's opener stays, even at the same epoch.
+        self.readers.forget(&self.server, self.number);
     }
 }
 
@@ -65,11 +68,11 @@ fn register(
     if !enabled {
         return None;
     }
-    readers.connected(SshOpener::new(profile, fingerprint, secret, epoch));
+    let number = readers.connected(SshOpener::new(profile, fingerprint, secret, epoch));
     Some(Registration {
         readers: Arc::clone(readers),
         server: profile.id.clone(),
-        epoch,
+        number,
     })
 }
 
@@ -98,7 +101,8 @@ impl ToolHost for Reads {
     fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {
         match self {
             Self::Off => Err("Reading servers is not available yet.".into()),
-            Self::On(_) if matches!(read.args, Args::Context | Args::Terminal { .. }) => {
+            Self::On(readers) if matches!(read.args, Args::Context | Args::Terminal { .. }) => {
+                readers.bind(read)?;
                 super::copilot_desktop::desktop().ask(read)
             }
             Self::On(readers) => readers.fetch(read),
@@ -110,10 +114,14 @@ impl ToolHost for Reads {
             Self::On(_) => super::copilot_desktop::desktop().terminal_tabs(identity),
         }
     }
-    fn known_secrets(&self, identity: &executor::Identity) -> Vec<String> {
+    fn known_secrets(
+        &self,
+        identity: &executor::Identity,
+        registration: Option<u64>,
+    ) -> Option<Vec<String>> {
         match self {
-            Self::Off => Vec::new(),
-            Self::On(readers) => readers.known_secrets(identity),
+            Self::Off => None,
+            Self::On(readers) => readers.known_secrets(identity, registration),
         }
     }
     fn close(&self, link: Link, identity: &executor::Identity) {
@@ -125,7 +133,10 @@ impl ToolHost for Reads {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
     use std::sync::atomic::AtomicBool;
+
+    use arcnix_core::automation::copilot::server_reads::Connect;
 
     use super::*;
 
@@ -169,10 +180,11 @@ mod tests {
             args: &Args::Processes,
             identity: &identity,
             cancel: &AtomicBool::new(false),
+            registration: &OnceLock::new(),
             limit: 1024,
         };
         assert!(host.fetch(&read).is_err());
-        assert!(host.known_secrets(&identity).is_empty());
+        assert!(host.known_secrets(&identity, None).is_none());
     }
 
     /// On: a connection's opener lives as long as its registration, and a late end of an older
@@ -191,5 +203,62 @@ mod tests {
         );
         drop(second);
         assert!(readers.connections().is_empty());
+    }
+
+    /// Review 3, P1: a desktop read (context, terminals) is bound to the registration live when it
+    /// was asked. Once that connection ends, or another login replaces it at the same epoch, its
+    /// result has no secrets to be redacted with, and is not sent, even before the copilot hears.
+    #[test]
+    fn desktop_reads_are_bound_to_the_live_registration() {
+        let readers = Arc::new(ServerReads::default());
+        let host = Reads::On(Arc::clone(&readers));
+        let identity = SshOpener::new(&profile("a"), "SHA256:x", "s3cret", 1).identity();
+        let stopped = AtomicBool::new(true);
+        let fetch = |registration| executor::Fetch {
+            link: Link(1),
+            args: &Args::Context,
+            identity: &identity,
+            cancel: &stopped,
+            registration,
+            limit: 1024,
+        };
+        let unbound = OnceLock::new();
+        assert!(host.fetch(&fetch(&unbound)).is_err());
+        assert!(unbound.get().is_none(), "not connected: nothing to bind");
+
+        let registration = register(true, &readers, &profile("a"), "SHA256:x", "s3cret", 1);
+        let served = OnceLock::new();
+        assert!(
+            host.fetch(&fetch(&served)).is_err(),
+            "stopped before the UI"
+        );
+        let served = served.get().copied();
+        assert!(served.is_some());
+        assert_eq!(
+            host.known_secrets(&identity, served),
+            Some(vec!["s3cret".to_owned()])
+        );
+        drop(registration);
+        assert_eq!(host.known_secrets(&identity, served), None, "ended");
+
+        let served = OnceLock::new();
+        let first = register(true, &readers, &profile("a"), "SHA256:x", "s3cret", 1);
+        assert!(host.fetch(&fetch(&served)).is_err());
+        let again = register(
+            true,
+            &readers,
+            &profile("a"),
+            "SHA256:x",
+            "second-s3cret",
+            1,
+        );
+        assert_eq!(
+            host.known_secrets(&identity, served.get().copied()),
+            None,
+            "replaced at the same epoch"
+        );
+        drop(first);
+        assert_eq!(readers.connections(), [("a".to_owned(), Some(1))], "kept");
+        drop(again);
     }
 }

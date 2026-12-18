@@ -28,7 +28,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -424,6 +424,9 @@ pub struct ReadTicket {
     /// Set when the call no longer wants its result: cancelled, answered or voided. A reader
     /// checks it before starting and passes it to the read.
     pub cancel: Arc<AtomicBool>,
+    /// Which of the host's registrations served the read, set by the host while reading (see
+    /// [`ToolHost::known_secrets`]). A number, never what the registration holds.
+    pub registration: Arc<OnceLock<u64>>,
 }
 
 impl ReadTicket {
@@ -467,6 +470,9 @@ pub struct Fetch<'a> {
     pub identity: &'a Identity,
     /// Set when the result is no longer wanted: the read should stop as soon as it can.
     pub cancel: &'a AtomicBool,
+    /// Where the host notes which of its registrations served the read, if it keeps any: the
+    /// result is redacted with that registration's secrets, or not sent.
+    pub registration: &'a OnceLock<u64>,
     /// The most bytes the host may take from the server for this result. It stops reading past
     /// it and fails the read, so a runaway command never fills memory.
     pub limit: usize,
@@ -478,8 +484,11 @@ pub struct Fetch<'a> {
 pub trait ToolHost: Send + Sync + 'static {
     /// Runs the checked arguments on the server the read's identity names, through its link.
     fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String>;
-    /// The secrets Arcnix holds for this server and account, removed literally from every result.
-    fn known_secrets(&self, identity: &Identity) -> Vec<String>;
+    /// The secrets Arcnix holds for the server connection that served a read of `identity`,
+    /// removed literally from its result: `registration` is what [`Fetch::registration`] was set
+    /// to, if anything. `None` when they are no longer known, because that connection ended or
+    /// was replaced: the result is then not sent. `Some` of an empty list means it holds none.
+    fn known_secrets(&self, identity: &Identity, registration: Option<u64>) -> Option<Vec<String>>;
     /// The ids of the terminal tabs open on this server and account: a read names one of them or
     /// is refused. None, unless the host says otherwise.
     fn terminal_tabs(&self, _identity: &Identity) -> Vec<String> {
@@ -613,6 +622,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     args: &ticket.args,
                     identity: &ticket.identity,
                     cancel: &ticket.cancel,
+                    registration: &ticket.registration,
                     limit: super::reader::RAW_RESULT_LIMIT,
                 };
                 let result = self.host.fetch(&read).map_err(|_| Kind::Failed);
@@ -829,6 +839,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                         args,
                         deadline,
                         cancel,
+                        registration: Arc::default(),
                     })
                 }
                 (problem, _) => {
@@ -851,7 +862,9 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         now: Instant,
     ) -> Handled {
         let call_id = &ticket.call_id;
-        let redactor = Redactor::new(self.host.known_secrets(&ticket.identity));
+        let known = self
+            .host
+            .known_secrets(&ticket.identity, ticket.registration.get().copied());
         let mut inner = self.lock();
         let began = Instant::now();
         let Some(record) = inner.records.get(call_id) else {
@@ -887,6 +900,13 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 return self.answer(&mut inner, call_id, Err(kind));
             }
         };
+        // Redacted with the secrets of the connection that served the read, which must still be
+        // the server's: once it ended or was replaced, nothing it read leaves, even if the copilot
+        // has not been told yet.
+        let Some(known) = known else {
+            return self.answer(&mut inner, call_id, Err(Kind::NotConnected));
+        };
+        let redactor = Redactor::new(known);
         // Content is redacted as one text with the context the reader sent, then cut back to the
         // range (see `redaction`); the context goes no further.
         let (redacted, redactions) = match inner.records[call_id].binding.class {
@@ -897,6 +917,19 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 }
             },
             ToolClass::Metadata | ToolClass::Draft => redactor.value(&result),
+        };
+        // An automatic response names no account or path while the server's Send names and paths
+        // automatically is off: its registration says so.
+        let names_sent = inner
+            .context
+            .sessions
+            .get(&call.session_id)
+            .is_some_and(|session| super::servers::names_sent(&session.tools));
+        let redacted = if inner.records[call_id].binding.class == ToolClass::Metadata && !names_sent
+        {
+            super::names::conceal(args, redacted)
+        } else {
+            redacted
         };
         // Redacted whole, then held to the tool's limits.
         let redacted = match args::fit(args, redacted) {
@@ -1465,8 +1498,8 @@ mod tests {
                 .cloned()
                 .unwrap_or(json!({"lines": []})))
         }
-        fn known_secrets(&self, _identity: &Identity) -> Vec<String> {
-            vec!["s3cr3t-value".to_owned(), "k3y".to_owned()]
+        fn known_secrets(&self, _: &Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(vec!["s3cr3t-value".to_owned(), "k3y".to_owned()])
         }
         fn terminal_tabs(&self, identity: &Identity) -> Vec<String> {
             let tabs = self.tabs.lock().unwrap();

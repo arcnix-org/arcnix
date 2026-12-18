@@ -726,8 +726,8 @@ pub(crate) mod tests {
         fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
             Err("not in this test".into())
         }
-        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-            Vec::new()
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
     }
 
@@ -936,8 +936,8 @@ pub(crate) mod tests {
         fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
             Ok(serde_json::json!({"lines": ["listen 80;"], "version": "v1"}))
         }
-        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-            Vec::new()
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
     }
 
@@ -1361,5 +1361,221 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert!(results(&asked)[0].to_string().contains("listen 80"));
+    }
+
+    /// Review 3, P1 (after the reviewer's probe): the server connection that served a read ends,
+    /// or another login replaces it, before the copilot hears of it. The result was read with that
+    /// connection's secret in it, and leaves nowhere: it is answered `not_connected`. Both for a
+    /// server read and for a read the desktop answers (bound the same way).
+    #[test]
+    fn a_result_whose_connection_ended_before_completion_is_not_sent() {
+        use super::super::server_reads::{Connect, Interrupt, ServerReads};
+        const MARK: &str = "SYNTHETIC-MARKER-42";
+        struct Login(executor::Identity, &'static str);
+        impl Connect for Login {
+            type Session = ();
+            fn identity(&self) -> executor::Identity {
+                self.0.clone()
+            }
+            fn open(&self) -> anyhow::Result<((), Interrupt)> {
+                Ok(((), Box::new(|| {})))
+            }
+            fn secrets(&self) -> Vec<String> {
+                vec![self.1.into()]
+            }
+            fn read(&self, _: &mut (), _: &executor::Fetch<'_>) -> Result<Value, String> {
+                Ok(serde_json::json!({"processes": [{"program": MARK}], "server": MARK}))
+            }
+            fn alive(&self, _: &mut ()) -> bool {
+                true
+            }
+        }
+        #[derive(Debug, Clone, Copy)]
+        enum Change {
+            None,
+            Ended,
+            Replaced,
+        }
+        for tool in ["arcnix.server.processes", "arcnix.context.get"] {
+            for change in [Change::None, Change::Ended, Change::Replaced] {
+                let (mut host, asked, _root) =
+                    host_with(Level::AskBeforeContent, ServerReads::<Login>::default());
+                host.handle(connected(&host, "server-1", 1)).unwrap();
+                let readers = Arc::clone(host.worker.pool().host());
+                let id = host.executor_identity(&host.target("server-1").unwrap());
+                let registration = readers.connected(Login(id.clone(), MARK));
+                let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+                    panic!("a conversation")
+                };
+                let mut call = read_call(&host, &session, 1);
+                let Event::Inbound(ref mut inbound) = call else {
+                    panic!("a call")
+                };
+                let args = serde_json::json!({});
+                inbound.params["name"] = tool.into();
+                inbound.params["args_digest"] = super::super::canonical::args_digest(&args).into();
+                inbound.params["args"] = args;
+                inbound.params["confirm_required"] = false.into();
+                host.on_event(call);
+                let done = host.worker.next_read().unwrap();
+                // The copilot has not been told: its generation still matches.
+                match change {
+                    Change::None => {}
+                    Change::Ended => readers.forget("server-1", registration),
+                    Change::Replaced => {
+                        readers.connected(Login(id.clone(), "second-s3cret"));
+                    }
+                }
+                host.on_read_done(done);
+                let sent = results(&asked);
+                assert_eq!(sent.len(), 1, "{tool} {change:?}");
+                assert!(
+                    !sent[0].to_string().contains(MARK),
+                    "{tool} {change:?}: {sent:?}"
+                );
+                match change {
+                    Change::None => assert!(sent[0]["ok"] == true, "{tool}: {sent:?}"),
+                    _ => assert_eq!(
+                        sent[0]["error"]["kind"], "not_connected",
+                        "{tool} {change:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// The responses as they leave for the runtime, with the server's Send names and paths
+    /// automatically off and on: off, automatic responses carry aliases (stable within one
+    /// response, `root` and `/` kept) and the listing asks like content, its card sent as
+    /// previewed once allowed; on, everything is sent as read.
+    #[test]
+    fn automatic_responses_follow_the_names_switch() {
+        use super::super::server_reads::{Connect, Interrupt, ServerReads};
+        struct Server(executor::Identity);
+        impl Connect for Server {
+            type Session = ();
+            fn identity(&self) -> executor::Identity {
+                self.0.clone()
+            }
+            fn open(&self) -> anyhow::Result<((), Interrupt)> {
+                Ok(((), Box::new(|| {})))
+            }
+            fn secrets(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn read(&self, _: &mut (), read: &executor::Fetch<'_>) -> Result<Value, String> {
+                use super::super::args::Args;
+                Ok(match read.args {
+                    Args::Processes => serde_json::json!({"total": 3, "processes": [
+                        {"pid": 1, "uid": 0, "program": "systemd"},
+                        {"pid": 7, "uid": 1000, "program": "worker"},
+                        {"pid": 9, "uid": 1000, "program": "worker"},
+                    ]}),
+                    Args::Disks => serde_json::json!({"disks": [], "pools": [], "filesystems": [
+                        {"source": "/dev/sda1", "target": "/", "kind": "ext4"},
+                        {"source": "/dev/sdb1", "target": "/home/alice-data", "kind": "xfs"},
+                    ]}),
+                    Args::List { .. } => serde_json::json!({"path": "/home/alice-data",
+                        "total": 1, "entries": [{"name": "alice-notes.txt", "type": "file"}]}),
+                    _ => return Err("not in this test".into()),
+                })
+            }
+            fn alive(&self, _: &mut ()) -> bool {
+                true
+            }
+        }
+        // Octos asks for confirmation of what is declared content: the listing, while names are
+        // not sent.
+        let call =
+            |host: &Host<ServerReads<Server>>, session: &str, n: u32, tool: &str, asks: bool| {
+                let args = if tool == "arcnix.files.list" {
+                    serde_json::json!({"path": "/home/alice-data"})
+                } else {
+                    serde_json::json!({})
+                };
+                let mut call = read_call(host, session, n);
+                let Event::Inbound(ref mut inbound) = call else {
+                    panic!("a call")
+                };
+                inbound.params["name"] = tool.into();
+                inbound.params["args_digest"] = super::super::canonical::args_digest(&args).into();
+                inbound.params["args"] = args;
+                inbound.params["confirm_required"] = asks.into();
+                call
+            };
+        for send_names in [false, true] {
+            let (mut host, asked, _root) =
+                host_with(Level::AskBeforeContent, ServerReads::<Server>::default());
+            let store = ConfigStore::at(host.settings.clone());
+            let mut config = store.load().unwrap();
+            let saved = servers::identity(&config, &config.servers[0]).unwrap();
+            let permission = Permission {
+                level: Level::AskBeforeContent,
+                send_names,
+            };
+            set_permission(&mut config.servers[0], &saved, permission);
+            store.save(&config).unwrap();
+            host.handle(connected(&host, "server-1", 1)).unwrap();
+            let readers = Arc::clone(host.worker.pool().host());
+            let id = host.executor_identity(&host.target("server-1").unwrap());
+            readers.connected(Server(id));
+            let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+                panic!("a conversation")
+            };
+            let tools = [
+                "arcnix.server.processes",
+                "arcnix.server.disks",
+                "arcnix.files.list",
+            ];
+            for (n, tool) in (1..).zip(tools) {
+                let asks = tool == "arcnix.files.list" && !send_names;
+                host.on_event(call(&host, &session, n, tool, asks));
+                host.finish_reads();
+            }
+            let cards = host.view("server-1", &session).cards;
+            let sent = |call_id: &str| {
+                results(&asked)
+                    .into_iter()
+                    .find(|params| params["call_id"] == call_id)
+                    .map(|params| params.to_string())
+            };
+            let (processes, disks) = (sent("call-1").unwrap(), sent("call-2").unwrap());
+            if send_names {
+                assert!(processes.contains("1000"), "{processes}");
+                assert!(disks.contains("/home/alice-data") && disks.contains("/dev/sdb1"));
+                assert!(cards.is_empty(), "the listing is automatic");
+                let listing = sent("call-3").unwrap();
+                assert!(listing.contains("alice-notes.txt"), "{listing}");
+            } else {
+                assert!(processes.contains("user-1") && !processes.contains("1000"));
+                assert!(processes.contains("systemd") && processes.contains("worker"));
+                assert_eq!(
+                    processes.matches("user-1").count(),
+                    2,
+                    "stable: {processes}"
+                );
+                assert!(
+                    !disks.contains("alice") && !disks.contains("/dev/sd"),
+                    "{disks}"
+                );
+                assert!(disks.contains("path-1") && disks.contains("\"target\":\"/\""));
+                // The listing asks; allowed, it is sent as previewed, names included.
+                assert!(sent("call-3").is_none(), "nothing sent before the decision");
+                assert_eq!(cards.len(), 1);
+                assert!(cards[0].content.contains("alice-notes.txt"));
+                host.handle(Command::Decide {
+                    call_id: "call-3".into(),
+                    allow: true,
+                })
+                .unwrap();
+                let listing = (0..200)
+                    .find_map(|_| {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        sent("call-3")
+                    })
+                    .expect("sent once allowed");
+                assert!(listing.contains("alice-notes.txt"), "{listing}");
+            }
+        }
     }
 }

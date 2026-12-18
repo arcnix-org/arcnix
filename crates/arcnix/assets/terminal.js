@@ -458,6 +458,8 @@
         }
         reply.value=JSON.stringify(answer);
         reply.dispatchEvent(new Event("input",{bubbles:true}));
+        // The bridge read it while the event was dispatched: the tab's text stays in no element.
+        reply.value="";
     }
     function scan() {
         scheduled=false;
@@ -545,6 +547,9 @@
     }
     const schedule=()=>{if(!scheduled){scheduled=true;requestAnimationFrame(scan);}};
     new MutationObserver(records=>{
+        // Answered at once, not on the next frame: a hidden window (locked screen, minimized,
+        // another Space) gets no frames, and the copilot's read would only time out.
+        capture();
         if(records.some(record=>!(record.target instanceof Element ? record.target : record.target.parentElement)?.closest(".xterm")))schedule();
     }).observe(document,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:["class"]});
     window.addEventListener("resize",schedule);

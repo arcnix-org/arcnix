@@ -125,6 +125,13 @@ pub fn set_permission(profile: &mut ServerProfile, identity: &Identity, permissi
     });
 }
 
+/// Whether a session registered `tools` with names and paths sent automatically: exactly when
+/// `arcnix.files.list` is metadata (see [`tools`]). Off, its automatic responses are concealed
+/// ([`super::names`]).
+pub fn names_sent(tools: &BTreeMap<String, ToolClass>) -> bool {
+    tools.get("arcnix.files.list") == Some(&ToolClass::Metadata)
+}
+
 /// The tools a session registers under `permission`, and how each is gated (design: Tools).
 pub fn tools(permission: Permission) -> BTreeMap<String, ToolClass> {
     use ToolClass::{Content, Draft, Metadata};
@@ -190,6 +197,18 @@ mod tests {
             .trust_host(&profile.host, 22, &fingerprint(42))
             .unwrap();
         (config, profile)
+    }
+
+    /// The registration says whether names are sent, for every permission.
+    #[test]
+    fn the_registered_tools_say_whether_names_are_sent() {
+        for level in [Level::Off, Level::MetadataOnly, Level::AskBeforeContent] {
+            for send_names in [false, true] {
+                let tools = tools(Permission { level, send_names });
+                let expected = send_names && level != Level::Off;
+                assert_eq!(names_sent(&tools), expected, "{level:?} {send_names}");
+            }
+        }
     }
 
     #[test]

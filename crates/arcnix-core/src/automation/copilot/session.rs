@@ -97,7 +97,7 @@ fn schema(tool: &str) -> (&'static str, Value) {
     let none = || object(json!({}), &[]);
     match tool {
         "arcnix.context.get" => (
-            "What the person is looking at on this server: its name, the account, and the focused folder or file.",
+            "What the person is looking at on this server: its system, the kind of window in focus and its terminal tab ids; while names are sent automatically, also its name, the SSH account and the folder of a Files window in focus.",
             none(),
         ),
         "arcnix.server.processes" => ("The server's running processes.", none()),

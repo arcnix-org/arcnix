@@ -16,8 +16,11 @@
 //! never line by line (design: How consent works, step 3). The reader sends the lines asked for
 //! with up to 200 lines or 16 KiB of context on each side. The whole buffer is redacted, then
 //! cut back to the range, keeping each line's place: a line a block swallowed becomes
-//! `[redacted]`. A secret cut off by the range (a run of base64-like or hex-like lines, or an
-//! unterminated quoted value, touching an end that the text continues past) becomes
+//! `[redacted]`. Known secrets are found in the plain text, its lines joined by line breaks, so one
+//! that spans lines is found whole (with CRLF or LF breaks); each line it covers keeps only what it
+//! does not cover, and a multi-line secret cut off by an end the text continues past is removed
+//! from the lines it reaches. A secret cut off by the range (a run of base64-like or hex-like
+//! lines, or an unterminated quoted value, touching an end that the text continues past) becomes
 //! `[redacted:partial]`. If that leaves nothing else, the read is refused as ambiguous.
 use serde_json::{Map, Value};
 
@@ -44,6 +47,17 @@ impl Redactor {
         let mut known: Vec<String> = known
             .into_iter()
             .filter(|secret| !secret.is_empty())
+            .flat_map(|secret| {
+                // A secret of several lines, with either kind of line break.
+                let mut forms = Vec::new();
+                if secret.contains('\n') {
+                    let lf = secret.replace("\r\n", "\n");
+                    forms.push(lf.replace('\n', "\r\n"));
+                    forms.push(lf);
+                }
+                forms.push(secret);
+                forms
+            })
             .collect();
         // Longer secrets first, so one that contains another is removed whole.
         known.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -62,18 +76,75 @@ impl Redactor {
                 count += found;
             }
         }
-        for pass in [
-            private_keys,
-            url_credentials,
-            jwts,
-            aws_access_keys,
-            assignments,
-        ] {
-            let (next, found) = pass(&text);
-            text = next;
-            count += found;
+        let (text, found) = patterns(&text);
+        (text, count + found)
+    }
+
+    /// Removes the known secrets from `lines` read as one text, joined by line breaks. What a
+    /// secret covers of a line becomes `[redacted:known]`. A multi-line secret cut off where the
+    /// text begins (`open_start`) or ends (`open_end`), and continues past, is removed where it
+    /// reaches: its last lines at the start, its first lines at the end.
+    fn known_lines(
+        &self,
+        lines: &[String],
+        open_start: bool,
+        open_end: bool,
+    ) -> (Vec<String>, usize) {
+        let text = lines.join("\n");
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for secret in &self.known {
+            let mut from = 0;
+            while let Some(found) = text[from..].find(secret.as_str()) {
+                let start = from + found;
+                spans.push((start, start + secret.len()));
+                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+            let parts: Vec<&str> = secret.split('\n').collect();
+            if open_start
+                && let Some(tail) = (1..parts.len())
+                    .map(|first| parts[first..].join("\n"))
+                    .find(|tail| !tail.is_empty() && text.starts_with(tail.as_str()))
+            {
+                spans.push((0, tail.len()));
+            }
+            if open_end
+                && let Some(head) = (1..parts.len())
+                    .rev()
+                    .map(|end| parts[..end].join("\n"))
+                    .find(|head| !head.is_empty() && text.ends_with(head.as_str()))
+            {
+                spans.push((text.len() - head.len(), text.len()));
+            }
         }
-        (text, count)
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in spans {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        let mut out = Vec::with_capacity(lines.len());
+        let mut line_start = 0;
+        for line in lines {
+            let line_end = line_start + line.len();
+            let mut kept = String::new();
+            let mut at = line_start;
+            for &(start, end) in &merged {
+                let (from, to) = (start.max(line_start), end.min(line_end));
+                // An empty line inside a secret is part of it too.
+                let inside = line.is_empty() && start < line_start && end > line_start;
+                if from < to || inside {
+                    kept.push_str(&text[at..from.max(at)]);
+                    kept.push_str("[redacted:known]");
+                    at = to.max(at);
+                }
+            }
+            kept.push_str(&text[at.min(line_end)..line_end]);
+            out.push(kept);
+            line_start = line_end + 1;
+        }
+        (out, merged.len())
     }
 
     /// Redacts every string in `value`, object keys included. A string under a key named like a
@@ -201,14 +272,20 @@ impl Redactor {
         let after = strings(CONTEXT_AFTER);
         let known_before = before.clone().unwrap_or_default();
         let known_after = after.clone().unwrap_or_default();
-        let all: Vec<&String> = known_before
+        let raw: Vec<String> = known_before
             .iter()
             .chain(&lines)
             .chain(&known_after)
+            .cloned()
             .collect();
         let first = known_before.len();
         let range = first..first + lines.len();
+        // Whether the source goes on past each end of the range: unknown counts as yes.
+        let continues_before = before.as_ref().is_none_or(|before| !before.is_empty());
+        let continues_after = after.as_ref().is_none_or(|after| !after.is_empty());
 
+        // Known secrets first, in the plain text: tags would split one that spans lines.
+        let (all, mut count) = self.known_lines(&raw, continues_before, continues_after);
         let mut assembled = String::new();
         for (index, line) in all.iter().enumerate() {
             tag(index, &mut assembled);
@@ -218,7 +295,8 @@ impl Redactor {
             );
             assembled.push('\n');
         }
-        let (redacted, mut count) = self.text(&assembled);
+        let (redacted, found) = patterns(&assembled);
+        count += found;
 
         // Back to lines by their tags; a line whose tag a block swallowed has no text of its own.
         let mut by_index: Vec<Option<String>> = vec![None; all.len()];
@@ -242,9 +320,6 @@ impl Redactor {
 
         // Secrets cut off by the range's ends.
         let mut masked = 0;
-        // Whether the source goes on past each end of the range: unknown counts as yes.
-        let continues_before = before.as_ref().is_none_or(|before| !before.is_empty());
-        let continues_after = after.as_ref().is_none_or(|after| !after.is_empty());
         let encoded_at = |index: usize| text(index).is_some_and(|line| encoded(&line));
         if !out.is_empty() {
             let before_is_encoded = if first > 0 {
@@ -325,6 +400,24 @@ impl Redactor {
         );
         Ok((Value::Object(redacted), count + found))
     }
+}
+
+/// Every pass but the known secrets'.
+fn patterns(input: &str) -> (String, usize) {
+    let mut count = 0;
+    let mut text = input.to_owned();
+    for pass in [
+        private_keys,
+        url_credentials,
+        jwts,
+        aws_access_keys,
+        assignments,
+    ] {
+        let (next, found) = pass(&text);
+        text = next;
+        count += found;
+    }
+    (text, count)
 }
 
 fn keyword_kind(name: &str) -> Option<&'static str> {
@@ -828,5 +921,133 @@ mod tests {
                 "count": 3,
             })
         );
+    }
+
+    /// A content result's lines, as `content` returns them, with `context_before` and
+    /// `context_after` as given (`None` leaves the side out: unknown).
+    fn content_lines(
+        secret: &str,
+        lines: &[&str],
+        before: Option<&[&str]>,
+        after: Option<&[&str]>,
+    ) -> Value {
+        let mut raw = json!({"tab": "1", "lines": lines});
+        if let Some(before) = before {
+            raw[CONTEXT_BEFORE] = json!(before);
+        }
+        if let Some(after) = after {
+            raw[CONTEXT_AFTER] = json!(after);
+        }
+        let (clean, _) = Redactor::new([secret.to_owned()]).content(&raw).unwrap();
+        assert!(clean.get(CONTEXT_BEFORE).is_none() && clean.get(CONTEXT_AFTER).is_none());
+        clean["lines"].clone()
+    }
+
+    /// Review 3, P1 (the reviewer's probe): a known secret of two lines is removed from a range
+    /// that holds both, and the ordinary lines around it are kept.
+    #[test]
+    fn a_known_multiline_secret_is_removed_whole() {
+        let secret = "syntheticfirst\nsyntheticsecond";
+        let lines = ["hello", "syntheticfirst", "syntheticsecond", "done"];
+        assert_eq!(
+            content_lines(secret, &lines, Some(&[]), Some(&[])),
+            json!(["hello", "[redacted:known]", "[redacted:known]", "done"])
+        );
+        // Inside lines: only what it covers goes.
+        assert_eq!(
+            content_lines(
+                secret,
+                &["key: syntheticfirst", "syntheticsecond # end"],
+                Some(&[]),
+                Some(&[])
+            ),
+            json!(["key: [redacted:known]", "[redacted:known] # end"])
+        );
+        // With an empty line inside it.
+        assert_eq!(
+            content_lines(
+                "one-a\n\none-b",
+                &["x", "one-a", "", "one-b", ""],
+                Some(&[]),
+                Some(&[])
+            ),
+            json!([
+                "x",
+                "[redacted:known]",
+                "[redacted:known]",
+                "[redacted:known]",
+                ""
+            ])
+        );
+    }
+
+    /// A range holding only part of a multi-line secret, whose other part is in the context, or
+    /// cut off where the text continues unknown, loses that part. Where the source begins or ends
+    /// at the range, the same line is ordinary text and stays.
+    #[test]
+    fn part_of_a_known_multiline_secret_is_removed_from_a_partial_range() {
+        let secret = "syntheticfirst\nsyntheticsecond";
+        let first = ["hello", "syntheticfirst"];
+        let second = ["syntheticsecond", "done"];
+        // The other part in the context.
+        assert_eq!(
+            content_lines(secret, &second, Some(&first), Some(&[])),
+            json!(["[redacted:known]", "done"])
+        );
+        assert_eq!(
+            content_lines(secret, &first, Some(&[]), Some(&second)),
+            json!(["hello", "[redacted:known]"])
+        );
+        // Cut off, the context unknown or itself cut short.
+        assert_eq!(
+            content_lines(secret, &second, None, Some(&[])),
+            json!(["[redacted:known]", "done"])
+        );
+        assert_eq!(
+            content_lines(secret, &first, Some(&[]), None),
+            json!(["hello", "[redacted:known]"])
+        );
+        assert_eq!(
+            content_lines(secret, &["syntheticsecond"], Some(&["other"]), Some(&[])),
+            json!(["syntheticsecond"]),
+            "the line before is not its first part"
+        );
+        // The source begins or ends here: no secret is cut off.
+        assert_eq!(
+            content_lines(secret, &second, Some(&[]), Some(&[])),
+            json!(["syntheticsecond", "done"])
+        );
+        assert_eq!(
+            content_lines(secret, &first, Some(&[]), Some(&[])),
+            json!(["hello", "syntheticfirst"])
+        );
+    }
+
+    /// A multi-line secret held with CRLF breaks is found in lines split at LF, and one held with
+    /// LF breaks in lines that kept their CR.
+    #[test]
+    fn known_multiline_secrets_match_either_line_break() {
+        let lines = ["hello", "syntheticfirst", "syntheticsecond", "done"];
+        assert_eq!(
+            content_lines(
+                "syntheticfirst\r\nsyntheticsecond",
+                &lines,
+                Some(&[]),
+                Some(&[])
+            ),
+            json!(["hello", "[redacted:known]", "[redacted:known]", "done"])
+        );
+        assert_eq!(
+            content_lines(
+                "syntheticfirst\nsyntheticsecond",
+                &["hello\r", "syntheticfirst\r", "syntheticsecond\r", "done"],
+                Some(&[]),
+                Some(&[])
+            ),
+            json!(["hello\r", "[redacted:known]", "[redacted:known]\r", "done"])
+        );
+        let (text, count) =
+            Redactor::new(["a-secret\r\nline-two".to_owned()]).text("x a-secret\nline-two y");
+        assert_eq!((text.as_str(), count), ("x [redacted:known] y", 1));
     }
 }

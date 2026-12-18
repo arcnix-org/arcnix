@@ -11,6 +11,10 @@
 //! - **One session per link.** The reader pool names a [`Link`] per server, account and generation,
 //!   never reused once closed. A link's session is opened on its first read, never for a read
 //!   already told to stop, and dropped if its read was told to stop while it opened.
+//! - **Redaction stays with the connection.** Each registration has a number of its own. A read
+//!   notes the number of the one that served it, and its result is redacted with that
+//!   registration's secrets only while it is still the server's: once it is forgotten or replaced,
+//!   [`ToolHost::known_secrets`] has nothing for it, and the result is not sent.
 //! - **Closing does not wait.** Closing a link shuts its connection down from the closing thread
 //!   ([`Interrupter`]); a read blocked on it fails on its own thread, at once on Unix and by the
 //!   session's timeout on Windows. Nobody waits for it meanwhile.
@@ -137,9 +141,10 @@ enum Slot<S> {
     Open(Shared<S>, Arc<dyn Fn() + Send + Sync>),
 }
 
-/// The copilot's [`ToolHost`] over [`Connect`] openers: one per server, for its connection now.
+/// The copilot's [`ToolHost`] over [`Connect`] openers: one per server, for its connection now,
+/// under its registration's number.
 pub struct ServerReads<C: Connect = SshOpener> {
-    openers: Mutex<HashMap<String, Arc<C>>>,
+    openers: Mutex<HashMap<String, (u64, Arc<C>)>>,
     links: Mutex<HashMap<Link, Slot<C::Session>>>,
     /// The next opening's token.
     next: std::sync::atomic::AtomicU64,
@@ -155,16 +160,31 @@ impl<C: Connect> Default for ServerReads<C> {
     }
 }
 
+fn not_connected() -> String {
+    "The server is not connected as this conversation's account.".to_owned()
+}
+
+/// Notes that `registration` serves `read`; a read is only ever served by one.
+fn note(read: &Fetch<'_>, registration: u64) -> Result<(), String> {
+    if *read.registration.get_or_init(|| registration) == registration {
+        Ok(())
+    } else {
+        Err("The server's connection changed during the read.".into())
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl<C: Connect> ServerReads<C> {
     /// A server connection authenticated: reads of its identity and generation may use `opener`,
-    /// and no earlier one of the server.
-    pub fn connected(&self, opener: C) {
+    /// and no earlier one of the server. Returns the registration's number, never used again.
+    pub fn connected(&self, opener: C) -> u64 {
         let server = opener.identity().server;
-        lock(&self.openers).insert(server, Arc::new(opener));
+        let registration = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.openers).insert(server, (registration, Arc::new(opener)));
+        registration
     }
 
     /// A server connection ended. Only the opener of that generation is forgotten, so a late
@@ -173,27 +193,45 @@ impl<C: Connect> ServerReads<C> {
         let mut openers = lock(&self.openers);
         if openers
             .get(server)
-            .is_some_and(|opener| opener.identity().ssh_generation == Some(generation))
+            .is_some_and(|(_, opener)| opener.identity().ssh_generation == Some(generation))
         {
             openers.remove(server);
         }
+    }
+
+    /// Forgets the registration numbered `registration`, if it is still the server's.
+    pub fn forget(&self, server: &str, registration: u64) {
+        let mut openers = lock(&self.openers);
+        if openers
+            .get(server)
+            .is_some_and(|(number, _)| *number == registration)
+        {
+            openers.remove(server);
+        }
+    }
+
+    /// Notes in `read` the registration that serves it now, for reads answered elsewhere (the
+    /// desktop's): an error if the server is not connected as the read's identity.
+    pub fn bind(&self, read: &Fetch<'_>) -> Result<(), String> {
+        let (registration, _) = self.opener(read.identity).ok_or_else(not_connected)?;
+        note(read, registration)
     }
 
     /// The servers with an opener, and the SSH generation each was authenticated at.
     pub fn connections(&self) -> Vec<(String, Option<u64>)> {
         let mut connections: Vec<_> = lock(&self.openers)
             .iter()
-            .map(|(server, opener)| (server.clone(), opener.identity().ssh_generation))
+            .map(|(server, (_, opener))| (server.clone(), opener.identity().ssh_generation))
             .collect();
         connections.sort();
         connections
     }
 
-    /// The opener for exactly `identity`: its server, account and generation.
-    fn opener(&self, identity: &Identity) -> Option<Arc<C>> {
+    /// The opener for exactly `identity`, and its registration's number.
+    fn opener(&self, identity: &Identity) -> Option<(u64, Arc<C>)> {
         let openers = lock(&self.openers);
-        let opener = openers.get(&identity.server)?;
-        (opener.identity() == *identity).then(|| Arc::clone(opener))
+        let (registration, opener) = openers.get(&identity.server)?;
+        (opener.identity() == *identity).then(|| (*registration, Arc::clone(opener)))
     }
 
     /// The link's session, opened now if this is its first read. `None` when the read no longer
@@ -265,9 +303,8 @@ impl<C: Connect> ServerReads<C> {
 
 impl<C: Connect> ToolHost for ServerReads<C> {
     fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String> {
-        let opener = self.opener(read.identity).ok_or_else(|| {
-            "The server is not connected as this conversation's account.".to_owned()
-        })?;
+        let (registration, opener) = self.opener(read.identity).ok_or_else(not_connected)?;
+        note(read, registration)?;
         let Some(session) = self.session(&opener, read)? else {
             return Err("The read is no longer wanted.".into());
         };
@@ -282,10 +319,10 @@ impl<C: Connect> ToolHost for ServerReads<C> {
         result
     }
 
-    fn known_secrets(&self, identity: &Identity) -> Vec<String> {
-        self.opener(identity)
-            .map(|opener| opener.secrets())
-            .unwrap_or_default()
+    /// Only the secrets of the registration that served the read, while it is still the server's.
+    fn known_secrets(&self, identity: &Identity, registration: Option<u64>) -> Option<Vec<String>> {
+        let (now, opener) = self.opener(identity)?;
+        (Some(now) == registration).then(|| opener.secrets())
     }
 
     fn close(&self, link: Link, _: &Identity) {
@@ -299,7 +336,7 @@ impl<C: Connect> ToolHost for ServerReads<C> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::sync::mpsc;
+    use std::sync::{OnceLock, mpsc};
     use std::time::Duration;
 
     use serde_json::json;
@@ -380,6 +417,7 @@ mod tests {
             args: &Args::Processes,
             identity,
             cancel,
+            registration: Box::leak(Box::default()),
             limit: 1024,
         }
     }
@@ -402,7 +440,7 @@ mod tests {
         let reads = ServerReads::<Fake>::default();
         let fake = Fake::new("a", "deploy", 1);
         let (opened, interrupted) = (Arc::clone(&fake.opened), Arc::clone(&fake.interrupted));
-        reads.connected(fake);
+        let registration = reads.connected(fake);
         let id = identity("a", "deploy", 1);
         let go = AtomicBool::new(false);
         assert_eq!(reads.fetch(&read(1, &id, &go)), Ok(json!({"session": 0})));
@@ -415,7 +453,10 @@ mod tests {
         assert_eq!(reads.open_links(), 1);
         reads.close(Link(1), &id);
         assert_eq!(interrupted.load(Ordering::SeqCst), 1, "closed once");
-        assert_eq!(reads.known_secrets(&id), ["s3cret"]);
+        assert_eq!(
+            reads.known_secrets(&id, Some(registration)),
+            Some(vec!["s3cret".into()])
+        );
     }
 
     /// An opener serves only its own server, account and generation; a late disconnect of an
@@ -423,7 +464,7 @@ mod tests {
     #[test]
     fn an_opener_serves_only_its_own_identity() {
         let reads = ServerReads::<Fake>::default();
-        reads.connected(Fake::new("a", "deploy", 2));
+        let registration = reads.connected(Fake::new("a", "deploy", 2));
         let go = AtomicBool::new(false);
         let mut moved = identity("a", "deploy", 2);
         moved.authenticated = Some(super::super::servers::Identity::from_digest("another key"));
@@ -434,7 +475,7 @@ mod tests {
             moved,
         ] {
             assert!(reads.fetch(&read(1, &other, &go)).is_err(), "{other:?}");
-            assert!(reads.known_secrets(&other).is_empty());
+            assert!(reads.known_secrets(&other, Some(registration)).is_none());
         }
         assert_eq!(reads.open_links(), 0, "nothing was opened for them");
         reads.disconnected("a", 1);
@@ -442,6 +483,62 @@ mod tests {
         assert!(reads.fetch(&read(1, &id, &go)).is_ok(), "still connected");
         reads.disconnected("a", 2);
         assert!(reads.fetch(&read(2, &id, &go)).is_err());
+    }
+
+    /// Review 3, P1: a result is redacted with the secrets of the registration that served it,
+    /// and only while that registration is still the server's. Once its connection is forgotten,
+    /// or replaced (even under the same identity, with another secret), its secrets are unknown,
+    /// which is not the same as having none, and the result is not sent.
+    #[test]
+    fn secrets_are_known_only_for_the_live_registration_that_served_the_read() {
+        let reads = ServerReads::<Fake>::default();
+        let id = identity("a", "deploy", 1);
+        let go = AtomicBool::new(false);
+        let first = reads.connected(Fake::new("a", "deploy", 1));
+        let served = OnceLock::new();
+        let fetch = |served| Fetch {
+            link: Link(1),
+            args: &Args::Processes,
+            identity: &id,
+            cancel: &go,
+            registration: served,
+            limit: 1024,
+        };
+        assert!(reads.fetch(&fetch(&served)).is_ok());
+        assert_eq!(served.get(), Some(&first));
+        let secrets = Some(vec!["s3cret".to_owned()]);
+        assert_eq!(reads.known_secrets(&id, Some(first)), secrets);
+        assert_eq!(
+            reads.known_secrets(&id, None),
+            None,
+            "served by no registration"
+        );
+
+        // Replaced under the same identity: the first one's result has no secrets now.
+        let second = reads.connected(Fake::new("a", "deploy", 1));
+        assert_ne!(first, second);
+        assert_eq!(reads.known_secrets(&id, Some(first)), None);
+        assert_eq!(reads.known_secrets(&id, Some(second)), secrets);
+        // A read noted for the first is not served by the second.
+        assert!(reads.fetch(&fetch(&served)).is_err());
+        reads.forget("a", first);
+        assert_eq!(
+            reads.known_secrets(&id, Some(second)),
+            secrets,
+            "stale forget"
+        );
+
+        // The desktop's reads are bound the same way.
+        let desktop = OnceLock::new();
+        reads.bind(&fetch(&desktop)).unwrap();
+        assert_eq!(desktop.get(), Some(&second));
+
+        reads.forget("a", second);
+        assert_eq!(reads.known_secrets(&id, Some(second)), None);
+        let (unbound, unread) = (OnceLock::new(), OnceLock::new());
+        assert!(reads.bind(&fetch(&unbound)).is_err());
+        assert!(reads.fetch(&fetch(&unread)).is_err());
+        assert!(unbound.get().is_none() && unread.get().is_none());
     }
 
     /// A read already told to stop opens nothing. A link closed while its session opens never
@@ -561,7 +658,7 @@ mod tests {
         let fake = Fake::new("a", "deploy", 1);
         let (opened, interrupted) = (Arc::clone(&fake.opened), Arc::clone(&fake.interrupted));
         reads.connected(fake);
-        let fake = || lock(&reads.openers)["a"].clone();
+        let fake = || Arc::clone(&lock(&reads.openers)["a"].1);
         let id = identity("a", "deploy", 1);
         let go = AtomicBool::new(false);
         assert_eq!(reads.fetch(&read(1, &id, &go)), Ok(json!({"session": 0})));

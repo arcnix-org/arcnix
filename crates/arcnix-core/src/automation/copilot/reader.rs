@@ -411,6 +411,7 @@ fn serve<H: ToolHost>(shared: &Shared<H>, key: &LaneKey, id: u64) {
             args: &ticket.args,
             identity: &ticket.identity,
             cancel: &ticket.cancel,
+            registration: &ticket.registration,
             limit: RAW_RESULT_LIMIT,
         };
         let result = shared
@@ -465,6 +466,7 @@ pub(crate) mod tests {
             args: Args::Processes,
             deadline,
             cancel: Arc::new(AtomicBool::new(false)),
+            registration: Arc::default(),
         }
     }
 

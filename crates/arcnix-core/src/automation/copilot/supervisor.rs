@@ -479,8 +479,8 @@ mod tests {
                 _ => Err("not in this test".into()),
             }
         }
-        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-            Vec::new()
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
     }
 

@@ -601,8 +601,8 @@ impl ToolHost for NoReads {
     fn fetch(&self, _: &Fetch<'_>) -> Result<Value, String> {
         Err("not in this test".into())
     }
-    fn known_secrets(&self, _: &Reader) -> Vec<String> {
-        Vec::new()
+    fn known_secrets(&self, _: &Reader, _: Option<u64>) -> Option<Vec<String>> {
+        Some(Vec::new())
     }
 }
 
