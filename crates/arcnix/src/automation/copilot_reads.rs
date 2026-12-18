@@ -128,6 +128,12 @@ impl ToolHost for Reads {
             Self::On(readers) => readers.known_secrets(identity, registration),
         }
     }
+    fn current_secrets(&self, identity: &executor::Identity) -> Option<Vec<String>> {
+        match self {
+            Self::Off => None,
+            Self::On(readers) => readers.current_secrets(identity),
+        }
+    }
     fn close(&self, link: Link, identity: &executor::Identity) {
         if let Self::On(readers) = self {
             readers.close(link, identity);
@@ -181,6 +187,7 @@ mod tests {
         };
         assert!(Reads::Off.fetch(&read).is_err());
         assert!(Reads::Off.known_secrets(&identity, None).is_none());
+        assert!(Reads::Off.current_secrets(&identity).is_none());
         assert!(Reads::Off.terminal_tabs(&identity).is_empty());
     }
 
@@ -277,5 +284,37 @@ mod tests {
         drop(first);
         assert_eq!(readers.connections(), [("a".to_owned(), Some(1))], "kept");
         drop(again);
+    }
+
+    /// R-2 review 3, F1: the desktop's host passes on the secrets of the connection live now, which
+    /// a message's context block is redacted with: none while there is no connection (the block is
+    /// then left out), and those of a replacement once it replaces the first.
+    #[test]
+    fn the_host_gives_the_live_connections_secrets() {
+        let readers = Arc::new(ServerReads::default());
+        let host = Reads::On(Arc::clone(&readers));
+        let identity = SshOpener::new(&profile("a"), "SHA256:x", "s3cret", 1).identity();
+        assert_eq!(host.current_secrets(&identity), None, "not connected");
+        let first = register(true, &readers, &profile("a"), "SHA256:x", "s3cret", 1);
+        assert_eq!(
+            host.current_secrets(&identity),
+            Some(vec!["s3cret".to_owned()])
+        );
+        let again = register(
+            true,
+            &readers,
+            &profile("a"),
+            "SHA256:x",
+            "second-s3cret",
+            1,
+        );
+        drop(first);
+        assert_eq!(
+            host.current_secrets(&identity),
+            Some(vec!["second-s3cret".to_owned()]),
+            "replaced"
+        );
+        drop(again);
+        assert_eq!(host.current_secrets(&identity), None, "ended");
     }
 }

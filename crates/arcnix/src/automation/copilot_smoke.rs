@@ -640,6 +640,51 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         context.contains("Smoke fixture") && context.contains("arcnix"),
         "{context}"
     );
+    // R-2 review 3, F1: through the desktop's own host, a context field holding the connection's
+    // login (here, the Files folder in focus) is left out of the block, and so of its chips.
+    app.state.workspace_page = crate::WorkspacePage::Files(Default::default());
+    app.state.remote_path = format!("/srv/demo-{LOGIN}-dir");
+    app.state.remote_ready = true;
+    let _ = automatic(&mut app, &mut session, "arcnix.server.processes", json!({}));
+    let received = provider.received();
+    assert!(
+        blocks_in(&received).iter().any(|b| b.contains("files")),
+        "missing F1 test turn"
+    );
+    assert!(
+        !received.contains(LOGIN),
+        "F1: synthetic SSH login marker reached loopback provider via focused path"
+    );
+    let shown = session.clone().unwrap();
+    let carried = app.views[&shown]
+        .items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            Item::Context { context, .. } => Some(context.clone()),
+            _ => None,
+        })
+        .expect("the block the turn carried");
+    assert_eq!(carried.window.as_deref(), Some("files"), "{carried:?}");
+    assert!(carried.server.is_some(), "names on: {carried:?}");
+    assert!(carried.path.is_none(), "left out: {carried:?}");
+    let chips = crate::automation::copilot_panel::rows(&app.views[&shown])
+        .into_iter()
+        .rev()
+        .find_map(|(_, row)| match row {
+            crate::automation::copilot_panel::Row::User { context, .. } => Some(context),
+            _ => None,
+        })
+        .expect("the message's row");
+    assert!(!chips.is_empty());
+    assert!(
+        chips
+            .iter()
+            .all(|(_, value)| !value.contains(LOGIN) && !value.starts_with("/srv")),
+        "{chips:?}"
+    );
+    app.state.workspace_page = crate::WorkspacePage::Terminal;
+    app.state.remote_path = "/srv".into();
     for tool in ["arcnix.server.processes", "arcnix.server.disks"] {
         let result = automatic(&mut app, &mut session, tool, json!({}));
         originals(

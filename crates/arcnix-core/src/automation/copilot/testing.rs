@@ -252,6 +252,9 @@ impl ToolHost for Gate {
     fn known_secrets(&self, _: &Identity, _: Option<u64>) -> Option<Vec<String>> {
         Some(Vec::new())
     }
+    fn current_secrets(&self, _: &Identity) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
     fn close(&self, link: Link, identity: &Identity) {
         self.open.lock().unwrap().remove(&link);
         self.closed.lock().unwrap().push((link, identity.clone()));

@@ -364,6 +364,9 @@ impl ToolHost for Processes {
     fn known_secrets(&self, _: &Reader, _: Option<u64>) -> Option<Vec<String>> {
         Some(Vec::new())
     }
+    fn current_secrets(&self, _: &Reader) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
 }
 
 /// The credential header each preset's family sends (`fake`: the synthetic key; a keyless family's

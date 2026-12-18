@@ -424,6 +424,9 @@ mod tests {
         fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
             Some(Vec::new())
         }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
     }
 
     fn state_with_b_parked() -> State {

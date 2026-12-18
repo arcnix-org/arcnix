@@ -515,11 +515,12 @@ pub trait ToolHost: Send + Sync + 'static {
     /// to, if anything. `None` when they are no longer known, because that connection ended or
     /// was replaced: the result is then not sent. `Some` of an empty list means it holds none.
     fn known_secrets(&self, identity: &Identity, registration: Option<u64>) -> Option<Vec<String>>;
-    /// The secrets of the server's connection as `identity` now, for what Arcnix sends without a
-    /// read (a message's context block). None when it holds none.
-    fn current_secrets(&self, _identity: &Identity) -> Option<Vec<String>> {
-        None
-    }
+    /// The secrets of the server's live connection as `identity` now, for what Arcnix sends
+    /// without a read (a message's context block). `None` when it holds no live connection as
+    /// `identity`, so cannot redact for it: the block is then not sent. `Some` of an empty list
+    /// means a live connection that holds none. Required, so a host that wraps another cannot
+    /// leave it out by mistake.
+    fn current_secrets(&self, identity: &Identity) -> Option<Vec<String>>;
     /// The ids of the terminal tabs open on this server and account: a read names one of them or
     /// is refused. None, unless the host says otherwise.
     fn terminal_tabs(&self, _identity: &Identity) -> Vec<String> {
@@ -1557,6 +1558,9 @@ mod tests {
                 .unwrap_or(json!({"lines": []})))
         }
         fn known_secrets(&self, _: &Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(vec!["s3cr3t-value".to_owned(), "k3y".to_owned()])
+        }
+        fn current_secrets(&self, _: &Identity) -> Option<Vec<String>> {
             Some(vec!["s3cr3t-value".to_owned(), "k3y".to_owned()])
         }
         fn terminal_tabs(&self, identity: &Identity) -> Vec<String> {

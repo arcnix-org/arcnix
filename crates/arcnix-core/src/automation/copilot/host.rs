@@ -732,6 +732,9 @@ pub(crate) mod tests {
         fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
             Some(Vec::new())
         }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
     }
 
     fn fingerprint(byte: u8) -> String {
@@ -941,6 +944,9 @@ pub(crate) mod tests {
             Ok(serde_json::json!({"lines": ["listen 80;"], "version": "v1"}))
         }
         fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
             Some(Vec::new())
         }
     }
@@ -1593,6 +1599,9 @@ pub(crate) mod tests {
         struct Source(String);
         impl ToolHost for Source {
             fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+                Some(vec![self.0.clone()])
+            }
+            fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
                 Some(vec![self.0.clone()])
             }
             fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {

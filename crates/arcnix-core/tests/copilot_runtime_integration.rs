@@ -604,6 +604,9 @@ impl ToolHost for NoReads {
     fn known_secrets(&self, _: &Reader, _: Option<u64>) -> Option<Vec<String>> {
         Some(Vec::new())
     }
+    fn current_secrets(&self, _: &Reader) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
 }
 
 /// A trusted server that allows metadata, saved in the settings at `path`.

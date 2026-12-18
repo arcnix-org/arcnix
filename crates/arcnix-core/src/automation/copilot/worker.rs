@@ -602,8 +602,8 @@ impl<H: ToolHost> Worker<H> {
 
     /// [`Worker::send`], with the context block the desktop built for this message (F1). A new
     /// turn carries it, bounded and redacted here (see [`super::context_block`]): with the
-    /// secrets of the server's connection, and without names and paths unless the session's
-    /// tools send them. A steer carries none.
+    /// secrets of the server's live connection, and without names and paths unless the session's
+    /// tools send them. Without a live connection the block is not sent. A steer carries none.
     pub fn send_with(
         &mut self,
         checks: &Checks,
@@ -615,13 +615,17 @@ impl<H: ToolHost> Worker<H> {
         if let Some(turn_id) = self.running.get(session_id).cloned() {
             return self.steer(checks, ticket, &turn_id, text);
         }
+        // Redacted with the secrets of the session's server connection as it is now. Without a
+        // live connection there is nothing to redact with, so the block is left out; the person's
+        // own text still goes, through the same checks as always.
+        let secrets = context.as_ref().and_then(|_| {
+            self.executor
+                .session_identity(session_id)
+                .and_then(|identity| self.pool.host().current_secrets(&identity))
+        });
         let context = context
-            .map(|context| {
-                let secrets = self
-                    .executor
-                    .session_identity(session_id)
-                    .and_then(|identity| self.pool.host().current_secrets(&identity))
-                    .unwrap_or_default();
+            .zip(secrets)
+            .map(|(context, secrets)| {
                 // The names and paths go only where the session's registration sends them.
                 let names = super::servers::names_sent(&ticket.tools);
                 context.bounded(names, &super::redaction::Redactor::new(secrets))
@@ -1247,6 +1251,9 @@ mod tests {
         fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
             Some(Vec::new())
         }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
     }
 
     /// F1: a new turn carries the context block as a second text item after the person's text,
@@ -1415,6 +1422,126 @@ mod tests {
         }
     }
 
+    /// A host whose server connection the test drops or replaces: `None` while there is no live
+    /// connection, otherwise the secrets of the one there is.
+    struct Live(std::sync::Mutex<Option<Vec<String>>>);
+    impl Live {
+        fn set(&self, secrets: Option<&[&str]>) {
+            *self.0.lock().unwrap() =
+                secrets.map(|secrets| secrets.iter().map(|s| (*s).to_owned()).collect());
+        }
+    }
+    impl ToolHost for Live {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            self.0.lock().unwrap().clone()
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    fn sent_context() -> super::super::context_block::Context {
+        super::super::context_block::Context {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            service: None,
+            server: Some("web-01".into()),
+            account: Some("deploy".into()),
+            path: Some("/srv/demo-pa55word-dir".into()),
+        }
+    }
+
+    /// F1 (R-2 review 3): when the server's connection went away before the message is sent, there
+    /// are no secrets to redact the block with, so the turn goes without it: the person's text
+    /// only, still through the usual checks, and no chips. A live connection that holds no secret
+    /// (`Some` of none) still sends it: see [`a_turn_carries_its_context_block`].
+    #[test]
+    fn without_a_live_connection_the_block_is_left_out() {
+        let mut world = World::new();
+        let live = Arc::new(Live(std::sync::Mutex::new(Some(vec!["pa55word".into()]))));
+        let (mut worker, asked) = opened_with(&mut world, Box::new(faithful), Arc::clone(&live));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        live.set(None);
+        let Sent::Turn(turn) = worker
+            .send_with(
+                &checks(&world, &permitted),
+                &ticket,
+                "Why is nginx down?",
+                Some(sent_context()),
+            )
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let started = written(&asked, "turn/start");
+        let input = started[0]["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1, "{input:?}");
+        assert_eq!(input[0]["text"], "Why is nginx down?");
+        let items = worker.transcript(&a).unwrap().items();
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Item::Context { .. })),
+            "{items:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, Item::User { turn_id, .. } if *turn_id == turn))
+        );
+    }
+
+    /// F1 (R-2 review 3): the block is redacted with the secrets of the connection there is when it
+    /// is sent, not when the panel built it: a connection replaced in between (a reconnect with
+    /// another password) is the one whose secrets are left out, and a field left out is not among
+    /// the chips the transcript keeps.
+    #[test]
+    fn the_block_is_redacted_for_the_connection_it_is_sent_on() {
+        let mut world = World::new();
+        let live = Arc::new(Live(std::sync::Mutex::new(Some(vec!["old-login".into()]))));
+        let (mut worker, asked) = opened_with(&mut world, Box::new(faithful), Arc::clone(&live));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        live.set(Some(&["pa55word"]));
+        let Sent::Turn(turn) = worker
+            .send_with(
+                &checks(&world, &permitted),
+                &ticket,
+                "Why is nginx down?",
+                Some(sent_context()),
+            )
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let names = super::super::servers::names_sent(&ticket.tools);
+        assert!(names, "names on, so only the secret takes the path out");
+        let started = written(&asked, "turn/start");
+        let block = started[0]["input"][1]["text"].as_str().unwrap();
+        assert!(!block.contains("pa55word"), "{block}");
+        let expected = super::super::context_block::Context {
+            path: None,
+            ..sent_context()
+        };
+        assert_eq!(block, expected.text());
+        assert!(
+            worker
+                .transcript(&a)
+                .unwrap()
+                .items()
+                .contains(&Item::Context {
+                    turn_id: turn,
+                    context: expected,
+                })
+        );
+    }
+
     /// A server whose SSH connection runs no commands and offers no files (a Git-only host).
     struct GitOnlyHost;
     impl ToolHost for GitOnlyHost {
@@ -1426,6 +1553,9 @@ mod tests {
             }
         }
         fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
             Some(Vec::new())
         }
     }
