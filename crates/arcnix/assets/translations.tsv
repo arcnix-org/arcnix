@@ -4548,6 +4548,11 @@ Copilot 可以查看进程、服务和磁盘，建议命令，并请求列出文
 Copilot 没有运行。	The copilot is not running.
 Copilot 暂不支持这个平台。	The copilot is not available on this platform yet.
 尚未安装 Copilot 运行时。	The copilot runtime is not installed.
+下载 Copilot 运行时（{size} MB），安装前会先校验。	Download the copilot runtime ({size} MB). It is verified before it is installed.
+从本地软件包安装 Copilot 运行时。	Install the copilot runtime from the local package.
+此系统暂不提供 Copilot 运行时。	The copilot runtime is not available for this system yet.
+此系统暂不提供 Copilot 运行时	The copilot runtime is not available for this system yet
+正在下载 Copilot 运行时… {percent}%	Downloading the copilot runtime… {percent}%
 在设置中选择 AI 服务商后即可使用 Copilot。	Choose an AI provider in Settings to use the copilot.
 这台服务器的 Copilot 已关闭。可在服务器设置中开启。	The copilot is off for this server. Turn it on in the server's settings.
 先连接一次这台服务器并信任其主机密钥，才能使用 Copilot。	Connect to this server once and trust its host key to use the copilot.

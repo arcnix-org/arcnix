@@ -198,6 +198,40 @@ pub(crate) struct Shared {
     pub(crate) destination: Option<arcnix_core::automation::copilot::host::Destination>,
     /// Each server's SSH connection, as the thread last heard it.
     pub(crate) connections: HashMap<String, super::copilot_thread::Connection>,
+    /// Downloading the pinned runtime, when it is not installed.
+    pub(crate) download: RuntimeDownload,
+}
+
+/// The runtime's download, offered while it is not installed (design: States, "Runtime not
+/// installed": its size, a Download button, progress and Cancel).
+#[derive(Clone, Debug, Default)]
+pub(crate) enum RuntimeDownload {
+    #[default]
+    Idle,
+    Downloading {
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        percent: u64,
+    },
+    Failed(String),
+}
+
+impl RuntimeDownload {
+    pub(crate) fn downloading(&self) -> bool {
+        matches!(self, Self::Downloading { .. })
+    }
+}
+
+/// What the Download row says before a download: the package's size, a local package in
+/// development builds, or that none is published for this system.
+pub(crate) fn download_text(size: Option<u64>) -> String {
+    match size {
+        Some(0) => "Install the copilot runtime from the local package.".into(),
+        Some(size) => format!(
+            "Download the copilot runtime ({} MB). It is verified before it is installed.",
+            size.div_ceil(1_000_000)
+        ),
+        None => "The copilot runtime is not available for this system yet.".into(),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2166,6 +2200,46 @@ fn history_widget(ui: Ui) -> impl Widget {
 }
 
 /// The panel, docked beside the server's workspace.
+/// Downloads the runtime while it is not installed: its size and Download, then progress and
+/// Cancel, then the error and Download again.
+fn download_row(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let size = copilot_thread::runtime_download_size();
+    let (start, cancel) = (ui.clone(), ui.clone());
+    col().class("copilot-status copilot-download").fill((
+        text()
+            .class("subtle")
+            .content(i18n::bind(state.map(move |s| match &s.copilot.download {
+                RuntimeDownload::Idle => download_text(size),
+                RuntimeDownload::Downloading { percent, .. } => {
+                    format!("Downloading the copilot runtime… {percent}%")
+                }
+                RuntimeDownload::Failed(error) => error.clone(),
+            }))),
+        when(state.map(|s| s.copilot.download.downloading()), move || {
+            let cancel = cancel.clone();
+            sapid::button()
+                .class("button compact")
+                .label(i18n::bind("Cancel"))
+                .on_press(move || cancel.cancel_copilot_download())
+        }),
+        when(
+            state.map(move |s| size.is_some() && !s.copilot.download.downloading()),
+            move || {
+                let start = start.clone();
+                sapid::button()
+                    .class("button compact primary")
+                    .label(i18n::bind(if size == Some(0) {
+                        "Install"
+                    } else {
+                        "Download"
+                    }))
+                    .on_press(move || start.download_copilot_runtime())
+            },
+        ),
+    ))
+}
+
 pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
     let state = ui.state;
     let (new, close, compose, submit, dismiss) =
@@ -2173,6 +2247,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
     let (send, stop, cards, questions, drafts) =
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let (returned, restart, sizing, reruns) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
+    let download = ui.clone();
     let (conversation, history, titles) = (ui.clone(), ui.clone(), ui.clone());
     col()
         .class("copilot-panel")
@@ -2260,16 +2335,25 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     ))
                 },
             ),
-            when(
-                state.map(|s| matches!(current_status(s), Status::Failed(_))),
-                move || {
-                    let restart = restart.clone();
-                    sapid::button()
-                        .class("button")
-                        .label(i18n::bind("Restart"))
-                        .on_press(move || restart.start_copilot())
-                },
-            ),
+            fragment((
+                when(
+                    state.map(|s| {
+                        current_status(s) == Status::NotInstalled
+                            && s.copilot.phase != Phase::Starting
+                    }),
+                    move || download_row(download.clone()),
+                ),
+                when(
+                    state.map(|s| matches!(current_status(s), Status::Failed(_))),
+                    move || {
+                        let restart = restart.clone();
+                        sapid::button()
+                            .class("button")
+                            .label(i18n::bind("Restart"))
+                            .on_press(move || restart.start_copilot())
+                    },
+                ),
+            )),
             fragment((
                 when(
                     state.map(|s| view(s).and_then(|v| v.read_only).is_some()),

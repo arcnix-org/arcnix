@@ -79,6 +79,8 @@ windows = { workspace = true, features = ["Win32_Security_Cryptography", "Win32_
 [dev-dependencies]
 # The copilot's test doubles (a scripted runtime and a gated server reader), for tests only.
 arcnix-core = { workspace = true, features = ["bundled-wallpapers", "test-support"] }
+# Runtime packages for the copilot's download tests.
+zip = { workspace = true, features = ["deflate-flate2"] }
 
 [build-dependencies]
 flate2.workspace = true

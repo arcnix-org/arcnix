@@ -23,7 +23,7 @@ use arcnix_core::automation::copilot::supervisor::{self, Package, Starter, Super
 use arcnix_core::software::octos;
 
 use super::assistant_ui::Keychain;
-use super::copilot_panel::{CardView, Phase, RerunView, View};
+use super::copilot_panel::{CardView, Phase, RerunView, RuntimeDownload, View};
 use crate::*;
 
 /// How long the thread waits for input before its periodic work.
@@ -283,7 +283,13 @@ pub(crate) fn put_back(composer: &mut String, text: &str) {
 
 fn apply(s: &mut State, report: Report) {
     match report {
-        Report::Installed(installed) => s.copilot.installed = installed,
+        Report::Installed(installed) => {
+            s.copilot.installed = installed;
+            if !installed {
+                // Nothing starts until the runtime is downloaded; then opening starts it again.
+                s.copilot.phase = Phase::Stopped;
+            }
+        }
         // A new thread hears every connection again.
         Report::Ready(commands) => {
             s.copilot.commands = Some(commands);
@@ -483,6 +489,145 @@ impl Ui {
                 ui.state.revise(|s| apply(s, report));
                 ui.sync_copilot_connections();
                 ui.resume_copilot();
+            }
+        });
+    }
+}
+
+/// The pinned package's size for the Download row: `Some(0)` for a local package (development
+/// builds), `None` when no package is published for this system.
+pub(crate) fn runtime_download_size() -> Option<u64> {
+    octos::local_package()
+        .map(|_| 0)
+        .or_else(|| octos::package().map(|asset| asset.size))
+}
+
+#[derive(Debug, PartialEq)]
+enum DownloadEvent {
+    Progress(u64),
+    Finished(Result<(), String>),
+}
+
+/// Where the runtime comes from: a local package in development builds, otherwise the pinned
+/// release, if this system has one.
+enum Origin {
+    Local(PathBuf),
+    Published(arcnix_core::software::updates::Asset),
+}
+
+fn origin() -> Option<Origin> {
+    octos::local_package()
+        .map(Origin::Local)
+        .or_else(|| octos::package().map(Origin::Published))
+}
+
+/// Downloads, verifies and installs the pinned runtime into `base`, as pgAdmin's component is.
+fn download_runtime(
+    base: &Path,
+    origin: Option<Origin>,
+    cancel: &AtomicBool,
+    reply: impl Fn(DownloadEvent),
+) {
+    use arcnix_core::software::updates;
+
+    let check = || {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "Download cancelled");
+        Ok(())
+    };
+    let mut shown = 0;
+    let result = match origin {
+        Some(Origin::Local(package)) => octos::install_local(base, &package, check),
+        Some(Origin::Published(asset)) => octos::install(
+            base,
+            &updates::Source::github(),
+            &asset,
+            check,
+            |done, total| {
+                let percent = done * 100 / total.max(1);
+                if percent != shown {
+                    shown = percent;
+                    reply(DownloadEvent::Progress(percent));
+                }
+            },
+        ),
+        None => Err(anyhow::anyhow!(
+            "The copilot runtime is not available for this system yet"
+        )),
+    };
+    if result.is_ok() {
+        // Older versions are not needed by this Arcnix; newer ones stay for the one that
+        // installed them.
+        let _ = octos::remove_superseded(base);
+    }
+    reply(DownloadEvent::Finished(
+        result.map(drop).map_err(|error| format!("{error:#}")),
+    ));
+}
+
+impl Ui {
+    /// Downloads the runtime, then starts the copilot. Only the preview offers it.
+    pub(crate) fn download_copilot_runtime(&self) {
+        let Ok(root) = self.store.local_data_root() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let began = self.state.revise(|s| {
+            if s.copilot.download.downloading() {
+                return false;
+            }
+            s.copilot.download = RuntimeDownload::Downloading {
+                cancel: cancel.clone(),
+                percent: 0,
+            };
+            true
+        });
+        if !began {
+            return;
+        }
+        let base = root.join("apps").join("octos");
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            download_runtime(&base, origin(), &cancel, |event| {
+                let _ = tx.send_blocking(event);
+            })
+        });
+        let ui = self.clone();
+        let _ = self.scope.spawn(async move {
+            while let Ok(event) = rx.recv().await {
+                let finished = ui.state.revise(|s| match event {
+                    DownloadEvent::Progress(value) => {
+                        if let RuntimeDownload::Downloading { percent, .. } =
+                            &mut s.copilot.download
+                        {
+                            *percent = value;
+                        }
+                        false
+                    }
+                    DownloadEvent::Finished(result) => {
+                        s.copilot.download = match result {
+                            Ok(()) => RuntimeDownload::Idle,
+                            Err(error) => RuntimeDownload::Failed(error),
+                        };
+                        true
+                    }
+                });
+                if finished {
+                    if !ui
+                        .state
+                        .with(|s| matches!(s.copilot.download, RuntimeDownload::Failed(_)))
+                    {
+                        ui.start_copilot();
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
+    pub(crate) fn cancel_copilot_download(&self) {
+        self.state.with(|s| {
+            if let RuntimeDownload::Downloading { cancel, .. } = &s.copilot.download {
+                cancel.store(true, Ordering::Release);
             }
         });
     }
@@ -1755,6 +1900,116 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|body| body.contains(marker))
+        }
+    }
+
+    /// A missing runtime leaves the copilot stopped, not starting, so a download can start it.
+    #[test]
+    fn a_missing_runtime_stops_so_a_download_can_start_it() {
+        let mut state = state_with_b_parked();
+        state.copilot.phase = Phase::Starting;
+        apply(&mut state, Report::Installed(false));
+        assert!(!state.copilot.installed);
+        assert_eq!(state.copilot.phase, Phase::Stopped);
+        state.copilot.phase = Phase::Starting;
+        apply(&mut state, Report::Installed(true));
+        assert!(state.copilot.installed);
+        assert_eq!(state.copilot.phase, Phase::Starting);
+    }
+
+    /// A package with this build's manifest, for the download tests.
+    fn runtime_package(folder: &Path) -> PathBuf {
+        use std::io::Write;
+
+        let path = folder.join("octos.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let manifest = serde_json::json!({"version": octos::VERSION, "commit": octos::COMMIT,
+            "build": octos::BUILD, "platform": octos::platform().unwrap(), "octos": "bin/octos"});
+        for (name, content, mode) in [
+            ("component.json", manifest.to_string(), 0o644),
+            ("LICENSE", "Apache License".into(), 0o644),
+            ("bin/octos", "#!/bin/sh\n".into(), 0o755),
+        ] {
+            zip.start_file(
+                name,
+                zip::write::SimpleFileOptions::default().unix_permissions(mode),
+            )
+            .unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    fn download(base: &Path, origin: Option<Origin>, cancelled: bool) -> Vec<DownloadEvent> {
+        let events = std::cell::RefCell::new(Vec::new());
+        download_runtime(base, origin, &AtomicBool::new(cancelled), |event| {
+            events.borrow_mut().push(event)
+        });
+        events.into_inner()
+    }
+
+    /// The Download row installs the package through the pinned installer, which the thread then
+    /// finds; a cancelled or unavailable download installs nothing and says why.
+    #[test]
+    fn the_download_installs_the_runtime_the_thread_then_finds() {
+        let folder = tempfile::tempdir().unwrap();
+        let package = runtime_package(folder.path());
+        let base = folder.path().join("octos");
+
+        let cancelled = download(&base, Some(Origin::Local(package.clone())), true);
+        assert_eq!(
+            cancelled,
+            [DownloadEvent::Finished(Err("Download cancelled".into()))]
+        );
+        assert!(octos::installed(&base).is_none());
+
+        let unavailable = download(&base, None, false);
+        assert_eq!(
+            unavailable,
+            [DownloadEvent::Finished(Err(
+                "The copilot runtime is not available for this system yet".into()
+            ))]
+        );
+        assert!(octos::installed(&base).is_none());
+
+        let installed = download(&base, Some(Origin::Local(package)), false);
+        assert_eq!(installed, [DownloadEvent::Finished(Ok(()))]);
+        let component = octos::installed(&base).unwrap();
+        assert!(component.executable().ends_with("bin/octos"));
+        assert!(component.executable().starts_with(base.join("runtime")));
+    }
+
+    /// Before a download, the row names the size, a local package, or that there is none; each
+    /// is translated.
+    #[test]
+    fn the_download_row_names_the_size_and_translates() {
+        use arcnix_core::config::model::Language::SimplifiedChinese;
+
+        let sized = copilot_panel::download_text(Some(52_605_823));
+        assert_eq!(
+            sized,
+            "Download the copilot runtime (53 MB). It is verified before it is installed."
+        );
+        for (text, chinese) in [
+            (sized, "下载 Copilot 运行时（53 MB），安装前会先校验。"),
+            (
+                copilot_panel::download_text(Some(0)),
+                "从本地软件包安装 Copilot 运行时。",
+            ),
+            (
+                copilot_panel::download_text(None),
+                "此系统暂不提供 Copilot 运行时。",
+            ),
+            (
+                "Downloading the copilot runtime… 42%".into(),
+                "正在下载 Copilot 运行时… 42%",
+            ),
+        ] {
+            assert_eq!(
+                crate::shared::i18n::translate_for(&text, SimplifiedChinese),
+                chinese
+            );
         }
     }
 }
