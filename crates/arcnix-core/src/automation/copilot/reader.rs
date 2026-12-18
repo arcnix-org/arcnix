@@ -417,7 +417,7 @@ fn serve<H: ToolHost>(shared: &Shared<H>, key: &LaneKey, id: u64) {
         let result = shared
             .host
             .fetch(&read)
-            .map_err(|_| Kind::Failed)
+            .map_err(|error| Kind::of_read(&error))
             .and_then(|value| {
                 if canonical(&value).len() > RAW_RESULT_LIMIT {
                     Err(Kind::TooLarge)

@@ -41,6 +41,17 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// At the limit Arcnix interrupts it.
 pub const TURN_MAX_DURATION: Duration = Duration::from_secs(20 * 60);
 /// The notices of a reached limit.
+/// Shown once a turn when a read found the server's SSH connection runs no commands.
+pub const NO_SHELL_NOTICE: &str = "This server's SSH connection runs no commands, as on a Git-only host such as GitHub. The copilot cannot read its processes, services, disks, logs or files.";
+/// The notice a refused call's kind leaves in its turn, once.
+fn turn_notice(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::LimitReached => Some(CALL_LIMIT_NOTICE),
+        Kind::NoShell => Some(NO_SHELL_NOTICE),
+        _ => None,
+    }
+}
+
 pub const CALL_LIMIT_NOTICE: &str = "This turn reached the limit of 24 tool calls or 512 KiB of results, so Arcnix refused later calls.";
 pub const TIME_LIMIT_NOTICE: &str = "This turn reached the 20-minute limit, so Arcnix stopped it.";
 /// How long a re-run card waits for the person: the runtime's own approval time.
@@ -674,8 +685,10 @@ impl<H: ToolHost> Worker<H> {
     pub fn decide(&mut self, call_id: &str, decision: Decision) -> Handled {
         let card = self.cards.remove(call_id);
         let handled = self.executor.decide(call_id, decision);
-        if let (Some(card), Handled::Answered(Some(Kind::LimitReached))) = (card, &handled) {
-            self.limit_reached(&card.session_id, &card.turn_id, CALL_LIMIT_NOTICE);
+        if let (Some(card), Handled::Answered(Some(kind))) = (card, &handled)
+            && let Some(notice) = turn_notice(*kind)
+        {
+            self.limit_reached(&card.session_id, &card.turn_id, notice);
         }
         handled
     }
@@ -948,8 +961,10 @@ impl<H: ToolHost> Worker<H> {
                     reason: draft.reason,
                 });
             }
-            Handled::Answered(Some(Kind::LimitReached)) => {
-                self.limit_reached(session_id, turn_id, CALL_LIMIT_NOTICE);
+            Handled::Answered(Some(kind)) => {
+                if let Some(notice) = turn_notice(kind) {
+                    self.limit_reached(session_id, turn_id, notice);
+                }
             }
             _ => {}
         }
@@ -1169,6 +1184,71 @@ mod tests {
         fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
             Some(Vec::new())
         }
+    }
+
+    /// A server whose SSH connection runs no commands.
+    struct NoShellHost;
+    impl ToolHost for NoShellHost {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Err(super::super::server_reads::NO_SHELL.into())
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+    }
+
+    /// A read of a server without a shell is answered `shell_unavailable`, whose message tells
+    /// the model not to try again, and the person is told why once a turn.
+    #[test]
+    fn a_server_without_a_shell_is_said_once_a_turn() {
+        let mut world = World::new();
+        let (mut worker, asked) =
+            opened_with(&mut world, Box::new(faithful), Arc::new(NoShellHost));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let Sent::Turn(turn) = worker
+            .send(&checks(&world, &permitted), &ticket, "Check the disks")
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let g = worker.generation();
+        for n in 0..3 {
+            let args = json!({});
+            let call = json!({
+                "call_id": format!("call-{n}"), "session_id": a, "turn_id": turn,
+                "tool_call_id": format!("tc-{n}"), "name": "arcnix.server.disks",
+                "args_digest": args_digest(&args), "args": args, "tools_version": 1,
+                "confirm_required": false, "timeout_ms": 180_000,
+            });
+            worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+            for _ in 0..200 {
+                worker.finish_reads(Instant::now());
+                if written(&asked, "peer/tool/result").len() > n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let results = arrived(&asked, "peer/tool/result", 3);
+        assert_eq!(results.len(), 3);
+        for result in &results {
+            assert_eq!(result["error"]["kind"], "shell_unavailable", "{result}");
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Do not call")),
+                "{result}"
+            );
+        }
+        let transcript = worker.transcript(&a).unwrap();
+        let notices = transcript
+            .items()
+            .iter()
+            .filter(|item| **item == Item::Notice(NO_SHELL_NOTICE.into()))
+            .count();
+        assert_eq!(notices, 1);
     }
 
     fn host_identity() -> executor::Identity {

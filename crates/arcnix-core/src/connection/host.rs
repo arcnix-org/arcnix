@@ -123,6 +123,23 @@ exit $LASTEXITCODE"#,
         Ok(*self.host_os.get_or_init(|| os))
     }
 
+    /// Whether this connection runs commands at all. Some SSH servers authenticate and then run
+    /// none: a Git-only host such as GitHub, or an account bound to one forced command. Asked with
+    /// [`Self::host_os`]'s probes; only a lost connection is an error, never a command that was
+    /// refused or failed.
+    pub fn command_shell(&self) -> Result<bool> {
+        if self.host_os.get().is_some_and(|os| *os != HostOs::Unknown) {
+            return Ok(true);
+        }
+        if probe(self, "uname -s")?.is_some_and(|name| system_name(&name)) {
+            return Ok(true);
+        }
+        let windows = powershell_command(
+            "if ([Environment]::OSVersion.Platform -eq 'Win32NT') { 'ARCNIX_WINDOWS_HOST_V1' }",
+        );
+        Ok(probe(self, &windows)?.as_deref() == Some("ARCNIX_WINDOWS_HOST_V1"))
+    }
+
     pub(crate) fn require_linux_capability(&self, capability: &'static str) -> Result<()> {
         let os = self.host_os()?;
         if os != HostOs::Linux {
@@ -130,6 +147,15 @@ exit $LASTEXITCODE"#,
         }
         Ok(())
     }
+}
+
+/// What `uname -s` prints: one word such as `Linux`, `Darwin`, `FreeBSD` or `MINGW64_NT-10.0`.
+/// A host that refuses commands answers with a sentence, if anything.
+fn system_name(output: &str) -> bool {
+    let mut chars = output.chars();
+    output.len() <= 64
+        && chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 fn probe(session: &RemoteSession, command: &str) -> Result<Option<String>> {

@@ -22,7 +22,7 @@
 //! Each tool's read through a session is [`Connect::read`], which [`super::server_tools`] does for
 //! [`SshOpener`]. Until the tools' readers and their safety checks are complete, the desktop
 //! neither makes openers nor uses this host: real server reads stay off.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,6 +34,24 @@ use zeroize::Zeroizing;
 use super::executor::{Fetch, Identity, Link, ToolHost};
 use crate::config::model::ServerProfile;
 use crate::connection::remote::{Interrupter, PendingConnection, RemoteSession};
+
+/// A read's error when the server's SSH connection runs no commands. The executor answers it as
+/// [`super::executor::Kind::NoShell`]: the model is told not to try again, and the person why.
+pub const NO_SHELL: &str = "This SSH connection runs no commands.";
+
+/// Opening found a connection that authenticates but runs no commands (a Git-only host). It
+/// holds for that connection's registration only: a reconnect asks again, and a lost or slow
+/// connection is never taken for it.
+#[derive(Debug)]
+pub struct NoShell;
+
+impl fmt::Display for NoShell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(NO_SHELL)
+    }
+}
+
+impl std::error::Error for NoShell {}
 
 /// Shuts one reader session's connection down from any thread, without waiting for it.
 pub type Interrupt = Box<dyn Fn() + Send + Sync>;
@@ -106,6 +124,9 @@ impl Connect for SshOpener {
     fn open(&self) -> Result<(RemoteSession, Interrupt)> {
         let session = PendingConnection::open_for_known_host(&self.profile, &self.fingerprint)?
             .authenticate(&self.secret, &self.fingerprint)?;
+        if !session.command_shell()? {
+            return Err(NoShell.into());
+        }
         let interrupter: Option<Interrupter> = session.interrupter();
         let interrupt = move || {
             if let Some(interrupter) = &interrupter {
@@ -147,6 +168,9 @@ enum Slot<S> {
 pub struct ServerReads<C: Connect = SshOpener> {
     openers: Mutex<HashMap<String, (u64, Arc<C>)>>,
     links: Mutex<HashMap<Link, Slot<C::Session>>>,
+    /// Registrations whose connection runs no commands: their reads are refused without opening
+    /// another session. Forgotten with the registration.
+    no_shell: Mutex<HashSet<u64>>,
     /// The next opening's token.
     next: std::sync::atomic::AtomicU64,
 }
@@ -156,6 +180,7 @@ impl<C: Connect> Default for ServerReads<C> {
         Self {
             openers: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
+            no_shell: Mutex::new(HashSet::new()),
             next: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -185,7 +210,17 @@ impl<C: Connect> ServerReads<C> {
         let server = opener.identity().server;
         let registration = self.next.fetch_add(1, Ordering::Relaxed);
         lock(&self.openers).insert(server, (registration, Arc::new(opener)));
+        self.prune();
         registration
+    }
+
+    /// Keeps the no-shell marks of current registrations only.
+    fn prune(&self) {
+        let current: HashSet<u64> = lock(&self.openers)
+            .values()
+            .map(|(registration, _)| *registration)
+            .collect();
+        lock(&self.no_shell).retain(|registration| current.contains(registration));
     }
 
     /// A server connection ended. Only the opener of that generation is forgotten, so a late
@@ -198,6 +233,8 @@ impl<C: Connect> ServerReads<C> {
         {
             openers.remove(server);
         }
+        drop(openers);
+        self.prune();
     }
 
     /// Forgets the registration numbered `registration`, if it is still the server's.
@@ -209,6 +246,8 @@ impl<C: Connect> ServerReads<C> {
         {
             openers.remove(server);
         }
+        drop(openers);
+        self.prune();
     }
 
     /// Notes in `read` the registration that serves it now, for reads answered elsewhere (the
@@ -307,6 +346,10 @@ impl<C: Connect> ServerReads<C> {
                 interrupt();
                 Ok(None)
             }
+            Err(error) if error.downcast_ref::<NoShell>().is_some() => {
+                lock(&self.no_shell).insert(registration);
+                Err(NO_SHELL.into())
+            }
             Err(error) => Err(format!("{error:#}")),
         }
     }
@@ -336,6 +379,9 @@ impl<C: Connect> ToolHost for ServerReads<C> {
     fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String> {
         let (registration, opener) = self.opener(read.identity).ok_or_else(not_connected)?;
         note(read, registration)?;
+        if lock(&self.no_shell).contains(&registration) {
+            return Err(NO_SHELL.into());
+        }
         let Some(session) = self.session(registration, &opener, read)? else {
             return Err("The read is no longer wanted.".into());
         };
@@ -386,6 +432,8 @@ mod tests {
         failing: AtomicBool,
         dead: AtomicBool,
         probes: AtomicUsize,
+        /// Its connection runs no commands: opening says so, counting each try.
+        no_shell: Option<Arc<AtomicUsize>>,
     }
 
     impl Fake {
@@ -399,6 +447,7 @@ mod tests {
                 failing: AtomicBool::new(false),
                 dead: AtomicBool::new(false),
                 probes: AtomicUsize::new(0),
+                no_shell: None,
             }
         }
     }
@@ -409,6 +458,10 @@ mod tests {
             self.identity.clone()
         }
         fn open(&self) -> Result<(u64, Interrupt)> {
+            if let Some(tries) = &self.no_shell {
+                tries.fetch_add(1, Ordering::SeqCst);
+                return Err(anyhow::Error::new(NoShell).context("opening the reader"));
+            }
             // Both taken before it says it entered, so the next open takes the next pair.
             let hold = self.hold.lock().unwrap().pop();
             let entered = self.entered.lock().unwrap().pop();
@@ -487,6 +540,41 @@ mod tests {
         assert_eq!(
             reads.known_secrets(&id, Some(registration)),
             Some(vec!["s3cret".into()])
+        );
+    }
+
+    /// A connection that runs no commands is said so, as its own error, and its later reads are
+    /// refused without opening again. That holds for its registration only: a reconnect asks
+    /// again, and another server is not affected.
+    #[test]
+    fn a_connection_without_a_shell_is_asked_once_per_registration() {
+        let reads = ServerReads::<Fake>::default();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let mut git = Fake::new("git", "git", 1);
+        git.no_shell = Some(Arc::clone(&tries));
+        reads.connected(git);
+        reads.connected(Fake::new("a", "deploy", 1));
+        let go = AtomicBool::new(false);
+        let id = identity("git", "git", 1);
+        for link in [1, 1, 2] {
+            assert_eq!(reads.fetch(&read(link, &id, &go)), Err(NO_SHELL.into()));
+        }
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "asked once");
+        assert_eq!(reads.open_links(), 0);
+        let other = identity("a", "deploy", 1);
+        assert_eq!(
+            reads.fetch(&read(3, &other, &go)),
+            Ok(json!({"session": 0}))
+        );
+
+        // A reconnect is a new registration: it is asked again, and this time it answers.
+        reads.disconnected("git", 1);
+        reads.connected(Fake::new("git", "git", 2));
+        let id = identity("git", "git", 2);
+        assert_eq!(reads.fetch(&read(4, &id, &go)), Ok(json!({"session": 0})));
+        assert!(
+            lock(&reads.no_shell).is_empty(),
+            "forgotten with its registration"
         );
     }
 

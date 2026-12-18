@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use arcnix_core::automation::copilot::args::{self, Args};
 use arcnix_core::automation::copilot::executor::{Fetch, Identity, Link, ToolHost};
-use arcnix_core::automation::copilot::server_reads::{Connect, ServerReads, SshOpener};
+use arcnix_core::automation::copilot::server_reads::{Connect, NO_SHELL, ServerReads, SshOpener};
 use arcnix_core::config::model::{AuthMethod, ServerProfile};
 use arcnix_core::connection::remote::PendingConnection;
 use serde_json::Value;
@@ -20,6 +20,10 @@ const SECRET: &str = "arcnix-test";
 const LIMIT: usize = 4 * 1024 * 1024;
 
 fn profile() -> Result<ServerProfile> {
+    profile_for("arcnix")
+}
+
+fn profile_for(username: &str) -> Result<ServerProfile> {
     let addr: SocketAddr = std::env::var("ARCNIX_TEST_SSH_ADDR")
         .context("Start loopback fixture and set ARCNIX_TEST_SSH_ADDR")?
         .parse()?;
@@ -31,7 +35,7 @@ fn profile() -> Result<ServerProfile> {
         id: "loopback-fixture".into(),
         host: addr.ip().to_string(),
         port: addr.port(),
-        username: "arcnix".into(),
+        username: username.into(),
         auth: AuthMethod::Password,
         ..Default::default()
     })
@@ -61,6 +65,28 @@ fn fetch(
         registration: &OnceLock::new(),
         limit: LIMIT,
     })
+}
+
+/// The fixture's Git-only account authenticates, then refuses every command, as GitHub does. Its
+/// reads are refused as `NO_SHELL`, and the fixture's ordinary account still reads.
+#[test]
+#[ignore = "requires loopback SSH fixture"]
+fn a_git_only_account_is_said_to_run_no_commands() -> Result<()> {
+    let reads = ServerReads::default();
+    let profile = profile_for("arcnix-git")?;
+    let fingerprint = PendingConnection::open(&profile)?.fingerprint().to_owned();
+    let git = SshOpener::new(&profile, &fingerprint, SECRET, 1);
+    let identity = git.identity();
+    reads.connected(git);
+    for (link, tool) in [(1, Args::Disks), (2, Args::Processes)] {
+        assert_eq!(fetch(&reads, link, &identity, &tool), Err(NO_SHELL.into()));
+    }
+    assert_eq!(reads.open_links(), 0);
+
+    let (ordinary, identity) = opener(1)?;
+    reads.connected(ordinary);
+    fetch(&reads, 3, &identity, &Args::Disks).map_err(anyhow::Error::msg)?;
+    Ok(())
 }
 
 /// Every server tool reads the fixture through one session per link, and its result is what the

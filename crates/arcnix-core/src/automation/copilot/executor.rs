@@ -160,6 +160,8 @@ pub enum Kind {
     InsufficientTime,
     /// The range asked for cuts through a secret, and nothing else would be left of it.
     AmbiguousRange,
+    /// The server's SSH connection runs no commands (a Git-only host): asking again cannot help.
+    NoShell,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
@@ -181,6 +183,17 @@ impl Kind {
             Self::Timeout => "timeout",
             Self::InsufficientTime => "insufficient_time",
             Self::AmbiguousRange => "ambiguous_range",
+            Self::NoShell => "shell_unavailable",
+        }
+    }
+
+    /// How a host's read error is answered: [`super::server_reads::NO_SHELL`] as itself, any
+    /// other as `failed`, whose text never leaves Arcnix.
+    pub fn of_read(error: &str) -> Self {
+        if error == super::server_reads::NO_SHELL {
+            Self::NoShell
+        } else {
+            Self::Failed
         }
     }
 
@@ -214,6 +227,11 @@ impl Kind {
             Self::AmbiguousRange => {
                 "The range cuts through redacted text and holds nothing else; ask for a different \
                  range."
+            }
+            Self::NoShell => {
+                "This server's SSH connection runs no commands (for example, a Git-only host), so \
+                 Arcnix cannot read it. Do not call Arcnix's server tools for it again; tell the \
+                 person."
             }
         }
     }
@@ -625,7 +643,10 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     registration: &ticket.registration,
                     limit: super::reader::RAW_RESULT_LIMIT,
                 };
-                let result = self.host.fetch(&read).map_err(|_| Kind::Failed);
+                let result = self
+                    .host
+                    .fetch(&read)
+                    .map_err(|error| Kind::of_read(&error));
                 self.complete(&ticket, result, Instant::now())
             }
         }
@@ -1640,6 +1661,23 @@ mod tests {
     }
 
     // ------------------------------------------------------------ the frozen snapshot (M0 C6.6)
+
+    /// Only the reader's no-shell error is told to the model as itself; any other read error is
+    /// `failed`, its text kept in Arcnix.
+    #[test]
+    fn read_errors_are_told_by_kind() {
+        let no_shell = Kind::of_read(super::super::server_reads::NO_SHELL);
+        assert_eq!(no_shell, Kind::NoShell);
+        assert_eq!(no_shell.as_str(), "shell_unavailable");
+        assert!(no_shell.message().contains("Do not call"));
+        for other in [
+            "",
+            "connection reset by peer",
+            "This SSH connection runs no commands",
+        ] {
+            assert_eq!(Kind::of_read(other), Kind::Failed, "{other:?}");
+        }
+    }
 
     #[test]
     fn allow_sends_the_snapshot_whatever_happens_to_the_source() {
