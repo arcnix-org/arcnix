@@ -1089,6 +1089,69 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     assert_eq!(as_the_runtime_sends(&card.unwrap().content), listing);
     assert!(!provider.received().contains(LOGIN));
 
+    // Text that begins with `/` (decision 9): escaped with U+2060, it reaches the model as text
+    // through the pinned runtime. `/clear` and `/new` run no command, so the history before them
+    // still reaches the provider, and the panel shows each as typed. The resume below then checks
+    // that `session/hydrate` gives the same text back.
+    let shown = session.clone().unwrap();
+    for typed in [
+        "/clear",
+        "/new",
+        "/var/log/nginx/error.log shows 502 errors",
+    ] {
+        let before = app.ended(Some(&shown));
+        let sent_before = provider.bodies.lock().unwrap().len();
+        let expected = app.destination.as_ref().unwrap().expected(SERVER);
+        app.inputs
+            .send(Input::Command(Command::Send {
+                server: SERVER.into(),
+                session: Some(shown.clone()),
+                text: typed.into(),
+                expected,
+                context: None,
+                attachments: Vec::new(),
+            }))
+            .unwrap();
+        app.until("the slash turn's end", |app, _| {
+            (app.ended(Some(&shown)) > before).then_some(())
+        });
+        let bodies = provider.bodies.lock().unwrap();
+        assert!(bodies.len() > sent_before, "{typed}: the model was asked");
+        let messages = bodies.last().unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .clone();
+        drop(bodies);
+        let user = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .unwrap();
+        let content = match &user["content"] {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        assert!(
+            content.contains(&format!("\u{2060}{typed}")),
+            "{typed}: reached the model as text: {content}"
+        );
+        assert!(
+            messages.iter().any(|message| message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains(ASK))),
+            "{typed}: the history before it is kept"
+        );
+        let last_user = app.views[&shown]
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                Item::User { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+        assert_eq!(last_user.as_deref(), Some(typed), "shown as typed");
+    }
+
     // History (design: Conversations; M0 criterion 12): Arcnix starts again over the same
     // folder. Opening the panel resumes the latest conversation, rebuilt from the pinned runtime's
     // `session/hydrate` without duplicates, and it continues. A title stays in the index: renamed
@@ -1151,7 +1214,18 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     }
     let rebuilt = app.views[&latest].clone();
     assert_eq!(users(&rebuilt), users(&live), "{:?}", rebuilt.items);
-    assert!(users(&rebuilt).iter().all(|(_, text)| text == ASK));
+    // Read back as typed: the escape the slash messages were sent with is not shown.
+    let texts: Vec<String> = users(&rebuilt).into_iter().map(|(_, text)| text).collect();
+    let (asked, slash) = texts.split_at(texts.len() - 3);
+    assert!(asked.iter().all(|text| text == ASK), "{texts:?}");
+    assert_eq!(
+        slash,
+        [
+            "/clear",
+            "/new",
+            "/var/log/nginx/error.log shows 502 errors"
+        ]
+    );
     assert!(
         rebuilt
             .items

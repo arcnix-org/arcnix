@@ -183,7 +183,7 @@ impl Transcript {
         let (text, attachments) = super::attachments::split(rest);
         self.items.push(Item::User {
             turn_id: turn_id.to_owned(),
-            text: text.to_owned(),
+            text: super::text_policy::unescape(text).to_owned(),
             confirmed: true,
         });
         if !attachments.is_empty() {
@@ -842,7 +842,12 @@ impl<H: ToolHost> Worker<H> {
             &extra,
             CALL_TIMEOUT,
         )?;
-        let mut prompt = vec![text.to_owned()];
+        // The runtime holds the text as sent: escaped when it begins with `/` (decision 9).
+        let mut prompt = vec![
+            guard_text(text, SlashPolicy::Escape)
+                .map_err(SendError::Command)?
+                .into_owned(),
+        ];
         prompt.extend(extra);
         self.ledger.record_prompt(session_id, &turn_id, prompt);
         self.running.insert(session_id.to_owned(), turn_id.clone());
@@ -861,7 +866,7 @@ impl<H: ToolHost> Worker<H> {
         turn_id: &str,
         text: &str,
     ) -> Result<Sent, SendError> {
-        let text = guard_text(text, SlashPolicy::Refuse).map_err(SendError::Command)?;
+        let text = guard_text(text, SlashPolicy::Escape).map_err(SendError::Command)?;
         checkpoint(&self.gate(checks), self.generation(), ticket).map_err(SendError::Blocked)?;
         let session_id = ticket.session_id.as_str();
         let destination = self.destination(session_id, checks.snapshot.recipient());
@@ -2239,10 +2244,12 @@ mod tests {
         let Sent::Turn(turn) = worker.send(&checks, &ticket, "Check nginx").unwrap() else {
             panic!("a new turn")
         };
-        assert!(matches!(
+        // A steer that begins with `/` is escaped like a new turn (decision 9), and the draft it
+        // leaves behind is the text as typed.
+        assert_eq!(
             worker.send(&checks, &ticket, "/model other"),
-            Err(SendError::Command(_))
-        ));
+            Ok(Sent::SteerRefused)
+        );
         let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
         let elsewhere = Checks {
             identity: &other,
@@ -2257,14 +2264,18 @@ mod tests {
             Ok(Sent::SteerRefused)
         );
         let steers = written(&asked, "turn/steer");
-        assert_eq!(steers.len(), 1);
+        assert_eq!(steers.len(), 2);
         assert_eq!(
-            steers[0],
+            steers[0]["input"],
+            json!([{"kind": "text", "text": "\u{2060}/model other"}])
+        );
+        assert_eq!(
+            steers[1],
             json!({"session_id": a, "expected_turn_id": turn, "require_active": true,
                    "input": [{"kind": "text", "text": "and the disk"}]})
         );
         let drafts: Vec<_> = worker.drafts(&a).map(|d| d.text.clone()).collect();
-        assert_eq!(drafts, ["and the disk"]);
+        assert_eq!(drafts, ["/model other", "and the disk"]);
         assert_eq!(written(&asked, "turn/start").len(), 1);
     }
 

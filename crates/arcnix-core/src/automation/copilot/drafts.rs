@@ -212,7 +212,8 @@ impl Ledger {
             destination,
             generation,
             turn_id: turn_id.to_owned(),
-            text: text.to_owned(),
+            // The person's text comes back as typed; the runtime holds it as sent.
+            text: super::text_policy::unescape(text).to_owned(),
             matched: processed(&[text]).unwrap_or_default(),
             state: SteerState::Sending,
             unresolved: None,
@@ -1218,7 +1219,7 @@ mod tests {
                     "the conversation is read-only".into(),
                 ));
             }
-            let text = guard_text(text, SlashPolicy::Refuse)
+            let text = guard_text(text, SlashPolicy::Escape)
                 .map_err(|error| EnqueueError::Refused(error.to_string()))?;
             runtime
                 .starts
@@ -1351,19 +1352,26 @@ mod tests {
             Err(ResendRefusal::Blocked(_))
         ));
         port.with(|runtime| runtime.read_only.clear());
-        let slash = dropped_draft(&ledger, &at, "T-sl", "/clear");
-        assert!(matches!(
-            resend(&ledger, &port, slash, None),
-            Err(ResendRefusal::Blocked(_))
-        ));
         assert_eq!(port.starts(), 0);
-        assert_eq!(
-            (state(&ledger, blocked), state(&ledger, slash)),
-            (DraftState::Open, DraftState::Open)
+        assert_eq!(state(&ledger, blocked), DraftState::Open);
+        assert_eq!(offered(&ledger, "a", "DRAFT-B"), 1);
+    }
+
+    /// Decision 9: a draft that begins with `/` is resent escaped, so `/clear` reaches the model
+    /// as text and never runs; the draft showed the text as typed.
+    #[test]
+    fn a_slash_draft_is_resent_escaped() {
+        let (ledger, port, at) = (
+            Mutex::new(Ledger::default()),
+            Port::new(&["a"]),
+            destination("a"),
         );
+        let slash = dropped_draft(&ledger, &at, "T-sl", "/clear");
+        assert_eq!(offered(&ledger, "a", "/clear"), 1);
+        assert!(resend(&ledger, &port, slash, None).is_ok());
         assert_eq!(
-            offered(&ledger, "a", "DRAFT-B") + offered(&ledger, "a", "/clear"),
-            2
+            port.with(|runtime| runtime.starts.clone()),
+            [("a".to_owned(), "\u{2060}/clear".to_owned())]
         );
     }
 

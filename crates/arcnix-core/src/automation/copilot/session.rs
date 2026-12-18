@@ -586,7 +586,7 @@ pub fn start_turn_with(
     extra: &[String],
     timeout: Duration,
 ) -> Result<String, SendError> {
-    let text = guard_text(text, SlashPolicy::Refuse).map_err(SendError::Command)?;
+    let text = guard_text(text, SlashPolicy::Escape).map_err(SendError::Command)?;
     let mut input = vec![json!({"kind": "text", "text": text})];
     for item in extra {
         input.push(json!({"kind": "text", "text": item}));
@@ -1096,10 +1096,18 @@ pub(crate) mod tests {
         let ticket = registrations.ticket(&world.a).unwrap();
         let send = |gate: &Gate, text: &str| start_turn(&connection, gate, &ticket, text, TIMEOUT);
         let gate = world.gate(&permitted, &registrations);
-        assert!(matches!(
-            send(&gate, "/model gpt"),
-            Err(SendError::Command(_))
-        ));
+        // Text that begins with `/` is escaped, so the runtime gets it as text (decision 9).
+        let escaped = send(&gate, "/model gpt").unwrap();
+        {
+            let written = asked.lock().unwrap();
+            let (method, params) = written.last().unwrap();
+            assert_eq!(method, "turn/start");
+            assert_eq!(params["turn_id"], json!(escaped));
+            assert_eq!(
+                params["input"],
+                json!([{"kind": "text", "text": "\u{2060}/model gpt"}])
+            );
+        }
 
         let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
         let elsewhere = Gate {
@@ -1143,9 +1151,13 @@ pub(crate) mod tests {
             send(&gate, "hello"),
             Err(SendError::Blocked(Blocked::Stale))
         );
-        assert!(
-            !methods(&asked).iter().any(|m| m == "turn/start"),
-            "no refused send wrote a turn"
+        assert_eq!(
+            methods(&asked)
+                .iter()
+                .filter(|m| *m == "turn/start")
+                .count(),
+            1,
+            "only the escaped text started a turn; no refused send wrote one"
         );
     }
 }
