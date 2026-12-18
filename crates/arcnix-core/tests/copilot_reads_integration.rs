@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use arcnix_core::automation::copilot::args::{self, Args};
 use arcnix_core::automation::copilot::executor::{Fetch, Identity, Link, ToolHost};
-use arcnix_core::automation::copilot::server_reads::{Connect, NO_SHELL, ServerReads, SshOpener};
+use arcnix_core::automation::copilot::server_reads::{
+    Connect, NO_FILES, NO_SHELL, ServerReads, SshOpener,
+};
 use arcnix_core::config::model::{AuthMethod, ServerProfile};
 use arcnix_core::connection::remote::PendingConnection;
 use serde_json::Value;
@@ -67,25 +69,84 @@ fn fetch(
     })
 }
 
-/// The fixture's Git-only account authenticates, then refuses every command, as GitHub does. Its
-/// reads are refused as `NO_SHELL`, and the fixture's ordinary account still reads.
+/// An opener for one of the fixture's other accounts, and its identity.
+fn account_opener(username: &str) -> Result<(SshOpener, Identity)> {
+    let profile = profile_for(username)?;
+    let fingerprint = PendingConnection::open(&profile)?.fingerprint().to_owned();
+    let opener = SshOpener::new(&profile, &fingerprint, SECRET, 1);
+    let identity = opener.identity();
+    Ok((opener, identity))
+}
+
+/// The fixture's Git-only account authenticates, then refuses every command and SFTP, as GitHub
+/// does. Command tools are refused as `NO_SHELL` and file tools as `NO_FILES`, again without
+/// asking, and the fixture's ordinary account still reads.
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn a_git_only_account_is_said_to_run_no_commands() -> Result<()> {
     let reads = ServerReads::default();
-    let profile = profile_for("arcnix-git")?;
-    let fingerprint = PendingConnection::open(&profile)?.fingerprint().to_owned();
-    let git = SshOpener::new(&profile, &fingerprint, SECRET, 1);
-    let identity = git.identity();
+    let (git, identity) = account_opener("arcnix-git")?;
     reads.connected(git);
-    for (link, tool) in [(1, Args::Disks), (2, Args::Processes)] {
-        assert_eq!(fetch(&reads, link, &identity, &tool), Err(NO_SHELL.into()));
+    let list = Args::List { path: "/".into() };
+    for link in [1, 2, 1] {
+        assert_eq!(
+            fetch(&reads, link, &identity, &Args::Disks),
+            Err(NO_SHELL.into())
+        );
+        assert_eq!(fetch(&reads, link, &identity, &list), Err(NO_FILES.into()));
     }
-    assert_eq!(reads.open_links(), 0);
 
     let (ordinary, identity) = opener(1)?;
     reads.connected(ordinary);
     fetch(&reads, 3, &identity, &Args::Disks).map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+/// SFTP-only accounts, one refusing commands and one running the SFTP server for every command
+/// (`ForceCommand internal-sftp`): a command tool tried first is refused as `NO_SHELL`, at once,
+/// and the same registration then lists and reads a file (review: R-2 UI review 2).
+#[test]
+#[ignore = "requires loopback SSH fixture"]
+fn an_sftp_only_account_still_lists_and_reads_files() -> Result<()> {
+    for account in ["arcnix-sftp-only", "arcnix-forced-sftp"] {
+        let reads = ServerReads::default();
+        let (opener, identity) = account_opener(account)?;
+        let registration = reads.connected(opener);
+        let started = Instant::now();
+        assert_eq!(
+            fetch(&reads, 1, &identity, &Args::Disks),
+            Err(NO_SHELL.into()),
+            "{account}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{account}: asked without waiting for the command timeout"
+        );
+        let list = fetch(&reads, 1, &identity, &Args::List { path: "/".into() })
+            .map_err(|error| anyhow::anyhow!("{account}: list: {error}"))?;
+        assert!(
+            list.to_string().contains("welcome.txt"),
+            "{account}: {list}"
+        );
+        let file = Args::Read {
+            path: "/welcome.txt".into(),
+            start: 1,
+            end: 10,
+        };
+        let read = fetch(&reads, 2, &identity, &file)
+            .map_err(|error| anyhow::anyhow!("{account}: read: {error}"))?;
+        args::fit(&file, read.clone())
+            .map_err(|error| anyhow::anyhow!("{account}: {error:?}: {read}"))?;
+        assert_eq!(
+            fetch(&reads, 1, &identity, &Args::Services),
+            Err(NO_SHELL.into()),
+            "{account}"
+        );
+        assert_eq!(
+            reads.known_secrets(&identity, Some(registration)),
+            Some(vec![SECRET.to_owned()])
+        );
+    }
     Ok(())
 }
 

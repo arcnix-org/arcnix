@@ -162,6 +162,8 @@ pub enum Kind {
     AmbiguousRange,
     /// The server's SSH connection runs no commands (a Git-only host): asking again cannot help.
     NoShell,
+    /// The server's SSH connection offers no file access (SFTP): asking again cannot help.
+    NoFiles,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
@@ -184,16 +186,18 @@ impl Kind {
             Self::InsufficientTime => "insufficient_time",
             Self::AmbiguousRange => "ambiguous_range",
             Self::NoShell => "shell_unavailable",
+            Self::NoFiles => "sftp_unavailable",
         }
     }
 
-    /// How a host's read error is answered: [`super::server_reads::NO_SHELL`] as itself, any
+    /// How a host's read error is answered: what the connection does not offer
+    /// ([`super::server_reads::NO_SHELL`], [`super::server_reads::NO_FILES`]) as itself, any
     /// other as `failed`, whose text never leaves Arcnix.
     pub fn of_read(error: &str) -> Self {
-        if error == super::server_reads::NO_SHELL {
-            Self::NoShell
-        } else {
-            Self::Failed
+        match error {
+            super::server_reads::NO_SHELL => Self::NoShell,
+            super::server_reads::NO_FILES => Self::NoFiles,
+            _ => Self::Failed,
         }
     }
 
@@ -229,9 +233,13 @@ impl Kind {
                  range."
             }
             Self::NoShell => {
-                "This server's SSH connection runs no commands (for example, a Git-only host), so \
-                 Arcnix cannot read it. Do not call Arcnix's server tools for it again; tell the \
-                 person."
+                "This server's SSH connection runs no commands (for example, a Git-only or \
+                 SFTP-only account), so Arcnix cannot read its processes, services, disks or logs. \
+                 Do not call those tools for it again; the file tools may still work."
+            }
+            Self::NoFiles => {
+                "This server's SSH connection offers no file access (SFTP), so Arcnix cannot list \
+                 or read its files. Do not call the file tools for it again."
             }
         }
     }
@@ -1666,6 +1674,10 @@ mod tests {
     /// `failed`, its text kept in Arcnix.
     #[test]
     fn read_errors_are_told_by_kind() {
+        let no_files = Kind::of_read(super::super::server_reads::NO_FILES);
+        assert_eq!(no_files, Kind::NoFiles);
+        assert_eq!(no_files.as_str(), "sftp_unavailable");
+        assert!(no_files.message().contains("Do not call"));
         let no_shell = Kind::of_read(super::super::server_reads::NO_SHELL);
         assert_eq!(no_shell, Kind::NoShell);
         assert_eq!(no_shell.as_str(), "shell_unavailable");

@@ -40,18 +40,24 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a turn may run, waiting for the person included (design: Limits enforced by Arcnix).
 /// At the limit Arcnix interrupts it.
 pub const TURN_MAX_DURATION: Duration = Duration::from_secs(20 * 60);
-/// The notices of a reached limit.
-/// Shown once a turn when a read found the server's SSH connection runs no commands.
-pub const NO_SHELL_NOTICE: &str = "This server's SSH connection runs no commands, as on a Git-only host such as GitHub. The copilot cannot read its processes, services, disks, logs or files.";
+/// Shown when a read found the server's SSH connection runs no commands.
+pub const NO_SHELL_NOTICE: &str = "This server's SSH connection runs no commands, as on a Git-only host such as GitHub. The copilot cannot read its processes, services, disks or logs.";
+/// Shown when a read found the server's SSH connection offers no file access.
+pub const NO_FILES_NOTICE: &str = "This server's SSH connection offers no file access (SFTP), so the copilot cannot list or read its files.";
+/// The notices of what a server's connection does not offer: at most one of them a turn.
+const CAPABILITY_NOTICES: [&str; 2] = [NO_SHELL_NOTICE, NO_FILES_NOTICE];
+
 /// The notice a refused call's kind leaves in its turn, once.
 fn turn_notice(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::LimitReached => Some(CALL_LIMIT_NOTICE),
         Kind::NoShell => Some(NO_SHELL_NOTICE),
+        Kind::NoFiles => Some(NO_FILES_NOTICE),
         _ => None,
     }
 }
 
+/// The notices of a reached limit.
 pub const CALL_LIMIT_NOTICE: &str = "This turn reached the limit of 24 tool calls or 512 KiB of results, so Arcnix refused later calls.";
 pub const TIME_LIMIT_NOTICE: &str = "This turn reached the 20-minute limit, so Arcnix stopped it.";
 /// How long a re-run card waits for the person: the runtime's own approval time.
@@ -693,9 +699,15 @@ impl<H: ToolHost> Worker<H> {
         handled
     }
 
-    /// Notes once per turn that it reached a limit.
+    /// Notes once per turn that it reached a limit. Of what the server's connection does not
+    /// offer, only the first is noted: one actionable notice a turn.
     fn limit_reached(&mut self, session_id: &str, turn_id: &str, notice: &'static str) {
-        if self.limited.insert((turn_id.to_owned(), notice)) {
+        let key = if CAPABILITY_NOTICES.contains(&notice) {
+            CAPABILITY_NOTICES[0]
+        } else {
+            notice
+        };
+        if self.limited.insert((turn_id.to_owned(), key)) {
             self.transcripts
                 .entry(session_id.to_owned())
                 .or_default()
@@ -1186,24 +1198,29 @@ mod tests {
         }
     }
 
-    /// A server whose SSH connection runs no commands.
-    struct NoShellHost;
-    impl ToolHost for NoShellHost {
-        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
-            Err(super::super::server_reads::NO_SHELL.into())
+    /// A server whose SSH connection runs no commands and offers no files (a Git-only host).
+    struct GitOnlyHost;
+    impl ToolHost for GitOnlyHost {
+        fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {
+            use super::super::args::Needs;
+            match read.args.needs() {
+                Needs::Files => Err(super::super::server_reads::NO_FILES.into()),
+                _ => Err(super::super::server_reads::NO_SHELL.into()),
+            }
         }
         fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
             Some(Vec::new())
         }
     }
 
-    /// A read of a server without a shell is answered `shell_unavailable`, whose message tells
-    /// the model not to try again, and the person is told why once a turn.
+    /// Reads of a server whose connection offers neither commands nor files are answered
+    /// `shell_unavailable` and `sftp_unavailable`, whose messages tell the model not to try
+    /// again, and the person gets one notice a turn, for the first.
     #[test]
     fn a_server_without_a_shell_is_said_once_a_turn() {
         let mut world = World::new();
         let (mut worker, asked) =
-            opened_with(&mut world, Box::new(faithful), Arc::new(NoShellHost));
+            opened_with(&mut world, Box::new(faithful), Arc::new(GitOnlyHost));
         let a = world.a.clone();
         let permitted = all_tools();
         let ticket = worker.ticket(&a).unwrap();
@@ -1214,11 +1231,15 @@ mod tests {
             panic!("a new turn")
         };
         let g = worker.generation();
-        for n in 0..3 {
-            let args = json!({});
+        let tools = [
+            ("arcnix.server.disks", json!({})),
+            ("arcnix.files.list", json!({"path": "/"})),
+            ("arcnix.server.disks", json!({})),
+        ];
+        for (n, (name, args)) in tools.into_iter().enumerate() {
             let call = json!({
                 "call_id": format!("call-{n}"), "session_id": a, "turn_id": turn,
-                "tool_call_id": format!("tc-{n}"), "name": "arcnix.server.disks",
+                "tool_call_id": format!("tc-{n}"), "name": name,
                 "args_digest": args_digest(&args), "args": args, "tools_version": 1,
                 "confirm_required": false, "timeout_ms": 180_000,
             });
@@ -1233,8 +1254,12 @@ mod tests {
         }
         let results = arrived(&asked, "peer/tool/result", 3);
         assert_eq!(results.len(), 3);
+        let kinds: Vec<_> = results.iter().map(|r| r["error"]["kind"].clone()).collect();
+        assert_eq!(
+            kinds,
+            ["shell_unavailable", "sftp_unavailable", "shell_unavailable"]
+        );
         for result in &results {
-            assert_eq!(result["error"]["kind"], "shell_unavailable", "{result}");
             assert!(
                 result["error"]["message"]
                     .as_str()
@@ -1246,9 +1271,9 @@ mod tests {
         let notices = transcript
             .items()
             .iter()
-            .filter(|item| **item == Item::Notice(NO_SHELL_NOTICE.into()))
-            .count();
-        assert_eq!(notices, 1);
+            .filter(|item| matches!(item, Item::Notice(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(notices, [&Item::Notice(NO_SHELL_NOTICE.into())]);
     }
 
     fn host_identity() -> executor::Identity {

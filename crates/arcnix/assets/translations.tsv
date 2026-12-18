@@ -4571,7 +4571,8 @@ Copilot 会重新读取。发送任何内容之前，你会先看到它读取的
 重新运行	Run again
 Copilot 请求重复一次服务器读取，但 Arcnix 无法将其与此对话对应。该请求已被拒绝。	The copilot asked to repeat a server read that Arcnix could not match to this conversation. It was declined.
 重复服务器读取的请求已过期。	The request to repeat a server read expired.
-这台服务器的 SSH 连接不能运行命令（例如 GitHub 这类仅支持 Git 的主机）。Copilot 无法读取它的进程、服务、磁盘、日志或文件。	This server's SSH connection runs no commands, as on a Git-only host such as GitHub. The copilot cannot read its processes, services, disks, logs or files.
+这台服务器的 SSH 连接不能运行命令（例如 GitHub 这类仅支持 Git 的主机）。Copilot 无法读取它的进程、服务、磁盘或日志。	This server's SSH connection runs no commands, as on a Git-only host such as GitHub. The copilot cannot read its processes, services, disks or logs.
+这台服务器的 SSH 连接不提供文件访问（SFTP），Copilot 无法列出或读取它的文件。	This server's SSH connection offers no file access (SFTP), so the copilot cannot list or read its files.
 服务器概况	Server context
 进程列表	Process list
 服务列表	Service list

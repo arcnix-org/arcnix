@@ -68,6 +68,15 @@ pub const SERVICE_FIELDS: [&str; 8] = [
     "exit_status",
 ];
 
+/// What a tool needs of a server's SSH connection: the two are separate, as an account may
+/// offer either alone (a Git-only host neither, an SFTP-only account files only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Needs {
+    Commands,
+    Files,
+    Neither,
+}
+
 /// A call's arguments, as the reader gets them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Args {
@@ -97,6 +106,20 @@ impl Args {
             Self::Read { .. } => "arcnix.files.read",
             Self::Terminal { .. } => "arcnix.terminal.read",
             Self::Draft { .. } => "arcnix.command.draft",
+        }
+    }
+
+    /// What the tool needs of the server's SSH connection: commands, file access (SFTP), or
+    /// neither (it reads the desktop or reads nothing).
+    pub fn needs(&self) -> Needs {
+        match self {
+            Self::Processes
+            | Self::Services
+            | Self::ServiceStatus { .. }
+            | Self::Disks
+            | Self::Logs { .. } => Needs::Commands,
+            Self::List { .. } | Self::Read { .. } => Needs::Files,
+            Self::Context | Self::Terminal { .. } | Self::Draft { .. } => Needs::Neither,
         }
     }
 

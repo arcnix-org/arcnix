@@ -31,6 +31,7 @@ use anyhow::Result;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use super::args::Needs;
 use super::executor::{Fetch, Identity, Link, ToolHost};
 use crate::config::model::ServerProfile;
 use crate::connection::remote::{Interrupter, PendingConnection, RemoteSession};
@@ -39,19 +40,38 @@ use crate::connection::remote::{Interrupter, PendingConnection, RemoteSession};
 /// [`super::executor::Kind::NoShell`]: the model is told not to try again, and the person why.
 pub const NO_SHELL: &str = "This SSH connection runs no commands.";
 
-/// Opening found a connection that authenticates but runs no commands (a Git-only host). It
-/// holds for that connection's registration only: a reconnect asks again, and a lost or slow
-/// connection is never taken for it.
-#[derive(Debug)]
-pub struct NoShell;
+/// A read's error when the server's SSH connection offers no file access (SFTP), answered as
+/// [`super::executor::Kind::NoFiles`].
+pub const NO_FILES: &str = "This SSH connection offers no file access.";
 
-impl fmt::Display for NoShell {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(NO_SHELL)
-    }
+/// What a registration's connection was found not to offer, asked only when a tool first needs
+/// it. Each holds for that registration only: a reconnect asks again, and a lost or slow
+/// connection is never taken for it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Missing {
+    commands: bool,
+    files: bool,
 }
 
-impl std::error::Error for NoShell {}
+impl Missing {
+    /// The error a read needing `needs` gets at once, if its registration lacks it.
+    fn refusal(self, needs: Needs) -> Option<&'static str> {
+        match needs {
+            Needs::Commands if self.commands => Some(NO_SHELL),
+            Needs::Files if self.files => Some(NO_FILES),
+            _ => None,
+        }
+    }
+
+    /// Notes what a read's error says the connection lacks.
+    fn note(&mut self, error: &str) {
+        if error == NO_SHELL {
+            self.commands = true;
+        } else if error == NO_FILES {
+            self.files = true;
+        }
+    }
+}
 
 /// Shuts one reader session's connection down from any thread, without waiting for it.
 pub type Interrupt = Box<dyn Fn() + Send + Sync>;
@@ -124,9 +144,6 @@ impl Connect for SshOpener {
     fn open(&self) -> Result<(RemoteSession, Interrupt)> {
         let session = PendingConnection::open_for_known_host(&self.profile, &self.fingerprint)?
             .authenticate(&self.secret, &self.fingerprint)?;
-        if !session.command_shell()? {
-            return Err(NoShell.into());
-        }
         let interrupter: Option<Interrupter> = session.interrupter();
         let interrupt = move || {
             if let Some(interrupter) = &interrupter {
@@ -136,13 +153,30 @@ impl Connect for SshOpener {
         Ok((session, Box::new(interrupt)))
     }
 
+    /// A tool that needs what the connection does not offer is refused as such: file access is
+    /// known from authenticating, and commands are asked about (with `host_os`'s probes) the first
+    /// time a tool needs them. Only a lost connection fails the asking.
     fn read(&self, session: &mut RemoteSession, read: &Fetch<'_>) -> Result<Value, String> {
+        match read.args.needs() {
+            Needs::Files if !session.sftp_available() => return Err(NO_FILES.into()),
+            Needs::Commands => match session.command_shell() {
+                Ok(true) => {}
+                Ok(false) => return Err(NO_SHELL.into()),
+                Err(error) => return Err(format!("{error:#}")),
+            },
+            _ => {}
+        }
         super::server_tools::read(session, read)
     }
 
-    /// One SFTP round trip, on the channel reads use.
+    /// One SFTP round trip on the channel file reads use, or an SSH keepalive where the
+    /// connection offers no SFTP.
     fn alive(&self, session: &mut RemoteSession) -> bool {
-        session.resolve_path("/").is_ok()
+        if session.sftp_available() {
+            session.resolve_path("/").is_ok()
+        } else {
+            session.keepalive().is_ok()
+        }
     }
 
     fn secrets(&self) -> Vec<String> {
@@ -168,9 +202,9 @@ enum Slot<S> {
 pub struct ServerReads<C: Connect = SshOpener> {
     openers: Mutex<HashMap<String, (u64, Arc<C>)>>,
     links: Mutex<HashMap<Link, Slot<C::Session>>>,
-    /// Registrations whose connection runs no commands: their reads are refused without opening
-    /// another session. Forgotten with the registration.
-    no_shell: Mutex<HashSet<u64>>,
+    /// What each registration's connection was found not to offer: reads that need it are
+    /// refused without opening or asking again. Forgotten with the registration.
+    missing: Mutex<HashMap<u64, Missing>>,
     /// The next opening's token.
     next: std::sync::atomic::AtomicU64,
 }
@@ -180,7 +214,7 @@ impl<C: Connect> Default for ServerReads<C> {
         Self {
             openers: Mutex::new(HashMap::new()),
             links: Mutex::new(HashMap::new()),
-            no_shell: Mutex::new(HashSet::new()),
+            missing: Mutex::new(HashMap::new()),
             next: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -214,13 +248,13 @@ impl<C: Connect> ServerReads<C> {
         registration
     }
 
-    /// Keeps the no-shell marks of current registrations only.
+    /// Keeps what current registrations were found to lack, only.
     fn prune(&self) {
         let current: HashSet<u64> = lock(&self.openers)
             .values()
             .map(|(registration, _)| *registration)
             .collect();
-        lock(&self.no_shell).retain(|registration| current.contains(registration));
+        lock(&self.missing).retain(|registration, _| current.contains(registration));
     }
 
     /// A server connection ended. Only the opener of that generation is forgotten, so a late
@@ -346,10 +380,6 @@ impl<C: Connect> ServerReads<C> {
                 interrupt();
                 Ok(None)
             }
-            Err(error) if error.downcast_ref::<NoShell>().is_some() => {
-                lock(&self.no_shell).insert(registration);
-                Err(NO_SHELL.into())
-            }
             Err(error) => Err(format!("{error:#}")),
         }
     }
@@ -379,14 +409,31 @@ impl<C: Connect> ToolHost for ServerReads<C> {
     fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String> {
         let (registration, opener) = self.opener(read.identity).ok_or_else(not_connected)?;
         note(read, registration)?;
-        if lock(&self.no_shell).contains(&registration) {
-            return Err(NO_SHELL.into());
+        let needs = read.args.needs();
+        let known = lock(&self.missing).get(&registration).copied();
+        if let Some(refusal) = known.unwrap_or_default().refusal(needs) {
+            return Err(refusal.into());
         }
         let Some(session) = self.session(registration, &opener, read)? else {
             return Err("The read is no longer wanted.".into());
         };
         let mut guard = lock(&session);
         let result = opener.read(&mut guard, read);
+        if let Err(error) = &result
+            && (error == NO_SHELL || error == NO_FILES)
+        {
+            // Kept only while the registration is the server's, so a replaced one leaves no mark.
+            if self
+                .opener(read.identity)
+                .is_some_and(|(number, _)| number == registration)
+            {
+                lock(&self.missing)
+                    .entry(registration)
+                    .or_default()
+                    .note(error);
+            }
+            return result;
+        }
         // A failed read may have lost the connection: a session that no longer answers is dropped,
         // so the link's next read opens another. The read itself is never tried again.
         if result.is_err() && (read.cancel.load(Ordering::Acquire) || !opener.alive(&mut guard)) {
@@ -432,8 +479,10 @@ mod tests {
         failing: AtomicBool,
         dead: AtomicBool,
         probes: AtomicUsize,
-        /// Its connection runs no commands: opening says so, counting each try.
+        /// Its connection runs no commands: reads that need them say so, counting each.
         no_shell: Option<Arc<AtomicUsize>>,
+        /// Its connection offers no file access: reads that need it say so, counting each.
+        no_files: Option<Arc<AtomicUsize>>,
     }
 
     impl Fake {
@@ -448,6 +497,7 @@ mod tests {
                 dead: AtomicBool::new(false),
                 probes: AtomicUsize::new(0),
                 no_shell: None,
+                no_files: None,
             }
         }
     }
@@ -458,10 +508,6 @@ mod tests {
             self.identity.clone()
         }
         fn open(&self) -> Result<(u64, Interrupt)> {
-            if let Some(tries) = &self.no_shell {
-                tries.fetch_add(1, Ordering::SeqCst);
-                return Err(anyhow::Error::new(NoShell).context("opening the reader"));
-            }
             // Both taken before it says it entered, so the next open takes the next pair.
             let hold = self.hold.lock().unwrap().pop();
             let entered = self.entered.lock().unwrap().pop();
@@ -480,7 +526,18 @@ mod tests {
                 }),
             ))
         }
-        fn read(&self, session: &mut u64, _: &Fetch<'_>) -> Result<Value, String> {
+        fn read(&self, session: &mut u64, read: &Fetch<'_>) -> Result<Value, String> {
+            match (read.args.needs(), &self.no_shell, &self.no_files) {
+                (Needs::Commands, Some(tries), _) => {
+                    tries.fetch_add(1, Ordering::SeqCst);
+                    return Err(NO_SHELL.into());
+                }
+                (Needs::Files, _, Some(tries)) => {
+                    tries.fetch_add(1, Ordering::SeqCst);
+                    return Err(NO_FILES.into());
+                }
+                _ => {}
+            }
             if self.failing.load(Ordering::SeqCst) {
                 return Err("read failed".into());
             }
@@ -543,39 +600,101 @@ mod tests {
         );
     }
 
-    /// A connection that runs no commands is said so, as its own error, and its later reads are
-    /// refused without opening again. That holds for its registration only: a reconnect asks
+    fn read_args<'a>(
+        link: u64,
+        identity: &'a Identity,
+        cancel: &'a AtomicBool,
+        args: &'a Args,
+    ) -> Fetch<'a> {
+        Fetch {
+            args,
+            ..read(link, identity, cancel)
+        }
+    }
+
+    /// A connection that runs no commands but offers files (an SFTP-only account): tools that
+    /// need commands are refused as such, once asked, and file tools still read through the same
+    /// registration and session. The mark holds for its registration only: a reconnect asks
     /// again, and another server is not affected.
     #[test]
-    fn a_connection_without_a_shell_is_asked_once_per_registration() {
+    fn commands_and_files_are_separate_capabilities() {
         let reads = ServerReads::<Fake>::default();
         let tries = Arc::new(AtomicUsize::new(0));
-        let mut git = Fake::new("git", "git", 1);
-        git.no_shell = Some(Arc::clone(&tries));
-        reads.connected(git);
+        let mut sftp_only = Fake::new("s", "deploy", 1);
+        sftp_only.no_shell = Some(Arc::clone(&tries));
+        let opened = Arc::clone(&sftp_only.opened);
+        reads.connected(sftp_only);
         reads.connected(Fake::new("a", "deploy", 1));
         let go = AtomicBool::new(false);
-        let id = identity("git", "git", 1);
-        for link in [1, 1, 2] {
-            assert_eq!(reads.fetch(&read(link, &id, &go)), Err(NO_SHELL.into()));
+        let id = identity("s", "deploy", 1);
+        let list = Args::List { path: "/".into() };
+        let file = Args::Read {
+            path: "/welcome.txt".into(),
+            start: 1,
+            end: 2,
+        };
+        for (link, args) in [(1, &Args::Disks), (1, &Args::Processes), (2, &Args::Disks)] {
+            assert_eq!(
+                reads.fetch(&read_args(link, &id, &go, args)),
+                Err(NO_SHELL.into())
+            );
         }
         assert_eq!(tries.load(Ordering::SeqCst), 1, "asked once");
-        assert_eq!(reads.open_links(), 0);
+        assert_eq!(
+            reads.fetch(&read_args(1, &id, &go, &list)),
+            Ok(json!({"session": 0}))
+        );
+        assert_eq!(
+            reads.fetch(&read_args(1, &id, &go, &file)),
+            Ok(json!({"session": 0}))
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "one session served both");
         let other = identity("a", "deploy", 1);
         assert_eq!(
-            reads.fetch(&read(3, &other, &go)),
+            reads.fetch(&read_args(3, &other, &go, &Args::Disks)),
             Ok(json!({"session": 0}))
         );
 
         // A reconnect is a new registration: it is asked again, and this time it answers.
-        reads.disconnected("git", 1);
-        reads.connected(Fake::new("git", "git", 2));
-        let id = identity("git", "git", 2);
-        assert_eq!(reads.fetch(&read(4, &id, &go)), Ok(json!({"session": 0})));
+        reads.disconnected("s", 1);
+        reads.connected(Fake::new("s", "deploy", 2));
+        let id = identity("s", "deploy", 2);
+        assert_eq!(
+            reads.fetch(&read_args(4, &id, &go, &Args::Disks)),
+            Ok(json!({"session": 0}))
+        );
         assert!(
-            lock(&reads.no_shell).is_empty(),
+            lock(&reads.missing).is_empty(),
             "forgotten with its registration"
         );
+    }
+
+    /// A connection that offers neither (a Git-only host) is refused for each, asked once each.
+    #[test]
+    fn a_git_only_connection_is_asked_once_for_each_capability() {
+        let reads = ServerReads::<Fake>::default();
+        let (commands, files) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut git = Fake::new("git", "git", 1);
+        git.no_shell = Some(Arc::clone(&commands));
+        git.no_files = Some(Arc::clone(&files));
+        reads.connected(git);
+        let go = AtomicBool::new(false);
+        let id = identity("git", "git", 1);
+        let list = Args::List { path: "/".into() };
+        for link in [1, 2, 1] {
+            assert_eq!(
+                reads.fetch(&read_args(link, &id, &go, &Args::Services)),
+                Err(NO_SHELL.into())
+            );
+            assert_eq!(
+                reads.fetch(&read_args(link, &id, &go, &list)),
+                Err(NO_FILES.into())
+            );
+        }
+        assert_eq!(commands.load(Ordering::SeqCst), 1);
+        assert_eq!(files.load(Ordering::SeqCst), 1);
+        // Neither refusal evicts the session: the connection itself is fine.
+        assert_eq!(reads.open_links(), 1);
     }
 
     /// An opener serves only its own server, account and generation; a late disconnect of an

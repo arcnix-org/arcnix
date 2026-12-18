@@ -159,7 +159,8 @@ fn system_name(output: &str) -> bool {
 }
 
 fn probe(session: &RemoteSession, command: &str) -> Result<Option<String>> {
-    match session.exec(command) {
+    // The probes read nothing; closing their input ends one a server runs as something else.
+    match session.exec_without_input(command) {
         Ok(output) if output.exit_code == 0 => Ok(Some(output.stdout.trim().to_owned())),
         Err(error) if crate::connection::transport_error::is_connection_error(&error) => Err(error),
         _ => Ok(None),

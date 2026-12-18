@@ -3028,6 +3028,17 @@ impl RemoteSession {
     }
 
     pub fn exec(&self, command: &str) -> Result<CommandOutput> {
+        self.exec_with(command, false)
+    }
+
+    /// [`Self::exec`] with the command's input closed at once, as `ssh -n` does: a server that
+    /// runs something else for every command (`ForceCommand internal-sftp`) ends it at once
+    /// instead of waiting for input until the timeout.
+    pub fn exec_without_input(&self, command: &str) -> Result<CommandOutput> {
+        self.exec_with(command, true)
+    }
+
+    fn exec_with(&self, command: &str, close_input: bool) -> Result<CommandOutput> {
         ensure!(!command.contains('\0'), "Command contains NUL");
         let mut channel = self
             .session
@@ -3036,6 +3047,11 @@ impl RemoteSession {
         channel
             .exec(command)
             .context("Cannot execute remote command")?;
+        if close_input {
+            channel
+                .send_eof()
+                .context("Cannot close the remote command's input")?;
+        }
         self.session.set_blocking(false);
         let result = (|| {
             let deadline = Instant::now() + TIMEOUT;
