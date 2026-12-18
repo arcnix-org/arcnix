@@ -1647,7 +1647,8 @@ pub(crate) mod tests {
             let sent = results(&asked);
             assert_eq!(sent.len(), 1);
             assert_eq!(sent[0]["ok"], true, "{}", sent[0]);
-            sent[0].to_string()
+            // The result alone: the reply's random session id may hold any digits.
+            sent[0]["data"].to_string()
         };
         let keys = [
             ("arcnix.server.processes", "processes"),
