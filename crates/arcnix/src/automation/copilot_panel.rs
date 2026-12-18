@@ -511,6 +511,17 @@ fn server(s: &State) -> Option<(&ServerProfile, Option<Level>)> {
     Some((profile, level))
 }
 
+/// `None` without a provider; otherwise whether the copilot can use it, and why not (owner
+/// decision 10: only the first release's four, and nothing switches provider).
+fn provider_check(ai: &arcnix_core::automation::ai::AiSettings) -> Option<Result<(), String>> {
+    (!ai.is_off()).then(|| {
+        copilot_settings::available(ai)
+            .and_then(|()| copilot_settings::route(ai, true))
+            .map(drop)
+            .map_err(|error| format!("{error:#}"))
+    })
+}
+
 pub(crate) fn current_status(s: &State) -> Status {
     let ai = &s.config.settings.ai;
     let (trusted, level) = match server(s) {
@@ -520,12 +531,7 @@ pub(crate) fn current_status(s: &State) -> Status {
     status(&Inputs {
         validated: copilot_runtime::validated_platform(),
         installed: s.copilot.installed,
-        provider: (!ai.is_off()).then(|| {
-            copilot_settings::available(ai)
-                .and_then(|()| copilot_settings::route(ai, true))
-                .map(drop)
-                .map_err(|error| format!("{error:#}"))
-        }),
+        provider: provider_check(ai),
         level,
         trusted,
         phase: &s.copilot.phase,
@@ -2531,17 +2537,18 @@ mod tests {
     use super::*;
 
     /// Owner decision 10: a provider outside the first release's four makes the panel say why,
-    /// in both languages; one of the four does not.
+    /// in both languages; one of the four does not. Checked apart from the platform, which comes
+    /// first in the panel's order (CI runs on platforms not yet validated).
     #[test]
     fn an_unavailable_provider_is_explained_in_the_panel() {
         use arcnix_core::config::model::Language::SimplifiedChinese;
 
         let mut state = State::new(crate::AppConfig::default(), String::new(), String::new());
-        state.copilot.installed = true;
-        state.config.settings.ai.provider = "ollama".into();
-        state.config.settings.ai.model = "llama3".into();
-        let Status::Unavailable(reason) = current_status(&state) else {
-            panic!("{:?}", current_status(&state))
+        let ai = &mut state.config.settings.ai;
+        ai.provider = "ollama".into();
+        ai.model = "llama3".into();
+        let Some(Err(reason)) = provider_check(ai) else {
+            panic!("{:?}", provider_check(ai))
         };
         assert!(
             reason.starts_with("The copilot does not work with Ollama"),
@@ -2551,11 +2558,19 @@ mod tests {
             crate::shared::i18n::translate_for(&reason, SimplifiedChinese),
             "Copilot 暂不支持 Ollama（本机）。请在设置中选择 DeepSeek、OpenAI、Anthropic 或 Gemini 后使用。提问、解释和调查仍可使用 Ollama（本机）。"
         );
-        assert_eq!(state.config.settings.ai.provider, "ollama", "not switched");
+        assert_eq!(ai.provider, "ollama", "not switched");
+        let phase = Phase::Running;
+        let inputs = Inputs {
+            provider: Some(Err(reason.clone())),
+            ..ready(&phase, None)
+        };
+        assert_eq!(status(&inputs), Status::Unavailable(reason));
 
-        state.config.settings.ai.provider = "deepseek".into();
-        state.config.settings.ai.model = "deepseek-chat".into();
-        assert!(!matches!(current_status(&state), Status::Unavailable(_)));
+        ai.provider = "deepseek".into();
+        ai.model = "deepseek-chat".into();
+        assert_eq!(provider_check(ai), Some(Ok(())));
+        ai.provider = String::new();
+        assert_eq!(provider_check(ai), None);
     }
 
     fn ready<'a>(phase: &'a Phase, view: Option<&'a View>) -> Inputs<'a> {
