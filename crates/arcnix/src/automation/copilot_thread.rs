@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use arcnix_core::automation::copilot::connection::Event;
 use arcnix_core::automation::copilot::executor::ToolHost;
-use arcnix_core::automation::copilot::host::{Command, ConversationView, Destination, Done};
+use arcnix_core::automation::copilot::host::{
+    Command, ConversationView, Destination, Done, Listed,
+};
 use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
 use arcnix_core::automation::copilot::servers::Identity;
 use arcnix_core::automation::copilot::settings::KeyStore;
@@ -59,6 +61,11 @@ enum Report {
         server: String,
         session: String,
     },
+    /// A server's conversations, for its History list.
+    History {
+        server: String,
+        listed: Vec<Listed>,
+    },
     /// A command did nothing. A refused send's text goes back to its panel.
     Refused {
         server: String,
@@ -79,6 +86,7 @@ fn view_of(view: ConversationView) -> View {
         running: view.running,
         registered: view.registered,
         read_only: view.read_only,
+        title: view.title,
     }
 }
 
@@ -87,7 +95,10 @@ fn server_of(command: &Command) -> Option<&str> {
         Command::Send { server, .. }
         | Command::Answer { server, .. }
         | Command::Connected { server, .. }
-        | Command::Refresh { server } => Some(server),
+        | Command::Refresh { server }
+        | Command::Open { server, .. }
+        | Command::History { server }
+        | Command::Rename { server, .. } => Some(server),
         Command::Stop { .. } | Command::Decide { .. } | Command::Rerun { .. } => None,
     }
 }
@@ -186,13 +197,22 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
                     Command::Send { session, text, .. } => Some((session.clone(), text.clone())),
                     _ => None,
                 };
+                // Resuming on opening the panel is not the person's request: when nothing can be
+                // resumed, the panel's state line already says why.
+                let quiet = matches!(command, Command::Open { session: None, .. });
                 match supervisor.handle(command) {
                     Ok(Done::Shown(session)) => {
                         if let Some(server) = server {
                             report(Report::Shown { server, session });
                         }
                     }
+                    Ok(Done::History(listed)) => {
+                        if let Some(server) = server {
+                            report(Report::History { server, listed });
+                        }
+                    }
                     Ok(Done::Nothing) => {}
+                    Err(_) if quiet => {}
                     Err(refusal) => {
                         if let Some(server) = server {
                             let (session, text) = sent.unzip();
@@ -257,6 +277,11 @@ fn apply(s: &mut State, report: Report) {
         Report::Shown { server, session } => {
             if let Some(panel) = server_panel(s, &server) {
                 panel.conversation = Some(session);
+            }
+        }
+        Report::History { server, listed } => {
+            if let Some(panel) = server_panel(s, &server) {
+                panel.history = Some(listed);
             }
         }
         Report::Refused {
@@ -399,6 +424,7 @@ impl Ui {
             while let Ok(report) = rx.recv().await {
                 ui.state.revise(|s| apply(s, report));
                 ui.sync_copilot_connections();
+                ui.resume_copilot();
             }
         });
     }

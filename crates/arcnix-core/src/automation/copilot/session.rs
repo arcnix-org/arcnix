@@ -361,6 +361,23 @@ pub fn open(
     })
 }
 
+/// Opens a saved session only to read its transcript: no kernel list is set or checked, and no
+/// tool is registered, so nothing can run in it. For conversations shown read-only.
+pub fn open_to_read(
+    connection: &Connection,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<(), OpenError> {
+    connection
+        .call(
+            "session/open",
+            json!({"session_id": session_id, "profile_id": PROFILE, "work_mode": WORK_MODE}),
+            timeout,
+        )
+        .map(drop)
+        .map_err(|error| OpenError::Call("session/open", error))
+}
+
 /// A session's registration on the current connection, with the tools it registered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Active {

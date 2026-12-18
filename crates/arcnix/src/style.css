@@ -3899,6 +3899,20 @@ button,
 .copilot-dot.ready { background: var(--copilot-ok); }
 .copilot-destination { color: var(--faint); overflow-wrap: anywhere; }
 .copilot-destination:empty { display: none; }
+/* The conversation's title, with Rename; History lists the server's conversations in place of the conversation. */
+.copilot-title-row { display: flex; align-items: center; gap: 6px; flex: none; min-width: 0; padding: 8px 10px 0 14px; }
+.copilot-conversation-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.copilot-title-input { flex: 1; min-width: 0; }
+.copilot-history-toggle.active { color: var(--accent) !important; background: var(--raised) !important; }
+.copilot-history { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow: auto; padding: 10px 10px 12px; }
+.copilot-history-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 0 4px 4px; }
+.copilot-history-heading { font-weight: 600; }
+.copilot-history > .subtle { padding: 4px; }
+.copilot-history-item { display: flex !important; flex-direction: column; align-items: stretch !important; gap: 1px; padding: 7px 10px !important; border: 1px solid transparent !important; border-radius: 8px !important; background: transparent !important; text-align: left !important; }
+.copilot-history-item:hover { background: var(--raised) !important; }
+.copilot-history-item[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 35%, var(--line)) !important; background: var(--accent-bg) !important; }
+.copilot-history-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.copilot-history-meta { font-size: var(--font-small); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .copilot-status { flex: none; margin: 10px 14px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); color: var(--muted); font-size: var(--font-small); line-height: 1.6; }
 .copilot-panel > .button { align-self: flex-start; margin: 8px 14px 0; }
 /* The conversation: the answer first, the work behind it folded into one line per run. */

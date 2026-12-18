@@ -11,10 +11,10 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use arcnix_core::automation::copilot::executor::Card;
-use arcnix_core::automation::copilot::host::Command;
+use arcnix_core::automation::copilot::host::{Command, Listed};
 use arcnix_core::automation::copilot::redaction::Redactor;
 use arcnix_core::automation::copilot::servers::Level;
-use arcnix_core::automation::copilot::worker::{Item, Question, RerunCard};
+use arcnix_core::automation::copilot::worker::{self, Item, Question, RerunCard};
 use arcnix_core::automation::copilot::{
     runtime as copilot_runtime, servers as copilot_servers, settings as copilot_settings,
 };
@@ -40,6 +40,13 @@ pub(crate) struct Panel {
     pub(crate) returned: Vec<String>,
     /// The activity rows opened to their steps: by conversation and the row's first entry.
     pub(crate) expanded: HashSet<(Option<String>, usize)>,
+    /// The server's conversations while History is open.
+    pub(crate) history: Option<Vec<Listed>>,
+    /// The title being typed while the conversation is renamed.
+    pub(crate) renaming: Option<String>,
+    /// Whether opening the panel already resumed a conversation, or the person chose one: it
+    /// resumes once.
+    pub(crate) resumed: bool,
 }
 
 /// The runtime as every panel sees it: one runtime serves all servers.
@@ -87,6 +94,8 @@ pub(crate) struct View {
     pub(crate) registered: bool,
     /// Why the conversation can only be read, when it can.
     pub(crate) read_only: Option<&'static str>,
+    /// Its title; empty while it has none.
+    pub(crate) title: String,
 }
 
 /// The design's States table, for one server tab, in the order the panel checks them.
@@ -374,6 +383,41 @@ fn send_command(s: &State) -> Option<Command> {
     })
 }
 
+/// The command that resumes the selected server's conversation when its panel opens: once per
+/// panel, while it shows none and the person did not choose New conversation or another one,
+/// and only while the runtime runs and the server has an identity. Marks it done.
+pub(crate) fn resume_command(s: &mut State) -> Option<Command> {
+    if s.copilot.phase != Phase::Running || s.copilot.commands.is_none() {
+        return None;
+    }
+    let server = s.selected.clone()?;
+    s.copilot.destination.as_ref()?.identities.get(&server)?;
+    let panel = panel_mut(s);
+    if !panel.open || panel.conversation.is_some() || panel.resumed {
+        return None;
+    }
+    panel.resumed = true;
+    Some(Command::Open {
+        server,
+        session: None,
+    })
+}
+
+/// A conversation's title as the panel shows it.
+fn title_text(title: &str) -> String {
+    if title.trim().is_empty() {
+        i18n::translate("Untitled conversation")
+    } else {
+        title.to_owned()
+    }
+}
+
+/// A History entry's second line: the provider it is bound to and when it was last used.
+fn listed_meta(listed: &Listed) -> String {
+    let when = crate::shared::formatting::timestamp(u64::try_from(listed.last_used).ok());
+    format!("{} · {when}", listed.provider)
+}
+
 /// The chips of the context block the next message would carry (F1): the fields the desktop
 /// builds under the server's names setting. The worker may leave out more (names off for the
 /// session's registration, a field redaction would change), and the chips under the sent message
@@ -652,7 +696,8 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
                         label: known_tool(name).map_or_else(|| name.clone(), |t| t.1.to_owned()),
                         state: match ended.as_deref() {
                             None => StepState::Running,
-                            Some("complete") => StepState::Done,
+                            // Restored from History without its outcome: shown as done, untimed.
+                            Some("complete" | worker::RESTORED) => StepState::Done,
                             Some("skipped" | "aborted") => StepState::Skipped,
                             Some(_) => StepState::Failed,
                         },
@@ -858,6 +903,79 @@ impl Ui {
         });
         if open && COPILOT_PREVIEW {
             self.start_copilot();
+            self.resume_copilot();
+        }
+    }
+
+    /// Opening the panel resumes the server's most recent conversation it can continue (design:
+    /// Conversations, Default), once the runtime runs.
+    pub(crate) fn resume_copilot(&self) {
+        if let Some(command) = self.state.revise(resume_command) {
+            self.copilot_command(command);
+        }
+    }
+
+    /// Opens History, or closes it.
+    fn copilot_history(&self) {
+        let server = self.state.revise(|s| {
+            let server = s.selected.clone()?;
+            let panel = panel_mut(s);
+            if panel.history.take().is_some() {
+                return None;
+            }
+            Some(server)
+        });
+        if let Some(server) = server {
+            self.copilot_command(Command::History { server });
+        }
+    }
+
+    /// Shows a conversation chosen in History.
+    fn copilot_open(&self, session: String) {
+        let Some(server) = self.state.revise(|s| {
+            let panel = panel_mut(s);
+            panel.history = None;
+            panel.renaming = None;
+            panel.resumed = true;
+            panel.error.clear();
+            s.selected.clone()
+        }) else {
+            return;
+        };
+        self.copilot_command(Command::Open {
+            server,
+            session: Some(session),
+        });
+    }
+
+    /// Starts renaming the conversation shown, with its title.
+    fn copilot_rename(&self) {
+        self.state.revise(|s| {
+            let title = view(s).map(|v| v.title.clone()).unwrap_or_default();
+            let panel = panel_mut(s);
+            if panel.conversation.is_some() {
+                panel.renaming = Some(title);
+            }
+        });
+    }
+
+    /// Saves the title typed, or with `false` drops it.
+    fn copilot_rename_done(&self, save: bool) {
+        let command = self.state.revise(|s| {
+            let server = s.selected.clone();
+            let panel = panel_mut(s);
+            let title = panel.renaming.take()?;
+            if !save || title.trim().is_empty() {
+                return None;
+            }
+            Some(Command::Rename {
+                server: server?,
+                session: panel.conversation.clone()?,
+                title,
+            })
+        });
+        if let Some(command) = command {
+            self.copilot_command(command);
         }
     }
 
@@ -937,11 +1055,16 @@ impl Ui {
     }
 
     fn copilot_new_conversation(&self) {
-        self.state.revise(|s| {
-            let panel = panel_mut(s);
-            panel.conversation = None;
-            panel.error.clear();
-        });
+        self.state.revise(Self::copilot_new_conversation_in);
+    }
+
+    fn copilot_new_conversation_in(s: &mut State) {
+        let panel = panel_mut(s);
+        panel.conversation = None;
+        panel.history = None;
+        panel.renaming = None;
+        panel.resumed = true;
+        panel.error.clear();
     }
 }
 
@@ -1415,6 +1538,119 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
     ))
 }
 
+/// The conversation's title, with Rename; while renaming, the title being typed.
+fn title_row(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let (start, save, done, typing) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
+    let cancel = ui.clone();
+    fragment((
+        when(
+            state.map(|s| panel(s).conversation.is_some() && panel(s).renaming.is_none()),
+            move || {
+                let start = start.clone();
+                row().class("copilot-title-row").fill((
+                    text()
+                        .class("copilot-conversation-title")
+                        .content(state.map(|s| {
+                            title_text(&view(s).map(|v| v.title.clone()).unwrap_or_default())
+                        })),
+                    icon_action("Rename conversation", Icon::Edit)
+                        .class("icon-button")
+                        .on_press(move || start.copilot_rename()),
+                ))
+            },
+        ),
+        when(state.map(|s| panel(s).renaming.is_some()), move || {
+            let (save, done, typing, cancel) =
+                (save.clone(), done.clone(), typing.clone(), cancel.clone());
+            row().class("copilot-title-row").fill((
+                sapid::text_field()
+                    .class("copilot-title-input")
+                    .name(i18n::bind("Conversation title"))
+                    .value(state.map(|s| panel(s).renaming.clone().unwrap_or_default()))
+                    .on_value_change(move |value| {
+                        typing.state.revise(|s| panel_mut(s).renaming = Some(value))
+                    })
+                    .on(
+                        glory::render::EventKind::Keyboard,
+                        move |event| match event {
+                            Event::Keyboard {
+                                command: glory::render::KeyboardCommand::Submit,
+                                ..
+                            } => done.copilot_rename_done(true),
+                            Event::Keyboard {
+                                command: glory::render::KeyboardCommand::Dismiss,
+                                ..
+                            } => done.copilot_rename_done(false),
+                            _ => {}
+                        },
+                    ),
+                sapid::button()
+                    .class("button compact primary")
+                    .label(i18n::bind("Save"))
+                    .on_press(move || save.copilot_rename_done(true)),
+                sapid::button()
+                    .class("button compact")
+                    .label(i18n::bind("Cancel"))
+                    .on_press(move || cancel.copilot_rename_done(false)),
+            ))
+        }),
+    ))
+}
+
+/// History: the server's conversations, most recently used first. Those of an earlier identity
+/// or another provider open read-only.
+fn history_widget(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let close = ui.clone();
+    col().class("copilot-history").fill((
+        row().class("copilot-history-header").fill((
+            text()
+                .class("copilot-history-heading")
+                .content(i18n::bind("History")),
+            icon_action("Close History", Icon::Close)
+                .class("icon-button")
+                .on_press(move || close.copilot_history()),
+        )),
+        when(
+            state.map(|s| panel(s).history.as_ref().is_some_and(Vec::is_empty)),
+            || {
+                text()
+                    .class("subtle")
+                    .content(i18n::bind("No conversations with this server yet."))
+            },
+        ),
+        each(state.map(|s| panel(s).history.clone().unwrap_or_default()))
+            .key(|listed| listed.session.clone())
+            .children(move |item| {
+                let listed = item.value.get();
+                let open = ui.clone();
+                let session = listed.session.clone();
+                let current = state.map({
+                    let session = session.clone();
+                    move |s| panel(s).conversation.as_deref() == Some(session.as_str())
+                });
+                sapid::button()
+                    .class("copilot-history-item")
+                    .pressed(current)
+                    .on_press(move || open.copilot_open(session.clone()))
+                    .fill((
+                        text()
+                            .class("copilot-history-title")
+                            .content(title_text(&listed.title)),
+                        text()
+                            .class("copilot-history-meta subtle")
+                            .content(listed_meta(&listed)),
+                        when(listed.read_only.is_some(), move || {
+                            text()
+                                .class("copilot-history-meta subtle")
+                                .content(i18n::translate("Read-only"))
+                        }),
+                    ))
+            }),
+    ))
+}
+
 /// The panel, docked beside the server's workspace.
 pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
     let state = ui.state;
@@ -1423,7 +1659,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
     let (send, stop, cards, questions, drafts) =
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let (returned, restart, sizing, reruns) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
-    let conversation = ui.clone();
+    let (conversation, history, titles) = (ui.clone(), ui.clone(), ui.clone());
     col()
         .class("copilot-panel")
         .name(i18n::bind("Copilot"))
@@ -1438,6 +1674,16 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 text().class("copilot-target").content(
                     state.map(|s| server(s).map(|(p, _)| p.name.clone()).unwrap_or_default()),
                 ),
+                icon_action("History", Icon::List)
+                    .class(state.map(|s| {
+                        if panel(s).history.is_some() {
+                            "icon-button copilot-history-toggle active"
+                        } else {
+                            "icon-button copilot-history-toggle"
+                        }
+                        .to_owned()
+                    }))
+                    .on_press(move || history.copilot_history()),
                 // A narrow panel shows its icon only; the button keeps its name.
                 text_action("New conversation", Icon::Plus)
                     .class("button compact with-icon copilot-new")
@@ -1469,6 +1715,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     .selectable(true)
                     .content(state.map(|s| recipient_text(&recipient_label(s)))),
             )),
+            title_row(titles),
             when(
                 state.map(|s| current_status(s).message().is_some()),
                 move || {
@@ -1500,11 +1747,18 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         })))
                 },
             ),
-            col().class("copilot-conversation").fill(
-                each(state.map(|s| view(s).map(rows).unwrap_or_default()))
-                    .key(|(index, row)| (*index, row.kind()))
-                    .children(move |row| row_widget(conversation.clone(), row.value)),
-            ),
+            when(state.map(|s| panel(s).history.is_some()), {
+                let ui = conversation.clone();
+                move || history_widget(ui.clone())
+            }),
+            when(state.map(|s| panel(s).history.is_none()), move || {
+                let conversation = conversation.clone();
+                col().class("copilot-conversation").fill(
+                    each(state.map(|s| view(s).map(rows).unwrap_or_default()))
+                        .key(|(index, row)| (*index, row.kind()))
+                        .children(move |row| row_widget(conversation.clone(), row.value)),
+                )
+            }),
             col().class("copilot-cards").fill((
                 each(state.map(|s| view(s).map(|v| v.cards.clone()).unwrap_or_default()))
                     .key(|card| card.call_id.clone())
@@ -1749,6 +2003,7 @@ mod tests {
         running: false,
         registered: false,
         read_only: None,
+        title: String::new(),
     };
 
     fn card(path: &str, expires: Instant) -> CardView {
@@ -1916,6 +2171,71 @@ mod tests {
 
     /// Slice 5 review 5: a message carries the destination the panel shows (recipient, runtime and
     /// the server's identity), and the panel names that destination's recipient.
+    /// A restored tool call whose outcome the runtime did not keep shows as done, not failed.
+    #[test]
+    fn a_restored_step_without_its_outcome_is_not_a_failure() {
+        let view = View {
+            items: vec![Item::Tool {
+                tool_call_id: "c1".into(),
+                name: "arcnix_server_processes".into(),
+                ended: Some(worker::RESTORED.into()),
+                duration_ms: None,
+            }],
+            ..View::default()
+        };
+        let [(_, Row::Activity(activity))] = &rows(&view)[..] else {
+            panic!("one activity row")
+        };
+        assert_eq!(activity.steps[0].state, StepState::Done);
+    }
+
+    /// History (design: Conversations, Default): an open panel showing no conversation asks once
+    /// to resume the server's latest, only while the runtime runs and the server has an identity;
+    /// not again, not after New conversation, and not over a conversation shown.
+    #[test]
+    fn an_opened_panel_resumes_once() {
+        use arcnix_core::automation::copilot::host::Destination;
+        use arcnix_core::automation::copilot::servers::Identity;
+
+        let mut state = State::new(crate::AppConfig::default(), String::new(), String::new());
+        state.selected = Some("A".into());
+        state.copilot_panel.open = true;
+        assert_eq!(resume_command(&mut state), None, "no runtime");
+        let (commands, _inputs) = std::sync::mpsc::channel();
+        state.copilot.commands = Some(commands);
+        state.copilot.phase = Phase::Running;
+        assert_eq!(resume_command(&mut state), None, "no destination yet");
+        let identity: Identity = serde_json::from_value(serde_json::json!("sha256:a")).unwrap();
+        state.copilot.destination = Some(Destination {
+            recipient: "r".into(),
+            label: String::new(),
+            generation: 1,
+            identities: [("A".to_owned(), identity)].into(),
+        });
+        state.copilot_panel.open = false;
+        assert_eq!(resume_command(&mut state), None, "closed");
+        state.copilot_panel.open = true;
+        let resume = Some(Command::Open {
+            server: "A".into(),
+            session: None,
+        });
+        assert_eq!(resume_command(&mut state), resume);
+        assert_eq!(resume_command(&mut state), None, "once");
+
+        state.copilot_panel = Panel {
+            open: true,
+            conversation: Some("S".into()),
+            ..Panel::default()
+        };
+        assert_eq!(resume_command(&mut state), None, "one is shown");
+        state.copilot_panel.conversation = None;
+        state.selected = Some("B".into());
+        assert_eq!(resume_command(&mut state), None, "B has no identity");
+        state.selected = Some("A".into());
+        Ui::copilot_new_conversation_in(&mut state);
+        assert_eq!(resume_command(&mut state), None, "the person chose New");
+    }
+
     #[test]
     fn a_message_is_sent_for_the_destination_shown() {
         use arcnix_core::automation::copilot::host::{Destination, Expected};

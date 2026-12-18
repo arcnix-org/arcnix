@@ -264,6 +264,52 @@ impl App {
     }
 }
 
+/// Every file under `root` of at most 16 MiB, the runtime's binary left out.
+fn walk(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file()
+                && entry
+                    .metadata()
+                    .is_ok_and(|meta| meta.len() <= 16 * 1024 * 1024)
+            {
+                files.push(entry.path());
+            }
+        }
+    }
+    files
+}
+
+/// The copilot's thread, as `run` starts it, with Preview's reader: its inputs, its reports, and
+/// the thread to join after `Input::Quit`.
+fn start_thread(
+    base: &Path,
+    settings: &Path,
+    starter: Package,
+) -> (Sender<Input>, Receiver<Report>, std::thread::JoinHandle<()>) {
+    let (inputs, received) = mpsc::channel();
+    let (reports, taken) = mpsc::channel();
+    let loop_inputs = inputs.clone();
+    let (base, settings) = (base.to_path_buf(), settings.to_path_buf());
+    let thread = std::thread::spawn(move || {
+        let layout = Layout::open(&base).unwrap();
+        let owner = Owner::acquire(&layout).unwrap().unwrap();
+        let tools = super::super::copilot_reads::tool_host();
+        let supervisor = Supervisor::new(owner, settings, Keys, starter, tools);
+        serve(supervisor, &loop_inputs, &received, &|report| {
+            let _ = reports.send(report);
+        });
+    });
+    (inputs, taken, thread)
+}
+
 /// One turn: the provider calls `tool` with `args`; a consent card, if one opens, is answered
 /// with `decide`. Returns the card and what the provider received as the tool's result.
 fn turn(
@@ -585,19 +631,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         executable: component.executable().to_path_buf(),
         version: "smoke".into(),
     };
-    let (inputs, received) = mpsc::channel();
-    let (reports, taken) = mpsc::channel();
-    let loop_inputs = inputs.clone();
-    let loop_settings = settings.clone();
-    let thread = std::thread::spawn(move || {
-        let layout = Layout::open(&base).unwrap();
-        let owner = Owner::acquire(&layout).unwrap().unwrap();
-        let tools = super::super::copilot_reads::tool_host();
-        let supervisor = Supervisor::new(owner, loop_settings, Keys, starter, tools);
-        serve(supervisor, &loop_inputs, &received, &|report| {
-            let _ = reports.send(report);
-        });
-    });
+    let (inputs, taken, thread) = start_thread(&base, &settings, starter);
     let mut app = App {
         inputs,
         reports: taken,
@@ -959,6 +993,119 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     assert!(listing.contains(&dir_mark));
     assert_eq!(as_the_runtime_sends(&card.unwrap().content), listing);
     assert!(!provider.received().contains(LOGIN));
+
+    // History (design: Conversations; M0 criterion 12): Arcnix starts again over the same
+    // folder. Opening the panel resumes the latest conversation, rebuilt from the pinned runtime's
+    // `session/hydrate` without duplicates, and it continues. A title stays in the index: renamed
+    // with a marker and the login, the login is redacted, and the marker reaches neither the
+    // provider nor any file but the index.
+    let latest = session.clone().unwrap();
+    let live = app.views[&latest].clone();
+    assert_eq!(live.title, ASK, "the first message");
+    let users = |view: &View| {
+        view.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User { turn_id, text, .. } => Some((turn_id.clone(), text.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    app.inputs.send(Input::Quit).unwrap();
+    thread.join().unwrap();
+    let starter = Package {
+        executable: component.executable().to_path_buf(),
+        version: "smoke".into(),
+    };
+    let (inputs, taken, thread) = start_thread(&base, &settings, starter);
+    app.inputs = inputs;
+    app.reports = taken;
+    app.views.clear();
+    app.destination = None;
+    app.until("the runtime again", |app, _| {
+        app.destination.is_some().then_some(())
+    });
+    for command in [
+        Command::Connected {
+            server: SERVER.into(),
+            generation: Some(epoch),
+            authenticated: Some(authenticated.clone()),
+        },
+        Command::Open {
+            server: SERVER.into(),
+            session: None,
+        },
+    ] {
+        app.inputs.send(Input::Command(command)).unwrap();
+    }
+    let resumed = app.until("the resumed conversation", |_, report| match report {
+        Some(Report::Shown { session, .. }) => Some(session.clone()),
+        _ => None,
+    });
+    assert_eq!(resumed, latest);
+    app.until("the rebuilt conversation", |app, _| {
+        app.views
+            .get(&latest)
+            .filter(|view| !view.items.is_empty())
+            .map(drop)
+    });
+    // Anything the runtime replays comes after the rebuild.
+    let settle = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < settle {
+        app.pump();
+    }
+    let rebuilt = app.views[&latest].clone();
+    assert_eq!(users(&rebuilt), users(&live), "{:?}", rebuilt.items);
+    assert!(users(&rebuilt).iter().all(|(_, text)| text == ASK));
+    assert!(
+        rebuilt
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Reply { done: true, .. })),
+        "{:?}",
+        rebuilt.items
+    );
+    assert!(rebuilt.registered && rebuilt.read_only.is_none());
+    assert_eq!(rebuilt.title, ASK);
+    let mut session = Some(latest.clone());
+    let disks = automatic(&mut app, &mut session, "arcnix.server.disks", json!({}));
+    assert!(!disks.is_empty());
+    let continued = users(&app.views[&latest]);
+    assert_eq!(continued.len(), users(&live).len() + 1, "it continues");
+
+    let title_mark = format!("SMKTITLE{run}");
+    app.inputs
+        .send(Input::Command(Command::Rename {
+            server: SERVER.into(),
+            session: latest.clone(),
+            title: format!("{title_mark} {LOGIN}"),
+        }))
+        .unwrap();
+    let listed = app.until("History", |_, report| match report {
+        Some(Report::History { listed, .. }) => Some(listed.clone()),
+        _ => None,
+    });
+    let renamed = listed.iter().find(|l| l.session == latest).unwrap();
+    assert_eq!(renamed.title, format!("{title_mark} [redacted:known]"));
+    let _ = automatic(&mut app, &mut session, "arcnix.server.processes", json!({}));
+    assert!(!provider.received().contains(&title_mark));
+    let holding: Vec<PathBuf> = walk(home.path())
+        .into_iter()
+        .filter(|path| {
+            std::fs::read(path).is_ok_and(|bytes| {
+                bytes
+                    .windows(title_mark.len())
+                    .any(|window| window == title_mark.as_bytes())
+            })
+        })
+        .collect();
+    assert_eq!(holding.len(), 1, "{holding:?}");
+    assert!(holding[0].ends_with("conversations.json"), "{holding:?}");
+    assert!(
+        !std::fs::read_to_string(&holding[0])
+            .unwrap()
+            .contains(LOGIN)
+    );
 
     app.inputs.send(Input::Quit).unwrap();
     thread.join().unwrap();

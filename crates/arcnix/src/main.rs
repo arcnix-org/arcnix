@@ -737,6 +737,7 @@ impl Ui {
         }
         if self.state.with(|s| s.selected.as_ref() != Some(&id)) {
             self.switch_session(Some(id));
+            self.resume_copilot();
         }
         self.state.revise(|s| {
             navigation::change_page(s, navigation::Page::Servers, "select-server");

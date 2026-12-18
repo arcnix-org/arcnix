@@ -112,6 +112,16 @@ pub enum Item {
     Notice(String),
 }
 
+/// The row `session/hydrate` puts in place of the rows it left out of a long transcript.
+const OMITTED: &str = "__octos_preview_omitted__";
+/// Said where a restored transcript lacks rows.
+pub const HYDRATE_OMITTED: &str =
+    "Some earlier messages of this conversation are too long to show again.";
+/// Said when a saved conversation's transcript could not be read.
+pub const HYDRATE_FAILED: &str = "The earlier messages of this conversation could not be loaded.";
+/// A restored tool call whose outcome the runtime did not keep.
+pub const RESTORED: &str = "restored";
+
 /// What applying an envelope did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Applied {
@@ -151,6 +161,109 @@ impl Transcript {
 
     fn notice(&mut self, text: &str) {
         self.items.push(Item::Notice(text.to_owned()));
+    }
+
+    /// Rebuilds a saved conversation from a `session/hydrate` answer (design: Restarts and
+    /// errors), for a conversation this process has not shown yet: what the person sent, with the
+    /// context block it carried, the model's reasoning and replies, and the tools each reply
+    /// called, with their outcome where the runtime kept it. Tool results are not shown, as they
+    /// are not while a turn runs. Rows the runtime left out of a long transcript are said, not
+    /// shown. The threads' sequences in the answer count as applied, so the same events replayed
+    /// live are not shown twice.
+    pub fn hydrated(answer: &Value) -> Result<Self, String> {
+        let messages = match answer.get("messages") {
+            Some(Value::Array(messages)) => messages,
+            Some(_) => return Err("its messages are not a list".into()),
+            None => return Err("it has no messages".into()),
+        };
+        let mut transcript = Self::default();
+        let field =
+            |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+        for row in messages {
+            if row.get(OMITTED).is_some() {
+                transcript.notice(HYDRATE_OMITTED);
+                continue;
+            }
+            let turn_id = field(row, "turn_id")
+                .or_else(|| field(row, "thread_id"))
+                .unwrap_or_default();
+            let content = field(row, "content").unwrap_or_default();
+            match row.get("role").and_then(Value::as_str) {
+                Some("user") => {
+                    let (text, context) = super::context_block::split(&content);
+                    transcript.items.push(Item::User {
+                        turn_id: turn_id.clone(),
+                        text: text.to_owned(),
+                        confirmed: true,
+                    });
+                    if let Some(context) = context {
+                        transcript.items.push(Item::Context { turn_id, context });
+                    }
+                }
+                Some("assistant") => {
+                    if let Some(reasoning) = field(row, "reasoning_content")
+                        .filter(|reasoning| !reasoning.trim().is_empty())
+                    {
+                        transcript.items.push(Item::Thinking {
+                            turn_id: turn_id.clone(),
+                            text: reasoning,
+                        });
+                    }
+                    if !content.trim().is_empty() {
+                        let segment = field(row, "message_id").unwrap_or_else(|| {
+                            format!("hydrated-{}", row.get("seq").unwrap_or(&Value::Null))
+                        });
+                        transcript.items.push(Item::Reply {
+                            segment,
+                            text: content,
+                            done: true,
+                        });
+                    }
+                    for call in row
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let (Some(tool_call_id), Some(name)) =
+                            (field(call, "tool_call_id"), field(call, "tool_name"))
+                        {
+                            transcript.items.push(Item::Tool {
+                                tool_call_id,
+                                name,
+                                ended: Some(RESTORED.into()),
+                                duration_ms: None,
+                            });
+                        }
+                    }
+                }
+                Some("tool") => {
+                    let id = field(row, "tool_call_id");
+                    let outcome = match row.get("is_error").and_then(Value::as_bool) {
+                        Some(true) => "error",
+                        Some(false) => "complete",
+                        None => RESTORED,
+                    };
+                    if let Some(Item::Tool { ended, .. }) =
+                        transcript.items.iter_mut().rev().find(|item| {
+                            matches!(item, Item::Tool { tool_call_id, .. } if Some(tool_call_id) == id.as_ref())
+                        })
+                    {
+                        *ended = Some(outcome.into());
+                    }
+                }
+                Some(_) => {}
+                None => return Err("a message has no role".into()),
+            }
+        }
+        if let Some(Value::Object(threads)) = answer.get("projection_thread_sequences") {
+            for (thread, seq) in threads {
+                if let Some(seq) = seq.as_u64() {
+                    transcript.applied.insert(thread.clone(), seq);
+                }
+            }
+        }
+        Ok(transcript)
     }
 
     /// Applies one `projection/envelope` notification.
@@ -571,6 +684,54 @@ impl<H: ToolHost> Worker<H> {
         }
         self.transcripts.insert(carried.session.clone(), transcript);
         self.bound.insert(carried.session, carried.bound);
+    }
+
+    /// Whether this worker shows `session_id` with anything in it yet.
+    pub fn shows(&self, session_id: &str) -> bool {
+        self.transcripts
+            .get(session_id)
+            .is_some_and(|transcript| !transcript.items().is_empty())
+    }
+
+    /// Opens a saved conversation's session only to read it (one of an earlier identity or bound
+    /// to another provider): no kernel list is set and no tool is registered, so nothing can run
+    /// in it, and it is not registered for sending.
+    pub fn open_to_read(&mut self, session_id: &str, bound: Bound) -> Result<(), OpenFailed> {
+        if self.closed.is_some() || self.connection.is_retired() {
+            return Err(OpenFailed::Retired);
+        }
+        session::open_to_read(&self.connection, session_id, CALL_TIMEOUT)
+            .map_err(OpenFailed::Open)?;
+        self.bound.insert(session_id.to_owned(), bound);
+        self.transcripts.entry(session_id.to_owned()).or_default();
+        Ok(())
+    }
+
+    /// Shows a saved conversation again, rebuilt from the runtime's transcript (`session/hydrate`),
+    /// unless this worker already shows it. The session must be open on this connection. When the
+    /// transcript cannot be read, the conversation says so and stays usable.
+    pub fn restore(&mut self, session_id: &str) {
+        if self.shows(session_id) {
+            return;
+        }
+        let rebuilt = self
+            .connection
+            .call(
+                "session/hydrate",
+                json!({"session_id": session_id}),
+                CALL_TIMEOUT,
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|answer| Transcript::hydrated(&answer));
+        let transcript = match rebuilt {
+            Ok(transcript) => transcript,
+            Err(_) => {
+                let mut transcript = Transcript::default();
+                transcript.notice(HYDRATE_FAILED);
+                transcript
+            }
+        };
+        self.transcripts.insert(session_id.to_owned(), transcript);
     }
 
     /// What a send captures when the person presses Send.
@@ -1420,6 +1581,109 @@ mod tests {
         for name in ["web-01", "deploy", "/etc", "s3cret"] {
             assert!(!block.contains(name), "{block}");
         }
+    }
+
+    /// History: a saved conversation is rebuilt from `session/hydrate` in the pinned runtime's
+    /// shape. The person's text comes apart from its context block, replies and reasoning are
+    /// shown, a reply's tool calls show with the outcome the runtime kept, tool results are not
+    /// shown, rows the runtime left out are said, and the threads' sequences in the answer are
+    /// not applied again when replayed live.
+    #[test]
+    fn a_saved_conversation_is_rebuilt_from_the_runtime() {
+        use super::super::context_block::Context;
+        let block = Context {
+            system: Some("Linux".into()),
+            window: Some("terminal".into()),
+            ..Context::default()
+        };
+        let answer = json!({
+            "session_id": "S",
+            "cursor": {"stream": "S", "seq": 40},
+            "messages": [
+                {"__octos_preview_omitted__": {"count": 3, "head_kept": 0, "tail_kept": 5}},
+                {"seq": 3, "role": "user", "turn_id": "T1", "thread_id": "T1",
+                 "content": format!("Why is nginx down?\n{}", block.text()),
+                 "persisted_at": "2026-12-18T00:00:00Z"},
+                {"seq": 4, "role": "assistant", "thread_id": "T1", "content": "",
+                 "reasoning_content": "Check the service.", "message_id": "m4",
+                 "tool_calls": [
+                     {"tool_call_id": "c1", "tool_name": "arcnix.server.processes"},
+                     {"tool_call_id": "c2", "tool_name": "arcnix.files.read"},
+                     {"tool_call_id": "c3", "tool_name": "arcnix.logs.read"}],
+                 "persisted_at": "2026-12-18T00:00:01Z"},
+                {"seq": 5, "role": "tool", "thread_id": "T1", "tool_call_id": "c1",
+                 "content": "TOOL-RESULT-MARK", "is_error": false,
+                 "persisted_at": "2026-12-18T00:00:02Z"},
+                {"seq": 6, "role": "tool", "thread_id": "T1", "tool_call_id": "c2",
+                 "content": "host:declined", "is_error": true,
+                 "persisted_at": "2026-12-18T00:00:02Z"},
+                {"seq": 7, "role": "assistant", "thread_id": "T1", "message_id": "m7",
+                 "content": "nginx is stopped.", "persisted_at": "2026-12-18T00:00:03Z"},
+                {"seq": 8, "role": "system", "content": "ignored",
+                 "persisted_at": "2026-12-18T00:00:03Z"},
+            ],
+            "projection_thread_sequences": {"T1": 12},
+        });
+        let mut transcript = Transcript::hydrated(&answer).unwrap();
+        let tool = |id: &str, name: &str, ended: &str| Item::Tool {
+            tool_call_id: id.into(),
+            name: name.into(),
+            ended: Some(ended.into()),
+            duration_ms: None,
+        };
+        assert_eq!(
+            transcript.items(),
+            [
+                Item::Notice(HYDRATE_OMITTED.into()),
+                Item::User {
+                    turn_id: "T1".into(),
+                    text: "Why is nginx down?".into(),
+                    confirmed: true,
+                },
+                Item::Context {
+                    turn_id: "T1".into(),
+                    context: block,
+                },
+                Item::Thinking {
+                    turn_id: "T1".into(),
+                    text: "Check the service.".into(),
+                },
+                tool("c1", "arcnix.server.processes", "complete"),
+                tool("c2", "arcnix.files.read", "error"),
+                tool("c3", "arcnix.logs.read", RESTORED),
+                Item::Reply {
+                    segment: "m7".into(),
+                    text: "nginx is stopped.".into(),
+                    done: true,
+                },
+            ]
+        );
+        assert!(!format!("{:?}", transcript.items()).contains("TOOL-RESULT-MARK"));
+        let replayed = envelope(
+            "S",
+            "T1",
+            12,
+            "assistant_persisted",
+            json!({
+                "assistant_segment_id": "m7", "text": "nginx is stopped."
+            }),
+        );
+        assert_eq!(transcript.apply(&replayed), Applied::Duplicate);
+        let next = envelope(
+            "S",
+            "T1",
+            13,
+            "turn_terminal",
+            json!({"outcome": "completed"}),
+        );
+        assert!(matches!(transcript.apply(&next), Applied::Applied(_)));
+
+        assert!(Transcript::hydrated(&json!({"session_id": "S"})).is_err());
+        assert!(Transcript::hydrated(&json!({"messages": [{"content": "x"}]})).is_err());
+        assert_eq!(
+            Transcript::hydrated(&json!({"messages": []})).unwrap(),
+            Transcript::default()
+        );
     }
 
     /// A host whose server connection the test drops or replaces: `None` while there is no live

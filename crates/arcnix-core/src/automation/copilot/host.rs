@@ -17,7 +17,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use super::connection::Event;
-use super::conversations::Index;
+use super::conversations::{Index, Refused, Standing};
 use super::executor::{self, Card, Decision, ToolClass, ToolHost};
 use super::reader::ReadDone;
 use super::runtime::{Layout, Snapshot};
@@ -71,6 +71,38 @@ pub enum Command {
     Refresh {
         server: String,
     },
+    /// Shows a saved conversation of the server: `session`, from History, or with `None` the most
+    /// recent one the server's identity can continue with the current provider, if any (design:
+    /// Conversations, Default). One this process has not shown yet is rebuilt from the runtime's
+    /// transcript. One of an earlier identity or another provider is opened only to be read.
+    Open {
+        server: String,
+        session: Option<String>,
+    },
+    /// Lists the server's conversations for History.
+    History {
+        server: String,
+    },
+    /// Renames a conversation of the server.
+    Rename {
+        server: String,
+        session: String,
+        title: String,
+    },
+}
+
+/// A conversation as History lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub session: String,
+    /// Empty while it has none.
+    pub title: String,
+    /// The provider it is bound to.
+    pub provider: String,
+    /// Unix seconds.
+    pub last_used: i64,
+    /// Why it can only be read, when it can.
+    pub read_only: Option<&'static str>,
 }
 
 /// Where messages go now, as the panel shows it: the runtime's recipient, what the person reads
@@ -150,6 +182,8 @@ impl Refusal {
 pub enum Done {
     /// Show this conversation: it was used or started.
     Shown(String),
+    /// The server's conversations, most recently used first.
+    History(Vec<Listed>),
     Nothing,
 }
 
@@ -167,6 +201,8 @@ pub struct ConversationView {
     pub registered: bool,
     /// Why the conversation can only be read, when it can.
     pub read_only: Option<&'static str>,
+    /// Its title; empty while it has none.
+    pub title: String,
 }
 
 /// The server as the saved configuration has it now.
@@ -401,6 +437,90 @@ impl<H: ToolHost> Host<H> {
         }
     }
 
+    /// The server's conversations for History, with what each allows now. Readable whatever the
+    /// server allows now: without an identity, every one is read-only.
+    fn listed(&self, server: &str) -> Vec<Listed> {
+        let identity = self.target(server).ok().map(|target| target.identity);
+        self.index
+            .history(server, identity.as_ref(), self.snapshot.recipient())
+            .into_iter()
+            .map(|(conversation, standing)| Listed {
+                read_only: match standing {
+                    Standing::Current => None,
+                    Standing::PreviousIdentity => Some(Refused::PreviousIdentity.message()),
+                    Standing::OtherRecipient => Some(Refused::OtherRecipient.message()),
+                },
+                session: conversation.session_id,
+                title: conversation.title,
+                provider: conversation.provider,
+                last_used: conversation.last_used,
+            })
+            .collect()
+    }
+
+    /// [`Command::Open`].
+    fn open(&mut self, server: &str, session: Option<String>) -> Result<Done, Refusal> {
+        let target = self.target(server)?;
+        let session = match session {
+            Some(session) => session,
+            None => match self
+                .index
+                .resume(&target.identity, self.snapshot.recipient())
+            {
+                Some(conversation) => conversation.session_id.clone(),
+                None => return Ok(Done::Nothing),
+            },
+        };
+        let listed = self
+            .listed(server)
+            .into_iter()
+            .find(|listed| listed.session == session)
+            .ok_or_else(|| Refusal::Open(Refused::Unknown.message().into()))?;
+        if !self.worker.shows(&session) {
+            if listed.read_only.is_none() {
+                self.ensure_open(&session, &target)?;
+            } else if self.worker.server_of(&session).is_none() {
+                let bound = Bound {
+                    conversation: session.clone(),
+                    server: server.to_owned(),
+                    account: target.profile.username.clone(),
+                };
+                self.worker
+                    .open_to_read(&session, bound)
+                    .map_err(|error| Refusal::Open(format!("{error:?}")))?;
+            }
+            self.worker.restore(&session);
+        }
+        Ok(Done::Shown(session))
+    }
+
+    /// A title as the index keeps it (design: Titles): redacted like what is sent automatically,
+    /// with the secrets of the server's live connection when it has one. The index cuts it to one
+    /// line of 60 characters. Titles are never sent anywhere.
+    fn redacted_title(&self, target: Option<&Target>, title: &str) -> String {
+        let secrets = target
+            .and_then(|target| {
+                self.worker
+                    .pool()
+                    .host()
+                    .current_secrets(&self.executor_identity(target))
+            })
+            .unwrap_or_default();
+        super::redaction::Redactor::new(secrets).text(title).0
+    }
+
+    /// Titles an untitled conversation from the person's first message.
+    fn title_untitled(&mut self, session: &str, target: &Target, text: &str) {
+        if self
+            .index
+            .conversation(session)
+            .is_some_and(|conversation| conversation.title.is_empty())
+        {
+            let title = self.redacted_title(Some(target), text);
+            let _ = self.index.set_title(session, &title);
+        }
+    }
+
     /// Registers the session with what the server allows now, unless that is what it holds.
     fn ensure_open(&mut self, session: &str, target: &Target) -> Result<(), Refusal> {
         self.index
@@ -487,12 +607,34 @@ impl<H: ToolHost> Host<H> {
                     permitted: &target.tools,
                 };
                 match self.worker.send_with(&checks, &ticket, &text, context) {
-                    Ok(Sent::Turn(_) | Sent::Steered | Sent::SteerRefused) => {
+                    Ok(sent) => {
                         let _ = self.index.touch(&session, now());
+                        if matches!(sent, Sent::Turn(_)) {
+                            self.title_untitled(&session, &target, &text);
+                        }
                         Ok(Done::Shown(session))
                     }
                     Err(error) => Err(Refusal::Send(error)),
                 }
+            }
+            Command::Open { server, session } => self.open(&server, session),
+            Command::History { server } => Ok(Done::History(self.listed(&server))),
+            Command::Rename {
+                server,
+                session,
+                title,
+            } => {
+                if !self.listed(&server).iter().any(|c| c.session == session) {
+                    return Err(Refusal::Index(
+                        super::conversations::Refused::Unknown.message().into(),
+                    ));
+                }
+                let target = self.target(&server).ok();
+                let title = self.redacted_title(target.as_ref(), &title);
+                self.index
+                    .set_title(&session, &title)
+                    .map_err(|error| Refusal::Index(format!("{error:#}")))?;
+                Ok(Done::History(self.listed(&server)))
             }
             Command::Stop { session } => {
                 self.worker
@@ -711,6 +853,11 @@ impl<H: ToolHost> Host<H> {
             running: self.worker.running(session).is_some(),
             registered: self.worker.ticket(session).is_some(),
             read_only,
+            title: self
+                .index
+                .conversation(session)
+                .map(|conversation| conversation.title.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -848,6 +995,288 @@ pub(crate) mod tests {
             expected,
             context: None,
         }
+    }
+
+    /// A message with its own text, as the panel sends it.
+    fn send_text<H: ToolHost>(host: &Host<H>, session: Option<&str>, text: &str) -> Command {
+        let Command::Send {
+            server,
+            session,
+            expected,
+            context,
+            ..
+        } = send(host, "server-1", session)
+        else {
+            unreachable!()
+        };
+        Command::Send {
+            server,
+            session,
+            text: text.into(),
+            expected,
+            context,
+        }
+    }
+
+    /// What the runtime keeps of a short conversation, as `session/hydrate` gives it.
+    fn kept(question: &str) -> Value {
+        serde_json::json!({
+            "session_id": "S",
+            "cursor": {"stream": "S", "seq": 9},
+            "messages": [
+                {"seq": 0, "role": "user", "thread_id": "T1", "content": question,
+                 "persisted_at": "2026-12-18T00:00:00Z"},
+                {"seq": 1, "role": "assistant", "thread_id": "T1", "message_id": "m1",
+                 "content": "nginx is stopped.", "persisted_at": "2026-12-18T00:00:01Z"},
+            ],
+            "projection_thread_sequences": {"T1": 5},
+        })
+    }
+
+    /// Arcnix started again over the same copilot folder and settings: a new runtime, whose
+    /// `session/hydrate` answers `transcript`, and a host that has shown nothing yet.
+    fn restarted<H: ToolHost>(host: Host<H>, transcript: Value) -> (Host<NoTools>, Asked) {
+        let Host {
+            snapshot,
+            layout,
+            settings,
+            provider,
+            ..
+        } = host;
+        let (connection, asked) = runtime(Box::new(move |method, params| {
+            if method == "session/hydrate" {
+                transcript.clone()
+            } else {
+                faithful(method, params)
+            }
+        }));
+        let worker = Worker::new(Arc::new(connection), &snapshot, Arc::new(NoTools));
+        let index = Index::load(layout.base()).unwrap();
+        let host = Host::new(worker, index, snapshot, layout, settings, provider);
+        (host, asked)
+    }
+
+    fn count(asked: &Asked, method: &str) -> usize {
+        methods(asked).iter().filter(|m| *m == method).count()
+    }
+
+    /// History (design: Conversations, Default): after a restart, opening the panel resumes the
+    /// most recently used conversation this identity can continue with this provider, rebuilt
+    /// from the runtime's transcript and registered for sending. A conversation shown already is
+    /// not rebuilt again. With none saved, nothing is resumed.
+    #[test]
+    fn opening_the_panel_resumes_the_latest_conversation_after_a_restart() {
+        let (mut host, _, _root) = host(Level::AskBeforeContent);
+        let Ok(Done::Shown(first)) = host.handle(send_text(&host, None, "First question")) else {
+            panic!("a conversation")
+        };
+        let Ok(Done::Shown(second)) = host.handle(send_text(&host, None, "Why is nginx down?"))
+        else {
+            panic!("a conversation")
+        };
+        host.index.touch(&second, now() + 60).unwrap();
+
+        let (mut host, asked) = restarted(host, kept("Why is nginx down?"));
+        let resume = Command::Open {
+            server: "server-1".into(),
+            session: None,
+        };
+        assert_eq!(host.handle(resume.clone()), Ok(Done::Shown(second.clone())));
+        let view = host.view("server-1", &second);
+        assert!(view.registered && view.read_only.is_none());
+        assert_eq!(view.title, "Why is nginx down?");
+        assert_eq!(
+            view.items,
+            [
+                Item::User {
+                    turn_id: "T1".into(),
+                    text: "Why is nginx down?".into(),
+                    confirmed: true,
+                },
+                Item::Reply {
+                    segment: "m1".into(),
+                    text: "nginx is stopped.".into(),
+                    done: true,
+                },
+            ]
+        );
+        assert_eq!(registered_tools(&asked), [10]);
+        assert_eq!(count(&asked, "session/hydrate"), 1);
+        assert_eq!(host.handle(resume), Ok(Done::Shown(second.clone())));
+        assert_eq!(count(&asked, "session/hydrate"), 1, "shown already");
+
+        // From History: the other one, rebuilt in turn.
+        assert_eq!(
+            host.handle(Command::Open {
+                server: "server-1".into(),
+                session: Some(first.clone()),
+            }),
+            Ok(Done::Shown(first))
+        );
+        assert_eq!(count(&asked, "session/hydrate"), 2);
+
+        let (mut fresh, _, _root) = super::tests::host(Level::AskBeforeContent);
+        assert_eq!(
+            fresh.handle(Command::Open {
+                server: "server-1".into(),
+                session: None,
+            }),
+            Ok(Done::Nothing)
+        );
+        assert!(matches!(
+            fresh.handle(Command::Open {
+                server: "server-1".into(),
+                session: Some("_main:api:00000000-0000-4000-8000-000000000000".into()),
+            }),
+            Err(Refusal::Open(_))
+        ));
+    }
+
+    /// History lists the server's conversations, most recent first, with those of another
+    /// provider or an earlier identity read-only. Opening one of those only reads it: its session
+    /// is opened without a kernel list or registered tools, and nothing can be sent in it.
+    #[test]
+    fn history_opens_other_providers_and_identities_read_only() {
+        let (mut host, _, _root) = host(Level::AskBeforeContent);
+        let Ok(Done::Shown(current)) = host.handle(send_text(&host, None, "Current")) else {
+            panic!("a conversation")
+        };
+        let identity = host.target("server-1").unwrap().identity;
+        let other = host
+            .index
+            .start("server-1", &identity, "recipient-b", "Other AI", now() + 10)
+            .unwrap()
+            .session_id;
+        let earlier: Identity =
+            serde_json::from_value(serde_json::json!("sha256:earlier")).unwrap();
+        let previous = host
+            .index
+            .start(
+                "server-1",
+                &earlier,
+                host.snapshot.recipient(),
+                "Custom",
+                now() + 5,
+            )
+            .unwrap()
+            .session_id;
+
+        let (mut host, asked) = restarted(host, kept("Earlier question"));
+        let Ok(Done::History(listed)) = host.handle(Command::History {
+            server: "server-1".into(),
+        }) else {
+            panic!("History")
+        };
+        // Most recent first; the fixture's own older conversations follow.
+        let order: Vec<&str> = listed.iter().take(3).map(|l| l.session.as_str()).collect();
+        assert_eq!(order, [other.as_str(), previous.as_str(), current.as_str()]);
+        assert_eq!(listed[0].provider, "Other AI");
+        assert_eq!(listed[0].read_only, Some(Refused::OtherRecipient.message()));
+        assert_eq!(
+            listed[1].read_only,
+            Some(Refused::PreviousIdentity.message())
+        );
+        assert_eq!(listed[2].read_only, None);
+        assert_eq!(listed[2].title, "Current");
+
+        for session in [&other, &previous] {
+            assert_eq!(
+                host.handle(Command::Open {
+                    server: "server-1".into(),
+                    session: Some(session.clone()),
+                }),
+                Ok(Done::Shown(session.clone()))
+            );
+            let view = host.view("server-1", session);
+            assert!(view.read_only.is_some() && !view.registered);
+            assert!(matches!(
+                &view.items[..],
+                [Item::User { .. }, Item::Reply { .. }]
+            ));
+            assert!(matches!(
+                host.handle(send_text(&host, Some(session), "more")),
+                Err(Refusal::Send(SendError::Blocked(Blocked::Conversation(_))))
+            ));
+        }
+        assert_eq!(count(&asked, "session/open"), 2);
+        assert_eq!(count(&asked, "session/hydrate"), 2);
+        assert_eq!(
+            count(&asked, "peer/tools/register"),
+            0,
+            "nothing registered"
+        );
+        assert_eq!(count(&asked, "session/tool_list/get"), 0);
+        assert_eq!(count(&asked, "turn/start"), 0, "nothing sent");
+    }
+
+    /// A host whose server connection holds the login `hunter2`.
+    struct Login;
+    impl ToolHost for Login {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Err("not in this test".into())
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(vec!["hunter2".into()])
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(vec!["hunter2".into()])
+        }
+    }
+
+    /// Titles (design: Titles): taken from the person's first message after redaction, cut to one
+    /// line of 60 characters, and editable. A later message keeps it; a rename is redacted the same
+    /// way. Titles stay in the index: nothing sends them to the runtime.
+    #[test]
+    fn titles_come_from_the_first_message_redacted_and_can_be_renamed() {
+        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Login);
+        let first = "Log in with hunter2 and password=Sw0rdfish-91 then check why nginx keeps failing every night";
+        let Ok(Done::Shown(session)) = host.handle(send_text(&host, None, first)) else {
+            panic!("a conversation")
+        };
+        let title = host.view("server-1", &session).title;
+        assert!(
+            !title.contains("hunter2") && !title.contains("Sw0rdfish"),
+            "{title}"
+        );
+        assert!(title.starts_with("Log in with [redacted:known]"), "{title}");
+        assert_eq!(
+            title.chars().count(),
+            super::super::conversations::MAX_TITLE_CHARS
+        );
+        host.handle(send_text(&host, Some(&session), "A later message"))
+            .unwrap();
+        assert_eq!(host.view("server-1", &session).title, title);
+
+        let Ok(Done::History(listed)) = host.handle(Command::Rename {
+            server: "server-1".into(),
+            session: session.clone(),
+            title: "  Nginx   502s\nfor hunter2 TITLE-MARK".into(),
+        }) else {
+            panic!("renamed")
+        };
+        assert_eq!(
+            listed[0].title,
+            "Nginx 502s for [redacted:known] TITLE-MARK"
+        );
+        assert_eq!(host.view("server-1", &session).title, listed[0].title);
+        let index =
+            std::fs::read_to_string(host.layout.base().join(super::super::conversations::FILE))
+                .unwrap();
+        assert!(index.contains("TITLE-MARK") && !index.contains("hunter2"));
+        let written = format!("{:?}", asked.lock().unwrap());
+        assert!(
+            !written.contains("TITLE-MARK"),
+            "a title never goes to the runtime"
+        );
+        assert_eq!(count(&asked, "session/title.set"), 0);
+        assert!(matches!(
+            host.handle(Command::Rename {
+                server: "server-1".into(),
+                session: "_main:api:00000000-0000-4000-8000-000000000000".into(),
+                title: "x".into(),
+            }),
+            Err(Refusal::Index(_))
+        ));
     }
 
     #[test]
