@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::automation::copilot_desktop::{self, MessageContext};
 use crate::i18n::desktop as i18n;
-use crate::i18n::desktop::{icon_action, text_action};
+use crate::i18n::desktop::icon_action;
 use crate::*;
 
 /// A server tab's panel. It is kept with the server's session, so it stays as it was while the
@@ -32,6 +32,8 @@ use crate::*;
 #[derive(Clone, Default)]
 pub(crate) struct Panel {
     pub(crate) open: bool,
+    /// Per-server display preference only. Never changes the context of a message.
+    pub(crate) show_context: bool,
     pub(crate) composer: String,
     /// The conversation shown: its session id. `None` starts a new one with the next message.
     pub(crate) conversation: Option<String>,
@@ -830,7 +832,20 @@ fn recipient_label(s: &State) -> String {
     }
 }
 
-/// The recipient label as the header shows it: the provider and model, then where it goes.
+/// The short header uses the active route, even after a change in another window.
+/// Keep the full label available in the details and on consent cards.
+fn model_text(label: &str) -> String {
+    if let Some((route, url)) = label.rsplit_once(" · ")
+        && url.contains("://")
+        && let Some((_, model)) = route.split_once(" · ")
+        && !model.is_empty()
+    {
+        return model.to_owned();
+    }
+    label.to_owned()
+}
+
+/// Expanded provider details.
 fn recipient_text(label: &str) -> String {
     let parts: Vec<&str> = label.split(" · ").collect();
     match parts.split_last() {
@@ -1948,6 +1963,7 @@ fn activity_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
 /// A row of the conversation. Rows are kept while their content changes (a reply streams in, an
 /// activity gains steps), so everything shown is bound to the row's value.
 fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
+    let state = ui.state;
     let kind = row.get().1.kind();
     let user = |row: &(usize, Row)| match &row.1 {
         Row::User { text, .. } => text.clone(),
@@ -1978,10 +1994,12 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
                     Row::User { attached, .. } => attached.clone(),
                     _ => Vec::new(),
                 })),
-                chip_row(row.map(|row| match &row.1 {
-                    Row::User { context, .. } => context.clone(),
-                    _ => Vec::new(),
-                })),
+                when(state.map(|s| panel(s).show_context), move || {
+                    chip_row(row.map(|row| match &row.1 {
+                        Row::User { context, .. } => context.clone(),
+                        _ => Vec::new(),
+                    }))
+                }),
             ))
         }),
         (kind == 1).then(|| {
@@ -2170,7 +2188,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 text().class("copilot-target").content(
                     state.map(|s| server(s).map(|(p, _)| p.name.clone()).unwrap_or_default()),
                 ),
-                icon_action("History", Icon::List)
+                icon_action("History", Icon::History)
                     .class(state.map(|s| {
                         if panel(s).history.is_some() {
                             "icon-button copilot-history-toggle active"
@@ -2180,9 +2198,8 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         .to_owned()
                     }))
                     .on_press(move || history.copilot_history()),
-                // A narrow panel shows its icon only; the button keeps its name.
-                text_action("New conversation", Icon::Plus)
-                    .class("button compact with-icon copilot-new")
+                icon_action("New conversation", Icon::Plus)
+                    .class("icon-button")
                     .on_press(move || new.copilot_new_conversation()),
                 icon_action("Close Copilot", Icon::Close)
                     .class("icon-button")
@@ -2198,20 +2215,43 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         }
                         .to_owned()
                     })),
-                    text().content(i18n::bind(state.map(|s| {
-                        server(s)
-                            .and_then(|(_, level)| level)
-                            .map(level_label)
-                            .unwrap_or_default()
-                            .to_owned()
-                    }))),
+                    text()
+                        .class("copilot-model")
+                        .content(state.map(|s| model_text(&recipient_label(s)))),
+                    sapid::button()
+                        .class("copilot-activity-summary copilot-context-toggle")
+                        .name(i18n::bind("Permissions and message context"))
+                        .pressed(state.map(|s| panel(s).show_context))
+                        .fill((
+                            text().content(i18n::bind("Context")),
+                            text().class("copilot-activity-chevron"),
+                        ))
+                        .on_press(move || {
+                            state.revise(|s| {
+                                let panel = panel_mut(s);
+                                panel.show_context = !panel.show_context;
+                            });
+                        }),
                 )),
-                text()
-                    .class("copilot-destination")
-                    .selectable(true)
-                    .content(state.map(|s| recipient_text(&recipient_label(s)))),
+                when(state.map(|s| panel(s).show_context), move || {
+                    col().class("copilot-context-details").fill((
+                        text().content(i18n::bind(state.map(|s| {
+                            server(s)
+                                .and_then(|(_, level)| level)
+                                .map(level_label)
+                                .unwrap_or_default()
+                                .to_owned()
+                        }))),
+                        text()
+                            .class("copilot-destination")
+                            .selectable(true)
+                            .content(state.map(|s| recipient_text(&recipient_label(s)))),
+                    ))
+                }),
             )),
-            title_row(titles),
+            when(state.map(|s| panel(s).history.is_none()), move || {
+                title_row(titles.clone())
+            }),
             when(
                 state.map(|s| current_status(s).message().is_some()),
                 move || {
@@ -2336,7 +2376,9 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
             }),
             col().class("copilot-compose").fill((
                 attachment_chips(ui.clone()),
-                chip_row(state.map(composer_chips)),
+                when(state.map(|s| panel(s).show_context), move || {
+                    chip_row(state.map(composer_chips))
+                }),
                 sapid::text_field()
                     .class("copilot-input")
                     .multiline(true)
@@ -3263,9 +3305,15 @@ mod tests {
         }
     }
 
-    /// The header shows the provider and model, then where messages go.
+    /// The compact header shows the model. Its details still name the full destination.
     #[test]
     fn the_header_names_the_provider_model_and_destination() {
+        assert_eq!(
+            model_text("DeepSeek · deepseek-chat · https://api.deepseek.com"),
+            "deepseek-chat"
+        );
+        assert_eq!(model_text("Custom"), "Custom");
+        assert_eq!(model_text(""), "");
         assert_eq!(
             recipient_text("DeepSeek · deepseek-chat · https://api.deepseek.com"),
             "DeepSeek / deepseek-chat · https://api.deepseek.com"
@@ -3374,6 +3422,45 @@ mod tests {
             out
         };
         let has = |texts: &[String], text: &str| texts.iter().any(|t| t == text);
+
+        // A short header and no repeated context by default. Expanding shows the actual
+        // fields on the sent message. History never shows the active title above its list.
+        let view = View {
+            registered: true,
+            title: "Current conversation".into(),
+            items: vec![
+                user("T0", "A test"),
+                Item::Context {
+                    turn_id: "T0".into(),
+                    context: MessageContext {
+                        system: Some("Linux".into()),
+                        ..MessageContext::default()
+                    },
+                },
+            ],
+            ..View::default()
+        };
+        state.revise(|s| {
+            s.copilot.views = Arc::new(HashMap::from([("S1".to_owned(), view)]));
+        });
+        let texts = visible();
+        assert!(has(&texts, "deepseek-chat"), "{texts:?}");
+        assert!(has(&texts, "Current conversation"), "{texts:?}");
+        assert!(!has(&texts, "System: Linux"));
+        assert!(!texts.iter().any(|t| t.contains("api.deepseek.com")));
+        state.revise(|s| s.copilot_panel.show_context = true);
+        let texts = visible();
+        assert!(has(&texts, "System: Linux"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("api.deepseek.com")));
+        state.revise(|s| {
+            s.copilot_panel.show_context = false;
+            s.copilot_panel.history = Some(Vec::new());
+        });
+        let texts = visible();
+        assert!(has(&texts, "History"), "{texts:?}");
+        assert!(!has(&texts, "Current conversation"));
+        state.revise(|s| s.copilot_panel.history = None);
+        assert!(has(&visible(), "Current conversation"));
 
         // Running, reading the logs, with a card waiting.
         let mut items = vec![

@@ -48,6 +48,7 @@ icons! {
     Syntra => "syntra", "office";
     Grid => "grid", "grid";
     List => "list";
+    History => "history";
     Archive => "archive";
     Sidebar => "sidebar";
     Copy => "copy";
