@@ -1578,4 +1578,120 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// Review 4, P1: the names policy applies while the response has the fields it knows, before
+    /// redaction can rename a key that holds a known secret. For every parent and leaf key of
+    /// the process and disk responses as a known secret, with names off the final reply keeps no
+    /// owner or path; on, it keeps them. Either way no known secret is sent, the aliases' own
+    /// included.
+    #[test]
+    fn the_names_policy_holds_when_a_known_secret_renames_a_key() {
+        struct Source(String);
+        impl ToolHost for Source {
+            fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+                Some(vec![self.0.clone()])
+            }
+            fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {
+                Ok(match read.args {
+                    super::super::args::Args::Processes => serde_json::json!({"total": 2,
+                    "processes": [
+                        {"pid": 1, "uid": 0, "program": "systemd"},
+                        {"pid": 7, "uid": 4242, "program": "/home/MARK/bin/tool"},
+                    ]}),
+                    _ => serde_json::json!({
+                        "disks": [{"path": "/dev/MARKa", "model": "QEMU", "partitions": [
+                            {"path": "/dev/MARKa1", "mounts": ["/", "/srv/MARK"], "pool": "/dev/MARKvg"},
+                        ]}],
+                        "pools": [{"path": "/dev/MARKvg", "stores": ["/dev/MARKa1"], "volumes": [
+                            {"source": "/dev/mapper/MARKvg-data", "target": "/srv/MARKdata", "kind": "xfs"},
+                        ]}],
+                        "filesystems": [
+                            {"source": "/dev/MARKa1", "target": "/", "kind": "ext4"},
+                            {"source": "nfs.MARK.example:/export", "target": "/mnt/MARK", "kind": "nfs"},
+                        ],
+                    }),
+                })
+            }
+        }
+        let reply = |send_names: bool, secret: &str, tool: &str| {
+            let (mut host, asked, _root) =
+                host_with(Level::AskBeforeContent, Source(secret.into()));
+            let store = ConfigStore::at(host.settings.clone());
+            let mut config = store.load().unwrap();
+            let saved = servers::identity(&config, &config.servers[0]).unwrap();
+            let permission = Permission {
+                level: Level::AskBeforeContent,
+                send_names,
+            };
+            set_permission(&mut config.servers[0], &saved, permission);
+            store.save(&config).unwrap();
+            host.handle(connected(&host, "server-1", 1)).unwrap();
+            let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+                panic!("a conversation")
+            };
+            let mut call = read_call(&host, &session, 1);
+            let Event::Inbound(ref mut inbound) = call else {
+                panic!("a call")
+            };
+            let args = serde_json::json!({});
+            inbound.params["name"] = tool.into();
+            inbound.params["args_digest"] = super::super::canonical::args_digest(&args).into();
+            inbound.params["args"] = args;
+            inbound.params["confirm_required"] = false.into();
+            host.on_event(call);
+            host.finish_reads();
+            assert!(
+                host.view("server-1", &session).cards.is_empty(),
+                "automatic"
+            );
+            let sent = results(&asked);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["ok"], true, "{}", sent[0]);
+            sent[0].to_string()
+        };
+        let keys = [
+            ("arcnix.server.processes", "processes"),
+            ("arcnix.server.processes", "uid"),
+            ("arcnix.server.processes", "program"),
+            ("arcnix.server.disks", "disks"),
+            ("arcnix.server.disks", "partitions"),
+            ("arcnix.server.disks", "mounts"),
+            ("arcnix.server.disks", "pool"),
+            ("arcnix.server.disks", "pools"),
+            ("arcnix.server.disks", "stores"),
+            ("arcnix.server.disks", "volumes"),
+            ("arcnix.server.disks", "filesystems"),
+            ("arcnix.server.disks", "path"),
+            ("arcnix.server.disks", "source"),
+            ("arcnix.server.disks", "target"),
+            // Values the policy itself puts in.
+            ("arcnix.server.disks", "path-1"),
+            ("arcnix.server.processes", "user-1"),
+        ];
+        for (tool, secret) in keys {
+            let hidden = reply(false, secret, tool);
+            assert!(!hidden.contains("MARK"), "{tool} {secret}: {hidden}");
+            assert!(!hidden.contains("4242"), "{tool} {secret}: {hidden}");
+            assert!(
+                !hidden.contains(&format!("\"{secret}\"")),
+                "{secret} sent: {hidden}"
+            );
+            let shown = reply(true, secret, tool);
+            assert!(shown.contains("MARK"), "{tool} {secret}: {shown}");
+        }
+        // Without a collision: stable aliases, and root and / kept.
+        let processes = reply(false, "unrelated-s3cret", "arcnix.server.processes");
+        assert!(processes.contains("\"uid\":0") && processes.contains("\"uid\":\"user-1\""));
+        assert!(processes.contains("\"program\":\"tool\""), "{processes}");
+        let disks = reply(false, "unrelated-s3cret", "arcnix.server.disks");
+        assert!(disks.contains("\"target\":\"/\"") && disks.contains("\"mounts\":[\"/\""));
+        let pool = |text: &str, key: &str| {
+            let at = text.find(key).unwrap() + key.len();
+            text[at..].split('"').nth(1).unwrap().to_owned()
+        };
+        assert_eq!(
+            pool(&disks, "\"pool\":"),
+            pool(&disks, "\"pools\":[{\"path\":")
+        );
+    }
 }

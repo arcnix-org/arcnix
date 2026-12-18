@@ -138,7 +138,8 @@ type Shared<S> = Arc<Mutex<S>>;
 enum Slot<S> {
     /// Its session is being opened, outside the lock, by the read holding this token.
     Opening(u64),
-    Open(Shared<S>, Arc<dyn Fn() + Send + Sync>),
+    /// A session, opened through the registration numbered first: it serves no other.
+    Open(u64, Shared<S>, Arc<dyn Fn() + Send + Sync>),
 }
 
 /// The copilot's [`ToolHost`] over [`Connect`] openers: one per server, for its connection now,
@@ -240,35 +241,65 @@ impl<C: Connect> ServerReads<C> {
     /// Whatever the open's outcome, the opening slot it put in is taken out again unless the
     /// session replaces it, so a read stopped or failed while opening leaves the link free for the
     /// next one. A slot put in by another read (after a close) is left alone.
-    fn session(&self, opener: &C, read: &Fetch<'_>) -> Result<Option<Shared<C::Session>>, String> {
-        let token = {
+    ///
+    /// A session serves only reads of the registration that opened it. One left from an earlier
+    /// registration (the server's connection was replaced under the same identity) is shut down,
+    /// outside the lock, and a new one is opened through `opener`, numbered `registration`. A
+    /// session that finishes opening after its registration was replaced is shut down unused.
+    fn session(
+        &self,
+        registration: u64,
+        opener: &C,
+        read: &Fetch<'_>,
+    ) -> Result<Option<Shared<C::Session>>, String> {
+        let (token, obsolete) = {
             let mut links = lock(&self.links);
             if read.cancel.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            match links.get(&read.link) {
-                Some(Slot::Open(session, _)) => return Ok(Some(Arc::clone(session))),
-                Some(Slot::Opening(_)) => return Err("The connection is still opening.".into()),
-                None => {
-                    let token = self.next.fetch_add(1, Ordering::Relaxed);
-                    links.insert(read.link, Slot::Opening(token));
-                    token
+            let obsolete = match links.get(&read.link) {
+                Some(Slot::Open(number, session, _)) if *number == registration => {
+                    return Ok(Some(Arc::clone(session)));
                 }
-            }
+                Some(Slot::Open(..)) => match links.remove(&read.link) {
+                    Some(Slot::Open(_, _, interrupt)) => Some(interrupt),
+                    _ => None,
+                },
+                Some(Slot::Opening(_)) => return Err("The connection is still opening.".into()),
+                None => None,
+            };
+            let token = self.next.fetch_add(1, Ordering::Relaxed);
+            links.insert(read.link, Slot::Opening(token));
+            (token, obsolete)
         };
+        if let Some(interrupt) = obsolete {
+            interrupt();
+        }
         let opened = opener.open();
+        let current = self
+            .opener(read.identity)
+            .is_some_and(|(number, _)| number == registration);
         let mut links = lock(&self.links);
         let ours = matches!(links.get(&read.link), Some(Slot::Opening(t)) if *t == token);
         if ours {
             links.remove(&read.link);
         }
-        let wanted = ours && !read.cancel.load(Ordering::Acquire);
+        let wanted = ours && current && !read.cancel.load(Ordering::Acquire);
         match opened {
             Ok((session, interrupt)) if wanted => {
                 let session = Arc::new(Mutex::new(session));
                 let interrupt: Arc<dyn Fn() + Send + Sync> = Arc::from(interrupt);
-                links.insert(read.link, Slot::Open(Arc::clone(&session), interrupt));
+                links.insert(
+                    read.link,
+                    Slot::Open(registration, Arc::clone(&session), interrupt),
+                );
                 Ok(Some(session))
+            }
+            Ok((_, interrupt)) if ours && !current => {
+                // Its registration was replaced while it opened: it serves nobody.
+                drop(links);
+                interrupt();
+                Err("The server's connection changed during the read.".into())
             }
             Ok((_, interrupt)) => {
                 // Closed or unwanted while it opened: it never serves a read.
@@ -283,8 +314,8 @@ impl<C: Connect> ServerReads<C> {
     /// Drops the link's session if it is still `session`, and shuts its connection down.
     fn evict(&self, link: Link, session: &Shared<C::Session>) {
         let mut links = lock(&self.links);
-        if matches!(links.get(&link), Some(Slot::Open(open, _)) if Arc::ptr_eq(open, session))
-            && let Some(Slot::Open(_, interrupt)) = links.remove(&link)
+        if matches!(links.get(&link), Some(Slot::Open(_, open, _)) if Arc::ptr_eq(open, session))
+            && let Some(Slot::Open(_, _, interrupt)) = links.remove(&link)
         {
             drop(links);
             interrupt();
@@ -305,7 +336,7 @@ impl<C: Connect> ToolHost for ServerReads<C> {
     fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String> {
         let (registration, opener) = self.opener(read.identity).ok_or_else(not_connected)?;
         note(read, registration)?;
-        let Some(session) = self.session(&opener, read)? else {
+        let Some(session) = self.session(registration, &opener, read)? else {
             return Err("The read is no longer wanted.".into());
         };
         let mut guard = lock(&session);
@@ -327,7 +358,7 @@ impl<C: Connect> ToolHost for ServerReads<C> {
 
     fn close(&self, link: Link, _: &Identity) {
         let slot = lock(&self.links).remove(&link);
-        if let Some(Slot::Open(_, interrupt)) = slot {
+        if let Some(Slot::Open(_, _, interrupt)) = slot {
             interrupt();
         }
     }
@@ -541,6 +572,91 @@ mod tests {
         assert!(unbound.get().is_none() && unread.get().is_none());
     }
 
+    /// Review 4, P2: a link's cached session serves only the registration that opened it. Once
+    /// another registration replaces it under the same identity and epoch, the next read on the
+    /// link shuts the old session down and opens one through the new registration, whose secrets
+    /// its result is then redacted with.
+    #[test]
+    fn a_cached_session_serves_only_the_registration_that_opened_it() {
+        let reads = ServerReads::<Fake>::default();
+        let id = identity("a", "deploy", 1);
+        let go = AtomicBool::new(false);
+        let fetch = |served: &OnceLock<u64>| {
+            reads.fetch(&Fetch {
+                link: Link(1),
+                args: &Args::Processes,
+                identity: &id,
+                cancel: &go,
+                registration: served,
+                limit: 1024,
+            })
+        };
+        let first = Fake::new("a", "deploy", 1);
+        let first_interrupted = Arc::clone(&first.interrupted);
+        reads.connected(first);
+        assert_eq!(fetch(&OnceLock::new()), Ok(json!({"session": 0})));
+
+        // Same identity and epoch; its sessions are numbered from 10.
+        let second = Fake::new("a", "deploy", 1);
+        second.opened.store(10, Ordering::SeqCst);
+        let second_opened = Arc::clone(&second.opened);
+        let now = reads.connected(second);
+        let served = OnceLock::new();
+        assert_eq!(fetch(&served), Ok(json!({"session": 10})), "a new session");
+        assert_eq!(
+            first_interrupted.load(Ordering::SeqCst),
+            1,
+            "the old one shut down"
+        );
+        assert_eq!(served.get(), Some(&now));
+        assert_eq!(
+            reads.known_secrets(&id, Some(now)),
+            Some(vec!["s3cret".into()])
+        );
+        assert_eq!(
+            fetch(&OnceLock::new()),
+            Ok(json!({"session": 10})),
+            "then reused"
+        );
+        assert_eq!(second_opened.load(Ordering::SeqCst), 11, "opened once");
+        assert_eq!(reads.open_links(), 1);
+    }
+
+    /// Review 4, P2: a session that finishes opening after its registration was replaced serves
+    /// nobody: it is shut down, its read fails, and the link's next read opens one through the
+    /// registration in place.
+    #[test]
+    fn a_session_opened_for_a_replaced_registration_is_not_kept() {
+        let reads = Arc::new(ServerReads::<Fake>::default());
+        let first = Fake::new("a", "deploy", 1);
+        let first_interrupted = Arc::clone(&first.interrupted);
+        let (release, hold) = mpsc::channel();
+        let (entered, opening) = mpsc::channel();
+        first.hold.lock().unwrap().push(hold);
+        first.entered.lock().unwrap().push(entered);
+        reads.connected(first);
+        let reader = Arc::clone(&reads);
+        let pending = std::thread::spawn(move || {
+            let go = AtomicBool::new(false);
+            reader.fetch(&read(1, &identity("a", "deploy", 1), &go))
+        });
+        opening.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = Fake::new("a", "deploy", 1);
+        second.opened.store(10, Ordering::SeqCst);
+        reads.connected(second);
+        release.send(()).unwrap();
+        assert!(pending.join().unwrap().is_err());
+        assert_eq!(
+            first_interrupted.load(Ordering::SeqCst),
+            1,
+            "shut down unused"
+        );
+        assert_eq!(reads.open_links(), 0);
+        let go = AtomicBool::new(false);
+        let id = identity("a", "deploy", 1);
+        assert_eq!(reads.fetch(&read(1, &id, &go)), Ok(json!({"session": 10})));
+    }
+
     /// A read already told to stop opens nothing. A link closed while its session opens never
     /// gets it: the session is shut down as soon as it opens.
     #[test]
@@ -706,7 +822,7 @@ mod tests {
             (1, 0)
         );
         let current = match &lock(&reads.links)[&Link(1)] {
-            Slot::Open(session, _) => Arc::clone(session),
+            Slot::Open(_, session, _) => Arc::clone(session),
             Slot::Opening(_) => panic!("open"),
         };
         reads.evict(Link(1), &current);

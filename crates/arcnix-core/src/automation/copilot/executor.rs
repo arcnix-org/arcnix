@@ -907,6 +907,20 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             return self.answer(&mut inner, call_id, Err(Kind::NotConnected));
         };
         let redactor = Redactor::new(known);
+        // An automatic response names no account or path while the server's Send names and paths
+        // automatically is off: its registration says so. This goes first, while the response
+        // has the fields the policy knows (redaction may rename a key that holds a secret);
+        // redaction then covers what the policy kept, and anything it put in.
+        let names_sent = inner
+            .context
+            .sessions
+            .get(&call.session_id)
+            .is_some_and(|session| super::servers::names_sent(&session.tools));
+        let result = if inner.records[call_id].binding.class == ToolClass::Metadata && !names_sent {
+            super::names::conceal(args, result)
+        } else {
+            result
+        };
         // Content is redacted as one text with the context the reader sent, then cut back to the
         // range (see `redaction`); the context goes no further.
         let (redacted, redactions) = match inner.records[call_id].binding.class {
@@ -917,19 +931,6 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 }
             },
             ToolClass::Metadata | ToolClass::Draft => redactor.value(&result),
-        };
-        // An automatic response names no account or path while the server's Send names and paths
-        // automatically is off: its registration says so.
-        let names_sent = inner
-            .context
-            .sessions
-            .get(&call.session_id)
-            .is_some_and(|session| super::servers::names_sent(&session.tools));
-        let redacted = if inner.records[call_id].binding.class == ToolClass::Metadata && !names_sent
-        {
-            super::names::conceal(args, redacted)
-        } else {
-            redacted
         };
         // Redacted whole, then held to the tool's limits.
         let redacted = match args::fit(args, redacted) {
