@@ -96,6 +96,8 @@ pub(crate) struct View {
     pub(crate) read_only: Option<&'static str>,
     /// Its title; empty while it has none.
     pub(crate) title: String,
+    /// The provider it is bound to, while that is another than the runtime's.
+    pub(crate) other_provider: Option<String>,
 }
 
 /// The design's States table, for one server tab, in the order the panel checks them.
@@ -401,6 +403,23 @@ pub(crate) fn resume_command(s: &mut State) -> Option<Command> {
         server,
         session: None,
     })
+}
+
+/// What continuing a conversation with the current provider sends, said before it is done
+/// (design: Recipient binding): the provider, and the whole history with its tool results.
+pub(crate) fn continue_text(s: &State) -> Option<String> {
+    let view = view(s)?;
+    view.other_provider.as_ref()?;
+    let tools = view
+        .items
+        .iter()
+        .filter(|item| matches!(item, Item::Tool { .. }))
+        .count();
+    Some(format!(
+        "Continue this conversation with {}? With your next message, its whole history goes there, including {} tool results and any summaries.",
+        recipient_label(s),
+        tools
+    ))
 }
 
 /// A conversation's title as the panel shows it.
@@ -946,6 +965,24 @@ impl Ui {
             server,
             session: Some(session),
         });
+    }
+
+    /// Continue with this provider: the conversation shown, bound to another provider, is bound
+    /// to the one the panel names now.
+    fn copilot_continue(&self) {
+        let command = self.state.with(|s| {
+            let server = s.selected.clone()?;
+            let session = panel(s).conversation.clone()?;
+            let expected = s.copilot.destination.as_ref()?.expected(&server);
+            Some(Command::Continue {
+                server,
+                session,
+                expected,
+            })
+        });
+        if let Some(command) = command {
+            self.copilot_command(command);
+        }
     }
 
     /// Starts renaming the conversation shown, with its title.
@@ -1734,19 +1771,37 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         .on_press(move || restart.start_copilot())
                 },
             ),
-            when(
-                state.map(|s| view(s).and_then(|v| v.read_only).is_some()),
-                move || {
-                    text()
-                        .class("copilot-status subtle")
-                        .content(i18n::bind(state.map(|s| {
-                            view(s)
-                                .and_then(|v| v.read_only)
-                                .unwrap_or_default()
-                                .to_owned()
-                        })))
-                },
-            ),
+            fragment((
+                when(
+                    state.map(|s| view(s).and_then(|v| v.read_only).is_some()),
+                    move || {
+                        text()
+                            .class("copilot-status subtle")
+                            .content(i18n::bind(state.map(|s| {
+                                view(s)
+                                    .and_then(|v| v.read_only)
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            })))
+                    },
+                ),
+                when(state.map(|s| continue_text(s).is_some()), {
+                    let ui = conversation.clone();
+                    move || {
+                        let ui = ui.clone();
+                        col().class("copilot-status copilot-continue").fill((
+                            text().content(i18n::bind(
+                                state.map(|s| continue_text(s).unwrap_or_default()),
+                            )),
+                            sapid::button()
+                                .class("button compact primary")
+                                .label(i18n::bind("Continue with this provider"))
+                                .enabled(state.map(|s| current_status(s) == Status::Ready))
+                                .on_press(move || ui.copilot_continue()),
+                        ))
+                    }
+                }),
+            )),
             when(state.map(|s| panel(s).history.is_some()), {
                 let ui = conversation.clone();
                 move || history_widget(ui.clone())
@@ -2004,6 +2059,7 @@ mod tests {
         registered: false,
         read_only: None,
         title: String::new(),
+        other_provider: None,
     };
 
     fn card(path: &str, expires: Instant) -> CardView {
@@ -2171,6 +2227,50 @@ mod tests {
 
     /// Slice 5 review 5: a message carries the destination the panel shows (recipient, runtime and
     /// the server's identity), and the panel names that destination's recipient.
+    /// Continue with this provider says, before anything is rebound, which provider gets the
+    /// conversation and how many tool results its history holds; in both languages.
+    #[test]
+    fn continuing_says_what_goes_where() {
+        let mut state = State::new(crate::AppConfig::default(), String::new(), String::new());
+        state.selected = Some("A".into());
+        state.copilot_panel.conversation = Some("S".into());
+        let tool = |id: &str| Item::Tool {
+            tool_call_id: id.into(),
+            name: "arcnix_server_processes".into(),
+            ended: Some("complete".into()),
+            duration_ms: None,
+        };
+        let mut shown = View {
+            items: vec![tool("c1"), tool("c2")],
+            read_only: Some(
+                "This conversation is bound to another provider. Continue with this provider first.",
+            ),
+            ..View::default()
+        };
+        state.copilot.views = Arc::new(HashMap::from([("S".to_owned(), shown.clone())]));
+        assert_eq!(continue_text(&state), None, "bound to this provider");
+        shown.other_provider = Some("Other AI".into());
+        state.copilot.views = Arc::new(HashMap::from([("S".to_owned(), shown)]));
+        state.copilot.destination = Some(arcnix_core::automation::copilot::host::Destination {
+            recipient: "r".into(),
+            label: "DeepSeek · deepseek-chat · https://api.deepseek.com".into(),
+            generation: 1,
+            identities: Default::default(),
+        });
+        let text = continue_text(&state).unwrap();
+        assert!(text.contains("with DeepSeek · deepseek-chat · https://api.deepseek.com?"));
+        assert!(text.contains("including 2 tool results"), "{text}");
+        let zh = crate::shared::i18n::translate_for(
+            &text,
+            arcnix_core::config::model::Language::SimplifiedChinese,
+        );
+        assert!(
+            zh.starts_with("要用 DeepSeek · deepseek-chat · https://api.deepseek.com 继续")
+                && zh.contains("包括 2 个工具结果"),
+            "{zh}"
+        );
+    }
+
     /// A restored tool call whose outcome the runtime did not keep shows as done, not failed.
     #[test]
     fn a_restored_step_without_its_outcome_is_not_a_failure() {

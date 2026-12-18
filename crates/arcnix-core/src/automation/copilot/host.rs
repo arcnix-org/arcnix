@@ -83,6 +83,14 @@ pub enum Command {
     History {
         server: String,
     },
+    /// Continue with this provider (design: Recipient binding): rebinds a conversation bound to
+    /// another provider to the current one, after the panel showed what its next message sends.
+    /// `expected` is the destination the panel showed; if it moved, nothing is rebound.
+    Continue {
+        server: String,
+        session: String,
+        expected: Expected,
+    },
     /// Renames a conversation of the server.
     Rename {
         server: String,
@@ -203,6 +211,9 @@ pub struct ConversationView {
     pub read_only: Option<&'static str>,
     /// Its title; empty while it has none.
     pub title: String,
+    /// The provider it is bound to, while that is another than the runtime's: it can be continued
+    /// with the current one.
+    pub other_provider: Option<String>,
 }
 
 /// The server as the saved configuration has it now.
@@ -619,6 +630,26 @@ impl<H: ToolHost> Host<H> {
             }
             Command::Open { server, session } => self.open(&server, session),
             Command::History { server } => Ok(Done::History(self.listed(&server))),
+            Command::Continue {
+                server,
+                session,
+                expected,
+            } => {
+                let target = self.target(&server)?;
+                // As for a send: the provider the panel named is the one it binds to.
+                if expected.recipient != self.snapshot.recipient()
+                    || expected.generation != self.worker.generation()
+                    || expected.identity.as_ref() != Some(&target.identity)
+                {
+                    return Err(Refusal::Moved);
+                }
+                let recipient = self.snapshot.recipient().to_owned();
+                self.index
+                    .rebind(&session, &target.identity, &recipient, &self.provider)
+                    .map_err(|error| Refusal::Index(format!("{error:#}")))?;
+                self.ensure_open(&session, &target)?;
+                Ok(Done::Shown(session))
+            }
             Command::Rename {
                 server,
                 session,
@@ -858,6 +889,12 @@ impl<H: ToolHost> Host<H> {
                 .conversation(session)
                 .map(|conversation| conversation.title.clone())
                 .unwrap_or_default(),
+            other_provider: self
+                .index
+                .conversation(session)
+                .filter(|conversation| conversation.recipient != self.snapshot.recipient())
+                .filter(|_| read_only == Some(Refused::OtherRecipient.message()))
+                .map(|conversation| conversation.provider.clone()),
         }
     }
 }
@@ -1207,6 +1244,74 @@ pub(crate) mod tests {
         );
         assert_eq!(count(&asked, "session/tool_list/get"), 0);
         assert_eq!(count(&asked, "turn/start"), 0, "nothing sent");
+    }
+
+    /// Continue with this provider (design: Recipient binding): a conversation bound to another
+    /// provider is rebound to the current one only for the destination the panel showed, and is
+    /// then registered and can be sent in. One of an earlier identity is never rebound.
+    #[test]
+    fn continue_with_this_provider_rebinds_for_the_destination_shown() {
+        let (mut host, asked, _root) = host(Level::AskBeforeContent);
+        let identity = host.target("server-1").unwrap().identity;
+        let other = host
+            .index
+            .start("server-1", &identity, "recipient-b", "Other AI", now())
+            .unwrap()
+            .session_id;
+        // Its first opening never happened in this test's runtime: give it a checked list.
+        host.index.opened(&other, 3, None).unwrap();
+        let earlier: Identity =
+            serde_json::from_value(serde_json::json!("sha256:earlier")).unwrap();
+        let previous = host
+            .index
+            .start("server-1", &earlier, "recipient-b", "Other AI", now())
+            .unwrap()
+            .session_id;
+        let open = |session: &str| Command::Open {
+            server: "server-1".into(),
+            session: Some(session.into()),
+        };
+        host.handle(open(&other)).unwrap();
+        let view = host.view("server-1", &other);
+        assert_eq!(view.other_provider.as_deref(), Some("Other AI"));
+        assert!(!view.registered);
+
+        let mut stale = host.destination("").expected("server-1");
+        stale.recipient = "recipient-b".into();
+        let rebind = |expected| Command::Continue {
+            server: "server-1".into(),
+            session: other.clone(),
+            expected,
+        };
+        assert_eq!(host.handle(rebind(stale)), Err(Refusal::Moved));
+        assert!(
+            host.view("server-1", &other).read_only.is_some(),
+            "not rebound"
+        );
+
+        let shown = host.destination("").expected("server-1");
+        assert_eq!(host.handle(rebind(shown)), Ok(Done::Shown(other.clone())));
+        let view = host.view("server-1", &other);
+        assert!(view.read_only.is_none() && view.registered && view.other_provider.is_none());
+        assert_eq!(
+            host.index.conversation(&other).unwrap().provider,
+            "Custom",
+            "bound to the current provider"
+        );
+        host.handle(send_text(&host, Some(&other), "Go on"))
+            .unwrap();
+        assert_eq!(count(&asked, "turn/start"), 1);
+
+        host.handle(open(&previous)).unwrap();
+        assert_eq!(host.view("server-1", &previous).other_provider, None);
+        assert!(matches!(
+            host.handle(Command::Continue {
+                server: "server-1".into(),
+                session: previous,
+                expected: host.destination("").expected("server-1"),
+            }),
+            Err(Refusal::Index(_))
+        ));
     }
 
     /// A host whose server connection holds the login `hunter2`.

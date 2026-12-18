@@ -87,6 +87,7 @@ fn view_of(view: ConversationView) -> View {
         registered: view.registered,
         read_only: view.read_only,
         title: view.title,
+        other_provider: view.other_provider,
     }
 }
 
@@ -98,7 +99,8 @@ fn server_of(command: &Command) -> Option<&str> {
         | Command::Refresh { server }
         | Command::Open { server, .. }
         | Command::History { server }
-        | Command::Rename { server, .. } => Some(server),
+        | Command::Rename { server, .. }
+        | Command::Continue { server, .. } => Some(server),
         Command::Stop { .. } | Command::Decide { .. } | Command::Rerun { .. } => None,
     }
 }

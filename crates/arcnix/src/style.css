@@ -3903,6 +3903,7 @@ button,
 .copilot-title-row { display: flex; align-items: center; gap: 6px; flex: none; min-width: 0; padding: 8px 10px 0 14px; }
 .copilot-conversation-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .copilot-title-input { flex: 1; min-width: 0; }
+.copilot-continue { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .copilot-history-toggle.active { color: var(--accent) !important; background: var(--raised) !important; }
 .copilot-history { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow: auto; padding: 10px 10px 12px; }
 .copilot-history-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 0 4px 4px; }
