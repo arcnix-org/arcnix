@@ -612,6 +612,7 @@ fn run(preset: &Preset, package: &Path, endpoint: &Endpoint) -> Result<Outcome> 
         text: "Which processes run?".into(),
         expected: destination.expected("server-1"),
         context: None,
+        attachments: Vec::new(),
     });
     let session = match sent {
         Ok(Done::Shown(session)) => session,

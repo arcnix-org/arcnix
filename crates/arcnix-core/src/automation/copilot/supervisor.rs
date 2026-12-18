@@ -563,6 +563,7 @@ mod tests {
             text: "Why is nginx down?".into(),
             expected,
             context: None,
+            attachments: Vec::new(),
         }
     }
 

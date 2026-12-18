@@ -390,6 +390,11 @@ fn priority_choice(ui: Ui, priority: Option<u8>) -> impl Widget {
 /// colors. Colors never carry from one entry into the next: entries can come
 /// from different services, and the filter can hide any of them.
 fn log_spans(snapshot: &LogSnapshot, filter: &str) -> Vec<LogSpan> {
+    shown_spans(snapshot, filter).0
+}
+
+/// The spans of the entries the filter shows, and whether it shows any.
+fn shown_spans(snapshot: &LogSnapshot, filter: &str) -> (Vec<LogSpan>, bool) {
     let needle = filter.to_lowercase();
     let mut spans = Spans::default();
     let mut shown = false;
@@ -452,7 +457,21 @@ fn log_spans(snapshot: &LogSnapshot, filter: &str) -> Vec<LogSpan> {
             "",
         );
     }
-    spans.finish()
+    (spans.finish(), shown)
+}
+
+/// Ask Copilot on the logs: the lines the filter shows, as shown. The view has no line selection,
+/// so the filter narrows them; more than an attachment holds is cut, and the chip says so.
+fn copilot_logs(s: &State) -> Option<(String, String)> {
+    let l = &s.system_logs;
+    let snapshot = l.snapshot.as_ref()?;
+    let (spans, shown) = shown_spans(snapshot, &l.filter);
+    shown.then(|| {
+        (
+            i18n::translate(snapshot.source.label()),
+            spans.into_iter().map(|span| span.text).collect(),
+        )
+    })
 }
 pub(crate) fn logs_window_tools(ui: Ui) -> impl Widget {
     let state = ui.state;
@@ -466,7 +485,24 @@ pub(crate) fn logs_window_tools(ui: Ui) -> impl Widget {
         icon_action("刷新系统日志", Icon::Refresh)
             .class("icon-button logs-refresh")
             .enabled(state.map(log_can_read))
-            .on_press(move || ui.logs_refresh()),
+            .on_press({
+                let ui = ui.clone();
+                move || ui.logs_refresh()
+            }),
+        crate::automation::COPILOT_PREVIEW.then(|| {
+            icon_action("Ask Copilot", Icon::Assistant)
+                .class("icon-button logs-ask-copilot")
+                .enabled(state.map(|s| s.selected.is_some() && copilot_logs(s).is_some()))
+                .on_press(move || {
+                    if let Some((label, text)) = ui.state.with(copilot_logs) {
+                        ui.ask_copilot(
+                            arcnix_core::automation::copilot::attachments::Source::Logs,
+                            &label,
+                            Ok(text),
+                        );
+                    }
+                })
+        }),
     ))
 }
 

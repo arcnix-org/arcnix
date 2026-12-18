@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
+use arcnix_core::automation::copilot::attachments::{self, Attachment, Source};
 use arcnix_core::automation::copilot::executor::Card;
 use arcnix_core::automation::copilot::host::{Command, Listed};
 use arcnix_core::automation::copilot::redaction::Redactor;
@@ -47,6 +48,37 @@ pub(crate) struct Panel {
     /// Whether opening the panel already resumed a conversation, or the person chose one: it
     /// resumes once.
     pub(crate) resumed: bool,
+    /// The attachments the next message carries, redacted, as their chips preview them.
+    pub(crate) attachments: Vec<Attachment>,
+    /// The attachment chip whose content is shown, by its position.
+    pub(crate) previewing: Option<usize>,
+    /// What Ask Copilot chose while the runtime was not running yet: made into attachments
+    /// once it runs.
+    pub(crate) waiting: Vec<Asked>,
+}
+
+/// What Ask Copilot chose, before it is redacted into an attachment.
+#[derive(Clone)]
+pub(crate) struct Asked {
+    pub(crate) source: Source,
+    pub(crate) label: String,
+    /// What was read, or why it could not be.
+    pub(crate) content: Result<String, String>,
+}
+
+impl Panel {
+    /// Adds an attachment to the composer: at most [`attachments::MAX_PER_MESSAGE`], and the
+    /// same one once.
+    pub(crate) fn attach(&mut self, attachment: Attachment) {
+        if self.attachments.contains(&attachment) {
+            return;
+        }
+        if self.attachments.len() >= attachments::MAX_PER_MESSAGE {
+            self.error = "A message carries at most 8 attachments.".into();
+            return;
+        }
+        self.attachments.push(attachment);
+    }
 }
 
 /// The runtime as every panel sees it: one runtime serves all servers.
@@ -382,7 +414,70 @@ fn send_command(s: &State) -> Option<Command> {
         session: panel.conversation.clone(),
         text: panel.composer.clone(),
         context,
+        attachments: panel.attachments.clone(),
     })
+}
+
+/// The attachments Ask Copilot chose for the selected server, for the copilot to redact, once it
+/// runs and the server has an identity.
+pub(crate) fn attach_commands(s: &mut State) -> Vec<Command> {
+    if s.copilot.phase != Phase::Running || s.copilot.commands.is_none() {
+        return Vec::new();
+    }
+    let Some(server) = s.selected.clone() else {
+        return Vec::new();
+    };
+    let Some(expected) = s
+        .copilot
+        .destination
+        .as_ref()
+        .map(|destination| destination.expected(&server))
+        .filter(|expected| expected.identity.is_some())
+    else {
+        return Vec::new();
+    };
+    std::mem::take(&mut panel_mut(s).waiting)
+        .into_iter()
+        .map(|asked| Command::Attach {
+            server: server.clone(),
+            source: asked.source,
+            label: asked.label,
+            content: asked.content,
+            expected: expected.clone(),
+        })
+        .collect()
+}
+
+/// An attachment chip's title: where it came from, and what it is.
+pub(crate) fn attachment_title(attachment: &Attachment) -> String {
+    let source = i18n::translate(attachment.source.name());
+    if attachment.label == attachment.source.name() {
+        return source;
+    }
+    format!("{source}: {}", attachment.label)
+}
+
+/// What an attachment chip says of how much is sent: all of it, cut, or nothing, and why.
+pub(crate) fn attachment_note(attachment: &Attachment) -> String {
+    if let Some(reason) = &attachment.skipped {
+        return format!(
+            "{} {}",
+            i18n::translate("Skipped:"),
+            i18n::translate(reason)
+        );
+    }
+    let size = crate::shared::formatting::bytes(attachment.content.len() as u64);
+    let note = match attachment.cut_from {
+        Some(total) => i18n::translate(&format!(
+            "Cut: the first {size} of {} is sent.",
+            crate::shared::formatting::bytes(total as u64)
+        )),
+        None => i18n::translate(&format!("{size}, sent whole.")),
+    };
+    match attachment.redactions {
+        0 => note,
+        n => format!("{note} {}", i18n::translate(&format!("{n} redacted."))),
+    }
 }
 
 /// The command that resumes the selected server's conversation when its panel opens: once per
@@ -467,19 +562,93 @@ fn chips(context: &MessageContext) -> Vec<(String, String)> {
 /// A row of chips, each "label: value", the label translated.
 fn chip_row(chips: impl Into<Bond<Vec<(String, String)>>>) -> impl Widget {
     let chips: Bond<Vec<(String, String)>> = chips.into();
-    row()
-        .class("copilot-chips")
-        .fill(
-            each(chips)
-                .key(|(label, _)| label.clone())
-                .children(|chip| {
-                    text()
-                        .class("copilot-chip")
-                        .content(chip.value.map(|(label, value)| {
-                            format!("{}: {value}", i18n::translate(label.as_str()))
-                        }))
-                }),
-        )
+    row().class("copilot-chips").fill(
+        each(chips)
+            .key(|(label, value)| format!("{label}\u{0}{value}"))
+            .children(|chip| {
+                text()
+                    .class("copilot-chip")
+                    .content(chip.value.map(|(label, value)| {
+                        let label = i18n::translate(label.as_str());
+                        if value.is_empty() {
+                            label
+                        } else {
+                            format!("{label}: {value}")
+                        }
+                    }))
+            }),
+    )
+}
+
+/// The attachments the next message carries (design: Context chips): each with what it is, how
+/// much of it is sent, a preview of exactly that, and Remove.
+fn attachment_chips(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let items = state.map(|s| {
+        panel(s)
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| (index, attachment.clone()))
+            .collect::<Vec<_>>()
+    });
+    col().class("copilot-attachments").fill(
+        each(items)
+            .key(|(index, attachment)| format!("{index}\u{0}{}", attachment.label))
+            .children(move |item| {
+                let index = item.value.get().0;
+                let preview = ui.clone();
+                let remove = ui.clone();
+                let open = state.map(move |s| panel(s).previewing == Some(index));
+                col()
+                    .class(item.value.map(|(_, a)| {
+                        if a.skipped.is_some() {
+                            "copilot-attachment skipped".to_owned()
+                        } else {
+                            "copilot-attachment".to_owned()
+                        }
+                    }))
+                    .fill((
+                        row().class("copilot-attachment-head").fill((
+                            text()
+                                .class("copilot-attachment-title")
+                                .content(item.value.map(|(_, a)| attachment_title(a))),
+                            when(item.value.map(|(_, a)| a.skipped.is_none()), move || {
+                                let preview = preview.clone();
+                                icon_action("Preview attachment", Icon::OpenDocument).on_press(
+                                    move || {
+                                        preview.state.revise(|s| {
+                                            let panel = panel_mut(s);
+                                            panel.previewing = match panel.previewing {
+                                                Some(shown) if shown == index => None,
+                                                _ => Some(index),
+                                            };
+                                        })
+                                    },
+                                )
+                            }),
+                            icon_action("Remove attachment", Icon::Close).on_press(move || {
+                                remove.state.revise(|s| {
+                                    let panel = panel_mut(s);
+                                    if index < panel.attachments.len() {
+                                        panel.attachments.remove(index);
+                                    }
+                                    panel.previewing = None;
+                                })
+                            }),
+                        )),
+                        text()
+                            .class("copilot-attachment-note")
+                            .content(item.value.map(|(_, a)| attachment_note(a))),
+                        when(open, move || {
+                            text()
+                                .class("copilot-attachment-preview")
+                                .selectable(true)
+                                .content(item.value.map(|(_, a)| a.content.clone()))
+                        }),
+                    ))
+            }),
+    )
 }
 
 /// Who receives what the copilot sends: the running runtime's recipient, whichever window saved
@@ -628,6 +797,8 @@ pub(crate) enum Row {
         pending: bool,
         /// The context block it carried, as chips (F1).
         context: Vec<(String, String)>,
+        /// The attachments it carried, as chips: where each came from, and what it is.
+        attached: Vec<(String, String)>,
     },
     /// A reply or a command draft.
     Answer(Item),
@@ -677,8 +848,34 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
                     text: text.clone(),
                     pending: !confirmed,
                     context: Vec::new(),
+                    attached: Vec::new(),
                 },
             )),
+            Item::Attached { attachments, .. } => {
+                if let Some((_, Row::User { attached, .. })) = rows
+                    .iter_mut()
+                    .rev()
+                    .find(|(_, row)| matches!(row, Row::User { .. }))
+                {
+                    *attached = attachments
+                        .iter()
+                        .map(|sent| {
+                            let source = if sent.cut {
+                                format!("{} (cut)", sent.source.name())
+                            } else {
+                                sent.source.name().to_owned()
+                            };
+                            // A label that only repeats the source is not said twice.
+                            let label = if sent.label == sent.source.name() {
+                                String::new()
+                            } else {
+                                sent.label.clone()
+                            };
+                            (source, label)
+                        })
+                        .collect();
+                }
+            }
             Item::Context { context, .. } => {
                 if let Some((
                     _,
@@ -932,6 +1129,68 @@ impl Ui {
         if let Some(command) = self.state.revise(resume_command) {
             self.copilot_command(command);
         }
+        for command in self.state.revise(attach_commands) {
+            self.copilot_command(command);
+        }
+    }
+
+    /// Ask Copilot on a Files entry. A never-sent path is not read: its chip says it is skipped.
+    pub(crate) fn ask_copilot_file(&self, path: &str) {
+        if arcnix_core::automation::copilot::server_tools::excluded(path) {
+            self.ask_copilot(
+                Source::File,
+                path,
+                Err(arcnix_core::automation::copilot::host::NEVER_SENT.into()),
+            );
+            return;
+        }
+        self.send(crate::worker::Action::CopilotFile(path.to_owned()));
+    }
+
+    /// A file read for Ask Copilot: text becomes an attachment; anything else is skipped, and says
+    /// why.
+    pub(crate) fn copilot_file_read(&self, result: Result<(String, Vec<u8>), String>) {
+        match result {
+            Ok((path, bytes)) => {
+                let content = String::from_utf8(bytes)
+                    .ok()
+                    .filter(|text| !text.contains('\0'))
+                    .ok_or_else(|| "This file is not text.".to_owned());
+                self.ask_copilot(Source::File, &path, content);
+            }
+            Err(error) => self.state.revise(|s| {
+                let panel = panel_mut(s);
+                panel.open = true;
+                panel.error = format!(
+                    "{} {error}",
+                    i18n::translate("Arcnix could not read the file:")
+                );
+            }),
+        }
+    }
+
+    /// Ask Copilot (design: Entry points): opens the selected server's panel with what the person
+    /// chose as an attachment chip, once the copilot has redacted it. Nothing is sent until they
+    /// send a message.
+    pub(crate) fn ask_copilot(&self, source: Source, label: &str, content: Result<String, String>) {
+        if !COPILOT_PREVIEW {
+            return;
+        }
+        let opened = self.state.revise(|s| {
+            let panel = panel_mut(s);
+            panel.waiting.push(Asked {
+                source,
+                label: label.to_owned(),
+                content,
+            });
+            panel.history = None;
+            panel.error.clear();
+            !std::mem::replace(&mut panel.open, true)
+        });
+        if opened {
+            self.start_copilot();
+        }
+        self.resume_copilot();
     }
 
     /// Opens History, or closes it.
@@ -1044,6 +1303,8 @@ impl Ui {
                 let panel = panel_mut(s);
                 panel.composer.clear();
                 panel.error.clear();
+                panel.attachments.clear();
+                panel.previewing = None;
             });
         }
     }
@@ -1520,6 +1781,10 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
                     .selectable(true)
                     .content(row.map(user)),
                 chip_row(row.map(|row| match &row.1 {
+                    Row::User { attached, .. } => attached.clone(),
+                    _ => Vec::new(),
+                })),
+                chip_row(row.map(|row| match &row.1 {
                     Row::User { context, .. } => context.clone(),
                     _ => Vec::new(),
                 })),
@@ -1876,6 +2141,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     .content(i18n::bind(state.map(|s| panel(s).error.clone())))
             }),
             col().class("copilot-compose").fill((
+                attachment_chips(ui.clone()),
                 chip_row(state.map(composer_chips)),
                 sapid::text_field()
                     .class("copilot-input")
@@ -2227,6 +2493,47 @@ mod tests {
 
     /// Slice 5 review 5: a message carries the destination the panel shows (recipient, runtime and
     /// the server's identity), and the panel names that destination's recipient.
+    /// The composer holds at most eight attachments, each once, and each chip says how much of it
+    /// is sent: all of it, cut, or nothing and why; and how many redactions it carries.
+    #[test]
+    fn attachment_chips_say_what_is_sent() {
+        use arcnix_core::automation::copilot::attachments::MAX_BYTES;
+        let make = |content: &str| {
+            Attachment::prepare(
+                Source::Logs,
+                "journal",
+                content,
+                &Redactor::new(["hunter2".to_owned()]),
+                serde_json::from_value(serde_json::json!("sha256:a")).unwrap(),
+                "r",
+            )
+        };
+        let mut panel = Panel::default();
+        panel.attach(make("one"));
+        panel.attach(make("one"));
+        assert_eq!(panel.attachments.len(), 1, "the same one once");
+        for n in 0..10 {
+            panel.attach(make(&format!("line {n}")));
+        }
+        assert_eq!(panel.attachments.len(), attachments::MAX_PER_MESSAGE);
+        assert_eq!(panel.error, "A message carries at most 8 attachments.");
+
+        let whole = make("login hunter2");
+        assert_eq!(attachment_title(&whole), "Logs: journal");
+        assert_eq!(attachment_note(&whole), "22 B, sent whole. 1 redacted.");
+        let cut = make(&"0123456789abcdef\n".repeat(MAX_BYTES / 17 + 10));
+        assert!(
+            attachment_note(&cut).starts_with("Cut: the first "),
+            "{}",
+            attachment_note(&cut)
+        );
+        let skipped = make("   ");
+        assert_eq!(
+            attachment_note(&skipped),
+            "Skipped: There is nothing to send."
+        );
+    }
+
     /// Continue with this provider says, before anything is rebound, which provider gets the
     /// conversation and how many tool results its history holds; in both languages.
     #[test]
@@ -2375,6 +2682,7 @@ mod tests {
                 text: "Why is nginx down?".into(),
                 expected,
                 context: None,
+                attachments: Vec::new(),
             })
         );
         state.selected = Some("B".into());

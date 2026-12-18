@@ -480,6 +480,10 @@ pub enum Blocked {
     NotRegistered,
     /// The send was queued under a registration or permission that has since changed.
     Obsolete,
+    /// The message has attachments, and the server has no live connection to redact them with.
+    AttachmentsUnredactable,
+    /// The message has attachments, and a reply is running: a steer carries text only.
+    AttachmentsWhileRunning,
 }
 
 impl Blocked {
@@ -493,6 +497,13 @@ impl Blocked {
             }
             Self::Conversation(refused) => refused.message(),
             Self::NotRegistered => "The copilot is reconnecting to this conversation.",
+            Self::AttachmentsUnredactable => {
+                "Arcnix is not connected to this server, so it cannot redact the attachments. \
+                 Reconnect and send again."
+            }
+            Self::AttachmentsWhileRunning => {
+                "Attachments can be sent when the copilot finishes its reply."
+            }
             Self::Obsolete => {
                 "The conversation's tools changed after you sent this. Review it and send again."
             }
@@ -562,23 +573,23 @@ pub fn start_turn(
     text: &str,
     timeout: Duration,
 ) -> Result<String, SendError> {
-    start_turn_with(connection, gate, ticket, text, None, timeout)
+    start_turn_with(connection, gate, ticket, text, &[], timeout)
 }
 
-/// [`start_turn`], with the message's context block (F1) as a second text item after the
-/// person's text, when there is one.
+/// [`start_turn`], with more text items after the person's text: the attachments they added,
+/// then the message's context block (F1), each already redacted.
 pub fn start_turn_with(
     connection: &Connection,
     gate: &Gate,
     ticket: &Ticket,
     text: &str,
-    context: Option<&str>,
+    extra: &[String],
     timeout: Duration,
 ) -> Result<String, SendError> {
     let text = guard_text(text, SlashPolicy::Refuse).map_err(SendError::Command)?;
     let mut input = vec![json!({"kind": "text", "text": text})];
-    if let Some(context) = context {
-        input.push(json!({"kind": "text", "text": context}));
+    for item in extra {
+        input.push(json!({"kind": "text", "text": item}));
     }
     checkpoint(gate, connection.generation(), ticket).map_err(SendError::Blocked)?;
     let turn_id =

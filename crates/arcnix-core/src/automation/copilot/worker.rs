@@ -78,6 +78,11 @@ pub enum Item {
         text: String,
         confirmed: bool,
     },
+    /// The attachments the person added to the message of `turn_id`, as they were sent.
+    Attached {
+        turn_id: String,
+        attachments: Vec<super::attachments::Sent>,
+    },
     /// The reply: streamed into its segment, then replaced by the persisted text.
     Reply {
         segment: String,
@@ -145,16 +150,52 @@ impl Transcript {
         &self.items
     }
 
-    fn sent(&mut self, turn_id: &str, text: &str, context: Option<&super::context_block::Context>) {
+    fn sent(
+        &mut self,
+        turn_id: &str,
+        text: &str,
+        attachments: &[super::attachments::Attachment],
+        context: Option<&super::context_block::Context>,
+    ) {
         self.items.push(Item::User {
             turn_id: turn_id.to_owned(),
             text: text.to_owned(),
             confirmed: false,
         });
+        if !attachments.is_empty() {
+            self.items.push(Item::Attached {
+                turn_id: turn_id.to_owned(),
+                attachments: attachments.iter().map(|a| a.sent()).collect(),
+            });
+        }
         if let Some(context) = context {
             self.items.push(Item::Context {
                 turn_id: turn_id.to_owned(),
                 context: context.clone(),
+            });
+        }
+    }
+
+    /// A message read back from the runtime: the person's text, the attachments they added and
+    /// Arcnix's context block, which the runtime joined into one text.
+    fn read_back(&mut self, turn_id: &str, message: &str) {
+        let (rest, context) = super::context_block::split(message);
+        let (text, attachments) = super::attachments::split(rest);
+        self.items.push(Item::User {
+            turn_id: turn_id.to_owned(),
+            text: text.to_owned(),
+            confirmed: true,
+        });
+        if !attachments.is_empty() {
+            self.items.push(Item::Attached {
+                turn_id: turn_id.to_owned(),
+                attachments,
+            });
+        }
+        if let Some(context) = context {
+            self.items.push(Item::Context {
+                turn_id: turn_id.to_owned(),
+                context,
             });
         }
     }
@@ -189,17 +230,7 @@ impl Transcript {
                 .unwrap_or_default();
             let content = field(row, "content").unwrap_or_default();
             match row.get("role").and_then(Value::as_str) {
-                Some("user") => {
-                    let (text, context) = super::context_block::split(&content);
-                    transcript.items.push(Item::User {
-                        turn_id: turn_id.clone(),
-                        text: text.to_owned(),
-                        confirmed: true,
-                    });
-                    if let Some(context) = context {
-                        transcript.items.push(Item::Context { turn_id, context });
-                    }
-                }
+                Some("user") => transcript.read_back(&turn_id, &content),
                 Some("assistant") => {
                     if let Some(reasoning) = field(row, "reasoning_content")
                         .filter(|reasoning| !reasoning.trim().is_empty())
@@ -289,21 +320,7 @@ impl Transcript {
                 });
                 match optimistic {
                     Some(Item::User { confirmed, .. }) => *confirmed = true,
-                    _ => {
-                        // Read back from the runtime: the person's text and Arcnix's block.
-                        let (text, context) = super::context_block::split(&text);
-                        self.items.push(Item::User {
-                            turn_id: turn_id.to_owned(),
-                            text: text.to_owned(),
-                            confirmed: true,
-                        });
-                        if let Some(context) = context {
-                            self.items.push(Item::Context {
-                                turn_id: turn_id.to_owned(),
-                                context,
-                            });
-                        }
-                    }
+                    _ => self.read_back(turn_id, &text),
                 }
                 true
             }
@@ -758,7 +775,7 @@ impl<H: ToolHost> Worker<H> {
         ticket: &Ticket,
         text: &str,
     ) -> Result<Sent, SendError> {
-        self.send_with(checks, ticket, text, None)
+        self.send_with(checks, ticket, text, Vec::new(), None)
     }
 
     /// [`Worker::send`], with the context block the desktop built for this message (F1). A new
@@ -770,20 +787,42 @@ impl<H: ToolHost> Worker<H> {
         checks: &Checks,
         ticket: &Ticket,
         text: &str,
+        attachments: Vec<super::attachments::Attachment>,
         context: Option<super::context_block::Context>,
     ) -> Result<Sent, SendError> {
         let session_id = ticket.session_id.as_str();
         if let Some(turn_id) = self.running.get(session_id).cloned() {
+            // A steer carries the person's text only.
+            if !attachments.is_empty() {
+                return Err(SendError::Blocked(Blocked::AttachmentsWhileRunning));
+            }
             return self.steer(checks, ticket, &turn_id, text);
         }
         // Redacted with the secrets of the session's server connection as it is now. Without a
         // live connection there is nothing to redact with, so the block is left out; the person's
-        // own text still goes, through the same checks as always.
-        let secrets = context.as_ref().and_then(|_| {
-            self.executor
-                .session_identity(session_id)
-                .and_then(|identity| self.pool.host().current_secrets(&identity))
-        });
+        // own text still goes, through the same checks as always. Attachments are not left out
+        // silently: without one, nothing is sent.
+        let secrets = (context.is_some() || !attachments.is_empty())
+            .then(|| {
+                self.executor
+                    .session_identity(session_id)
+                    .and_then(|identity| self.pool.host().current_secrets(&identity))
+            })
+            .flatten();
+        if !attachments.is_empty() && secrets.is_none() {
+            return Err(SendError::Blocked(Blocked::AttachmentsUnredactable));
+        }
+        let redactor = super::redaction::Redactor::new(secrets.clone().unwrap_or_default());
+        // Redacted again, as previewed or less; skipped ones send nothing.
+        let attachments: Vec<super::attachments::Attachment> = attachments
+            .into_iter()
+            .filter(|attachment| attachment.skipped.is_none())
+            .map(|attachment| attachment.redacted_again(&redactor))
+            .collect();
+        let attached: Vec<String> = attachments
+            .iter()
+            .filter_map(super::attachments::Attachment::text)
+            .collect();
         let context = context
             .zip(secrets)
             .map(|(context, secrets)| {
@@ -793,23 +832,25 @@ impl<H: ToolHost> Worker<H> {
             })
             .filter(|context| !context.is_empty());
         let block = context.as_ref().map(super::context_block::Context::text);
+        let mut extra = attached.clone();
+        extra.extend(block.clone());
         let turn_id = session::start_turn_with(
             &self.connection,
             &self.gate(checks),
             ticket,
             text,
-            block.as_deref(),
+            &extra,
             CALL_TIMEOUT,
         )?;
         let mut prompt = vec![text.to_owned()];
-        prompt.extend(block);
+        prompt.extend(extra);
         self.ledger.record_prompt(session_id, &turn_id, prompt);
         self.running.insert(session_id.to_owned(), turn_id.clone());
         self.since.insert(session_id.to_owned(), Instant::now());
         self.transcripts
             .entry(session_id.to_owned())
             .or_default()
-            .sent(&turn_id, text, context.as_ref());
+            .sent(&turn_id, text, &attachments, context.as_ref());
         Ok(Sent::Turn(turn_id))
     }
 
@@ -1442,6 +1483,7 @@ mod tests {
                 &checks(&world, &permitted),
                 &ticket,
                 "Why is nginx down?",
+                Vec::new(),
                 Some(context.clone()),
             )
             .unwrap()
@@ -1483,6 +1525,7 @@ mod tests {
                 &checks(&world, &permitted),
                 &ticket,
                 "and now?",
+                Vec::new(),
                 Some(context),
             )
             .unwrap();
@@ -1568,7 +1611,13 @@ mod tests {
             path: Some("/etc/nginx".into()),
         };
         worker
-            .send_with(&checks(&world, &names_off), &ticket, "Hi", Some(given))
+            .send_with(
+                &checks(&world, &names_off),
+                &ticket,
+                "Hi",
+                Vec::new(),
+                Some(given),
+            )
             .unwrap();
         let started = written(&asked, "turn/start");
         let block = started[0]["input"][1]["text"].as_str().unwrap();
@@ -1588,6 +1637,54 @@ mod tests {
     /// shown, a reply's tool calls show with the outcome the runtime kept, tool results are not
     /// shown, rows the runtime left out are said, and the threads' sequences in the answer are
     /// not applied again when replayed live.
+    /// A message read back from the runtime, as `turn/start` joined its text items: the person's
+    /// text, then each attachment, then the context block. Each comes apart again.
+    #[test]
+    fn a_message_with_attachments_reads_back_apart() {
+        use super::super::attachments::{Attachment, Source};
+        use super::super::context_block::Context;
+        let identity: Identity = serde_json::from_value(json!("sha256:a")).unwrap();
+        let attached = Attachment::prepare(
+            Source::Logs,
+            "journal",
+            "nginx: bind() failed",
+            &super::super::redaction::Redactor::new([]),
+            identity,
+            "r",
+        );
+        let block = Context {
+            window: Some("monitor".into()),
+            ..Context::default()
+        };
+        let content = format!(
+            "What failed?\n{}\n{}",
+            attached.text().unwrap(),
+            block.text()
+        );
+        let answer = json!({"messages": [
+            {"seq": 1, "role": "user", "turn_id": "T1", "content": content}
+        ]});
+        let transcript = Transcript::hydrated(&answer).unwrap();
+        assert_eq!(
+            transcript.items(),
+            [
+                Item::User {
+                    turn_id: "T1".into(),
+                    text: "What failed?".into(),
+                    confirmed: true,
+                },
+                Item::Attached {
+                    turn_id: "T1".into(),
+                    attachments: vec![attached.sent()],
+                },
+                Item::Context {
+                    turn_id: "T1".into(),
+                    context: block,
+                },
+            ]
+        );
+    }
+
     #[test]
     fn a_saved_conversation_is_rebuilt_from_the_runtime() {
         use super::super::context_block::Context;
@@ -1736,6 +1833,7 @@ mod tests {
                 &checks(&world, &permitted),
                 &ticket,
                 "Why is nginx down?",
+                Vec::new(),
                 Some(sent_context()),
             )
             .unwrap()
@@ -1778,6 +1876,7 @@ mod tests {
                 &checks(&world, &permitted),
                 &ticket,
                 "Why is nginx down?",
+                Vec::new(),
                 Some(sent_context()),
             )
             .unwrap()

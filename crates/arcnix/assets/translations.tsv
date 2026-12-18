@@ -4614,3 +4614,26 @@ Copilot 运行时还可能在内容发送给服务商之前隐藏较长的十六
 此对话不在 Copilot 的索引中。	This conversation is not in the copilot's index.
 继续使用此服务商	Continue with this provider
 要用 {provider} 继续此对话吗？发送下一条消息时，它的全部历史都会发往该服务商，包括 {count} 个工具结果和所有摘要。	Continue this conversation with {provider}? With your next message, its whole history goes there, including {count} tool results and any summaries.
+询问 Copilot	Ask Copilot
+终端选中内容	Terminal selection
+服务列表行	Service row
+终端选中内容（已截断）	Terminal selection (cut)
+编辑器（已截断）	Editor (cut)
+日志（已截断）	Logs (cut)
+服务列表行（已截断）	Service row (cut)
+文件（已截断）	File (cut)
+已跳过：	Skipped:
+截断：只发送前 {size}，共 {total}。	Cut: the first {size} of {total} is sent.
+{size}，完整发送。	{size}, sent whole.
+已脱敏 {n} 处。	{n} redacted.
+没有可发送的内容。	There is nothing to send.
+Arcnix 未连接到此服务器，无法对其脱敏。请重新连接后再添加。	Arcnix is not connected to this server, so it cannot redact this. Reconnect and add it again.
+Arcnix 从不发送此文件。	Arcnix never sends this file.
+此文件不是文本。	This file is not text.
+Arcnix 无法读取该文件：	Arcnix could not read the file:
+选中内容过大，无法读取（最大 64 KiB）。	The selection is too large to read (64 KiB maximum).
+Arcnix 未连接到此服务器，无法对附件脱敏。请重新连接后再发送。	Arcnix is not connected to this server, so it cannot redact the attachments. Reconnect and send again.
+Copilot 回复结束后才能发送附件。	Attachments can be sent when the copilot finishes its reply.
+一条消息最多带 8 个附件。	A message carries at most 8 attachments.
+预览附件	Preview attachment
+移除附件	Remove attachment

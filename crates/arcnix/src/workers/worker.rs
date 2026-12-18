@@ -196,6 +196,8 @@ pub enum Action {
     ManageFilesAsAdmin(remote::ManagedFileRetry, zeroize::Zeroizing<String>),
     ResolveFileAlias(String),
     FileMetadata(String),
+    /// Ask Copilot on a Files entry: the file's bytes, at most [`COPILOT_FILE_LIMIT`].
+    CopilotFile(String),
     Permissions {
         targets: Vec<arcnix_core::files::permissions::Target>,
         mode: u32,
@@ -291,6 +293,7 @@ impl Action {
                 |failure| Update::Permissions(Err(failure.message))
             }
             Self::FileMetadata(_) => |failure| Update::FileMetadata(Err(failure.message)),
+            Self::CopilotFile(_) => |failure| Update::CopilotFile(Err(failure.message)),
             Self::CodeFile(_) | Self::AttachCodePage { .. } => {
                 |failure| Update::CodeFile(Err(failure))
             }
@@ -379,6 +382,8 @@ pub enum Update {
     ServerApps(Box<Result<crate::server_apps_worker::Reply, String>>),
     Alive,
     FileMetadata(Result<arcnix_core::files::permissions::Metadata, String>),
+    /// A file read for Ask Copilot: its path and bytes.
+    CopilotFile(Result<(String, Vec<u8>), String>),
     Permissions(Result<usize, String>),
     PermissionsPreview(Result<arcnix_core::files::permissions::Counts, String>),
     PermissionsAdminRequired(remote::PermissionsRetry),
@@ -465,6 +470,11 @@ pub struct Response {
     pub serial: u64,
     pub update: Update,
 }
+/// The most bytes Ask Copilot reads of a file: four times what an attachment sends, so a
+/// somewhat larger file is cut, and said so, rather than skipped.
+pub(crate) const COPILOT_FILE_LIMIT: usize =
+    4 * arcnix_core::automation::copilot::attachments::MAX_BYTES;
+
 fn publish_file_result<T>(
     result: anyhow::Result<T>,
     send: impl FnOnce(std::result::Result<T, String>),
@@ -2382,6 +2392,16 @@ pub(crate) fn start_with_limiter(
                                 file_completed = true;
                                 publish_file_result(remote.file_properties(&path), |result| {
                                     send(Update::FileMetadata(result))
+                                })?;
+                            }
+                            Action::CopilotFile(path) => {
+                                file_completed = true;
+                                use arcnix_core::connection::file_capabilities::BoundedFileReader;
+                                let active = || generation.load(Ordering::Acquire) == epoch;
+                                let read =
+                                    remote.read_file_while(&path, COPILOT_FILE_LIMIT, &active);
+                                publish_file_result(read.map(|bytes| (path, bytes)), |result| {
+                                    send(Update::CopilotFile(result))
                                 })?;
                             }
                             Action::Permissions {

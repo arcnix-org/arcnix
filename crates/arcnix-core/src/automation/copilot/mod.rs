@@ -34,6 +34,7 @@
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
 pub mod args;
+pub mod attachments;
 pub mod canonical;
 pub mod connection;
 pub mod context_block;

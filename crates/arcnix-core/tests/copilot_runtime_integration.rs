@@ -715,6 +715,7 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
         text: format!("Is {marker} up?"),
         expected: shown.expected("server-1"),
         context: None,
+        attachments: Vec::new(),
     };
 
     // Endpoint B is saved before the queued message is handled.
@@ -738,6 +739,7 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
         text: format!("Is {marker} up?"),
         expected: now.expected("server-1"),
         context: None,
+        attachments: Vec::new(),
     };
     let Ok(Done::Shown(session)) = supervisor.handle(again) else {
         anyhow::bail!("the fresh message was not sent")

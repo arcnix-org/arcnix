@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use arcnix_core::automation::copilot::attachments::Source;
 use arcnix_core::connection::local_shells::WindowsProfile;
 use arcnix_core::desktop::server_apps::{NewTabPosition, TerminalPalette};
 use base64::Engine;
@@ -916,12 +917,24 @@ impl Ui {
             "explain" if !context.too_large && !context.selection.trim().is_empty() => {
                 self.explain_terminal_text(context.selection, false)
             }
+            "ask_copilot" => self.ask_copilot(
+                Source::TerminalSelection,
+                Source::TerminalSelection.name(),
+                if context.too_large {
+                    Err(TOO_LARGE.into())
+                } else {
+                    Ok(context.selection)
+                },
+            ),
             "rename" => self.terminal_begin_name(context.id),
             "close" if context.id > 0 => self.terminal_close_tab(context.id),
             _ => {}
         }
     }
 }
+/// Why a selection too large to read is not attached.
+const TOO_LARGE: &str = "The selection is too large to read (64 KiB maximum).";
+
 pub(crate) fn disconnected(s: &mut SessionMut<'_>) {
     terminal_commands::reset(&mut s.terminal.commands);
     *s.terminal = TerminalState::default();

@@ -16,11 +16,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use super::attachments::{Attachment, Source};
 use super::connection::Event;
 use super::conversations::{Index, Refused, Standing};
 use super::executor::{self, Card, Decision, ToolClass, ToolHost};
 use super::reader::ReadDone;
+use super::redaction::Redactor;
 use super::runtime::{Layout, Snapshot};
+use super::server_tools;
 use super::servers::{self, Identity, Level};
 use super::session::{Blocked, SendError};
 use super::worker::{Bound, Carried, Checks, Item, Question, RerunCard, Sent, Worker};
@@ -39,6 +42,20 @@ pub enum Command {
         expected: Expected,
         /// The context block the panel showed as chips (F1), bounded and redacted again here.
         context: Option<super::context_block::Context>,
+        /// The attachments the person added, as their chips previewed them. Each must have been
+        /// made for this server identity and recipient; they are redacted again when sent.
+        attachments: Vec<super::attachments::Attachment>,
+    },
+    /// Ask Copilot (design: Entry points): makes an attachment of what the person chose, redacted
+    /// with the server's live connection. `content` is what the desktop read, or why it could
+    /// not. Nothing is sent.
+    Attach {
+        server: String,
+        source: super::attachments::Source,
+        label: String,
+        content: Result<String, String>,
+        /// The destination the panel showed.
+        expected: Expected,
     },
     Stop {
         session: String,
@@ -192,8 +209,18 @@ pub enum Done {
     Shown(String),
     /// The server's conversations, most recently used first.
     History(Vec<Listed>),
+    /// An attachment for the server's composer.
+    Attached {
+        server: String,
+        attachment: Attachment,
+    },
     Nothing,
 }
+
+/// Why an attachment was skipped.
+pub const NOT_CONNECTED: &str =
+    "Arcnix is not connected to this server, so it cannot redact this. Reconnect and add it again.";
+pub const NEVER_SENT: &str = "Arcnix never sends this file.";
 
 /// A conversation as the panel shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -578,6 +605,7 @@ impl<H: ToolHost> Host<H> {
                 text,
                 expected,
                 context,
+                attachments,
             } => {
                 let target = self.target(&server)?;
                 // After the freshness check, before a conversation is started; the send still
@@ -587,6 +615,14 @@ impl<H: ToolHost> Host<H> {
                     || expected.generation != self.worker.generation()
                     || expected.identity.as_ref() != Some(&target.identity)
                 {
+                    return Err(Refusal::Moved);
+                }
+                // An attachment made for another identity or recipient never goes (the panel
+                // drops them when the recipient changes).
+                if attachments.iter().any(|attachment| {
+                    attachment.identity != target.identity
+                        || attachment.recipient != self.snapshot.recipient()
+                }) {
                     return Err(Refusal::Moved);
                 }
                 let session = match session {
@@ -617,7 +653,10 @@ impl<H: ToolHost> Host<H> {
                     identity: &target.identity,
                     permitted: &target.tools,
                 };
-                match self.worker.send_with(&checks, &ticket, &text, context) {
+                match self
+                    .worker
+                    .send_with(&checks, &ticket, &text, attachments, context)
+                {
                     Ok(sent) => {
                         let _ = self.index.touch(&session, now());
                         if matches!(sent, Sent::Turn(_)) {
@@ -630,6 +669,67 @@ impl<H: ToolHost> Host<H> {
             }
             Command::Open { server, session } => self.open(&server, session),
             Command::History { server } => Ok(Done::History(self.listed(&server))),
+            Command::Attach {
+                server,
+                source,
+                label,
+                content,
+                expected,
+            } => {
+                let target = self.target(&server)?;
+                if expected.recipient != self.snapshot.recipient()
+                    || expected.identity.as_ref() != Some(&target.identity)
+                {
+                    return Err(Refusal::Moved);
+                }
+                let recipient = self.snapshot.recipient().to_owned();
+                let secrets = self
+                    .worker
+                    .pool()
+                    .host()
+                    .current_secrets(&self.executor_identity(&target));
+                let attachment = match secrets {
+                    None => Attachment::skipped(
+                        source,
+                        &label,
+                        NOT_CONNECTED,
+                        &Redactor::new([]),
+                        target.identity,
+                        &recipient,
+                    ),
+                    Some(secrets) => {
+                        let redactor = Redactor::new(secrets);
+                        let excluded = source == Source::File && server_tools::excluded(&label);
+                        match content {
+                            _ if excluded => Attachment::skipped(
+                                source,
+                                &label,
+                                NEVER_SENT,
+                                &redactor,
+                                target.identity,
+                                &recipient,
+                            ),
+                            Ok(content) => Attachment::prepare(
+                                source,
+                                &label,
+                                &content,
+                                &redactor,
+                                target.identity,
+                                &recipient,
+                            ),
+                            Err(reason) => Attachment::skipped(
+                                source,
+                                &label,
+                                &reason,
+                                &redactor,
+                                target.identity,
+                                &recipient,
+                            ),
+                        }
+                    }
+                };
+                Ok(Done::Attached { server, attachment })
+            }
             Command::Continue {
                 server,
                 session,
@@ -1031,6 +1131,7 @@ pub(crate) mod tests {
             text: "Why is nginx down?".into(),
             expected,
             context: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -1052,6 +1153,7 @@ pub(crate) mod tests {
             text: text.into(),
             expected,
             context,
+            attachments: Vec::new(),
         }
     }
 
@@ -1326,6 +1428,175 @@ pub(crate) mod tests {
         fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
             Some(vec!["hunter2".into()])
         }
+    }
+
+    /// A host that holds no live connection to the server: nothing can be redacted for it.
+    struct Gone;
+    impl ToolHost for Gone {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Err("not in this test".into())
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            None
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            None
+        }
+    }
+
+    fn attach<H: ToolHost>(
+        host: &mut Host<H>,
+        source: Source,
+        label: &str,
+        content: Result<String, String>,
+    ) -> Attachment {
+        let expected = host.destination("").expected("server-1");
+        match host.handle(Command::Attach {
+            server: "server-1".into(),
+            source,
+            label: label.into(),
+            content,
+            expected,
+        }) {
+            Ok(Done::Attached { attachment, .. }) => attachment,
+            other => panic!("not attached: {other:?}"),
+        }
+    }
+
+    fn with_attachments(mut command: Command, added: Vec<Attachment>) -> Command {
+        if let Command::Send { attachments, .. } = &mut command {
+            *attachments = added;
+        }
+        command
+    }
+
+    /// Attachments (design: Context and attachments; Entry points): what the person attaches is
+    /// redacted with the live connection's secrets and the pattern rules, and sent as previewed,
+    /// as its own text item. A never-sent path is skipped and sends nothing. A message's
+    /// attachments must have been made for its server identity and recipient, and a steer carries
+    /// none: either way nothing is sent. The transcript shows them under the message.
+    #[test]
+    fn attachments_are_redacted_rechecked_and_sent_as_previewed() {
+        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Login);
+        let log = attach(
+            &mut host,
+            Source::Logs,
+            "journal",
+            Ok("login hunter2 failed\npassword=Sw0rdfish-91\nATT-MARK".into()),
+        );
+        assert!(log.skipped.is_none() && log.content.contains("ATT-MARK"));
+        assert!(!log.content.contains("hunter2") && !log.content.contains("Sw0rdfish"));
+        assert_eq!(log.redactions, 2);
+        let key = attach(
+            &mut host,
+            Source::File,
+            "/home/deploy/.ssh/id_ed25519",
+            Ok("PRIVATE-MARK".into()),
+        );
+        assert_eq!(key.skipped.as_deref(), Some(NEVER_SENT));
+        assert!(key.content.is_empty());
+        let unreadable = attach(
+            &mut host,
+            Source::File,
+            "/srv/app.bin",
+            Err("This file is not text.".into()),
+        );
+        assert_eq!(
+            unreadable.skipped.as_deref(),
+            Some("This file is not text.")
+        );
+
+        let message = with_attachments(
+            send_text(&host, None, "What failed?"),
+            vec![log.clone(), key.clone(), unreadable],
+        );
+        let Ok(Done::Shown(session)) = host.handle(message) else {
+            panic!("sent")
+        };
+        let started: Vec<Value> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "turn/start")
+            .map(|(_, params)| params["input"].clone())
+            .collect();
+        assert_eq!(started.len(), 1);
+        let input = started[0].as_array().unwrap();
+        assert_eq!(
+            input.len(),
+            2,
+            "the text, then the one attachment sent: {input:?}"
+        );
+        assert_eq!(input[1]["text"], log.text().unwrap());
+        let written = format!("{:?}", asked.lock().unwrap());
+        assert!(!written.contains("PRIVATE-MARK") && !written.contains("hunter2"));
+        assert!(
+            host.view("server-1", &session)
+                .items
+                .iter()
+                .any(|item| matches!(
+                    item,
+                    Item::Attached { attachments, .. } if attachments == &[log.sent()]
+                ))
+        );
+
+        // A reply runs: a steer carries no attachment.
+        let steer = with_attachments(
+            send_text(&host, Some(&session), "And this?"),
+            vec![log.clone()],
+        );
+        assert_eq!(
+            host.handle(steer),
+            Err(Refusal::Send(SendError::Blocked(
+                Blocked::AttachmentsWhileRunning
+            )))
+        );
+        // Made for another recipient, or another identity: refused before anything is sent.
+        let mut elsewhere = log.clone();
+        elsewhere.recipient = "recipient-b".into();
+        let mut earlier = log;
+        earlier.identity = serde_json::from_value(serde_json::json!("sha256:earlier")).unwrap();
+        for stale in [elsewhere, earlier] {
+            let message = with_attachments(send_text(&host, None, "Again"), vec![stale]);
+            assert_eq!(host.handle(message), Err(Refusal::Moved));
+        }
+        assert_eq!(count(&asked, "turn/start"), 1);
+        assert_eq!(count(&asked, "turn/steer"), 0);
+    }
+
+    /// Without a live connection to redact with, an attachment is skipped when it is made, and a
+    /// message that carries one is not sent at all: it is never sent without it, silently.
+    #[test]
+    fn without_a_live_connection_attachments_are_skipped_and_never_sent() {
+        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Gone);
+        let skipped = attach(
+            &mut host,
+            Source::TerminalSelection,
+            "Terminal selection",
+            Ok("ATT-MARK".into()),
+        );
+        assert_eq!(skipped.skipped.as_deref(), Some(NOT_CONNECTED));
+        assert!(skipped.content.is_empty());
+
+        let (mut live, _, _other) = host_with(Level::AskBeforeContent, Login);
+        let made = attach(
+            &mut live,
+            Source::TerminalSelection,
+            "Terminal selection",
+            Ok("ATT-MARK".into()),
+        );
+        let mut made = made;
+        made.identity = host.target("server-1").unwrap().identity;
+        made.recipient = host.snapshot.recipient().to_owned();
+        let message = with_attachments(send_text(&host, None, "What is this?"), vec![made]);
+        assert_eq!(
+            host.handle(message),
+            Err(Refusal::Send(SendError::Blocked(
+                Blocked::AttachmentsUnredactable
+            )))
+        );
+        assert_eq!(count(&asked, "turn/start"), 0);
+        assert!(!format!("{:?}", asked.lock().unwrap()).contains("ATT-MARK"));
     }
 
     /// Titles (design: Titles): taken from the person's first message after redaction, cut to one

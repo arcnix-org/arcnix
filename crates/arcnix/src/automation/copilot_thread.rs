@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use arcnix_core::automation::copilot::attachments::Attachment;
 use arcnix_core::automation::copilot::connection::Event;
 use arcnix_core::automation::copilot::executor::ToolHost;
 use arcnix_core::automation::copilot::host::{
@@ -66,11 +67,17 @@ enum Report {
         server: String,
         listed: Vec<Listed>,
     },
-    /// A command did nothing. A refused send's text goes back to its panel.
+    /// An attachment for a server's composer, from Ask Copilot.
+    Attached {
+        server: String,
+        attachment: Attachment,
+    },
+    /// A command did nothing. A refused send's text and attachments go back to its panel.
     Refused {
         server: String,
         session: Option<String>,
         text: Option<String>,
+        attachments: Vec<Attachment>,
         message: String,
     },
 }
@@ -100,7 +107,8 @@ fn server_of(command: &Command) -> Option<&str> {
         | Command::Open { server, .. }
         | Command::History { server }
         | Command::Rename { server, .. }
-        | Command::Continue { server, .. } => Some(server),
+        | Command::Continue { server, .. }
+        | Command::Attach { server, .. } => Some(server),
         Command::Stop { .. } | Command::Decide { .. } | Command::Rerun { .. } => None,
     }
 }
@@ -196,7 +204,12 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             Ok(Input::Command(command)) => {
                 let server = server_of(&command).map(str::to_owned);
                 let sent = match &command {
-                    Command::Send { session, text, .. } => Some((session.clone(), text.clone())),
+                    Command::Send {
+                        session,
+                        text,
+                        attachments,
+                        ..
+                    } => Some((session.clone(), text.clone(), attachments.clone())),
                     _ => None,
                 };
                 // Resuming on opening the panel is not the person's request: when nothing can be
@@ -213,15 +226,24 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
                             report(Report::History { server, listed });
                         }
                     }
+                    Ok(Done::Attached { server, attachment }) => {
+                        report(Report::Attached { server, attachment });
+                    }
                     Ok(Done::Nothing) => {}
                     Err(_) if quiet => {}
                     Err(refusal) => {
                         if let Some(server) = server {
-                            let (session, text) = sent.unzip();
+                            let (session, text, attachments) = match sent {
+                                Some((session, text, attachments)) => {
+                                    (session, Some(text), attachments)
+                                }
+                                None => (None, None, Vec::new()),
+                            };
                             report(Report::Refused {
                                 server,
-                                session: session.flatten(),
+                                session,
                                 text,
+                                attachments,
                                 message: refusal.message(),
                             });
                         }
@@ -272,6 +294,18 @@ fn apply(s: &mut State, report: Report) {
         Report::Destination(destination) => {
             if let Some(destination) = &destination {
                 s.copilot.recipient = destination.recipient.clone();
+                // Attachments are made for one recipient: a new one drops them (design: Context
+                // and attachments).
+                let recipient = destination.recipient.as_str();
+                s.copilot_panel
+                    .attachments
+                    .retain(|attachment| attachment.recipient == recipient);
+                for session in s.parked.values_mut() {
+                    session
+                        .copilot_panel
+                        .attachments
+                        .retain(|attachment| attachment.recipient == recipient);
+                }
             }
             s.copilot.destination = destination;
         }
@@ -286,14 +320,30 @@ fn apply(s: &mut State, report: Report) {
                 panel.history = Some(listed);
             }
         }
+        Report::Attached { server, attachment } => {
+            let recipient = s.copilot.recipient.clone();
+            if let Some(panel) = server_panel(s, &server)
+                && attachment.recipient == recipient
+            {
+                panel.attach(attachment);
+            }
+        }
         Report::Refused {
             server,
             session,
             text,
+            attachments,
             message,
         } => {
+            let recipient = s.copilot.recipient.clone();
             if let Some(panel) = server_panel(s, &server) {
                 panel.error = message;
+                // Back on the composer, unless the recipient they were made for changed.
+                for attachment in attachments {
+                    if attachment.recipient == recipient {
+                        panel.attach(attachment);
+                    }
+                }
                 if let Some(text) = text {
                     // Back where it was written, unless the person has written something since.
                     if panel.composer.trim().is_empty() && panel.conversation == session {
@@ -468,6 +518,72 @@ mod tests {
 
     /// A report for a server lands in that server's panel, whether it is in front or parked, and
     /// the thread's end takes the panel's way to send with it.
+    fn attachment(recipient: &str, label: &str) -> Attachment {
+        Attachment::prepare(
+            arcnix_core::automation::copilot::attachments::Source::Logs,
+            label,
+            "nginx: bind() failed",
+            &arcnix_core::automation::copilot::redaction::Redactor::new([]),
+            serde_json::from_value(serde_json::json!("sha256:a")).unwrap(),
+            recipient,
+        )
+    }
+
+    /// Attachments are made for one recipient (design: Context and attachments): one made for
+    /// another is not added, a new recipient drops them from every server's panel, and a refused
+    /// message's attachments come back only while their recipient is still the one.
+    #[test]
+    fn attachments_follow_their_recipient() {
+        let mut state = state_with_b_parked();
+        let destination = |recipient: &str| Destination {
+            recipient: recipient.into(),
+            label: "Custom · m · e".into(),
+            generation: 1,
+            identities: Default::default(),
+        };
+        apply(&mut state, Report::Destination(Some(destination("r1"))));
+        for (server, recipient, label) in [("A", "r1", "a"), ("B", "r1", "b"), ("A", "r0", "old")] {
+            apply(
+                &mut state,
+                Report::Attached {
+                    server: server.into(),
+                    attachment: attachment(recipient, label),
+                },
+            );
+        }
+        let labels = |panel: &copilot_panel::Panel| -> Vec<String> {
+            panel.attachments.iter().map(|a| a.label.clone()).collect()
+        };
+        assert_eq!(labels(&state.copilot_panel), ["a"], "not one made for r0");
+        assert_eq!(
+            labels(&state.parked[&Some("B".into())].copilot_panel),
+            ["b"]
+        );
+
+        apply(&mut state, Report::Destination(None));
+        assert_eq!(labels(&state.copilot_panel), ["a"], "kept while none runs");
+        apply(&mut state, Report::Destination(Some(destination("r2"))));
+        assert!(state.copilot_panel.attachments.is_empty());
+        assert!(
+            state.parked[&Some("B".into())]
+                .copilot_panel
+                .attachments
+                .is_empty()
+        );
+
+        apply(
+            &mut state,
+            Report::Refused {
+                server: "A".into(),
+                session: None,
+                text: Some("Why?".into()),
+                attachments: vec![attachment("r2", "back"), attachment("r1", "gone")],
+                message: "refused".into(),
+            },
+        );
+        assert_eq!(labels(&state.copilot_panel), ["back"]);
+    }
+
     #[test]
     fn reports_reach_their_servers_panel() {
         let mut state = state_with_b_parked();
@@ -514,6 +630,7 @@ mod tests {
             server: server.into(),
             session: session.map(str::to_owned),
             text: Some("Why is nginx down?".into()),
+            attachments: Vec::new(),
             message: "The copilot settings changed.".into(),
         }
     }
@@ -752,6 +869,7 @@ mod tests {
                 text: "Why is nginx down?".into(),
                 expected: shown.expected("server-1"),
                 context: None,
+                attachments: Vec::new(),
             }))
             .unwrap();
         let Some(Report::Shown { session, .. }) = next(&|r| matches!(r, Report::Shown { .. }))
@@ -950,6 +1068,7 @@ mod tests {
                     text: text.into(),
                     expected: shown.expected("server-1"),
                     context: None,
+                    attachments: Vec::new(),
                 }))
                 .unwrap();
             let Some(Report::Shown { session, .. }) = next(&|r| matches!(r, Report::Shown { .. }))
@@ -1169,6 +1288,7 @@ mod tests {
                 text: format!("Is {marker} up?"),
                 expected,
                 context: None,
+                attachments: Vec::new(),
             })
         };
         sender.send(send(shown.expected("server-1"))).unwrap();

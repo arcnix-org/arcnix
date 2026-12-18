@@ -1437,6 +1437,7 @@ impl Ui {
             Update::Deleted{remote,result}=>file_context::deleted(events,response.serial,remote,result),
             Update::DeletionProgress(progress)=>file_context::deletion_progress(events,response.serial,progress),
             Update::FileMetadata(result)=>file_properties::metadata(events,response.serial,result),
+            Update::CopilotFile(result)=>events.copilot_file_read(result),
             Update::Permissions(result)=>file_properties::finished(events,response.serial,result),
             Update::PermissionsPreview(result)=>file_properties::previewed(events,response.serial,result),
             Update::PermissionsAdminRequired(retry)=>file_properties::offer_admin(events,response.serial,retry),

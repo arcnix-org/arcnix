@@ -18,6 +18,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 
+use arcnix_core::automation::copilot::attachments::{Attachment, Source};
 use arcnix_core::automation::copilot::context_block::HEADER;
 use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
 use arcnix_core::automation::copilot::settings::{
@@ -213,6 +214,8 @@ struct App {
     destination: Option<Destination>,
     state: State,
     terminal: Vec<String>,
+    /// What the next message carries, as the composer's chips would.
+    attachments: Vec<Attachment>,
 }
 
 impl App {
@@ -339,6 +342,7 @@ fn turn(
             text: ASK.into(),
             expected,
             context,
+            attachments: std::mem::take(&mut app.attachments),
         }))
         .unwrap();
     if session.is_none() {
@@ -644,6 +648,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
             LOGIN.into(),
             "$".into(),
         ],
+        attachments: Vec::new(),
     };
     desktop::set_tabs(&app.state);
     app.until("the runtime", |app, _| {
@@ -719,6 +724,74 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     );
     app.state.workspace_page = crate::WorkspacePage::Terminal;
     app.state.remote_path = "/srv".into();
+
+    // Ask Copilot (design: Context and attachments; Entry points), through the desktop's own
+    // host: an attachment is redacted with the live connection's secrets and goes, as previewed,
+    // only with the message it was added to. One removed before sending, and a never-sent file,
+    // send nothing.
+    let attach = |app: &mut App, source: Source, label: &str, content: &str| -> Attachment {
+        let expected = app
+            .destination
+            .as_ref()
+            .expect("a destination")
+            .expected(SERVER);
+        app.inputs
+            .send(Input::Command(Command::Attach {
+                server: SERVER.into(),
+                source,
+                label: label.into(),
+                content: Ok(content.into()),
+                expected,
+            }))
+            .unwrap();
+        app.until("the attachment", |_, report| match report {
+            Some(Report::Attached { attachment, .. }) => Some(attachment.clone()),
+            _ => None,
+        })
+    };
+    let attached_mark = format!("SMKATTACH{}", std::process::id());
+    let removed_mark = format!("SMKREMOVED{}", std::process::id());
+    let never_mark = format!("SMKNEVER{}", std::process::id());
+    let selection = attach(
+        &mut app,
+        Source::TerminalSelection,
+        "Terminal selection",
+        &format!("{attached_mark}\n$ ssh {LOGIN}@web\n"),
+    );
+    assert!(selection.skipped.is_none() && selection.redactions >= 1);
+    assert!(selection.content.contains(&attached_mark) && !selection.content.contains(LOGIN));
+    let removed = attach(&mut app, Source::Logs, "Logs", &removed_mark);
+    assert!(removed.skipped.is_none());
+    let key = attach(&mut app, Source::File, "/root/.ssh/id_ed25519", &never_mark);
+    assert_eq!(
+        key.skipped.as_deref(),
+        Some(arcnix_core::automation::copilot::host::NEVER_SENT)
+    );
+    // The removed chip is simply not in the message.
+    app.attachments = vec![selection.clone(), key];
+    let _ = automatic(&mut app, &mut session, "arcnix.server.processes", json!({}));
+    let received = provider.received();
+    assert!(received.contains(&attached_mark), "the attachment went");
+    assert!(!received.contains(LOGIN), "redacted before it went");
+    assert!(!received.contains(&removed_mark) && !received.contains(&never_mark));
+    let shown = session.clone().unwrap();
+    assert!(app.views[&shown].items.iter().any(|item| matches!(
+        item,
+        Item::Attached { attachments, .. } if attachments == &[selection.sent()]
+    )));
+    let attached_rows = crate::automation::copilot_panel::rows(&app.views[&shown])
+        .into_iter()
+        .rev()
+        .find_map(|(_, row)| match row {
+            crate::automation::copilot_panel::Row::User { attached, .. } => Some(attached),
+            _ => None,
+        })
+        .expect("the message's row");
+    assert_eq!(
+        attached_rows,
+        [("Terminal selection".to_owned(), String::new())]
+    );
+
     for tool in ["arcnix.server.processes", "arcnix.server.disks"] {
         let result = automatic(&mut app, &mut session, tool, json!({}));
         originals(
