@@ -18,6 +18,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 
+use arcnix_core::automation::copilot::context_block::HEADER;
 use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
 use arcnix_core::automation::copilot::settings::{
     Account, Expected as SavedAs, current, save_key, save_settings,
@@ -281,12 +282,17 @@ fn turn(
         .as_ref()
         .expect("a destination")
         .expected(SERVER);
+    // The context block the panel would send (F1), built from the UI state as the panel does.
+    let context = expected.identity.as_ref().and_then(|identity| {
+        crate::automation::copilot_desktop::message_context(&app.state, SERVER, identity)
+    });
     app.inputs
         .send(Input::Command(Command::Send {
             server: SERVER.into(),
             session: session.clone(),
             text: ASK.into(),
             expected,
+            context,
         }))
         .unwrap();
     if session.is_none() {
@@ -414,6 +420,18 @@ fn receive(responses: &async_channel::Receiver<Response>) -> Response {
             Err(error) => panic!("worker: {error}"),
         }
     }
+}
+
+/// The context blocks in what the provider received, each from its header to the end of its
+/// fields (F1).
+fn blocks_in(received: &str) -> Vec<&str> {
+    received
+        .match_indices(HEADER)
+        .map(|(at, _)| {
+            let rest = &received[at..];
+            &rest[..rest.find('}').map_or(rest.len(), |end| end + 1)]
+        })
+        .collect()
 }
 
 /// Saves the fixture server at Ask before content, with names sent as given.
@@ -742,6 +760,17 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         !provider.received().contains(LOGIN),
         "the login secret is never sent"
     );
+    // F1: each message carried its context block, names and the folder included.
+    let names_on = provider.received();
+    for field in [
+        HEADER,
+        r#"\"system\":\"Linux\""#,
+        r#"\"window\":\"terminal\""#,
+        r#"\"server\":\"Smoke fixture\""#,
+        r#"\"account\":\"arcnix\""#,
+    ] {
+        assert!(names_on.contains(field), "the block carries {field}");
+    }
 
     // Names off: the server's setting changes, and a new conversation starts.
     save_server(&settings, &profile, &fingerprint, false);
@@ -801,6 +830,15 @@ fn the_preview_reads_through_the_runtime_with_consent() {
             && !all_off.contains(&terminal_mark)
             && !all_off.contains(&dir_mark)
     );
+    // F1: the block still goes, without the name, the account or a path.
+    let blocks = blocks_in(&all_off);
+    assert!(!blocks.is_empty(), "every message carries a block");
+    for block in blocks {
+        assert!(block.contains(r#"\"window\":\"terminal\""#), "{block}");
+        for name in ["server", "account", "path"] {
+            assert!(!block.contains(&format!(r#"\"{name}\""#)), "{block}");
+        }
+    }
     let svcs = automatic(&mut app, &mut session, "arcnix.server.services", json!({}));
     assert!(svcs.contains("nginx.service"), "{svcs}");
     let st = automatic(

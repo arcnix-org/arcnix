@@ -720,6 +720,7 @@ mod tests {
                 session: None,
                 text: "Why is nginx down?".into(),
                 expected: shown.expected("server-1"),
+                context: None,
             }))
             .unwrap();
         let Some(Report::Shown { session, .. }) = next(&|r| matches!(r, Report::Shown { .. }))
@@ -917,6 +918,7 @@ mod tests {
                     session: None,
                     text: text.into(),
                     expected: shown.expected("server-1"),
+                    context: None,
                 }))
                 .unwrap();
             let Some(Report::Shown { session, .. }) = next(&|r| matches!(r, Report::Shown { .. }))
@@ -1135,6 +1137,7 @@ mod tests {
                 session: None,
                 text: format!("Is {marker} up?"),
                 expected,
+                context: None,
             })
         };
         sender.send(send(shown.expected("server-1"))).unwrap();

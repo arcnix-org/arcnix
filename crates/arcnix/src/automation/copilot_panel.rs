@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use arcnix_core::automation::copilot::executor::Card;
 use arcnix_core::automation::copilot::host::Command;
+use arcnix_core::automation::copilot::redaction::Redactor;
 use arcnix_core::automation::copilot::servers::Level;
 use arcnix_core::automation::copilot::worker::{Item, Question, RerunCard};
 use arcnix_core::automation::copilot::{
@@ -19,6 +20,7 @@ use arcnix_core::automation::copilot::{
 };
 use serde_json::Value;
 
+use crate::automation::copilot_desktop::{self, MessageContext};
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{icon_action, text_action};
 use crate::*;
@@ -358,12 +360,63 @@ pub(crate) fn current_status(s: &State) -> Status {
 fn send_command(s: &State) -> Option<Command> {
     let server = s.selected.clone()?;
     let panel = panel(s);
+    let expected = s.copilot.destination.as_ref()?.expected(&server);
+    let context = expected
+        .identity
+        .as_ref()
+        .and_then(|identity| copilot_desktop::message_context(s, &server, identity));
     Some(Command::Send {
-        expected: s.copilot.destination.as_ref()?.expected(&server),
+        expected,
         server,
         session: panel.conversation.clone(),
         text: panel.composer.clone(),
+        context,
     })
+}
+
+/// The chips of the context block the next message would carry (F1): the fields the desktop
+/// builds under the server's names setting. The worker may leave out more (names off for the
+/// session's registration, a field redaction would change), and the chips under the sent message
+/// show what went. None while a turn runs, as a steer carries none.
+fn composer_chips(s: &State) -> Vec<(String, String)> {
+    if view(s).is_some_and(|v| v.running) {
+        return Vec::new();
+    }
+    let Some(Command::Send {
+        context: Some(context),
+        ..
+    }) = send_command(s)
+    else {
+        return Vec::new();
+    };
+    chips(&context.bounded(true, &Redactor::new([])))
+}
+
+/// A block's fields as chips: label and value.
+fn chips(context: &MessageContext) -> Vec<(String, String)> {
+    context
+        .fields()
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// A row of chips, each "label: value", the label translated.
+fn chip_row(chips: impl Into<Bond<Vec<(String, String)>>>) -> impl Widget {
+    let chips: Bond<Vec<(String, String)>> = chips.into();
+    row()
+        .class("copilot-chips")
+        .fill(
+            each(chips)
+                .key(|(label, _)| label.clone())
+                .children(|chip| {
+                    text()
+                        .class("copilot-chip")
+                        .content(chip.value.map(|(label, value)| {
+                            format!("{}: {value}", i18n::translate(label.as_str()))
+                        }))
+                }),
+        )
 }
 
 /// Who receives what the copilot sends: the running runtime's recipient, whichever window saved
@@ -510,6 +563,8 @@ pub(crate) enum Row {
     User {
         text: String,
         pending: bool,
+        /// The context block it carried, as chips (F1).
+        context: Vec<(String, String)>,
     },
     /// A reply or a command draft.
     Answer(Item),
@@ -558,8 +613,23 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
                 Row::User {
                     text: text.clone(),
                     pending: !confirmed,
+                    context: Vec::new(),
                 },
             )),
+            Item::Context { context, .. } => {
+                if let Some((
+                    _,
+                    Row::User {
+                        context: chips_of, ..
+                    },
+                )) = rows
+                    .iter_mut()
+                    .rev()
+                    .find(|(_, row)| matches!(row, Row::User { .. }))
+                {
+                    *chips_of = chips(context);
+                }
+            }
             Item::Reply { .. } | Item::Command { .. } => {
                 rows.push((index, Row::Answer(item.clone())));
             }
@@ -1278,16 +1348,22 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
     };
     col().class("copilot-row").fill((
         (kind == 0).then(|| {
-            text()
-                .class(row.map(|row| {
-                    match row.1 {
-                        Row::User { pending: true, .. } => "copilot-bubble pending",
-                        _ => "copilot-bubble",
-                    }
-                    .to_owned()
-                }))
-                .selectable(true)
-                .content(row.map(user))
+            col().class("copilot-sent").fill((
+                text()
+                    .class(row.map(|row| {
+                        match row.1 {
+                            Row::User { pending: true, .. } => "copilot-bubble pending",
+                            _ => "copilot-bubble",
+                        }
+                        .to_owned()
+                    }))
+                    .selectable(true)
+                    .content(row.map(user)),
+                chip_row(row.map(|row| match &row.1 {
+                    Row::User { context, .. } => context.clone(),
+                    _ => Vec::new(),
+                })),
+            ))
         }),
         (kind == 1).then(|| {
             let command = matches!(row.get().1, Row::Answer(Item::Command { .. }));
@@ -1491,6 +1567,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     .content(i18n::bind(state.map(|s| panel(s).error.clone())))
             }),
             col().class("copilot-compose").fill((
+                chip_row(state.map(composer_chips)),
                 sapid::text_field()
                     .class("copilot-input")
                     .multiline(true)
@@ -1877,6 +1954,7 @@ mod tests {
                 session: None,
                 text: "Why is nginx down?".into(),
                 expected,
+                context: None,
             })
         );
         state.selected = Some("B".into());
@@ -2106,6 +2184,45 @@ mod tests {
         ]);
         assert_eq!(keys(&streaming), [(0, 0), (1, 1)]);
         assert!(!format!("{reading:?}{thinking_rows:?}").contains(REASONING));
+    }
+
+    /// F1: a message's context block shows as chips under it, exactly the fields it carried; a
+    /// message without one has none.
+    #[test]
+    fn a_message_shows_the_context_it_carried() {
+        let sent = MessageContext {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            ..MessageContext::default()
+        };
+        let rows = rows(&View {
+            items: vec![
+                user("T1", "Hi"),
+                Item::Context {
+                    turn_id: "T1".into(),
+                    context: sent,
+                },
+                user("T2", "Again"),
+            ],
+            ..View::default()
+        });
+        let chips: Vec<_> = rows
+            .iter()
+            .map(|(_, row)| match row {
+                Row::User { context, .. } => context.clone(),
+                _ => panic!("only messages"),
+            })
+            .collect();
+        assert_eq!(
+            chips,
+            [
+                vec![
+                    ("System".to_owned(), "Linux".to_owned()),
+                    ("Window".to_owned(), "files".to_owned())
+                ],
+                vec![]
+            ]
+        );
     }
 
     /// A turn that failed, was stopped or hit a limit says so in a row of its own, which is never

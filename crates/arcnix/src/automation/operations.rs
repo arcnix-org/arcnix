@@ -22,6 +22,13 @@ pub(crate) struct OperationsState {
     review: Option<(u64, NativeServicePlan)>,
     pub(crate) editor: Option<Snippet>,
 }
+
+impl OperationsState {
+    /// The service selected in the services list, if any.
+    pub(crate) fn selected_service(&self) -> Option<&str> {
+        (!self.selected.is_empty()).then_some(self.selected.as_str())
+    }
+}
 fn ready(s: &State) -> bool {
     s.connected && !s.system_task_running && s.operations.pending.is_none()
 }

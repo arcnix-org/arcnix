@@ -4535,6 +4535,9 @@ Copilot 可以查看进程、服务和磁盘，建议命令，并请求列出文
 要把这些内容发送给 AI 服务商吗？	Send this to the AI provider?
 处遮盖	redactions
 部分内容：有一部分被省略	partial: part of it was left out
+系统	System
+服务器	Server
+账户	Account
 拒绝	Decline
 问题	Question
 你的回答	Your answer

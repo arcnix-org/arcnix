@@ -545,7 +545,24 @@ pub fn start_turn(
     text: &str,
     timeout: Duration,
 ) -> Result<String, SendError> {
+    start_turn_with(connection, gate, ticket, text, None, timeout)
+}
+
+/// [`start_turn`], with the message's context block (F1) as a second text item after the
+/// person's text, when there is one.
+pub fn start_turn_with(
+    connection: &Connection,
+    gate: &Gate,
+    ticket: &Ticket,
+    text: &str,
+    context: Option<&str>,
+    timeout: Duration,
+) -> Result<String, SendError> {
     let text = guard_text(text, SlashPolicy::Refuse).map_err(SendError::Command)?;
+    let mut input = vec![json!({"kind": "text", "text": text})];
+    if let Some(context) = context {
+        input.push(json!({"kind": "text", "text": context}));
+    }
     checkpoint(gate, connection.generation(), ticket).map_err(SendError::Blocked)?;
     let turn_id =
         new_turn_id().map_err(|_| SendError::Call(CallError::Write(std::io::ErrorKind::Other)))?;
@@ -555,7 +572,7 @@ pub fn start_turn(
             json!({
                 "session_id": ticket.session_id,
                 "turn_id": turn_id,
-                "input": [{"kind": "text", "text": text}],
+                "input": input,
             }),
             timeout,
         )

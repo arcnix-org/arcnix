@@ -608,6 +608,7 @@ fn run(preset: &Preset, package: &Path, endpoint: &Endpoint) -> Result<Outcome> 
         session: None,
         text: "Which processes run?".into(),
         expected: destination.expected("server-1"),
+        context: None,
     });
     let session = match sent {
         Ok(Done::Shown(session)) => session,

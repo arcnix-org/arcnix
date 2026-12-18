@@ -515,6 +515,11 @@ pub trait ToolHost: Send + Sync + 'static {
     /// to, if anything. `None` when they are no longer known, because that connection ended or
     /// was replaced: the result is then not sent. `Some` of an empty list means it holds none.
     fn known_secrets(&self, identity: &Identity, registration: Option<u64>) -> Option<Vec<String>>;
+    /// The secrets of the server's connection as `identity` now, for what Arcnix sends without a
+    /// read (a message's context block). None when it holds none.
+    fn current_secrets(&self, _identity: &Identity) -> Option<Vec<String>> {
+        None
+    }
     /// The ids of the terminal tabs open on this server and account: a read names one of them or
     /// is refused. None, unless the host says otherwise.
     fn terminal_tabs(&self, _identity: &Identity) -> Vec<String> {
@@ -1128,6 +1133,15 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             inner.context.recipient = recipient.to_owned();
         }
         self.sweep(Instant::now())
+    }
+
+    /// The server identity `session_id` is registered for, while it is.
+    pub fn session_identity(&self, session_id: &str) -> Option<Identity> {
+        self.lock()
+            .context
+            .sessions
+            .get(session_id)
+            .map(|session| session.identity.clone())
     }
 
     /// A session's identity, registration or permitted tools changed. Its open cards that no longer

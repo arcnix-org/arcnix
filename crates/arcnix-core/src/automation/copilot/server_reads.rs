@@ -449,6 +449,10 @@ impl<C: Connect> ToolHost for ServerReads<C> {
         (Some(now) == registration).then(|| opener.secrets())
     }
 
+    fn current_secrets(&self, identity: &Identity) -> Option<Vec<String>> {
+        self.opener(identity).map(|(_, opener)| opener.secrets())
+    }
+
     fn close(&self, link: Link, _: &Identity) {
         let slot = lock(&self.links).remove(&link);
         if let Some(Slot::Open(_, _, interrupt)) = slot {

@@ -559,6 +559,7 @@ mod tests {
             session: session.map(str::to_owned),
             text: "Why is nginx down?".into(),
             expected,
+            context: None,
         }
     }
 

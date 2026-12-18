@@ -36,6 +36,7 @@
 pub mod args;
 pub mod canonical;
 pub mod connection;
+pub mod context_block;
 pub mod conversations;
 pub mod drafts;
 pub mod executor;

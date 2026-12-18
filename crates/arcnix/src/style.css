@@ -3906,6 +3906,11 @@ button,
 .copilot-row { display: flex; flex-direction: column; min-width: 0; flex: none; }
 .copilot-bubble { align-self: flex-end; max-width: 88%; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); border-radius: 14px 14px 4px 14px; background: var(--accent-bg); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .copilot-bubble.pending { opacity: .65; }
+.copilot-sent { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 0; }
+.copilot-sent > .copilot-chips { justify-content: flex-end; max-width: 88%; }
+.copilot-chips { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.copilot-chips:empty { display: none; }
+.copilot-chip { max-width: 100%; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: var(--font-small); line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .copilot-answer { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .copilot-markdown { max-width: none; min-height: 0; padding: 0; font-size: var(--font-body); line-height: 1.75; overflow-wrap: anywhere; }
 .copilot-markdown > :first-child { margin-top: 0; }

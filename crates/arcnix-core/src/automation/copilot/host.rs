@@ -37,6 +37,8 @@ pub enum Command {
         text: String,
         /// The destination the panel showed when the person sent it.
         expected: Expected,
+        /// The context block the panel showed as chips (F1), bounded and redacted again here.
+        context: Option<super::context_block::Context>,
     },
     Stop {
         session: String,
@@ -444,6 +446,7 @@ impl<H: ToolHost> Host<H> {
                 session,
                 text,
                 expected,
+                context,
             } => {
                 let target = self.target(&server)?;
                 // After the freshness check, before a conversation is started; the send still
@@ -483,7 +486,7 @@ impl<H: ToolHost> Host<H> {
                     identity: &target.identity,
                     permitted: &target.tools,
                 };
-                match self.worker.send(&checks, &ticket, &text) {
+                match self.worker.send_with(&checks, &ticket, &text, context) {
                     Ok(Sent::Turn(_) | Sent::Steered | Sent::SteerRefused) => {
                         let _ = self.index.touch(&session, now());
                         Ok(Done::Shown(session))
@@ -840,6 +843,7 @@ pub(crate) mod tests {
             session: session.map(str::to_owned),
             text: "Why is nginx down?".into(),
             expected,
+            context: None,
         }
     }
 

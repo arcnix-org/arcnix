@@ -398,6 +398,70 @@ fn context(s: &State, identity: &Identity) -> Result<Value, String> {
     Ok(Value::Object(context))
 }
 
+/// The context block for a message to the conversation of `identity` (design: Context sent
+/// with each message; F1): the server's system, the focused window's kind and the service
+/// selected in it, and, while Send names and paths automatically is on, the server's display
+/// name, the SSH account and the focused folder or file. `None` while `server` is not connected
+/// with the `authenticated` identity the panel shows. The worker bounds and redacts it again
+/// before it is sent.
+pub(crate) fn message_context(
+    s: &State,
+    server: &str,
+    authenticated: &servers::Identity,
+) -> Option<MessageContext> {
+    let profile = s
+        .config
+        .available_servers()
+        .find(|profile| profile.id == server)?;
+    let identity = Identity {
+        server: server.to_owned(),
+        account: profile.username.clone(),
+        ssh_generation: live(s, server).map(|live| live.epoch),
+        authenticated: Some(authenticated.clone()),
+    };
+    let (live, profile, permission) = holding(s, &identity).ok()?;
+    let system = match live.platform {
+        Some(HostOs::Linux) => Some("Linux"),
+        Some(HostOs::MacOs) => Some("macOS"),
+        Some(HostOs::Windows) => Some("Windows"),
+        Some(HostOs::Unknown) | None => None,
+    };
+    let service = (matches!(live.page, WorkspacePage::Monitor)
+        && s.metrics.section == crate::monitoring::monitor_ui::Section::Services)
+        .then(|| s.operations.selected_service().map(str::to_owned))
+        .flatten();
+    let mut context = MessageContext {
+        system: system.map(str::to_owned),
+        window: Some(window(live.page).to_owned()),
+        service,
+        ..MessageContext::default()
+    };
+    if permission.send_names {
+        let name = if profile.name.is_empty() {
+            &profile.host
+        } else {
+            &profile.name
+        };
+        context.server = Some(name.clone());
+        context.account = Some(profile.username.clone());
+        context.path = match live.page {
+            WorkspacePage::Files(_) if live.remote_ready && live.remote_path.starts_with('/') => {
+                Some(live.remote_path.to_owned())
+            }
+            WorkspacePage::Editor => s
+                .remote_editor
+                .as_ref()
+                .map(|editor| editor.file())
+                .filter(|(path, epoch)| *epoch == live.epoch && path.starts_with('/'))
+                .map(|(path, _)| path.to_owned()),
+            _ => None,
+        };
+    }
+    Some(context)
+}
+
+pub(crate) use arcnix_core::automation::copilot::context_block::Context as MessageContext;
+
 /// What the UI does with an ask.
 #[derive(Debug, PartialEq)]
 enum Answer {
@@ -664,6 +728,42 @@ mod tests {
             username: username.into(),
             ..ServerProfile::default()
         }
+    }
+
+    /// F1: the block for a message: the system and the window's kind always; the server's name,
+    /// the account and the focused folder only with names on; the service selected in the
+    /// services list; nothing for a server not connected as the panel's identity.
+    #[test]
+    fn a_message_carries_what_the_names_policy_allows() {
+        let (mut state, identity) = connected(true);
+        let authenticated = identity.authenticated.clone().unwrap();
+        let block = |state: &State| message_context(state, "server-1", &authenticated).unwrap();
+        assert_eq!(
+            block(&state),
+            MessageContext {
+                system: Some("Linux".into()),
+                window: Some("terminal".into()),
+                server: Some("Web".into()),
+                account: Some("deploy".into()),
+                ..MessageContext::default()
+            }
+        );
+        state.workspace_page = WorkspacePage::Files(Default::default());
+        assert_eq!(block(&state).path.as_deref(), Some("/srv/app"));
+
+        let (mut off, _) = connected(false);
+        off.workspace_page = WorkspacePage::Files(Default::default());
+        assert_eq!(
+            block(&off),
+            MessageContext {
+                system: Some("Linux".into()),
+                window: Some("files".into()),
+                ..MessageContext::default()
+            }
+        );
+
+        off.connected = false;
+        assert_eq!(message_context(&off, "server-1", &authenticated), None);
     }
 
     /// server-1 selected and connected at epoch 4 as `deploy`, with terminal tabs 1 and 2 and tab 3

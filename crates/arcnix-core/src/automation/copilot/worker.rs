@@ -100,6 +100,12 @@ pub enum Item {
         error: Option<String>,
         tokens: Option<(u64, u64)>,
     },
+    /// The context block sent with the person's message of `turn_id` (F1), as sent: the panel
+    /// shows its fields as chips under the message.
+    Context {
+        turn_id: String,
+        context: super::context_block::Context,
+    },
     /// A command the model suggested; nothing ran.
     Command { command: String, reason: String },
     /// Something the worker tells the person.
@@ -129,12 +135,18 @@ impl Transcript {
         &self.items
     }
 
-    fn sent(&mut self, turn_id: &str, text: &str) {
+    fn sent(&mut self, turn_id: &str, text: &str, context: Option<&super::context_block::Context>) {
         self.items.push(Item::User {
             turn_id: turn_id.to_owned(),
             text: text.to_owned(),
             confirmed: false,
         });
+        if let Some(context) = context {
+            self.items.push(Item::Context {
+                turn_id: turn_id.to_owned(),
+                context: context.clone(),
+            });
+        }
     }
 
     fn notice(&mut self, text: &str) {
@@ -164,11 +176,21 @@ impl Transcript {
                 });
                 match optimistic {
                     Some(Item::User { confirmed, .. }) => *confirmed = true,
-                    _ => self.items.push(Item::User {
-                        turn_id: turn_id.to_owned(),
-                        text,
-                        confirmed: true,
-                    }),
+                    _ => {
+                        // Read back from the runtime: the person's text and Arcnix's block.
+                        let (text, context) = super::context_block::split(&text);
+                        self.items.push(Item::User {
+                            turn_id: turn_id.to_owned(),
+                            text: text.to_owned(),
+                            confirmed: true,
+                        });
+                        if let Some(context) = context {
+                            self.items.push(Item::Context {
+                                turn_id: turn_id.to_owned(),
+                                context,
+                            });
+                        }
+                    }
                 }
                 true
             }
@@ -575,25 +597,54 @@ impl<H: ToolHost> Worker<H> {
         ticket: &Ticket,
         text: &str,
     ) -> Result<Sent, SendError> {
+        self.send_with(checks, ticket, text, None)
+    }
+
+    /// [`Worker::send`], with the context block the desktop built for this message (F1). A new
+    /// turn carries it, bounded and redacted here (see [`super::context_block`]): with the
+    /// secrets of the server's connection, and without names and paths unless the session's
+    /// tools send them. A steer carries none.
+    pub fn send_with(
+        &mut self,
+        checks: &Checks,
+        ticket: &Ticket,
+        text: &str,
+        context: Option<super::context_block::Context>,
+    ) -> Result<Sent, SendError> {
         let session_id = ticket.session_id.as_str();
         if let Some(turn_id) = self.running.get(session_id).cloned() {
             return self.steer(checks, ticket, &turn_id, text);
         }
-        let turn_id = session::start_turn(
+        let context = context
+            .map(|context| {
+                let secrets = self
+                    .executor
+                    .session_identity(session_id)
+                    .and_then(|identity| self.pool.host().current_secrets(&identity))
+                    .unwrap_or_default();
+                // The names and paths go only where the session's registration sends them.
+                let names = super::servers::names_sent(&ticket.tools);
+                context.bounded(names, &super::redaction::Redactor::new(secrets))
+            })
+            .filter(|context| !context.is_empty());
+        let block = context.as_ref().map(super::context_block::Context::text);
+        let turn_id = session::start_turn_with(
             &self.connection,
             &self.gate(checks),
             ticket,
             text,
+            block.as_deref(),
             CALL_TIMEOUT,
         )?;
-        self.ledger
-            .record_prompt(session_id, &turn_id, vec![text.to_owned()]);
+        let mut prompt = vec![text.to_owned()];
+        prompt.extend(block);
+        self.ledger.record_prompt(session_id, &turn_id, prompt);
         self.running.insert(session_id.to_owned(), turn_id.clone());
         self.since.insert(session_id.to_owned(), Instant::now());
         self.transcripts
             .entry(session_id.to_owned())
             .or_default()
-            .sent(&turn_id, text);
+            .sent(&turn_id, text, context.as_ref());
         Ok(Sent::Turn(turn_id))
     }
 
@@ -1195,6 +1246,172 @@ mod tests {
         }
         fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
             Some(Vec::new())
+        }
+    }
+
+    /// F1: a new turn carries the context block as a second text item after the person's text,
+    /// without names and paths unless the session's registration sends them; the transcript keeps
+    /// what was sent, for the chips. A steer carries no block, and the person's text read back
+    /// from the runtime is split from the block again.
+    #[test]
+    fn a_turn_carries_its_context_block() {
+        use super::super::context_block::{Context, HEADER};
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let context = Context {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            service: None,
+            server: Some("web-01".into()),
+            account: Some("deploy".into()),
+            path: Some("/etc/nginx".into()),
+        };
+        let Sent::Turn(turn) = worker
+            .send_with(
+                &checks(&world, &permitted),
+                &ticket,
+                "Why is nginx down?",
+                Some(context.clone()),
+            )
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let names = super::super::servers::names_sent(&ticket.tools);
+        let expected = if names {
+            context.clone()
+        } else {
+            Context {
+                server: None,
+                account: None,
+                path: None,
+                ..context.clone()
+            }
+        };
+        let started = written(&asked, "turn/start");
+        let input = started[0]["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["text"], "Why is nginx down?");
+        let block = input[1]["text"].as_str().unwrap();
+        assert!(block.starts_with(HEADER));
+        assert_eq!(block, expected.text());
+        if !names {
+            assert!(
+                !block.contains("web-01") && !block.contains("/etc") && !block.contains("deploy")
+            );
+        }
+        let transcript = worker.transcript(&a).unwrap();
+        assert!(transcript.items().contains(&Item::Context {
+            turn_id: turn.clone(),
+            context: expected.clone(),
+        }));
+
+        // A steer carries none.
+        worker
+            .send_with(
+                &checks(&world, &permitted),
+                &ticket,
+                "and now?",
+                Some(context),
+            )
+            .unwrap();
+        let steered = written(&asked, "turn/steer");
+        assert!(
+            !steered
+                .iter()
+                .any(|params| params.to_string().contains(HEADER))
+        );
+
+        // Read back from the runtime, the person's text and the block come apart again.
+        let mut fresh = Transcript::default();
+        fresh.apply(&envelope(
+            &a,
+            &turn,
+            1,
+            "user_message",
+            json!({"text": format!("Why is nginx down?\n{}", expected.text())}),
+        ));
+        assert_eq!(
+            fresh.items(),
+            [
+                Item::User {
+                    turn_id: turn.clone(),
+                    text: "Why is nginx down?".into(),
+                    confirmed: true,
+                },
+                Item::Context {
+                    turn_id: turn,
+                    context: expected,
+                },
+            ]
+        );
+    }
+
+    /// A host whose connection holds the secret `s3cret`.
+    struct SecretHost;
+    impl ToolHost for SecretHost {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(vec!["s3cret".into()])
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(vec!["s3cret".into()])
+        }
+    }
+
+    /// F1, enforced by the worker itself: with names off in the session's registration, the block
+    /// carries no name, account or path even when the desktop put them in; and a field holding a
+    /// secret of the server's connection is left out, not masked.
+    #[test]
+    fn the_worker_bounds_the_block_it_is_given() {
+        use super::super::context_block::Context;
+        use super::super::servers::{Level, Permission, tools};
+        let mut world = World::new();
+        let (connection, asked) = runtime(Box::new(faithful));
+        let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(SecretHost));
+        let a = world.a.clone();
+        let names_off = tools(Permission {
+            level: Level::AskBeforeContent,
+            send_names: false,
+        });
+        assert!(!super::super::servers::names_sent(&names_off));
+        let bound = bound(&world);
+        worker
+            .open(
+                &mut world.index,
+                &a,
+                bound,
+                host_identity(),
+                names_off.clone(),
+            )
+            .unwrap();
+        let ticket = worker.ticket(&a).unwrap();
+        let given = Context {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            service: Some("s3cret.service".into()),
+            server: Some("web-01".into()),
+            account: Some("deploy".into()),
+            path: Some("/etc/nginx".into()),
+        };
+        worker
+            .send_with(&checks(&world, &names_off), &ticket, "Hi", Some(given))
+            .unwrap();
+        let started = written(&asked, "turn/start");
+        let block = started[0]["input"][1]["text"].as_str().unwrap();
+        let sent = Context {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            ..Context::default()
+        };
+        assert_eq!(block, sent.text());
+        for name in ["web-01", "deploy", "/etc", "s3cret"] {
+            assert!(!block.contains(name), "{block}");
         }
     }
 
