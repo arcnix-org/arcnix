@@ -828,6 +828,13 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         !provider.received().contains(&file_mark),
         "declined content is never sent"
     );
+    // Errors (design: Manual checks, Disclosure): what the model gets for a declined read is
+    // Arcnix's fixed error text, which carries nothing of the server.
+    assert!(declined.contains("host:"), "{declined}");
+    assert!(
+        !declined.contains(LOGIN) && !declined.contains("/srv"),
+        "{declined}"
+    );
 
     let (id, tool) = next("arcnix.files.read");
     let (card, allowed) = turn(
@@ -1182,6 +1189,32 @@ fn the_preview_reads_through_the_runtime_with_consent() {
 
     app.inputs.send(Input::Quit).unwrap();
     thread.join().unwrap();
+    // Runtime stderr (design: Retention, Runtime stderr): the local log holds no content. Every
+    // marker this test sent or withheld, and the person's text, is absent from everything under
+    // `logs/`. Arcnix creates the log at the runtime's first stderr output, and the pinned
+    // runtime may write none in a run like this one.
+    let logs = Layout::open(&base).unwrap().logs();
+    let stderr: Vec<PathBuf> = walk(&logs);
+    let markers = [
+        file_mark.as_str(),
+        dir_mark.as_str(),
+        terminal_mark.as_str(),
+        off_file.as_str(),
+        off_term.as_str(),
+        title_mark.as_str(),
+        attached_mark.as_str(),
+        removed_mark.as_str(),
+        never_mark.as_str(),
+        LOGIN,
+        ASK,
+    ];
+    for path in &stderr {
+        let bytes = std::fs::read(path).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        for marker in markers {
+            assert!(!text.contains(marker), "{marker} in {}", path.display());
+        }
+    }
     drop(requests);
     std::fs::remove_dir_all(srv.join(&dir_mark)).unwrap();
     std::fs::remove_dir_all(srv.join("smoke")).unwrap();
