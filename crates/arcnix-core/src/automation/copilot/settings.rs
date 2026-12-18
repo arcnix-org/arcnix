@@ -433,7 +433,27 @@ pub fn route(settings: &AiSettings, keyed: bool) -> Result<Route> {
         other => bail!("The copilot does not support the provider {other}"),
     };
     ensure!(!route.model.is_empty(), "Enter a model in Settings");
+    #[cfg(feature = "test-support")]
+    let route = redirected_for_test(route);
     Ok(route)
+}
+
+/// The synthetic provider matrix (R-2 preparation) only: with `ARCNIX_TEST_PROVIDER_BASE_URL` set,
+/// every route goes to that loopback endpoint instead, keeping its family, model, API type and
+/// key, so no preset's synthetic key ever reaches the provider's real host. Built only with the
+/// `test-support` feature, which no release build enables.
+#[cfg(feature = "test-support")]
+fn redirected_for_test(mut route: Route) -> Route {
+    if let Ok(base_url) = std::env::var("ARCNIX_TEST_PROVIDER_BASE_URL") {
+        let loopback = Url::parse(&base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+        assert!(loopback, "the test endpoint must be a loopback address");
+        route.base_url = Some(base_url);
+    }
+    route
 }
 
 /// The non-secret recipient ID (design: Recipient binding): the family, the normalized endpoint,

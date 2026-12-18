@@ -466,7 +466,8 @@ fn ui_state(path: &Path, epoch: u64, authenticated: &Identity) -> State {
 ///
 /// Names off (the server's setting changed, a new conversation): the context, processes and disks
 /// carry none of the names or paths seen with names on, and a listing waits for consent; declined,
-/// nothing of it is sent.
+/// nothing of it is sent. Then (review 7): services and status; file, terminal and log reads with
+/// new markers, declined then allowed; the listing allowed, as previewed.
 #[test]
 #[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the loopback SSH fixture"]
 fn the_preview_reads_through_the_runtime_with_consent() {
@@ -745,6 +746,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         }))
         .unwrap();
     let mut session = None;
+    let offset_for_off = provider.received().len();
     let context = automatic(&mut app, &mut session, "arcnix.context.get", json!({}));
     assert!(
         !context.contains("Smoke fixture") && !context.contains("\"arcnix\""),
@@ -782,6 +784,92 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         !provider.received().contains(LOGIN),
         "the login secret is never sent"
     );
+
+    // Review 7's extended cases, names still off: the new conversation carries nothing of the
+    // first; services and a service's status; file, terminal and log reads with new markers,
+    // withheld when declined and sent as previewed when allowed; a listing allowed.
+    let all_off = provider.received()[offset_for_off..].to_owned();
+    assert!(
+        !all_off.contains("Smoke fixture")
+            && !all_off.contains(&file_mark)
+            && !all_off.contains(&terminal_mark)
+            && !all_off.contains(&dir_mark)
+    );
+    let svcs = automatic(&mut app, &mut session, "arcnix.server.services", json!({}));
+    assert!(svcs.contains("nginx.service"), "{svcs}");
+    let st = automatic(
+        &mut app,
+        &mut session,
+        "arcnix.server.service_status",
+        json!({"unit":"nginx.service"}),
+    );
+    let status: Value = serde_json::from_str(&st).unwrap();
+    assert_eq!(status["main_pid"], 123, "{st}");
+    // Different markers from the names-on session.
+    let off_file = format!("OFFFILE{run}");
+    let off_term = format!("OFFTERM{run}");
+    std::fs::write(
+        &config_file,
+        format!("message: {off_file}\nlogin: {LOGIN}\n"),
+    )
+    .unwrap();
+    app.terminal = vec![off_term.clone(), LOGIN.to_owned()];
+    for (tool_name, arguments, marker) in [
+        (
+            "arcnix.files.read",
+            json!({"path":"/srv/smoke/app.conf","start":1,"end":20}),
+            off_file.as_str(),
+        ),
+        (
+            "arcnix.terminal.read",
+            json!({"tab":"1","lines":20}),
+            off_term.as_str(),
+        ),
+        ("arcnix.server.logs", json!({"lines":10}), log_mark),
+    ] {
+        let (id, tool) = next(tool_name);
+        let before = provider.received().len();
+        let (card, declined) = turn(
+            &mut app,
+            &provider,
+            &mut session,
+            &id,
+            &tool,
+            arguments.clone(),
+            Some(false),
+        );
+        assert!(card.unwrap().content.contains(marker));
+        assert!(
+            !declined.contains(marker) && !provider.received()[before..].contains(marker),
+            "{tool}"
+        );
+        let (id, tool) = next(tool_name);
+        let (card, allowed) = turn(
+            &mut app,
+            &provider,
+            &mut session,
+            &id,
+            &tool,
+            arguments,
+            Some(true),
+        );
+        let card = card.unwrap();
+        assert!(allowed.contains(marker));
+        assert_eq!(as_the_runtime_sends(&card.content), allowed);
+    }
+    let (id, tool) = next("arcnix.files.list");
+    let (card, listing) = turn(
+        &mut app,
+        &provider,
+        &mut session,
+        &id,
+        &tool,
+        json!({"path":"/srv"}),
+        Some(true),
+    );
+    assert!(listing.contains(&dir_mark));
+    assert_eq!(as_the_runtime_sends(&card.unwrap().content), listing);
+    assert!(!provider.received().contains(LOGIN));
 
     app.inputs.send(Input::Quit).unwrap();
     thread.join().unwrap();
