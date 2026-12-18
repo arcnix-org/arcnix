@@ -93,7 +93,7 @@ jobs:
           ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
             cargo test --locked -p arcnix-core --test copilot_reads_integration \
             -- --ignored --test-threads=1 --color never --format pretty | tee "$RUNNER_TEMP/copilot-reads.log"
-          grep -F "test result: ok. 9 passed" "$RUNNER_TEMP/copilot-reads.log"
+          grep -F "test result: ok. 10 passed" "$RUNNER_TEMP/copilot-reads.log"
       - name: Check that a default build's desktop worker registers no copilot reader
         shell: bash
         timeout-minutes: 15

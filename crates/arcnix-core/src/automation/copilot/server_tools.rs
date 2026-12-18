@@ -116,6 +116,50 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
 
 const NEVER_READ: &str = "This path is never read.";
 
+/// Why Ask Copilot sends nothing of a file (design: Entry points; the never-sent list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// The path asked for, or the path it resolves to, is on the never-sent list.
+    NeverSent,
+    /// The path goes through a link.
+    Link,
+}
+
+/// Ask Copilot on a file's path (design: Entry points): checked as every server read checks one
+/// (see **Never read** above). The path asked for and the path it resolves to are both checked by
+/// [`excluded`], and a path that goes through a link, in its last component or any folder above
+/// it, is not sent. Fails when the server cannot resolve it.
+pub fn attachment_path(session: &RemoteSession, path: &str) -> anyhow::Result<Result<(), Unsent>> {
+    if excluded(path) {
+        return Ok(Err(Unsent::NeverSent));
+    }
+    let resolved = session.resolve_path(path)?;
+    Ok(if excluded(&resolved) {
+        Err(Unsent::NeverSent)
+    } else if resolved != path {
+        Err(Unsent::Link)
+    } else {
+        Ok(())
+    })
+}
+
+/// Ask Copilot on a Files entry: the file's bytes, at most `limit`, when its path passes
+/// [`attachment_path`] before the read and again after it, so a path changed while it was read
+/// is not sent either.
+pub fn attachment_file(
+    session: &RemoteSession,
+    path: &str,
+    limit: usize,
+    active: &dyn Fn() -> bool,
+) -> anyhow::Result<Result<Vec<u8>, Unsent>> {
+    use crate::connection::file_capabilities::BoundedFileReader;
+    if let Err(unsent) = attachment_path(session, path)? {
+        return Ok(Err(unsent));
+    }
+    let bytes = session.read_file_while(path, limit, active)?;
+    Ok(attachment_path(session, path)?.map(|()| bytes))
+}
+
 /// Whether `path` is on the never-sent list (design: Redaction inside Arcnix, step 3): anything
 /// under a `.ssh` folder (every account's, wherever its home is), the shadow password files and
 /// their backups, `/etc/ssl/private`, and files named like private keys. Checked on the path asked

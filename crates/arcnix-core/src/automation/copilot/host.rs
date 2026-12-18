@@ -221,6 +221,9 @@ pub enum Done {
 pub const NOT_CONNECTED: &str =
     "Arcnix is not connected to this server, so it cannot redact this. Reconnect and add it again.";
 pub const NEVER_SENT: &str = "Arcnix never sends this file.";
+pub const THROUGH_A_LINK: &str = "This path goes through a link, so Arcnix does not send it. Ask Copilot on the file it leads to.";
+pub const PATH_UNCHECKED: &str =
+    "Arcnix could not check this file's path on the server, so it does not send it.";
 
 /// A conversation as the panel shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -699,7 +702,10 @@ impl<H: ToolHost> Host<H> {
                     ),
                     Some(secrets) => {
                         let redactor = Redactor::new(secrets);
-                        let excluded = source == Source::File && server_tools::excluded(&label);
+                        // The never-sent list holds for every entry point that names a file
+                        // (review 4): Files and the editor alike.
+                        let excluded = matches!(source, Source::File | Source::Editor)
+                            && server_tools::excluded(&label);
                         match content {
                             _ if excluded => Attachment::skipped(
                                 source,
@@ -1495,6 +1501,22 @@ pub(crate) mod tests {
         );
         assert_eq!(key.skipped.as_deref(), Some(NEVER_SENT));
         assert!(key.content.is_empty());
+        // Review 4: the editor names its file too, and the same list holds for it.
+        let editor = attach(
+            &mut host,
+            Source::Editor,
+            "/home/demo/.ssh/config",
+            Ok("EDITOR-MARK".into()),
+        );
+        assert_eq!(editor.skipped.as_deref(), Some(NEVER_SENT));
+        assert!(editor.content.is_empty());
+        let ordinary = attach(
+            &mut host,
+            Source::Editor,
+            "/etc/nginx/nginx.conf",
+            Ok("ORDINARY-MARK".into()),
+        );
+        assert!(ordinary.skipped.is_none() && ordinary.content.contains("ORDINARY-MARK"));
         let unreadable = attach(
             &mut host,
             Source::File,
@@ -1508,7 +1530,7 @@ pub(crate) mod tests {
 
         let message = with_attachments(
             send_text(&host, None, "What failed?"),
-            vec![log.clone(), key.clone(), unreadable],
+            vec![log.clone(), key.clone(), editor, unreadable],
         );
         let Ok(Done::Shown(session)) = host.handle(message) else {
             panic!("sent")
@@ -1530,6 +1552,7 @@ pub(crate) mod tests {
         assert_eq!(input[1]["text"], log.text().unwrap());
         let written = format!("{:?}", asked.lock().unwrap());
         assert!(!written.contains("PRIVATE-MARK") && !written.contains("hunter2"));
+        assert!(!written.contains("EDITOR-MARK"));
         assert!(
             host.view("server-1", &session)
                 .items

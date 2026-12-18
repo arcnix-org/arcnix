@@ -768,10 +768,25 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         Some(arcnix_core::automation::copilot::host::NEVER_SENT)
     );
     // The removed chip is simply not in the message.
-    app.attachments = vec![selection.clone(), key];
+    let editor_marker = format!("SMKEDITOR{}", std::process::id());
+    let editor = attach(
+        &mut app,
+        Source::Editor,
+        "/home/demo/.ssh/config",
+        &editor_marker,
+    );
+    app.attachments = vec![selection.clone(), key, editor.clone()];
     let _ = automatic(&mut app, &mut session, "arcnix.server.processes", json!({}));
     let received = provider.received();
     assert!(received.contains(&attached_mark), "the attachment went");
+    assert!(
+        !received.contains(&editor_marker),
+        "Excluded editor attachment reached the synthetic provider"
+    );
+    assert_eq!(
+        editor.skipped.as_deref(),
+        Some(arcnix_core::automation::copilot::host::NEVER_SENT)
+    );
     assert!(!received.contains(LOGIN), "redacted before it went");
     assert!(!received.contains(&removed_mark) && !received.contains(&never_mark));
     let shown = session.clone().unwrap();

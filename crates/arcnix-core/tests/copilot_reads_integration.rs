@@ -336,6 +336,64 @@ fn excluded_paths_and_links_are_never_read() -> Result<()> {
     Ok(())
 }
 
+/// Review 4: Ask Copilot on a file follows the copilot's own read policy. The path asked for and
+/// the path it resolves to are both checked against the never-sent list, so a folder link into
+/// `.ssh` sends nothing, and any other path through a link is not sent either; an ordinary file
+/// still is, and its path checks alone (the editor's case) agree.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires loopback SSH fixture"]
+fn ask_copilot_files_follow_the_read_policy() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    use arcnix_core::automation::copilot::server_tools::{
+        Unsent, attachment_file, attachment_path,
+    };
+    let root = fixture_root()?;
+    let marker = "SYNTHETIC-ATTACH-MARKER";
+    std::fs::create_dir_all(root.join(".ssh"))?;
+    std::fs::write(root.join(".ssh/copilot-attach.txt"), format!("{marker}\n"))?;
+    std::fs::create_dir_all(root.join("copilot-attach"))?;
+    std::fs::write(root.join("copilot-attach/plain.txt"), "ordinary\n")?;
+    for (link, target) in [
+        ("copilot-attach-ssh", ".ssh"),
+        ("copilot-attach-dir", "copilot-attach"),
+        ("copilot-attach-file.txt", "copilot-attach/plain.txt"),
+    ] {
+        let _ = std::fs::remove_file(root.join(link));
+        symlink(root.join(target), root.join(link))?;
+    }
+
+    let profile = profile()?;
+    let pending = PendingConnection::open(&profile)?;
+    let fingerprint = pending.fingerprint().to_owned();
+    let session = pending.authenticate(SECRET, &fingerprint)?;
+    let file = |path: &str| attachment_file(&session, path, LIMIT, &|| true);
+    assert_eq!(
+        file("/copilot-attach/plain.txt")?,
+        Ok(b"ordinary\n".to_vec()),
+        "an ordinary file is sent"
+    );
+    assert_eq!(
+        attachment_path(&session, "/copilot-attach/plain.txt")?,
+        Ok(())
+    );
+    for (path, unsent) in [
+        ("/.ssh/copilot-attach.txt", Unsent::NeverSent),
+        // A parent folder alias: asked for outside `.ssh`, resolved inside it.
+        ("/copilot-attach-ssh/copilot-attach.txt", Unsent::NeverSent),
+        ("/copilot-attach-dir/plain.txt", Unsent::Link),
+        ("/copilot-attach-file.txt", Unsent::Link),
+    ] {
+        assert_eq!(file(path)?, Err(unsent), "{path}");
+        assert_eq!(attachment_path(&session, path)?, Err(unsent), "{path}");
+    }
+    let missing = file("/copilot-attach/missing.txt");
+    assert!(missing.is_err(), "a path that does not resolve fails");
+    assert!(!format!("{missing:?}").contains(marker));
+    Ok(())
+}
+
 /// Review 2, P2: a listing takes entries only up to the read's byte limit, then says there are
 /// more and claims no total; within the limit it is complete and counted.
 #[test]

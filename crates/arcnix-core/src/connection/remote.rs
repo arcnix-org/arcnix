@@ -2016,11 +2016,7 @@ impl RemoteSession {
         let stat = self.sftp()?.lstat(path)?;
         ensure!(stat.is_file(), "Choose a regular file");
         let size = stat.size.context("Missing file size")?;
-        ensure!(
-            size <= limit as u64,
-            "File exceeds {} MiB",
-            limit / (1024 * 1024)
-        );
+        ensure!(size <= limit as u64, "File exceeds {}", size_limit(limit));
         let mut file = self.sftp()?.open(path)?;
         ensure!(file.stat()?.is_file(), "Choose a regular file");
         Ok((file, size))
@@ -3229,6 +3225,16 @@ fn validate_download_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A read limit as an error names it: whole MiB, otherwise KiB (a 256 KiB limit is not "0 MiB").
+fn size_limit(limit: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if limit >= MIB && limit.is_multiple_of(MIB) {
+        format!("{} MiB", limit / MIB)
+    } else {
+        format!("{} KiB", limit.div_ceil(1024))
+    }
+}
+
 fn validate_path(path: &str) -> Result<()> {
     ensure!(
         !path.is_empty() && !path.contains('\0'),
@@ -3379,6 +3385,14 @@ fn replace_local(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Review 4: Ask Copilot's 256 KiB read limit was named "0 MiB".
+    #[test]
+    fn read_limits_are_named_in_the_unit_that_fits() {
+        assert_eq!(size_limit(256 * 1024), "256 KiB");
+        assert_eq!(size_limit(1024 * 1024), "1 MiB");
+        assert_eq!(size_limit(4 * 1024 * 1024), "4 MiB");
+        assert_eq!(size_limit(1536 * 1024), "1536 KiB");
+    }
     fn kexinit(lists: &[&[u8]]) -> Vec<u8> {
         let mut payload = vec![20];
         payload.extend([7; 16]);
