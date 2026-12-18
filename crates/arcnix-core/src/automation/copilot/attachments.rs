@@ -65,6 +65,9 @@ pub struct Attachment {
     pub redactions: usize,
     /// The bytes of the redacted content before it was cut, when it was.
     pub cut_from: Option<usize>,
+    /// The lines of the redacted content before it was cut, as its chip counts them; none when
+    /// skipped.
+    pub lines: usize,
     /// Why nothing of it is sent, when nothing is.
     pub skipped: Option<String>,
     /// What it was made for: the server's identity and the recipient shown.
@@ -107,6 +110,7 @@ impl Attachment {
     ) -> Self {
         let (label, label_redactions) = redactor.text(label);
         let (content, redactions) = redactor.text(raw);
+        let lines = content.lines().count();
         let (content, cut_from) = if content.len() > MAX_BYTES {
             let mut end = MAX_BYTES;
             while !content.is_char_boundary(end) {
@@ -131,6 +135,7 @@ impl Attachment {
             },
             redactions: redactions + label_redactions,
             cut_from,
+            lines: if skipped.is_some() { 0 } else { lines },
             skipped,
             identity,
             recipient: recipient.to_owned(),
@@ -152,6 +157,7 @@ impl Attachment {
             content: String::new(),
             redactions: 0,
             cut_from: None,
+            lines: 0,
             skipped: Some(reason.to_owned()),
             identity,
             recipient: recipient.to_owned(),

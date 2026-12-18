@@ -4626,6 +4626,15 @@ Copilot 运行时还可能在内容发送给服务商之前隐藏较长的十六
 截断：只发送前 {size}，共 {total}。	Cut: the first {size} of {total} is sent.
 {size}，完整发送。	{size}, sent whole.
 已脱敏 {n} 处。	{n} redacted.
+1 行。	1 line.
+{n} 行。	{n} lines.
+终端中选中的文本。	The text selected in the terminal.
+编辑器中的全部文本（包括未保存的修改），而非选中部分。	The whole text in the editor, unsaved edits included, not a selection.
+日志按当前筛选显示的全部行。	Every line Logs shows with its current filter.
+服务列表中选中的行。	The selected row of Services.
+服务器上已保存的整个文件。	The whole file, as saved on the server.
+就整个文件询问 Copilot	Ask Copilot about the whole file
+就显示的全部日志行询问 Copilot	Ask Copilot about all lines shown
 没有可发送的内容。	There is nothing to send.
 Arcnix 未连接到此服务器，无法对其脱敏。请重新连接后再添加。	Arcnix is not connected to this server, so it cannot redact this. Reconnect and add it again.
 Arcnix 从不发送此文件。	Arcnix never sends this file.

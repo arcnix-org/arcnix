@@ -1073,9 +1073,12 @@ pub(crate) fn menubar(ui: Ui) -> impl Widget {
                 .enabled(state.map(|s| active(s).is_some_and(|surface| can_reload(s, surface)))),
                 crate::automation::COPILOT_PREVIEW.then(|| {
                     let ask = ask.clone();
-                    btn("Ask Copilot", move || ask_copilot(&ask))
-                        .class("editor-ask-copilot")
-                        .enabled(state.map(|s| copilot_text(s).is_some()))
+                    // The whole text goes, not a selection (review 4): the item says so.
+                    btn("Ask Copilot about the whole file", move || {
+                        ask_copilot(&ask)
+                    })
+                    .class("editor-ask-copilot")
+                    .enabled(state.map(|s| copilot_text(s).is_some()))
                 }),
                 btn("Close tab", move || close_selected(&ui)).enabled(state.map(|s| {
                     active(s)

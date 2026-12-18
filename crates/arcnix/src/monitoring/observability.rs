@@ -490,7 +490,7 @@ pub(crate) fn logs_window_tools(ui: Ui) -> impl Widget {
                 move || ui.logs_refresh()
             }),
         crate::automation::COPILOT_PREVIEW.then(|| {
-            icon_action("Ask Copilot", Icon::Assistant)
+            icon_action("Ask Copilot about all lines shown", Icon::Assistant)
                 .class("icon-button logs-ask-copilot")
                 .enabled(state.map(|s| s.selected.is_some() && copilot_logs(s).is_some()))
                 .on_press(move || {

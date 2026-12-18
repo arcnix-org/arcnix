@@ -581,16 +581,40 @@ pub(crate) fn attachment_note(attachment: &Attachment) -> String {
         );
     }
     let size = crate::shared::formatting::bytes(attachment.content.len() as u64);
-    let note = match attachment.cut_from {
+    let lines = match attachment.lines {
+        1 => i18n::translate("1 line."),
+        n => i18n::translate(&format!("{n} lines.")),
+    };
+    let sent = match attachment.cut_from {
         Some(total) => i18n::translate(&format!(
             "Cut: the first {size} of {} is sent.",
             crate::shared::formatting::bytes(total as u64)
         )),
         None => i18n::translate(&format!("{size}, sent whole.")),
     };
-    match attachment.redactions {
-        0 => note,
-        n => format!("{note} {}", i18n::translate(&format!("{n} redacted."))),
+    let mut note = format!(
+        "{} {lines} {sent}",
+        i18n::translate(attachment_scope(attachment.source))
+    );
+    if attachment.redactions > 0 {
+        note.push(' ');
+        note.push_str(&i18n::translate(&format!(
+            "{} redacted.",
+            attachment.redactions
+        )));
+    }
+    note
+}
+
+/// What an entry point attaches, as its chip says before anything is sent (review 4): the editor
+/// and Logs attach more than a selection, and say so.
+pub(crate) fn attachment_scope(source: Source) -> &'static str {
+    match source {
+        Source::TerminalSelection => "The text selected in the terminal.",
+        Source::Editor => "The whole text in the editor, unsaved edits included, not a selection.",
+        Source::Logs => "Every line Logs shows with its current filter.",
+        Source::Service => "The selected row of Services.",
+        Source::File => "The whole file, as saved on the server.",
     }
 }
 
@@ -2636,9 +2660,9 @@ mod tests {
     #[test]
     fn attachment_chips_say_what_is_sent() {
         use arcnix_core::automation::copilot::attachments::MAX_BYTES;
-        let make = |content: &str| {
+        let make_from = |source: Source, content: &str| {
             Attachment::prepare(
-                Source::Logs,
+                source,
                 "journal",
                 content,
                 &Redactor::new(["hunter2".to_owned()]),
@@ -2646,6 +2670,7 @@ mod tests {
                 "r",
             )
         };
+        let make = |content: &str| make_from(Source::Logs, content);
         let mut panel = Panel::default();
         panel.attach(make("one"));
         panel.attach(make("one"));
@@ -2658,13 +2683,36 @@ mod tests {
 
         let whole = make("login hunter2");
         assert_eq!(attachment_title(&whole), "Logs: journal");
-        assert_eq!(attachment_note(&whole), "22 B, sent whole. 1 redacted.");
+        assert_eq!(
+            attachment_note(&whole),
+            "Every line Logs shows with its current filter. 1 line. 22 B, sent whole. 1 redacted."
+        );
+        // Review 4: what Logs attaches is every line shown, counted before it is cut.
         let cut = make(&"0123456789abcdef\n".repeat(MAX_BYTES / 17 + 10));
         assert!(
-            attachment_note(&cut).starts_with("Cut: the first "),
+            attachment_note(&cut).starts_with(
+                "Every line Logs shows with its current filter. 3865 lines. Cut: the first "
+            ),
             "{}",
             attachment_note(&cut)
         );
+        // The editor attaches its whole text, and does not claim a selection.
+        let editor = make_from(Source::Editor, "a\nb\nc\n");
+        let note = attachment_note(&editor);
+        assert_eq!(
+            note,
+            "The whole text in the editor, unsaved edits included, not a selection. 3 lines. 6 B, sent whole."
+        );
+        let zh = crate::shared::i18n::translate_for(
+            attachment_scope(Source::Editor),
+            arcnix_core::config::model::Language::SimplifiedChinese,
+        );
+        assert_eq!(zh, "编辑器中的全部文本（包括未保存的修改），而非选中部分。");
+        let count = crate::shared::i18n::translate_for(
+            "3 lines.",
+            arcnix_core::config::model::Language::SimplifiedChinese,
+        );
+        assert_eq!(count, "3 行。");
         let skipped = make("   ");
         assert_eq!(
             attachment_note(&skipped),
