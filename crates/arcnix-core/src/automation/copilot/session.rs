@@ -644,8 +644,12 @@ pub(crate) mod tests {
 
     pub(crate) use super::super::testing::{Answer, Asked, faithful, registered, runtime};
 
+    /// Every tool, with names and paths sent automatically (a server that opted in).
     pub(crate) fn all_tools() -> BTreeMap<String, ToolClass> {
-        servers::tools(Permission::default())
+        servers::tools(Permission {
+            level: servers::Level::AskBeforeContent,
+            send_names: true,
+        })
     }
 
     #[test]

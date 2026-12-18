@@ -81,8 +81,10 @@ pub enum Level {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permission {
     pub level: Level,
-    /// Send names and paths automatically (owner decision 5; the design proposes on). Off, the
-    /// context block and tool responses replace them, and `arcnix.files.list` asks like content.
+    /// Send names and paths automatically. Off by default (owner decision 5, Dec 18): a new
+    /// profile, a server without saved settings and a server whose identity changed all start
+    /// off. Off, the context block and tool responses replace them, and `arcnix.files.list` asks
+    /// like content.
     pub send_names: bool,
 }
 
@@ -90,7 +92,7 @@ impl Default for Permission {
     fn default() -> Self {
         Self {
             level: Level::AskBeforeContent,
-            send_names: true,
+            send_names: false,
         }
     }
 }
@@ -286,6 +288,42 @@ mod tests {
             serde_json::to_value(ServerProfile::default()).unwrap()["copilot"],
             serde_json::Value::Null,
             "nothing is saved for a server never set"
+        );
+    }
+
+    /// Owner decision 5 (Dec 18): names and paths are off until the person turns them on, for a
+    /// server never set and for a new identity, while a saved opt-in holds for its identity.
+    #[test]
+    fn names_and_paths_are_off_until_turned_on_for_the_identity() {
+        let (mut config, mut profile) = setup();
+        let first = identity(&config, &profile).unwrap();
+        let default = permission(&profile, &first);
+        assert_eq!(default.level, Level::AskBeforeContent);
+        assert!(!default.send_names);
+        assert!(!names_sent(&tools(default)));
+        assert_eq!(tools(default)["arcnix.files.list"], ToolClass::Content);
+
+        let opted_in = Permission {
+            send_names: true,
+            ..default
+        };
+        set_permission(&mut profile, &first, opted_in);
+        let saved: ServerProfile =
+            serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(
+            permission(&saved, &first),
+            opted_in,
+            "the saved choice holds"
+        );
+        assert!(names_sent(&tools(permission(&saved, &first))));
+
+        config
+            .trust_host(&profile.host, 22, &fingerprint(43))
+            .unwrap();
+        let replaced = identity(&config, &profile).unwrap();
+        assert!(
+            !permission(&saved, &replaced).send_names,
+            "a new identity starts off"
         );
     }
 

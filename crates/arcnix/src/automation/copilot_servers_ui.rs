@@ -112,7 +112,7 @@ pub(crate) fn editor_tab(ui: Ui) -> impl Widget {
                         .revise(|s| change_editor_permission(s, |p| p.send_names = send));
                 }),
             text().class("subtle").content(i18n::bind(
-                "When this is off, the copilot sees \"this server\" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first, and Metadata only cannot list folders.",
+                "Off by default. While it is off, the copilot sees \"this server\" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first, and Metadata only cannot list folders. Attachments and content you allow are sent as previewed.",
             )),
             text().class("subtle").content(i18n::bind(
                 "These settings belong to this server's address, account and host key. Changing any of them starts again from the defaults.",
