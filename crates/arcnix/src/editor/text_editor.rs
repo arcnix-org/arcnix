@@ -1004,11 +1004,7 @@ fn copilot_text(s: &State) -> Option<(String, String)> {
 
 fn ask_copilot(ui: &Ui) {
     if let Some((path, text)) = ui.state.with(copilot_text) {
-        ui.ask_copilot(
-            arcnix_core::automation::copilot::attachments::Source::Editor,
-            &path,
-            Ok(text),
-        );
+        ui.ask_copilot_editor(&path, text);
     }
 }
 

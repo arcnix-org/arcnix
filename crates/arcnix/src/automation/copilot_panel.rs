@@ -14,6 +14,7 @@ use arcnix_core::automation::copilot::attachments::{self, Attachment, Source};
 use arcnix_core::automation::copilot::executor::Card;
 use arcnix_core::automation::copilot::host::{Command, Listed};
 use arcnix_core::automation::copilot::redaction::Redactor;
+use arcnix_core::automation::copilot::server_tools::Unsent;
 use arcnix_core::automation::copilot::servers::Level;
 use arcnix_core::automation::copilot::worker::{self, Item, Question, RerunCard};
 use arcnix_core::automation::copilot::{
@@ -53,8 +54,11 @@ pub(crate) struct Panel {
     /// The attachment chip whose content is shown, by its position.
     pub(crate) previewing: Option<usize>,
     /// What Ask Copilot chose while the runtime was not running yet: made into attachments
-    /// once it runs.
+    /// once it runs, for the destination it was chosen for.
     pub(crate) waiting: Vec<Asked>,
+    /// Ask Copilot's file checks and reads the server has not answered yet, by request serial: a
+    /// reply nobody waits for is dropped.
+    pub(crate) reading: Vec<Reading>,
 }
 
 /// What Ask Copilot chose, before it is redacted into an attachment.
@@ -64,6 +68,69 @@ pub(crate) struct Asked {
     pub(crate) label: String,
     /// What was read, or why it could not be.
     pub(crate) content: Result<String, String>,
+    pub(crate) bound: Bound,
+}
+
+/// The destination something was asked for, as this window knew it then (review 4): it is
+/// attached for that destination or not at all, never moved to another one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Bound {
+    /// The recipient this window last knew. Empty before the copilot first ran in it: then the
+    /// recipient the runtime first reports is the one the panel showed.
+    pub(crate) recipient: String,
+    /// The server identity the session had authenticated.
+    pub(crate) identity: Option<arcnix_core::automation::copilot::servers::Identity>,
+}
+
+impl Bound {
+    /// What the selected session is asked for now.
+    pub(crate) fn now(s: &State) -> Self {
+        Self {
+            recipient: s.copilot.recipient.clone(),
+            identity: s.authenticated.clone(),
+        }
+    }
+
+    /// Whether what was asked for this destination may be attached for `expected`.
+    fn fits(&self, expected: &arcnix_core::automation::copilot::host::Expected) -> bool {
+        (self.recipient.is_empty() || self.recipient == expected.recipient)
+            && self.identity.is_some()
+            && self.identity == expected.identity
+    }
+
+    /// Whether the recipient changed since, to `recipient`.
+    fn moved_from(&self, recipient: &str) -> bool {
+        !self.recipient.is_empty() && self.recipient != recipient
+    }
+}
+
+/// An Ask Copilot file check or read the server has not answered yet.
+#[derive(Clone)]
+pub(crate) struct Reading {
+    pub(crate) serial: u64,
+    pub(crate) source: Source,
+    pub(crate) path: String,
+    /// The editor's text, which goes once its path is checked.
+    pub(crate) draft: Option<String>,
+    pub(crate) bound: Bound,
+}
+
+/// Said when Ask Copilot items were dropped rather than moved to another destination.
+pub(crate) const DROPPED: &str = "Arcnix dropped what Ask Copilot added, because the provider or the server connection changed. Ask Copilot again to add it.";
+
+/// Drops what this panel's Ask Copilot items were chosen for another recipient than
+/// `recipient`, and says so.
+pub(crate) fn drop_moved(panel: &mut Panel, recipient: &str) {
+    let before = panel.waiting.len() + panel.reading.len();
+    panel
+        .waiting
+        .retain(|asked| !asked.bound.moved_from(recipient));
+    panel
+        .reading
+        .retain(|read| !read.bound.moved_from(recipient));
+    if panel.waiting.len() + panel.reading.len() < before {
+        panel.error = DROPPED.into();
+    }
 }
 
 impl Panel {
@@ -436,8 +503,14 @@ pub(crate) fn attach_commands(s: &mut State) -> Vec<Command> {
     else {
         return Vec::new();
     };
-    std::mem::take(&mut panel_mut(s).waiting)
+    let panel = panel_mut(s);
+    let (fit, moved): (Vec<Asked>, Vec<Asked>) = std::mem::take(&mut panel.waiting)
         .into_iter()
+        .partition(|asked| asked.bound.fits(&expected));
+    if !moved.is_empty() {
+        panel.error = DROPPED.into();
+    }
+    fit.into_iter()
         .map(|asked| Command::Attach {
             server: server.clone(),
             source: asked.source,
@@ -446,6 +519,47 @@ pub(crate) fn attach_commands(s: &mut State) -> Vec<Command> {
             expected: expected.clone(),
         })
         .collect()
+}
+
+/// The server's answer to an Ask Copilot file check or read, as what to add for the destination
+/// it was asked for: text, or why nothing of it is sent. An answer nobody waits for (a stale
+/// request, or one dropped since) adds nothing; a Files read that failed says so instead.
+pub(crate) fn file_answer(
+    s: &mut State,
+    serial: u64,
+    result: Result<Result<Vec<u8>, Unsent>, String>,
+) -> Option<Asked> {
+    use arcnix_core::automation::copilot::host::{NEVER_SENT, PATH_UNCHECKED, THROUGH_A_LINK};
+    let panel = panel_mut(s);
+    let at = panel
+        .reading
+        .iter()
+        .position(|read| read.serial == serial)?;
+    let reading = panel.reading.remove(at);
+    let content = match (result, reading.draft) {
+        (Ok(Ok(_)), Some(draft)) => Ok(draft),
+        (Ok(Ok(bytes)), None) => String::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+            .ok_or_else(|| "This file is not text.".to_owned()),
+        (Ok(Err(Unsent::NeverSent)), _) => Err(NEVER_SENT.to_owned()),
+        (Ok(Err(Unsent::Link)), _) => Err(THROUGH_A_LINK.to_owned()),
+        (Err(_), Some(_)) => Err(PATH_UNCHECKED.to_owned()),
+        (Err(error), None) => {
+            panel.open = true;
+            panel.error = format!(
+                "{} {error}",
+                i18n::translate("Arcnix could not read the file:")
+            );
+            return None;
+        }
+    };
+    Some(Asked {
+        source: reading.source,
+        label: reading.path,
+        content,
+        bound: reading.bound,
+    })
 }
 
 /// An attachment chip's title: where it came from, and what it is.
@@ -1134,38 +1248,55 @@ impl Ui {
         }
     }
 
-    /// Ask Copilot on a Files entry. A never-sent path is not read: its chip says it is skipped.
+    /// Ask Copilot on a Files entry: the file is read once its path, as asked for and as the
+    /// server resolves it, passes the copilot's read policy. A never-sent path is not read: its
+    /// chip says it is skipped.
     pub(crate) fn ask_copilot_file(&self, path: &str) {
+        self.ask_copilot_path(Source::File, path, None);
+    }
+
+    /// Ask Copilot on the editor's file: its whole text, saved or not, once its path passes the
+    /// same policy as a Files entry's.
+    pub(crate) fn ask_copilot_editor(&self, path: &str, draft: String) {
+        self.ask_copilot_path(Source::Editor, path, Some(draft));
+    }
+
+    fn ask_copilot_path(&self, source: Source, path: &str, draft: Option<String>) {
+        if !COPILOT_PREVIEW {
+            return;
+        }
         if arcnix_core::automation::copilot::server_tools::excluded(path) {
             self.ask_copilot(
-                Source::File,
+                source,
                 path,
                 Err(arcnix_core::automation::copilot::host::NEVER_SENT.into()),
             );
             return;
         }
-        self.send(crate::worker::Action::CopilotFile(path.to_owned()));
+        let bound = self.state.with(Bound::now);
+        let serial = self.send(crate::worker::Action::CopilotFile {
+            path: path.to_owned(),
+            read: draft.is_none(),
+        });
+        self.state.revise(|s| {
+            panel_mut(s).reading.push(Reading {
+                serial,
+                source,
+                path: path.to_owned(),
+                draft,
+                bound,
+            })
+        });
     }
 
-    /// A file read for Ask Copilot: text becomes an attachment; anything else is skipped, and says
-    /// why.
-    pub(crate) fn copilot_file_read(&self, result: Result<(String, Vec<u8>), String>) {
-        match result {
-            Ok((path, bytes)) => {
-                let content = String::from_utf8(bytes)
-                    .ok()
-                    .filter(|text| !text.contains('\0'))
-                    .ok_or_else(|| "This file is not text.".to_owned());
-                self.ask_copilot(Source::File, &path, content);
-            }
-            Err(error) => self.state.revise(|s| {
-                let panel = panel_mut(s);
-                panel.open = true;
-                panel.error = format!(
-                    "{} {error}",
-                    i18n::translate("Arcnix could not read the file:")
-                );
-            }),
+    /// The server's answer to an Ask Copilot file check or read (see [`file_answer`]).
+    pub(crate) fn copilot_file_read(
+        &self,
+        serial: u64,
+        result: Result<Result<Vec<u8>, Unsent>, String>,
+    ) {
+        if let Some(asked) = self.state.revise(|s| file_answer(s, serial, result)) {
+            self.ask(asked);
         }
     }
 
@@ -1176,13 +1307,20 @@ impl Ui {
         if !COPILOT_PREVIEW {
             return;
         }
+        let bound = self.state.with(Bound::now);
+        self.ask(Asked {
+            source,
+            label: label.to_owned(),
+            content,
+            bound,
+        });
+    }
+
+    /// Adds what Ask Copilot chose, for the destination it was chosen for, and opens the panel.
+    fn ask(&self, asked: Asked) {
         let opened = self.state.revise(|s| {
             let panel = panel_mut(s);
-            panel.waiting.push(Asked {
-                source,
-                label: label.to_owned(),
-                content,
-            });
+            panel.waiting.push(asked);
             panel.history = None;
             panel.error.clear();
             !std::mem::replace(&mut panel.open, true)

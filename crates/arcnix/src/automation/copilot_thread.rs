@@ -293,6 +293,12 @@ fn apply(s: &mut State, report: Report) {
         Report::Phase(phase) => s.copilot.phase = phase,
         Report::Destination(destination) => {
             if let Some(destination) = &destination {
+                // What Ask Copilot chose for another recipient is dropped, never moved
+                // (review 4).
+                copilot_panel::drop_moved(&mut s.copilot_panel, &destination.recipient);
+                for session in s.parked.values_mut() {
+                    copilot_panel::drop_moved(&mut session.copilot_panel, &destination.recipient);
+                }
                 s.copilot.recipient = destination.recipient.clone();
                 // Attachments are made for one recipient: a new one drops them (design: Context
                 // and attachments).
@@ -527,6 +533,183 @@ mod tests {
             serde_json::from_value(serde_json::json!("sha256:a")).unwrap(),
             recipient,
         )
+    }
+
+    fn identity(name: &str) -> Identity {
+        serde_json::from_value(serde_json::json!(format!("sha256:{name}"))).unwrap()
+    }
+
+    /// A runtime's destination for recipient `name`, with server A at `identity`.
+    fn destination_for(name: &str, identity_of_a: &str) -> Destination {
+        Destination {
+            recipient: name.into(),
+            label: String::new(),
+            generation: 1,
+            identities: [("A".to_owned(), identity(identity_of_a))].into(),
+        }
+    }
+
+    /// Ask Copilot chose something for the selected server, as the panel does: for the
+    /// destination this window knows now.
+    fn ask(s: &mut State, marker: &str) {
+        let bound = copilot_panel::Bound::now(s);
+        s.copilot_panel.waiting.push(copilot_panel::Asked {
+            source: arcnix_core::automation::copilot::attachments::Source::Logs,
+            label: "Log".into(),
+            content: Ok(marker.into()),
+            bound,
+        });
+    }
+
+    /// The runtime runs, and the panel can send to it.
+    fn running(s: &mut State) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        s.copilot.commands = Some(tx);
+        s.copilot.phase = Phase::Running;
+    }
+
+    fn attached_for(s: &mut State) -> Vec<String> {
+        copilot_panel::attach_commands(s)
+            .into_iter()
+            .map(|command| match command {
+                Command::Attach { expected, .. } => expected.recipient,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Review 4: what Ask Copilot queued while the runtime was between r1 and r2 is dropped, in
+    /// every server's panel, and said so; it is never made into an attachment for r2.
+    #[test]
+    fn pending_ask_does_not_move_to_a_new_recipient() {
+        let mut s = state_with_b_parked();
+        s.authenticated = Some(identity("a"));
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for("r1", "a"))),
+        );
+        s.copilot_panel.open = true;
+        apply(&mut s, Report::Destination(None));
+        ask(&mut s, "SYNTHETIC-PENDING-MARKER");
+        let parked = &mut s.parked.get_mut(&Some("B".into())).unwrap().copilot_panel;
+        parked.waiting = s.copilot_panel.waiting.clone();
+        assert!(copilot_panel::attach_commands(&mut s).is_empty());
+        running(&mut s);
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for("r2", "a"))),
+        );
+        assert!(
+            copilot_panel::attach_commands(&mut s).is_empty(),
+            "queued attachment reassigned to r2"
+        );
+        assert!(s.copilot_panel.waiting.is_empty());
+        assert!(s.parked[&Some("B".into())].copilot_panel.waiting.is_empty());
+        assert_eq!(s.copilot_panel.error, copilot_panel::DROPPED);
+        assert_eq!(
+            s.parked[&Some("B".into())].copilot_panel.error,
+            copilot_panel::DROPPED
+        );
+    }
+
+    /// Review 4, positive controls: on the window's first start, what was asked goes to the
+    /// first recipient the runtime reports; across a restart with the same recipient it is kept.
+    /// The server's identity changing drops it, and says so.
+    #[test]
+    fn pending_asks_go_to_the_destination_they_were_asked_for() {
+        let mut s = state_with_b_parked();
+        s.authenticated = Some(identity("a"));
+        ask(&mut s, "FIRST");
+        running(&mut s);
+        assert!(
+            attached_for(&mut s).is_empty(),
+            "nothing before a destination"
+        );
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for("r1", "a"))),
+        );
+        assert_eq!(attached_for(&mut s), ["r1"], "first start");
+
+        apply(&mut s, Report::Destination(None));
+        ask(&mut s, "AGAIN");
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for("r1", "a"))),
+        );
+        assert_eq!(attached_for(&mut s), ["r1"], "the same recipient");
+        assert!(s.copilot_panel.error.is_empty());
+
+        // The server's identity changed (another host key): dropped, not moved.
+        ask(&mut s, "MOVED");
+        s.authenticated = Some(identity("b"));
+        apply(
+            &mut s,
+            Report::Destination(Some(destination_for("r1", "b"))),
+        );
+        assert!(attached_for(&mut s).is_empty());
+        assert!(s.copilot_panel.waiting.is_empty());
+        assert_eq!(s.copilot_panel.error, copilot_panel::DROPPED);
+    }
+
+    /// Review 4: a file check or read is answered for the destination it was asked for, and an
+    /// answer nobody waits for adds nothing. The editor's text goes once its path is checked; a
+    /// path that goes through a link, or could not be checked, is skipped and says why.
+    #[test]
+    fn file_answers_keep_their_request() {
+        use arcnix_core::automation::copilot::host::{NEVER_SENT, PATH_UNCHECKED, THROUGH_A_LINK};
+        use arcnix_core::automation::copilot::server_tools::Unsent;
+        use copilot_panel::{Bound, Reading, file_answer};
+        let mut s = state_with_b_parked();
+        let asked_for = Bound {
+            recipient: "r1".into(),
+            identity: Some(identity("a")),
+        };
+        let reading = |serial, draft: Option<&str>| Reading {
+            serial,
+            source: if draft.is_some() {
+                arcnix_core::automation::copilot::attachments::Source::Editor
+            } else {
+                arcnix_core::automation::copilot::attachments::Source::File
+            },
+            path: "/srv/app.conf".into(),
+            draft: draft.map(str::to_owned),
+            bound: asked_for.clone(),
+        };
+        s.copilot_panel.reading = vec![reading(7, None), reading(8, Some("DRAFT"))];
+        // Answered after the destination changed: it still belongs to the one asked for.
+        s.copilot.recipient = "r2".into();
+        s.authenticated = Some(identity("b"));
+
+        assert!(file_answer(&mut s, 99, Ok(Ok(b"STALE".to_vec()))).is_none());
+        assert_eq!(
+            s.copilot_panel.reading.len(),
+            2,
+            "a stale answer changes nothing"
+        );
+        let file = file_answer(&mut s, 7, Ok(Ok(b"server text".to_vec()))).unwrap();
+        assert_eq!(file.content, Ok("server text".into()));
+        assert_eq!(file.bound, asked_for);
+        assert!(
+            file_answer(&mut s, 7, Ok(Ok(b"AGAIN".to_vec()))).is_none(),
+            "once"
+        );
+        let editor = file_answer(&mut s, 8, Ok(Ok(Vec::new()))).unwrap();
+        assert_eq!(editor.content, Ok("DRAFT".into()));
+
+        for (result, reason) in [
+            (Ok(Err(Unsent::NeverSent)), NEVER_SENT),
+            (Ok(Err(Unsent::Link)), THROUGH_A_LINK),
+            (Err("connection lost".to_owned()), PATH_UNCHECKED),
+        ] {
+            s.copilot_panel.reading = vec![reading(9, Some("DRAFT"))];
+            let skipped = file_answer(&mut s, 9, result).unwrap();
+            assert_eq!(skipped.content, Err(reason.to_owned()));
+        }
+        // A Files read that failed adds nothing, and says why.
+        s.copilot_panel.reading = vec![reading(10, None)];
+        assert!(file_answer(&mut s, 10, Err("File exceeds 256 KiB".into())).is_none());
+        assert!(s.copilot_panel.error.ends_with("File exceeds 256 KiB"));
     }
 
     /// Attachments are made for one recipient (design: Context and attachments): one made for
