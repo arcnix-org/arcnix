@@ -1549,12 +1549,24 @@ pub(crate) mod tests {
                     .find(|params| params["call_id"] == call_id)
                     .map(|params| params.to_string())
             };
-            let (processes, disks) = (sent("call-1").unwrap(), sent("call-2").unwrap());
+            // A result is written without waiting for the runtime to read it: wait for it to
+            // arrive (the Intel Mac runner was slow enough to look too early).
+            let arrived = |call_id: &str| {
+                (0..500)
+                    .find_map(|_| {
+                        sent(call_id).or_else(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            None
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("{call_id} was sent"))
+            };
+            let (processes, disks) = (arrived("call-1"), arrived("call-2"));
             if send_names {
                 assert!(processes.contains("1000"), "{processes}");
                 assert!(disks.contains("/home/alice-data") && disks.contains("/dev/sdb1"));
                 assert!(cards.is_empty(), "the listing is automatic");
-                let listing = sent("call-3").unwrap();
+                let listing = arrived("call-3");
                 assert!(listing.contains("alice-notes.txt"), "{listing}");
             } else {
                 assert!(processes.contains("user-1") && !processes.contains("1000"));
