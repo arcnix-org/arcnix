@@ -97,7 +97,7 @@ fn schema(tool: &str) -> (&'static str, Value) {
     let none = || object(json!({}), &[]);
     match tool {
         "arcnix.context.get" => (
-            "What the person is looking at on this server: its name, the account, and the focused folder or file.",
+            "What the person is looking at on this server: its system, the kind of window in focus and its terminal tab ids; while names are sent automatically, also its name, the SSH account and the folder of a Files window in focus.",
             none(),
         ),
         "arcnix.server.processes" => ("The server's running processes.", none()),
@@ -463,6 +463,10 @@ pub enum Blocked {
     NotRegistered,
     /// The send was queued under a registration or permission that has since changed.
     Obsolete,
+    /// The message has attachments, and the server has no live connection to redact them with.
+    AttachmentsUnredactable,
+    /// The message has attachments, and a reply is running: a steer carries text only.
+    AttachmentsWhileRunning,
 }
 
 impl Blocked {
@@ -476,6 +480,13 @@ impl Blocked {
             }
             Self::Conversation(refused) => refused.message(),
             Self::NotRegistered => "The copilot is reconnecting to this conversation.",
+            Self::AttachmentsUnredactable => {
+                "Arcnix is not connected to this server, so it cannot redact the attachments. \
+                 Reconnect and send again."
+            }
+            Self::AttachmentsWhileRunning => {
+                "Attachments can be sent when the copilot finishes its reply."
+            }
             Self::Obsolete => {
                 "The conversation's tools changed after you sent this. Review it and send again."
             }
@@ -545,7 +556,24 @@ pub fn start_turn(
     text: &str,
     timeout: Duration,
 ) -> Result<String, SendError> {
-    let text = guard_text(text, SlashPolicy::Refuse).map_err(SendError::Command)?;
+    start_turn_with(connection, gate, ticket, text, &[], timeout)
+}
+
+/// [`start_turn`], with more text items after the person's text: the attachments they added,
+/// then the message's context block (F1), each already redacted.
+pub fn start_turn_with(
+    connection: &Connection,
+    gate: &Gate,
+    ticket: &Ticket,
+    text: &str,
+    extra: &[String],
+    timeout: Duration,
+) -> Result<String, SendError> {
+    let text = guard_text(text, SlashPolicy::Escape).map_err(SendError::Command)?;
+    let mut input = vec![json!({"kind": "text", "text": text})];
+    for item in extra {
+        input.push(json!({"kind": "text", "text": item}));
+    }
     checkpoint(gate, connection.generation(), ticket).map_err(SendError::Blocked)?;
     let turn_id =
         new_turn_id().map_err(|_| SendError::Call(CallError::Write(std::io::ErrorKind::Other)))?;
@@ -555,7 +583,7 @@ pub fn start_turn(
             json!({
                 "session_id": ticket.session_id,
                 "turn_id": turn_id,
-                "input": [{"kind": "text", "text": text}],
+                "input": input,
             }),
             timeout,
         )
@@ -586,10 +614,6 @@ pub fn new_turn_id() -> Result<String, getrandom::Error> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::io::{self, BufRead, BufReader, Write};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
     use super::super::conversations::Index;
     use super::super::executor::M1_TOOLS;
     use super::super::runtime::{Layout, Owner};
@@ -601,98 +625,14 @@ pub(crate) mod tests {
     pub(crate) const SESSION: &str = "_main:api:00000000-0000-4000-8000-000000000001";
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// What a faithful runtime answers to `peer/tools/register`.
-    pub(crate) fn registered(params: &Value, version: i64) -> Value {
-        let tools: Vec<Value> = params["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| {
-                let name = tool["name"].as_str().unwrap();
-                json!({
-                    "name": name,
-                    "app": "arcnix",
-                    "model_name": model_name(name),
-                    "risk": tool["risk"],
-                    "background": false,
-                    "outward": tool.get("outward").cloned().unwrap_or(json!(false)),
-                    "confirm": tool.get("confirm").cloned().unwrap_or(json!("host")),
-                })
-            })
-            .collect();
-        json!({
-            "session_id": params["session_id"],
-            "profile_id": PROFILE,
-            "version": version,
-            "previous_version": null,
-            "tools": tools,
-            "generic_tools": params["generic_tools"],
-            "call_timeout_ms": params["call_timeout_ms"],
-            "approval_ttl_secs": params["approval_ttl_secs"],
-            "max_result_bytes": params["max_result_bytes"],
-            "applies": "next_turn",
-        })
-    }
+    pub(crate) use super::super::testing::{Answer, Asked, faithful, registered, runtime};
 
-    pub(crate) type Answer = Box<dyn Fn(&str, &Value) -> Value + Send>;
-
-    pub(crate) type Asked = Arc<Mutex<Vec<(String, Value)>>>;
-
-    /// A runtime that answers each request with `answer`, and records what it was asked.
-    pub(crate) fn runtime(answer: Answer) -> (Connection, Asked) {
-        let (client_reads, mut to_client) = io::pipe().unwrap();
-        let (from_client, client_writes) = io::pipe().unwrap();
-        let (connection, _events) =
-            Connection::from_streams(BufReader::new(client_reads), client_writes);
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let record = Arc::clone(&asked);
-        thread::spawn(move || {
-            let _events = _events;
-            for line in BufReader::new(from_client).lines() {
-                let Ok(line) = line else { return };
-                let request: Value = serde_json::from_str(&line).unwrap();
-                let method = request["method"].as_str().unwrap().to_owned();
-                let result = answer(&method, &request["params"]);
-                record
-                    .lock()
-                    .unwrap()
-                    .push((method, request["params"].clone()));
-                let mut reply = serde_json::to_vec(
-                    &json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
-                )
-                .unwrap();
-                reply.push(b'\n');
-                if to_client.write_all(&reply).is_err() {
-                    return;
-                }
-            }
-        });
-        (connection, asked)
-    }
-
-    pub(crate) fn faithful(method: &str, params: &Value) -> Value {
-        let list = |version| {
-            json!({
-                "session_id": params["session_id"],
-                "profile_id": PROFILE,
-                "status": "set",
-                "generic_tools": GENERIC_TOOLS,
-                "version": version,
-                "applies": "next_turn",
-            })
-        };
-        match method {
-            "session/tool_list/set" | "session/tool_list/get" => list(3),
-            "peer/tools/register" => registered(params, 1),
-            "session/open" => {
-                json!({"session_id": params["session_id"], "cursor": {"stream": "s1", "seq": 4}})
-            }
-            _ => json!({}),
-        }
-    }
-
+    /// Every tool, with names and paths sent automatically (a server that opted in).
     pub(crate) fn all_tools() -> BTreeMap<String, ToolClass> {
-        servers::tools(Permission::default())
+        servers::tools(Permission {
+            level: servers::Level::AskBeforeContent,
+            send_names: true,
+        })
     }
 
     #[test]
@@ -1139,10 +1079,18 @@ pub(crate) mod tests {
         let ticket = registrations.ticket(&world.a).unwrap();
         let send = |gate: &Gate, text: &str| start_turn(&connection, gate, &ticket, text, TIMEOUT);
         let gate = world.gate(&permitted, &registrations);
-        assert!(matches!(
-            send(&gate, "/model gpt"),
-            Err(SendError::Command(_))
-        ));
+        // Text that begins with `/` is escaped, so the runtime gets it as text (decision 9).
+        let escaped = send(&gate, "/model gpt").unwrap();
+        {
+            let written = asked.lock().unwrap();
+            let (method, params) = written.last().unwrap();
+            assert_eq!(method, "turn/start");
+            assert_eq!(params["turn_id"], json!(escaped));
+            assert_eq!(
+                params["input"],
+                json!([{"kind": "text", "text": "\u{2060}/model gpt"}])
+            );
+        }
 
         let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
         let elsewhere = Gate {
@@ -1186,9 +1134,13 @@ pub(crate) mod tests {
             send(&gate, "hello"),
             Err(SendError::Blocked(Blocked::Stale))
         );
-        assert!(
-            !methods(&asked).iter().any(|m| m == "turn/start"),
-            "no refused send wrote a turn"
+        assert_eq!(
+            methods(&asked)
+                .iter()
+                .filter(|m| *m == "turn/start")
+                .count(),
+            1,
+            "only the escaped text started a turn; no refused send wrote one"
         );
     }
 }

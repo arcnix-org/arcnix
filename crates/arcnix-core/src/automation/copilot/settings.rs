@@ -400,8 +400,29 @@ pub fn read_committed(config_path: &Path, keys: &dyn KeyStore) -> Result<Committ
     })
 }
 
+/// The presets the copilot offers in its first release (owner decision 10, Dec 18): together they
+/// cover every request shape a keyed provider uses. Another preset is added only after it passes
+/// the owner's real-provider checklist. Ask, Explain and Investigate keep every preset.
+pub const COPILOT_PRESETS: [&str; 4] = ["deepseek", "openai", "anthropic", "gemini"];
+
+/// Why the copilot cannot use `settings`' provider, if it cannot. Nothing switches to another
+/// provider: the person chooses one in Settings.
+pub fn available(settings: &AiSettings) -> Result<()> {
+    let preset = settings
+        .preset()
+        .context("Choose an AI provider in Settings")?;
+    if COPILOT_PRESETS.contains(&preset.id) {
+        return Ok(());
+    }
+    bail!(
+        "The copilot does not work with {label} yet. Choose DeepSeek, OpenAI, Anthropic or Gemini in Settings to use it. Ask, Explain and Investigate still work with {label}.",
+        label = preset.label
+    )
+}
+
 /// The Octos route for a preset (design: Provider mapping). `keyed` says whether a key is saved,
-/// which decides between Custom's two routes.
+/// which decides between Custom's two routes. It maps every preset; [`available`] decides which
+/// ones the copilot uses.
 pub fn route(settings: &AiSettings, keyed: bool) -> Result<Route> {
     let preset = settings
         .preset()
@@ -433,7 +454,27 @@ pub fn route(settings: &AiSettings, keyed: bool) -> Result<Route> {
         other => bail!("The copilot does not support the provider {other}"),
     };
     ensure!(!route.model.is_empty(), "Enter a model in Settings");
+    #[cfg(feature = "test-support")]
+    let route = redirected_for_test(route);
     Ok(route)
+}
+
+/// The synthetic provider matrix (R-2 preparation) only: with `ARCNIX_TEST_PROVIDER_BASE_URL` set,
+/// every route goes to that loopback endpoint instead, keeping its family, model, API type and
+/// key, so no preset's synthetic key ever reaches the provider's real host. Built only with the
+/// `test-support` feature, which no release build enables.
+#[cfg(feature = "test-support")]
+fn redirected_for_test(mut route: Route) -> Route {
+    if let Ok(base_url) = std::env::var("ARCNIX_TEST_PROVIDER_BASE_URL") {
+        let loopback = Url::parse(&base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+        assert!(loopback, "the test endpoint must be a loopback address");
+        route.base_url = Some(base_url);
+    }
+    route
 }
 
 /// The non-secret recipient ID (design: Recipient binding): the family, the normalized endpoint,
@@ -567,6 +608,32 @@ pub(crate) mod tests {
         })
         .unwrap();
         path
+    }
+
+    /// Owner decision 10: the copilot offers DeepSeek, OpenAI, Anthropic and Gemini; every other
+    /// preset is refused with its name and the four, and every preset still maps to a route.
+    #[test]
+    fn the_copilot_offers_the_first_releases_four_providers() {
+        let mut offered = Vec::new();
+        for preset in crate::automation::ai::PRESETS {
+            let settings = ai(preset.id, "m", "https://llm.example.net/v1");
+            assert!(route(&settings, true).is_ok(), "{} still maps", preset.id);
+            match available(&settings) {
+                Ok(()) => offered.push(preset.id),
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(error.contains(preset.label), "{error}");
+                    assert!(
+                        error.contains("DeepSeek, OpenAI, Anthropic or Gemini"),
+                        "{error}"
+                    );
+                    assert!(error.contains("Ask, Explain and Investigate"), "{error}");
+                }
+            }
+        }
+        offered.sort_unstable();
+        assert_eq!(offered, ["anthropic", "deepseek", "gemini", "openai"]);
+        assert!(available(&ai("", "", "")).is_err());
     }
 
     fn ai(provider: &str, model: &str, endpoint: &str) -> AiSettings {

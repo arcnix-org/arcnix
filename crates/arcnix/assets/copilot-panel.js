@@ -22,14 +22,28 @@
             setTimeout(() => button.classList.remove('copied'), 1500);
         }, () => {});
     });
+    // The conversation follows new content while the person is at its end, and stays where they
+    // scrolled otherwise.
+    const pinned = new WeakMap();
+    document.addEventListener('scroll', event => {
+        const list = event.target.closest?.('.copilot-conversation');
+        if (list) pinned.set(list, list.scrollHeight - list.scrollTop - list.clientHeight < 24);
+    }, true);
+    function follow() {
+        for (const list of document.querySelectorAll('.copilot-conversation')) {
+            if (pinned.get(list) !== false) list.scrollTop = list.scrollHeight;
+        }
+    }
     new MutationObserver(records => {
         if (records.every(record => {
             const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
             return target?.closest('.copilot-markdown');
         })) return;
         renderReplies();
+        follow();
     }).observe(document, {childList: true, characterData: true, subtree: true});
     renderReplies();
+    follow();
 
     // The splitter on the panel's left edge: the width follows the drag and is saved on release.
     const splitter = '.copilot-splitter';

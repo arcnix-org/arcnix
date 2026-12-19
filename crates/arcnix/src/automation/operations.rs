@@ -22,6 +22,13 @@ pub(crate) struct OperationsState {
     review: Option<(u64, NativeServicePlan)>,
     pub(crate) editor: Option<Snippet>,
 }
+
+impl OperationsState {
+    /// The service selected in the services list, if any.
+    pub(crate) fn selected_service(&self) -> Option<&str> {
+        (!self.selected.is_empty()).then_some(self.selected.as_str())
+    }
+}
 fn ready(s: &State) -> bool {
     s.connected && !s.system_task_running && s.operations.pending.is_none()
 }
@@ -143,6 +150,31 @@ impl Ui {
         });
         self.open_desktop_app(WorkspacePage::Monitor);
         self.observability_enter();
+    }
+    /// Ask Copilot on the selected services row: the row as the list shows it.
+    fn ask_copilot_service(&self) {
+        let row = self.state.with(|s| {
+            s.operations
+                .services
+                .iter()
+                .find(|v| v.unit == s.operations.selected)
+                .map(|v| {
+                    (
+                        v.unit.clone(),
+                        format!(
+                            "{}\n{} · {} · {}\n{}",
+                            v.unit, v.active, v.sub, v.startup, v.description
+                        ),
+                    )
+                })
+        });
+        if let Some((unit, text)) = row {
+            self.ask_copilot(
+                arcnix_core::automation::copilot::attachments::Source::Service,
+                &unit,
+                Ok(text),
+            );
+        }
     }
     fn service_logs(&self) {
         let unit = self.state.with(|s| s.operations.selected.clone());
@@ -316,6 +348,7 @@ fn services(ui: Ui) -> impl Widget {
     let enable = ui.clone();
     let disable = ui.clone();
     let startup = ui.clone();
+    let ask = ui.clone();
     col().class("operation-services").fill((
         row().class("operations-toolbar").fill((
             row().class("server-search service-search").fill((
@@ -339,6 +372,10 @@ fn services(ui: Ui) -> impl Widget {
             when(state.map(linux_services), move || {
                 let logs = logs.clone();
                 service_button(state, "Logs", false, move || logs.service_logs())
+            }),
+            crate::automation::COPILOT_PREVIEW.then(|| {
+                let ask = ask.clone();
+                service_button(state, "Ask Copilot", false, move || ask.ask_copilot_service())
             }),
             service_button(state, "Start…", true, move || {
                 start.service_action(ServiceAction::Start)

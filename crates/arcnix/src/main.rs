@@ -360,6 +360,8 @@ define_state! {
         keepalive_at: std::time::Instant = std::time::Instant::now(),
         keepalive_pending: bool = false,
         fingerprint: Option<String> = None,
+        // The server identity the connection authenticated, for the copilot's reads.
+        authenticated: Option<arcnix_core::automation::copilot::servers::Identity> = None,
         sync_scope: Option<String> = None,
         epoch: u64 = 0,
         local_request: u64 = 0,
@@ -412,6 +414,8 @@ define_state! {
     }
     shared {
         config: AppConfig = config,
+        // The copilot's terminal capture `terminal.js` is asked for, if any.
+        terminal_capture: Option<automation::copilot_desktop::Capture> = None,
         pgadmin_component: pgadmin_ui::ComponentState = Default::default(),
         copilot: copilot_panel::Shared = Default::default(),
         group: Option<String> = None,
@@ -733,6 +737,7 @@ impl Ui {
         }
         if self.state.with(|s| s.selected.as_ref() != Some(&id)) {
             self.switch_session(Some(id));
+            self.resume_copilot();
         }
         self.state.revise(|s| {
             navigation::change_page(s, navigation::Page::Servers, "select-server");
@@ -1385,7 +1390,7 @@ impl Ui {
                 Ok(home)=>{state.revise(|s| {s.connected=true;s.connecting=false;s.sftp_available=true;s.remote_path=home;});events.server_apps_connected();events.desktop_enter();}
                 Err(message)=>{state.revise(|s|{s.connecting=false;s.notice=message;s.pending_local_shell=None;});}
             },
-            Update::Connected(sftp,address)=>{state.revise(|s|{s.server_apps.connected_address=address;s.connected=true;s.connecting=false;s.connecting_with_saved_credential=false;s.keepalive_pending=false;s.sftp_available=sftp;if s.workbench.active==server_desktop::Tab::Home{server_desktop::select_tab(s,server_desktop::Tab::Desktop);}});
+            Update::Connected(sftp,address,authenticated)=>{state.revise(|s|{s.server_apps.connected_address=address;s.authenticated=Some(authenticated);s.connected=true;s.connecting=false;s.connecting_with_saved_credential=false;s.keepalive_pending=false;s.sftp_available=sftp;if s.workbench.active==server_desktop::Tab::Home{server_desktop::select_tab(s,server_desktop::Tab::Desktop);}});
                 #[cfg(any(windows, target_os = "linux"))]
                 if state.with(|s| server_desktop::launcher_running(s, WorkspacePage::Browser)) { events.open_web_browser(); }
                 events.log("SSH 认证成功");events.server_apps_connected();events.auto_start_port_forwards();if sftp{events.send(Action::ResumeOffice(events.store.as_ref().clone()));events.refresh(true);events.files_enter();}else{events.log("服务器未启用 SFTP；SSH 系统软件管理仍可使用。");}events.terminal_enter();events.pgadmin_enter();events.observability_enter();if state.with(|s|s.workspace_page==WorkspacePage::AppCenter){events.software_detect();}}
@@ -1432,6 +1437,7 @@ impl Ui {
             Update::Deleted{remote,result}=>file_context::deleted(events,response.serial,remote,result),
             Update::DeletionProgress(progress)=>file_context::deletion_progress(events,response.serial,progress),
             Update::FileMetadata(result)=>file_properties::metadata(events,response.serial,result),
+            Update::CopilotFile(result)=>events.copilot_file_read(response.serial,result),
             Update::Permissions(result)=>file_properties::finished(events,response.serial,result),
             Update::PermissionsPreview(result)=>file_properties::previewed(events,response.serial,result),
             Update::PermissionsAdminRequired(retry)=>file_properties::offer_admin(events,response.serial,retry),
@@ -2432,9 +2438,14 @@ fn app(ui: Ui) -> impl Widget {
             }
         })
         .fill((
-            text().class("terminal-workspace-epochs hidden").content(
-                state.map(|s| serde_json::to_string(&s.connected_epochs()).unwrap_or_default()),
-            ),
+            // What terminal.js reads and answers outside the terminal windows.
+            col().class("terminal-bridges").fill((
+                text().class("terminal-workspace-epochs hidden").content(
+                    state.map(|s| serde_json::to_string(&s.connected_epochs()).unwrap_or_default()),
+                ),
+                automation::copilot_desktop::capture_request(state),
+                automation::copilot_desktop::capture_reply(ui.clone()),
+            )),
             #[cfg(not(windows))]
             input()
                 .class("system-theme-input hidden")

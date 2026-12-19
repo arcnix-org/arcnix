@@ -12,6 +12,10 @@
 //! - [`args`]: the tools' typed arguments, and the limits each result is held to.
 //! - [`executor`]: the answers to the runtime's tool calls, with consent on a frozen, redacted
 //!   snapshot and revalidation in the step that sends;
+//! - [`reader`]: the server reads, on threads of their own, by lane, with deadlines and bounds;
+//! - [`server_reads`]: the reader's SSH sessions, one per link, opened through an opener bound to
+//!   one authenticated server connection (not yet used: real reads stay off);
+//! - [`server_tools`]: what each server tool reads through such a session, as structured JSON;
 //! - [`redaction`] and [`canonical`]: what every result passes through before it is sent, and the
 //!   encodings its digests use;
 //! - [`runtime`]: the runtime's private folders, the `_main` profile, the cleared environment, the
@@ -30,20 +34,28 @@
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
 pub mod args;
+pub mod attachments;
 pub mod canonical;
 pub mod connection;
+pub mod context_block;
 pub mod conversations;
 pub mod drafts;
 pub mod executor;
 pub mod handshake;
 pub mod host;
+pub mod names;
 pub mod protocol;
+pub mod reader;
 pub mod redaction;
 pub mod runtime;
+pub mod server_reads;
+pub mod server_tools;
 pub mod servers;
 pub mod session;
 pub mod settings;
 pub mod supervisor;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 pub mod text_policy;
 pub mod tool_list;
 pub mod worker;

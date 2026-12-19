@@ -67,7 +67,7 @@ jobs:
       - run: /usr/bin/python3 -m unittest discover -s tools -p test_files_explorer_drop.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - name: Check SFTP directory listings and editor reader lifetimes on loopback
+      - name: Check SFTP directory listings, editor reader lifetimes and copilot reads on loopback
         shell: bash
         timeout-minutes: 5
         run: |
@@ -89,6 +89,32 @@ jobs:
             # libtest also exits successfully when the exact filter matches no tests.
             grep -Fx "test $scenario ... ok" "$RUNNER_TEMP/sftp.log"
           done
+          # The copilot's server reader, through its own sessions to the same fixture.
+          ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
+            cargo test --locked -p arcnix-core --test copilot_reads_integration \
+            -- --ignored --test-threads=1 --color never --format pretty | tee "$RUNNER_TEMP/copilot-reads.log"
+          grep -F "test result: ok. 10 passed" "$RUNNER_TEMP/copilot-reads.log"
+      - name: Check that a default build's desktop worker registers no copilot reader
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          ready="$RUNNER_TEMP/worker-ready.json"
+          /usr/bin/python3 tools/sftp_fixture.py --ready "$ready" &
+          fixture=$!
+          trap 'kill "$fixture" 2>/dev/null || true; wait "$fixture" || true' EXIT
+          for _ in {1..150}; do
+            kill -0 "$fixture"
+            if jq -e '.address' "$ready" >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          address=$(jq -er '.address' "$ready")
+          # A default build authenticates, registers nothing for the copilot and reads nothing.
+          # No workflow builds the preview (R-2), so its reads through this test run locally.
+          ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
+            cargo test --locked -p arcnix --bin arcnix \
+            worker_bridge_authenticates_browses_and_rejects_wrong_server \
+            -- --ignored --color never --format pretty | tee "$RUNNER_TEMP/worker-reads.log"
+          grep -F "test result: ok. 1 passed" "$RUNNER_TEMP/worker-reads.log"
       - name: Test process actions through a fish login shell
         run: cargo test --locked -p arcnix-core process_actions --lib
         env:

@@ -17,7 +17,7 @@ use std::{fs, thread};
 
 use anyhow::{Context, Result, ensure};
 use arcnix_core::automation::copilot::connection::{Connection, Event};
-use arcnix_core::automation::copilot::executor::{Args, Identity as Reader, ToolHost};
+use arcnix_core::automation::copilot::executor::{Fetch, Identity as Reader, ToolHost};
 use arcnix_core::automation::copilot::handshake::{self, Capabilities};
 use arcnix_core::automation::copilot::host::{Command, Done, Refusal};
 use arcnix_core::automation::copilot::runtime::{LOCKED_MARKER, Layout, Owner, child_env, command};
@@ -610,11 +610,14 @@ fn uuid_v4() -> String {
 /// Reads nothing: the conversation in these tests never reaches a server.
 struct NoReads;
 impl ToolHost for NoReads {
-    fn fetch(&self, _: &Args, _: &Reader) -> Result<Value, String> {
+    fn fetch(&self, _: &Fetch<'_>) -> Result<Value, String> {
         Err("not in this test".into())
     }
-    fn known_secrets(&self, _: &Reader) -> Vec<String> {
-        Vec::new()
+    fn known_secrets(&self, _: &Reader, _: Option<u64>) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    fn current_secrets(&self, _: &Reader) -> Option<Vec<String>> {
+        Some(Vec::new())
     }
 }
 
@@ -712,7 +715,8 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
         executable: executable.clone(),
         version: "contract".into(),
     };
-    let mut supervisor = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads));
+    let mut supervisor = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads))
+        .with_any_provider();
     supervisor.start().map_err(anyhow::Error::msg)?;
     let mut events = Vec::new();
     pump(&mut supervisor, &mut events);
@@ -723,6 +727,8 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
         session: None,
         text: format!("Is {marker} up?"),
         expected: shown.expected("server-1"),
+        context: None,
+        attachments: Vec::new(),
     };
 
     // Endpoint B is saved before the queued message is handled.
@@ -745,6 +751,8 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
         session: None,
         text: format!("Is {marker} up?"),
         expected: now.expected("server-1"),
+        context: None,
+        attachments: Vec::new(),
     };
     let Ok(Done::Shown(session)) = supervisor.handle(again) else {
         anyhow::bail!("the fresh message was not sent")
@@ -780,13 +788,14 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
     // A cold start has only the saved index and the runtime's local transcript.
     let owner = Owner::acquire(&layout)?.context("the copilot is free again")?;
     let package = Package {
-        executable,
+        executable: executable.clone(),
         version: "contract".into(),
     };
-    let mut cold = Supervisor::new(owner, path, FakeKey, package, Arc::new(NoReads));
+    let mut cold = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads))
+        .with_any_provider();
     cold.start().map_err(anyhow::Error::msg)?;
     assert_eq!(
-        cold.handle(Command::Show {
+        cold.handle(Command::Open {
             server: "server-1".into(),
             session: None
         }),
@@ -807,6 +816,8 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
             session: Some(session.clone()),
             text: follow_up.into(),
             expected,
+            context: None,
+            attachments: Vec::new(),
         }),
         Ok(Done::Shown(session.clone()))
     );
@@ -836,5 +847,38 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
     assert_eq!(requests.len(), 2);
     assert!(requests[1].text.contains(&marker));
     assert!(requests[1].text.contains(follow_up));
+    drop(cold);
+
+    // Bound to B, it is read-only with A: a fresh runtime rebuilds it from its local transcript
+    // without opening the session.
+    let current = settings::current(&path)?;
+    save_settings(&path, &Expected::of(&current), |ai| {
+        ai.endpoint = a.base_url.clone();
+    })?;
+    let owner = Owner::acquire(&layout)?.context("the copilot is free a third time")?;
+    let package = Package {
+        executable,
+        version: "contract".into(),
+    };
+    let mut other =
+        Supervisor::new(owner, path, FakeKey, package, Arc::new(NoReads)).with_any_provider();
+    other.start().map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        other.handle(Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone())
+        }),
+        Ok(Done::Shown(session.clone()))
+    );
+    let view = other
+        .views()
+        .into_iter()
+        .find(|(id, _)| *id == session)
+        .context("shown")?
+        .1;
+    assert!(view.read_only.is_some() && !view.registered, "{view:?}");
+    assert!(replied(&other), "read-only transcript: {:?}", other.views());
+    assert_eq!(a.completions(), [], "nothing sent to A");
+    assert_eq!(b.completions().len(), 2, "nothing resent to B");
     Ok(())
 }

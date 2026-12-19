@@ -123,6 +123,13 @@ pub(crate) struct Editor {
     rendered: Option<Arc<str>>,
 }
 
+impl Editor {
+    /// The remote file it edits, and the SSH connection's epoch it was opened in.
+    pub(crate) fn file(&self) -> (&str, u64) {
+        (&self.path, self.epoch)
+    }
+}
+
 pub(crate) fn has_pending_work(tabs: &Tabs, remote: Option<&Editor>) -> bool {
     tabs.documents
         .values()
@@ -986,6 +993,21 @@ fn active(s: &State) -> Option<Surface> {
     s.desktop_editor.active.map(Surface::Desktop)
 }
 
+/// The open remote file's path and text, for Ask Copilot: the text as the editor shows it, saved
+/// or not. The toolkit cannot read a text field's selection, so the whole text goes, cut to the
+/// attachment limit and said so.
+fn copilot_text(s: &State) -> Option<(String, String)> {
+    let editor = active(s)?.editor(s)?;
+    (editor.document.is_some() && !editor.path.is_empty() && editor.pending.is_none())
+        .then(|| (editor.path.clone(), editor.draft.clone()))
+}
+
+fn ask_copilot(ui: &Ui) {
+    if let Some((path, text)) = ui.state.with(copilot_text) {
+        ui.ask_copilot_editor(&path, text);
+    }
+}
+
 fn menu(label: &'static str, items: impl IntoChildren + 'static) -> impl Widget {
     col().class("editor-menu").fill((
         sapid::button()
@@ -1003,6 +1025,7 @@ pub(crate) fn menubar(ui: Ui) -> impl Widget {
     let save_ui = ui.clone();
     let save_as_ui = ui.clone();
     let reload = ui.clone();
+    let ask = ui.clone();
     let mode_ui = ui.clone();
     row().class("editor-menubar").fill((
         menu(
@@ -1048,6 +1071,15 @@ pub(crate) fn menubar(ui: Ui) -> impl Widget {
                 })
                 .class("editor-reload")
                 .enabled(state.map(|s| active(s).is_some_and(|surface| can_reload(s, surface)))),
+                crate::automation::COPILOT_PREVIEW.then(|| {
+                    let ask = ask.clone();
+                    // The whole text goes, not a selection (review 4): the item says so.
+                    btn("Ask Copilot about the whole file", move || {
+                        ask_copilot(&ask)
+                    })
+                    .class("editor-ask-copilot")
+                    .enabled(state.map(|s| copilot_text(s).is_some()))
+                }),
                 btn("Close tab", move || close_selected(&ui)).enabled(state.map(|s| {
                     active(s)
                         .and_then(|surface| surface.editor(s))

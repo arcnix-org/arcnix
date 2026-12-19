@@ -282,6 +282,13 @@ fn action<F: FnMut() + 'static>(
             handler();
         })
 }
+/// Ask Copilot on a Files entry: one regular remote file, on a connected server.
+fn copilot_file(s: &State, remote: bool) -> bool {
+    remote
+        && s.selected.is_some()
+        && workspace::ready(s, true)
+        && single(s, true).is_some_and(|f| !f.is_dir && !f.is_symlink)
+}
 fn available(s: &State, remote: bool) -> bool {
     workspace::ready(s, remote) && s.file_pending.is_none() && (!remote || !s.system_task_running)
 }
@@ -678,6 +685,14 @@ fn item_actions(ui: Ui, remote: bool) -> impl Widget {
         }),
         action(&ui, remote, "属性", any, move || {
             properties(&info, remote)
+        }),
+        (remote && crate::automation::COPILOT_PREVIEW).then(|| {
+            let ask = ui.clone();
+            action(&ui, remote, "Ask Copilot", copilot_file, move || {
+                if let Some(file) = ask.state.with(|s| single(s, true)) {
+                    ask.ask_copilot_file(&file.path);
+                }
+            })
         }),
         when(
             state.map(move |s| {

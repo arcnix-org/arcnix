@@ -16,10 +16,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use super::attachments::{Attachment, Source};
 use super::connection::Event;
-use super::conversations::{Index, Standing};
+use super::conversations::{Index, Refused, Standing};
 use super::executor::{self, Card, Decision, ToolClass, ToolHost};
+use super::reader::ReadDone;
+use super::redaction::Redactor;
 use super::runtime::{Layout, Snapshot};
+use super::server_tools;
 use super::servers::{self, Identity, Level};
 use super::session::{Blocked, SendError};
 use super::worker::{Bound, Carried, Checks, Item, Question, RerunCard, Sent, Worker};
@@ -29,20 +33,28 @@ use crate::config::store::ConfigStore;
 /// What the panel asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    History {
-        server: String,
-    },
-    /// No selection means resume the latest compatible conversation, if any.
-    Show {
-        server: String,
-        session: Option<String>,
-    },
     /// Sends text in `session`, or in a new conversation with the server when `session` is `None`.
     Send {
         server: String,
         session: Option<String>,
         text: String,
         /// The destination the panel showed when the person sent it.
+        expected: Expected,
+        /// The context block the panel showed as chips (F1), bounded and redacted again here.
+        context: Option<super::context_block::Context>,
+        /// The attachments the person added, as their chips previewed them. Each must have been
+        /// made for this server identity and recipient; they are redacted again when sent.
+        attachments: Vec<super::attachments::Attachment>,
+    },
+    /// Ask Copilot (design: Entry points): makes an attachment of what the person chose, redacted
+    /// with the server's live connection. `content` is what the desktop read, or why it could
+    /// not. Nothing is sent.
+    Attach {
+        server: String,
+        source: super::attachments::Source,
+        label: String,
+        content: Result<String, String>,
+        /// The destination the panel showed.
         expected: Expected,
     },
     Stop {
@@ -63,16 +75,59 @@ pub enum Command {
         approval_id: String,
         allow: bool,
     },
-    /// The server's SSH connection was made (its generation) or lost (`None`).
+    /// The server's SSH connection was made (its generation, and the server identity it
+    /// authenticated: [`servers::authenticated`]) or lost (`None` for both). Reads go through it
+    /// only while that identity is the one saved for the server.
     Connected {
         server: String,
         generation: Option<u64>,
+        authenticated: Option<Identity>,
     },
     /// The server's settings may have changed: sessions whose tools no longer match are
     /// unregistered until their next message.
     Refresh {
         server: String,
     },
+    /// Shows a saved conversation of the server: `session`, from History, or with `None` the most
+    /// recent one the server's identity can continue with the current provider, if any (design:
+    /// Conversations, Default). One this process has not shown yet is rebuilt from the runtime's
+    /// transcript. One of an earlier identity or another provider is opened only to be read.
+    Open {
+        server: String,
+        session: Option<String>,
+    },
+    /// Lists the server's conversations for History.
+    History {
+        server: String,
+    },
+    /// Continue with this provider (design: Recipient binding): rebinds a conversation bound to
+    /// another provider to the current one, after the panel showed what its next message sends.
+    /// `expected` is the destination the panel showed; if it moved, nothing is rebound.
+    Continue {
+        server: String,
+        session: String,
+        expected: Expected,
+    },
+    /// Renames a conversation of the server.
+    Rename {
+        server: String,
+        session: String,
+        title: String,
+    },
+}
+
+/// A conversation as History lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub session: String,
+    /// Empty while it has none.
+    pub title: String,
+    /// The provider it is bound to.
+    pub provider: String,
+    /// Unix seconds.
+    pub last_used: i64,
+    /// Why it can only be read, when it can.
+    pub read_only: Option<&'static str>,
 }
 
 /// Where messages go now, as the panel shows it: the runtime's recipient, what the person reads
@@ -147,22 +202,28 @@ impl Refusal {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HistoryEntry {
-    pub session: String,
-    pub provider: String,
-    pub title: String,
-    pub read_only: bool,
-}
-
 /// What a handled command means for the panel.
 #[derive(Debug, PartialEq)]
 pub enum Done {
-    History(Vec<HistoryEntry>),
     /// Show this conversation: it was used or started.
     Shown(String),
+    /// The server's conversations, most recently used first.
+    History(Vec<Listed>),
+    /// An attachment for the server's composer.
+    Attached {
+        server: String,
+        attachment: Attachment,
+    },
     Nothing,
 }
+
+/// Why an attachment was skipped.
+pub const NOT_CONNECTED: &str =
+    "Arcnix is not connected to this server, so it cannot redact this. Reconnect and add it again.";
+pub const NEVER_SENT: &str = "Arcnix never sends this file.";
+pub const THROUGH_A_LINK: &str = "This path goes through a link, so Arcnix does not send it. Ask Copilot on the file it leads to.";
+pub const PATH_UNCHECKED: &str =
+    "Arcnix could not check this file's path on the server, so it does not send it.";
 
 /// A conversation as the panel shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -178,6 +239,11 @@ pub struct ConversationView {
     pub registered: bool,
     /// Why the conversation can only be read, when it can.
     pub read_only: Option<&'static str>,
+    /// Its title; empty while it has none.
+    pub title: String,
+    /// The provider it is bound to, while that is another than the runtime's: it can be continued
+    /// with the current one.
+    pub other_provider: Option<String>,
 }
 
 /// The server as the saved configuration has it now.
@@ -195,12 +261,16 @@ pub struct Host<H: ToolHost> {
     settings: PathBuf,
     /// The provider's name, kept with each new conversation.
     provider: String,
-    ssh: HashMap<String, Option<u64>>,
+    /// Each server's SSH connection: its generation and the identity it authenticated.
+    ssh: HashMap<String, Option<(u64, Identity)>>,
     /// What each registered session was opened for. Any difference from the saved configuration
     /// revokes or renews the registration (slice 5 review 4).
     bindings: HashMap<String, Binding>,
     /// Text a restart interrupted, offered back by session.
     returned: HashMap<String, Vec<String>>,
+    /// What each server's reads may use, as last seen: its account and connected SSH generation,
+    /// authenticated as the identity saved; `None` when it may read through nothing.
+    transports: HashMap<String, Option<executor::Identity>>,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -273,6 +343,7 @@ impl<H: ToolHost> Host<H> {
             ssh: HashMap::new(),
             bindings: HashMap::new(),
             returned: HashMap::new(),
+            transports: HashMap::new(),
         }
     }
 
@@ -319,7 +390,9 @@ impl<H: ToolHost> Host<H> {
         let Some(server) = self.worker.server_of(session) else {
             return;
         };
-        let target = match self.target(&server) {
+        let target = self.target(&server);
+        self.retire_transports(&server, target.as_ref().ok());
+        let target = match target {
             Ok(target)
                 if self
                     .index
@@ -393,11 +466,117 @@ impl<H: ToolHost> Host<H> {
         })
     }
 
-    fn executor_identity(&self, profile: &ServerProfile) -> executor::Identity {
+    /// The server's SSH connection, if it authenticated the identity saved now. One made for
+    /// another host, port, account or host key serves no read until the server connects again.
+    fn connection(&self, target: &Target) -> Option<(u64, Identity)> {
+        self.ssh
+            .get(&target.profile.id)
+            .cloned()
+            .flatten()
+            .filter(|(_, authenticated)| *authenticated == target.identity)
+    }
+
+    fn executor_identity(&self, target: &Target) -> executor::Identity {
+        let connection = self.connection(target);
         executor::Identity {
-            server: profile.id.clone(),
-            account: profile.username.clone(),
-            ssh_generation: self.ssh.get(&profile.id).copied().flatten(),
+            server: target.profile.id.clone(),
+            account: target.profile.username.clone(),
+            ssh_generation: connection.as_ref().map(|(generation, _)| *generation),
+            authenticated: connection.map(|(_, authenticated)| authenticated),
+        }
+    }
+
+    /// The server's conversations for History, with what each allows now. Readable whatever the
+    /// server allows now: without an identity, every one is read-only.
+    fn listed(&self, server: &str) -> Vec<Listed> {
+        let identity = self.target(server).ok().map(|target| target.identity);
+        self.index
+            .history(server, identity.as_ref(), self.snapshot.recipient())
+            .into_iter()
+            .map(|(conversation, standing)| Listed {
+                read_only: match standing {
+                    // An interrupted first open cannot be resumed; it can still be read.
+                    Standing::Current => self
+                        .index
+                        .opening(&conversation.session_id)
+                        .err()
+                        .map(|refused| refused.message()),
+                    Standing::PreviousIdentity => Some(Refused::PreviousIdentity.message()),
+                    Standing::OtherRecipient => Some(Refused::OtherRecipient.message()),
+                },
+                session: conversation.session_id,
+                title: conversation.title,
+                provider: conversation.provider,
+                last_used: conversation.last_used,
+            })
+            .collect()
+    }
+
+    /// [`Command::Open`].
+    fn open(&mut self, server: &str, session: Option<String>) -> Result<Done, Refusal> {
+        let target = self.target(server)?;
+        let session = match session {
+            Some(session) => session,
+            // The most recent one that can continue: an interrupted first open must not hide the
+            // previous usable conversation.
+            None => match self
+                .listed(server)
+                .into_iter()
+                .find(|listed| listed.read_only.is_none())
+            {
+                Some(listed) => listed.session,
+                None => return Ok(Done::Nothing),
+            },
+        };
+        let listed = self
+            .listed(server)
+            .into_iter()
+            .find(|listed| listed.session == session)
+            .ok_or_else(|| Refusal::Open(Refused::Unknown.message().into()))?;
+        if !self.worker.shows(&session) {
+            if listed.read_only.is_none() {
+                self.ensure_open(&session, &target)?;
+            } else if self.worker.server_of(&session).is_none() {
+                // Read from the runtime's local transcript: the session is not opened, and no
+                // tool is registered for it.
+                let bound = Bound {
+                    conversation: session.clone(),
+                    server: server.to_owned(),
+                    account: target.profile.username.clone(),
+                };
+                self.worker
+                    .show_to_read(&session, bound)
+                    .map_err(|error| Refusal::Open(format!("{error:?}")))?;
+            }
+            self.worker.restore(&session);
+        }
+        Ok(Done::Shown(session))
+    }
+
+    /// A title as the index keeps it (design: Titles): redacted like what is sent automatically,
+    /// with the secrets of the server's live connection when it has one. The index cuts it to one
+    /// line of 60 characters. Titles are never sent anywhere.
+    fn redacted_title(&self, target: Option<&Target>, title: &str) -> String {
+        let secrets = target
+            .and_then(|target| {
+                self.worker
+                    .pool()
+                    .host()
+                    .current_secrets(&self.executor_identity(target))
+            })
+            .unwrap_or_default();
+        super::redaction::Redactor::new(secrets).text(title).0
+    }
+
+    /// Titles an untitled conversation from the person's first message.
+    fn title_untitled(&mut self, session: &str, target: &Target, text: &str) {
+        if self
+            .index
+            .conversation(session)
+            .is_some_and(|conversation| conversation.title.is_empty())
+        {
+            let title = self.redacted_title(Some(target), text);
+            let _ = self.index.set_title(session, &title);
         }
     }
 
@@ -425,7 +604,7 @@ impl<H: ToolHost> Host<H> {
             server: target.profile.id.clone(),
             account: target.profile.username.clone(),
         };
-        let identity = self.executor_identity(&target.profile);
+        let identity = self.executor_identity(target);
         self.worker
             .open(
                 &mut self.index,
@@ -439,100 +618,15 @@ impl<H: ToolHost> Host<H> {
         Ok(())
     }
 
-    /// Selection is local. Only a compatible session can be opened for further turns.
-    fn show(&mut self, server: String, session: Option<String>) -> Result<Done, Refusal> {
-        let target = self.target(&server).ok();
-        let identity = target.as_ref().map(|t| &t.identity);
-        let recipient = self.snapshot.recipient();
-        let (selected, register) = if let Some(id) = session {
-            // Only this server's indexed conversations can be hydrated, never probes.
-            let (conversation, standing) = self
-                .index
-                .history(&server, identity, recipient)
-                .into_iter()
-                .find(|(c, _)| c.session_id == id)
-                .ok_or_else(|| {
-                    Refusal::Index(super::conversations::Refused::Unknown.message().into())
-                })?;
-            (
-                id,
-                standing == Standing::Current && conversation.tool_list_version.is_some(),
-            )
-        } else {
-            let Some(identity) = identity else {
-                return Ok(Done::Nothing);
-            };
-            let Some(latest) = self.index.resume(identity, recipient) else {
-                return Ok(Done::Nothing);
-            };
-            // An interrupted first open must not hide the previous usable session.
-            let id = if latest.tool_list_version.is_some() {
-                latest.session_id.clone()
-            } else {
-                let Some((previous, _)) = self
-                    .index
-                    .history(&server, Some(identity), recipient)
-                    .into_iter()
-                    .find(|(c, standing)| {
-                        *standing == Standing::Current && c.tool_list_version.is_some()
-                    })
-                else {
-                    return Ok(Done::Nothing);
-                };
-                previous.session_id
-            };
-            (id, true)
-        };
-        if self.worker.server_of(&selected).is_none() {
-            let transcript = self.worker.history(&selected).map_err(Refusal::Open)?;
-            self.worker.adopt(Carried {
-                session: selected.clone(),
-                bound: Bound {
-                    conversation: selected.clone(),
-                    server,
-                    account: target
-                        .as_ref()
-                        .map(|t| t.profile.username.clone())
-                        .unwrap_or_default(),
-                },
-                transcript,
-                interrupted: None,
-            });
-        }
-        if let Some(target) = target
-            && register
-        {
-            self.ensure_open(&selected, &target)?;
-        } else {
-            self.bindings.remove(&selected);
-            self.worker.revoke(&selected);
-        }
-        Ok(Done::Shown(selected))
-    }
-
     pub fn handle(&mut self, command: Command) -> Result<Done, Refusal> {
         match command {
-            Command::History { server } => {
-                let identity = self.target(&server).ok().map(|t| t.identity);
-                let entries = self
-                    .index
-                    .history(&server, identity.as_ref(), self.snapshot.recipient())
-                    .into_iter()
-                    .map(|(c, standing)| HistoryEntry {
-                        session: c.session_id,
-                        provider: c.provider,
-                        title: c.title,
-                        read_only: standing != Standing::Current || c.tool_list_version.is_none(),
-                    })
-                    .collect();
-                Ok(Done::History(entries))
-            }
-            Command::Show { server, session } => self.show(server, session),
             Command::Send {
                 server,
                 session,
                 text,
                 expected,
+                context,
+                attachments,
             } => {
                 let target = self.target(&server)?;
                 // After the freshness check, before a conversation is started; the send still
@@ -544,7 +638,14 @@ impl<H: ToolHost> Host<H> {
                 {
                     return Err(Refusal::Moved);
                 }
-                let new = session.is_none();
+                // An attachment made for another identity or recipient never goes (the panel
+                // drops them when the recipient changes).
+                if attachments.iter().any(|attachment| {
+                    attachment.identity != target.identity
+                        || attachment.recipient != self.snapshot.recipient()
+                }) {
+                    return Err(Refusal::Moved);
+                }
                 let session = match session {
                     Some(session) => session,
                     None => {
@@ -573,16 +674,122 @@ impl<H: ToolHost> Host<H> {
                     identity: &target.identity,
                     permitted: &target.tools,
                 };
-                match self.worker.send(&checks, &ticket, &text) {
-                    Ok(Sent::Turn(_) | Sent::Steered | Sent::SteerRefused) => {
-                        if new {
-                            let _ = self.index.set_title(&session, &text);
-                        }
+                match self
+                    .worker
+                    .send_with(&checks, &ticket, &text, attachments, context)
+                {
+                    Ok(sent) => {
                         let _ = self.index.touch(&session, now());
+                        if matches!(sent, Sent::Turn(_)) {
+                            self.title_untitled(&session, &target, &text);
+                        }
                         Ok(Done::Shown(session))
                     }
                     Err(error) => Err(Refusal::Send(error)),
                 }
+            }
+            Command::Open { server, session } => self.open(&server, session),
+            Command::History { server } => Ok(Done::History(self.listed(&server))),
+            Command::Attach {
+                server,
+                source,
+                label,
+                content,
+                expected,
+            } => {
+                let target = self.target(&server)?;
+                if expected.recipient != self.snapshot.recipient()
+                    || expected.identity.as_ref() != Some(&target.identity)
+                {
+                    return Err(Refusal::Moved);
+                }
+                let recipient = self.snapshot.recipient().to_owned();
+                let secrets = self
+                    .worker
+                    .pool()
+                    .host()
+                    .current_secrets(&self.executor_identity(&target));
+                let attachment = match secrets {
+                    None => Attachment::skipped(
+                        source,
+                        &label,
+                        NOT_CONNECTED,
+                        &Redactor::new([]),
+                        target.identity,
+                        &recipient,
+                    ),
+                    Some(secrets) => {
+                        let redactor = Redactor::new(secrets);
+                        // The never-sent list holds for every entry point that names a file
+                        // (review 4): Files and the editor alike.
+                        let excluded = matches!(source, Source::File | Source::Editor)
+                            && server_tools::excluded(&label);
+                        match content {
+                            _ if excluded => Attachment::skipped(
+                                source,
+                                &label,
+                                NEVER_SENT,
+                                &redactor,
+                                target.identity,
+                                &recipient,
+                            ),
+                            Ok(content) => Attachment::prepare(
+                                source,
+                                &label,
+                                &content,
+                                &redactor,
+                                target.identity,
+                                &recipient,
+                            ),
+                            Err(reason) => Attachment::skipped(
+                                source,
+                                &label,
+                                &reason,
+                                &redactor,
+                                target.identity,
+                                &recipient,
+                            ),
+                        }
+                    }
+                };
+                Ok(Done::Attached { server, attachment })
+            }
+            Command::Continue {
+                server,
+                session,
+                expected,
+            } => {
+                let target = self.target(&server)?;
+                // As for a send: the provider the panel named is the one it binds to.
+                if expected.recipient != self.snapshot.recipient()
+                    || expected.generation != self.worker.generation()
+                    || expected.identity.as_ref() != Some(&target.identity)
+                {
+                    return Err(Refusal::Moved);
+                }
+                let recipient = self.snapshot.recipient().to_owned();
+                self.index
+                    .rebind(&session, &target.identity, &recipient, &self.provider)
+                    .map_err(|error| Refusal::Index(format!("{error:#}")))?;
+                self.ensure_open(&session, &target)?;
+                Ok(Done::Shown(session))
+            }
+            Command::Rename {
+                server,
+                session,
+                title,
+            } => {
+                if !self.listed(&server).iter().any(|c| c.session == session) {
+                    return Err(Refusal::Index(
+                        super::conversations::Refused::Unknown.message().into(),
+                    ));
+                }
+                let target = self.target(&server).ok();
+                let title = self.redacted_title(target.as_ref(), &title);
+                self.index
+                    .set_title(&session, &title)
+                    .map_err(|error| Refusal::Index(format!("{error:#}")))?;
+                Ok(Done::History(self.listed(&server)))
             }
             Command::Stop { session } => {
                 self.worker
@@ -647,12 +854,16 @@ impl<H: ToolHost> Host<H> {
                     .map_err(Refusal::Send)?;
                 Ok(Done::Nothing)
             }
-            Command::Connected { server, generation } => {
-                self.ssh.insert(server.clone(), generation);
-                if let Ok(target) = self.target(&server) {
-                    self.worker
-                        .identity_changed(&server, &target.profile.username, generation);
-                }
+            Command::Connected {
+                server,
+                generation,
+                authenticated,
+            } => {
+                self.ssh
+                    .insert(server.clone(), generation.zip(authenticated));
+                let target = self.target(&server);
+                // Whatever the server's permission or trust now: the old connection goes.
+                self.retire_transports(&server, target.as_ref().ok());
                 Ok(Done::Nothing)
             }
             Command::Refresh { server } => {
@@ -669,6 +880,35 @@ impl<H: ToolHost> Host<H> {
     pub fn refresh_all(&mut self) {
         for (session, _) in self.worker.sessions() {
             self.refresh_session(&session);
+        }
+        // Servers whose sessions are gone may still have connections.
+        let servers: Vec<String> = self.transports.keys().cloned().collect();
+        for server in servers {
+            let target = self.target(&server);
+            self.retire_transports(&server, target.as_ref().ok());
+        }
+    }
+
+    /// Closes every reader connection of `server` that reads may no longer use: any but the
+    /// one of its saved account at the SSH generation connected now, and only if that connection
+    /// authenticated the identity saved now. When the server is gone, untrusted or Off (`target` is
+    /// `None`), or disconnected, that is all of them; when its identity or account changed, the
+    /// connection of the same generation closes too, since it was authenticated for the old one.
+    /// When what reads may use changed, the server's sessions are told, so their open cards and
+    /// reads are answered and no new read is admitted until it connects again as saved. It never
+    /// opens anything and does not wait.
+    fn retire_transports(&mut self, server: &str, target: Option<&Target>) {
+        let now = target
+            .map(|target| self.executor_identity(target))
+            .filter(executor::Identity::connected);
+        let before = self.transports.insert(server.to_owned(), now.clone());
+        self.worker.pool().end_server(server, now.as_ref());
+        if let Some(target) = target
+            && before.as_ref() != Some(&now)
+        {
+            let connection = self.connection(target);
+            self.worker
+                .identity_changed(server, &target.profile.username, connection);
         }
     }
 
@@ -701,6 +941,27 @@ impl<H: ToolHost> Host<H> {
             self.refresh_session(&session);
         }
         self.worker.on_event(&mut self.index, event)
+    }
+
+    /// A read finished. Its session's binding is checked against the saved configuration first,
+    /// as for a call, so a server or permission change saved while it was read is applied before
+    /// anything it read can leave.
+    pub fn on_read_done(&mut self, done: ReadDone) -> Option<String> {
+        if done.ticket.generation != self.worker.generation() {
+            return None;
+        }
+        let session = done.ticket.session_id.clone();
+        self.refresh_session(&session);
+        // The clock after the checks: the time they took counts against the read's deadline.
+        self.worker.on_read_done(done, Instant::now())
+    }
+
+    /// Applies every read result as it arrives, until no read is left. For tests.
+    #[cfg(test)]
+    pub(crate) fn finish_reads(&mut self) {
+        while let Some(done) = self.worker.next_read() {
+            self.on_read_done(done);
+        }
     }
 
     /// A conversation as the panel shows it, read-only when it is not the server's current
@@ -748,6 +1009,17 @@ impl<H: ToolHost> Host<H> {
             running: self.worker.running(session).is_some(),
             registered: self.worker.ticket(session).is_some(),
             read_only,
+            title: self
+                .index
+                .conversation(session)
+                .map(|conversation| conversation.title.clone())
+                .unwrap_or_default(),
+            other_provider: self
+                .index
+                .conversation(session)
+                .filter(|conversation| conversation.recipient != self.snapshot.recipient())
+                .filter(|_| read_only == Some(Refused::OtherRecipient.message()))
+                .map(|conversation| conversation.provider.clone()),
         }
     }
 }
@@ -756,17 +1028,22 @@ impl<H: ToolHost> Host<H> {
 pub(crate) mod tests {
     use std::sync::Arc;
 
+    use super::super::conversations::OpenRefused;
     use super::super::servers::{Permission, set_permission};
     use super::super::session::tests::{World, faithful, methods, runtime};
+    use super::super::testing::Gate;
     use super::*;
 
     struct NoTools;
     impl ToolHost for NoTools {
-        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
             Err("not in this test".into())
         }
-        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-            Vec::new()
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
     }
 
@@ -789,19 +1066,30 @@ pub(crate) mod tests {
         level: Level,
         username: &str,
     ) {
+        save_server_at(settings, key, level, username, ("web-01.example.net", 22));
+    }
+
+    /// Saves the server at `address`, trusting host key `key` there.
+    pub(crate) fn save_server_at(
+        settings: &std::path::Path,
+        key: u8,
+        level: Level,
+        username: &str,
+        (address, port): (&str, u16),
+    ) {
         let store = ConfigStore::at(settings.to_path_buf());
         let mut config = store.load().unwrap();
         let mut profile = ServerProfile {
             id: "server-1".into(),
             name: "Web".into(),
-            host: "web-01.example.net".into(),
-            port: 22,
+            host: address.into(),
+            port,
             username: username.into(),
             ..ServerProfile::default()
         };
         config.trusted_hosts.clear();
         config
-            .trust_host(&profile.host, 22, &fingerprint(key))
+            .trust_host(&profile.host, port, &fingerprint(key))
             .unwrap();
         let identity = servers::identity(&config, &profile).unwrap();
         set_permission(
@@ -821,6 +1109,16 @@ pub(crate) mod tests {
 
     fn host(level: Level) -> (Host<NoTools>, Asked, tempfile::TempDir) {
         host_with(level, NoTools)
+    }
+
+    /// The server's SSH connection at `generation`, authenticated as the identity saved now.
+    pub(crate) fn connected<H: ToolHost>(host: &Host<H>, server: &str, generation: u64) -> Command {
+        let target = host.target(server).expect("a saved, trusted server");
+        Command::Connected {
+            server: server.into(),
+            generation: Some(generation),
+            authenticated: Some(target.identity),
+        }
     }
 
     fn host_with<H: ToolHost>(level: Level, tools: H) -> (Host<H>, Asked, tempfile::TempDir) {
@@ -858,18 +1156,561 @@ pub(crate) mod tests {
             session: session.map(str::to_owned),
             text: "Why is nginx down?".into(),
             expected,
+            context: None,
+            attachments: Vec::new(),
         }
     }
 
+    /// A message with its own text, as the panel sends it.
+    fn send_text<H: ToolHost>(host: &Host<H>, session: Option<&str>, text: &str) -> Command {
+        let Command::Send {
+            server,
+            session,
+            expected,
+            context,
+            ..
+        } = send(host, "server-1", session)
+        else {
+            unreachable!()
+        };
+        Command::Send {
+            server,
+            session,
+            text: text.into(),
+            expected,
+            context,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// What the runtime keeps of a short conversation, as `session/hydrate` gives it.
+    fn kept(question: &str) -> Value {
+        serde_json::json!({
+            "session_id": "S",
+            "cursor": {"stream": "S", "seq": 9},
+            "messages": [
+                {"seq": 0, "role": "user", "thread_id": "T1", "content": question,
+                 "persisted_at": "2026-12-18T00:00:00Z"},
+                {"seq": 1, "role": "assistant", "thread_id": "T1", "message_id": "m1",
+                 "content": "nginx is stopped.", "persisted_at": "2026-12-18T00:00:01Z"},
+            ],
+            "projection_thread_sequences": {"T1": 5},
+        })
+    }
+
+    /// Arcnix started again over the same copilot folder and settings: a new runtime, whose
+    /// `session/hydrate` answers `transcript`, and a host that has shown nothing yet.
+    fn restarted<H: ToolHost>(host: Host<H>, transcript: Value) -> (Host<NoTools>, Asked) {
+        let Host {
+            snapshot,
+            layout,
+            settings,
+            provider,
+            ..
+        } = host;
+        let (connection, asked) = runtime(Box::new(move |method, params| {
+            if method == "session/hydrate" {
+                transcript.clone()
+            } else {
+                faithful(method, params)
+            }
+        }));
+        let worker = Worker::new(Arc::new(connection), &snapshot, Arc::new(NoTools));
+        let index = Index::load(layout.base()).unwrap();
+        let host = Host::new(worker, index, snapshot, layout, settings, provider);
+        (host, asked)
+    }
+
+    fn count(asked: &Asked, method: &str) -> usize {
+        methods(asked).iter().filter(|m| *m == method).count()
+    }
+
+    /// History (design: Conversations, Default): after a restart, opening the panel resumes the
+    /// most recently used conversation this identity can continue with this provider, rebuilt
+    /// from the runtime's transcript and registered for sending. A conversation shown already is
+    /// not rebuilt again. With none saved, nothing is resumed.
+    #[test]
+    fn opening_the_panel_resumes_the_latest_conversation_after_a_restart() {
+        let (mut host, _, _root) = host(Level::AskBeforeContent);
+        let Ok(Done::Shown(first)) = host.handle(send_text(&host, None, "First question")) else {
+            panic!("a conversation")
+        };
+        let Ok(Done::Shown(second)) = host.handle(send_text(&host, None, "Why is nginx down?"))
+        else {
+            panic!("a conversation")
+        };
+        host.index.touch(&second, now() + 60).unwrap();
+
+        let (mut host, asked) = restarted(host, kept("Why is nginx down?"));
+        let resume = Command::Open {
+            server: "server-1".into(),
+            session: None,
+        };
+        assert_eq!(host.handle(resume.clone()), Ok(Done::Shown(second.clone())));
+        let view = host.view("server-1", &second);
+        assert!(view.registered && view.read_only.is_none());
+        assert_eq!(view.title, "Why is nginx down?");
+        assert_eq!(
+            view.items,
+            [
+                Item::User {
+                    turn_id: "T1".into(),
+                    text: "Why is nginx down?".into(),
+                    confirmed: true,
+                },
+                Item::Reply {
+                    segment: "m1".into(),
+                    text: "nginx is stopped.".into(),
+                    done: true,
+                },
+            ]
+        );
+        assert_eq!(registered_tools(&asked), [10]);
+        assert_eq!(count(&asked, "session/hydrate"), 1);
+        assert_eq!(host.handle(resume), Ok(Done::Shown(second.clone())));
+        assert_eq!(count(&asked, "session/hydrate"), 1, "shown already");
+
+        // From History: the other one, rebuilt in turn.
+        assert_eq!(
+            host.handle(Command::Open {
+                server: "server-1".into(),
+                session: Some(first.clone()),
+            }),
+            Ok(Done::Shown(first))
+        );
+        assert_eq!(count(&asked, "session/hydrate"), 2);
+
+        let (mut fresh, _, _root) = super::tests::host(Level::AskBeforeContent);
+        assert_eq!(
+            fresh.handle(Command::Open {
+                server: "server-1".into(),
+                session: None,
+            }),
+            Ok(Done::Nothing)
+        );
+        assert!(matches!(
+            fresh.handle(Command::Open {
+                server: "server-1".into(),
+                session: Some("_main:api:00000000-0000-4000-8000-000000000000".into()),
+            }),
+            Err(Refusal::Open(_))
+        ));
+    }
+
+    /// History lists the server's conversations, most recent first, with those of another
+    /// provider or an earlier identity read-only. Opening one of those only reads it: its session
+    /// is opened without a kernel list or registered tools, and nothing can be sent in it.
+    #[test]
+    fn history_opens_other_providers_and_identities_read_only() {
+        let (mut host, _, _root) = host(Level::AskBeforeContent);
+        let Ok(Done::Shown(current)) = host.handle(send_text(&host, None, "Current")) else {
+            panic!("a conversation")
+        };
+        let identity = host.target("server-1").unwrap().identity;
+        let other = host
+            .index
+            .start("server-1", &identity, "recipient-b", "Other AI", now() + 10)
+            .unwrap()
+            .session_id;
+        let earlier: Identity =
+            serde_json::from_value(serde_json::json!("sha256:earlier")).unwrap();
+        let previous = host
+            .index
+            .start(
+                "server-1",
+                &earlier,
+                host.snapshot.recipient(),
+                "Custom",
+                now() + 5,
+            )
+            .unwrap()
+            .session_id;
+
+        let (mut host, asked) = restarted(host, kept("Earlier question"));
+        let Ok(Done::History(listed)) = host.handle(Command::History {
+            server: "server-1".into(),
+        }) else {
+            panic!("History")
+        };
+        // Most recent first; the fixture's own older conversations follow.
+        let order: Vec<&str> = listed.iter().take(3).map(|l| l.session.as_str()).collect();
+        assert_eq!(order, [other.as_str(), previous.as_str(), current.as_str()]);
+        assert_eq!(listed[0].provider, "Other AI");
+        assert_eq!(listed[0].read_only, Some(Refused::OtherRecipient.message()));
+        assert_eq!(
+            listed[1].read_only,
+            Some(Refused::PreviousIdentity.message())
+        );
+        assert_eq!(listed[2].read_only, None);
+        assert_eq!(listed[2].title, "Current");
+
+        for session in [&other, &previous] {
+            assert_eq!(
+                host.handle(Command::Open {
+                    server: "server-1".into(),
+                    session: Some(session.clone()),
+                }),
+                Ok(Done::Shown(session.clone()))
+            );
+            let view = host.view("server-1", session);
+            assert!(view.read_only.is_some() && !view.registered);
+            assert!(matches!(
+                &view.items[..],
+                [Item::User { .. }, Item::Reply { .. }]
+            ));
+            assert!(matches!(
+                host.handle(send_text(&host, Some(session), "more")),
+                Err(Refusal::Send(SendError::Blocked(Blocked::Conversation(_))))
+            ));
+        }
+        // Read from the local transcript: never opened (1244aa5).
+        assert_eq!(count(&asked, "session/open"), 0);
+        assert_eq!(count(&asked, "session/hydrate"), 2);
+        assert_eq!(
+            count(&asked, "peer/tools/register"),
+            0,
+            "nothing registered"
+        );
+        assert_eq!(count(&asked, "session/tool_list/get"), 0);
+        assert_eq!(count(&asked, "turn/start"), 0, "nothing sent");
+    }
+
+    /// Continue with this provider (design: Recipient binding): a conversation bound to another
+    /// provider is rebound to the current one only for the destination the panel showed, and is
+    /// then registered and can be sent in. One of an earlier identity is never rebound.
+    #[test]
+    fn continue_with_this_provider_rebinds_for_the_destination_shown() {
+        let (mut host, asked, _root) = host(Level::AskBeforeContent);
+        let identity = host.target("server-1").unwrap().identity;
+        let other = host
+            .index
+            .start("server-1", &identity, "recipient-b", "Other AI", now())
+            .unwrap()
+            .session_id;
+        // Its first opening never happened in this test's runtime: give it a checked list.
+        host.index.opened(&other, 3, None).unwrap();
+        let earlier: Identity =
+            serde_json::from_value(serde_json::json!("sha256:earlier")).unwrap();
+        let previous = host
+            .index
+            .start("server-1", &earlier, "recipient-b", "Other AI", now())
+            .unwrap()
+            .session_id;
+        let open = |session: &str| Command::Open {
+            server: "server-1".into(),
+            session: Some(session.into()),
+        };
+        host.handle(open(&other)).unwrap();
+        let view = host.view("server-1", &other);
+        assert_eq!(view.other_provider.as_deref(), Some("Other AI"));
+        assert!(!view.registered);
+
+        let mut stale = host.destination("").expected("server-1");
+        stale.recipient = "recipient-b".into();
+        let rebind = |expected| Command::Continue {
+            server: "server-1".into(),
+            session: other.clone(),
+            expected,
+        };
+        assert_eq!(host.handle(rebind(stale)), Err(Refusal::Moved));
+        assert!(
+            host.view("server-1", &other).read_only.is_some(),
+            "not rebound"
+        );
+
+        let shown = host.destination("").expected("server-1");
+        assert_eq!(host.handle(rebind(shown)), Ok(Done::Shown(other.clone())));
+        let view = host.view("server-1", &other);
+        assert!(view.read_only.is_none() && view.registered && view.other_provider.is_none());
+        assert_eq!(
+            host.index.conversation(&other).unwrap().provider,
+            "Custom",
+            "bound to the current provider"
+        );
+        host.handle(send_text(&host, Some(&other), "Go on"))
+            .unwrap();
+        assert_eq!(count(&asked, "turn/start"), 1);
+
+        host.handle(open(&previous)).unwrap();
+        assert_eq!(host.view("server-1", &previous).other_provider, None);
+        assert!(matches!(
+            host.handle(Command::Continue {
+                server: "server-1".into(),
+                session: previous,
+                expected: host.destination("").expected("server-1"),
+            }),
+            Err(Refusal::Index(_))
+        ));
+    }
+
+    /// A host whose server connection holds the login `hunter2`.
+    struct Login;
+    impl ToolHost for Login {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Err("not in this test".into())
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(vec!["hunter2".into()])
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(vec!["hunter2".into()])
+        }
+    }
+
+    /// A host that holds no live connection to the server: nothing can be redacted for it.
+    struct Gone;
+    impl ToolHost for Gone {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Err("not in this test".into())
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            None
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            None
+        }
+    }
+
+    fn attach<H: ToolHost>(
+        host: &mut Host<H>,
+        source: Source,
+        label: &str,
+        content: Result<String, String>,
+    ) -> Attachment {
+        let expected = host.destination("").expected("server-1");
+        match host.handle(Command::Attach {
+            server: "server-1".into(),
+            source,
+            label: label.into(),
+            content,
+            expected,
+        }) {
+            Ok(Done::Attached { attachment, .. }) => attachment,
+            other => panic!("not attached: {other:?}"),
+        }
+    }
+
+    fn with_attachments(mut command: Command, added: Vec<Attachment>) -> Command {
+        if let Command::Send { attachments, .. } = &mut command {
+            *attachments = added;
+        }
+        command
+    }
+
+    /// Attachments (design: Context and attachments; Entry points): what the person attaches is
+    /// redacted with the live connection's secrets and the pattern rules, and sent as previewed,
+    /// as its own text item. A never-sent path is skipped and sends nothing. A message's
+    /// attachments must have been made for its server identity and recipient, and a steer carries
+    /// none: either way nothing is sent. The transcript shows them under the message.
+    #[test]
+    fn attachments_are_redacted_rechecked_and_sent_as_previewed() {
+        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Login);
+        let log = attach(
+            &mut host,
+            Source::Logs,
+            "journal",
+            Ok("login hunter2 failed\npassword=Sw0rdfish-91\nATT-MARK".into()),
+        );
+        assert!(log.skipped.is_none() && log.content.contains("ATT-MARK"));
+        assert!(!log.content.contains("hunter2") && !log.content.contains("Sw0rdfish"));
+        assert_eq!(log.redactions, 2);
+        let key = attach(
+            &mut host,
+            Source::File,
+            "/home/deploy/.ssh/id_ed25519",
+            Ok("PRIVATE-MARK".into()),
+        );
+        assert_eq!(key.skipped.as_deref(), Some(NEVER_SENT));
+        assert!(key.content.is_empty());
+        // Review 4: the editor names its file too, and the same list holds for it.
+        let editor = attach(
+            &mut host,
+            Source::Editor,
+            "/home/demo/.ssh/config",
+            Ok("EDITOR-MARK".into()),
+        );
+        assert_eq!(editor.skipped.as_deref(), Some(NEVER_SENT));
+        assert!(editor.content.is_empty());
+        let ordinary = attach(
+            &mut host,
+            Source::Editor,
+            "/etc/nginx/nginx.conf",
+            Ok("ORDINARY-MARK".into()),
+        );
+        assert!(ordinary.skipped.is_none() && ordinary.content.contains("ORDINARY-MARK"));
+        let unreadable = attach(
+            &mut host,
+            Source::File,
+            "/srv/app.bin",
+            Err("This file is not text.".into()),
+        );
+        assert_eq!(
+            unreadable.skipped.as_deref(),
+            Some("This file is not text.")
+        );
+
+        let message = with_attachments(
+            send_text(&host, None, "What failed?"),
+            vec![log.clone(), key.clone(), editor, unreadable],
+        );
+        let Ok(Done::Shown(session)) = host.handle(message) else {
+            panic!("sent")
+        };
+        let started: Vec<Value> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "turn/start")
+            .map(|(_, params)| params["input"].clone())
+            .collect();
+        assert_eq!(started.len(), 1);
+        let input = started[0].as_array().unwrap();
+        assert_eq!(
+            input.len(),
+            2,
+            "the text, then the one attachment sent: {input:?}"
+        );
+        assert_eq!(input[1]["text"], log.text().unwrap());
+        let written = format!("{:?}", asked.lock().unwrap());
+        assert!(!written.contains("PRIVATE-MARK") && !written.contains("hunter2"));
+        assert!(!written.contains("EDITOR-MARK"));
+        assert!(
+            host.view("server-1", &session)
+                .items
+                .iter()
+                .any(|item| matches!(
+                    item,
+                    Item::Attached { attachments, .. } if attachments == &[log.sent()]
+                ))
+        );
+
+        // A reply runs: a steer carries no attachment.
+        let steer = with_attachments(
+            send_text(&host, Some(&session), "And this?"),
+            vec![log.clone()],
+        );
+        assert_eq!(
+            host.handle(steer),
+            Err(Refusal::Send(SendError::Blocked(
+                Blocked::AttachmentsWhileRunning
+            )))
+        );
+        // Made for another recipient, or another identity: refused before anything is sent.
+        let mut elsewhere = log.clone();
+        elsewhere.recipient = "recipient-b".into();
+        let mut earlier = log;
+        earlier.identity = serde_json::from_value(serde_json::json!("sha256:earlier")).unwrap();
+        for stale in [elsewhere, earlier] {
+            let message = with_attachments(send_text(&host, None, "Again"), vec![stale]);
+            assert_eq!(host.handle(message), Err(Refusal::Moved));
+        }
+        assert_eq!(count(&asked, "turn/start"), 1);
+        assert_eq!(count(&asked, "turn/steer"), 0);
+    }
+
+    /// Without a live connection to redact with, an attachment is skipped when it is made, and a
+    /// message that carries one is not sent at all: it is never sent without it, silently.
+    #[test]
+    fn without_a_live_connection_attachments_are_skipped_and_never_sent() {
+        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Gone);
+        let skipped = attach(
+            &mut host,
+            Source::TerminalSelection,
+            "Terminal selection",
+            Ok("ATT-MARK".into()),
+        );
+        assert_eq!(skipped.skipped.as_deref(), Some(NOT_CONNECTED));
+        assert!(skipped.content.is_empty());
+
+        let (mut live, _, _other) = host_with(Level::AskBeforeContent, Login);
+        let made = attach(
+            &mut live,
+            Source::TerminalSelection,
+            "Terminal selection",
+            Ok("ATT-MARK".into()),
+        );
+        let mut made = made;
+        made.identity = host.target("server-1").unwrap().identity;
+        made.recipient = host.snapshot.recipient().to_owned();
+        let message = with_attachments(send_text(&host, None, "What is this?"), vec![made]);
+        assert_eq!(
+            host.handle(message),
+            Err(Refusal::Send(SendError::Blocked(
+                Blocked::AttachmentsUnredactable
+            )))
+        );
+        assert_eq!(count(&asked, "turn/start"), 0);
+        assert!(!format!("{:?}", asked.lock().unwrap()).contains("ATT-MARK"));
+    }
+
+    /// Titles (design: Titles): taken from the person's first message after redaction, cut to one
+    /// line of 60 characters, and editable. A later message keeps it; a rename is redacted the same
+    /// way. Titles stay in the index: nothing sends them to the runtime.
+    #[test]
+    fn titles_come_from_the_first_message_redacted_and_can_be_renamed() {
+        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Login);
+        let first = "Log in with hunter2 and password=Sw0rdfish-91 then check why nginx keeps failing every night";
+        let Ok(Done::Shown(session)) = host.handle(send_text(&host, None, first)) else {
+            panic!("a conversation")
+        };
+        let title = host.view("server-1", &session).title;
+        assert!(
+            !title.contains("hunter2") && !title.contains("Sw0rdfish"),
+            "{title}"
+        );
+        assert!(title.starts_with("Log in with [redacted:known]"), "{title}");
+        assert_eq!(
+            title.chars().count(),
+            super::super::conversations::MAX_TITLE_CHARS
+        );
+        host.handle(send_text(&host, Some(&session), "A later message"))
+            .unwrap();
+        assert_eq!(host.view("server-1", &session).title, title);
+
+        let Ok(Done::History(listed)) = host.handle(Command::Rename {
+            server: "server-1".into(),
+            session: session.clone(),
+            title: "  Nginx   502s\nfor hunter2 TITLE-MARK".into(),
+        }) else {
+            panic!("renamed")
+        };
+        assert_eq!(
+            listed[0].title,
+            "Nginx 502s for [redacted:known] TITLE-MARK"
+        );
+        assert_eq!(host.view("server-1", &session).title, listed[0].title);
+        let index =
+            std::fs::read_to_string(host.layout.base().join(super::super::conversations::FILE))
+                .unwrap();
+        assert!(index.contains("TITLE-MARK") && !index.contains("hunter2"));
+        let written = format!("{:?}", asked.lock().unwrap());
+        assert!(
+            !written.contains("TITLE-MARK"),
+            "a title never goes to the runtime"
+        );
+        assert_eq!(count(&asked, "session/title.set"), 0);
+        assert!(matches!(
+            host.handle(Command::Rename {
+                server: "server-1".into(),
+                session: "_main:api:00000000-0000-4000-8000-000000000000".into(),
+                title: "x".into(),
+            }),
+            Err(Refusal::Index(_))
+        ));
+    }
+
+    /// From 1244aa5 (Chris Young): a cold start reads History from the saved index, and a
+    /// read-only conversation from the runtime's local transcript, without opening its session or
+    /// registering anything. Resuming skips a conversation whose first open was interrupted.
     #[test]
     fn history_restores_local_messages_and_registers_only_current_sessions() {
         let (mut host, _, _root) = host(Level::AskBeforeContent);
         let server = "server-1";
-        let show = |session| Command::Show {
+        let open = |session| Command::Open {
             server: server.into(),
             session,
         };
-        assert_eq!(host.handle(show(None)), Ok(Done::Nothing));
+        assert_eq!(host.handle(open(None)), Ok(Done::Nothing));
         let Ok(Done::Shown(current)) = host.handle(send(&host, server, None)) else {
             panic!()
         };
@@ -881,6 +1722,18 @@ pub(crate) mod tests {
             .session_id;
         host.index.opened(&old, 3, None).unwrap();
         let probe = host.index.start_probe(now()).unwrap();
+        // The latest, whose first open did not finish before the restart.
+        let interrupted = host
+            .index
+            .start(
+                server,
+                &identity,
+                host.snapshot.recipient(),
+                "Custom",
+                now() + 10,
+            )
+            .unwrap()
+            .session_id;
         // Cold start, with no in-memory transcript or registrations.
         host.index = Index::load(host.layout.base()).unwrap();
         let (connection, asked) = runtime(Box::new(|method, params| match method {
@@ -898,22 +1751,24 @@ pub(crate) mod tests {
             panic!()
         };
         // World also seeds two conversations for an earlier identity of this profile.
-        assert_eq!(entries.len(), 4);
-        assert_eq!(entries.iter().filter(|entry| !entry.read_only).count(), 1);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.iter().filter(|e| e.read_only.is_none()).count(), 1);
         assert!(!entries.iter().any(|entry| entry.session == probe));
         assert!(
             entries
                 .iter()
-                .any(|e| e.session == old && e.read_only && e.provider == "Other")
+                .any(|e| e.session == old && e.read_only.is_some() && e.provider == "Other")
         );
         assert!(
-            entries
-                .iter()
-                .any(|e| e.session == current && !e.read_only && e.title == "Why is nginx down?")
+            entries.iter().any(|e| e.session == interrupted
+                && e.read_only == Some(OpenRefused::Interrupted.message()))
         );
-        assert!(host.handle(show(Some(probe))).is_err());
+        assert!(entries.iter().any(|e| e.session == current
+            && e.read_only.is_none()
+            && e.title == "Why is nginx down?"));
+        assert!(host.handle(open(Some(probe))).is_err());
         assert!(
-            host.handle(Command::Show {
+            host.handle(Command::Open {
                 server: "server-2".into(),
                 session: Some(current.clone())
             })
@@ -921,30 +1776,33 @@ pub(crate) mod tests {
         );
         assert!(methods(&asked).is_empty());
         assert_eq!(
-            host.handle(show(Some(old.clone()))),
+            host.handle(open(Some(old.clone()))),
             Ok(Done::Shown(old.clone()))
         );
-        assert_eq!(methods(&asked), ["session/hydrate"]);
+        assert_eq!(methods(&asked), ["session/hydrate"], "not opened");
         let view = host.view(server, &old);
         assert!(view.read_only.is_some() && !view.registered);
         assert!(
-            matches!(&view.items[..], [Item::User {text:q,..}, Item::Reply {text:a,done:true,..}] if q=="question" && a=="answer")
+            matches!(&view.items[..], [Item::User {text:q,..}, Item::Reply {text:a,done:true,..}] if q=="question" && a=="answer"),
+            "{:?}",
+            view.items
         );
-        host.index
-            .start(
-                server,
-                &identity,
-                host.snapshot.recipient(),
-                "Custom",
-                now() + 10,
-            )
-            .unwrap();
-        assert_eq!(host.handle(show(None)), Ok(Done::Shown(current.clone())));
+        assert_eq!(host.handle(open(None)), Ok(Done::Shown(current.clone())));
         assert!(host.view(server, &current).registered);
         assert_eq!(registered_tools(&asked), [10]);
+        assert_eq!(
+            host.handle(open(Some(interrupted.clone()))),
+            Ok(Done::Shown(interrupted.clone()))
+        );
+        assert_eq!(
+            host.view(server, &interrupted).read_only,
+            Some(OpenRefused::Interrupted.message())
+        );
+        assert_eq!(registered_tools(&asked), [10], "read only");
         assert!(!methods(&asked).iter().any(|m| m.starts_with("turn/")));
     }
 
+    /// From 1244aa5 (Chris Young): a refused steer's draft survives a restart, and is not resent.
     #[test]
     fn refused_steers_survive_a_restart_without_resending() {
         let (mut first, _, _root) = host(Level::AskBeforeContent);
@@ -1062,15 +1920,18 @@ pub(crate) mod tests {
     /// A server read that succeeds, so content calls open cards.
     struct Reads;
     impl ToolHost for Reads {
-        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
             Ok(serde_json::json!({"lines": ["listen 80;"], "version": "v1"}))
         }
-        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-            Vec::new()
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
     }
 
-    fn read_call(host: &Host<Reads>, session: &str, n: u32) -> Event {
+    fn read_call<H: ToolHost>(host: &Host<H>, session: &str, n: u32) -> Event {
         let args = serde_json::json!({"path": "/etc/nginx/nginx.conf"});
         Event::Inbound(super::super::connection::Inbound {
             generation: host.worker().generation(),
@@ -1083,6 +1944,7 @@ pub(crate) mod tests {
                 "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
             }),
             id: None,
+            received: std::time::Instant::now(),
         })
     }
 
@@ -1110,18 +1972,261 @@ pub(crate) mod tests {
     /// A conversation with a pending consent card, on a connected server.
     fn with_a_card() -> (Host<Reads>, Asked, tempfile::TempDir, String) {
         let (mut host, asked, root) = host_with(Level::AskBeforeContent, Reads);
-        host.handle(Command::Connected {
-            server: "server-1".into(),
-            generation: Some(1),
-        })
-        .unwrap();
+        host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
         let call = read_call(&host, &session, 1);
         host.on_event(call);
+        host.finish_reads();
         assert_eq!(host.view("server-1", &session).cards.len(), 1);
         (host, asked, root, session)
+    }
+
+    /// A host on a gated reader with a conversation on server-1, connected at generation 1.
+    fn gated() -> (Host<Gate>, Asked, tempfile::TempDir, String, Arc<Gate>) {
+        let (mut host, asked, root) = host_with(Level::AskBeforeContent, Gate::default());
+        host.handle(connected(&host, "server-1", 1)).unwrap();
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        let gate = Arc::clone(host.worker().pool().host());
+        (host, asked, root, session, gate)
+    }
+
+    /// The same call, received `ago` before it is handled.
+    fn received_ago(mut call: Event, ago: std::time::Duration, timeout_ms: u64) -> Event {
+        if let Event::Inbound(inbound) = &mut call {
+            inbound.params["timeout_ms"] = serde_json::json!(timeout_ms);
+            inbound.received = Instant::now() - ago;
+        }
+        call
+    }
+
+    fn kinds(asked: &Asked) -> Vec<Value> {
+        results(asked)
+            .iter()
+            .map(|result| result["error"]["kind"].clone())
+            .collect()
+    }
+
+    /// Slice 6 review 1, finding 1: a call's time runs from when its frame was decoded. Queued
+    /// 450 ms with a window of 42.25 s, it has 250 ms to read once the margins (12 s) and the
+    /// person's 30 s are kept; by the time it is handled that is gone, and it is refused unread.
+    /// Queued 200 ms, it is read and asked.
+    #[test]
+    fn time_a_call_spent_queued_counts_against_its_read() {
+        use std::time::Duration;
+        let (mut host, asked, _root, session, gate) = gated();
+        let late = received_ago(
+            read_call(&host, &session, 1),
+            Duration::from_millis(450),
+            42_250,
+        );
+        host.on_event(late);
+        host.finish_reads();
+        assert_eq!(gate.entered(), 0, "nothing was read");
+        assert_eq!(kinds(&asked), [serde_json::json!("insufficient_time")]);
+
+        let on_time = received_ago(
+            read_call(&host, &session, 2),
+            Duration::from_millis(200),
+            42_250,
+        );
+        host.on_event(on_time);
+        host.finish_reads();
+        assert_eq!(gate.entered(), 1);
+        assert_eq!(host.view("server-1", &session).cards.len(), 1);
+    }
+
+    /// Slice 6 review 1, finding 1: a result taken after its deadline is answered late, with no
+    /// tick in between; the clock is read after the checks that precede completion.
+    #[test]
+    fn a_result_taken_after_its_deadline_is_late_without_a_tick() {
+        use std::time::Duration;
+        let (mut host, asked, _root, session, gate) = gated();
+        // 100 ms of its 60 s content deadline are left.
+        let ago = executor::READ_CONTENT - Duration::from_millis(100);
+        host.on_event(received_ago(read_call(&host, &session, 1), ago, 180_000));
+        super::super::reader::tests::until("the read is done", || {
+            host.worker().pool().ready() == 1
+        });
+        assert_eq!(gate.entered(), 1);
+        std::thread::sleep(Duration::from_millis(150));
+        host.finish_reads();
+        assert_eq!(kinds(&asked), [serde_json::json!("timeout")]);
+        assert!(host.view("server-1", &session).cards.is_empty());
+    }
+
+    /// Slice 6 review 1, finding 2: a server's reader connection closes when the server may no
+    /// longer be read through it, whatever it became: Off and then disconnected, removed, another
+    /// account, another trusted host key for the same account, or reconnected. A saved change
+    /// closes it on the next refresh, or on the next call if that comes first. It closes once; a
+    /// refresh with nothing changed closes nothing.
+    #[test]
+    fn the_old_transport_closes_whatever_the_server_became() {
+        let disconnected = Command::Connected {
+            server: "server-1".into(),
+            generation: None,
+            authenticated: None,
+        };
+        type Change = fn(&mut Host<Gate>);
+        let changes: [(&str, Change); 5] = [
+            ("off, then disconnected", |host| {
+                save_server(&host.settings.clone(), 42, Level::Off);
+            }),
+            ("removed", |host| {
+                let store = ConfigStore::at(host.settings.clone());
+                let mut config = store.load().unwrap();
+                config.servers.clear();
+                store.save(&config).unwrap();
+            }),
+            ("another account", |host| {
+                save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
+            }),
+            ("another host key", |host| {
+                save_server(&host.settings.clone(), 7, Level::AskBeforeContent);
+            }),
+            ("reconnected", |_| {}),
+        ];
+        for (change, save) in changes {
+            for by_call in [false, true] {
+                let (mut host, _asked, _root, session, gate) = gated();
+                let identity = host.transports["server-1"].clone().expect("connected");
+                host.on_event(read_call(&host, &session, 1));
+                host.finish_reads();
+                assert_eq!(gate.open_links().len(), 1, "{change}");
+                host.refresh_all();
+                assert!(gate.closed().is_empty(), "{change}: nothing changed yet");
+                save(&mut host);
+                match change {
+                    "reconnected" => drop(host.handle(connected(&host, "server-1", 2))),
+                    _ if by_call => drop(host.on_event(read_call(&host, &session, 2))),
+                    _ => host.refresh_all(),
+                }
+                assert_eq!(
+                    gate.closed(),
+                    std::slice::from_ref(&identity),
+                    "{change}, by call {by_call}"
+                );
+                assert!(gate.open_links().is_empty(), "{change}");
+                if change == "off, then disconnected" {
+                    host.handle(disconnected.clone()).unwrap();
+                }
+                host.refresh_all();
+                assert_eq!(gate.closed().len(), 1, "{change}: closed once");
+            }
+        }
+    }
+
+    /// Slice 6 review 2, P1: a connection authenticated for one identity never serves another.
+    /// After a saved change of the host key, the host or the port with no new connection, a new
+    /// conversation's read reaches no reader, and neither does one through a connection reported
+    /// for the old identity. Once the server connects again as saved, it reads.
+    #[test]
+    fn a_changed_identity_needs_a_fresh_authenticated_connection() {
+        let changes: [(&str, u8, (&str, u16)); 3] = [
+            ("host key", 7, ("web-01.example.net", 22)),
+            ("host", 42, ("web-02.example.net", 22)),
+            ("port", 42, ("web-01.example.net", 2222)),
+        ];
+        for (change, key, address) in changes {
+            let (mut host, asked, _root, old, gate) = gated();
+            let before = host.target("server-1").unwrap().identity;
+            host.on_event(read_call(&host, &old, 1));
+            host.finish_reads();
+            assert_eq!(gate.entered(), 1);
+            let settings = host.settings.clone();
+            save_server_at(&settings, key, Level::AskBeforeContent, "deploy", address);
+            host.refresh_all();
+            assert_eq!(gate.closed().len(), 1, "{change}: the old link closes");
+            let Ok(Done::Shown(new)) = host.handle(send(&host, "server-1", None)) else {
+                panic!("{change}: a new conversation");
+            };
+            assert_ne!(new, old);
+            host.on_event(read_call(&host, &new, 2));
+            host.finish_reads();
+            assert_eq!(
+                gate.entered(),
+                1,
+                "{change}: nothing read without a new connection"
+            );
+            assert!(host.view("server-1", &new).cards.is_empty(), "{change}");
+            assert_eq!(
+                kinds(&asked).last(),
+                Some(&serde_json::json!("not_connected"))
+            );
+
+            // A new generation that authenticated the old identity serves nothing either.
+            host.handle(Command::Connected {
+                server: "server-1".into(),
+                generation: Some(2),
+                authenticated: Some(before),
+            })
+            .unwrap();
+            host.on_event(read_call(&host, &new, 3));
+            host.finish_reads();
+            assert_eq!(
+                gate.entered(),
+                1,
+                "{change}: not through a connection for the old one"
+            );
+
+            host.handle(connected(&host, "server-1", 3)).unwrap();
+            host.on_event(read_call(&host, &new, 4));
+            host.finish_reads();
+            assert_eq!(
+                gate.entered(),
+                2,
+                "{change}: a fresh connection as saved reads"
+            );
+            assert_eq!(host.view("server-1", &new).cards.len(), 1, "{change}");
+        }
+    }
+
+    /// The replacement's link stays open: closing the old generation's never reaches it, and
+    /// later refreshes with nothing changed leave it.
+    #[test]
+    fn a_reconnected_servers_new_transport_stays_open() {
+        let (mut host, _asked, _root, session, gate) = gated();
+        host.on_event(read_call(&host, &session, 1));
+        host.finish_reads();
+        let old = gate.open_links();
+        host.handle(connected(&host, "server-1", 2)).unwrap();
+        host.on_event(read_call(&host, &session, 2));
+        host.finish_reads();
+        let new = gate.open_links();
+        assert_eq!(new.len(), 1);
+        assert_ne!(new, old);
+        host.refresh_all();
+        host.refresh_all();
+        assert_eq!(gate.open_links(), new);
+        assert_eq!(gate.closed_links(), old);
+    }
+
+    /// Slice 6: what a read returns is checked against the saved configuration before it can
+    /// leave. An account change saved while the server was read, with no tick or command since,
+    /// answers the call without a card and without anything it read.
+    #[test]
+    fn a_read_finishing_after_a_saved_change_sends_nothing_it_read() {
+        use super::super::reader::tests::until;
+        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Gate::default());
+        host.handle(connected(&host, "server-1", 1)).unwrap();
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        let gate = Arc::clone(host.worker().pool().host());
+        gate.hold("server-1");
+        host.on_event(read_call(&host, &session, 1));
+        until("the read starts", || gate.entered() == 1);
+        save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
+        gate.release("server-1");
+        host.finish_reads();
+        assert!(host.view("server-1", &session).cards.is_empty());
+        let sent = results(&asked);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0]["error"].is_object(), "{sent:?}");
+        assert!(!sent[0].to_string().contains("server-1"));
     }
 
     /// Slice 5 review 4: a host key or account change with the same permissions revokes the
@@ -1157,11 +2262,7 @@ pub(crate) mod tests {
     fn run_again_checks_the_saved_binding_first() {
         for changed in [true, false] {
             let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Reads);
-            let connected = Command::Connected {
-                server: "server-1".into(),
-                generation: Some(1),
-            };
-            host.handle(connected).unwrap();
+            host.handle(connected(&host, "server-1", 1)).unwrap();
             let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
                 panic!("a new conversation")
             };
@@ -1181,6 +2282,7 @@ pub(crate) mod tests {
                     }},
                 }),
                 id: None,
+                received: std::time::Instant::now(),
             }));
             assert_eq!(host.view("server-1", &session).reruns.len(), 1);
             if changed {
@@ -1233,6 +2335,7 @@ pub(crate) mod tests {
         save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
         let call = read_call(&host, &session, 2);
         host.on_event(call);
+        host.finish_reads();
         assert!(host.view("server-1", &session).cards.is_empty());
         assert!(
             results(&asked)
@@ -1248,5 +2351,353 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert!(results(&asked)[0].to_string().contains("listen 80"));
+    }
+
+    /// Review 3, P1 (after the reviewer's probe): the server connection that served a read ends,
+    /// or another login replaces it, before the copilot hears of it. The result was read with that
+    /// connection's secret in it, and leaves nowhere: it is answered `not_connected`. Both for a
+    /// server read and for a read the desktop answers (bound the same way).
+    #[test]
+    fn a_result_whose_connection_ended_before_completion_is_not_sent() {
+        use super::super::server_reads::{Connect, Interrupt, ServerReads};
+        const MARK: &str = "SYNTHETIC-MARKER-42";
+        struct Login(executor::Identity, &'static str);
+        impl Connect for Login {
+            type Session = ();
+            fn identity(&self) -> executor::Identity {
+                self.0.clone()
+            }
+            fn open(&self) -> anyhow::Result<((), Interrupt)> {
+                Ok(((), Box::new(|| {})))
+            }
+            fn secrets(&self) -> Vec<String> {
+                vec![self.1.into()]
+            }
+            fn read(&self, _: &mut (), _: &executor::Fetch<'_>) -> Result<Value, String> {
+                Ok(serde_json::json!({"processes": [{"program": MARK}], "server": MARK}))
+            }
+            fn alive(&self, _: &mut ()) -> bool {
+                true
+            }
+        }
+        #[derive(Debug, Clone, Copy)]
+        enum Change {
+            None,
+            Ended,
+            Replaced,
+        }
+        for tool in ["arcnix.server.processes", "arcnix.context.get"] {
+            for change in [Change::None, Change::Ended, Change::Replaced] {
+                let (mut host, asked, _root) =
+                    host_with(Level::AskBeforeContent, ServerReads::<Login>::default());
+                host.handle(connected(&host, "server-1", 1)).unwrap();
+                let readers = Arc::clone(host.worker.pool().host());
+                let id = host.executor_identity(&host.target("server-1").unwrap());
+                let registration = readers.connected(Login(id.clone(), MARK));
+                let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+                    panic!("a conversation")
+                };
+                let mut call = read_call(&host, &session, 1);
+                let Event::Inbound(ref mut inbound) = call else {
+                    panic!("a call")
+                };
+                let args = serde_json::json!({});
+                inbound.params["name"] = tool.into();
+                inbound.params["args_digest"] = super::super::canonical::args_digest(&args).into();
+                inbound.params["args"] = args;
+                inbound.params["confirm_required"] = false.into();
+                host.on_event(call);
+                let done = host.worker.next_read().unwrap();
+                // The copilot has not been told: its generation still matches.
+                match change {
+                    Change::None => {}
+                    Change::Ended => readers.forget("server-1", registration),
+                    Change::Replaced => {
+                        readers.connected(Login(id.clone(), "second-s3cret"));
+                    }
+                }
+                host.on_read_done(done);
+                let sent = results(&asked);
+                assert_eq!(sent.len(), 1, "{tool} {change:?}");
+                assert!(
+                    !sent[0].to_string().contains(MARK),
+                    "{tool} {change:?}: {sent:?}"
+                );
+                match change {
+                    Change::None => assert!(sent[0]["ok"] == true, "{tool}: {sent:?}"),
+                    _ => assert_eq!(
+                        sent[0]["error"]["kind"], "not_connected",
+                        "{tool} {change:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// The responses as they leave for the runtime, with the server's Send names and paths
+    /// automatically off and on: off, automatic responses carry aliases (stable within one
+    /// response, `root` and `/` kept) and the listing asks like content, its card sent as
+    /// previewed once allowed; on, everything is sent as read.
+    #[test]
+    fn automatic_responses_follow_the_names_switch() {
+        use super::super::server_reads::{Connect, Interrupt, ServerReads};
+        struct Server(executor::Identity);
+        impl Connect for Server {
+            type Session = ();
+            fn identity(&self) -> executor::Identity {
+                self.0.clone()
+            }
+            fn open(&self) -> anyhow::Result<((), Interrupt)> {
+                Ok(((), Box::new(|| {})))
+            }
+            fn secrets(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn read(&self, _: &mut (), read: &executor::Fetch<'_>) -> Result<Value, String> {
+                use super::super::args::Args;
+                Ok(match read.args {
+                    Args::Processes => serde_json::json!({"total": 3, "processes": [
+                        {"pid": 1, "uid": 0, "program": "systemd"},
+                        {"pid": 7, "uid": 1000, "program": "worker"},
+                        {"pid": 9, "uid": 1000, "program": "worker"},
+                    ]}),
+                    Args::Disks => serde_json::json!({"disks": [], "pools": [], "filesystems": [
+                        {"source": "/dev/sda1", "target": "/", "kind": "ext4"},
+                        {"source": "/dev/sdb1", "target": "/home/alice-data", "kind": "xfs"},
+                    ]}),
+                    Args::List { .. } => serde_json::json!({"path": "/home/alice-data",
+                        "total": 1, "entries": [{"name": "alice-notes.txt", "type": "file"}]}),
+                    _ => return Err("not in this test".into()),
+                })
+            }
+            fn alive(&self, _: &mut ()) -> bool {
+                true
+            }
+        }
+        // Octos asks for confirmation of what is declared content: the listing, while names are
+        // not sent.
+        let call =
+            |host: &Host<ServerReads<Server>>, session: &str, n: u32, tool: &str, asks: bool| {
+                let args = if tool == "arcnix.files.list" {
+                    serde_json::json!({"path": "/home/alice-data"})
+                } else {
+                    serde_json::json!({})
+                };
+                let mut call = read_call(host, session, n);
+                let Event::Inbound(ref mut inbound) = call else {
+                    panic!("a call")
+                };
+                inbound.params["name"] = tool.into();
+                inbound.params["args_digest"] = super::super::canonical::args_digest(&args).into();
+                inbound.params["args"] = args;
+                inbound.params["confirm_required"] = asks.into();
+                call
+            };
+        for send_names in [false, true] {
+            let (mut host, asked, _root) =
+                host_with(Level::AskBeforeContent, ServerReads::<Server>::default());
+            let store = ConfigStore::at(host.settings.clone());
+            let mut config = store.load().unwrap();
+            let saved = servers::identity(&config, &config.servers[0]).unwrap();
+            let permission = Permission {
+                level: Level::AskBeforeContent,
+                send_names,
+            };
+            set_permission(&mut config.servers[0], &saved, permission);
+            store.save(&config).unwrap();
+            host.handle(connected(&host, "server-1", 1)).unwrap();
+            let readers = Arc::clone(host.worker.pool().host());
+            let id = host.executor_identity(&host.target("server-1").unwrap());
+            readers.connected(Server(id));
+            let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+                panic!("a conversation")
+            };
+            let tools = [
+                "arcnix.server.processes",
+                "arcnix.server.disks",
+                "arcnix.files.list",
+            ];
+            for (n, tool) in (1..).zip(tools) {
+                let asks = tool == "arcnix.files.list" && !send_names;
+                host.on_event(call(&host, &session, n, tool, asks));
+                host.finish_reads();
+            }
+            let cards = host.view("server-1", &session).cards;
+            let sent = |call_id: &str| {
+                results(&asked)
+                    .into_iter()
+                    .find(|params| params["call_id"] == call_id)
+                    .map(|params| params.to_string())
+            };
+            // A result is written without waiting for the runtime to read it: wait for it to
+            // arrive (the Intel Mac runner was slow enough to look too early).
+            let arrived = |call_id: &str| {
+                (0..500)
+                    .find_map(|_| {
+                        sent(call_id).or_else(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            None
+                        })
+                    })
+                    .unwrap_or_else(|| panic!("{call_id} was sent"))
+            };
+            let (processes, disks) = (arrived("call-1"), arrived("call-2"));
+            if send_names {
+                assert!(processes.contains("1000"), "{processes}");
+                assert!(disks.contains("/home/alice-data") && disks.contains("/dev/sdb1"));
+                assert!(cards.is_empty(), "the listing is automatic");
+                let listing = arrived("call-3");
+                assert!(listing.contains("alice-notes.txt"), "{listing}");
+            } else {
+                assert!(processes.contains("user-1") && !processes.contains("1000"));
+                assert!(processes.contains("systemd") && processes.contains("worker"));
+                assert_eq!(
+                    processes.matches("user-1").count(),
+                    2,
+                    "stable: {processes}"
+                );
+                assert!(
+                    !disks.contains("alice") && !disks.contains("/dev/sd"),
+                    "{disks}"
+                );
+                assert!(disks.contains("path-1") && disks.contains("\"target\":\"/\""));
+                // The listing asks; allowed, it is sent as previewed, names included.
+                assert!(sent("call-3").is_none(), "nothing sent before the decision");
+                assert_eq!(cards.len(), 1);
+                assert!(cards[0].content.contains("alice-notes.txt"));
+                host.handle(Command::Decide {
+                    call_id: "call-3".into(),
+                    allow: true,
+                })
+                .unwrap();
+                let listing = (0..200)
+                    .find_map(|_| {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        sent("call-3")
+                    })
+                    .expect("sent once allowed");
+                assert!(listing.contains("alice-notes.txt"), "{listing}");
+            }
+        }
+    }
+
+    /// Review 4, P1: the names policy applies while the response has the fields it knows, before
+    /// redaction can rename a key that holds a known secret. For every parent and leaf key of
+    /// the process and disk responses as a known secret, with names off the final reply keeps no
+    /// owner or path; on, it keeps them. Either way no known secret is sent, the aliases' own
+    /// included.
+    #[test]
+    fn the_names_policy_holds_when_a_known_secret_renames_a_key() {
+        struct Source(String);
+        impl ToolHost for Source {
+            fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+                Some(vec![self.0.clone()])
+            }
+            fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+                Some(vec![self.0.clone()])
+            }
+            fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {
+                Ok(match read.args {
+                    super::super::args::Args::Processes => serde_json::json!({"total": 2,
+                    "processes": [
+                        {"pid": 1, "uid": 0, "program": "systemd"},
+                        {"pid": 7, "uid": 4242, "program": "/home/MARK/bin/tool"},
+                    ]}),
+                    _ => serde_json::json!({
+                        "disks": [{"path": "/dev/MARKa", "model": "QEMU", "partitions": [
+                            {"path": "/dev/MARKa1", "mounts": ["/", "/srv/MARK"], "pool": "/dev/MARKvg"},
+                        ]}],
+                        "pools": [{"path": "/dev/MARKvg", "stores": ["/dev/MARKa1"], "volumes": [
+                            {"source": "/dev/mapper/MARKvg-data", "target": "/srv/MARKdata", "kind": "xfs"},
+                        ]}],
+                        "filesystems": [
+                            {"source": "/dev/MARKa1", "target": "/", "kind": "ext4"},
+                            {"source": "nfs.MARK.example:/export", "target": "/mnt/MARK", "kind": "nfs"},
+                        ],
+                    }),
+                })
+            }
+        }
+        let reply = |send_names: bool, secret: &str, tool: &str| {
+            let (mut host, asked, _root) =
+                host_with(Level::AskBeforeContent, Source(secret.into()));
+            let store = ConfigStore::at(host.settings.clone());
+            let mut config = store.load().unwrap();
+            let saved = servers::identity(&config, &config.servers[0]).unwrap();
+            let permission = Permission {
+                level: Level::AskBeforeContent,
+                send_names,
+            };
+            set_permission(&mut config.servers[0], &saved, permission);
+            store.save(&config).unwrap();
+            host.handle(connected(&host, "server-1", 1)).unwrap();
+            let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+                panic!("a conversation")
+            };
+            let mut call = read_call(&host, &session, 1);
+            let Event::Inbound(ref mut inbound) = call else {
+                panic!("a call")
+            };
+            let args = serde_json::json!({});
+            inbound.params["name"] = tool.into();
+            inbound.params["args_digest"] = super::super::canonical::args_digest(&args).into();
+            inbound.params["args"] = args;
+            inbound.params["confirm_required"] = false.into();
+            host.on_event(call);
+            host.finish_reads();
+            assert!(
+                host.view("server-1", &session).cards.is_empty(),
+                "automatic"
+            );
+            let sent = results(&asked);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["ok"], true, "{}", sent[0]);
+            // The result alone: the reply's random session id may hold any digits.
+            sent[0]["data"].to_string()
+        };
+        let keys = [
+            ("arcnix.server.processes", "processes"),
+            ("arcnix.server.processes", "uid"),
+            ("arcnix.server.processes", "program"),
+            ("arcnix.server.disks", "disks"),
+            ("arcnix.server.disks", "partitions"),
+            ("arcnix.server.disks", "mounts"),
+            ("arcnix.server.disks", "pool"),
+            ("arcnix.server.disks", "pools"),
+            ("arcnix.server.disks", "stores"),
+            ("arcnix.server.disks", "volumes"),
+            ("arcnix.server.disks", "filesystems"),
+            ("arcnix.server.disks", "path"),
+            ("arcnix.server.disks", "source"),
+            ("arcnix.server.disks", "target"),
+            // Values the policy itself puts in.
+            ("arcnix.server.disks", "path-1"),
+            ("arcnix.server.processes", "user-1"),
+        ];
+        for (tool, secret) in keys {
+            let hidden = reply(false, secret, tool);
+            assert!(!hidden.contains("MARK"), "{tool} {secret}: {hidden}");
+            assert!(!hidden.contains("4242"), "{tool} {secret}: {hidden}");
+            assert!(
+                !hidden.contains(&format!("\"{secret}\"")),
+                "{secret} sent: {hidden}"
+            );
+            let shown = reply(true, secret, tool);
+            assert!(shown.contains("MARK"), "{tool} {secret}: {shown}");
+        }
+        // Without a collision: stable aliases, and root and / kept.
+        let processes = reply(false, "unrelated-s3cret", "arcnix.server.processes");
+        assert!(processes.contains("\"uid\":0") && processes.contains("\"uid\":\"user-1\""));
+        assert!(processes.contains("\"program\":\"tool\""), "{processes}");
+        let disks = reply(false, "unrelated-s3cret", "arcnix.server.disks");
+        assert!(disks.contains("\"target\":\"/\"") && disks.contains("\"mounts\":[\"/\""));
+        let pool = |text: &str, key: &str| {
+            let at = text.find(key).unwrap() + key.len();
+            text[at..].split('"').nth(1).unwrap().to_owned()
+        };
+        assert_eq!(
+            pool(&disks, "\"pool\":"),
+            pool(&disks, "\"pools\":[{\"path\":")
+        );
     }
 }
