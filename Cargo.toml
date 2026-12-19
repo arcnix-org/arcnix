@@ -3,7 +3,7 @@ members = ["crates/arcnix-core", "crates/arcnix"]
 resolver = "3"
 
 [workspace.package]
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.100"
@@ -12,7 +12,7 @@ homepage = "https://arcnix.org"
 
 [workspace.dependencies]
 anyhow = "1"
-arcnix-core = { version = "0.7.3", path = "crates/arcnix-core" }
+arcnix-core = { version = "0.7.4", path = "crates/arcnix-core" }
 async-channel = "2"
 base64 = "0.22"
 block2 = "0.6"
@@ -22,7 +22,7 @@ dunce = "1"
 flate2 = "1.1.11"
 getrandom = "0.3"
 gif = "0.14.2"
-glory = { version = "0.13.0", default-features = false }
+glory = { version = "0.13.1", default-features = false }
 gtk = "0.19"
 hayro = "0.9"
 image = { version = "0.25.10", default-features = false }
@@ -44,7 +44,7 @@ portable-pty = "0.9"
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 reqwest = { version = "0.12", default-features = false }
 rustix = "1"
-sapid = "0.13.0"
+sapid = "0.13.1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -69,9 +69,3 @@ winresource = { version = "0.1.31", default-features = false }
 wry = "=0.58.2"
 zeroize = "1.8"
 zip = { version = "4.6.1", default-features = false }
-
-[patch.crates-io]
-# Keep Kartis and Sapid on the same Glory types as the desktop shell.
-glory = { git = "https://github.com/glory-rs/glory.git", branch = "main" }
-glory-render = { git = "https://github.com/glory-rs/glory.git", branch = "main" }
-glory-style = { git = "https://github.com/glory-rs/glory.git", branch = "main" }

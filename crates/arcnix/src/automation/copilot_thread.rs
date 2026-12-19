@@ -31,7 +31,7 @@ const IDLE: Duration = Duration::from_millis(250);
 
 /// What the thread acts on, in order.
 pub(crate) enum Input {
-    Command(Command),
+    Command(Command, u64),
     Event(Event),
     /// Server reads finished: their results wait in the reader pool, bounded, until taken. One
     /// wakeup stands for however many wait.
@@ -57,14 +57,25 @@ enum Report {
     /// Where messages go now; `None` while no runtime runs.
     Destination(Option<Destination>),
     Views(HashMap<String, View>),
+    /// Each report a panel's command caused carries the panel's revision when it was sent: one
+    /// the person has moved on from since (New conversation, another conversation) is ignored
+    /// (from 1244aa5).
+    ///
     /// The conversation a server's panel should show.
     Shown {
+        revision: u64,
         server: String,
         session: String,
+    },
+    /// Opening a conversation showed none: nothing to resume, or it was refused quietly.
+    Empty {
+        server: String,
+        revision: u64,
     },
     /// A server's conversations, for its History list.
     History {
         server: String,
+        revision: u64,
         listed: Vec<Listed>,
     },
     /// An attachment for a server's composer, from Ask Copilot.
@@ -74,6 +85,7 @@ enum Report {
     },
     /// A command did nothing. A refused send's text and attachments go back to its panel.
     Refused {
+        revision: u64,
         server: String,
         session: Option<String>,
         text: Option<String>,
@@ -201,7 +213,8 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             ));
         }
         match inputs.recv_timeout(IDLE) {
-            Ok(Input::Command(command)) => {
+            Ok(Input::Command(command, revision)) => {
+                let opening = matches!(command, Command::Open { .. });
                 let server = server_of(&command).map(str::to_owned);
                 let sent = match &command {
                     Command::Send {
@@ -218,19 +231,36 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
                 match supervisor.handle(command) {
                     Ok(Done::Shown(session)) => {
                         if let Some(server) = server {
-                            report(Report::Shown { server, session });
+                            report(Report::Shown {
+                                server,
+                                session,
+                                revision,
+                            });
                         }
                     }
                     Ok(Done::History(listed)) => {
                         if let Some(server) = server {
-                            report(Report::History { server, listed });
+                            report(Report::History {
+                                server,
+                                revision,
+                                listed,
+                            });
                         }
                     }
                     Ok(Done::Attached { server, attachment }) => {
                         report(Report::Attached { server, attachment });
                     }
-                    Ok(Done::Nothing) => {}
-                    Err(_) if quiet => {}
+                    // Nothing to resume, or resuming was refused quietly: the selection ends.
+                    Ok(Done::Nothing) | Err(_) if quiet => {
+                        if let Some(server) = server {
+                            report(Report::Empty { server, revision });
+                        }
+                    }
+                    Ok(Done::Nothing) => {
+                        if opening && let Some(server) = server {
+                            report(Report::Empty { server, revision });
+                        }
+                    }
                     Err(refusal) => {
                         if let Some(server) = server {
                             let (session, text, attachments) = match sent {
@@ -240,6 +270,7 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
                                 None => (None, None, Vec::new()),
                             };
                             report(Report::Refused {
+                                revision,
                                 server,
                                 session,
                                 text,
@@ -281,6 +312,14 @@ pub(crate) fn put_back(composer: &mut String, text: &str) {
     }
 }
 
+/// A thread that ends drops the commands it had not handled: no selection waits on them.
+fn end_selections(s: &mut State) {
+    s.copilot_panel.selecting = false;
+    for session in s.parked.values_mut() {
+        session.copilot_panel.selecting = false;
+    }
+}
+
 fn apply(s: &mut State, report: Report) {
     match report {
         Report::Installed(installed) => {
@@ -294,8 +333,12 @@ fn apply(s: &mut State, report: Report) {
         Report::Ready(commands) => {
             s.copilot.commands = Some(commands);
             s.copilot.connections.clear();
+            end_selections(s);
         }
-        Report::Exited => s.copilot.commands = None,
+        Report::Exited => {
+            s.copilot.commands = None;
+            end_selections(s);
+        }
         Report::Phase(phase) => s.copilot.phase = phase,
         Report::Destination(destination) => {
             if let Some(destination) = &destination {
@@ -322,14 +365,34 @@ fn apply(s: &mut State, report: Report) {
             s.copilot.destination = destination;
         }
         Report::Views(views) => s.copilot.views = Arc::new(views),
-        Report::Shown { server, session } => {
-            if let Some(panel) = server_panel(s, &server) {
-                panel.conversation = Some(session);
+        Report::History {
+            server,
+            revision,
+            listed,
+        } => {
+            if let Some(panel) = server_panel(s, &server)
+                && panel.revision == revision
+            {
+                panel.history = Some(listed);
             }
         }
-        Report::History { server, listed } => {
-            if let Some(panel) = server_panel(s, &server) {
-                panel.history = Some(listed);
+        Report::Empty { server, revision } => {
+            if let Some(panel) = server_panel(s, &server)
+                && panel.revision == revision
+            {
+                panel.selecting = false;
+            }
+        }
+        Report::Shown {
+            server,
+            session,
+            revision,
+        } => {
+            if let Some(panel) = server_panel(s, &server)
+                && panel.revision == revision
+            {
+                panel.selecting = false;
+                panel.conversation = Some(session);
             }
         }
         Report::Attached { server, attachment } => {
@@ -341,6 +404,7 @@ fn apply(s: &mut State, report: Report) {
             }
         }
         Report::Refused {
+            revision,
             server,
             session,
             text,
@@ -349,7 +413,10 @@ fn apply(s: &mut State, report: Report) {
         } => {
             let recipient = s.copilot.recipient.clone();
             if let Some(panel) = server_panel(s, &server) {
-                panel.error = message;
+                if panel.revision == revision {
+                    panel.selecting = false;
+                    panel.error = message;
+                }
                 // Back on the composer, unless the recipient they were made for changed.
                 for attachment in attachments {
                     if attachment.recipient == recipient {
@@ -358,7 +425,10 @@ fn apply(s: &mut State, report: Report) {
                 }
                 if let Some(text) = text {
                     // Back where it was written, unless the person has written something since.
-                    if panel.composer.trim().is_empty() && panel.conversation == session {
+                    if panel.revision == revision
+                        && panel.composer.trim().is_empty()
+                        && panel.conversation == session
+                    {
                         panel.composer = text;
                     } else {
                         panel.returned.push(text);
@@ -447,7 +517,7 @@ impl Ui {
             .revise(|s| (s.copilot.commands.clone(), connection_changes(s)));
         if let Some(commands) = commands {
             for change in changes {
-                let _ = commands.send(Input::Command(change));
+                let _ = commands.send(Input::Command(change, 0));
             }
             self.sync_copilot_tabs();
         }
@@ -1061,6 +1131,7 @@ mod tests {
         apply(
             &mut state,
             Report::Refused {
+                revision: 0,
                 server: "A".into(),
                 session: None,
                 text: Some("Why?".into()),
@@ -1077,6 +1148,7 @@ mod tests {
         apply(
             &mut state,
             Report::Shown {
+                revision: 0,
                 server: "B".into(),
                 session: "S-B".into(),
             },
@@ -1084,6 +1156,7 @@ mod tests {
         apply(
             &mut state,
             Report::Shown {
+                revision: 0,
                 server: "C".into(),
                 session: "S-C".into(),
             },
@@ -1112,8 +1185,87 @@ mod tests {
         assert!(state.copilot.commands.is_none());
     }
 
+    #[test]
+    fn new_conversation_ignores_late_selection_and_preserves_refused_text() {
+        let mut state = state_with_b_parked();
+        state.copilot_panel.new_conversation();
+        apply(
+            &mut state,
+            Report::Shown {
+                server: "A".into(),
+                session: "old".into(),
+                revision: 0,
+            },
+        );
+        apply(&mut state, refused("A", None));
+        assert_eq!(state.copilot_panel.conversation, None);
+        assert!(state.copilot_panel.composer.is_empty());
+        assert_eq!(state.copilot_panel.returned, ["Why is nginx down?"]);
+    }
+
+    /// Selection tracking (from 1244aa5) in #257's paths: a resume that shows nothing ends the
+    /// selection, so sending is not held; a late resume does not replace the conversation chosen
+    /// from History since; History lists only for the revision that asked.
+    #[test]
+    fn a_late_resume_never_replaces_a_conversation_chosen_since() {
+        let mut state = state_with_b_parked();
+        state.copilot_panel.select();
+        let resume = state.copilot_panel.revision;
+        assert!(state.copilot_panel.selecting);
+        apply(
+            &mut state,
+            Report::Empty {
+                server: "A".into(),
+                revision: resume,
+            },
+        );
+        assert!(!state.copilot_panel.selecting, "nothing to resume");
+        state.copilot_panel.select();
+        apply(&mut state, Report::Exited);
+        assert!(!state.copilot_panel.selecting, "the thread ended");
+
+        state.copilot_panel.select();
+        let resume = state.copilot_panel.revision;
+        state.copilot_panel.select();
+        let chosen = state.copilot_panel.revision;
+        for (revision, session) in [(resume, "latest"), (chosen, "chosen"), (resume, "late")] {
+            apply(
+                &mut state,
+                Report::Shown {
+                    revision,
+                    server: "A".into(),
+                    session: session.into(),
+                },
+            );
+        }
+        assert_eq!(state.copilot_panel.conversation.as_deref(), Some("chosen"));
+        assert!(!state.copilot_panel.selecting);
+        apply(
+            &mut state,
+            Report::History {
+                server: "A".into(),
+                revision: resume,
+                listed: Vec::new(),
+            },
+        );
+        assert!(
+            state.copilot_panel.history.is_none(),
+            "asked before the choice"
+        );
+        apply(
+            &mut state,
+            Report::History {
+                server: "A".into(),
+                revision: chosen,
+                listed: Vec::new(),
+            },
+        );
+        assert!(state.copilot_panel.history.is_some());
+    }
+
     fn refused(server: &str, session: Option<&str>) -> Report {
         Report::Refused {
+            revision: 0,
             server: server.into(),
             session: session.map(str::to_owned),
             text: Some("Why is nginx down?".into()),
@@ -1349,16 +1501,19 @@ mod tests {
             generation: Some(1),
             authenticated: Some(saved_identity(&path)),
         };
-        sender.send(Input::Command(connected)).unwrap();
+        sender.send(Input::Command(connected, 0)).unwrap();
         sender
-            .send(Input::Command(Command::Send {
-                server: "server-1".into(),
-                session: None,
-                text: "Why is nginx down?".into(),
-                expected: shown.expected("server-1"),
-                context: None,
-                attachments: Vec::new(),
-            }))
+            .send(Input::Command(
+                Command::Send {
+                    server: "server-1".into(),
+                    session: None,
+                    text: "Why is nginx down?".into(),
+                    expected: shown.expected("server-1"),
+                    context: None,
+                    attachments: Vec::new(),
+                },
+                0,
+            ))
             .unwrap();
         let Some(Report::Shown { session, .. }) = next(&|r| matches!(r, Report::Shown { .. }))
         else {
@@ -1542,23 +1697,29 @@ mod tests {
             panic!("the scripted runtime started")
         };
         sender
-            .send(Input::Command(Command::Connected {
-                server: "server-1".into(),
-                generation: Some(1),
-                authenticated: Some(saved_identity(&path)),
-            }))
+            .send(Input::Command(
+                Command::Connected {
+                    server: "server-1".into(),
+                    generation: Some(1),
+                    authenticated: Some(saved_identity(&path)),
+                },
+                0,
+            ))
             .unwrap();
         let mut sessions = Vec::new();
         for text in ["Why is nginx down?", "And the disks?"] {
             sender
-                .send(Input::Command(Command::Send {
-                    server: "server-1".into(),
-                    session: None,
-                    text: text.into(),
-                    expected: shown.expected("server-1"),
-                    context: None,
-                    attachments: Vec::new(),
-                }))
+                .send(Input::Command(
+                    Command::Send {
+                        server: "server-1".into(),
+                        session: None,
+                        text: text.into(),
+                        expected: shown.expected("server-1"),
+                        context: None,
+                        attachments: Vec::new(),
+                    },
+                    0,
+                ))
                 .unwrap();
             let Some(Report::Shown { session, .. }) = next(&|r| matches!(r, Report::Shown { .. }))
             else {
@@ -1656,10 +1817,13 @@ mod tests {
 
         // 1. B's card is allowed and its result sent.
         sender
-            .send(Input::Command(Command::Decide {
-                call_id: "b-0".into(),
-                allow: true,
-            }))
+            .send(Input::Command(
+                Command::Decide {
+                    call_id: "b-0".into(),
+                    allow: true,
+                },
+                0,
+            ))
             .unwrap();
         until("B's result is sent", || result("b-0").is_some());
         assert!(
@@ -1670,7 +1834,7 @@ mod tests {
 
         // 2. Stop B while A's read holds; from here on that read ignores its stop.
         sender
-            .send(Input::Command(Command::Stop { session: b.clone() }))
+            .send(Input::Command(Command::Stop { session: b.clone() }, 0))
             .unwrap();
         until("B's turn is interrupted", || interrupted(&turn_b));
         assert!(!interrupted(&turn_a), "only B's");
@@ -1772,14 +1936,17 @@ mod tests {
         // Held: queue a first message, then save B.
         let marker = format!("queued-{}", std::process::id());
         let send = |expected| {
-            Input::Command(Command::Send {
-                server: "server-1".into(),
-                session: None,
-                text: format!("Is {marker} up?"),
-                expected,
-                context: None,
-                attachments: Vec::new(),
-            })
+            Input::Command(
+                Command::Send {
+                    server: "server-1".into(),
+                    session: None,
+                    text: format!("Is {marker} up?"),
+                    expected,
+                    context: None,
+                    attachments: Vec::new(),
+                },
+                0,
+            )
         };
         sender.send(send(shown.expected("server-1"))).unwrap();
         save_settings(&path, &Expected::of(&current(&path).unwrap()), |ai| {

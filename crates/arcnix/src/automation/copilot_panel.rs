@@ -51,6 +51,12 @@ pub(crate) struct Panel {
     /// Whether opening the panel already resumed a conversation, or the person chose one: it
     /// resumes once.
     pub(crate) resumed: bool,
+    /// Bumped when the person moves to another conversation or a new one: what an earlier command
+    /// shows or returns is then ignored (from 1244aa5).
+    pub(crate) revision: u64,
+    /// A conversation is being chosen (resumed, opened from History, or a first message is on its
+    /// way): nothing is sent meanwhile.
+    pub(crate) selecting: bool,
     /// The attachments the next message carries, redacted, as their chips preview them.
     pub(crate) attachments: Vec<Attachment>,
     /// The attachment chip whose content is shown, by its position.
@@ -179,6 +185,30 @@ impl Panel {
             return;
         }
         self.attachments.push(attachment);
+    }
+}
+
+impl Panel {
+    /// New conversation: the next message starts one, and nothing resumes or shows another until
+    /// the person chooses it.
+    pub(crate) fn new_conversation(&mut self) {
+        self.revision += 1;
+        self.selecting = false;
+        self.conversation = None;
+        self.history = None;
+        self.renaming = None;
+        self.resumed = true;
+        self.error.clear();
+    }
+
+    /// The person, or opening the panel, chose to show another conversation.
+    pub(crate) fn select(&mut self) {
+        self.revision += 1;
+        self.selecting = true;
+        self.history = None;
+        self.renaming = None;
+        self.resumed = true;
+        self.error.clear();
     }
 }
 
@@ -523,6 +553,11 @@ fn provider_check(ai: &arcnix_core::automation::ai::AiSettings) -> Option<Result
 }
 
 pub(crate) fn current_status(s: &State) -> Status {
+    if (panel(s).selecting || (panel(s).conversation.is_some() && view(s).is_none()))
+        && matches!(s.copilot.phase, Phase::Running)
+    {
+        return Status::Reconnecting;
+    }
     let ai = &s.config.settings.ai;
     let (trusted, level) = match server(s) {
         Some((_, Some(level))) => (true, level),
@@ -706,7 +741,7 @@ pub(crate) fn resume_command(s: &mut State) -> Option<Command> {
     if !panel.open || panel.conversation.is_some() || panel.resumed {
         return None;
     }
-    panel.resumed = true;
+    panel.select();
     Some(Command::Open {
         server,
         session: None,
@@ -1461,12 +1496,9 @@ impl Ui {
     /// Shows a conversation chosen in History.
     fn copilot_open(&self, session: String) {
         let Some(server) = self.state.revise(|s| {
-            let panel = panel_mut(s);
-            panel.history = None;
-            panel.renaming = None;
-            panel.resumed = true;
-            panel.error.clear();
-            s.selected.clone()
+            let server = s.selected.clone()?;
+            panel_mut(s).select();
+            Some(server)
         }) else {
             return;
         };
@@ -1526,11 +1558,17 @@ impl Ui {
     }
 
     fn copilot_command(&self, command: Command) -> bool {
-        let sender = self.state.with(|s| s.copilot.commands.clone());
-        let sent = sender
-            .is_some_and(|sender| sender.send(copilot_thread::Input::Command(command)).is_ok());
+        let (sender, revision) = self
+            .state
+            .with(|s| (s.copilot.commands.clone(), panel(s).revision));
+        let sent = sender.is_some_and(|sender| {
+            sender
+                .send(copilot_thread::Input::Command(command, revision))
+                .is_ok()
+        });
         if !sent {
             self.state.revise(|s| {
+                panel_mut(s).selecting = false;
                 panel_mut(s).error = "The copilot is not running.".into();
             });
         }
@@ -1551,6 +1589,7 @@ impl Ui {
         {
             self.state.revise(|s| {
                 let panel = panel_mut(s);
+                panel.selecting = panel.conversation.is_none();
                 panel.composer.clear();
                 panel.error.clear();
                 panel.attachments.clear();
@@ -1607,12 +1646,7 @@ impl Ui {
     }
 
     fn copilot_new_conversation_in(s: &mut State) {
-        let panel = panel_mut(s);
-        panel.conversation = None;
-        panel.history = None;
-        panel.renaming = None;
-        panel.resumed = true;
-        panel.error.clear();
+        panel_mut(s).new_conversation();
     }
 }
 
@@ -1620,21 +1654,24 @@ fn text_widget(content: String) -> impl Widget {
     text().class("subtle").content(content)
 }
 
+fn part_content(part: Cage<(usize, Part)>) -> Bond<String> {
+    part.map(|(_, p)| match p {
+        Part::Code(s) | Part::Prose(s) => s.clone(),
+    })
+}
+
 /// Prose is injected by `copilot-panel.js` from its hidden source; a code block is text with
 /// Copy, which the script also handles.
 fn part_widget(part: Cage<(usize, Part)>) -> impl Widget {
-    // The row key includes the kind. Its text keeps changing while the row stays mounted.
-    let value = part.map(|(_, part)| match part {
-        Part::Prose(html) => html.clone(),
-        Part::Code(code) => code.clone(),
-    });
-    let is_code = matches!(part.get().1, Part::Code(_));
+    // The key fixes the kind. The value keeps changing as the reply streams.
+    let is_code = part.with(|(_, p)| matches!(p, Part::Code(_)));
+    let content = part_content(part);
     col().fill((
         (!is_code).then(|| {
             col().class("copilot-markdown-host").fill((
                 text()
                     .class("copilot-markdown-source hidden")
-                    .content(value),
+                    .content(content),
                 col().class("markdown-preview copilot-markdown"),
             ))
         }),
@@ -1644,17 +1681,13 @@ fn part_widget(part: Cage<(usize, Part)>) -> impl Widget {
                     .class("button copilot-copy")
                     .label(i18n::bind("Copy"))
                     .on_press(|| {}),
-                text_code(value),
+                text()
+                    .class("copilot-code-text")
+                    .selectable(true)
+                    .content(content),
             ))
         }),
     ))
-}
-
-fn text_code(code: Bond<String>) -> impl Widget {
-    text()
-        .class("copilot-code-text")
-        .selectable(true)
-        .content(code)
 }
 
 /// The panel's width in pixels: the default, and the bounds of its splitter.
@@ -2414,23 +2447,27 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 each(state.map(|s| view(s).map(|v| v.questions.clone()).unwrap_or_default()))
                     .key(|question| question.question_id.clone())
                     .children(move |item| question_widget(questions.clone(), item.value.get())),
-                each(state.map(|s| view(s).map(|v| v.drafts.clone()).unwrap_or_default()))
-                    .key(|draft| draft.clone())
-                    .children(move |item| {
-                        let draft = item.value.get();
-                        let ui = drafts.clone();
-                        row().class("copilot-draft").fill((
-                            text().class("subtle").content(draft.clone()),
-                            sapid::button()
-                                .class("button")
-                                .label(i18n::bind("Edit in composer"))
-                                .on_press(move || {
-                                    ui.state.revise(|s| {
-                                        copilot_thread::put_back(&mut panel_mut(s).composer, &draft)
-                                    });
-                                }),
-                        ))
-                    }),
+                each(state.map(|s| {
+                    view(s)
+                        .map(|v| v.drafts.iter().cloned().enumerate().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                }))
+                .key(|draft| draft.clone())
+                .children(move |item| {
+                    let (_, draft) = item.value.get();
+                    let ui = drafts.clone();
+                    row().class("copilot-draft").fill((
+                        text().class("subtle").content(draft.clone()),
+                        sapid::button()
+                            .class("button")
+                            .label(i18n::bind("Edit in composer"))
+                            .on_press(move || {
+                                ui.state.revise(|s| {
+                                    copilot_thread::put_back(&mut panel_mut(s).composer, &draft)
+                                });
+                            }),
+                    ))
+                }),
                 each(state.map(|s| {
                     panel(s)
                         .returned
@@ -2783,6 +2820,24 @@ mod tests {
         match part {
             Part::Prose(html) => html,
             Part::Code(_) => panic!("prose expected"),
+        }
+    }
+
+    /// From 1244aa5: a reply part's text stays bound to its row while it streams and when the
+    /// final reply replaces it, so the rendered reply and Copy follow the live value.
+    #[test]
+    fn streamed_parts_keep_the_same_binding_through_the_final_reply() {
+        let runtime = glory::Runtime::new();
+        let scope = runtime.scope();
+        for kind in [Part::Prose as fn(String) -> Part, Part::Code] {
+            let row = scope.cage((0, kind("first".into())));
+            let content = part_content(row);
+            assert_eq!(content.get(), "first");
+            for value in ["first delta", "persisted replacement"] {
+                row.revise(|row| row.1 = kind(value.into()));
+                runtime.flush().unwrap();
+                assert_eq!(content.get(), value);
+            }
         }
     }
 

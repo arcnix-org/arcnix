@@ -700,7 +700,7 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
     let path = root.path().join("settings").join("config.json");
     save_server(&path)?;
     let package = Package {
-        executable,
+        executable: executable.clone(),
         version: "contract".into(),
     };
     let mut supervisor = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads))
@@ -772,5 +772,57 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
         .count();
     assert_eq!(carrying, 1, "B: {:?}", targets(&after_b));
     drop(supervisor);
+
+    // A cold start has only the saved index and the runtime's local transcript.
+    let owner = Owner::acquire(&layout)?.context("the copilot is free again")?;
+    let package = Package {
+        executable: executable.clone(),
+        version: "contract".into(),
+    };
+    let mut cold = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads))
+        .with_any_provider();
+    cold.start().map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        cold.handle(Command::Open {
+            server: "server-1".into(),
+            session: None
+        }),
+        Ok(Done::Shown(session.clone()))
+    );
+    assert!(replied(&cold), "restored transcript: {:?}", cold.views());
+    assert_eq!(b.completions().len(), 1, "resuming must not resend");
+    drop(cold);
+
+    // Bound to B, it is read-only with A: a fresh runtime rebuilds it from its local transcript
+    // without opening the session.
+    let current = settings::current(&path)?;
+    save_settings(&path, &Expected::of(&current), |ai| {
+        ai.endpoint = a.base_url.clone();
+    })?;
+    let owner = Owner::acquire(&layout)?.context("the copilot is free a third time")?;
+    let package = Package {
+        executable,
+        version: "contract".into(),
+    };
+    let mut other =
+        Supervisor::new(owner, path, FakeKey, package, Arc::new(NoReads)).with_any_provider();
+    other.start().map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        other.handle(Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone())
+        }),
+        Ok(Done::Shown(session.clone()))
+    );
+    let view = other
+        .views()
+        .into_iter()
+        .find(|(id, _)| *id == session)
+        .context("shown")?
+        .1;
+    assert!(view.read_only.is_some() && !view.registered, "{view:?}");
+    assert!(replied(&other), "read-only transcript: {:?}", other.views());
+    assert_eq!(a.completions(), [], "nothing sent to A");
+    assert_eq!(b.completions().len(), 1, "nothing resent to B");
     Ok(())
 }

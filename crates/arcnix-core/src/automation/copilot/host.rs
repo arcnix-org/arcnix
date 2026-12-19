@@ -283,6 +283,7 @@ struct Binding {
 
 /// What a restart hands to the next host.
 pub struct Handover {
+    ledger: super::drafts::Ledger,
     carried: Vec<Carried>,
     returned: HashMap<String, Vec<String>>,
 }
@@ -298,6 +299,11 @@ impl Handover {
                     .get(&carried.session)
                     .into_iter()
                     .flatten()
+                    .chain(
+                        self.ledger
+                            .offered(&carried.session)
+                            .map(|draft| &draft.text),
+                    )
                     .chain(&carried.interrupted)
                     .cloned()
                     .collect();
@@ -347,6 +353,7 @@ impl<H: ToolHost> Host<H> {
         let carried = self.worker.carry();
         self.worker.retire();
         Handover {
+            ledger: self.worker.ledger,
             carried,
             returned: self.returned,
         }
@@ -355,6 +362,7 @@ impl<H: ToolHost> Host<H> {
     /// Shows the conversations of the host before a restart, and opens again those that may
     /// continue: the server's identity and the recipient are still theirs.
     pub fn adopt(&mut self, handover: Handover) {
+        self.worker.ledger = handover.ledger;
         self.returned = handover.returned;
         let sessions: Vec<String> = handover
             .carried
@@ -487,7 +495,12 @@ impl<H: ToolHost> Host<H> {
             .into_iter()
             .map(|(conversation, standing)| Listed {
                 read_only: match standing {
-                    Standing::Current => None,
+                    // An interrupted first open cannot be resumed; it can still be read.
+                    Standing::Current => self
+                        .index
+                        .opening(&conversation.session_id)
+                        .err()
+                        .map(|refused| refused.message()),
                     Standing::PreviousIdentity => Some(Refused::PreviousIdentity.message()),
                     Standing::OtherRecipient => Some(Refused::OtherRecipient.message()),
                 },
@@ -504,11 +517,14 @@ impl<H: ToolHost> Host<H> {
         let target = self.target(server)?;
         let session = match session {
             Some(session) => session,
+            // The most recent one that can continue: an interrupted first open must not hide the
+            // previous usable conversation.
             None => match self
-                .index
-                .resume(&target.identity, self.snapshot.recipient())
+                .listed(server)
+                .into_iter()
+                .find(|listed| listed.read_only.is_none())
             {
-                Some(conversation) => conversation.session_id.clone(),
+                Some(listed) => listed.session,
                 None => return Ok(Done::Nothing),
             },
         };
@@ -521,13 +537,15 @@ impl<H: ToolHost> Host<H> {
             if listed.read_only.is_none() {
                 self.ensure_open(&session, &target)?;
             } else if self.worker.server_of(&session).is_none() {
+                // Read from the runtime's local transcript: the session is not opened, and no
+                // tool is registered for it.
                 let bound = Bound {
                     conversation: session.clone(),
                     server: server.to_owned(),
                     account: target.profile.username.clone(),
                 };
                 self.worker
-                    .open_to_read(&session, bound)
+                    .show_to_read(&session, bound)
                     .map_err(|error| Refusal::Open(format!("{error:?}")))?;
             }
             self.worker.restore(&session);
@@ -954,8 +972,9 @@ impl<H: ToolHost> Host<H> {
                 .index
                 .check(session, &target.identity, self.snapshot.recipient())
                 .err()
-                .map(|refused| refused.message()),
-            Err(_) => None,
+                .map(|refused| refused.message())
+                .or_else(|| self.index.opening(session).err().map(|e| e.message())),
+            Err(_) => Some("Read-only"),
         };
         ConversationView {
             items: self
@@ -1009,6 +1028,7 @@ impl<H: ToolHost> Host<H> {
 pub(crate) mod tests {
     use std::sync::Arc;
 
+    use super::super::conversations::OpenRefused;
     use super::super::servers::{Permission, set_permission};
     use super::super::session::tests::{World, faithful, methods, runtime};
     use super::super::testing::Gate;
@@ -1343,7 +1363,8 @@ pub(crate) mod tests {
                 Err(Refusal::Send(SendError::Blocked(Blocked::Conversation(_))))
             ));
         }
-        assert_eq!(count(&asked, "session/open"), 2);
+        // Read from the local transcript: never opened (1244aa5).
+        assert_eq!(count(&asked, "session/open"), 0);
         assert_eq!(count(&asked, "session/hydrate"), 2);
         assert_eq!(
             count(&asked, "peer/tools/register"),
@@ -1676,6 +1697,137 @@ pub(crate) mod tests {
             }),
             Err(Refusal::Index(_))
         ));
+    }
+
+    /// From 1244aa5 (Chris Young): a cold start reads History from the saved index, and a
+    /// read-only conversation from the runtime's local transcript, without opening its session or
+    /// registering anything. Resuming skips a conversation whose first open was interrupted.
+    #[test]
+    fn history_restores_local_messages_and_registers_only_current_sessions() {
+        let (mut host, _, _root) = host(Level::AskBeforeContent);
+        let server = "server-1";
+        let open = |session| Command::Open {
+            server: server.into(),
+            session,
+        };
+        assert_eq!(host.handle(open(None)), Ok(Done::Nothing));
+        let Ok(Done::Shown(current)) = host.handle(send(&host, server, None)) else {
+            panic!()
+        };
+        let identity = host.target(server).unwrap().identity;
+        let old = host
+            .index
+            .start(server, &identity, "old-recipient", "Other", now())
+            .unwrap()
+            .session_id;
+        host.index.opened(&old, 3, None).unwrap();
+        let probe = host.index.start_probe(now()).unwrap();
+        // The latest, whose first open did not finish before the restart.
+        let interrupted = host
+            .index
+            .start(
+                server,
+                &identity,
+                host.snapshot.recipient(),
+                "Custom",
+                now() + 10,
+            )
+            .unwrap()
+            .session_id;
+        // Cold start, with no in-memory transcript or registrations.
+        host.index = Index::load(host.layout.base()).unwrap();
+        let (connection, asked) = runtime(Box::new(|method, params| match method {
+            "session/hydrate" => serde_json::json!({"messages":[
+                {"role":"user","content":"question","thread_id":"first"},
+                {"role":"assistant","content":"answer"}
+            ]}),
+            _ => faithful(method, params),
+        }));
+        host.worker = Worker::new(Arc::new(connection), &host.snapshot, Arc::new(NoTools));
+        host.bindings.clear();
+        let Ok(Done::History(entries)) = host.handle(Command::History {
+            server: server.into(),
+        }) else {
+            panic!()
+        };
+        // World also seeds two conversations for an earlier identity of this profile.
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.iter().filter(|e| e.read_only.is_none()).count(), 1);
+        assert!(!entries.iter().any(|entry| entry.session == probe));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.session == old && e.read_only.is_some() && e.provider == "Other")
+        );
+        assert!(
+            entries.iter().any(|e| e.session == interrupted
+                && e.read_only == Some(OpenRefused::Interrupted.message()))
+        );
+        assert!(entries.iter().any(|e| e.session == current
+            && e.read_only.is_none()
+            && e.title == "Why is nginx down?"));
+        assert!(host.handle(open(Some(probe))).is_err());
+        assert!(
+            host.handle(Command::Open {
+                server: "server-2".into(),
+                session: Some(current.clone())
+            })
+            .is_err()
+        );
+        assert!(methods(&asked).is_empty());
+        assert_eq!(
+            host.handle(open(Some(old.clone()))),
+            Ok(Done::Shown(old.clone()))
+        );
+        assert_eq!(methods(&asked), ["session/hydrate"], "not opened");
+        let view = host.view(server, &old);
+        assert!(view.read_only.is_some() && !view.registered);
+        assert!(
+            matches!(&view.items[..], [Item::User {text:q,..}, Item::Reply {text:a,done:true,..}] if q=="question" && a=="answer"),
+            "{:?}",
+            view.items
+        );
+        assert_eq!(host.handle(open(None)), Ok(Done::Shown(current.clone())));
+        assert!(host.view(server, &current).registered);
+        assert_eq!(registered_tools(&asked), [10]);
+        assert_eq!(
+            host.handle(open(Some(interrupted.clone()))),
+            Ok(Done::Shown(interrupted.clone()))
+        );
+        assert_eq!(
+            host.view(server, &interrupted).read_only,
+            Some(OpenRefused::Interrupted.message())
+        );
+        assert_eq!(registered_tools(&asked), [10], "read only");
+        assert!(!methods(&asked).iter().any(|m| m.starts_with("turn/")));
+    }
+
+    /// From 1244aa5 (Chris Young): a refused steer's draft survives a restart, and is not resent.
+    #[test]
+    fn refused_steers_survive_a_restart_without_resending() {
+        let (mut first, _, _root) = host(Level::AskBeforeContent);
+        let Ok(Done::Shown(session)) = first.handle(send(&first, "server-1", None)) else {
+            panic!()
+        };
+        let mut steer = send(&first, "server-1", Some(&session));
+        if let Command::Send { text, .. } = &mut steer {
+            *text = "keep me".into();
+        }
+        first.handle(steer).unwrap();
+        let handover = first.retire();
+        assert!(
+            handover.views()[0]
+                .1
+                .drafts
+                .contains(&"keep me".to_string())
+        );
+        let (mut second, asked, _other) = host(Level::AskBeforeContent);
+        second.adopt(handover);
+        assert_eq!(
+            second.worker.drafts(&session).next().unwrap().text,
+            "keep me"
+        );
+        assert!(!methods(&asked).iter().any(|m| m.starts_with("turn/")));
     }
 
     #[test]

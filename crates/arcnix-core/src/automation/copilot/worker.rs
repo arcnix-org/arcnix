@@ -520,7 +520,7 @@ pub struct Worker<H: ToolHost> {
     connection: Arc<Connection>,
     registrations: Registrations,
     executor: Executor<H, Sink>,
-    ledger: Ledger,
+    pub(super) ledger: Ledger,
     /// The running turn of each session.
     running: HashMap<String, String>,
     /// When each session's running turn started.
@@ -710,23 +710,22 @@ impl<H: ToolHost> Worker<H> {
             .is_some_and(|transcript| !transcript.items().is_empty())
     }
 
-    /// Opens a saved conversation's session only to read it (one of an earlier identity or bound
-    /// to another provider): no kernel list is set and no tool is registered, so nothing can run
-    /// in it, and it is not registered for sending.
-    pub fn open_to_read(&mut self, session_id: &str, bound: Bound) -> Result<(), OpenFailed> {
+    /// Shows a saved conversation only to read it: one of an earlier identity, bound to another
+    /// provider, or whose first open did not finish. [`Worker::restore`] rebuilds it from the
+    /// runtime's local transcript. Its session is not opened and no tool is registered, so nothing
+    /// can run in it, and it is not registered for sending.
+    pub fn show_to_read(&mut self, session_id: &str, bound: Bound) -> Result<(), OpenFailed> {
         if self.closed.is_some() || self.connection.is_retired() {
             return Err(OpenFailed::Retired);
         }
-        session::open_to_read(&self.connection, session_id, CALL_TIMEOUT)
-            .map_err(OpenFailed::Open)?;
         self.bound.insert(session_id.to_owned(), bound);
         self.transcripts.entry(session_id.to_owned()).or_default();
         Ok(())
     }
 
-    /// Shows a saved conversation again, rebuilt from the runtime's transcript (`session/hydrate`),
-    /// unless this worker already shows it. The session must be open on this connection. When the
-    /// transcript cannot be read, the conversation says so and stays usable.
+    /// Shows a saved conversation again, rebuilt from the runtime's local transcript
+    /// (`session/hydrate`), unless this worker already shows it. The session need not be open.
+    /// When the transcript cannot be read, the conversation says so and stays usable.
     pub fn restore(&mut self, session_id: &str) {
         if self.shows(session_id) {
             return;
@@ -930,7 +929,9 @@ impl<H: ToolHost> Worker<H> {
         answers: Value,
     ) -> Result<(), SendError> {
         match self.questions.get(question_id) {
-            Some(question) if question.session_id == ticket.session_id => {}
+            Some(question)
+                if question.session_id == ticket.session_id
+                    && self.running.get(&ticket.session_id) == Some(&question.turn_id) => {}
             _ => return Err(SendError::Blocked(Blocked::Obsolete)),
         }
         checkpoint(&self.gate(checks), self.generation(), ticket).map_err(SendError::Blocked)?;
@@ -1149,7 +1150,9 @@ impl<H: ToolHost> Worker<H> {
                     body: text("body"),
                     questions: params.get("questions").cloned().unwrap_or(Value::Null),
                 };
-                if !question.question_id.is_empty() {
+                if !question.question_id.is_empty()
+                    && self.running.get(&session_id) == Some(&question.turn_id)
+                {
                     self.questions
                         .insert(question.question_id.clone(), question);
                 }
@@ -1173,6 +1176,8 @@ impl<H: ToolHost> Worker<H> {
             self.running.remove(session_id);
             self.since.remove(session_id);
         }
+        self.questions
+            .retain(|_, q| q.session_id != session_id || q.turn_id != terminal.turn_id);
         self.executor.turn_ended(session_id, &terminal.turn_id);
         let turn = terminal.turn_id.clone();
         self.end_reruns(|card| card.rerun.session_id == session_id && card.rerun.turn_id == turn);
@@ -2340,6 +2345,7 @@ mod tests {
             Some(Item::Notice(_))
         ));
 
+        worker.running.insert(a.clone(), "T".into());
         let question = |id: &str| {
             json!({"session_id": a, "question_id": id, "turn_id": "T", "title": "Which?",
                    "body": "Pick one", "questions": []})
@@ -2374,6 +2380,34 @@ mod tests {
             "answered once"
         );
 
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("old")),
+        );
+        assert_eq!(worker.questions().count(), 1);
+        worker.running.insert(a.clone(), "next".into());
+        assert_eq!(
+            worker.answer(&checks(&world, &permitted), &ticket, "old", json!([])),
+            Err(SendError::Blocked(Blocked::Obsolete))
+        );
+        let terminal = envelope(
+            &a,
+            "T",
+            1,
+            "turn_terminal",
+            json!({"outcome":"interrupted"}),
+        );
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "projection/envelope", terminal),
+        );
+        worker.on_event(
+            &mut world.index,
+            inbound(g, "user_question/requested", question("late")),
+        );
+        assert_eq!(worker.questions().count(), 0);
+        assert_eq!(written(&asked, "user_question/respond").len(), 1);
+        worker.running.insert(a.clone(), "T".into());
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(3)));
         worker.finish_reads(Instant::now());
         worker.on_event(

@@ -336,14 +336,17 @@ fn turn(
         crate::automation::copilot_desktop::message_context(&app.state, SERVER, identity)
     });
     app.inputs
-        .send(Input::Command(Command::Send {
-            server: SERVER.into(),
-            session: session.clone(),
-            text: ASK.into(),
-            expected,
-            context,
-            attachments: std::mem::take(&mut app.attachments),
-        }))
+        .send(Input::Command(
+            Command::Send {
+                server: SERVER.into(),
+                session: session.clone(),
+                text: ASK.into(),
+                expected,
+                context,
+                attachments: std::mem::take(&mut app.attachments),
+            },
+            0,
+        ))
         .unwrap();
     if session.is_none() {
         *session = Some(app.until("the conversation", |_, report| match report {
@@ -361,10 +364,13 @@ fn turn(
             "{tool}: nothing is sent before the person decides"
         );
         app.inputs
-            .send(Input::Command(Command::Decide {
-                call_id: card.call_id.clone(),
-                allow,
-            }))
+            .send(Input::Command(
+                Command::Decide {
+                    call_id: card.call_id.clone(),
+                    allow,
+                },
+                0,
+            ))
             .unwrap();
         card
     });
@@ -655,11 +661,14 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         app.destination.is_some().then_some(())
     });
     app.inputs
-        .send(Input::Command(Command::Connected {
-            server: SERVER.into(),
-            generation: Some(epoch),
-            authenticated: Some(authenticated.clone()),
-        }))
+        .send(Input::Command(
+            Command::Connected {
+                server: SERVER.into(),
+                generation: Some(epoch),
+                authenticated: Some(authenticated.clone()),
+            },
+            0,
+        ))
         .unwrap();
 
     // Names on.
@@ -736,13 +745,16 @@ fn the_preview_reads_through_the_runtime_with_consent() {
             .expect("a destination")
             .expected(SERVER);
         app.inputs
-            .send(Input::Command(Command::Attach {
-                server: SERVER.into(),
-                source,
-                label: label.into(),
-                content: Ok(content.into()),
-                expected,
-            }))
+            .send(Input::Command(
+                Command::Attach {
+                    server: SERVER.into(),
+                    source,
+                    label: label.into(),
+                    content: Ok(content.into()),
+                    expected,
+                },
+                0,
+            ))
             .unwrap();
         app.until("the attachment", |_, report| match report {
             Some(Report::Attached { attachment, .. }) => Some(attachment.clone()),
@@ -950,9 +962,12 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     save_server(&settings, &profile, &fingerprint, false);
     app.state = ui_state(&settings, epoch, &authenticated);
     app.inputs
-        .send(Input::Command(Command::Refresh {
-            server: SERVER.into(),
-        }))
+        .send(Input::Command(
+            Command::Refresh {
+                server: SERVER.into(),
+            },
+            0,
+        ))
         .unwrap();
     let mut session = None;
     let offset_for_off = provider.received().len();
@@ -1103,14 +1118,17 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         let sent_before = provider.bodies.lock().unwrap().len();
         let expected = app.destination.as_ref().unwrap().expected(SERVER);
         app.inputs
-            .send(Input::Command(Command::Send {
-                server: SERVER.into(),
-                session: Some(shown.clone()),
-                text: typed.into(),
-                expected,
-                context: None,
-                attachments: Vec::new(),
-            }))
+            .send(Input::Command(
+                Command::Send {
+                    server: SERVER.into(),
+                    session: Some(shown.clone()),
+                    text: typed.into(),
+                    expected,
+                    context: None,
+                    attachments: Vec::new(),
+                },
+                0,
+            ))
             .unwrap();
         app.until("the slash turn's end", |app, _| {
             (app.ended(Some(&shown)) > before).then_some(())
@@ -1194,7 +1212,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
             session: None,
         },
     ] {
-        app.inputs.send(Input::Command(command)).unwrap();
+        app.inputs.send(Input::Command(command, 0)).unwrap();
     }
     let resumed = app.until("the resumed conversation", |_, report| match report {
         Some(Report::Shown { session, .. }) => Some(session.clone()),
@@ -1244,11 +1262,14 @@ fn the_preview_reads_through_the_runtime_with_consent() {
 
     let title_mark = format!("SMKTITLE{run}");
     app.inputs
-        .send(Input::Command(Command::Rename {
-            server: SERVER.into(),
-            session: latest.clone(),
-            title: format!("{title_mark} {LOGIN}"),
-        }))
+        .send(Input::Command(
+            Command::Rename {
+                server: SERVER.into(),
+                session: latest.clone(),
+                title: format!("{title_mark} {LOGIN}"),
+            },
+            0,
+        ))
         .unwrap();
     let listed = app.until("History", |_, report| match report {
         Some(Report::History { listed, .. }) => Some(listed.clone()),
