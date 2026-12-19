@@ -77,6 +77,25 @@ Debug builds can run `python tools/ubuntu_browser_smoke.py --exe target/debug/ar
 
 The UI and state logic are written in Rust, and Glory Wry uses the system WebView as the desktop rendering host; no web server or remote Agent is needed. Glory tracks `main` in `glory-rs/glory` and SSH2 tracks `master` in `glory-rs/ssh2-rs`. Cargo records both commits in `Cargo.lock`. The build uses Sapid and Kartis `0.13.0`. No separate checkouts are needed.
 
+### Copilot preview on Windows x64
+
+Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.
+
+```powershell
+$env:ARCNIX_OCTOS_PACKAGE = (Resolve-Path .\octos-2.1.0-1-windows-x64.zip).Path
+cargo run --locked -p arcnix --features copilot-preview
+```
+
+Choose a provider and model in Settings, connect to a trusted server with Copilot enabled, then open Copilot. The first open installs the runtime under `apps/octos` in the local data folder. Subsequent opens reuse it. Only debug builds accept the local archive override. This preview supports chat. Server reads are still unavailable.
+
+To verify the package with fake credentials and loopback providers, run these commands after closing the test window.
+
+```powershell
+$env:ARCNIX_TEST_OCTOS_PACKAGE = $env:ARCNIX_OCTOS_PACKAGE
+cargo test --locked -p arcnix-core --features test-support --test copilot_runtime_integration -- --ignored
+cargo test --locked -p arcnix --features copilot-preview the_thread_binds_messages_and_reports_idle_changes -- --ignored
+```
+
 ## Usage
 
 1. Click "New server" in the sidebar and fill in the address, port, and username in the modal dialog, explicitly choosing the authentication method and group. A "…" menu appears when hovering over each site; edit/delete apply to that site, and a confirmation is shown before deletion. Group actions are also in the menu of the corresponding entry; "New group" and "Import SSH config" each open a separate dialog.

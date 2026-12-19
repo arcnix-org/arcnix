@@ -132,11 +132,32 @@ fn phase_of(state: &supervisor::State) -> Phase {
     }
 }
 
+/// Only development builds accept an explicit local package. Reopening an installed
+/// runtime never replaces it or requires the original archive.
+fn component(base: &Path, archive: Option<&Path>) -> anyhow::Result<Option<octos::Component>> {
+    if let Some(installed) = octos::installed(base) {
+        return Ok(Some(installed));
+    }
+    archive
+        .map(|path| octos::install_local(base, path, || Ok(())))
+        .transpose()
+}
+
 fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
-    let Some(component) = octos::installed(base) else {
-        report(Report::Installed(false));
-        report(Report::Exited);
-        return;
+    let component = match component(base, octos::local_package().as_deref()) {
+        Ok(Some(component)) => component,
+        Ok(None) => {
+            report(Report::Installed(false));
+            report(Report::Phase(Phase::Stopped));
+            report(Report::Exited);
+            return;
+        }
+        Err(error) => {
+            report(Report::Installed(false));
+            report(Report::Phase(Phase::Failed(format!("{error:#}"))));
+            report(Report::Exited);
+            return;
+        }
     };
     report(Report::Installed(true));
     let owner = match Layout::open(base).and_then(|layout| Owner::acquire(&layout)) {
@@ -726,6 +747,17 @@ mod tests {
         fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
             Some(Vec::new())
         }
+    }
+
+    #[test]
+    fn missing_or_invalid_packages_never_start_a_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("apps").join("octos");
+        assert!(component(&base, None).unwrap().is_none());
+        let archive = root.path().join("broken.zip");
+        std::fs::write(&archive, b"not a package").unwrap();
+        assert!(component(&base, Some(&archive)).is_err());
+        assert!(octos::installed(&base).is_none());
     }
 
     fn state_with_b_parked() -> State {
@@ -1885,7 +1917,12 @@ mod tests {
         let (a, b) = (Provider::start(), Provider::start());
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("apps").join("octos");
-        let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        assert!(runtime::validated_platform());
+        let component = component(&base, Some(Path::new(&package)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(octos::installed(&base).as_ref(), Some(&component));
         let path = settings_at(root.path(), &a.url);
         let save_server = |username: &str| save_server_as(&path, username, Level::MetadataOnly);
         save_server("deploy");
