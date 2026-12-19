@@ -30,9 +30,9 @@ const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
 /// Release `octos-<version>-<build>` of `arcnix-org/octos-build`.
 const PACKAGES: &str = "https://github.com/arcnix-org/octos-build/releases/download/octos-2.1.0-1";
 
-/// (OS, architecture, package platform, file, size, SHA-256) for each published platform. Empty
-/// until the first `octos-build` release: no platform has a published package yet, and only debug
-/// builds install one, from [`local_package`].
+/// (OS, architecture, package platform, file, size, SHA-256) for each published platform, as the
+/// release's `arcnix-pin.txt` gives them. Only platforms with a published package are listed:
+/// others have none to download, and only debug builds install one there, from [`local_package`].
 type PlatformPackage = (
     &'static str,
     &'static str,
@@ -41,7 +41,14 @@ type PlatformPackage = (
     u64,
     &'static str,
 );
-const PLATFORMS: &[PlatformPackage] = &[];
+const PLATFORMS: &[PlatformPackage] = &[(
+    "macos",
+    "aarch64",
+    "macos-arm64",
+    "octos-2.1.0-1-macos-arm64.zip",
+    52585127,
+    "0b8869ea73e5f168c71fd43cd92dcffe419d2c9ac3d284aeda793ecfb8913057",
+)];
 
 /// The package platform names `octos-build` uses, for the targets Arcnix releases.
 const PLATFORM_NAMES: [(&str, &str, &str); 5] = [
@@ -348,6 +355,84 @@ mod tests {
             assert!(*size > 0 && *size <= updates::MAX_ASSET);
             assert!(updates::valid_digest(digest), "{digest}");
         }
+    }
+
+    /// Release `octos-2.1.0-1` (Dec 19, 2026): only macOS ARM64 is published. Its zip was checked
+    /// against the release's SHA256SUMS and arcnix-pin.txt, GitHub's asset digest and the dry
+    /// run's package. No other platform is pinned before its package is published.
+    #[test]
+    fn only_the_published_macos_arm64_package_is_pinned() {
+        assert_eq!(
+            PACKAGES,
+            "https://github.com/arcnix-org/octos-build/releases/download/octos-2.1.0-1"
+        );
+        assert_eq!(
+            PLATFORMS,
+            [(
+                "macos",
+                "aarch64",
+                "macos-arm64",
+                "octos-2.1.0-1-macos-arm64.zip",
+                52585127,
+                "0b8869ea73e5f168c71fd43cd92dcffe419d2c9ac3d284aeda793ecfb8913057",
+            )]
+        );
+        let published = super::package();
+        if platform() == Some("macos-arm64") {
+            let asset = published.expect("pinned");
+            assert_eq!(
+                asset.url,
+                format!("{PACKAGES}/octos-2.1.0-1-macos-arm64.zip")
+            );
+            assert_eq!(asset.size, 52585127);
+        } else {
+            // Windows x64 and the rest: nothing to download until a package is published.
+            assert!(published.is_none());
+        }
+    }
+
+    /// The pinned package as Arcnix installs it: downloaded from the release, size and SHA-256
+    /// checked, unpacked under `runtime/2.1.0/`, and its executable reports the pinned commit.
+    /// Release-candidate check on macOS ARM64; it needs network access to GitHub.
+    #[test]
+    #[ignore = "downloads the published package from GitHub"]
+    fn the_published_package_downloads_installs_and_runs() {
+        let asset = super::package().expect("a package is published for this platform");
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("octos");
+        let mut last = 0;
+        let component = install(
+            &base,
+            &Source::github(),
+            &asset,
+            || Ok(()),
+            |done, total| {
+                assert_eq!(total, asset.size);
+                last = done;
+            },
+        )
+        .unwrap();
+        assert_eq!(last, asset.size);
+        assert_eq!(installed(&base).as_ref(), Some(&component));
+        assert_eq!(
+            names(&base.join("runtime").join(VERSION)),
+            [
+                "LICENSE",
+                "THIRD-PARTY-LICENSES.txt",
+                "bin",
+                "component.json"
+            ]
+        );
+        let output = std::process::Command::new(component.executable())
+            .arg("--version")
+            .env_clear()
+            .output()
+            .unwrap();
+        let version = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            version.starts_with(&format!("octos {VERSION} ({}", &COMMIT[..7])),
+            "{version}"
+        );
     }
 
     fn manifest(version: &str, commit: &str, build: u32, platform: &str, octos: &str) -> String {

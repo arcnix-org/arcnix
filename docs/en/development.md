@@ -77,6 +77,10 @@ Debug builds can run `python tools/ubuntu_browser_smoke.py --exe target/debug/ar
 
 The UI and state logic are written in Rust, and Glory Wry uses the system WebView as the desktop rendering host; no web server or remote Agent is needed. Glory tracks `main` in `glory-rs/glory` and SSH2 tracks `master` in `glory-rs/ssh2-rs`. Cargo records both commits in `Cargo.lock`. The build uses Sapid and Kartis `0.13.0`. No separate checkouts are needed.
 
+### Copilot runtime package
+
+The copilot runs the Octos runtime as a local component. `crates/arcnix-core/src/software/octos.rs` pins the official release [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1) from octos-build: for each published platform, the file, size and SHA-256 from the release's `arcnix-pin.txt`. Only macOS ARM64 is published so far. There, the runtime is downloaded from that release, checked against the pin and installed under `apps/octos` in the local data folder. Other platforms have no package to download yet; debug builds can install a local one, as below. Pin a platform only after its package is published.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.
