@@ -55,11 +55,12 @@ const SOCKET: &str = ".octos-goal-control.sock";
 /// Octos names a relocated socket `.octos-goal-control-<hash>.sock` in the runtime folder.
 const RELOCATED_PREFIX: &str = ".octos-goal-control-";
 
-/// Whether the copilot has passed M0's criteria on this platform. Windows and Linux are validated
-/// before their releases (Revision 4.6); until then the panel says "not validated on this platform
-/// yet".
+/// Platforms checked with the pinned Octos package and the scoped stdio contract.
 pub fn validated_platform() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+    ))
 }
 
 /// The folders under `apps/octos/`, canonicalized once, because Octos compares the canonical form
@@ -404,7 +405,13 @@ pub fn child_env(
 
 fn default_path() -> OsString {
     if cfg!(windows) {
-        std::env::var_os("PATH").unwrap_or_default()
+        // Match the Windows package check. The child needs system DLLs, not
+        // the caller's toolchain and user-writable search directories.
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .into_os_string()
     } else {
         "/usr/bin:/bin:/usr/sbin:/sbin".into()
     }
@@ -413,6 +420,12 @@ fn default_path() -> OsString {
 /// The run command, the only one.
 pub fn command(binary: &Path, layout: &Layout, env: &[(String, OsString)]) -> Command {
     let mut command = Command::new(binary);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .args([
             "serve",
@@ -1209,6 +1222,12 @@ mod tests {
             }
         }
         assert!(!names.contains(&"OCTOS_HOME") && !names.contains(&"OCTOS_INSTANCE_DATA_DIR"));
+        #[cfg(windows)]
+        {
+            let path = env.iter().find(|(key, _)| key == "PATH").unwrap();
+            assert_eq!(std::env::split_paths(&path.1).count(), 1);
+            assert!(Path::new(&path.1).ends_with("System32"));
+        }
         let command = command(Path::new("/bin/octos"), layout, &env);
         let args: Vec<_> = command
             .get_args()

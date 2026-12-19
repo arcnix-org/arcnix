@@ -4,10 +4,11 @@
 //! which each test installs into its own folders. Without it, `ARCNIX_TEST_OCTOS_BINARY` names the
 //! executable (octos 2.1.0, commit 2bf49c1d, built with `--no-default-features --features api`).
 //! Every key is fake, and no request leaves loopback.
-#![cfg(unix)]
+#![cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -19,9 +20,7 @@ use arcnix_core::automation::copilot::connection::{Connection, Event};
 use arcnix_core::automation::copilot::executor::{Args, Identity as Reader, ToolHost};
 use arcnix_core::automation::copilot::handshake::{self, Capabilities};
 use arcnix_core::automation::copilot::host::{Command, Done, Refusal};
-use arcnix_core::automation::copilot::runtime::{
-    self, LOCKED_MARKER, Layout, Owner, child_env, command,
-};
+use arcnix_core::automation::copilot::runtime::{LOCKED_MARKER, Layout, Owner, child_env, command};
 use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
 use arcnix_core::automation::copilot::settings::{
     self, Account, Committed, Expected, KeyStore, read_committed, save_key, save_settings,
@@ -192,6 +191,15 @@ fn answer_streamed(mut stream: TcpStream) -> Result<()> {
     Ok(())
 }
 
+fn socket_directory() -> Result<Option<PathBuf>> {
+    #[cfg(unix)]
+    {
+        arcnix_core::automation::copilot::runtime::runtime_dir().map(Some)
+    }
+    #[cfg(windows)]
+    Ok(None)
+}
+
 /// The pinned runtime: installed from the package under `layout`, as the app installs it, or the
 /// executable named directly.
 fn binary(layout: &Layout) -> Result<PathBuf> {
@@ -315,8 +323,8 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
     let committed = settings_for(&stub, root.path())?;
     let route = committed.route().clone();
     let snapshot = owner.configure(&committed)?;
-    let runtime_dir = runtime::runtime_dir()?;
-    let runtime = owner.start(&binary, &snapshot, &committed, Some(&runtime_dir))?;
+    let runtime_dir = socket_directory()?;
+    let runtime = owner.start(&binary, &snapshot, &committed, runtime_dir.as_deref())?;
 
     let capabilities = handshake::handshake(&runtime.connection, "contract", &route, TIMEOUT);
     let capabilities = match capabilities {
@@ -434,12 +442,22 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
     // The key reaches the runtime only through its environment: no file under apps/octos holds it.
     // The control socket is the one entry that cannot be read, and it is skipped by name, as is
     // the installed package, which was built before the key existed.
+    #[cfg(unix)]
     let socket = layout.canonical_socket();
     for file in files(layout.base())? {
         let path = layout.base().join(&file);
-        if file.starts_with("runtime")
-            || path == socket && fs::symlink_metadata(&path)?.file_type().is_socket()
-        {
+        // Windows enforces the owner's byte-range lock even for a second read
+        // in this process. Check that the lock contains no data without opening it.
+        #[cfg(windows)]
+        if file == Path::new("lifecycle.lock") {
+            assert_eq!(fs::metadata(&path)?.len(), 0);
+            continue;
+        }
+        if file.starts_with("runtime") {
+            continue;
+        }
+        #[cfg(unix)]
+        if path == socket && fs::symlink_metadata(&path)?.file_type().is_socket() {
             continue;
         }
         let bytes = fs::read(&path).with_context(|| format!("{}", path.display()))?;
@@ -453,7 +471,7 @@ fn the_pinned_runtime_starts_scoped_and_contacts_only_its_endpoint() -> Result<(
     let pointer = fs::read_to_string(layout.socket_pointer())
         .ok()
         .map(|text| PathBuf::from(text.trim()));
-    owner.delete_all(Some(&runtime_dir))?;
+    owner.delete_all(runtime_dir.as_deref())?;
     let left: BTreeSet<_> = fs::read_dir(layout.base())?
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?;
@@ -484,12 +502,12 @@ fn a_second_server_on_the_same_folders_reports_the_lock() -> Result<()> {
     let committed = settings_for(&stub, root.path())?;
     let route = committed.route().clone();
     let snapshot = owner.configure(&committed)?;
-    let runtime_dir = runtime::runtime_dir()?;
-    let first = owner.start(&binary, &snapshot, &committed, Some(&runtime_dir))?;
+    let runtime_dir = socket_directory()?;
+    let first = owner.start(&binary, &snapshot, &committed, runtime_dir.as_deref())?;
     handshake::handshake(&first.connection, "contract", &route, TIMEOUT)?;
 
     // A leftover child, started past Arcnix's lock: Octos's own lock refuses it.
-    let env = child_env(&layout, Some(&runtime_dir), Some(FAKE_KEY));
+    let env = child_env(&layout, runtime_dir.as_deref(), Some(FAKE_KEY));
     let (second, _events) = Connection::spawn(&mut command(&binary, &layout, &env))?;
     let mut stderr = second.take_stderr().context("stderr is piped")?;
     let hello = second.call(
@@ -510,10 +528,10 @@ fn a_second_server_on_the_same_folders_reports_the_lock() -> Result<()> {
     assert!(stopped.by_itself);
     // With the first runtime gone, the folders start again, and the runtime left the configured
     // files as they were.
-    let again = owner.start(&binary, &snapshot, &committed, Some(&runtime_dir))?;
+    let again = owner.start(&binary, &snapshot, &committed, runtime_dir.as_deref())?;
     handshake::handshake(&again.connection, "contract", &route, TIMEOUT)?;
     again.stop(Duration::from_secs(10))?;
-    owner.delete_all(Some(&runtime_dir))?;
+    owner.delete_all(runtime_dir.as_deref())?;
     Ok(())
 }
 
@@ -529,14 +547,14 @@ fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
     let route = committed.route().clone();
     let snapshot = owner.configure(&committed)?;
     fs::write(layout.profile_path(), b"{\"id\": \"_main\"}")?;
-    let runtime_dir = runtime::runtime_dir()?;
+    let runtime_dir = socket_directory()?;
     // Launch refuses the changed profile before anything is spawned.
     let refused = owner
         .launch(
             &binary,
             &snapshot,
             &committed,
-            Some(&runtime_dir),
+            runtime_dir.as_deref(),
             "contract",
         )
         .map(drop)
@@ -546,7 +564,7 @@ fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
 
     // Past that check, the pinned build still answers the capability check, and the handshake's
     // route check stops it.
-    let env = child_env(&layout, Some(&runtime_dir), Some(FAKE_KEY));
+    let env = child_env(&layout, runtime_dir.as_deref(), Some(FAKE_KEY));
     let (broken, _events) = Connection::spawn(&mut command(&binary, &layout, &env))?;
     let failure = handshake::handshake(&broken, "contract", &route, TIMEOUT)
         .map(drop)
@@ -564,18 +582,18 @@ fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
         &binary,
         &snapshot,
         &committed,
-        Some(&runtime_dir),
+        runtime_dir.as_deref(),
         "contract",
     )?;
     assert!(again.stop(Duration::from_secs(10))?.by_itself);
-    owner.delete_all(Some(&runtime_dir))?;
+    owner.delete_all(runtime_dir.as_deref())?;
     Ok(())
 }
 
 /// A random version-4 UUID, enough for a session id.
 fn uuid_v4() -> String {
     let mut bytes = [0u8; 16];
-    getrandom(&mut bytes);
+    getrandom::fill(&mut bytes).expect("random bytes");
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -587,12 +605,6 @@ fn uuid_v4() -> String {
         &hex[16..20],
         &hex[20..]
     )
-}
-
-fn getrandom(bytes: &mut [u8]) {
-    fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(bytes))
-        .expect("random bytes");
 }
 
 /// Reads nothing: the conversation in these tests never reaches a server.
@@ -782,5 +794,47 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
     );
     assert!(replied(&cold), "restored transcript: {:?}", cold.views());
     assert_eq!(b.completions().len(), 1, "resuming must not resend");
+
+    // Exercise UTF-8 through the Windows pipes and continue the recovered session.
+    let follow_up = "请继续说明";
+    let expected = cold
+        .destination()
+        .context("running after resume")?
+        .expected("server-1");
+    assert_eq!(
+        cold.handle(Command::Send {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+            text: follow_up.into(),
+            expected,
+        }),
+        Ok(Done::Shown(session.clone()))
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        pump(&mut cold, &mut events);
+        if cold.views().iter().any(|(id, view)| {
+            id == &session
+                && !view.running
+                && view
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, Item::Reply { done: true, .. }))
+                    .count()
+                    == 2
+        }) {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "follow-up did not finish: {:?}",
+            cold.views()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    let requests = b.completions();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].text.contains(&marker));
+    assert!(requests[1].text.contains(follow_up));
     Ok(())
 }

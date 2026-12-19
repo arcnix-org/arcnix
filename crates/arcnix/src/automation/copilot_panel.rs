@@ -143,7 +143,11 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         return Status::NotValidated;
     }
     if !inputs.installed {
-        return Status::NotInstalled;
+        return match inputs.phase {
+            Phase::Failed(reason) => Status::Failed(reason.clone()),
+            Phase::Starting => Status::Starting,
+            _ => Status::NotInstalled,
+        };
     }
     match &inputs.provider {
         None => return Status::NoProvider,
@@ -1307,6 +1311,11 @@ mod tests {
                 "{name} cannot send"
             );
         }
+        let mut installing = ready(&Phase::Starting, None);
+        installing.installed = false;
+        assert_eq!(status(&installing), Status::Starting);
+        installing.phase = &FAILED;
+        assert_eq!(status(&installing), Status::Failed(String::new()));
         // Earlier states win: an unvalidated platform says so whatever else is wrong.
         let mut inputs = ready(&Phase::Elsewhere, None);
         inputs.validated = false;

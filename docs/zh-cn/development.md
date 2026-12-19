@@ -77,6 +77,25 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 界面和状态逻辑由 Rust 编写，Glory Wry 使用系统 WebView 作为桌面渲染宿主；无需 Web 服务器或远程 Agent。Glory 来自 `glory-rs/glory` 的 `main` 分支，SSH2 来自 `glory-rs/ssh2-rs` 的 `master` 分支，具体提交由 `Cargo.lock` 锁定。Sapid 和 Kartis 使用 `0.13.0`。无需另外检出这两个仓库。
 
+### Windows x64 上的 Copilot 预览
+
+使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。
+
+```powershell
+$env:ARCNIX_OCTOS_PACKAGE = (Resolve-Path .\octos-2.1.0-1-windows-x64.zip).Path
+cargo run --locked -p arcnix --features copilot-preview
+```
+
+在设置中选择提供商和模型，连接到已信任且启用了 Copilot 的服务器，再打开 Copilot。首次打开会把运行时安装到本地数据目录的 `apps/octos` 下，之后复用已安装的版本。只有调试构建接受本地压缩包。当前预览支持对话，暂不支持读取服务器数据。
+
+关闭测试窗口后，可执行以下命令，使用测试密钥和本机回环服务验证安装包。
+
+```powershell
+$env:ARCNIX_TEST_OCTOS_PACKAGE = $env:ARCNIX_OCTOS_PACKAGE
+cargo test --locked -p arcnix-core --test copilot_runtime_integration -- --ignored
+cargo test --locked -p arcnix --features copilot-preview the_thread_binds_messages_and_reports_idle_changes -- --ignored
+```
+
 ## 使用
 
 1. 点击侧栏“新建服务器”，在模态对话框填写地址、端口、用户名，明确选择认证方式和分组。每个站点悬停时出现“…”菜单，编辑／删除针对该站点，删除前会显示确认。分组操作也在对应条目的菜单中；“新建分组”和“导入 SSH 配置”各自打开独立对话框。
