@@ -16,9 +16,23 @@ fn editor_identity(s: &State) -> Option<Identity> {
     identity(&s.config, &s.editor)
 }
 
-/// The copilot settings that hold for the edited profile, or `None` without an identity.
+/// The copilot settings that hold for the edited profile, as this build applies them, or `None`
+/// without an identity.
 fn editor_permission(s: &State) -> Option<Permission> {
-    editor_identity(s).map(|identity| permission(&s.editor, &identity))
+    editor_identity(s).map(|identity| permission(&s.editor, &identity).within(super::COPILOT_TASKS))
+}
+
+/// The levels this build offers: "Ask before changes" only with task proposals (M2a).
+fn levels(tasks: bool) -> Vec<(Level, &'static str)> {
+    let mut levels = vec![
+        (Level::Off, "Off"),
+        (Level::MetadataOnly, "Metadata only"),
+        (Level::AskBeforeContent, "Ask before reading content"),
+    ];
+    if tasks {
+        levels.push((Level::AskBeforeChanges, "Ask before changes"));
+    }
+    levels
 }
 
 /// Changes the edited profile's copilot settings, for the identity its fields make. Without an
@@ -50,6 +64,12 @@ fn level_note(permission: Permission) -> &'static str {
         (Level::AskBeforeContent, false) => {
             "The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output. Each one is shown to you first and sent only if you allow it."
         }
+        (Level::AskBeforeChanges, true) => {
+            "The copilot can look up processes, services, disks and folder listings, suggest commands, and ask to read logs, files and terminal output, each shown to you first. It can also prepare tasks for you to review in the task dialog. Nothing runs until you start it."
+        }
+        (Level::AskBeforeChanges, false) => {
+            "The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output, each shown to you first. It can also prepare tasks for you to review in the task dialog. Nothing runs until you start it."
+        }
     }
 }
 
@@ -80,11 +100,7 @@ pub(crate) fn editor_tab(ui: Ui) -> impl Widget {
                         &ui,
                         false,
                         ("Copilot access", settings::ControlStyle::Dropdown),
-                        [
-                            (Level::Off, "Off"),
-                            (Level::MetadataOnly, "Metadata only"),
-                            (Level::AskBeforeContent, "Ask before reading content"),
-                        ],
+                        levels(super::COPILOT_TASKS),
                         |s| editor_permission(s).unwrap_or_default().level,
                         |s| editor_identity(s).is_some(),
                         |ui, level| {
@@ -152,10 +168,20 @@ mod tests {
     fn each_levels_note_matches_its_tools() {
         use arcnix_core::automation::copilot::executor::ToolClass;
         use arcnix_core::automation::copilot::servers::tools;
-        for level in [Level::Off, Level::MetadataOnly, Level::AskBeforeContent] {
+        for level in [
+            Level::Off,
+            Level::MetadataOnly,
+            Level::AskBeforeContent,
+            Level::AskBeforeChanges,
+        ] {
             for send_names in [true, false] {
                 let permission = Permission { level, send_names };
                 let (tools, note) = (tools(permission), level_note(permission));
+                assert_eq!(
+                    note.contains("prepare tasks"),
+                    tools.contains_key("arcnix.task.propose"),
+                    "{permission:?}"
+                );
                 let listing = tools.get("arcnix.files.list");
                 assert_eq!(
                     note.contains("folder listings"),
@@ -178,6 +204,25 @@ mod tests {
                     "{permission:?}"
                 );
             }
+        }
+    }
+
+    /// "Ask before changes" is offered only with task proposals built in, and without them a saved
+    /// one shows, and holds, as "Ask before reading content".
+    #[test]
+    fn ask_before_changes_is_offered_only_with_task_proposals() {
+        let offered = |tasks| -> Vec<Level> { levels(tasks).into_iter().map(|(l, _)| l).collect() };
+        assert!(!offered(false).contains(&Level::AskBeforeChanges));
+        assert_eq!(offered(true).last(), Some(&Level::AskBeforeChanges));
+        let mut state = trusted_state();
+        assert!(change_editor_permission(&mut state, |p| {
+            p.level = Level::AskBeforeChanges
+        }));
+        let shown = editor_permission(&state).unwrap().level;
+        if super::super::COPILOT_TASKS {
+            assert_eq!(shown, Level::AskBeforeChanges);
+        } else {
+            assert_eq!(shown, Level::AskBeforeContent);
         }
     }
 

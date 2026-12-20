@@ -4660,3 +4660,23 @@ Copilot 回复结束后才能发送附件。	Attachments can be sent when the co
 一条消息最多带 8 个附件。	A message carries at most 8 attachments.
 预览附件	Preview attachment
 移除附件	Remove attachment
+修改前询问	Ask before changes
+Copilot 可以查询进程、服务、磁盘和文件夹列表，建议命令，并请求读取日志、文件和终端输出，每项都会先给你查看。它还可以准备任务，供你在任务对话框中审阅。在你启动之前，什么都不会运行。	The copilot can look up processes, services, disks and folder listings, suggest commands, and ask to read logs, files and terminal output, each shown to you first. It can also prepare tasks for you to review in the task dialog. Nothing runs until you start it.
+Copilot 可以查询进程、服务和磁盘，建议命令，并请求列出文件夹或读取日志、文件和终端输出，每项都会先给你查看。它还可以准备任务，供你在任务对话框中审阅。在你启动之前，什么都不会运行。	The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output, each shown to you first. It can also prepare tasks for you to review in the task dialog. Nothing runs until you start it.
+任务提议	Task proposal
+正在准备任务…	Preparing a task…
+未运行	Not run
+已忽略，未运行任何内容。	Dismissed. Nothing ran.
+目标服务器：{server}	Target server: {server}
+还有 1 行	1 more line
+还有 {count} 行	{count} more lines
+在你审阅并亲自启动之前，不会运行任何内容。	Nothing runs until you review it and start it yourself.
+此版本不提供任务提议。	Task proposals are not available in this build.
+请切换到此服务器以审阅任务。	Show this server to review the task.
+服务器的连接已不同于提议任务时的状态。请重新询问 Copilot。	The server is no longer connected as it was when the task was proposed. Ask the copilot again.
+此服务器已不再允许任务提议。请将其 Copilot 权限改为“修改前询问”，然后重新询问。	This server no longer allows task proposals. Change its copilot access to Ask before changes, then ask again.
+提议的任务只能在提议时的服务器上运行。	A proposed task runs only on the server it was proposed for.
+请先完成或关闭当前任务对话框。	Finish or close the current task dialog first.
+在 {server} 上运行（{address}）	Runs on {server} ({address})
+由 Copilot 提议，尚未运行任何内容。如有需要可编辑脚本，检查目标后由你亲自启动任务。	Proposed by the copilot. Nothing has run. Edit the script if needed, check the target, then start the task yourself.
+之前的任务提议在这里已不可用。请重新询问以审阅它。	A task proposal from before is no longer available here. Ask again to review it.

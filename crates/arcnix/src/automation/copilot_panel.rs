@@ -67,6 +67,10 @@ pub(crate) struct Panel {
     /// Ask Copilot's file checks and reads the server has not answered yet, by request serial: a
     /// reply nobody waits for is dropped.
     pub(crate) reading: Vec<Reading>,
+    /// Task proposals the person dismissed, by call id (M2a).
+    pub(crate) dismissed_tasks: HashSet<String>,
+    /// Why a task proposal could not be opened for review, by call id.
+    pub(crate) task_problems: HashMap<String, String>,
 }
 
 /// What Ask Copilot chose, before it is redacted into an attachment.
@@ -540,8 +544,11 @@ fn view(s: &State) -> Option<&View> {
 /// The selected server and its copilot identity and permission level.
 fn server(s: &State) -> Option<(&ServerProfile, Option<Level>)> {
     let profile = selected_profile(s)?;
-    let level = copilot_servers::identity(&s.config, profile)
-        .map(|identity| copilot_servers::permission(profile, &identity).level);
+    let level = copilot_servers::identity(&s.config, profile).map(|identity| {
+        copilot_servers::permission(profile, &identity)
+            .within(super::COPILOT_TASKS)
+            .level
+    });
     Some((profile, level))
 }
 
@@ -941,11 +948,12 @@ fn level_label(level: Level) -> &'static str {
         Level::Off => "Off",
         Level::MetadataOnly => "Metadata only",
         Level::AskBeforeContent => "Ask before reading content",
+        Level::AskBeforeChanges => "Ask before changes",
     }
 }
 
 /// Arcnix's tools by the name the panel shows, and what it says while one runs.
-const TOOLS: [(&str, &str, &str); 10] = [
+const TOOLS: [(&str, &str, &str); 11] = [
     (
         "arcnix.context.get",
         "Server context",
@@ -980,6 +988,7 @@ const TOOLS: [(&str, &str, &str); 10] = [
         "Command draft",
         "Drafting a command…",
     ),
+    ("arcnix.task.propose", "Task proposal", "Preparing a task…"),
 ];
 
 /// The tool `name` names, however the runtime spelled it (`arcnix.server.disks`,
@@ -1068,6 +1077,8 @@ pub(crate) enum Row {
     /// A reply or a command draft.
     Answer(Item),
     Activity(Activity),
+    /// A task the copilot proposed (M2a); nothing ran.
+    Task(Box<arcnix_core::automation::copilot::executor::TaskProposal>),
     /// Something the person should read, never folded away: a notice, or why a turn ended early.
     /// `text` is an English source string; `detail` is shown as it came, after it.
     Notice {
@@ -1085,6 +1096,7 @@ impl Row {
             Self::Answer(_) => 1,
             Self::Activity(_) => 2,
             Self::Notice { .. } => 3,
+            Self::Task(_) => 4,
         }
     }
 }
@@ -1158,6 +1170,7 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
             Item::Reply { .. } | Item::Command { .. } => {
                 rows.push((index, Row::Answer(item.clone())));
             }
+            Item::Task(proposal) => rows.push((index, Row::Task(proposal.clone()))),
             Item::Thinking { .. } | Item::Tool { .. } => {
                 if !matches!(rows.last(), Some((_, Row::Activity(_)))) {
                     rows.push((index, Row::Activity(Activity::default())));
@@ -2107,7 +2120,11 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
                     .children(|part| part_widget(part.value)),
                 ))
         }),
-        (kind == 2).then(|| activity_widget(ui, row)),
+        (kind == 2).then(|| activity_widget(ui.clone(), row)),
+        match row.get().1 {
+            Row::Task(proposal) => Some(task_widget(ui, *proposal)),
+            _ => None,
+        },
         (kind == 3).then(|| {
             col()
                 .class(row.map(|row| {
@@ -2128,6 +2145,122 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
                 ))
         }),
     ))
+}
+
+/// A task proposal's card (M2a): what it is for, where it would run, the start of its script, and
+/// that it has not run. Review task… opens the task dialog after checking the proposal still
+/// holds; Dismiss hides it. Neither tells the model anything.
+fn task_widget(
+    ui: Ui,
+    proposal: arcnix_core::automation::copilot::executor::TaskProposal,
+) -> impl Widget {
+    let state = ui.state;
+    let call_id = proposal.call_id.clone();
+    let dismissed = {
+        let call_id = call_id.clone();
+        move |s: &State| panel(s).dismissed_tasks.contains(&call_id)
+    };
+    let (shown, more) = crate::copilot_tasks::preview(&proposal.script);
+    let server = proposal.identity.server.clone();
+    let (review, dismiss) = (ui.clone(), ui);
+    let reviewed = proposal.clone();
+    let problem = {
+        let call_id = call_id.clone();
+        move |s: &State| panel(s).task_problems.get(&call_id).cloned()
+    };
+    let has_problem = problem.clone();
+    col()
+        .class(state.map({
+            let dismissed = dismissed.clone();
+            move |s| {
+                if dismissed(s) {
+                    "copilot-task dismissed"
+                } else {
+                    "copilot-task"
+                }
+                .to_owned()
+            }
+        }))
+        .name(i18n::bind("Task proposal"))
+        .fill((
+            row().class("copilot-task-head").fill((
+                text()
+                    .class("copilot-task-title")
+                    .selectable(true)
+                    .content(proposal.name.clone()),
+                text()
+                    .class("copilot-task-badge")
+                    .content(i18n::bind("Not run")),
+            )),
+            when(state.map(dismissed.clone()), move || {
+                text()
+                    .class("subtle")
+                    .content(i18n::bind("Dismissed. Nothing ran."))
+            }),
+            when(state.map(move |s| !dismissed(s)), move || {
+                let (review, dismiss) = (review.clone(), dismiss.clone());
+                let reviewed = reviewed.clone();
+                let call_id = call_id.clone();
+                let problem = problem.clone();
+                let has_problem = has_problem.clone();
+                let server = server.clone();
+                col().class("copilot-task-body").fill((
+                    text()
+                        .class("copilot-task-purpose")
+                        .selectable(true)
+                        .content(reviewed.purpose.clone()),
+                    text().class("copilot-task-meta").content(state.map({
+                        let administrator = reviewed.administrator;
+                        move |s| {
+                            let name = s
+                                .config
+                                .servers
+                                .iter()
+                                .find(|p| p.id == server)
+                                .map_or(server.as_str(), |p| p.name.as_str());
+                            let mut meta = i18n::translate(&format!("Target server: {name}"));
+                            if administrator {
+                                meta.push_str(" · ");
+                                meta.push_str(&i18n::translate("As administrator"));
+                            }
+                            meta
+                        }
+                    })),
+                    text()
+                        .class("script-code copilot-task-script")
+                        .selectable(true)
+                        .content(shown.clone()),
+                    (more > 0).then(|| {
+                        text()
+                            .class("subtle")
+                            .content(i18n::translate(&if more == 1 {
+                                "1 more line".to_owned()
+                            } else {
+                                format!("{more} more lines")
+                            }))
+                    }),
+                    text().class("subtle").content(i18n::bind(
+                        "Nothing runs until you review it and start it yourself.",
+                    )),
+                    when(state.map(move |s| has_problem(s).is_some()), move || {
+                        let problem = problem.clone();
+                        text().class("copilot-card-warning").content(i18n::bind(
+                            state.map(move |s| problem(s).unwrap_or_default()),
+                        ))
+                    }),
+                    row().class("copilot-card-actions").fill((
+                        sapid::button()
+                            .class("button primary")
+                            .label(i18n::bind("Review task…"))
+                            .on_press(move || review.copilot_review_task(&reviewed)),
+                        sapid::button()
+                            .class("button")
+                            .label(i18n::bind("Dismiss"))
+                            .on_press(move || dismiss.copilot_dismiss_task(&call_id)),
+                    )),
+                ))
+            }),
+        ))
 }
 
 /// The conversation's title, with Rename; while renaming, the title being typed.
@@ -3460,6 +3593,40 @@ mod tests {
 
     /// A row keeps its key (first entry and kind) as the conversation grows, so the panel updates
     /// it in place instead of building it again.
+    #[test]
+    fn a_task_proposal_is_a_card_of_its_own_after_its_tool_step() {
+        use arcnix_core::automation::copilot::executor::{Identity, TaskProposal};
+        let proposal = TaskProposal {
+            call_id: "call-1".into(),
+            session_id: "S".into(),
+            turn_id: "T1".into(),
+            name: "Archive old logs".into(),
+            purpose: "Compress logs older than 30 days.".into(),
+            script: "set -eu\nfind /var/log/app -mtime +30 -exec gzip {} +".into(),
+            administrator: false,
+            identity: Identity {
+                server: "server-1".into(),
+                account: "deploy".into(),
+                ssh_generation: Some(1),
+                authenticated: None,
+            },
+        };
+        let shown = rows(&View {
+            items: vec![
+                user("T1", "Prepare a task to archive logs older than 30 days."),
+                tool("tc-1", "arcnix.task.propose", Some("complete"), Some(3)),
+                Item::Task(Box::new(proposal.clone())),
+            ],
+            ..View::default()
+        });
+        assert_eq!(keys(&shown), [(0, 0), (1, 2), (2, 4)]);
+        assert!(matches!(&shown[2].1, Row::Task(task) if **task == proposal));
+        assert_eq!(
+            known_tool("arcnix_task_propose").map(|tool| tool.1),
+            Some("Task proposal")
+        );
+    }
+
     #[test]
     fn rows_keep_their_keys_as_the_conversation_grows() {
         let items = vec![

@@ -39,6 +39,24 @@ pub(crate) struct ScriptsState {
     pub private_previews: HashMap<(String, String), String>,
     /// Why a configuration preview failed, from the server; session only.
     pub private_failures: HashMap<(String, String), String>,
+    /// The copilot's task proposal the dialog shows, and then the task made from it (M2a): it is
+    /// checked again before the task is checked and before it starts.
+    pub proposal: Option<Proposed>,
+}
+
+/// A copilot task proposal in the task dialog, and the task id once its targets were checked.
+#[derive(Clone)]
+pub(crate) struct Proposed {
+    pub task: Option<String>,
+    pub proposal: arcnix_core::automation::copilot::executor::TaskProposal,
+}
+
+/// The proposal the active task was made from, if it was.
+fn proposed_task<'a>(s: &'a State, task: &str) -> Option<&'a Proposed> {
+    s.scripts
+        .proposal
+        .as_ref()
+        .filter(|proposed| proposed.task.as_deref() == Some(task))
 }
 pub(crate) fn busy(s: &State) -> bool {
     s.scripts.active.is_some()
@@ -184,6 +202,15 @@ impl Ui {
             .collect();
         self.state.revise(|s| {
             s.scripts.template = Some(template);
+            // Set again by the copilot's review, after this: any other script is not a proposal.
+            // A task already made from one keeps its proposal until it starts.
+            if s.scripts
+                .proposal
+                .as_ref()
+                .is_some_and(|p| p.task.is_none())
+            {
+                s.scripts.proposal = None;
+            }
             s.scripts.preset_selected.clear();
             s.scripts.preset_name.clear();
             s.scripts.values = values;
@@ -214,6 +241,12 @@ impl Ui {
                 }
                 let mut template = s.scripts.template.clone().ok_or_else(|| anyhow::anyhow!("Choose a script"))?;
                 anyhow::ensure!(task_target_picker::hidden(s)==0,"Review hidden selected servers before checking targets");
+                if let Some(proposed) = s.scripts.proposal.as_ref().filter(|p| p.task.is_none()) {
+                    crate::copilot_tasks::check_task(s, &proposed.proposal, &s.scripts.targets, &template.snippet.command)?;
+                    // The script as the person left it: its revision is its own.
+                    template = Template::custom(template.snippet.clone())
+                        .for_only_target(&proposed.proposal.identity.server);
+                }
                 arcnix_core::automation::target_selection::validate(&s.config,&template,&s.scripts.targets)?;
                 template.snippet = template.render(&s.scripts.values)?;
                 if let Some(job)=&template.backup
@@ -256,6 +289,10 @@ impl Ui {
                     return;
                 }
                 self.state.revise(|s| {
+                    if let Some(proposed) = s.scripts.proposal.as_mut().filter(|p| p.task.is_none())
+                    {
+                        proposed.task = Some(id.clone());
+                    }
                     s.scripts.tasks = history;
                     s.scripts.private_previews.clear();
                     s.scripts.private_failures.clear();
@@ -308,6 +345,33 @@ impl Ui {
     }
     fn submit_script(&self) {
         if !self.state.with(can_submit) {
+            return;
+        }
+        // A proposed task starts only while its proposal still holds (M2a).
+        let refused = self.state.with(|s| {
+            let task = s.scripts.active.as_deref()?;
+            let proposed = proposed_task(s, task)?;
+            let record = s.scripts.tasks.iter().find(|t| t.id == task)?;
+            let targets = record.targets.iter().map(|t| t.id.clone()).collect();
+            let script = s
+                .scripts
+                .template
+                .as_ref()
+                .map(|t| t.snippet.command.clone());
+            crate::copilot_tasks::check_task(
+                s,
+                &proposed.proposal,
+                &targets,
+                script.as_deref().unwrap_or(&proposed.proposal.script),
+            )
+            .err()
+        });
+        if let Some(error) = refused {
+            self.stop_script_queue();
+            self.state.revise(|s| {
+                s.scripts.error = format!("{error:#}");
+                s.dialog_error = format!("{error:#}");
+            });
             return;
         }
         self.state.revise(|s| {
@@ -1148,7 +1212,8 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
                 let schedule = ui.clone();
                 modal(ui.clone(),"Run script on servers",col().class("form-stack").fill((
             row().class("help-heading").fill((text().class("section-title").content(state.map(|s|s.scripts.template.as_ref().map(|t|t.snippet.name.clone()).unwrap_or_default())),crate::help_ui::tip("Check targets",state.map(|s|if s.scripts.template.as_ref().is_some_and(|t|t.configuration.is_some()) {"Preflight uploads a private candidate and saves the original on each server. Review the session-only diff before publishing. The live file is unchanged until execution."} else if s.scripts.template.as_ref().is_some_and(|t|t.recovery.is_some()) {"Preflight freezes a private recovery plan without copying or releasing files. Review residuals and destination. Release verifies exported checksums on the server before deletion."} else if s.scripts.template.as_ref().is_some_and(|t|t.cleanup.is_some()||t.audit_cleanup.is_some()) {"Preflight rechecks candidates and freezes a private server plan. It does not remove records. Review every exact file plan before submitting irreversible server cleanup."} else {"Preflight is read-only. Review every target plan before submitting server jobs. Root or sudo and systemd-run are required."}.to_owned())))),
-            text().class("script-code").selectable(true).content(state.map(|s|s.scripts.template.as_ref().map(|t|t.drill.as_ref().and_then(|j|j.review().ok()).unwrap_or_else(||t.snippet.command.clone())).unwrap_or_default())),
+            crate::copilot_tasks::dialog_part(ui.clone()),
+            text().class(state.map(|s|if crate::copilot_tasks::proposing(s){"hidden"}else{"script-code"}.to_owned())).selectable(true).content(state.map(|s|s.scripts.template.as_ref().map(|t|t.drill.as_ref().and_then(|j|j.review().ok()).unwrap_or_else(||t.snippet.command.clone())).unwrap_or_default())),
             col().class("form-stack").fill((
             text().class("installation-scope hint").content(state.map(|s|s.scripts.template.as_ref().and_then(|t|t.installation.as_ref()).map(|_|i18n::translate("Failed installation can leave partial changes. Review results before retrying; no automatic rollback or removal.")).unwrap_or_default())),
             crate::installation_ui::options(ui.clone()),
@@ -1161,7 +1226,7 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
             row().class("script-actions").fill((text().class("field-label").content(i18n::bind("Parallel submissions")),row().class("script-actions").fill(each(state.map(|s|if s.scripts.template.as_ref().and_then(|t|t.backup.as_ref()).is_some_and(|j|!matches!(j.action,backups::Action::Backup)){vec![1usize]}else{vec![1usize,3,5,8]})).key(|n|*n).children(move|item|{let n=item.value.get();btn(format!("{n}"),move||state.revise(|s|s.scripts.concurrency=n)).class(state.map(move|s|if s.scripts.concurrency==n {"choice active"}else{"choice"}.to_owned()))})),crate::help_ui::group("Parallel submissions",&["Maximum parallel submissions; accepted jobs run independently on all servers","Each server runs one global Arcnix operation at a time. Server locks survive client closure."]))),
             task_target_picker::picker(ui.clone()),
             text().class("hint").content(i18n::bind("Parameters and script text must not contain passwords or tokens. Credentials are used only for this submission.")),
-        )),(btn("Cancel",move||cancel.close_dialog()),btn("Run on a schedule…",move||schedule.schedule_saved_script()).class(state.map(|s|if schedule_ui::schedulable(s){"button"}else{"hidden"}.to_owned())),btn("Check targets",move||prepare.prepare_script(Submission::ReviewBatch)).class("button primary").enabled(state.map(|s|task_target_picker::hidden(s)==0))))
+        )),(btn("Cancel",move||cancel.close_dialog()),btn("Run on a schedule…",move||schedule.schedule_saved_script()).class(state.map(|s|if schedule_ui::schedulable(s)&&!crate::copilot_tasks::proposing(s){"button"}else{"hidden"}.to_owned())),btn("Check targets",move||prepare.prepare_script(Submission::ReviewBatch)).class("button primary").enabled(state.map(|s|task_target_picker::hidden(s)==0))))
             },
         ),
     ))

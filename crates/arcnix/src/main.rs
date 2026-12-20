@@ -1062,6 +1062,9 @@ impl Ui {
                 configuration_backup_ui::forget(s);
             }
             if s.dialog == Some(Dialog::ScriptRun) {
+                if crate::copilot_tasks::proposing(s) {
+                    s.scripts.proposal = None;
+                }
                 s.scripts.credentials.clear();
                 s.scripts.values.clear();
                 s.scripts.preset_selected.clear();

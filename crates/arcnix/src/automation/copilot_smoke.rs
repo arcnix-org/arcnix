@@ -305,7 +305,9 @@ fn start_thread(
         let layout = Layout::open(&base).unwrap();
         let owner = Owner::acquire(&layout).unwrap().unwrap();
         let tools = super::super::copilot_reads::tool_host();
-        let supervisor = Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
+        let supervisor = Supervisor::new(owner, settings, Keys, starter, tools)
+            .with_any_provider()
+            .with_changes(true);
         serve(supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });
@@ -492,6 +494,22 @@ fn blocks_in(received: &str) -> Vec<&str> {
 
 /// Saves the fixture server at Ask before content, with names sent as given.
 fn save_server(path: &Path, profile: &ServerProfile, fingerprint: &str, send_names: bool) {
+    save_server_at(
+        path,
+        profile,
+        fingerprint,
+        send_names,
+        Level::AskBeforeContent,
+    );
+}
+
+fn save_server_at(
+    path: &Path,
+    profile: &ServerProfile,
+    fingerprint: &str,
+    send_names: bool,
+    level: Level,
+) {
     let store = ConfigStore::at(path.to_path_buf());
     let mut config = store.load().unwrap();
     if config
@@ -504,10 +522,7 @@ fn save_server(path: &Path, profile: &ServerProfile, fingerprint: &str, send_nam
     }
     let mut profile = profile.clone();
     let identity = servers::identity(&config, &profile).unwrap();
-    let permission = Permission {
-        level: Level::AskBeforeContent,
-        send_names,
-    };
+    let permission = Permission { level, send_names };
     set_permission(&mut profile, &identity, permission);
     config.servers.retain(|saved| saved.id != profile.id);
     config.servers.push(profile);
@@ -942,6 +957,81 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         |item| matches!(item, Item::Command { command, .. } if command == "rm -rf /srv/smoke")
     ));
     assert!(config_file.exists(), "a draft runs nothing");
+
+    // M2a: with "Ask before changes", a task proposal is shown bound to the server as connected,
+    // the model is told nothing ran, and nothing runs. Lowered again, it can no longer be opened.
+    save_server_at(
+        &settings,
+        &profile,
+        &fingerprint,
+        true,
+        Level::AskBeforeChanges,
+    );
+    app.state = ui_state(&settings, epoch, &authenticated);
+    let task_mark = format!("SMKTASK{run}");
+    let (id, tool) = next("arcnix.task.propose");
+    let (card, receipt) = turn(
+        &mut app,
+        &provider,
+        &mut session,
+        &id,
+        &tool,
+        json!({
+            "name": "Clean up the smoke files",
+            "purpose": "Remove the smoke folder after marking it.",
+            "script": format!("set -eu\ntouch /srv/smoke/{task_mark}\nrm -rf /srv/smoke"),
+            "administrator": true,
+        }),
+        None,
+    );
+    assert!(
+        card.is_none(),
+        "a proposal asks for no consent: nothing is read"
+    );
+    assert!(
+        receipt.contains(r#""proposed":true"#) && receipt.contains(r#""ran":false"#),
+        "{receipt}"
+    );
+    let proposal = app.views[session.as_ref().unwrap()]
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Task(proposal) => Some((**proposal).clone()),
+            _ => None,
+        })
+        .expect("the proposal is shown");
+    assert_eq!(
+        (
+            proposal.identity.server.as_str(),
+            proposal.identity.account.as_str(),
+            proposal.identity.ssh_generation,
+            proposal.identity.authenticated.as_ref(),
+        ),
+        (SERVER, "arcnix", Some(epoch), Some(&authenticated))
+    );
+    assert!(proposal.administrator && proposal.script.contains(&task_mark));
+    assert_eq!(
+        crate::copilot_tasks::problem_within(&app.state, &proposal, true),
+        None,
+        "reviewable while it holds"
+    );
+    let mut reconnected = app.state.clone();
+    reconnected.epoch = epoch + 1;
+    assert_eq!(
+        crate::copilot_tasks::problem_within(&reconnected, &proposal, true),
+        Some(crate::copilot_tasks::STALE)
+    );
+    assert!(
+        config_file.exists() && !srv.join("smoke").join(&task_mark).exists(),
+        "a proposal runs nothing"
+    );
+    save_server(&settings, &profile, &fingerprint, true);
+    app.state = ui_state(&settings, epoch, &authenticated);
+    assert_eq!(
+        crate::copilot_tasks::problem_within(&app.state, &proposal, true),
+        Some(crate::copilot_tasks::NOT_ALLOWED),
+        "lowered, it can no longer be reviewed"
+    );
     assert!(
         !provider.received().contains(LOGIN),
         "the login secret is never sent"

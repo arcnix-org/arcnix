@@ -180,7 +180,8 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
         version: env!("CARGO_PKG_VERSION").into(),
     };
     let tools = super::copilot_reads::tool_host();
-    let supervisor = Supervisor::new(owner, settings, Keychain, starter, tools);
+    let supervisor = Supervisor::new(owner, settings, Keychain, starter, tools)
+        .with_changes(super::COPILOT_TASKS);
     serve(supervisor, &sender, &inputs, &report);
 }
 
