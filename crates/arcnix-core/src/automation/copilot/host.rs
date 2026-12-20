@@ -271,6 +271,9 @@ pub struct Host<H: ToolHost> {
     /// What each server's reads may use, as last seen: its account and connected SSH generation,
     /// authenticated as the identity saved; `None` when it may read through nothing.
     transports: HashMap<String, Option<executor::Identity>>,
+    /// Whether this build lets the copilot propose changes (M2a, the desktop's `copilot-tasks`
+    /// feature). Without it, "Ask before changes" holds as "Ask before reading content".
+    changes: bool,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -344,7 +347,14 @@ impl<H: ToolHost> Host<H> {
             bindings: HashMap::new(),
             returned: HashMap::new(),
             transports: HashMap::new(),
+            changes: false,
         }
+    }
+
+    /// Lets this host register task proposals where a server's level allows them (M2a).
+    pub fn with_changes(mut self, changes: bool) -> Self {
+        self.changes = changes;
+        self
     }
 
     /// Retires this host's connection: its registrations, cards and questions end, and nothing more
@@ -455,7 +465,7 @@ impl<H: ToolHost> Host<H> {
             .cloned()
             .ok_or(Refusal::UnknownServer)?;
         let identity = servers::identity(&config, &profile).ok_or(Refusal::Untrusted)?;
-        let permission = servers::permission(&profile, &identity);
+        let permission = servers::permission(&profile, &identity).within(self.changes);
         if permission.level == Level::Off {
             return Err(Refusal::Off);
         }
@@ -1892,6 +1902,47 @@ pub(crate) mod tests {
             Err(Refusal::Off)
         );
         assert_eq!(asked.lock().unwrap().len(), before, "nothing written");
+    }
+
+    /// M2a's gate: "Ask before changes" registers the task proposal only on a host with changes
+    /// enabled. Without them it registers what "Ask before reading content" does, so a build
+    /// without the feature never offers a change tool, whatever was saved. Lowering the level
+    /// takes the tool away before the next turn.
+    #[test]
+    fn task_proposals_register_only_with_changes_enabled() {
+        let proposes = |asked: &Asked| -> Vec<bool> {
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == "peer/tools/register")
+                .map(|(_, params)| {
+                    params["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == "arcnix.task.propose")
+                })
+                .collect()
+        };
+        let (mut gated, asked, _root) = host(Level::AskBeforeChanges);
+        let Ok(Done::Shown(_)) = gated.handle(send(&gated, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        assert_eq!(registered_tools(&asked), [10]);
+        assert_eq!(proposes(&asked), [false]);
+
+        let (host, asked, _root) = host(Level::AskBeforeChanges);
+        let mut host = host.with_changes(true);
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        assert_eq!(registered_tools(&asked), [11]);
+        assert_eq!(proposes(&asked), [true]);
+        save_server(&host.settings.clone(), 42, Level::AskBeforeContent);
+        host.handle(send(&host, "server-1", Some(&session)))
+            .unwrap();
+        assert_eq!(proposes(&asked), [true, false]);
     }
 
     /// A conversation of the server's earlier identity is never opened again: it is read-only.

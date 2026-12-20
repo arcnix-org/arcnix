@@ -11,6 +11,8 @@ use crate::software::packages::{self, PackageAction};
 pub struct Template {
     source: crate::automation::script_parameters::Source,
     external_recovery_targets: bool,
+    /// The one server this task may target, when it was made for one (a copilot proposal).
+    only_target: Option<String>,
     pub drill: Option<crate::maintenance::recovery_drills::Job>,
     pub installation: Option<crate::software::installers::Definition>,
     pub recovery: Option<crate::maintenance::record_recovery::Job>,
@@ -31,7 +33,9 @@ pub struct ServiceOperation {
 }
 impl Template {
     pub fn allows_target(&self, id: &str) -> bool {
-        (self.configuration_targets.is_empty() || self.configuration_targets.contains_key(id))
+        self.only_target.as_deref().is_none_or(|only| only == id)
+            && (self.configuration_targets.is_empty()
+                || self.configuration_targets.contains_key(id))
             && self.drill.as_ref().is_none_or(|job| {
                 self.external_recovery_targets && job.backup.action.is_restore()
                     || job.backup.policy.servers.iter().any(|server| server == id)
@@ -65,10 +69,19 @@ impl Template {
     pub fn is_cross_server_recovery(&self) -> bool {
         self.external_recovery_targets
     }
+    /// Restricts the task to the one server `id`: target selection offers and accepts no other.
+    pub fn for_only_target(mut self, id: &str) -> Self {
+        self.only_target = Some(id.to_owned());
+        self
+    }
+    pub fn only_target(&self) -> Option<&str> {
+        self.only_target.as_deref()
+    }
     pub fn custom(snippet: Snippet) -> Self {
         Self {
             source: crate::automation::script_parameters::Source::User,
             external_recovery_targets: false,
+            only_target: None,
             drill: None,
             installation: None,
             recovery: None,
@@ -486,6 +499,7 @@ pub fn catalog() -> Vec<Template> {
         )
         .expect("Official installation definition is fixed");
         items.push(Template {
+            only_target: None,
             source: crate::automation::script_parameters::Source::Official,
             external_recovery_targets: false,
             drill: None,
@@ -538,6 +552,7 @@ pub fn catalog() -> Vec<Template> {
         ),
     ] {
         items.push(Template {
+            only_target: None,
             source: crate::automation::script_parameters::Source::Official,
             external_recovery_targets: false,
             drill: None,

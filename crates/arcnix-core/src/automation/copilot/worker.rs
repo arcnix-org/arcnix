@@ -113,6 +113,9 @@ pub enum Item {
     },
     /// A command the model suggested; nothing ran.
     Command { command: String, reason: String },
+    /// A task the model proposed for review (M2a); nothing ran. Kept only in the live
+    /// transcript: a conversation restored from history never offers it again.
+    Task(Box<super::executor::TaskProposal>),
     /// Something the worker tells the person.
     Notice(String),
 }
@@ -145,7 +148,21 @@ pub struct Transcript {
     applied: HashMap<String, u64>,
 }
 
+/// Said in place of a task proposal that can no longer be reviewed.
+pub const PROPOSAL_WITHDRAWN: &str =
+    "A task proposal from before is no longer available here. Ask again to review it.";
+
 impl Transcript {
+    /// Replaces each task proposal with a notice: after a restart, or once its session may not
+    /// continue, nothing can open it any more.
+    pub fn withdraw_proposals(&mut self) {
+        for item in &mut self.items {
+            if matches!(item, Item::Task(_)) {
+                *item = Item::Notice(PROPOSAL_WITHDRAWN.into());
+            }
+        }
+    }
+
     pub fn items(&self) -> &[Item] {
         &self.items
     }
@@ -663,6 +680,9 @@ impl<H: ToolHost> Worker<H> {
     /// server became unavailable): its registration is gone and its open cards are answered
     /// without sending anything. Its transcript stays readable.
     pub fn revoke(&mut self, session_id: &str) {
+        if let Some(transcript) = self.transcripts.get_mut(session_id) {
+            transcript.withdraw_proposals();
+        }
         self.registrations.invalidate(session_id);
         self.voided(self.executor.session_changed(session_id, None));
         self.end_reruns(|card| card.rerun.session_id == session_id);
@@ -674,7 +694,9 @@ impl<H: ToolHost> Worker<H> {
         self.bound
             .iter()
             .map(|(session, bound)| {
-                let transcript = self.transcripts.get(session).cloned().unwrap_or_default();
+                let mut transcript = self.transcripts.get(session).cloned().unwrap_or_default();
+                // A proposal is reviewed only on the connection that made it.
+                transcript.withdraw_proposals();
                 let interrupted = self.running.get(session).and_then(|turn| {
                     transcript.items().iter().find_map(|item| match item {
                         Item::User { turn_id, text, .. } if turn_id == turn => Some(text.clone()),
@@ -1239,6 +1261,13 @@ impl<H: ToolHost> Worker<H> {
                     command: draft.command,
                     reason: draft.reason,
                 });
+            }
+            Handled::Proposed(proposal) => {
+                let transcript = self
+                    .transcripts
+                    .entry(proposal.session_id.clone())
+                    .or_default();
+                transcript.items.push(Item::Task(proposal));
             }
             Handled::Answered(Some(kind)) => {
                 if let Some(notice) = turn_notice(kind) {
@@ -2607,6 +2636,77 @@ mod tests {
         let results = arrived(&asked, "peer/tool/result", 2);
         assert_eq!(results[0]["data"], executor::draft_receipt());
         assert_eq!(worker.cards().count(), 0);
+    }
+
+    /// A task proposal appears once in its conversation, bound to its server, and nothing runs.
+    /// It is reviewable only on the connection that made it: a restart carries a notice in its
+    /// place, and so does revoking its session.
+    #[test]
+    fn a_task_proposal_appears_once_and_is_withdrawn_when_its_session_ends() {
+        let mut world = World::new();
+        let (connection, asked) = runtime(Box::new(faithful));
+        let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(Host));
+        let a = world.a.clone();
+        let tools = super::super::servers::tools(super::super::servers::Permission {
+            level: super::super::servers::Level::AskBeforeChanges,
+            send_names: false,
+        });
+        let binding = bound(&world);
+        worker
+            .open(&mut world.index, &a, binding, host_identity(), tools)
+            .unwrap();
+        let g = worker.generation();
+        let args = json!({
+            "name": "Archive old logs",
+            "purpose": "Compress logs older than 30 days.",
+            "script": "set -eu\nfind /var/log/app -mtime +30 -exec gzip {} +",
+        });
+        let call = json!({
+            "call_id": "call-1", "session_id": a, "turn_id": "T", "tool_call_id": "tc-1",
+            "name": "arcnix.task.propose", "args_digest": args_digest(&args), "args": args,
+            "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
+        });
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call.clone()));
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+        let tasks = |worker: &Worker<Host>| -> Vec<executor::TaskProposal> {
+            worker
+                .transcript(&a)
+                .unwrap()
+                .items()
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Task(proposal) => Some((**proposal).clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let shown = tasks(&worker);
+        assert_eq!(shown.len(), 1, "a repeated delivery shows nothing more");
+        assert_eq!(shown[0].identity, host_identity());
+        assert!(!shown[0].administrator);
+        let results = arrived(&asked, "peer/tool/result", 2);
+        assert_eq!(results[0]["data"], executor::proposal_receipt());
+        assert_eq!(worker.cards().count(), 0);
+
+        let carried = worker.carry();
+        let items = carried[0].transcript.items();
+        assert!(!items.iter().any(|item| matches!(item, Item::Task(_))));
+        assert!(items.contains(&Item::Notice(PROPOSAL_WITHDRAWN.into())));
+        assert_eq!(
+            tasks(&worker).len(),
+            1,
+            "carrying leaves the live one alone"
+        );
+
+        worker.revoke(&a);
+        assert!(tasks(&worker).is_empty());
+        assert!(
+            worker
+                .transcript(&a)
+                .unwrap()
+                .items()
+                .contains(&Item::Notice(PROPOSAL_WITHDRAWN.into()))
+        );
     }
 
     /// An `approval/requested` for a content read whose outcome is unknown, and the calls that

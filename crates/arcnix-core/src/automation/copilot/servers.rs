@@ -75,6 +75,10 @@ pub enum Level {
     /// Plus the content tools, each asking before it sends.
     #[default]
     AskBeforeContent,
+    /// Plus task proposals (M2a): the copilot may prepare a task for the person to review in the
+    /// task dialog. Nothing runs until the person starts it. Only builds with changes enabled
+    /// offer it; elsewhere it holds as [`Level::AskBeforeContent`] (see [`Permission::within`]).
+    AskBeforeChanges,
 }
 
 /// A server's copilot settings.
@@ -86,6 +90,22 @@ pub struct Permission {
     /// off. Off, the context block and tool responses replace them, and `arcnix.files.list` asks
     /// like content.
     pub send_names: bool,
+}
+
+impl Permission {
+    /// The permission as a build applies it: without changes enabled (the `copilot-tasks`
+    /// feature), "Ask before changes" holds as "Ask before reading content", so no build without
+    /// M2a ever registers a change tool, whatever a newer build saved.
+    pub fn within(self, changes: bool) -> Self {
+        Self {
+            level: if self.level == Level::AskBeforeChanges && !changes {
+                Level::AskBeforeContent
+            } else {
+                self.level
+            },
+            ..self
+        }
+    }
 }
 
 impl Default for Permission {
@@ -155,12 +175,12 @@ pub fn tools(permission: Permission) -> BTreeMap<String, ToolClass> {
     let listing = if permission.send_names {
         Some(Metadata)
     } else {
-        (permission.level == Level::AskBeforeContent).then_some(Content)
+        (permission.level >= Level::AskBeforeContent).then_some(Content)
     };
     if let Some(class) = listing {
         tools.insert("arcnix.files.list".to_owned(), class);
     }
-    if permission.level == Level::AskBeforeContent {
+    if permission.level >= Level::AskBeforeContent {
         for name in [
             "arcnix.server.logs",
             "arcnix.files.read",
@@ -169,8 +189,14 @@ pub fn tools(permission: Permission) -> BTreeMap<String, ToolClass> {
             tools.insert(name.to_owned(), Content);
         }
     }
+    if permission.level == Level::AskBeforeChanges {
+        tools.insert(TASK_TOOL.to_owned(), Draft);
+    }
     tools
 }
+
+/// The M2a tool: a task proposal for the person to review (design: Tools, catalog by phase).
+pub const TASK_TOOL: &str = "arcnix.task.propose";
 
 #[cfg(test)]
 mod tests {
@@ -401,5 +427,70 @@ mod tests {
             );
             assert!(low.keys().all(|name| high.contains_key(name)));
         }
+    }
+
+    /// "Ask before changes" registers exactly the default's tools plus the task proposal, a
+    /// draft; no other level registers it.
+    #[test]
+    fn only_ask_before_changes_registers_task_proposals() {
+        for send_names in [false, true] {
+            let at = |level| tools(Permission { level, send_names });
+            let changes = at(Level::AskBeforeChanges);
+            assert_eq!(changes[TASK_TOOL], ToolClass::Draft);
+            let mut without = changes.clone();
+            without.remove(TASK_TOOL);
+            assert_eq!(without, at(Level::AskBeforeContent), "{send_names}");
+            for level in [Level::Off, Level::MetadataOnly, Level::AskBeforeContent] {
+                assert!(!at(level).contains_key(TASK_TOOL), "{level:?}");
+            }
+            assert_eq!(names_sent(&changes), send_names);
+        }
+        assert_eq!(Permission::default().level, Level::AskBeforeContent);
+        assert!(!Permission::default().send_names);
+    }
+
+    /// Without changes enabled, a saved "Ask before changes" holds as the default level, keeping
+    /// its names switch; every other level is unchanged either way.
+    #[test]
+    fn a_build_without_changes_never_registers_them() {
+        for send_names in [false, true] {
+            let saved = Permission {
+                level: Level::AskBeforeChanges,
+                send_names,
+            };
+            assert_eq!(
+                saved.within(false),
+                Permission {
+                    level: Level::AskBeforeContent,
+                    send_names
+                }
+            );
+            assert!(!tools(saved.within(false)).contains_key(TASK_TOOL));
+            assert_eq!(saved.within(true), saved);
+            for level in [Level::Off, Level::MetadataOnly, Level::AskBeforeContent] {
+                let other = Permission { level, send_names };
+                assert_eq!(other.within(false), other);
+                assert_eq!(other.within(true), other);
+            }
+        }
+    }
+
+    /// The level saves as `ask_before_changes` and reads back for its identity only.
+    #[test]
+    fn ask_before_changes_is_saved_per_identity() {
+        let (config, mut profile) = setup();
+        let identity = identity(&config, &profile).unwrap();
+        let changes = Permission {
+            level: Level::AskBeforeChanges,
+            send_names: false,
+        };
+        set_permission(&mut profile, &identity, changes);
+        let text = serde_json::to_string(&profile.copilot).unwrap();
+        assert!(text.contains(r#""level":"ask_before_changes""#), "{text}");
+        let back: ServerCopilot = serde_json::from_str(&text).unwrap();
+        profile.copilot = Some(back);
+        assert_eq!(permission(&profile, &identity), changes);
+        let other = authenticated(&profile, &fingerprint(7));
+        assert_eq!(permission(&profile, &other), Permission::default());
     }
 }

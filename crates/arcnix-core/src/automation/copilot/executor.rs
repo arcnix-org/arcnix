@@ -76,6 +76,22 @@ pub const M1_TOOLS: [&str; 10] = [
     "arcnix.command.draft",
 ];
 
+/// Every tool Arcnix answers: M1's, and M2a's task proposal. A session registers those its
+/// server's permission allows (see [`super::servers::tools`]).
+pub const TOOLS: [&str; 11] = [
+    M1_TOOLS[0],
+    M1_TOOLS[1],
+    M1_TOOLS[2],
+    M1_TOOLS[3],
+    M1_TOOLS[4],
+    M1_TOOLS[5],
+    M1_TOOLS[6],
+    M1_TOOLS[7],
+    M1_TOOLS[8],
+    M1_TOOLS[9],
+    super::servers::TASK_TOOL,
+];
+
 /// How a permitted tool is gated in a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolClass {
@@ -83,7 +99,7 @@ pub enum ToolClass {
     Metadata,
     /// Content: asks each time, with the exact redacted snapshot.
     Content,
-    /// A draft card in the panel; nothing runs.
+    /// A draft card in the panel, or a task proposal; nothing runs.
     Draft,
 }
 
@@ -417,6 +433,34 @@ pub enum Handled {
     Replayed(Option<Kind>),
     /// A command draft was answered at once with its receipt; the panel shows it.
     Drafted(Box<CommandDraft>),
+    /// A task proposal was answered at once with its receipt; the panel shows it.
+    Proposed(Box<TaskProposal>),
+}
+
+/// A task the model prepared for the person to review in the task dialog (M2a). Nothing runs:
+/// the person may edit it, cancel it or start it, and the model is never told which.
+///
+/// It is bound to the server the call's session is bound to, as it was connected when the call
+/// arrived: the account, the SSH generation and the identity that connection authenticated. The
+/// task dialog opens it only while all of them still hold, and checks them again before the task
+/// is checked and started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskProposal {
+    pub call_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub name: String,
+    pub purpose: String,
+    /// The script as the model wrote it: see [`super::args`].
+    pub script: String,
+    pub administrator: bool,
+    /// The server, as connected when the call arrived.
+    pub identity: Identity,
+}
+
+/// What the model gets for a task proposal: shown for review, and nothing ran.
+pub fn proposal_receipt() -> Value {
+    serde_json::json!({"proposed": true, "ran": false})
 }
 
 /// A command the model suggested, for the person to review. Nothing runs.
@@ -815,6 +859,41 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 },
             );
             match (problem, args) {
+                // A proposal reads nothing either, but it is bound to the server as connected now:
+                // a server that is not cannot have a task reviewed for it.
+                (
+                    None,
+                    Some(Args::Task {
+                        name,
+                        purpose,
+                        script,
+                        administrator,
+                    }),
+                ) => {
+                    if !identity.connected() {
+                        return Err(self.answer(
+                            &mut inner,
+                            &call.call_id,
+                            Err(Kind::NotConnected),
+                        ));
+                    }
+                    let proposal = TaskProposal {
+                        call_id: call.call_id.clone(),
+                        session_id: call.session_id.clone(),
+                        turn_id: call.turn_id.clone(),
+                        name,
+                        purpose,
+                        script,
+                        administrator,
+                        identity,
+                    };
+                    Err(
+                        match self.answer(&mut inner, &call.call_id, Ok(proposal_receipt())) {
+                            Handled::Answered(None) => Handled::Proposed(Box::new(proposal)),
+                            other => other,
+                        },
+                    )
+                }
                 // A draft reads nothing: it is answered at once and shown.
                 (None, Some(Args::Draft { command, reason })) => {
                     let draft = CommandDraft {
@@ -1347,7 +1426,7 @@ impl Inner {
 
     /// The binding of a new call, or why the call cannot be bound.
     fn bind(&self, call: &Call, generation: u64) -> Result<Binding, Kind> {
-        if !M1_TOOLS.contains(&call.name.as_str()) {
+        if !TOOLS.contains(&call.name.as_str()) {
             return Err(Kind::NotApproved);
         }
         let session = self
@@ -2947,5 +3026,108 @@ mod tests {
         assert_eq!(rig.sink.results()[0]["data"], draft_receipt());
         assert_eq!(rig.deliver(&draft), Handled::Replayed(None));
         assert_eq!(rig.host.reads(), 0);
+    }
+
+    fn task_args() -> Value {
+        json!({
+            "name": "Archive old logs",
+            "purpose": "Compress application logs older than 30 days.",
+            "script": "set -eu\nfind /var/log/app -name '*.log' -mtime +30 \\\n  -exec gzip {} +",
+            "administrator": true,
+        })
+    }
+
+    /// With "Ask before changes": a proposal reads nothing and runs nothing. It is answered at once
+    /// with a receipt that says nothing ran, and shown bound to its session's server as connected
+    /// at the call. A repeated delivery gets the receipt again, not a second proposal.
+    #[test]
+    fn a_task_proposal_is_bound_to_its_server_and_answered_at_once() {
+        let rig = rig();
+        with_session(&rig.executor, |state| {
+            state
+                .tools
+                .insert(super::super::servers::TASK_TOOL.into(), ToolClass::Draft);
+        });
+        let call = frame("S", super::super::servers::TASK_TOOL, task_args());
+        let Handled::Proposed(proposal) = rig.deliver(&call) else {
+            panic!("a proposal")
+        };
+        assert_eq!(proposal.call_id, call["call_id"].as_str().unwrap());
+        assert_eq!(proposal.session_id, "S");
+        assert_eq!(proposal.turn_id, call["turn_id"].as_str().unwrap());
+        assert_eq!(proposal.name, "Archive old logs");
+        assert!(proposal.script.contains('\n') && proposal.administrator);
+        assert_eq!(
+            proposal.identity,
+            Identity {
+                server: "web-01".into(),
+                account: "deploy".into(),
+                ssh_generation: Some(1),
+                authenticated: Some(auth()),
+            }
+        );
+        assert_eq!(rig.host.reads(), 0);
+        assert_eq!(rig.sink.results().len(), 1);
+        assert_eq!(rig.sink.results()[0]["data"], proposal_receipt());
+        assert_eq!(proposal_receipt()["ran"], json!(false));
+        assert_eq!(rig.deliver(&call), Handled::Replayed(None));
+        assert_eq!(rig.sink.results().len(), 2);
+        assert_eq!(rig.host.reads(), 0);
+    }
+
+    /// Without the level the tool is not permitted, even within a running turn; a server that is
+    /// not connected as its identity gets no proposal; malformed arguments are refused.
+    #[test]
+    fn a_task_proposal_needs_its_level_a_connection_and_valid_arguments() {
+        let rig = rig();
+        let propose = |args: Value| frame("S", super::super::servers::TASK_TOOL, args);
+        assert_eq!(
+            rig.deliver(&propose(task_args())),
+            Handled::Answered(Some(Kind::NotPermitted)),
+            "the default level registers no proposal"
+        );
+        with_session(&rig.executor, |state| {
+            state
+                .tools
+                .insert(super::super::servers::TASK_TOOL.into(), ToolClass::Draft);
+        });
+        let mut extra = task_args();
+        extra["server"] = json!("web-02");
+        assert_eq!(
+            rig.deliver(&propose(extra)),
+            Handled::Answered(Some(Kind::InvalidArgs)),
+            "no argument selects a server"
+        );
+        let mut multiline_name = task_args();
+        multiline_name["name"] = json!("a\nb");
+        assert_eq!(
+            rig.deliver(&propose(multiline_name)),
+            Handled::Answered(Some(Kind::InvalidArgs))
+        );
+        with_session(&rig.executor, |state| {
+            state.identity.ssh_generation = None;
+            state.identity.authenticated = None;
+        });
+        assert_eq!(
+            rig.deliver(&propose(task_args())),
+            Handled::Answered(Some(Kind::NotConnected))
+        );
+        // Lowered again: refused within the same turn.
+        with_session(&rig.executor, |state| {
+            state.identity = session("web-01").identity;
+            state.tools.remove(super::super::servers::TASK_TOOL);
+        });
+        assert_eq!(
+            rig.deliver(&propose(task_args())),
+            Handled::Answered(Some(Kind::NotPermitted))
+        );
+        assert_eq!(rig.host.reads(), 0);
+        assert!(
+            rig.sink
+                .results()
+                .iter()
+                .all(|result| result.get("data").is_none()),
+            "no receipt for a refused proposal"
+        );
     }
 }
