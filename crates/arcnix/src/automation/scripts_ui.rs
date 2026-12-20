@@ -39,24 +39,11 @@ pub(crate) struct ScriptsState {
     pub private_previews: HashMap<(String, String), String>,
     /// Why a configuration preview failed, from the server; session only.
     pub private_failures: HashMap<(String, String), String>,
-    /// The copilot's task proposal the dialog shows, and then the task made from it (M2a): it is
-    /// checked again before the task is checked and before it starts.
-    pub proposal: Option<Proposed>,
-}
-
-/// A copilot task proposal in the task dialog, and the task id once its targets were checked.
-#[derive(Clone)]
-pub(crate) struct Proposed {
-    pub task: Option<String>,
-    pub proposal: arcnix_core::automation::copilot::executor::TaskProposal,
-}
-
-/// The proposal the active task was made from, if it was.
-fn proposed_task<'a>(s: &'a State, task: &str) -> Option<&'a Proposed> {
-    s.scripts
-        .proposal
-        .as_ref()
-        .filter(|proposed| proposed.task.as_deref() == Some(task))
+    /// The copilot task proposal the dialog shows (M2a): only which one. Its entry in the
+    /// copilot's registry decides, at Check targets and at the start, whether it may go on.
+    pub proposal: Option<crate::copilot_tasks::Key>,
+    /// The user ID each prepared target would run as, by task and server; session only.
+    pub runs_as: HashMap<(String, String), u32>,
 }
 pub(crate) fn busy(s: &State) -> bool {
     s.scripts.active.is_some()
@@ -105,6 +92,7 @@ fn can_submit(s: &State) -> bool {
     s.scripts.prepared
         && !s.scripts.submitted
         && s.scripts.history_writable
+        && crate::copilot_tasks::startable(s)
         && s.scripts.tasks.iter().any(|task| {
             Some(&task.id) == s.scripts.active.as_ref()
                 && task
@@ -203,14 +191,7 @@ impl Ui {
         self.state.revise(|s| {
             s.scripts.template = Some(template);
             // Set again by the copilot's review, after this: any other script is not a proposal.
-            // A task already made from one keeps its proposal until it starts.
-            if s.scripts
-                .proposal
-                .as_ref()
-                .is_some_and(|p| p.task.is_none())
-            {
-                s.scripts.proposal = None;
-            }
+            s.scripts.proposal = None;
             s.scripts.preset_selected.clear();
             s.scripts.preset_name.clear();
             s.scripts.values = values;
@@ -229,6 +210,8 @@ impl Ui {
                     .as_ref()
                     .is_some_and(|template| template.snippet.id == "builtin:compose-application")
             });
+        // What a proposal depends on may have changed since its dialog opened.
+        self.state.revise(crate::copilot_tasks::sweep);
         let result = (|| -> anyhow::Result<_> {
             anyhow::ensure!(
                 self.writable.get() && self.state.with(|s| s.scripts.history_writable),
@@ -241,11 +224,10 @@ impl Ui {
                 }
                 let mut template = s.scripts.template.clone().ok_or_else(|| anyhow::anyhow!("Choose a script"))?;
                 anyhow::ensure!(task_target_picker::hidden(s)==0,"Review hidden selected servers before checking targets");
-                if let Some(proposed) = s.scripts.proposal.as_ref().filter(|p| p.task.is_none()) {
-                    crate::copilot_tasks::check_task(s, &proposed.proposal, &s.scripts.targets, &template.snippet.command)?;
+                if let Some(key) = &s.scripts.proposal {
+                    let server = crate::copilot_tasks::check_targets(s, key, &s.scripts.targets, &template.snippet.command)?;
                     // The script as the person left it: its revision is its own.
-                    template = Template::custom(template.snippet.clone())
-                        .for_only_target(&proposed.proposal.identity.server);
+                    template = Template::custom(template.snippet.clone()).for_only_target(&server);
                 }
                 arcnix_core::automation::target_selection::validate(&s.config,&template,&s.scripts.targets)?;
                 template.snippet = template.render(&s.scripts.values)?;
@@ -289,9 +271,8 @@ impl Ui {
                     return;
                 }
                 self.state.revise(|s| {
-                    if let Some(proposed) = s.scripts.proposal.as_mut().filter(|p| p.task.is_none())
-                    {
-                        proposed.task = Some(id.clone());
+                    if let Some(key) = s.scripts.proposal.take() {
+                        crate::copilot_tasks::checked(s, &key, &id);
                     }
                     s.scripts.tasks = history;
                     s.scripts.private_previews.clear();
@@ -347,33 +328,25 @@ impl Ui {
         if !self.state.with(can_submit) {
             return;
         }
-        // A proposed task starts only while its proposal still holds (M2a).
-        let refused = self.state.with(|s| {
-            let task = s.scripts.active.as_deref()?;
-            let proposed = proposed_task(s, task)?;
-            let record = s.scripts.tasks.iter().find(|t| t.id == task)?;
-            let targets = record.targets.iter().map(|t| t.id.clone()).collect();
-            let script = s
-                .scripts
-                .template
-                .as_ref()
-                .map(|t| t.snippet.command.clone());
-            crate::copilot_tasks::check_task(
-                s,
-                &proposed.proposal,
-                &targets,
-                script.as_deref().unwrap_or(&proposed.proposal.script),
-            )
-            .err()
-        });
-        if let Some(error) = refused {
-            self.stop_script_queue();
-            self.state.revise(|s| {
-                s.scripts.error = format!("{error:#}");
-                s.dialog_error = format!("{error:#}");
-            });
-            return;
-        }
+        // A proposed task starts only while its proposal still holds, and only once (M2a): the
+        // start is the last check, and it fails closed.
+        self.state.revise(crate::copilot_tasks::sweep);
+        let proposal = match self.state.with(|s| {
+            s.scripts
+                .active
+                .as_deref()
+                .map_or(Ok(None), |task| crate::copilot_tasks::check_start(s, task))
+        }) {
+            Ok(proposal) => proposal,
+            Err(error) => {
+                self.stop_script_queue();
+                self.state.revise(|s| {
+                    s.scripts.error = format!("{error:#}");
+                    s.dialog_error = format!("{error:#}");
+                });
+                return;
+            }
+        };
         self.state.revise(|s| {
             if let Some(task) = s
                 .scripts
@@ -392,10 +365,16 @@ impl Ui {
             self.stop_script_queue();
             return;
         }
+        // Consumed before the start is sent: whatever its outcome, it never starts another task.
+        self.state.revise(|s| {
+            if let Some(key) = &proposal {
+                crate::copilot_tasks::consume(s, key);
+            }
+            s.scripts.submitted = true;
+        });
         if let Some(controller) = self.batch_controller.borrow().as_ref() {
             let _ = controller.decision.send(true);
         }
-        self.state.revise(|s| s.scripts.submitted = true);
     }
     pub(crate) fn stop_script_queue(&self) {
         if let Some(controller) = self.batch_controller.borrow().as_ref() {
@@ -529,6 +508,12 @@ pub(crate) fn event(ui: &Ui, event: batch_worker::Event) {
                 t.remote_directory = directory;
             }
         }
+        batch_worker::Event::RunsAs { task, id, uid } => {
+            s.scripts
+                .runs_as
+                .retain(|(known, _), _| s.scripts.tasks.iter().any(|t| &t.id == known));
+            s.scripts.runs_as.insert((task, id), uid);
+        }
         batch_worker::Event::Target {
             task,
             id,
@@ -561,6 +546,7 @@ pub(crate) fn event(ui: &Ui, event: batch_worker::Event) {
             }
         }
         batch_worker::Event::Complete(id) => {
+            crate::copilot_tasks::task_ended(s, &id);
             if s.scripts.active.as_ref() == Some(&id) {
                 s.scripts.active = None;
                 s.scripts.prepared = false;
@@ -875,6 +861,7 @@ fn recent_tasks(ui: Ui) -> impl Widget {
         text().class(state.map(|s|if s.scripts.error.is_empty(){"hidden"}else{"form-error"}.to_owned())).content(state.map(|s|s.scripts.error.clone())),
         when(state.map(|s|s.scripts.tasks.is_empty()),||text().class("context-hint").content(i18n::bind("Run a script to create your first task."))),
         when(state.map(busy),move||{let submit=submit.clone();let stop=stop.clone();row().class("global-toolbar").fill((
+            crate::copilot_tasks::start_notice(submit.clone()),
             btn("Execute ready targets",move||submit.submit_script()).class("button primary").enabled(state.map(can_submit)),
             btn("Stop pending targets",move||stop.stop_script_queue()),
             text().class("subtle").content(i18n::bind("Already submitted server jobs continue running.")),
@@ -1079,6 +1066,7 @@ fn desktop_task(ui: Ui, id: String) -> impl Widget {
             }),
         )),
         (
+            crate::copilot_tasks::start_notice(submit.clone()),
             when(
                 state.map(move |s| {
                     !busy(s)

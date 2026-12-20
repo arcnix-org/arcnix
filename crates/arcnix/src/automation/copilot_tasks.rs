@@ -4,15 +4,25 @@
 //!
 //! A proposal is bound to the server its conversation is bound to, as connected when the model
 //! proposed it: the account, the SSH generation and the identity that connection authenticated
-//! ([`TaskProposal::identity`]). [`problem`] checks that binding again, with the server's level, at
-//! each step that matters: opening the dialog, checking the targets and starting the task. A
-//! proposal never follows the selection: the dialog's only target is the proposal's own server,
-//! and any other is refused. After a reconnect, an identity or account change, a lowered level
-//! or a disconnect the proposal is stale, and the person asks the copilot again.
+//! ([`TaskProposal::identity`]). It never follows the selection: the dialog's only target is the
+//! proposal's own server.
+//!
+//! Each proposal has one entry in [`Registry`], kept in the window's copilot state, and the entry
+//! alone decides what may happen to it. The task dialog keeps only its [`Key`], never a copy that
+//! could authorize anything. Its [`Stage`] moves forward: Not run, Under review, Checked, then
+//! Submitted, or Dismissed, or Expired. The last three are final. A proposal expires for good
+//! once its runtime restarts, its session is revoked, its server no longer allows proposals, or
+//! its connection, account or identity changes; undoing what expired it revives nothing. Each
+//! step (review, Check targets, the start) checks the entry again, and the start consumes it, so
+//! a proposal starts at most one task.
+use std::collections::HashMap;
+
 use arcnix_core::automation::copilot::executor::TaskProposal;
 use arcnix_core::automation::copilot::servers::Level;
+use arcnix_core::automation::copilot::worker::Item;
 use arcnix_core::automation::operations::Snippet;
 use arcnix_core::automation::scripts::Template;
+use arcnix_core::automation::tasks::Status;
 
 use crate::*;
 
@@ -25,14 +35,107 @@ pub(crate) const STALE: &str = "The server is no longer connected as it was when
 pub(crate) const NOT_ALLOWED: &str = "This server no longer allows task proposals. Change its copilot access to Ask before changes, then ask again.";
 pub(crate) const ONLY_TARGET: &str = "A proposed task runs only on the server it was proposed for.";
 pub(crate) const BUSY: &str = "Finish or close the current task dialog first.";
+/// The runtime restarted, the session was revoked, or the proposal is gone from it.
+pub(crate) const WITHDRAWN: &str = arcnix_core::automation::copilot::worker::PROPOSAL_WITHDRAWN;
+pub(crate) const SUBMITTED: &str =
+    "This proposal was already submitted. Its task record shows what happened.";
+pub(crate) const DISMISSED: &str = "This proposal was dismissed.";
+pub(crate) const NOT_REVIEWING: &str = "Review this proposal from its card again.";
 
-/// Why `proposal` cannot be reviewed or started now, or `None` when it can: this build allows
-/// task proposals, its server is the one shown, still connected as the proposal was bound, and
-/// still set to "Ask before changes".
-pub(crate) fn problem(s: &State, proposal: &TaskProposal) -> Option<&'static str> {
-    problem_within(s, proposal, super::COPILOT_TASKS)
+/// Which proposal: its conversation, turn and tool call.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Key {
+    pub(crate) session: String,
+    pub(crate) turn: String,
+    pub(crate) call: String,
 }
 
+impl Key {
+    pub(crate) fn of(proposal: &TaskProposal) -> Self {
+        Self {
+            session: proposal.session_id.clone(),
+            turn: proposal.turn_id.clone(),
+            call: proposal.call_id.clone(),
+        }
+    }
+}
+
+/// Where a proposal is in its life. Submitted, Dismissed and Expired are final.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// Not run, offered for review.
+    Open,
+    /// Its task dialog is open.
+    Reviewing,
+    /// Its targets were checked: its task waits for the person's start.
+    Checked,
+    /// The person started its task. Never offered again, whatever the task's outcome: the task
+    /// record says how it went.
+    Submitted,
+    Dismissed,
+    /// No longer valid, and why.
+    Expired(&'static str),
+}
+
+/// A proposal as this window tracks it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Tracked {
+    pub(crate) proposal: TaskProposal,
+    pub(crate) stage: Stage,
+    /// The task its targets were checked for: once it has one, only that task's start can
+    /// consume it.
+    pub(crate) task: Option<String>,
+    /// The runtime it came from: its recipient and connection generation.
+    pub(crate) runtime: Option<(String, u64)>,
+    /// Why the last attempt to review it was refused, while that may pass (another server shown,
+    /// another dialog open).
+    pub(crate) problem: Option<&'static str>,
+}
+
+impl Tracked {
+    fn live(&self) -> bool {
+        matches!(self.stage, Stage::Open | Stage::Reviewing | Stage::Checked)
+    }
+
+    fn expire(&mut self, why: &'static str) {
+        if self.live() {
+            self.stage = Stage::Expired(why);
+            self.problem = None;
+        }
+    }
+}
+
+pub(crate) type Registry = HashMap<Key, Tracked>;
+
+/// What the card shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Shown {
+    NotRun,
+    UnderReview,
+    Checked,
+    Submitted,
+    Dismissed,
+    Expired(&'static str),
+}
+
+/// Why `proposal` no longer holds, whatever server is shown: this build allows task proposals,
+/// its server is still connected as the proposal was bound, and still set to "Ask before
+/// changes". Each of these, once lost, expires the proposal for good.
+pub(crate) fn revoked(s: &State, proposal: &TaskProposal, tasks: bool) -> Option<&'static str> {
+    if !tasks {
+        return Some(UNAVAILABLE);
+    }
+    let Some(permission) = super::copilot_desktop::held_permission(s, &proposal.identity) else {
+        return Some(STALE);
+    };
+    if permission.within(tasks).level != Level::AskBeforeChanges {
+        return Some(NOT_ALLOWED);
+    }
+    None
+}
+
+/// Why `proposal` cannot be reviewed or started now, or `None` when it can: it holds, and its
+/// server is the one shown.
 pub(crate) fn problem_within(
     s: &State,
     proposal: &TaskProposal,
@@ -44,13 +147,322 @@ pub(crate) fn problem_within(
     if s.selected.as_deref() != Some(proposal.identity.server.as_str()) {
         return Some(SWITCH);
     }
-    let Some(permission) = super::copilot_desktop::held_permission(s, &proposal.identity) else {
-        return Some(STALE);
-    };
-    if permission.within(tasks).level != Level::AskBeforeChanges {
-        return Some(NOT_ALLOWED);
+    revoked(s, proposal, tasks)
+}
+
+/// The running runtime: its recipient and connection generation.
+fn runtime(s: &State) -> Option<(String, u64)> {
+    s.copilot
+        .destination
+        .as_ref()
+        .map(|destination| (destination.recipient.clone(), destination.generation))
+}
+
+/// Takes in what the copilot thread reported: each new proposal is tracked, and each one its
+/// runtime no longer offers expires for good. A proposal is offered only by the runtime that made
+/// it, live in its conversation: a restart, another provider or recipient, a revoked session or a
+/// lowered level withdraws it.
+pub(crate) fn observe(s: &mut State) {
+    observe_within(s, super::COPILOT_TASKS);
+}
+
+pub(crate) fn observe_within(s: &mut State, tasks: bool) {
+    let now = runtime(s);
+    let views = std::sync::Arc::clone(&s.copilot.views);
+    let mut offered = HashMap::new();
+    for view in views.values() {
+        for item in &view.items {
+            if let Item::Task {
+                proposal,
+                withdrawn,
+            } = item
+            {
+                let key = Key::of(proposal);
+                offered.insert(key.clone(), !*withdrawn);
+                s.copilot.proposals.entry(key).or_insert_with(|| Tracked {
+                    proposal: (**proposal).clone(),
+                    stage: Stage::Open,
+                    task: None,
+                    runtime: now.clone(),
+                    problem: None,
+                });
+            }
+        }
     }
-    None
+    for (key, tracked) in &mut s.copilot.proposals {
+        if offered.get(key) != Some(&true) || now.is_none() || tracked.runtime != now {
+            tracked.expire(WITHDRAWN);
+        }
+    }
+    sweep_within(s, tasks);
+}
+
+/// Expires, for good, each live proposal that no longer holds. Run whenever what it depends on
+/// may have changed (a saved server, settings or host key) and before each step, so that undoing
+/// a change never revives a proposal.
+pub(crate) fn sweep(s: &mut State) {
+    sweep_within(s, super::COPILOT_TASKS);
+}
+
+pub(crate) fn sweep_within(s: &mut State, tasks: bool) {
+    let lost: Vec<(Key, &'static str)> = s
+        .copilot
+        .proposals
+        .iter()
+        .filter(|(_, tracked)| tracked.live())
+        .filter_map(|(key, tracked)| {
+            revoked(s, &tracked.proposal, tasks).map(|why| (key.clone(), why))
+        })
+        .collect();
+    for (key, why) in lost {
+        if let Some(tracked) = s.copilot.proposals.get_mut(&key) {
+            tracked.expire(why);
+        }
+    }
+}
+
+/// Whether the task dialog shows `key` now.
+fn in_dialog(s: &State, key: &Key) -> bool {
+    s.dialog == Some(Dialog::ScriptRun) && s.scripts.proposal.as_ref() == Some(key)
+}
+
+/// What the card for `key` shows. A proposal that no longer holds shows as expired at once,
+/// before the next step expires it for good.
+pub(crate) fn shown(s: &State, key: &Key) -> Shown {
+    shown_within(s, key, super::COPILOT_TASKS)
+}
+
+pub(crate) fn shown_within(s: &State, key: &Key, tasks: bool) -> Shown {
+    let Some(tracked) = s.copilot.proposals.get(key) else {
+        return Shown::Expired(WITHDRAWN);
+    };
+    if tracked.live()
+        && let Some(why) = revoked(s, &tracked.proposal, tasks)
+    {
+        return Shown::Expired(why);
+    }
+    match &tracked.stage {
+        Stage::Open => Shown::NotRun,
+        Stage::Reviewing if in_dialog(s, key) => Shown::UnderReview,
+        // Its dialog was replaced without being closed: it may be reviewed again.
+        Stage::Reviewing => Shown::NotRun,
+        Stage::Checked => Shown::Checked,
+        Stage::Submitted => Shown::Submitted,
+        Stage::Dismissed => Shown::Dismissed,
+        Stage::Expired(why) => Shown::Expired(why),
+    }
+}
+
+/// Why `key` cannot be opened for review now; otherwise it is under review from now on, and its
+/// template is returned for the dialog.
+pub(crate) fn begin_review(s: &mut State, key: &Key) -> Result<Template, &'static str> {
+    begin_review_within(s, key, super::COPILOT_TASKS)
+}
+
+pub(crate) fn begin_review_within(
+    s: &mut State,
+    key: &Key,
+    tasks: bool,
+) -> Result<Template, &'static str> {
+    sweep_within(s, tasks);
+    let busy = super::scripts_ui::busy(s) || s.dialog.is_some();
+    let Some(tracked) = s.copilot.proposals.get(key) else {
+        return Err(WITHDRAWN);
+    };
+    let refused = match tracked.stage {
+        Stage::Open | Stage::Reviewing if busy => Some(BUSY),
+        Stage::Open | Stage::Reviewing => problem_within(s, &tracked.proposal, tasks),
+        Stage::Checked => Some(BUSY),
+        Stage::Submitted => Some(SUBMITTED),
+        Stage::Dismissed => Some(DISMISSED),
+        Stage::Expired(why) => Some(why),
+    };
+    let tracked = s
+        .copilot
+        .proposals
+        .get_mut(key)
+        .expect("tracked just above");
+    if let Some(why) = refused {
+        if tracked.live() {
+            tracked.problem = Some(why);
+        }
+        return Err(why);
+    }
+    tracked.stage = Stage::Reviewing;
+    tracked.problem = None;
+    Ok(template(&tracked.proposal))
+}
+
+/// The task dialog closed before its targets were checked: the proposal may be reviewed again,
+/// while it holds.
+pub(crate) fn end_review(s: &mut State) {
+    end_review_within(s, super::COPILOT_TASKS);
+}
+
+pub(crate) fn end_review_within(s: &mut State, tasks: bool) {
+    if let Some(key) = s.scripts.proposal.take()
+        && let Some(tracked) = s.copilot.proposals.get_mut(&key)
+        && tracked.stage == Stage::Reviewing
+    {
+        tracked.stage = Stage::Open;
+    }
+    sweep_within(s, tasks);
+}
+
+/// The proposal the dialog shows, checked again before its targets are: under review in this
+/// dialog, still holding, with its own server as the only target, and a script the dialog
+/// accepts. Returns the server.
+pub(crate) fn check_targets(
+    s: &State,
+    key: &Key,
+    targets: &HashSet<String>,
+    script: &str,
+) -> anyhow::Result<String> {
+    check_targets_within(s, key, targets, script, super::COPILOT_TASKS)
+}
+
+pub(crate) fn check_targets_within(
+    s: &State,
+    key: &Key,
+    targets: &HashSet<String>,
+    script: &str,
+    tasks: bool,
+) -> anyhow::Result<String> {
+    let tracked = s
+        .copilot
+        .proposals
+        .get(key)
+        .ok_or_else(|| anyhow::anyhow!("{}", i18n::translate(WITHDRAWN)))?;
+    let refused = match tracked.stage {
+        Stage::Reviewing if in_dialog(s, key) => problem_within(s, &tracked.proposal, tasks),
+        Stage::Expired(why) => Some(why),
+        Stage::Submitted => Some(SUBMITTED),
+        _ => Some(NOT_REVIEWING),
+    };
+    if let Some(why) = refused {
+        anyhow::bail!("{}", i18n::translate(why));
+    }
+    let server = &tracked.proposal.identity.server;
+    anyhow::ensure!(
+        targets.len() == 1 && targets.contains(server),
+        "{}",
+        i18n::translate(ONLY_TARGET)
+    );
+    arcnix_core::automation::operations::validate_command(script)?;
+    Ok(server.clone())
+}
+
+/// Its targets were checked for `task`: only that task's start can consume it now.
+pub(crate) fn checked(s: &mut State, key: &Key, task: &str) {
+    if let Some(tracked) = s.copilot.proposals.get_mut(key)
+        && tracked.stage == Stage::Reviewing
+    {
+        tracked.stage = Stage::Checked;
+        tracked.task = Some(task.to_owned());
+    }
+}
+
+/// The proposal `task` was made from, if it was one.
+fn made(s: &State, task: &str) -> Option<Key> {
+    s.copilot
+        .proposals
+        .iter()
+        .find(|(_, tracked)| tracked.task.as_deref() == Some(task))
+        .map(|(key, _)| key.clone())
+}
+
+/// Before `task` starts: `Ok(None)` for a task no proposal made, `Ok(Some(key))` when its proposal
+/// was checked for it and still holds, on its own server only. Anything else refuses: the start
+/// is the last boundary, and it fails closed.
+pub(crate) fn check_start(s: &State, task: &str) -> anyhow::Result<Option<Key>> {
+    check_start_within(s, task, super::COPILOT_TASKS)
+}
+
+pub(crate) fn check_start_within(
+    s: &State,
+    task: &str,
+    tasks: bool,
+) -> anyhow::Result<Option<Key>> {
+    let Some(key) = made(s, task) else {
+        return Ok(None);
+    };
+    let tracked = &s.copilot.proposals[&key];
+    let refused = match tracked.stage {
+        Stage::Checked => problem_within(s, &tracked.proposal, tasks),
+        Stage::Submitted => Some(SUBMITTED),
+        Stage::Expired(why) => Some(why),
+        _ => Some(NOT_REVIEWING),
+    };
+    if let Some(why) = refused {
+        anyhow::bail!("{}", i18n::translate(why));
+    }
+    let record = s
+        .scripts
+        .tasks
+        .iter()
+        .find(|record| record.id == task)
+        .ok_or_else(|| anyhow::anyhow!("{}", i18n::translate(NOT_REVIEWING)))?;
+    anyhow::ensure!(
+        record.targets.len() == 1 && record.targets[0].id == tracked.proposal.identity.server,
+        "{}",
+        i18n::translate(ONLY_TARGET)
+    );
+    Ok(Some(key))
+}
+
+/// The start of its task was sent: the proposal is consumed, whatever the task's outcome.
+pub(crate) fn consume(s: &mut State, key: &Key) {
+    if let Some(tracked) = s.copilot.proposals.get_mut(key)
+        && tracked.stage == Stage::Checked
+    {
+        tracked.stage = Stage::Submitted;
+    }
+}
+
+/// `task` ended. Never started, its proposal may be reviewed again while it holds.
+pub(crate) fn task_ended(s: &mut State, task: &str) {
+    task_ended_within(s, task, super::COPILOT_TASKS);
+}
+
+pub(crate) fn task_ended_within(s: &mut State, task: &str, tasks: bool) {
+    if let Some(key) = made(s, task)
+        && let Some(tracked) = s.copilot.proposals.get_mut(&key)
+        && tracked.stage == Stage::Checked
+    {
+        tracked.stage = Stage::Open;
+        tracked.task = None;
+    }
+    sweep_within(s, tasks);
+}
+
+/// Dismissed, for good, unless its dialog is open or its targets were checked.
+pub(crate) fn dismiss(s: &mut State, key: &Key) {
+    let open = !in_dialog(s, key);
+    if let Some(tracked) = s.copilot.proposals.get_mut(key)
+        && matches!(tracked.stage, Stage::Open | Stage::Reviewing)
+        && open
+    {
+        tracked.stage = Stage::Dismissed;
+        tracked.problem = None;
+    }
+}
+
+/// Whether the active task may be started, as far as its proposal goes.
+pub(crate) fn startable(s: &State) -> bool {
+    s.scripts
+        .active
+        .as_deref()
+        .is_none_or(|task| check_start(s, task).is_ok())
+}
+
+/// The task the card's View task opens: its record, while the history keeps it.
+pub(crate) fn task_of(s: &State, key: &Key) -> Option<String> {
+    let task = s.copilot.proposals.get(key)?.task.clone()?;
+    s.scripts
+        .tasks
+        .iter()
+        .any(|record| record.id == task)
+        .then_some(task)
 }
 
 /// The script's first lines, and how many more it has.
@@ -74,54 +486,107 @@ pub(crate) fn template(proposal: &TaskProposal) -> Template {
     .for_only_target(&proposal.identity.server)
 }
 
-/// Before the task dialog checks or starts a proposed task: the proposal still holds, its only
-/// target is its own server, and the script, as the person may have edited it, is one the dialog
-/// accepts.
-pub(crate) fn check_task(
-    s: &State,
-    proposal: &TaskProposal,
-    targets: &HashSet<String>,
-    script: &str,
-) -> anyhow::Result<()> {
-    if let Some(problem) = problem(s, proposal) {
-        anyhow::bail!("{}", i18n::translate(problem));
-    }
-    anyhow::ensure!(
-        targets.len() == 1 && targets.contains(&proposal.identity.server),
-        "{}",
-        i18n::translate(ONLY_TARGET)
-    );
-    arcnix_core::automation::operations::validate_command(script)
+/// Whether the script dialog shows a copilot proposal.
+pub(crate) fn proposing(s: &State) -> bool {
+    s.scripts.proposal.is_some()
 }
 
-/// Whether the script dialog shows a copilot proposal whose targets were not checked yet.
-pub(crate) fn proposing(s: &State) -> bool {
-    s.scripts
-        .proposal
-        .as_ref()
-        .is_some_and(|proposed| proposed.task.is_none())
+/// The server a proposal runs on, as "Web (deploy@web.example.net:22)".
+fn named(s: &State, server: &str) -> Option<(String, String)> {
+    s.config
+        .available_servers()
+        .find(|p| p.id == server)
+        .map(|p| {
+            (
+                if p.name.is_empty() {
+                    p.host.clone()
+                } else {
+                    p.name.clone()
+                },
+                format!("{}@{}:{}", p.username, p.host, p.port),
+            )
+        })
 }
 
 /// "Runs on Web (deploy@web.example.net:22)": the proposal's server, named again in the dialog.
 fn target_line(s: &State) -> String {
-    let Some(proposed) = s.scripts.proposal.as_ref().filter(|_| proposing(s)) else {
+    let Some(tracked) = s
+        .scripts
+        .proposal
+        .as_ref()
+        .and_then(|key| s.copilot.proposals.get(key))
+    else {
         return String::new();
     };
-    let server = &proposed.proposal.identity.server;
-    match s.config.available_servers().find(|p| &p.id == server) {
-        Some(p) => i18n::translate(&format!(
-            "Runs on {} ({}@{}:{})",
-            if p.name.is_empty() { &p.host } else { &p.name },
-            p.username,
-            p.host,
-            p.port
-        )),
+    match named(s, &tracked.proposal.identity.server) {
+        Some((name, address)) => i18n::translate(&format!("Runs on {name} ({address})")),
         None => i18n::translate(STALE),
     }
 }
 
-/// What the dialog adds for a proposal: where it runs, that nothing ran yet, and the script as a
-/// field the person can edit. Their edits are checked like any script before the targets are.
+/// "This task will run as administrator on Web (deploy@web.example.net:22)."
+fn as_administrator(s: &State, server: &str) -> String {
+    let (name, address) = named(s, server).unwrap_or_else(|| (server.to_owned(), String::new()));
+    i18n::translate(&format!(
+        "This task will run as administrator on {name} ({address})."
+    ))
+}
+
+/// In the task dialog, before its targets are checked: the proposal asks for administrator
+/// rights, or its account is root.
+pub(crate) fn dialog_privilege(s: &State) -> String {
+    let Some(tracked) = s
+        .scripts
+        .proposal
+        .as_ref()
+        .and_then(|key| s.copilot.proposals.get(key))
+    else {
+        return String::new();
+    };
+    let server = &tracked.proposal.identity.server;
+    let administrator = s
+        .scripts
+        .template
+        .as_ref()
+        .is_some_and(|template| template.snippet.administrator);
+    let root = s
+        .config
+        .available_servers()
+        .any(|p| &p.id == server && p.username == "root");
+    if administrator || root {
+        as_administrator(s, server)
+    } else {
+        String::new()
+    }
+}
+
+/// Next to the start of a proposed task: whether it runs as root, as its targets' checks found
+/// it would. That covers an administrator task, elevated with sudo whether or not a password is
+/// asked, and a root account. Empty for any other task.
+pub(crate) fn start_privilege(s: &State) -> String {
+    let Some(task) = s.scripts.active.as_deref() else {
+        return String::new();
+    };
+    let Some(key) = made(s, task) else {
+        return String::new();
+    };
+    let Some(record) = s.scripts.tasks.iter().find(|record| record.id == task) else {
+        return String::new();
+    };
+    let root = record.targets.iter().any(|target| {
+        target.status == Status::Ready
+            && s.scripts.runs_as.get(&(task.to_owned(), target.id.clone())) == Some(&0)
+    });
+    if root {
+        as_administrator(s, &s.copilot.proposals[&key].proposal.identity.server)
+    } else {
+        String::new()
+    }
+}
+
+/// What the dialog adds for a proposal: where it runs, whether as administrator, that nothing ran
+/// yet, and the script as a field the person can edit. Their edits are checked like any script
+/// before the targets are.
 pub(crate) fn dialog_part(ui: Ui) -> impl Widget {
     let state = ui.state;
     when(state.map(proposing), move || {
@@ -129,6 +594,16 @@ pub(crate) fn dialog_part(ui: Ui) -> impl Widget {
             text()
                 .class("copilot-task-target")
                 .content(state.map(target_line)),
+            text()
+                .class(state.map(|s| {
+                    if dialog_privilege(s).is_empty() {
+                        "hidden"
+                    } else {
+                        "copilot-task-admin"
+                    }
+                    .to_owned()
+                }))
+                .content(state.map(dialog_privilege)),
             text().class("hint").content(i18n::bind(
                 "Proposed by the copilot. Nothing has run. Edit the script if needed, check the target, then start the task yourself.",
             )),
@@ -161,45 +636,56 @@ pub(crate) fn dialog_part(ui: Ui) -> impl Widget {
     })
 }
 
+/// Next to the start of a proposed task that runs as root: says so, with the server and account.
+pub(crate) fn start_notice(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    text()
+        .class(state.map(|s| {
+            if start_privilege(s).is_empty() {
+                "hidden"
+            } else {
+                "copilot-task-admin"
+            }
+            .to_owned()
+        }))
+        .content(state.map(start_privilege))
+}
+
 impl Ui {
     /// Opens a proposal in the task dialog, for its own server, after checking it still holds.
     /// The dialog runs nothing: the person checks the targets and starts the task, or cancels.
-    pub(crate) fn copilot_review_task(&self, proposal: &TaskProposal) {
-        let refused = self.state.with(|s| {
-            if super::scripts_ui::busy(s) || s.dialog.is_some() {
-                return Some(BUSY);
-            }
-            problem(s, proposal)
-        });
-        if let Some(problem) = refused {
-            self.state.revise(|s| {
-                s.copilot_panel
-                    .task_problems
-                    .insert(proposal.call_id.clone(), problem.to_owned());
-            });
+    pub(crate) fn copilot_review_task(&self, key: &Key) {
+        let mut opened = Err(BUSY);
+        self.state.revise(|s| opened = begin_review(s, key));
+        let Ok(template) = opened else {
             return;
-        }
-        self.open_script(
-            template(proposal),
-            Some(proposal.identity.server.clone()),
-            Dialog::ScriptRun,
-        );
+        };
+        let server = template.only_target().map(str::to_owned);
+        self.open_script(template, server, Dialog::ScriptRun);
         self.state.revise(|s| {
-            s.copilot_panel.task_problems.remove(&proposal.call_id);
             if s.dialog == Some(Dialog::ScriptRun) {
-                s.scripts.proposal = Some(super::scripts_ui::Proposed {
-                    task: None,
-                    proposal: proposal.clone(),
-                });
+                s.scripts.proposal = Some(key.clone());
+            } else if let Some(tracked) = s.copilot.proposals.get_mut(key)
+                && tracked.stage == Stage::Reviewing
+            {
+                tracked.stage = Stage::Open;
             }
         });
     }
 
-    /// Hides a proposal's card. Nothing is sent: the model already knows nothing ran.
-    pub(crate) fn copilot_dismiss_task(&self, call_id: &str) {
+    /// Hides a proposal's actions for good. Nothing is sent: the model already knows nothing ran.
+    pub(crate) fn copilot_dismiss_task(&self, key: &Key) {
+        self.state.revise(|s| dismiss(s, key));
+    }
+
+    /// Opens the record of the task a proposal was checked or submitted as.
+    pub(crate) fn copilot_view_task(&self, key: &Key) {
         self.state.revise(|s| {
-            s.copilot_panel.dismissed_tasks.insert(call_id.to_owned());
-            s.copilot_panel.task_problems.remove(call_id);
+            if let Some(task) = task_of(s, key) {
+                s.scripts.selected_task = Some(task);
+                super::task_records_ui::recent(s);
+                navigation::change_page(s, navigation::Page::Tasks, "copilot-task");
+            }
         });
     }
 }
@@ -318,6 +804,420 @@ mod tests {
         }
     }
 
+    // --- The proposal's life (M2a review): each step checks the registry, and every end is final.
+
+    use std::sync::Arc;
+
+    use arcnix_core::automation::copilot::host::Destination;
+    use arcnix_core::automation::copilot::servers::Permission;
+
+    use super::super::copilot_panel::View;
+
+    fn runtime(recipient: &str, generation: u64) -> Option<Destination> {
+        Some(Destination {
+            recipient: recipient.into(),
+            label: "Synthetic".into(),
+            generation,
+            identities: Default::default(),
+        })
+    }
+
+    /// The copilot thread reports these proposals, each in its own conversation.
+    fn report(s: &mut State, proposals: &[(&TaskProposal, bool)]) {
+        let mut views: HashMap<String, View> = HashMap::new();
+        for (proposal, withdrawn) in proposals {
+            views
+                .entry(proposal.session_id.clone())
+                .or_default()
+                .items
+                .push(Item::Task {
+                    proposal: Box::new((*proposal).clone()),
+                    withdrawn: *withdrawn,
+                });
+        }
+        s.copilot.views = Arc::new(views);
+        observe_within(s, true);
+    }
+
+    /// A proposal on server-1, connected, at Ask before changes, as the thread reported it.
+    fn offered() -> (State, TaskProposal, Key) {
+        let (mut s, proposal) = connected(Level::AskBeforeChanges);
+        s.copilot.destination = runtime("r1", 1);
+        report(&mut s, &[(&proposal, false)]);
+        let key = Key::of(&proposal);
+        assert_eq!(shown_within(&s, &key, true), Shown::NotRun);
+        (s, proposal, key)
+    }
+
+    /// Review task…, as the card's button opens the dialog.
+    fn review(s: &mut State, key: &Key) -> Result<Template, &'static str> {
+        let opened = begin_review_within(s, key, true);
+        if opened.is_ok() {
+            s.dialog = Some(Dialog::ScriptRun);
+            s.scripts.proposal = Some(key.clone());
+        }
+        opened
+    }
+
+    fn only(server: &str) -> HashSet<String> {
+        HashSet::from([server.to_owned()])
+    }
+
+    fn check(s: &State, key: &Key) -> anyhow::Result<String> {
+        check_targets_within(s, key, &only("server-1"), "echo hi", true)
+    }
+
+    /// Check targets succeeded: the task record exists, the dialog closed, the task waits.
+    fn prepared(s: &mut State, key: &Key, task: &str) {
+        check(s, key).unwrap();
+        let record = serde_json::json!({
+            "id": task, "name": "Archive old logs", "script_id": "copilot:call-1",
+            "revision": "", "created": 1,
+            "targets": [{
+                "id": "server-1", "name": "Web", "endpoint": "deploy@web.example.net:22",
+                "fingerprint": "f", "status": Status::Ready, "preview": "", "output": "",
+                "exit_code": null,
+            }],
+        });
+        s.scripts
+            .tasks
+            .insert(0, serde_json::from_value(record).unwrap());
+        s.scripts.proposal = None;
+        s.dialog = None;
+        checked(s, key, task);
+        s.scripts.active = Some(task.to_owned());
+        assert_eq!(shown_within(s, key, true), Shown::Checked);
+    }
+
+    fn set_level(s: &mut State, level: Level) {
+        let identity = servers::identity(&s.config, &s.config.servers[0]).unwrap();
+        servers::set_permission(
+            &mut s.config.servers[0],
+            &identity,
+            Permission {
+                level,
+                send_names: false,
+            },
+        );
+    }
+
+    fn stage(s: &State, key: &Key) -> Stage {
+        s.copilot.proposals[key].stage.clone()
+    }
+
+    #[test]
+    fn a_revoked_level_restored_revives_nothing() {
+        let (mut s, _, key) = offered();
+        set_level(&mut s, Level::AskBeforeContent);
+        sweep_within(&mut s, true);
+        assert_eq!(stage(&s, &key), Stage::Expired(NOT_ALLOWED));
+        set_level(&mut s, Level::AskBeforeChanges);
+        sweep_within(&mut s, true);
+        assert_eq!(stage(&s, &key), Stage::Expired(NOT_ALLOWED));
+        assert_eq!(review(&mut s, &key).err(), Some(NOT_ALLOWED));
+        // Even with no sweep in between: review sweeps first.
+        let (mut s, _, key) = offered();
+        set_level(&mut s, Level::Off);
+        assert!(review(&mut s, &key).is_err());
+        set_level(&mut s, Level::AskBeforeChanges);
+        assert_eq!(review(&mut s, &key).err(), Some(NOT_ALLOWED));
+    }
+
+    #[test]
+    fn a_runtime_restart_expires_a_shown_proposal() {
+        let (mut s, proposal, key) = offered();
+        s.copilot.destination = runtime("r1", 2);
+        report(&mut s, &[(&proposal, true)]);
+        assert_eq!(stage(&s, &key), Stage::Expired(WITHDRAWN));
+        // The new runtime offering the same call again revives nothing.
+        report(&mut s, &[(&proposal, false)]);
+        assert_eq!(shown_within(&s, &key, true), Shown::Expired(WITHDRAWN));
+        assert!(review(&mut s, &key).is_err());
+        // A runtime that stopped, too.
+        let (mut s, _, key) = offered();
+        s.copilot.destination = None;
+        observe_within(&mut s, true);
+        assert_eq!(stage(&s, &key), Stage::Expired(WITHDRAWN));
+    }
+
+    #[test]
+    fn a_restart_while_its_dialog_is_open_refuses_check_and_start() {
+        let (mut s, proposal, key) = offered();
+        review(&mut s, &key).unwrap();
+        s.copilot.destination = runtime("r1", 2);
+        report(&mut s, &[(&proposal, true)]);
+        assert!(
+            check(&s, &key).is_err(),
+            "the dialog's key authorizes nothing"
+        );
+        // Checked before the restart: the start refuses.
+        let (mut s, proposal, key) = offered();
+        review(&mut s, &key).unwrap();
+        prepared(&mut s, &key, "task-1");
+        assert!(check_start_within(&s, "task-1", true).is_ok());
+        s.copilot.destination = runtime("r1", 2);
+        report(&mut s, &[(&proposal, true)]);
+        assert!(check_start_within(&s, "task-1", true).is_err());
+    }
+
+    #[test]
+    fn a_revoked_session_while_its_dialog_is_open_refuses_check() {
+        let (mut s, proposal, key) = offered();
+        review(&mut s, &key).unwrap();
+        report(&mut s, &[(&proposal, true)]);
+        assert_eq!(stage(&s, &key), Stage::Expired(WITHDRAWN));
+        assert!(check(&s, &key).is_err());
+        // A conversation gone from the runtime's views, the same.
+        let (mut s, _, key) = offered();
+        report(&mut s, &[]);
+        assert_eq!(stage(&s, &key), Stage::Expired(WITHDRAWN));
+    }
+
+    #[test]
+    fn another_provider_or_recipient_expires_it() {
+        let (mut s, proposal, key) = offered();
+        s.copilot.destination = runtime("r2", 1);
+        report(&mut s, &[(&proposal, false)]);
+        assert_eq!(stage(&s, &key), Stage::Expired(WITHDRAWN));
+    }
+
+    #[test]
+    fn a_disconnect_or_reconnect_never_revives_it() {
+        let (mut s, _, key) = offered();
+        s.connected = false;
+        assert_eq!(shown_within(&s, &key, true), Shown::Expired(STALE));
+        sweep_within(&mut s, true);
+        s.connected = true;
+        assert_eq!(stage(&s, &key), Stage::Expired(STALE));
+        assert_eq!(review(&mut s, &key).err(), Some(STALE));
+        let (mut s, _, key) = offered();
+        s.epoch = 5;
+        sweep_within(&mut s, true);
+        s.epoch = 4;
+        assert_eq!(review(&mut s, &key).err(), Some(STALE));
+    }
+
+    #[test]
+    fn another_identity_or_account_never_revives_it() {
+        let (mut s, _, key) = offered();
+        s.config.servers[0].username = "root".into();
+        sweep_within(&mut s, true);
+        s.config.servers[0].username = "deploy".into();
+        assert_eq!(review(&mut s, &key).err(), Some(STALE));
+        let (mut s, _, key) = offered();
+        let trusted = s.config.trusted_hosts.clone();
+        s.config.trusted_hosts.clear();
+        s.config
+            .trust_host("web.example.net", 22, &key_of(7))
+            .unwrap();
+        sweep_within(&mut s, true);
+        s.config.trusted_hosts = trusted;
+        assert_eq!(review(&mut s, &key).err(), Some(STALE));
+    }
+
+    fn key_of(byte: u8) -> String {
+        key(byte)
+    }
+
+    #[test]
+    fn check_targets_refuses_what_no_longer_holds() {
+        let (mut s, _, key) = offered();
+        review(&mut s, &key).unwrap();
+        assert_eq!(check(&s, &key).unwrap(), "server-1");
+        assert!(
+            check_targets_within(&s, &key, &only("server-2"), "echo hi", true).is_err(),
+            "another target"
+        );
+        assert!(
+            check_targets_within(
+                &s,
+                &key,
+                &HashSet::from(["server-1".into(), "server-2".into()]),
+                "echo hi",
+                true
+            )
+            .is_err(),
+            "a second target"
+        );
+        s.selected = Some("server-2".into());
+        assert!(check(&s, &key).is_err(), "another server shown");
+        s.selected = Some("server-1".into());
+        set_level(&mut s, Level::AskBeforeContent);
+        sweep_within(&mut s, true);
+        set_level(&mut s, Level::AskBeforeChanges);
+        assert!(check(&s, &key).is_err(), "lowered meanwhile");
+        // Not opened through its card: refused.
+        let (s, _, key) = offered();
+        assert!(check(&s, &key).is_err());
+    }
+
+    #[test]
+    fn the_start_refuses_what_no_longer_holds() {
+        let (mut s, _, key) = offered();
+        review(&mut s, &key).unwrap();
+        prepared(&mut s, &key, "task-1");
+        assert_eq!(
+            check_start_within(&s, "task-1", true).unwrap(),
+            Some(key.clone())
+        );
+        assert_eq!(check_start_within(&s, "other", true).unwrap(), None);
+        s.selected = Some("server-2".into());
+        assert!(check_start_within(&s, "task-1", true).is_err());
+        s.selected = Some("server-1".into());
+        set_level(&mut s, Level::MetadataOnly);
+        sweep_within(&mut s, true);
+        set_level(&mut s, Level::AskBeforeChanges);
+        assert!(check_start_within(&s, "task-1", true).is_err());
+        // Never started, it ends; expired, it stays expired.
+        task_ended_within(&mut s, "task-1", true);
+        assert_eq!(stage(&s, &key), Stage::Expired(NOT_ALLOWED));
+    }
+
+    #[test]
+    fn a_cancelled_review_may_be_reviewed_again() {
+        let (mut s, _, key) = offered();
+        review(&mut s, &key).unwrap();
+        assert_eq!(shown_within(&s, &key, true), Shown::UnderReview);
+        assert_eq!(review(&mut s, &key).err(), Some(BUSY), "twice");
+        s.dialog = None;
+        end_review_within(&mut s, true);
+        assert_eq!(shown_within(&s, &key, true), Shown::NotRun);
+        review(&mut s, &key).unwrap();
+        // Checked, then the task ended without a start: reviewable again.
+        prepared(&mut s, &key, "task-1");
+        assert_eq!(review(&mut s, &key).err(), Some(BUSY));
+        s.scripts.active = None;
+        task_ended_within(&mut s, "task-1", true);
+        assert_eq!(shown_within(&s, &key, true), Shown::NotRun);
+        assert!(review(&mut s, &key).is_ok());
+    }
+
+    #[test]
+    fn a_started_proposal_never_starts_again() {
+        let (mut s, proposal, key) = offered();
+        review(&mut s, &key).unwrap();
+        prepared(&mut s, &key, "task-1");
+        let started = check_start_within(&s, "task-1", true).unwrap().unwrap();
+        consume(&mut s, &started);
+        assert_eq!(shown_within(&s, &key, true), Shown::Submitted);
+        // Another click, a duplicate event, the task's end, the same call delivered again.
+        assert!(check_start_within(&s, "task-1", true).is_err());
+        consume(&mut s, &started);
+        task_ended_within(&mut s, "task-1", true);
+        report(&mut s, &[(&proposal, false)]);
+        assert_eq!(stage(&s, &key), Stage::Submitted);
+        assert_eq!(review(&mut s, &key).err(), Some(SUBMITTED));
+        assert_eq!(task_of(&s, &key).as_deref(), Some("task-1"), "View task");
+        // A restart after: still Submitted, never expired, never offered again.
+        s.copilot.destination = runtime("r1", 2);
+        report(&mut s, &[(&proposal, true)]);
+        assert_eq!(shown_within(&s, &key, true), Shown::Submitted);
+    }
+
+    #[test]
+    fn dismissed_and_expired_proposals_are_final() {
+        let (mut s, _, key) = offered();
+        dismiss(&mut s, &key);
+        assert_eq!(shown_within(&s, &key, true), Shown::Dismissed);
+        assert_eq!(review(&mut s, &key).err(), Some(DISMISSED));
+        // Not while its dialog is open.
+        let (mut s, _, key) = offered();
+        review(&mut s, &key).unwrap();
+        dismiss(&mut s, &key);
+        assert_eq!(stage(&s, &key), Stage::Reviewing);
+        // Expired: neither dismissed nor reviewed.
+        let (mut s, _, key) = offered();
+        s.connected = false;
+        sweep_within(&mut s, true);
+        dismiss(&mut s, &key);
+        assert_eq!(stage(&s, &key), Stage::Expired(STALE));
+    }
+
+    #[test]
+    fn each_card_is_its_own_proposal_in_its_own_conversation() {
+        let (mut s, first, key) = offered();
+        let mut second = first.clone();
+        second.session_id = "S2".into();
+        second.name = "Rotate logs".into();
+        report(&mut s, &[(&first, false), (&second, false)]);
+        let other = Key::of(&second);
+        assert_ne!(key, other, "the same call id in another conversation");
+        assert_eq!(s.copilot.proposals.len(), 2);
+        review(&mut s, &key).unwrap();
+        prepared(&mut s, &key, "task-1");
+        let started = check_start_within(&s, "task-1", true).unwrap().unwrap();
+        consume(&mut s, &started);
+        assert_eq!(shown_within(&s, &key, true), Shown::Submitted);
+        assert_eq!(shown_within(&s, &other, true), Shown::NotRun);
+        assert_eq!(
+            review(&mut s, &other).err(),
+            Some(BUSY),
+            "while a task runs"
+        );
+        s.scripts.active = None;
+        task_ended_within(&mut s, "task-1", true);
+        assert_eq!(shown_within(&s, &key, true), Shown::Submitted);
+        assert_eq!(review(&mut s, &other).unwrap().snippet.name, "Rotate logs");
+        assert_eq!(s.scripts.proposal.as_ref(), Some(&other));
+    }
+
+    #[test]
+    fn administrator_work_is_named_before_and_at_the_start() {
+        let (mut s, mut proposal, _) = offered();
+        proposal.call_id = "call-admin".into();
+        proposal.administrator = true;
+        report(&mut s, &[(&proposal, false)]);
+        let key = Key::of(&proposal);
+        let template = review(&mut s, &key).unwrap();
+        s.scripts.template = Some(template);
+        let named = "This task will run as administrator on Web (deploy@web.example.net:22).";
+        assert_eq!(dialog_privilege(&s), named);
+        prepared(&mut s, &key, "task-1");
+        assert_eq!(start_privilege(&s), "", "until its check says how it runs");
+        // As root, whether by sudo with or without a password: the worker reports uid 0.
+        s.scripts
+            .runs_as
+            .insert(("task-1".into(), "server-1".into()), 0);
+        assert_eq!(start_privilege(&s), named);
+
+        // Not asked for, but the account is root: still named, at the start.
+        let (mut s, _, key) = offered();
+        review(&mut s, &key).unwrap();
+        s.scripts.template = Some(template_of(&s, &key));
+        assert_eq!(dialog_privilege(&s), "");
+        prepared(&mut s, &key, "task-2");
+        s.scripts
+            .runs_as
+            .insert(("task-2".into(), "server-1".into()), 0);
+        assert!(start_privilege(&s).contains("as administrator"));
+        s.scripts
+            .runs_as
+            .insert(("task-2".into(), "server-1".into()), 1000);
+        assert_eq!(start_privilege(&s), "", "an ordinary account");
+        // A task no proposal made shows nothing new.
+        s.scripts.active = Some("someone-else".into());
+        assert_eq!(start_privilege(&s), "");
+    }
+
+    fn template_of(s: &State, key: &Key) -> Template {
+        template(&s.copilot.proposals[key].proposal)
+    }
+
+    #[test]
+    fn nothing_here_starts_or_submits_a_task() {
+        let (mut s, _, key) = offered();
+        review(&mut s, &key).unwrap();
+        prepared(&mut s, &key, "task-1");
+        end_review_within(&mut s, true);
+        sweep_within(&mut s, true);
+        assert!(!s.scripts.submitted && !s.scripts.auto_submit);
+        assert_eq!(
+            stage(&s, &key),
+            Stage::Checked,
+            "only the start consumes it"
+        );
+    }
+
     /// Every text M2a shows has its Simplified Chinese, the values kept.
     #[test]
     fn every_task_proposal_text_is_translated() {
@@ -340,7 +1240,19 @@ mod tests {
             "Nothing runs until you review it and start it yourself.",
             "Review task…",
             "Proposed by the copilot. Nothing has run. Edit the script if needed, check the target, then start the task yourself.",
-            arcnix_core::automation::copilot::worker::PROPOSAL_WITHDRAWN,
+            WITHDRAWN,
+            SUBMITTED,
+            DISMISSED,
+            NOT_REVIEWING,
+            "Under review",
+            "Checked",
+            "Submitted",
+            "Dismissed",
+            "Expired",
+            "View task",
+            "Open in the task dialog. Nothing has run.",
+            "Its target was checked. Nothing runs until you start the task.",
+            "You started this task. Its task record shows whether it ran and how it ended.",
         ] {
             assert_ne!(translate_for(text, SimplifiedChinese), text, "{text}");
         }
@@ -355,6 +1267,13 @@ mod tests {
         assert_eq!(
             translate_for("Runs on Web (deploy@web.example.net:22)", SimplifiedChinese),
             "在 Web 上运行（deploy@web.example.net:22）"
+        );
+        assert_eq!(
+            translate_for(
+                "This task will run as administrator on Web (deploy@web.example.net:22).",
+                SimplifiedChinese
+            ),
+            "此任务将以管理员身份在 Web（deploy@web.example.net:22）上运行。"
         );
     }
 

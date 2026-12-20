@@ -128,6 +128,13 @@ pub enum Event {
         id: String,
         directory: String,
     },
+    /// The user ID a prepared target's task would run as: 0 when it runs as root, whether the
+    /// account is root or the task is elevated with sudo (with or without a password).
+    RunsAs {
+        task: String,
+        id: String,
+        uid: u32,
+    },
     Prepared(String),
     Complete(String),
 }
@@ -1053,7 +1060,9 @@ fn payload(prepared: &Prepared) -> Result<String> {
         }
     })
 }
-fn execution(prepared: &Prepared, task: &str) -> Result<packages::Execution> {
+/// The user ID the launcher runs a prepared task as: root for administrator work, otherwise the
+/// account itself (which may be root too).
+fn launch_uid(prepared: &Prepared) -> Option<u32> {
     let administrator = match &prepared.plan {
         Plan::Drill { administrator, .. } => *administrator,
         Plan::Shell(p)
@@ -1063,11 +1072,14 @@ fn execution(prepared: &Prepared, task: &str) -> Result<packages::Execution> {
         | Plan::Recovery(p, _) => p.administrator,
         Plan::Packages(..) | Plan::Installation { .. } => true,
     };
+    (!administrator).then_some(prepared.uid)
+}
+fn execution(prepared: &Prepared, task: &str) -> Result<packages::Execution> {
     let script = arcnix_core::automation::remote_tasks::launch(
         task,
         &prepared.directory,
         &payload(prepared)?,
-        (!administrator).then_some(prepared.uid),
+        launch_uid(prepared),
     )?;
     let plan = operations::Plan {
         label: "Launch server task".into(),
@@ -1312,6 +1324,11 @@ fn preflight(
                 task: task.into(),
                 id: id.clone(),
                 directory: p.directory.clone(),
+            });
+            let _ = events.send_blocking(Event::RunsAs {
+                task: task.into(),
+                id: id.clone(),
+                uid: launch_uid(&p).unwrap_or(0),
             });
             report(
                 events,

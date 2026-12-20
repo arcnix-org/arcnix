@@ -996,7 +996,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         .items
         .iter()
         .find_map(|item| match item {
-            Item::Task(proposal) => Some((**proposal).clone()),
+            Item::Task { proposal, .. } => Some((**proposal).clone()),
             _ => None,
         })
         .expect("the proposal is shown");
@@ -1015,6 +1015,34 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         None,
         "reviewable while it holds"
     );
+    // With task proposals built in: the real proposal goes through the window's registry. It is
+    // offered, opened for review, its own server checked; then a reconnect expires it for good.
+    #[cfg(feature = "copilot-tasks")]
+    {
+        use crate::copilot_tasks::{self as tasks, Key, Shown};
+        let mut state = app.state.clone();
+        state.copilot.views = std::sync::Arc::new(app.views.clone());
+        state.copilot.destination = app.destination.clone();
+        tasks::observe(&mut state);
+        let key = Key::of(&proposal);
+        assert_eq!(tasks::shown(&state, &key), Shown::NotRun);
+        let template = tasks::begin_review(&mut state, &key).unwrap();
+        assert_eq!(template.only_target(), Some(SERVER));
+        state.dialog = Some(crate::Dialog::ScriptRun);
+        state.scripts.proposal = Some(key.clone());
+        state.scripts.template = Some(template);
+        let only = HashSet::from([SERVER.to_owned()]);
+        assert_eq!(
+            tasks::check_targets(&state, &key, &only, &proposal.script).unwrap(),
+            SERVER
+        );
+        assert!(tasks::dialog_privilege(&state).contains("administrator"));
+        state.epoch = epoch + 1;
+        tasks::sweep(&mut state);
+        state.epoch = epoch;
+        assert!(tasks::check_targets(&state, &key, &only, &proposal.script).is_err());
+        assert_eq!(tasks::shown(&state, &key), Shown::Expired(tasks::STALE));
+    }
     let mut reconnected = app.state.clone();
     reconnected.epoch = epoch + 1;
     assert_eq!(

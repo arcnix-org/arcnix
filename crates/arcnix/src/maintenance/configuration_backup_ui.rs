@@ -207,6 +207,7 @@ impl Ui {
                 i18n::set_language(restored.config.settings.language);
                 self.state.revise(|s| {
                     s.config = restored.config;
+                    crate::copilot_tasks::sweep(s);
                     s.settings.config_diagnostic = None;
                     s.group = None;
                     s.search.clear();

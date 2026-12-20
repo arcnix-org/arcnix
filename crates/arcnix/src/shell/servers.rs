@@ -1093,6 +1093,7 @@ fn server_dialog(ui: Ui) -> impl Widget {
                         }
                         save.state.revise(|s| {
                             s.config = config;
+                            crate::copilot_tasks::sweep(s);
                             // Reveal the saved destination even if its folder was collapsed.
                             s.group = Some(profile.group_id.clone().unwrap_or_default());
                             if let Some(group) = &profile.group_id {
@@ -1404,6 +1405,7 @@ fn commit_ssh_import(
             );
             ui.state.revise(|s| {
                 s.config = config;
+                crate::copilot_tasks::sweep(s);
                 s.default_ssh_import = None;
                 s.notice = warnings
                     .first()
@@ -1930,6 +1932,7 @@ fn delete_dialog(ui: Ui, kind: DeleteKind) -> impl Widget {
                         }
                         state.revise(|s| {
                             s.config = config;
+                            crate::copilot_tasks::sweep(s);
                             if group {
                                 s.collapsed_groups.remove(&target);
                                 if s.group.as_ref() == Some(&target) {
@@ -2083,6 +2086,7 @@ fn replace_host_key_dialog(ui: Ui) -> impl Widget {
                         confirm.forget_changed_credentials(&config);
                         state.revise(|s| {
                             s.config = config;
+                            crate::copilot_tasks::sweep(s);
                             s.dialog = None;
                             s.notice.clear();
                         });

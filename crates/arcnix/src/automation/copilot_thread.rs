@@ -343,6 +343,18 @@ fn end_selections(s: &mut State) {
 }
 
 fn apply(s: &mut State, report: Report) {
+    // What decides whether a task proposal is still offered: its runtime and conversations.
+    let proposals = matches!(
+        report,
+        Report::Views(_) | Report::Destination(_) | Report::Ready(_) | Report::Exited
+    );
+    apply_report(s, report);
+    if proposals {
+        crate::copilot_tasks::observe(s);
+    }
+}
+
+fn apply_report(s: &mut State, report: Report) {
     match report {
         Report::Installed(installed) => {
             s.copilot.installed = installed;

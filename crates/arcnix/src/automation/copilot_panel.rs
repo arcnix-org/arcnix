@@ -67,10 +67,6 @@ pub(crate) struct Panel {
     /// Ask Copilot's file checks and reads the server has not answered yet, by request serial: a
     /// reply nobody waits for is dropped.
     pub(crate) reading: Vec<Reading>,
-    /// Task proposals the person dismissed, by call id (M2a).
-    pub(crate) dismissed_tasks: HashSet<String>,
-    /// Why a task proposal could not be opened for review, by call id.
-    pub(crate) task_problems: HashMap<String, String>,
 }
 
 /// What Ask Copilot chose, before it is redacted into an attachment.
@@ -234,6 +230,8 @@ pub(crate) struct Shared {
     pub(crate) connections: HashMap<String, super::copilot_thread::Connection>,
     /// Downloading the pinned runtime, when it is not installed.
     pub(crate) download: RuntimeDownload,
+    /// Every task proposal this window saw, and where each is in its life (M2a).
+    pub(crate) proposals: crate::copilot_tasks::Registry,
 }
 
 /// The runtime's download, offered while it is not installed (design: States, "Runtime not
@@ -1170,7 +1168,7 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
             Item::Reply { .. } | Item::Command { .. } => {
                 rows.push((index, Row::Answer(item.clone())));
             }
-            Item::Task(proposal) => rows.push((index, Row::Task(proposal.clone()))),
+            Item::Task { proposal, .. } => rows.push((index, Row::Task(proposal.clone()))),
             Item::Thinking { .. } | Item::Tool { .. } => {
                 if !matches!(rows.last(), Some((_, Row::Activity(_)))) {
                     rows.push((index, Row::Activity(Activity::default())));
@@ -2121,10 +2119,17 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
                 ))
         }),
         (kind == 2).then(|| activity_widget(ui.clone(), row)),
-        match row.get().1 {
-            Row::Task(proposal) => Some(task_widget(ui, *proposal)),
-            _ => None,
-        },
+        // Keyed by the proposal itself: a row reused for another conversation never keeps the
+        // card, or the actions, of another proposal.
+        (kind == 4).then(|| {
+            let ui = ui.clone();
+            each(row.map(|row| match &row.1 {
+                Row::Task(proposal) => vec![(**proposal).clone()],
+                _ => Vec::new(),
+            }))
+            .key(crate::copilot_tasks::Key::of)
+            .children(move |item| task_widget(ui.clone(), item.value.get()))
+        }),
         (kind == 3).then(|| {
             col()
                 .class(row.map(|row| {
@@ -2148,35 +2153,48 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
 }
 
 /// A task proposal's card (M2a): what it is for, where it would run, the start of its script, and
-/// that it has not run. Review task… opens the task dialog after checking the proposal still
-/// holds; Dismiss hides it. Neither tells the model anything.
+/// where it is in its life (Not run, Under review, Checked, Submitted, Dismissed, Expired). Review
+/// task… opens the task dialog after checking the proposal still holds; Dismiss hides its actions;
+/// View task opens the record of the task made from it, which alone says how it went. None of
+/// this tells the model anything.
 fn task_widget(
     ui: Ui,
     proposal: arcnix_core::automation::copilot::executor::TaskProposal,
 ) -> impl Widget {
+    use crate::copilot_tasks::{Key, Shown, shown};
     let state = ui.state;
-    let call_id = proposal.call_id.clone();
-    let dismissed = {
-        let call_id = call_id.clone();
-        move |s: &State| panel(s).dismissed_tasks.contains(&call_id)
+    let key = Key::of(&proposal);
+    let stage = {
+        let key = key.clone();
+        move |s: &State| shown(s, &key)
     };
-    let (shown, more) = crate::copilot_tasks::preview(&proposal.script);
+    let (preview, more) = crate::copilot_tasks::preview(&proposal.script);
     let server = proposal.identity.server.clone();
-    let (review, dismiss) = (ui.clone(), ui);
-    let reviewed = proposal.clone();
-    let problem = {
-        let call_id = call_id.clone();
-        move |s: &State| panel(s).task_problems.get(&call_id).cloned()
+    let administrator = proposal.administrator;
+    let (review, dismiss, view) = (ui.clone(), ui.clone(), ui);
+    let has_task = {
+        let key = key.clone();
+        move |s: &State| crate::copilot_tasks::task_of(s, &key).is_some()
     };
-    let has_problem = problem.clone();
+    let problem = {
+        let key = key.clone();
+        move |s: &State| {
+            s.copilot
+                .proposals
+                .get(&key)
+                .and_then(|tracked| tracked.problem)
+                .filter(|_| shown(s, &key) == Shown::NotRun)
+        }
+    };
     col()
         .class(state.map({
-            let dismissed = dismissed.clone();
+            let stage = stage.clone();
             move |s| {
-                if dismissed(s) {
-                    "copilot-task dismissed"
-                } else {
-                    "copilot-task"
+                match stage(s) {
+                    Shown::Dismissed => "copilot-task dismissed",
+                    Shown::Expired(_) => "copilot-task expired",
+                    Shown::Submitted => "copilot-task submitted",
+                    _ => "copilot-task",
                 }
                 .to_owned()
             }
@@ -2188,30 +2206,34 @@ fn task_widget(
                     .class("copilot-task-title")
                     .selectable(true)
                     .content(proposal.name.clone()),
-                text()
-                    .class("copilot-task-badge")
-                    .content(i18n::bind("Not run")),
+                text().class("copilot-task-badge").content(i18n::bind(state.map({
+                    let stage = stage.clone();
+                    move |s| {
+                        match stage(s) {
+                            Shown::NotRun => "Not run",
+                            Shown::UnderReview => "Under review",
+                            Shown::Checked => "Checked",
+                            Shown::Submitted => "Submitted",
+                            Shown::Dismissed => "Dismissed",
+                            Shown::Expired(_) => "Expired",
+                        }
+                        .to_owned()
+                    }
+                }))),
             )),
-            when(state.map(dismissed.clone()), move || {
-                text()
-                    .class("subtle")
-                    .content(i18n::bind("Dismissed. Nothing ran."))
-            }),
-            when(state.map(move |s| !dismissed(s)), move || {
-                let (review, dismiss) = (review.clone(), dismiss.clone());
-                let reviewed = reviewed.clone();
-                let call_id = call_id.clone();
-                let problem = problem.clone();
-                let has_problem = has_problem.clone();
-                let server = server.clone();
-                col().class("copilot-task-body").fill((
-                    text()
-                        .class("copilot-task-purpose")
-                        .selectable(true)
-                        .content(reviewed.purpose.clone()),
-                    text().class("copilot-task-meta").content(state.map({
-                        let administrator = reviewed.administrator;
-                        move |s| {
+            when(
+                state.map({
+                    let stage = stage.clone();
+                    move |s| stage(s) != Shown::Dismissed
+                }),
+                move || {
+                    let server = server.clone();
+                    col().class("copilot-task-body").fill((
+                        text()
+                            .class("copilot-task-purpose")
+                            .selectable(true)
+                            .content(proposal.purpose.clone()),
+                        text().class("copilot-task-meta").content(state.map(move |s| {
                             let name = s
                                 .config
                                 .servers
@@ -2224,42 +2246,107 @@ fn task_widget(
                                 meta.push_str(&i18n::translate("As administrator"));
                             }
                             meta
-                        }
-                    })),
-                    text()
-                        .class("script-code copilot-task-script")
-                        .selectable(true)
-                        .content(shown.clone()),
-                    (more > 0).then(|| {
+                        })),
                         text()
-                            .class("subtle")
-                            .content(i18n::translate(&if more == 1 {
-                                "1 more line".to_owned()
-                            } else {
-                                format!("{more} more lines")
-                            }))
-                    }),
-                    text().class("subtle").content(i18n::bind(
-                        "Nothing runs until you review it and start it yourself.",
-                    )),
-                    when(state.map(move |s| has_problem(s).is_some()), move || {
-                        let problem = problem.clone();
-                        text().class("copilot-card-warning").content(i18n::bind(
-                            state.map(move |s| problem(s).unwrap_or_default()),
+                            .class("script-code copilot-task-script")
+                            .selectable(true)
+                            .content(preview.clone()),
+                        (more > 0).then(|| {
+                            text()
+                                .class("subtle")
+                                .content(i18n::translate(&if more == 1 {
+                                    "1 more line".to_owned()
+                                } else {
+                                    format!("{more} more lines")
+                                }))
+                        }),
+                    ))
+                },
+            ),
+            text()
+                .class(state.map({
+                    let stage = stage.clone();
+                    move |s| {
+                        if matches!(stage(s), Shown::Expired(_)) {
+                            "copilot-card-warning"
+                        } else {
+                            "subtle"
+                        }
+                        .to_owned()
+                    }
+                }))
+                .content(i18n::bind(state.map({
+                    let stage = stage.clone();
+                    move |s| {
+                        match stage(s) {
+                            Shown::NotRun => {
+                                "Nothing runs until you review it and start it yourself."
+                            }
+                            Shown::UnderReview => "Open in the task dialog. Nothing has run.",
+                            Shown::Checked => {
+                                "Its target was checked. Nothing runs until you start the task."
+                            }
+                            Shown::Submitted => {
+                                "You started this task. Its task record shows whether it ran and how it ended."
+                            }
+                            Shown::Dismissed => "Dismissed. Nothing ran.",
+                            Shown::Expired(why) => why,
+                        }
+                        .to_owned()
+                    }
+                }))),
+            when(
+                state.map({
+                    let problem = problem.clone();
+                    move |s| problem(s).is_some()
+                }),
+                move || {
+                    let problem = problem.clone();
+                    text()
+                        .class("copilot-card-warning")
+                        .content(i18n::bind(state.map(move |s| {
+                            problem(s).unwrap_or_default().to_owned()
+                        })))
+                },
+            ),
+            when(
+                state.map({
+                    let stage = stage.clone();
+                    move |s| stage(s) == Shown::NotRun
+                }),
+                {
+                    let key = key.clone();
+                    move || {
+                        let (review, dismiss) = (review.clone(), dismiss.clone());
+                        let (reviewed, dismissed) = (key.clone(), key.clone());
+                        row().class("copilot-card-actions").fill((
+                            sapid::button()
+                                .class("button primary")
+                                .label(i18n::bind("Review task…"))
+                                .on_press(move || review.copilot_review_task(&reviewed)),
+                            sapid::button()
+                                .class("button")
+                                .label(i18n::bind("Dismiss"))
+                                .on_press(move || dismiss.copilot_dismiss_task(&dismissed)),
                         ))
-                    }),
-                    row().class("copilot-card-actions").fill((
-                        sapid::button()
-                            .class("button primary")
-                            .label(i18n::bind("Review task…"))
-                            .on_press(move || review.copilot_review_task(&reviewed)),
+                    }
+                },
+            ),
+            when(
+                state.map(move |s| {
+                    matches!(stage(s), Shown::Checked | Shown::Submitted) && has_task(s)
+                }),
+                move || {
+                    let view = view.clone();
+                    let key = key.clone();
+                    row().class("copilot-card-actions").fill(
                         sapid::button()
                             .class("button")
-                            .label(i18n::bind("Dismiss"))
-                            .on_press(move || dismiss.copilot_dismiss_task(&call_id)),
-                    )),
-                ))
-            }),
+                            .label(i18n::bind("View task"))
+                            .on_press(move || view.copilot_view_task(&key)),
+                    )
+                },
+            ),
         ))
 }
 
@@ -3615,7 +3702,10 @@ mod tests {
             items: vec![
                 user("T1", "Prepare a task to archive logs older than 30 days."),
                 tool("tc-1", "arcnix.task.propose", Some("complete"), Some(3)),
-                Item::Task(Box::new(proposal.clone())),
+                Item::Task {
+                    proposal: Box::new(proposal.clone()),
+                    withdrawn: false,
+                },
             ],
             ..View::default()
         });
