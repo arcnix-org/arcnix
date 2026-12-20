@@ -81,6 +81,16 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 Copilot 将 Octos 运行时作为本地组件运行。`crates/arcnix-core/src/software/octos.rs` 固定了 octos-build 的正式发布 [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1)：为每个已发布的平台记录发布中 `arcnix-pin.txt` 给出的文件名、大小和 SHA-256。目前只发布了 macOS ARM64。在该平台上，运行时从这个发布下载，按固定值校验后安装到本地数据目录的 `apps/octos` 下。其他平台暂时没有可下载的包；调试构建可以按下文安装本地包。平台的包发布之后才能加入固定。
 
+### Copilot 任务提议（M2a 预览）
+
+`copilot-tasks` 功能让 Copilot 准备服务器任务供你审阅。所有正式版本都不启用它，它也独立于 `copilot-preview`，移除预览门槛不会启用它。同时构建两者即可试用：
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
+```
+
+在可信服务器的设置中将 Copilot 权限设为 **修改前询问**。之后 Copilot 可以调用 `arcnix.task.propose`，提议会显示为标有 **未运行** 的卡片。**审阅任务…** 会为该服务器打开常规的脚本对话框，只允许这一台服务器作为目标，脚本可以编辑。在你检查目标并亲自启动任务之前，什么都不会运行。每一步都会重新检查提议：显示的是同一台服务器，连接状态与提议时相同，权限仍为“修改前询问”。模型只会得知提议已显示、未运行任何内容。没有该功能时，已保存的“修改前询问”按“读取内容前询问”生效。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

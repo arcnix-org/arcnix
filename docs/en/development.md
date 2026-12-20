@@ -81,6 +81,16 @@ The UI and state logic are written in Rust, and Glory Wry uses the system WebVie
 
 The copilot runs the Octos runtime as a local component. `crates/arcnix-core/src/software/octos.rs` pins the official release [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1) from octos-build: for each published platform, the file, size and SHA-256 from the release's `arcnix-pin.txt`. Only macOS ARM64 is published so far. There, the runtime is downloaded from that release, checked against the pin and installed under `apps/octos` in the local data folder. Other platforms have no package to download yet; debug builds can install a local one, as below. Pin a platform only after its package is published.
 
+### Copilot task proposals (M2a preview)
+
+The `copilot-tasks` feature lets the copilot prepare a server task for you to review. It is off in every release and independent of `copilot-preview`, so removing the preview gate never enables it. Build both to try it:
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
+```
+
+Set a trusted server's Copilot access to **Ask before changes** in its settings. The copilot can then call `arcnix.task.propose`, and the proposal appears as a card marked **Not run**. **Review task…** opens the usual script dialog for that server only, with the script editable. Nothing runs until you check the targets and start the task yourself. The proposal is checked again at each step: the same server shown, connected as it was when proposed, and still set to Ask before changes. The model is told only that the proposal was shown and that nothing ran. Without the feature, a saved Ask before changes applies as Ask before reading content.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.
