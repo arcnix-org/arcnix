@@ -114,8 +114,13 @@ pub enum Item {
     /// A command the model suggested; nothing ran.
     Command { command: String, reason: String },
     /// A task the model proposed for review (M2a); nothing ran. Kept only in the live
-    /// transcript: a conversation restored from history never offers it again.
-    Task(Box<super::executor::TaskProposal>),
+    /// transcript: a conversation restored from history never offers it again. Once `withdrawn`
+    /// (a restart, a revoked session, or its server no longer allowing proposals), it stays so:
+    /// the desktop shows what became of it, and never offers it for review again.
+    Task {
+        proposal: Box<super::executor::TaskProposal>,
+        withdrawn: bool,
+    },
     /// Something the worker tells the person.
     Notice(String),
 }
@@ -148,17 +153,18 @@ pub struct Transcript {
     applied: HashMap<String, u64>,
 }
 
-/// Said in place of a task proposal that can no longer be reviewed.
+/// Why a task proposal can no longer be reviewed.
 pub const PROPOSAL_WITHDRAWN: &str =
-    "A task proposal from before is no longer available here. Ask again to review it.";
+    "This proposal is no longer valid here. Ask the copilot again to propose it.";
 
 impl Transcript {
-    /// Replaces each task proposal with a notice: after a restart, or once its session may not
-    /// continue, nothing can open it any more.
+    /// Withdraws each task proposal for good: after a restart, once its session may not continue,
+    /// or once its server no longer allows task proposals. Nothing can open it again, even if
+    /// what withdrew it is undone.
     pub fn withdraw_proposals(&mut self) {
         for item in &mut self.items {
-            if matches!(item, Item::Task(_)) {
-                *item = Item::Notice(PROPOSAL_WITHDRAWN.into());
+            if let Item::Task { withdrawn, .. } = item {
+                *withdrawn = true;
             }
         }
     }
@@ -686,6 +692,13 @@ impl<H: ToolHost> Worker<H> {
         self.registrations.invalidate(session_id);
         self.voided(self.executor.session_changed(session_id, None));
         self.end_reruns(|card| card.rerun.session_id == session_id);
+    }
+
+    /// The session's server no longer allows task proposals: they are withdrawn for good.
+    pub fn withdraw_proposals(&mut self, session_id: &str) {
+        if let Some(transcript) = self.transcripts.get_mut(session_id) {
+            transcript.withdraw_proposals();
+        }
     }
 
     /// What a restart carries over for a session: its server, its transcript, and the text of a
@@ -1267,7 +1280,10 @@ impl<H: ToolHost> Worker<H> {
                     .transcripts
                     .entry(proposal.session_id.clone())
                     .or_default();
-                transcript.items.push(Item::Task(proposal));
+                transcript.items.push(Item::Task {
+                    proposal,
+                    withdrawn: false,
+                });
             }
             Handled::Answered(Some(kind)) => {
                 if let Some(notice) = turn_notice(kind) {
@@ -2666,6 +2682,7 @@ mod tests {
             "name": "arcnix.task.propose", "args_digest": args_digest(&args), "args": args,
             "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
         });
+        let call_again = call.clone();
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call.clone()));
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
         let tasks = |worker: &Worker<Host>| -> Vec<executor::TaskProposal> {
@@ -2675,10 +2692,27 @@ mod tests {
                 .items()
                 .iter()
                 .filter_map(|item| match item {
-                    Item::Task(proposal) => Some((**proposal).clone()),
+                    Item::Task {
+                        proposal,
+                        withdrawn: false,
+                    } => Some((**proposal).clone()),
                     _ => None,
                 })
                 .collect()
+        };
+        let withdrawn = |items: &[Item]| {
+            items
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item,
+                        Item::Task {
+                            withdrawn: true,
+                            ..
+                        }
+                    )
+                })
+                .count()
         };
         let shown = tasks(&worker);
         assert_eq!(shown.len(), 1, "a repeated delivery shows nothing more");
@@ -2690,8 +2724,7 @@ mod tests {
 
         let carried = worker.carry();
         let items = carried[0].transcript.items();
-        assert!(!items.iter().any(|item| matches!(item, Item::Task(_))));
-        assert!(items.contains(&Item::Notice(PROPOSAL_WITHDRAWN.into())));
+        assert_eq!(withdrawn(items), 1, "carried, it is withdrawn, still shown");
         assert_eq!(
             tasks(&worker).len(),
             1,
@@ -2700,13 +2733,10 @@ mod tests {
 
         worker.revoke(&a);
         assert!(tasks(&worker).is_empty());
-        assert!(
-            worker
-                .transcript(&a)
-                .unwrap()
-                .items()
-                .contains(&Item::Notice(PROPOSAL_WITHDRAWN.into()))
-        );
+        assert_eq!(withdrawn(worker.transcript(&a).unwrap().items()), 1);
+        // Withdrawn for good: delivering the same call again revives nothing.
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call_again));
+        assert!(tasks(&worker).is_empty());
     }
 
     /// An `approval/requested` for a content read whose outcome is unknown, and the calls that

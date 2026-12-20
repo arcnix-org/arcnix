@@ -420,6 +420,12 @@ impl<H: ToolHost> Host<H> {
         if self.ensure_open(session, &target).is_err() {
             self.bindings.remove(session);
             self.worker.revoke(session);
+            return;
+        }
+        // Its server no longer allows task proposals: the ones it made are withdrawn for good, so
+        // allowing them again later revives none (M2a).
+        if !target.tools.contains_key(servers::TASK_TOOL) {
+            self.worker.withdraw_proposals(session);
         }
     }
 
@@ -1943,6 +1949,62 @@ pub(crate) mod tests {
         host.handle(send(&host, "server-1", Some(&session)))
             .unwrap();
         assert_eq!(proposes(&asked), [true, false]);
+    }
+
+    /// A proposal on a connected server, then its level lowered and raised again: withdrawn when
+    /// lowered, and still withdrawn once raised (M2a review).
+    #[test]
+    fn a_lowered_level_withdraws_task_proposals_for_good() {
+        let (host, _asked, _root) = host_with(Level::AskBeforeChanges, Reads);
+        let mut host = host.with_changes(true);
+        host.handle(connected(&host, "server-1", 1)).unwrap();
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        let args = serde_json::json!({
+            "name": "Archive old logs", "purpose": "Old logs.", "script": "echo archived",
+        });
+        host.on_event(Event::Inbound(super::super::connection::Inbound {
+            generation: host.worker().generation(),
+            seq: 0,
+            method: "peer/tool/call".into(),
+            params: serde_json::json!({
+                "call_id": "call-1", "session_id": session, "turn_id": "T",
+                "tool_call_id": "tc-1", "name": "arcnix.task.propose",
+                "args_digest": super::super::canonical::args_digest(&args), "args": args,
+                "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
+            }),
+            id: None,
+            received: std::time::Instant::now(),
+        }));
+        let withdrawn = |host: &Host<Reads>| -> Vec<bool> {
+            host.worker()
+                .transcript(&session)
+                .unwrap()
+                .items()
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Task { withdrawn, .. } => Some(*withdrawn),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(withdrawn(&host), [false]);
+        let refresh = |host: &mut Host<Reads>| {
+            host.handle(Command::Refresh {
+                server: "server-1".into(),
+            })
+            .unwrap();
+        };
+        refresh(&mut host);
+        assert_eq!(withdrawn(&host), [false], "an unchanged level keeps it");
+        let settings = host.settings.clone();
+        save_server(&settings, 42, Level::AskBeforeContent);
+        refresh(&mut host);
+        assert_eq!(withdrawn(&host), [true], "lowered, it is withdrawn");
+        save_server(&settings, 42, Level::AskBeforeChanges);
+        refresh(&mut host);
+        assert_eq!(withdrawn(&host), [true], "raised again, it stays withdrawn");
     }
 
     /// A conversation of the server's earlier identity is never opened again: it is read-only.
