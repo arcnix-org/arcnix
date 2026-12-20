@@ -23,10 +23,11 @@ use super::connection::{CallError, CloseReason, Connection, Event, Inbound};
 use super::conversations::{Cursor, Index, OpenRefused};
 use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
 use super::executor::{
-    self, Card, Context, Decision, Executor, Handled, Kind, ResultSink, SessionState, ToolClass,
-    ToolHost,
+    self, Admitted, Card, Context, Decision, Executor, Handled, Kind, ResultSink, SessionState,
+    ToolClass, ToolHost,
 };
 use super::protocol::{SteerDropped, TurnTerminal, user_rows};
+use super::reader::{Pool, ReadDone};
 use super::runtime::{Layout, Snapshot};
 use super::servers::Identity;
 use super::session::{
@@ -39,6 +40,23 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a turn may run, waiting for the person included (design: Limits enforced by Arcnix).
 /// At the limit Arcnix interrupts it.
 pub const TURN_MAX_DURATION: Duration = Duration::from_secs(20 * 60);
+/// Shown when a read found the server's SSH connection runs no commands.
+pub const NO_SHELL_NOTICE: &str = "This server's SSH connection runs no commands, as on a Git-only host such as GitHub. The copilot cannot read its processes, services, disks or logs.";
+/// Shown when a read found the server's SSH connection offers no file access.
+pub const NO_FILES_NOTICE: &str = "This server's SSH connection offers no file access (SFTP), so the copilot cannot list or read its files.";
+/// The notices of what a server's connection does not offer: at most one of them a turn.
+const CAPABILITY_NOTICES: [&str; 2] = [NO_SHELL_NOTICE, NO_FILES_NOTICE];
+
+/// The notice a refused call's kind leaves in its turn, once.
+fn turn_notice(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::LimitReached => Some(CALL_LIMIT_NOTICE),
+        Kind::NoShell => Some(NO_SHELL_NOTICE),
+        Kind::NoFiles => Some(NO_FILES_NOTICE),
+        _ => None,
+    }
+}
+
 /// The notices of a reached limit.
 pub const CALL_LIMIT_NOTICE: &str = "This turn reached the limit of 24 tool calls or 512 KiB of results, so Arcnix refused later calls.";
 pub const TIME_LIMIT_NOTICE: &str = "This turn reached the 20-minute limit, so Arcnix stopped it.";
@@ -59,6 +77,11 @@ pub enum Item {
         turn_id: String,
         text: String,
         confirmed: bool,
+    },
+    /// The attachments the person added to the message of `turn_id`, as they were sent.
+    Attached {
+        turn_id: String,
+        attachments: Vec<super::attachments::Sent>,
     },
     /// The reply: streamed into its segment, then replaced by the persisted text.
     Reply {
@@ -82,11 +105,27 @@ pub enum Item {
         error: Option<String>,
         tokens: Option<(u64, u64)>,
     },
+    /// The context block sent with the person's message of `turn_id` (F1), as sent: the panel
+    /// shows its fields as chips under the message.
+    Context {
+        turn_id: String,
+        context: super::context_block::Context,
+    },
     /// A command the model suggested; nothing ran.
     Command { command: String, reason: String },
     /// Something the worker tells the person.
     Notice(String),
 }
+
+/// The row `session/hydrate` puts in place of the rows it left out of a long transcript.
+const OMITTED: &str = "__octos_preview_omitted__";
+/// Said where a restored transcript lacks rows.
+pub const HYDRATE_OMITTED: &str =
+    "Some earlier messages of this conversation are too long to show again.";
+/// Said when a saved conversation's transcript could not be read.
+pub const HYDRATE_FAILED: &str = "The earlier messages of this conversation could not be loaded.";
+/// A restored tool call whose outcome the runtime did not keep.
+pub const RESTORED: &str = "restored";
 
 /// What applying an envelope did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,52 +146,155 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    fn from_history(data: &Value) -> Result<Self, String> {
-        let rows = data["messages"]
-            .as_array()
-            .ok_or("Missing conversation messages.")?;
-        let mut transcript = Self::default();
-        for (index, row) in rows.iter().enumerate() {
-            let role = row["role"].as_str().ok_or("Missing message role.")?;
-            if !matches!(role, "user" | "assistant") {
-                continue;
-            }
-            let text = row["content"]
-                .as_str()
-                .ok_or("Missing message content.")?
-                .to_owned();
-            let item = if role == "user" {
-                Item::User {
-                    turn_id: row["thread_id"].as_str().unwrap_or_default().to_owned(),
-                    text,
-                    confirmed: true,
-                }
-            } else {
-                Item::Reply {
-                    segment: format!("history-{index}"),
-                    text,
-                    done: true,
-                }
-            };
-            transcript.items.push(item);
-        }
-        Ok(transcript)
-    }
-
     pub fn items(&self) -> &[Item] {
         &self.items
     }
 
-    fn sent(&mut self, turn_id: &str, text: &str) {
+    fn sent(
+        &mut self,
+        turn_id: &str,
+        text: &str,
+        attachments: &[super::attachments::Attachment],
+        context: Option<&super::context_block::Context>,
+    ) {
         self.items.push(Item::User {
             turn_id: turn_id.to_owned(),
             text: text.to_owned(),
             confirmed: false,
         });
+        if !attachments.is_empty() {
+            self.items.push(Item::Attached {
+                turn_id: turn_id.to_owned(),
+                attachments: attachments.iter().map(|a| a.sent()).collect(),
+            });
+        }
+        if let Some(context) = context {
+            self.items.push(Item::Context {
+                turn_id: turn_id.to_owned(),
+                context: context.clone(),
+            });
+        }
+    }
+
+    /// A message read back from the runtime: the person's text, the attachments they added and
+    /// Arcnix's context block, which the runtime joined into one text.
+    fn read_back(&mut self, turn_id: &str, message: &str) {
+        let (rest, context) = super::context_block::split(message);
+        let (text, attachments) = super::attachments::split(rest);
+        self.items.push(Item::User {
+            turn_id: turn_id.to_owned(),
+            text: super::text_policy::unescape(text).to_owned(),
+            confirmed: true,
+        });
+        if !attachments.is_empty() {
+            self.items.push(Item::Attached {
+                turn_id: turn_id.to_owned(),
+                attachments,
+            });
+        }
+        if let Some(context) = context {
+            self.items.push(Item::Context {
+                turn_id: turn_id.to_owned(),
+                context,
+            });
+        }
     }
 
     fn notice(&mut self, text: &str) {
         self.items.push(Item::Notice(text.to_owned()));
+    }
+
+    /// Rebuilds a saved conversation from a `session/hydrate` answer (design: Restarts and
+    /// errors), for a conversation this process has not shown yet: what the person sent, with the
+    /// context block it carried, the model's reasoning and replies, and the tools each reply
+    /// called, with their outcome where the runtime kept it. Tool results are not shown, as they
+    /// are not while a turn runs. Rows the runtime left out of a long transcript are said, not
+    /// shown. The threads' sequences in the answer count as applied, so the same events replayed
+    /// live are not shown twice.
+    pub fn hydrated(answer: &Value) -> Result<Self, String> {
+        let messages = match answer.get("messages") {
+            Some(Value::Array(messages)) => messages,
+            Some(_) => return Err("its messages are not a list".into()),
+            None => return Err("it has no messages".into()),
+        };
+        let mut transcript = Self::default();
+        let field =
+            |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+        for row in messages {
+            if row.get(OMITTED).is_some() {
+                transcript.notice(HYDRATE_OMITTED);
+                continue;
+            }
+            let turn_id = field(row, "turn_id")
+                .or_else(|| field(row, "thread_id"))
+                .unwrap_or_default();
+            let content = field(row, "content").unwrap_or_default();
+            match row.get("role").and_then(Value::as_str) {
+                Some("user") => transcript.read_back(&turn_id, &content),
+                Some("assistant") => {
+                    if let Some(reasoning) = field(row, "reasoning_content")
+                        .filter(|reasoning| !reasoning.trim().is_empty())
+                    {
+                        transcript.items.push(Item::Thinking {
+                            turn_id: turn_id.clone(),
+                            text: reasoning,
+                        });
+                    }
+                    if !content.trim().is_empty() {
+                        let segment = field(row, "message_id").unwrap_or_else(|| {
+                            format!("hydrated-{}", row.get("seq").unwrap_or(&Value::Null))
+                        });
+                        transcript.items.push(Item::Reply {
+                            segment,
+                            text: content,
+                            done: true,
+                        });
+                    }
+                    for call in row
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let (Some(tool_call_id), Some(name)) =
+                            (field(call, "tool_call_id"), field(call, "tool_name"))
+                        {
+                            transcript.items.push(Item::Tool {
+                                tool_call_id,
+                                name,
+                                ended: Some(RESTORED.into()),
+                                duration_ms: None,
+                            });
+                        }
+                    }
+                }
+                Some("tool") => {
+                    let id = field(row, "tool_call_id");
+                    let outcome = match row.get("is_error").and_then(Value::as_bool) {
+                        Some(true) => "error",
+                        Some(false) => "complete",
+                        None => RESTORED,
+                    };
+                    if let Some(Item::Tool { ended, .. }) =
+                        transcript.items.iter_mut().rev().find(|item| {
+                            matches!(item, Item::Tool { tool_call_id, .. } if Some(tool_call_id) == id.as_ref())
+                        })
+                    {
+                        *ended = Some(outcome.into());
+                    }
+                }
+                Some(_) => {}
+                None => return Err("a message has no role".into()),
+            }
+        }
+        if let Some(Value::Object(threads)) = answer.get("projection_thread_sequences") {
+            for (thread, seq) in threads {
+                if let Some(seq) = seq.as_u64() {
+                    transcript.applied.insert(thread.clone(), seq);
+                }
+            }
+        }
+        Ok(transcript)
     }
 
     /// Applies one `projection/envelope` notification.
@@ -178,11 +320,7 @@ impl Transcript {
                 });
                 match optimistic {
                     Some(Item::User { confirmed, .. }) => *confirmed = true,
-                    _ => self.items.push(Item::User {
-                        turn_id: turn_id.to_owned(),
-                        text,
-                        confirmed: true,
-                    }),
+                    _ => self.read_back(turn_id, &text),
                 }
                 true
             }
@@ -396,11 +534,22 @@ pub struct Worker<H: ToolHost> {
     /// Re-run intents, by approval id.
     reruns: BTreeMap<String, RerunCard>,
     closed: Option<CloseReason>,
+    /// Where admitted reads run. Shared with later runtimes, so its thread bound holds across
+    /// restarts.
+    pool: Arc<Pool<H>>,
 }
 
 impl<H: ToolHost> Worker<H> {
-    /// A worker for a runtime that was started and handshaken for `snapshot`.
+    /// A worker for a runtime that was started and handshaken for `snapshot`, with a reader pool
+    /// of its own.
     pub fn new(connection: Arc<Connection>, snapshot: &Snapshot, host: Arc<H>) -> Self {
+        Self::with_pool(connection, snapshot, Arc::new(Pool::new(host)))
+    }
+
+    /// A worker whose reads run in `pool`; the pool's owner takes its results and brings them back
+    /// through [`Self::on_read_done`].
+    pub fn with_pool(connection: Arc<Connection>, snapshot: &Snapshot, pool: Arc<Pool<H>>) -> Self {
+        let host = Arc::clone(pool.host());
         let generation = connection.generation();
         let context = Context {
             generation,
@@ -424,7 +573,28 @@ impl<H: ToolHost> Worker<H> {
             questions: BTreeMap::new(),
             reruns: BTreeMap::new(),
             closed: None,
+            pool,
         }
+    }
+
+    /// Applies every read result as it arrives, until no read is left. For tests, whose fake reads
+    /// return at once; the copilot's thread never waits for a read.
+    #[cfg(test)]
+    pub(crate) fn finish_reads(&mut self, now: Instant) {
+        while let Some(done) = self.next_read() {
+            self.on_read_done(done, now);
+        }
+    }
+
+    /// The next read result, waiting while reads are pending. For tests.
+    #[cfg(test)]
+    pub(crate) fn next_read(&self) -> Option<ReadDone> {
+        self.pool.next_done()
+    }
+
+    /// The reader pool.
+    pub fn pool(&self) -> &Arc<Pool<H>> {
+        &self.pool
     }
 
     pub fn generation(&self) -> u64 {
@@ -521,19 +691,6 @@ impl<H: ToolHost> Worker<H> {
             .collect()
     }
 
-    /// Read the local transcript without opening a session or registering any tools.
-    pub(super) fn history(&self, session: &str) -> Result<Transcript, String> {
-        let data = self
-            .connection
-            .call(
-                "session/hydrate",
-                json!({"session_id": session}),
-                CALL_TIMEOUT,
-            )
-            .map_err(|error| error.to_string())?;
-        Transcript::from_history(&data)
-    }
-
     /// Shows a carried conversation again, before or without opening its session.
     pub fn adopt(&mut self, carried: Carried) {
         let mut transcript = carried.transcript;
@@ -544,6 +701,53 @@ impl<H: ToolHost> Worker<H> {
         }
         self.transcripts.insert(carried.session.clone(), transcript);
         self.bound.insert(carried.session, carried.bound);
+    }
+
+    /// Whether this worker shows `session_id` with anything in it yet.
+    pub fn shows(&self, session_id: &str) -> bool {
+        self.transcripts
+            .get(session_id)
+            .is_some_and(|transcript| !transcript.items().is_empty())
+    }
+
+    /// Shows a saved conversation only to read it: one of an earlier identity, bound to another
+    /// provider, or whose first open did not finish. [`Worker::restore`] rebuilds it from the
+    /// runtime's local transcript. Its session is not opened and no tool is registered, so nothing
+    /// can run in it, and it is not registered for sending.
+    pub fn show_to_read(&mut self, session_id: &str, bound: Bound) -> Result<(), OpenFailed> {
+        if self.closed.is_some() || self.connection.is_retired() {
+            return Err(OpenFailed::Retired);
+        }
+        self.bound.insert(session_id.to_owned(), bound);
+        self.transcripts.entry(session_id.to_owned()).or_default();
+        Ok(())
+    }
+
+    /// Shows a saved conversation again, rebuilt from the runtime's local transcript
+    /// (`session/hydrate`), unless this worker already shows it. The session need not be open.
+    /// When the transcript cannot be read, the conversation says so and stays usable.
+    pub fn restore(&mut self, session_id: &str) {
+        if self.shows(session_id) {
+            return;
+        }
+        let rebuilt = self
+            .connection
+            .call(
+                "session/hydrate",
+                json!({"session_id": session_id}),
+                CALL_TIMEOUT,
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|answer| Transcript::hydrated(&answer));
+        let transcript = match rebuilt {
+            Ok(transcript) => transcript,
+            Err(_) => {
+                let mut transcript = Transcript::default();
+                transcript.notice(HYDRATE_FAILED);
+                transcript
+            }
+        };
+        self.transcripts.insert(session_id.to_owned(), transcript);
     }
 
     /// What a send captures when the person presses Send.
@@ -570,25 +774,87 @@ impl<H: ToolHost> Worker<H> {
         ticket: &Ticket,
         text: &str,
     ) -> Result<Sent, SendError> {
+        self.send_with(checks, ticket, text, Vec::new(), None)
+    }
+
+    /// [`Worker::send`], with the context block the desktop built for this message (F1). A new
+    /// turn carries it, bounded and redacted here (see [`super::context_block`]): with the
+    /// secrets of the server's live connection, and without names and paths unless the session's
+    /// tools send them. Without a live connection the block is not sent. A steer carries none.
+    pub fn send_with(
+        &mut self,
+        checks: &Checks,
+        ticket: &Ticket,
+        text: &str,
+        attachments: Vec<super::attachments::Attachment>,
+        context: Option<super::context_block::Context>,
+    ) -> Result<Sent, SendError> {
         let session_id = ticket.session_id.as_str();
         if let Some(turn_id) = self.running.get(session_id).cloned() {
+            // A steer carries the person's text only.
+            if !attachments.is_empty() {
+                return Err(SendError::Blocked(Blocked::AttachmentsWhileRunning));
+            }
             return self.steer(checks, ticket, &turn_id, text);
         }
-        let turn_id = session::start_turn(
+        // Redacted with the secrets of the session's server connection as it is now. Without a
+        // live connection there is nothing to redact with, so the block is left out; the person's
+        // own text still goes, through the same checks as always. Attachments are not left out
+        // silently: without one, nothing is sent.
+        let secrets = (context.is_some() || !attachments.is_empty())
+            .then(|| {
+                self.executor
+                    .session_identity(session_id)
+                    .and_then(|identity| self.pool.host().current_secrets(&identity))
+            })
+            .flatten();
+        if !attachments.is_empty() && secrets.is_none() {
+            return Err(SendError::Blocked(Blocked::AttachmentsUnredactable));
+        }
+        let redactor = super::redaction::Redactor::new(secrets.clone().unwrap_or_default());
+        // Redacted again, as previewed or less; skipped ones send nothing.
+        let attachments: Vec<super::attachments::Attachment> = attachments
+            .into_iter()
+            .filter(|attachment| attachment.skipped.is_none())
+            .map(|attachment| attachment.redacted_again(&redactor))
+            .collect();
+        let attached: Vec<String> = attachments
+            .iter()
+            .filter_map(super::attachments::Attachment::text)
+            .collect();
+        let context = context
+            .zip(secrets)
+            .map(|(context, secrets)| {
+                // The names and paths go only where the session's registration sends them.
+                let names = super::servers::names_sent(&ticket.tools);
+                context.bounded(names, &super::redaction::Redactor::new(secrets))
+            })
+            .filter(|context| !context.is_empty());
+        let block = context.as_ref().map(super::context_block::Context::text);
+        let mut extra = attached.clone();
+        extra.extend(block.clone());
+        let turn_id = session::start_turn_with(
             &self.connection,
             &self.gate(checks),
             ticket,
             text,
+            &extra,
             CALL_TIMEOUT,
         )?;
-        self.ledger
-            .record_prompt(session_id, &turn_id, vec![text.to_owned()]);
+        // The runtime holds the text as sent: escaped when it begins with `/` (decision 9).
+        let mut prompt = vec![
+            guard_text(text, SlashPolicy::Escape)
+                .map_err(SendError::Command)?
+                .into_owned(),
+        ];
+        prompt.extend(extra);
+        self.ledger.record_prompt(session_id, &turn_id, prompt);
         self.running.insert(session_id.to_owned(), turn_id.clone());
         self.since.insert(session_id.to_owned(), Instant::now());
         self.transcripts
             .entry(session_id.to_owned())
             .or_default()
-            .sent(&turn_id, text);
+            .sent(&turn_id, text, &attachments, context.as_ref());
         Ok(Sent::Turn(turn_id))
     }
 
@@ -599,7 +865,7 @@ impl<H: ToolHost> Worker<H> {
         turn_id: &str,
         text: &str,
     ) -> Result<Sent, SendError> {
-        let text = guard_text(text, SlashPolicy::Refuse).map_err(SendError::Command)?;
+        let text = guard_text(text, SlashPolicy::Escape).map_err(SendError::Command)?;
         checkpoint(&self.gate(checks), self.generation(), ticket).map_err(SendError::Blocked)?;
         let session_id = ticket.session_id.as_str();
         let destination = self.destination(session_id, checks.snapshot.recipient());
@@ -688,15 +954,23 @@ impl<H: ToolHost> Worker<H> {
     pub fn decide(&mut self, call_id: &str, decision: Decision) -> Handled {
         let card = self.cards.remove(call_id);
         let handled = self.executor.decide(call_id, decision);
-        if let (Some(card), Handled::Answered(Some(Kind::LimitReached))) = (card, &handled) {
-            self.limit_reached(&card.session_id, &card.turn_id, CALL_LIMIT_NOTICE);
+        if let (Some(card), Handled::Answered(Some(kind))) = (card, &handled)
+            && let Some(notice) = turn_notice(*kind)
+        {
+            self.limit_reached(&card.session_id, &card.turn_id, notice);
         }
         handled
     }
 
-    /// Notes once per turn that it reached a limit.
+    /// Notes once per turn that it reached a limit. Of what the server's connection does not
+    /// offer, only the first is noted: one actionable notice a turn.
     fn limit_reached(&mut self, session_id: &str, turn_id: &str, notice: &'static str) {
-        if self.limited.insert((turn_id.to_owned(), notice)) {
+        let key = if CAPABILITY_NOTICES.contains(&notice) {
+            CAPABILITY_NOTICES[0]
+        } else {
+            notice
+        };
+        if self.limited.insert((turn_id.to_owned(), key)) {
             self.transcripts
                 .entry(session_id.to_owned())
                 .or_default()
@@ -708,6 +982,7 @@ impl<H: ToolHost> Worker<H> {
     pub fn expire_due(&mut self, now: Instant) {
         let expired = self.executor.expire_due(now);
         self.voided(expired);
+        self.pool.cut_abandoned(now);
         self.expire_reruns(now);
         let over: Vec<(String, String)> = self
             .running
@@ -750,10 +1025,13 @@ impl<H: ToolHost> Worker<H> {
     }
 
     /// The SSH connection of a server identity was lost or made again.
-    pub fn identity_changed(&mut self, server: &str, account: &str, ssh_generation: Option<u64>) {
-        let voided = self
-            .executor
-            .identity_changed(server, account, ssh_generation);
+    pub fn identity_changed(
+        &mut self,
+        server: &str,
+        account: &str,
+        connection: Option<(u64, super::servers::Identity)>,
+    ) {
+        let voided = self.executor.identity_changed(server, account, connection);
         self.voided(voided);
         let sessions: HashSet<String> = self
             .bound
@@ -771,6 +1049,7 @@ impl<H: ToolHost> Worker<H> {
         self.registrations.retire();
         let voided = self.executor.retire();
         self.voided(voided);
+        self.pool.close_all();
         self.cards.clear();
         self.questions.clear();
         // Nothing more is written on the connection: the runtime's approvals end with it.
@@ -821,7 +1100,12 @@ impl<H: ToolHost> Worker<H> {
         if self.closed.is_some() || self.connection.is_retired() {
             return None;
         }
-        let Inbound { method, params, .. } = inbound;
+        let Inbound {
+            method,
+            params,
+            received,
+            ..
+        } = inbound;
         let session_id = params
             .get("session_id")
             .and_then(Value::as_str)
@@ -838,27 +1122,16 @@ impl<H: ToolHost> Worker<H> {
                         .on_steer_dropped(self.generation(), view, &dropped);
                 }
             }
-            "peer/tool/call" => match self.on_call(&params, now) {
-                Handled::Asking(card) => {
-                    self.cards.insert(card.call_id.clone(), *card);
-                }
-                Handled::Drafted(draft) => {
-                    let transcript = self.transcripts.entry(draft.session_id).or_default();
-                    transcript.items.push(Item::Command {
-                        command: draft.command,
-                        reason: draft.reason,
-                    });
-                }
-                Handled::Answered(Some(Kind::LimitReached)) => {
-                    let turn_id = params.get("turn_id").and_then(Value::as_str);
-                    self.limit_reached(&session_id, turn_id.unwrap_or_default(), CALL_LIMIT_NOTICE);
-                }
-                _ => {}
-            },
+            "peer/tool/call" => {
+                let handled = self.on_call(&params, received, now);
+                let turn_id = params.get("turn_id").and_then(Value::as_str);
+                self.on_handled(&session_id, turn_id.unwrap_or_default(), handled);
+            }
             "peer/tool/cancel" => {
                 if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
                     self.executor.cancel(call_id);
                     self.cards.remove(call_id);
+                    self.pool.cut_abandoned(now);
                 }
             }
             "user_question/requested" => {
@@ -918,13 +1191,62 @@ impl<H: ToolHost> Worker<H> {
 
     /// A call, and the allowed repeat it used, if any: that intent is done. An allowed repeat
     /// whose dispatch time ran out is forgotten first, so a late call cannot use it.
-    fn on_call(&mut self, params: &Value, now: Instant) -> Handled {
+    /// Admits a call, and hands a read to the pool: nothing here waits for a server.
+    fn on_call(&mut self, params: &Value, received: Instant, now: Instant) -> Handled {
         self.expire_reruns(now);
-        let handled = self.executor.on_call(self.generation(), params);
+        let handled = match self
+            .executor
+            .admit(self.generation(), params, received, now)
+        {
+            Admitted::Done(handled) => handled,
+            Admitted::Read(ticket) => match self.pool.submit((*ticket).clone()) {
+                Ok(()) => Handled::Reading,
+                // Refused before it started: the lane or the pool is full.
+                Err(kind) => self.executor.complete(&ticket, Err(kind), now),
+            },
+        };
         let executor = &self.executor;
         self.reruns
             .retain(|_, card| !card.allowed || executor.awaits_rerun(&card.rerun));
         handled
+    }
+
+    /// A read finished. What it read leaves only through [`Executor::complete`], which checks the
+    /// call is still being read within its deadline and its binding still holds. Returns the
+    /// session it concerned, if any.
+    pub fn on_read_done(&mut self, done: ReadDone, now: Instant) -> Option<String> {
+        if done.ticket.generation != self.generation()
+            || self.closed.is_some()
+            || self.connection.is_retired()
+        {
+            return None;
+        }
+        let ReadDone { ticket, result } = done;
+        let handled = self.executor.complete(&ticket, result, now);
+        self.on_handled(&ticket.session_id, &ticket.turn_id, handled);
+        Some(ticket.session_id)
+    }
+
+    /// Shows what answering a call produced: its card, its draft, or the turn's limit.
+    fn on_handled(&mut self, session_id: &str, turn_id: &str, handled: Handled) {
+        match handled {
+            Handled::Asking(card) => {
+                self.cards.insert(card.call_id.clone(), *card);
+            }
+            Handled::Drafted(draft) => {
+                let transcript = self.transcripts.entry(draft.session_id).or_default();
+                transcript.items.push(Item::Command {
+                    command: draft.command,
+                    reason: draft.reason,
+                });
+            }
+            Handled::Answered(Some(kind)) => {
+                if let Some(notice) = turn_notice(kind) {
+                    self.limit_reached(session_id, turn_id, notice);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The runtime asks for an approval. For an `arcnix.*` content read whose outcome is unknown,
@@ -1126,6 +1448,7 @@ mod tests {
 
     use super::super::canonical::args_digest;
     use super::super::conversations::Opening;
+    use super::super::reader::tests::{Gate, until};
     use super::super::servers::{self, Level, Permission};
     use super::super::session::tests::{
         Answer, Asked, World, all_tools, faithful, methods, runtime,
@@ -1134,12 +1457,543 @@ mod tests {
 
     struct Host;
     impl ToolHost for Host {
-        fn fetch(&self, _: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
             Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
         }
-        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-            Vec::new()
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+    }
+
+    /// F1: a new turn carries the context block as a second text item after the person's text,
+    /// without names and paths unless the session's registration sends them; the transcript keeps
+    /// what was sent, for the chips. A steer carries no block, and the person's text read back
+    /// from the runtime is split from the block again.
+    #[test]
+    fn a_turn_carries_its_context_block() {
+        use super::super::context_block::{Context, HEADER};
+        let mut world = World::new();
+        let (mut worker, asked) = opened(&mut world, Box::new(faithful));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let context = Context {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            service: None,
+            server: Some("web-01".into()),
+            account: Some("deploy".into()),
+            path: Some("/etc/nginx".into()),
+        };
+        let Sent::Turn(turn) = worker
+            .send_with(
+                &checks(&world, &permitted),
+                &ticket,
+                "Why is nginx down?",
+                Vec::new(),
+                Some(context.clone()),
+            )
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let names = super::super::servers::names_sent(&ticket.tools);
+        let expected = if names {
+            context.clone()
+        } else {
+            Context {
+                server: None,
+                account: None,
+                path: None,
+                ..context.clone()
+            }
+        };
+        let started = written(&asked, "turn/start");
+        let input = started[0]["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["text"], "Why is nginx down?");
+        let block = input[1]["text"].as_str().unwrap();
+        assert!(block.starts_with(HEADER));
+        assert_eq!(block, expected.text());
+        if !names {
+            assert!(
+                !block.contains("web-01") && !block.contains("/etc") && !block.contains("deploy")
+            );
+        }
+        let transcript = worker.transcript(&a).unwrap();
+        assert!(transcript.items().contains(&Item::Context {
+            turn_id: turn.clone(),
+            context: expected.clone(),
+        }));
+
+        // A steer carries none.
+        worker
+            .send_with(
+                &checks(&world, &permitted),
+                &ticket,
+                "and now?",
+                Vec::new(),
+                Some(context),
+            )
+            .unwrap();
+        let steered = written(&asked, "turn/steer");
+        assert!(
+            !steered
+                .iter()
+                .any(|params| params.to_string().contains(HEADER))
+        );
+
+        // Read back from the runtime, the person's text and the block come apart again.
+        let mut fresh = Transcript::default();
+        fresh.apply(&envelope(
+            &a,
+            &turn,
+            1,
+            "user_message",
+            json!({"text": format!("Why is nginx down?\n{}", expected.text())}),
+        ));
+        assert_eq!(
+            fresh.items(),
+            [
+                Item::User {
+                    turn_id: turn.clone(),
+                    text: "Why is nginx down?".into(),
+                    confirmed: true,
+                },
+                Item::Context {
+                    turn_id: turn,
+                    context: expected,
+                },
+            ]
+        );
+    }
+
+    /// A host whose connection holds the secret `s3cret`.
+    struct SecretHost;
+    impl ToolHost for SecretHost {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(vec!["s3cret".into()])
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(vec!["s3cret".into()])
+        }
+    }
+
+    /// F1, enforced by the worker itself: with names off in the session's registration, the block
+    /// carries no name, account or path even when the desktop put them in; and a field holding a
+    /// secret of the server's connection is left out, not masked.
+    #[test]
+    fn the_worker_bounds_the_block_it_is_given() {
+        use super::super::context_block::Context;
+        use super::super::servers::{Level, Permission, tools};
+        let mut world = World::new();
+        let (connection, asked) = runtime(Box::new(faithful));
+        let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(SecretHost));
+        let a = world.a.clone();
+        let names_off = tools(Permission {
+            level: Level::AskBeforeContent,
+            send_names: false,
+        });
+        assert!(!super::super::servers::names_sent(&names_off));
+        let bound = bound(&world);
+        worker
+            .open(
+                &mut world.index,
+                &a,
+                bound,
+                host_identity(),
+                names_off.clone(),
+            )
+            .unwrap();
+        let ticket = worker.ticket(&a).unwrap();
+        let given = Context {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            service: Some("s3cret.service".into()),
+            server: Some("web-01".into()),
+            account: Some("deploy".into()),
+            path: Some("/etc/nginx".into()),
+        };
+        worker
+            .send_with(
+                &checks(&world, &names_off),
+                &ticket,
+                "Hi",
+                Vec::new(),
+                Some(given),
+            )
+            .unwrap();
+        let started = written(&asked, "turn/start");
+        let block = started[0]["input"][1]["text"].as_str().unwrap();
+        let sent = Context {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            ..Context::default()
+        };
+        assert_eq!(block, sent.text());
+        for name in ["web-01", "deploy", "/etc", "s3cret"] {
+            assert!(!block.contains(name), "{block}");
+        }
+    }
+
+    /// History: a saved conversation is rebuilt from `session/hydrate` in the pinned runtime's
+    /// shape. The person's text comes apart from its context block, replies and reasoning are
+    /// shown, a reply's tool calls show with the outcome the runtime kept, tool results are not
+    /// shown, rows the runtime left out are said, and the threads' sequences in the answer are
+    /// not applied again when replayed live.
+    /// A message read back from the runtime, as `turn/start` joined its text items: the person's
+    /// text, then each attachment, then the context block. Each comes apart again.
+    #[test]
+    fn a_message_with_attachments_reads_back_apart() {
+        use super::super::attachments::{Attachment, Source};
+        use super::super::context_block::Context;
+        let identity: Identity = serde_json::from_value(json!("sha256:a")).unwrap();
+        let attached = Attachment::prepare(
+            Source::Logs,
+            "journal",
+            "nginx: bind() failed",
+            &super::super::redaction::Redactor::new([]),
+            identity,
+            "r",
+        );
+        let block = Context {
+            window: Some("monitor".into()),
+            ..Context::default()
+        };
+        let content = format!(
+            "What failed?\n{}\n{}",
+            attached.text().unwrap(),
+            block.text()
+        );
+        let answer = json!({"messages": [
+            {"seq": 1, "role": "user", "turn_id": "T1", "content": content}
+        ]});
+        let transcript = Transcript::hydrated(&answer).unwrap();
+        assert_eq!(
+            transcript.items(),
+            [
+                Item::User {
+                    turn_id: "T1".into(),
+                    text: "What failed?".into(),
+                    confirmed: true,
+                },
+                Item::Attached {
+                    turn_id: "T1".into(),
+                    attachments: vec![attached.sent()],
+                },
+                Item::Context {
+                    turn_id: "T1".into(),
+                    context: block,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_saved_conversation_is_rebuilt_from_the_runtime() {
+        use super::super::context_block::Context;
+        let block = Context {
+            system: Some("Linux".into()),
+            window: Some("terminal".into()),
+            ..Context::default()
+        };
+        let answer = json!({
+            "session_id": "S",
+            "cursor": {"stream": "S", "seq": 40},
+            "messages": [
+                {"__octos_preview_omitted__": {"count": 3, "head_kept": 0, "tail_kept": 5}},
+                {"seq": 3, "role": "user", "turn_id": "T1", "thread_id": "T1",
+                 "content": format!("Why is nginx down?\n{}", block.text()),
+                 "persisted_at": "2026-12-18T00:00:00Z"},
+                {"seq": 4, "role": "assistant", "thread_id": "T1", "content": "",
+                 "reasoning_content": "Check the service.", "message_id": "m4",
+                 "tool_calls": [
+                     {"tool_call_id": "c1", "tool_name": "arcnix.server.processes"},
+                     {"tool_call_id": "c2", "tool_name": "arcnix.files.read"},
+                     {"tool_call_id": "c3", "tool_name": "arcnix.logs.read"}],
+                 "persisted_at": "2026-12-18T00:00:01Z"},
+                {"seq": 5, "role": "tool", "thread_id": "T1", "tool_call_id": "c1",
+                 "content": "TOOL-RESULT-MARK", "is_error": false,
+                 "persisted_at": "2026-12-18T00:00:02Z"},
+                {"seq": 6, "role": "tool", "thread_id": "T1", "tool_call_id": "c2",
+                 "content": "host:declined", "is_error": true,
+                 "persisted_at": "2026-12-18T00:00:02Z"},
+                {"seq": 7, "role": "assistant", "thread_id": "T1", "message_id": "m7",
+                 "content": "nginx is stopped.", "persisted_at": "2026-12-18T00:00:03Z"},
+                {"seq": 8, "role": "system", "content": "ignored",
+                 "persisted_at": "2026-12-18T00:00:03Z"},
+            ],
+            "projection_thread_sequences": {"T1": 12},
+        });
+        let mut transcript = Transcript::hydrated(&answer).unwrap();
+        let tool = |id: &str, name: &str, ended: &str| Item::Tool {
+            tool_call_id: id.into(),
+            name: name.into(),
+            ended: Some(ended.into()),
+            duration_ms: None,
+        };
+        assert_eq!(
+            transcript.items(),
+            [
+                Item::Notice(HYDRATE_OMITTED.into()),
+                Item::User {
+                    turn_id: "T1".into(),
+                    text: "Why is nginx down?".into(),
+                    confirmed: true,
+                },
+                Item::Context {
+                    turn_id: "T1".into(),
+                    context: block,
+                },
+                Item::Thinking {
+                    turn_id: "T1".into(),
+                    text: "Check the service.".into(),
+                },
+                tool("c1", "arcnix.server.processes", "complete"),
+                tool("c2", "arcnix.files.read", "error"),
+                tool("c3", "arcnix.logs.read", RESTORED),
+                Item::Reply {
+                    segment: "m7".into(),
+                    text: "nginx is stopped.".into(),
+                    done: true,
+                },
+            ]
+        );
+        assert!(!format!("{:?}", transcript.items()).contains("TOOL-RESULT-MARK"));
+        let replayed = envelope(
+            "S",
+            "T1",
+            12,
+            "assistant_persisted",
+            json!({
+                "assistant_segment_id": "m7", "text": "nginx is stopped."
+            }),
+        );
+        assert_eq!(transcript.apply(&replayed), Applied::Duplicate);
+        let next = envelope(
+            "S",
+            "T1",
+            13,
+            "turn_terminal",
+            json!({"outcome": "completed"}),
+        );
+        assert!(matches!(transcript.apply(&next), Applied::Applied(_)));
+
+        assert!(Transcript::hydrated(&json!({"session_id": "S"})).is_err());
+        assert!(Transcript::hydrated(&json!({"messages": [{"content": "x"}]})).is_err());
+        assert_eq!(
+            Transcript::hydrated(&json!({"messages": []})).unwrap(),
+            Transcript::default()
+        );
+    }
+
+    /// A host whose server connection the test drops or replaces: `None` while there is no live
+    /// connection, otherwise the secrets of the one there is.
+    struct Live(std::sync::Mutex<Option<Vec<String>>>);
+    impl Live {
+        fn set(&self, secrets: Option<&[&str]>) {
+            *self.0.lock().unwrap() =
+                secrets.map(|secrets| secrets.iter().map(|s| (*s).to_owned()).collect());
+        }
+    }
+    impl ToolHost for Live {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            self.0.lock().unwrap().clone()
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    fn sent_context() -> super::super::context_block::Context {
+        super::super::context_block::Context {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            service: None,
+            server: Some("web-01".into()),
+            account: Some("deploy".into()),
+            path: Some("/srv/demo-pa55word-dir".into()),
+        }
+    }
+
+    /// F1 (R-2 review 3): when the server's connection went away before the message is sent, there
+    /// are no secrets to redact the block with, so the turn goes without it: the person's text
+    /// only, still through the usual checks, and no chips. A live connection that holds no secret
+    /// (`Some` of none) still sends it: see [`a_turn_carries_its_context_block`].
+    #[test]
+    fn without_a_live_connection_the_block_is_left_out() {
+        let mut world = World::new();
+        let live = Arc::new(Live(std::sync::Mutex::new(Some(vec!["pa55word".into()]))));
+        let (mut worker, asked) = opened_with(&mut world, Box::new(faithful), Arc::clone(&live));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        live.set(None);
+        let Sent::Turn(turn) = worker
+            .send_with(
+                &checks(&world, &permitted),
+                &ticket,
+                "Why is nginx down?",
+                Vec::new(),
+                Some(sent_context()),
+            )
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let started = written(&asked, "turn/start");
+        let input = started[0]["input"].as_array().unwrap();
+        assert_eq!(input.len(), 1, "{input:?}");
+        assert_eq!(input[0]["text"], "Why is nginx down?");
+        let items = worker.transcript(&a).unwrap().items();
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, Item::Context { .. })),
+            "{items:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, Item::User { turn_id, .. } if *turn_id == turn))
+        );
+    }
+
+    /// F1 (R-2 review 3): the block is redacted with the secrets of the connection there is when it
+    /// is sent, not when the panel built it: a connection replaced in between (a reconnect with
+    /// another password) is the one whose secrets are left out, and a field left out is not among
+    /// the chips the transcript keeps.
+    #[test]
+    fn the_block_is_redacted_for_the_connection_it_is_sent_on() {
+        let mut world = World::new();
+        let live = Arc::new(Live(std::sync::Mutex::new(Some(vec!["old-login".into()]))));
+        let (mut worker, asked) = opened_with(&mut world, Box::new(faithful), Arc::clone(&live));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        live.set(Some(&["pa55word"]));
+        let Sent::Turn(turn) = worker
+            .send_with(
+                &checks(&world, &permitted),
+                &ticket,
+                "Why is nginx down?",
+                Vec::new(),
+                Some(sent_context()),
+            )
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let names = super::super::servers::names_sent(&ticket.tools);
+        assert!(names, "names on, so only the secret takes the path out");
+        let started = written(&asked, "turn/start");
+        let block = started[0]["input"][1]["text"].as_str().unwrap();
+        assert!(!block.contains("pa55word"), "{block}");
+        let expected = super::super::context_block::Context {
+            path: None,
+            ..sent_context()
+        };
+        assert_eq!(block, expected.text());
+        assert!(
+            worker
+                .transcript(&a)
+                .unwrap()
+                .items()
+                .contains(&Item::Context {
+                    turn_id: turn,
+                    context: expected,
+                })
+        );
+    }
+
+    /// A server whose SSH connection runs no commands and offers no files (a Git-only host).
+    struct GitOnlyHost;
+    impl ToolHost for GitOnlyHost {
+        fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {
+            use super::super::args::Needs;
+            match read.args.needs() {
+                Needs::Files => Err(super::super::server_reads::NO_FILES.into()),
+                _ => Err(super::super::server_reads::NO_SHELL.into()),
+            }
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+    }
+
+    /// Reads of a server whose connection offers neither commands nor files are answered
+    /// `shell_unavailable` and `sftp_unavailable`, whose messages tell the model not to try
+    /// again, and the person gets one notice a turn, for the first.
+    #[test]
+    fn a_server_without_a_shell_is_said_once_a_turn() {
+        let mut world = World::new();
+        let (mut worker, asked) =
+            opened_with(&mut world, Box::new(faithful), Arc::new(GitOnlyHost));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let Sent::Turn(turn) = worker
+            .send(&checks(&world, &permitted), &ticket, "Check the disks")
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let g = worker.generation();
+        let tools = [
+            ("arcnix.server.disks", json!({})),
+            ("arcnix.files.list", json!({"path": "/"})),
+            ("arcnix.server.disks", json!({})),
+        ];
+        for (n, (name, args)) in tools.into_iter().enumerate() {
+            let call = json!({
+                "call_id": format!("call-{n}"), "session_id": a, "turn_id": turn,
+                "tool_call_id": format!("tc-{n}"), "name": name,
+                "args_digest": args_digest(&args), "args": args, "tools_version": 1,
+                "confirm_required": false, "timeout_ms": 180_000,
+            });
+            worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+            for _ in 0..200 {
+                worker.finish_reads(Instant::now());
+                if written(&asked, "peer/tool/result").len() > n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let results = arrived(&asked, "peer/tool/result", 3);
+        assert_eq!(results.len(), 3);
+        let kinds: Vec<_> = results.iter().map(|r| r["error"]["kind"].clone()).collect();
+        assert_eq!(
+            kinds,
+            ["shell_unavailable", "sftp_unavailable", "shell_unavailable"]
+        );
+        for result in &results {
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Do not call")),
+                "{result}"
+            );
+        }
+        let transcript = worker.transcript(&a).unwrap();
+        let notices = transcript
+            .items()
+            .iter()
+            .filter(|item| matches!(item, Item::Notice(_)))
+            .collect::<Vec<_>>();
+        assert_eq!(notices, [&Item::Notice(NO_SHELL_NOTICE.into())]);
     }
 
     fn host_identity() -> executor::Identity {
@@ -1147,6 +2001,9 @@ mod tests {
             server: "server-1".into(),
             account: "deploy".into(),
             ssh_generation: Some(1),
+            authenticated: Some(super::super::servers::Identity::from_digest(
+                "authenticated",
+            )),
         }
     }
 
@@ -1160,8 +2017,16 @@ mod tests {
 
     /// A worker on a scripted runtime, with conversation A opened with every M1 tool.
     fn opened(world: &mut World, answer: Answer) -> (Worker<Host>, Asked) {
+        opened_with(world, answer, Arc::new(Host))
+    }
+
+    fn opened_with<T: ToolHost>(
+        world: &mut World,
+        answer: Answer,
+        host: Arc<T>,
+    ) -> (Worker<T>, Asked) {
         let (connection, asked) = runtime(answer);
-        let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(Host));
+        let mut worker = Worker::new(Arc::new(connection), &world.snapshot, host);
         let a = world.a.clone();
         let bound = bound(world);
         worker
@@ -1188,6 +2053,7 @@ mod tests {
             method: method.into(),
             params,
             id: None,
+            received: std::time::Instant::now(),
         })
     }
 
@@ -1383,10 +2249,12 @@ mod tests {
         let Sent::Turn(turn) = worker.send(&checks, &ticket, "Check nginx").unwrap() else {
             panic!("a new turn")
         };
-        assert!(matches!(
+        // A steer that begins with `/` is escaped like a new turn (decision 9), and the draft it
+        // leaves behind is the text as typed.
+        assert_eq!(
             worker.send(&checks, &ticket, "/model other"),
-            Err(SendError::Command(_))
-        ));
+            Ok(Sent::SteerRefused)
+        );
         let other: Identity = serde_json::from_value(json!("sha256:db")).unwrap();
         let elsewhere = Checks {
             identity: &other,
@@ -1401,14 +2269,18 @@ mod tests {
             Ok(Sent::SteerRefused)
         );
         let steers = written(&asked, "turn/steer");
-        assert_eq!(steers.len(), 1);
+        assert_eq!(steers.len(), 2);
         assert_eq!(
-            steers[0],
+            steers[0]["input"],
+            json!([{"kind": "text", "text": "\u{2060}/model other"}])
+        );
+        assert_eq!(
+            steers[1],
             json!({"session_id": a, "expected_turn_id": turn, "require_active": true,
                    "input": [{"kind": "text", "text": "and the disk"}]})
         );
         let drafts: Vec<_> = worker.drafts(&a).map(|d| d.text.clone()).collect();
-        assert_eq!(drafts, ["and the disk"]);
+        assert_eq!(drafts, ["/model other", "and the disk"]);
         assert_eq!(written(&asked, "turn/start").len(), 1);
     }
 
@@ -1433,6 +2305,7 @@ mod tests {
         };
         for n in [1, 2] {
             worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(n)));
+            worker.finish_reads(Instant::now());
         }
         let cards: Vec<_> = worker.cards().map(|c| c.call_id.clone()).collect();
         assert_eq!(cards, ["call-1", "call-2"]);
@@ -1536,6 +2409,7 @@ mod tests {
         assert_eq!(written(&asked, "user_question/respond").len(), 1);
         worker.running.insert(a.clone(), "T".into());
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(3)));
+        worker.finish_reads(Instant::now());
         worker.on_event(
             &mut world.index,
             inbound(g, "user_question/requested", question("q-2")),
@@ -1680,6 +2554,7 @@ mod tests {
         };
         for n in 0..executor::TURN_MAX_CALLS + 3 {
             worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call(n)));
+            worker.finish_reads(Instant::now());
         }
         assert_eq!(notices(&worker, CALL_LIMIT_NOTICE), 1);
         let ended = envelope(
@@ -1783,6 +2658,97 @@ mod tests {
             .collect()
     }
 
+    /// Slice 6: a server read runs on a reader thread, so a read stuck on the server blocks
+    /// nothing here. While one is held, its cancel, its deadline and the runtime's retirement each
+    /// take effect at once; the read is told to stop, its connection is closed on retirement, and
+    /// nothing it read is sent. A read that finishes in time opens its card as before.
+    #[test]
+    fn a_held_read_blocks_nothing_on_the_copilots_thread() {
+        let mut world = World::new();
+        let gate = Arc::new(Gate::default());
+        let (mut worker, asked) = opened_with(&mut world, Box::new(faithful), Arc::clone(&gate));
+        let a = world.a.clone();
+        let permitted = all_tools();
+        let ticket = worker.ticket(&a).unwrap();
+        let Sent::Turn(turn) = worker
+            .send(&checks(&world, &permitted), &ticket, "Why is nginx down?")
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        let g = worker.generation();
+        let call = |n: u32, tool: &str, args: Value| {
+            json!({
+                "call_id": format!("call-{n}"), "session_id": a, "turn_id": turn,
+                "tool_call_id": format!("tc-{n}"), "name": tool,
+                "args_digest": args_digest(&args), "args": args, "tools_version": 1,
+                "confirm_required": tool == "arcnix.files.read", "timeout_ms": 180_000,
+            })
+        };
+        let disks = |n| call(n, "arcnix.server.disks", json!({}));
+        let read = |n| {
+            call(
+                n,
+                "arcnix.files.read",
+                json!({"path": "/etc/nginx/nginx.conf"}),
+            )
+        };
+        let results = |asked: &Asked| written(asked, "peer/tool/result");
+        gate.hold("server-1");
+
+        // Cancelled while held: told to stop, its connection cut, answered by nobody.
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", disks(1)));
+        until("the read starts", || gate.entered() == 1);
+        let cancel = json!({"session_id": a, "call_id": "call-1"});
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/cancel", cancel));
+        until("the read stops", || gate.stopped() == 1);
+        assert_eq!(gate.closed().len(), 1, "cut at the cancel");
+
+        // Past its deadline while held: answered at once, then told to stop.
+        let t0 = Instant::now();
+        worker.on_event_at(&mut world.index, inbound(g, "peer/tool/call", disks(2)), t0);
+        until("the read starts", || gate.entered() == 2);
+        worker.expire_due(t0 + executor::READ_METADATA - Duration::from_millis(1));
+        assert!(results(&asked).is_empty(), "still within its deadline");
+        worker.expire_due(t0 + executor::READ_METADATA);
+        assert_eq!(errors(&asked, 1), [json!("timeout")]);
+        until("the read stops", || gate.stopped() == 2);
+        assert_eq!(gate.closed().len(), 2, "cut at its deadline");
+
+        // A content read held past the time the person needs: insufficient_time, no card.
+        worker.on_event_at(&mut world.index, inbound(g, "peer/tool/call", read(3)), t0);
+        until("the read starts", || gate.entered() == 3);
+        worker.expire_due(t0 + executor::READ_CONTENT);
+        assert_eq!(errors(&asked, 2)[1], json!("timeout"));
+        until("the read stops", || gate.stopped() == 3);
+        assert_eq!(gate.closed().len(), 3);
+        assert_eq!(worker.cards().count(), 0);
+
+        // Released in time: its card opens as before.
+        gate.release("server-1");
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", read(4)));
+        worker.finish_reads(Instant::now());
+        let card = worker.cards().next().expect("its consent card");
+        assert_eq!(card.call_id, "call-4");
+
+        // Retired while held: the read is told to stop and its connection closed.
+        gate.hold("server-1");
+        worker.on_event(&mut world.index, inbound(g, "peer/tool/call", disks(5)));
+        until("the read starts", || gate.entered() == 5);
+        worker.retire();
+        until("the read stops", || gate.stopped() == 4);
+        assert_eq!(gate.closed(), vec![host_identity(); 4]);
+        until("the reader ends", || worker.pool().threads() == 0);
+        worker.finish_reads(Instant::now());
+        let sent = results(&asked);
+        assert_eq!(
+            sent.len(),
+            2,
+            "only the two late reads were answered: {sent:?}"
+        );
+        assert!(sent.iter().all(|result| result["error"].is_object()));
+    }
+
     /// The re-run path (design: Re-run path). The runtime's request to repeat a content read opens
     /// a card frozen from it. Allowing approves it once and lets exactly one matching call through,
     /// which still opens its own consent card. A call without the app's confirmation that matches
@@ -1795,6 +2761,7 @@ mod tests {
         let args = json!({"path": "/etc/nginx/nginx.conf"});
         let event = |worker: &mut Worker<Host>, world: &mut World, method: &str, params: Value| {
             worker.on_event(&mut world.index, inbound(g, method, params));
+            worker.finish_reads(Instant::now());
         };
 
         // Nothing allowed: a call without the app's confirmation is refused.
@@ -1918,6 +2885,7 @@ mod tests {
                 repeat.call("c-1", "tc-1", &args, false),
             ),
         );
+        worker.finish_reads(Instant::now());
         assert_eq!(errors(&asked, 1), [json!("not_approved")]);
     }
 
@@ -1935,7 +2903,13 @@ mod tests {
         let g = worker.generation();
         let t0 = Instant::now();
         let at = |worker: &mut Worker<Host>, world: &mut World, method: &str, params, now| {
-            worker.on_event_at(&mut world.index, inbound(g, method, params), now);
+            // Received when it is handled: the test's clock, not the wall clock.
+            let mut event = inbound(g, method, params);
+            if let Event::Inbound(inbound) = &mut event {
+                inbound.received = now;
+            }
+            worker.on_event_at(&mut world.index, event, now);
+            worker.finish_reads(now);
         };
         let decisions = |asked: &Asked, count: usize| -> Vec<(Value, Value)> {
             arrived(asked, "approval/respond", count)
@@ -2078,6 +3052,7 @@ mod tests {
         worker.expire_due(Instant::now() + RERUN_DISPATCH);
         let call = repeat.call("c-2", "tc-2", &args, false);
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+        worker.finish_reads(Instant::now());
         assert_eq!(errors(&asked, 1), [json!("not_approved")]);
 
         // Allowed, then the session's registration was revoked: forgotten. An open card of the
@@ -2096,6 +3071,7 @@ mod tests {
         );
         let call = repeat.call("c-3", "tc-3", &args, false);
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+        worker.finish_reads(Instant::now());
         assert_eq!(worker.cards().count(), 0);
 
         // An open card goes with the SSH connection of its server, declined.

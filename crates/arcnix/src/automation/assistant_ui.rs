@@ -1080,6 +1080,10 @@ fn same_account_question(ui: &Ui) -> impl Widget + use<> {
 /// and deletion, Conversations). Delete conversation is not offered (decision 7).
 fn copilot_disclosures() -> impl Widget {
     col().class("preferences-stack assistant-disclosures").fill((
+        text().class("field-label").content(i18n::bind("Providers")),
+        text().class("subtle").content(i18n::bind(
+            "The copilot works with DeepSeek, OpenAI, Anthropic and Gemini for now. Other providers keep working in Ask, Explain and Investigate.",
+        )),
         text().class("field-label").content(i18n::bind("What the copilot sends")),
         text().class("subtle").content(i18n::bind(
             "The copilot contacts only the provider chosen here. When it starts, and when a conversation is first opened, it may ask the provider for its model list and server details. Those requests carry your API key and no conversation content.",

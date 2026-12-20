@@ -26,6 +26,7 @@ use super::connection::{Connection, Event};
 use super::conversations::Index;
 use super::executor::ToolHost;
 use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
+use super::reader::Pool;
 use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
 use super::settings::{self, Committed, Freshness, KeyStore, freshness, read_committed};
@@ -92,6 +93,9 @@ impl Starter for Package {
     }
 }
 
+/// Read results completed per wakeup, so commands and runtime messages are handled in between.
+pub const READS_PER_WAKE: usize = 4;
+
 /// Whether the copilot runs, and why not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
@@ -105,7 +109,9 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     settings: PathBuf,
     keys: K,
     starter: S,
-    tools: Arc<H>,
+    /// Where server reads run: one pool for every runtime this supervisor starts, so its thread
+    /// bound holds across restarts.
+    pool: Arc<Pool<H>>,
     host: Option<Host<H>>,
     stop: Option<Box<dyn FnOnce()>>,
     /// The new runtime's messages, until the caller takes them.
@@ -115,8 +121,9 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// The conversations of the last runtime, kept while none runs.
     handover: Option<Handover>,
     checked: Option<Instant>,
-    /// Each server's SSH connection generation, kept across restarts and while no runtime runs.
-    ssh: HashMap<String, Option<u64>>,
+    /// Each server's SSH connection generation and the identity it authenticated, kept across
+    /// restarts and while no runtime runs.
+    ssh: HashMap<String, (Option<u64>, Option<super::servers::Identity>)>,
     /// Where messages go now, while a runtime runs; kept current with the saved configuration.
     destination: Option<Destination>,
     /// The provider, model and endpoint the running runtime was started with.
@@ -126,6 +133,9 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// A digest of the configuration file as last checked: a change re-checks every session's
     /// server binding (identity, account, permission) without waiting for a command.
     saved: Option<u64>,
+    /// Whether a provider outside [`settings::COPILOT_PRESETS`] may start the runtime: only test
+    /// harnesses that send every request to loopback.
+    any_provider: bool,
 }
 
 /// A digest of the configuration file's bytes, or `None` when it cannot be read.
@@ -143,13 +153,14 @@ fn text(error: impl std::fmt::Display) -> String {
 
 impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     pub fn new(owner: Owner, settings: PathBuf, keys: K, starter: S, tools: Arc<H>) -> Self {
+        let pool = Arc::new(Pool::new(tools));
         Self {
             layout: owner.layout().clone(),
             owner,
             settings,
             keys,
             starter,
-            tools,
+            pool,
             host: None,
             stop: None,
             events: None,
@@ -161,7 +172,17 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             label: String::new(),
             shown: None,
             saved: None,
+            any_provider: false,
         }
+    }
+
+    /// Lets every preset start the runtime, for tests whose providers are loopback stubs (the
+    /// synthetic matrix, contract and thread tests). Never in a release build.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_any_provider(mut self) -> Self {
+        self.any_provider = true;
+        self
     }
 
     pub fn state(&self) -> State {
@@ -204,16 +225,54 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.events.take()
     }
 
+    /// What tells the caller that read results wait, so it calls [`Self::on_reads_ready`]. Called
+    /// from a reader thread, once until the results are taken; it must not block.
+    pub fn set_read_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        self.pool.set_waker(waker);
+    }
+
+    /// Completes a few waiting read results, after the check: a runtime that is no longer current
+    /// gets nothing, and a result for a runtime no longer running is dropped. If more wait, the
+    /// waker runs again, so other input is handled in between. Returns how many were taken.
+    pub fn on_reads_ready(&mut self) -> usize {
+        self.check();
+        let ready = self.pool.take_ready(READS_PER_WAKE);
+        let taken = ready.len();
+        for done in ready {
+            if let Some(host) = &mut self.host {
+                host.on_read_done(done);
+            }
+        }
+        taken
+    }
+
+    /// The reader pool.
+    pub fn pool(&self) -> &Arc<Pool<H>> {
+        &self.pool
+    }
+
+    /// Applies every read result as it arrives, until no read is left. For tests.
+    #[cfg(test)]
+    pub(crate) fn finish_reads(&mut self) {
+        while let Some(done) = self.pool.next_done() {
+            self.check();
+            if let Some(host) = &mut self.host {
+                host.on_read_done(done);
+            }
+        }
+    }
+
     /// Configure and Start from the committed settings, then show the earlier conversations.
     pub fn start(&mut self) -> Result<(), String> {
         self.checked = Some(Instant::now());
         match self.launch() {
             Ok(mut host) => {
                 // Connections first: the conversations handed over are opened with them.
-                for (server, generation) in &self.ssh {
+                for (server, (generation, authenticated)) in &self.ssh {
                     let connected = Command::Connected {
                         server: server.clone(),
                         generation: *generation,
+                        authenticated: authenticated.clone(),
                     };
                     let _ = host.handle(connected);
                 }
@@ -234,15 +293,20 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
 
     fn launch(&mut self) -> Result<Host<H>, String> {
         let committed = read_committed(&self.settings, &self.keys).map_err(text)?;
+        // Owner decision 10: only the presets of the first release start the copilot. The key
+        // read above is never delivered for another one, and nothing switches provider.
+        if !self.any_provider {
+            settings::available(committed.settings()).map_err(text)?;
+        }
         if committed.freshness().key_update_pending {
             return Err(Blocked::KeyPending.message().into());
         }
         let snapshot = self.owner.configure(&committed).map_err(text)?;
         let started = self.starter.start(&self.owner, &snapshot, &committed)?;
-        let worker = Worker::new(
+        let worker = Worker::with_pool(
             Arc::clone(&started.connection),
             &snapshot,
-            Arc::clone(&self.tools),
+            Arc::clone(&self.pool),
         );
         let index = match Index::load(self.layout.base()) {
             Ok(index) => index,
@@ -338,8 +402,14 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
 
     /// Runs a command after the check, so it reaches the runtime of the current settings.
     pub fn handle(&mut self, command: Command) -> Result<Done, Refusal> {
-        if let Command::Connected { server, generation } = &command {
-            self.ssh.insert(server.clone(), *generation);
+        if let Command::Connected {
+            server,
+            generation,
+            authenticated,
+        } = &command
+        {
+            self.ssh
+                .insert(server.clone(), (*generation, authenticated.clone()));
         }
         self.check();
         match &mut self.host {
@@ -399,8 +469,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Drop for Supervisor<H, S, K> {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::atomic::Ordering;
 
     use serde_json::{Value, json};
     use zeroize::Zeroizing;
@@ -410,7 +479,7 @@ mod tests {
     use super::super::host::Expected;
     use super::super::host::tests::{save_server, save_server_as};
     use super::super::servers::Level;
-    use super::super::session::tests::{Asked, World, faithful, runtime};
+    use super::super::session::tests::World;
     use super::super::settings::Account;
     use super::super::settings::tests::{FakeKeys, save_key_now, save_settings_now};
     use super::super::worker::Item;
@@ -419,7 +488,8 @@ mod tests {
     /// Reads one line of any file range; every other read fails.
     struct NoReads;
     impl ToolHost for NoReads {
-        fn fetch(&self, args: &executor::Args, _: &executor::Identity) -> Result<Value, String> {
+        fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {
+            let args = read.args;
             match args {
                 executor::Args::Read { .. } => {
                     Ok(json!({"lines": ["listen 80;"], "version": "v1"}))
@@ -427,65 +497,15 @@ mod tests {
                 _ => Err("not in this test".into()),
             }
         }
-        fn known_secrets(&self, _: &executor::Identity) -> Vec<String> {
-            Vec::new()
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
         }
     }
 
-    type Launched = (Arc<Connection>, Asked);
-
-    /// Scripted runtimes: each start records its connection and what was written to it.
-    #[derive(Clone, Default)]
-    struct Scripted {
-        started: Arc<Mutex<Vec<Launched>>>,
-        stops: Arc<AtomicUsize>,
-        attempts: Arc<AtomicUsize>,
-        failing: Arc<std::sync::atomic::AtomicBool>,
-    }
-    impl Starter for Scripted {
-        fn start(&mut self, _: &Owner, _: &Snapshot, _: &Committed) -> Result<Started, String> {
-            self.attempts.fetch_add(1, Ordering::SeqCst);
-            if self.failing.load(Ordering::SeqCst) {
-                return Err("the runtime did not start".into());
-            }
-            let (connection, asked) = runtime(Box::new(faithful));
-            let connection = Arc::new(connection);
-            self.started
-                .lock()
-                .unwrap()
-                .push((Arc::clone(&connection), asked));
-            let (stops, stopped) = (Arc::clone(&self.stops), Arc::clone(&connection));
-            Ok(Started {
-                connection,
-                events: mpsc::channel().1,
-                stop: Box::new(move || {
-                    stopped.retire();
-                    stops.fetch_add(1, Ordering::SeqCst);
-                }),
-            })
-        }
-    }
-    impl Scripted {
-        fn starts(&self) -> usize {
-            self.started.lock().unwrap().len()
-        }
-        fn runtime(&self, n: usize) -> (Arc<Connection>, Asked) {
-            self.started.lock().unwrap()[n].clone()
-        }
-        fn writes(&self, n: usize, method: &str) -> Vec<Value> {
-            self.runtime(n)
-                .1
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(m, _)| m == method)
-                .map(|(_, params)| params.clone())
-                .collect()
-        }
-        fn written(&self, n: usize) -> usize {
-            self.runtime(n).1.lock().unwrap().len()
-        }
-    }
+    use super::super::testing::Scripted;
 
     /// The test's keys, shared with the supervisor.
     #[derive(Clone)]
@@ -527,12 +547,77 @@ mod tests {
             keys.clone(),
             scripted.clone(),
             Arc::new(NoReads),
-        );
+        )
+        .with_any_provider();
         supervisor.start().unwrap();
         (supervisor, scripted, keys, settings, _root)
     }
 
+    /// Owner decision 10: a preset outside the first release's four never starts the runtime and
+    /// is never swapped for another; a supported one starts. The settings stay as saved.
+    #[test]
+    fn only_the_first_releases_providers_start_the_copilot() {
+        let World {
+            _root,
+            _owner,
+            settings,
+            keys,
+            ..
+        } = World::new();
+        let scripted = Scripted::default();
+        let keys = Keys(Rc::new(RefCell::new(keys)));
+        let mut supervisor = Supervisor::new(
+            _owner,
+            settings.clone(),
+            keys.clone(),
+            scripted.clone(),
+            Arc::new(NoReads),
+        );
+        let error = supervisor.start().unwrap_err();
+        assert!(error.contains("does not work with Custom"), "{error}");
+        assert!(
+            error.contains("DeepSeek, OpenAI, Anthropic or Gemini"),
+            "{error}"
+        );
+        assert_eq!(
+            scripted.attempts.load(Ordering::SeqCst),
+            0,
+            "nothing launched"
+        );
+        assert_eq!(supervisor.state(), State::Down(error));
+        let saved = crate::config::store::ConfigStore::at(settings.clone())
+            .load()
+            .unwrap()
+            .settings
+            .ai;
+        assert_eq!(saved.provider, "custom", "nothing switched provider");
+
+        save_settings_now(&settings, |ai| {
+            ai.provider = "deepseek".into();
+            ai.model = "deepseek-chat".into();
+            ai.endpoint = String::new();
+        })
+        .unwrap();
+        save_key_now(&settings, &*keys.0.borrow(), "fake-key", Account::Same).unwrap();
+        supervisor.start().unwrap();
+        assert_eq!(supervisor.state(), State::Running);
+        assert_eq!(scripted.attempts.load(Ordering::SeqCst), 1);
+    }
+
     /// A message as the panel sends it: for the destination shown now.
+    /// The identity saved for server-1, which its connections in these tests authenticated.
+    fn saved_identity(settings: &std::path::Path) -> super::super::servers::Identity {
+        let config = crate::config::store::ConfigStore::at(settings.to_path_buf())
+            .load()
+            .unwrap();
+        let profile = config
+            .servers
+            .iter()
+            .find(|profile| profile.id == "server-1")
+            .unwrap();
+        super::super::servers::identity(&config, profile).unwrap()
+    }
+
     fn send(supervisor: &Supervisor<NoReads, Scripted, Keys>, session: Option<&str>) -> Command {
         let expected = supervisor.destination().map_or(
             Expected {
@@ -547,6 +632,8 @@ mod tests {
             session: session.map(str::to_owned),
             text: "Why is nginx down?".into(),
             expected,
+            context: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -567,6 +654,7 @@ mod tests {
                 "payload": {"type": kind, "data": data},
             }),
             id: None,
+            received: std::time::Instant::now(),
         })
     }
 
@@ -652,6 +740,7 @@ mod tests {
             params: json!({"session_id": session, "question_id": "q-1", "turn_id": turn,
                            "title": "Which?", "body": "", "questions": []}),
             id: None,
+            received: std::time::Instant::now(),
         }));
         assert_eq!(view(&supervisor, &session).questions.len(), 1);
 
@@ -775,7 +864,9 @@ mod tests {
                 "args": args, "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
             }),
             id: None,
+            received: std::time::Instant::now(),
         }));
+        supervisor.finish_reads();
         assert_eq!(scripted.starts(), 2);
         std::thread::sleep(Duration::from_millis(100));
         assert!(scripted.writes(0, "peer/tool/result").is_empty());
@@ -855,6 +946,7 @@ mod tests {
         let connected = |generation| Command::Connected {
             server: "server-1".into(),
             generation: Some(generation),
+            authenticated: Some(saved_identity(&settings)),
         };
         supervisor.handle(connected(4)).unwrap();
         let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
@@ -881,7 +973,9 @@ mod tests {
                 "args": args, "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
             }),
             id: None,
+            received: std::time::Instant::now(),
         }));
+        supervisor.finish_reads();
         // The reader was asked, and this test's reader reads nothing.
         assert_eq!(first_result_kind(&scripted, n), json!("failed"));
     }
@@ -964,6 +1058,7 @@ mod tests {
         let connected = Command::Connected {
             server: "server-1".into(),
             generation: Some(1),
+            authenticated: Some(saved_identity(&settings)),
         };
         supervisor.handle(connected).unwrap();
         let Ok(Done::Shown(session)) = supervisor.handle(send(&supervisor, None)) else {
@@ -981,7 +1076,9 @@ mod tests {
                 "args": args, "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
             }),
             id: None,
+            received: std::time::Instant::now(),
         }));
+        supervisor.finish_reads();
         let views = supervisor.views_changed().unwrap();
         assert_eq!(views[0].1.cards.len(), 1);
         assert!(supervisor.views_changed().is_none(), "nothing new");

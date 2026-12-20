@@ -196,6 +196,13 @@ pub enum Action {
     ManageFilesAsAdmin(remote::ManagedFileRetry, zeroize::Zeroizing<String>),
     ResolveFileAlias(String),
     FileMetadata(String),
+    /// Ask Copilot on a file: its path checked as the copilot's own reads check one, and when
+    /// `read`, its bytes, at most [`COPILOT_FILE_LIMIT`] (a Files entry; the editor sends its own
+    /// text).
+    CopilotFile {
+        path: String,
+        read: bool,
+    },
     Permissions {
         targets: Vec<arcnix_core::files::permissions::Target>,
         mode: u32,
@@ -291,6 +298,7 @@ impl Action {
                 |failure| Update::Permissions(Err(failure.message))
             }
             Self::FileMetadata(_) => |failure| Update::FileMetadata(Err(failure.message)),
+            Self::CopilotFile { .. } => |failure| Update::CopilotFile(Err(failure.message)),
             Self::CodeFile(_) | Self::AttachCodePage { .. } => {
                 |failure| Update::CodeFile(Err(failure))
             }
@@ -379,6 +387,12 @@ pub enum Update {
     ServerApps(Box<Result<crate::server_apps_worker::Reply, String>>),
     Alive,
     FileMetadata(Result<arcnix_core::files::permissions::Metadata, String>),
+    /// A file read for Ask Copilot: its path and bytes.
+    /// The file's bytes (none when not read), or why none are sent: for the request whose serial
+    /// the panel noted.
+    CopilotFile(
+        Result<Result<Vec<u8>, arcnix_core::automation::copilot::server_tools::Unsent>, String>,
+    ),
     Permissions(Result<usize, String>),
     PermissionsPreview(Result<arcnix_core::files::permissions::Counts, String>),
     PermissionsAdminRequired(remote::PermissionsRetry),
@@ -386,7 +400,13 @@ pub enum Update {
     Operations(crate::operations_worker::Event),
     Terminal(crate::terminal_worker::Event),
     Fingerprint(String),
-    Connected(bool, String),
+    /// Connected: whether SFTP is available, the endpoint, and the server identity this
+    /// connection authenticated (profile as connected, at the host key it verified).
+    Connected(
+        bool,
+        String,
+        arcnix_core::automation::copilot::servers::Identity,
+    ),
     Disconnected,
     Local(PathBuf, Vec<FileEntry>),
     Remote(remote::DirectoryListing),
@@ -459,6 +479,11 @@ pub struct Response {
     pub serial: u64,
     pub update: Update,
 }
+/// The most bytes Ask Copilot reads of a file: four times what an attachment sends, so a
+/// somewhat larger file is cut, and said so, rather than skipped.
+pub(crate) const COPILOT_FILE_LIMIT: usize =
+    4 * arcnix_core::automation::copilot::attachments::MAX_BYTES;
+
 fn publish_file_result<T>(
     result: anyhow::Result<T>,
     send: impl FnOnce(std::result::Result<T, String>),
@@ -814,6 +839,9 @@ pub(crate) fn start_with_limiter(
         struct Connected {
             editor: EditorSession,
             remote: RemoteSession,
+            /// The copilot's opener for this connection, if server reads are on: dropped with
+            /// it, whatever ends the connection.
+            _reader: Option<crate::automation::copilot_reads::Registration>,
         }
         let mut session: Option<Connected> = None;
         let mut saved_login: Option<(crate::ssh_credentials::Key, zeroize::Zeroizing<String>)> =
@@ -1910,9 +1938,18 @@ pub(crate) fn start_with_limiter(
                         };
                         match connection.authenticate(&secret, &fingerprint) {
                             Ok(remote) => {
+                                // The connection it replaces forgets only its own epoch's
+                                // opener when it drops, so this one stays.
+                                let reader = crate::automation::copilot_reads::connected(
+                                    profile,
+                                    &fingerprint,
+                                    &secret,
+                                    epoch,
+                                );
                                 session = Some(Connected {
                                     editor: EditorSession::default(),
                                     remote,
+                                    _reader: reader,
                                 })
                             }
                             Err(error) => {
@@ -1943,6 +1980,11 @@ pub(crate) fn start_with_limiter(
                                 "Connected, but could not save the SSH credential to the system credential store.",
                             ));
                         }
+                        let authenticated =
+                            arcnix_core::automation::copilot::servers::authenticated(
+                                profile,
+                                &fingerprint,
+                            );
                         session_access = Some((fingerprint.clone(), secret.clone()));
                         if let Some(profile) = active_profile.clone() {
                             transfers.attach(
@@ -1963,6 +2005,7 @@ pub(crate) fn start_with_limiter(
                         send(Update::Connected(
                             session.as_ref().is_some_and(|s| s.remote.sftp_available()),
                             profile.endpoint(),
+                            authenticated,
                         ));
                     }
                     Action::Disconnect => {
@@ -1980,7 +2023,7 @@ pub(crate) fn start_with_limiter(
                         if epoch != active_epoch {
                             anyhow::bail!("连接已切换，操作已忽略");
                         }
-                        let Connected { remote, editor } = session
+                        let Connected { remote, editor, .. } = session
                             .as_mut()
                             .ok_or_else(|| anyhow::anyhow!("请先连接服务器"))?;
                         match action {
@@ -2360,6 +2403,25 @@ pub(crate) fn start_with_limiter(
                                     send(Update::FileMetadata(result))
                                 })?;
                             }
+                            Action::CopilotFile { path, read } => {
+                                file_completed = true;
+                                use arcnix_core::automation::copilot::server_tools;
+                                let active = || generation.load(Ordering::Acquire) == epoch;
+                                let result = if read {
+                                    server_tools::attachment_file(
+                                        remote,
+                                        &path,
+                                        COPILOT_FILE_LIMIT,
+                                        &active,
+                                    )
+                                } else {
+                                    server_tools::attachment_path(remote, &path)
+                                        .map(|checked| checked.map(|()| Vec::new()))
+                                };
+                                publish_file_result(result, |result| {
+                                    send(Update::CopilotFile(result))
+                                })?;
+                            }
                             Action::Permissions {
                                 targets,
                                 mode,
@@ -2678,7 +2740,7 @@ mod tests {
                 fingerprint,
             },
         )?;
-        assert!(matches!(receive(&rx)?.update, Update::Connected(false, _)));
+        assert!(matches!(receive(&rx)?.update, Update::Connected(false, ..)));
         send(88, 3, Action::MetricsSample(false))?;
         let first = match receive(&rx)?.update {
             Update::Metrics(Ok(snapshot)) => snapshot,
@@ -2783,7 +2845,7 @@ mod tests {
             })
             .map_err(|_| anyhow::anyhow!("worker request channel closed"))
         };
-        send(77, Action::Probe(profile.into(), None))?;
+        send(77, Action::Probe(profile.clone().into(), None))?;
         let response = receive(&rx)?;
         assert_eq!(response.epoch, 77);
         let fingerprint = match response.update {
@@ -2799,10 +2861,56 @@ mod tests {
                     secret: zeroize::Zeroizing::new("arcnix-test".into()),
                     remember: false,
                 },
-                fingerprint,
+                fingerprint: fingerprint.clone(),
             },
         )?;
-        assert!(matches!(receive(&rx)?.update, Update::Connected(true, _)));
+        assert!(matches!(receive(&rx)?.update, Update::Connected(true, ..)));
+        // The copilot can read this connection only if server reads are on, at its epoch.
+        let readable = || {
+            crate::automation::copilot_reads::connections()
+                .into_iter()
+                .filter(|(server, _)| server == "worker-fixture")
+                .collect::<Vec<_>>()
+        };
+        let expected = if crate::automation::copilot_reads::SERVER_READS {
+            vec![("worker-fixture".to_owned(), Some(77))]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(readable(), expected);
+        // Through the copilot's own tool host: Copilot Preview reads the fixture through the
+        // registered connection; a default build refuses without registering anything.
+        use arcnix_core::automation::copilot::args::Args;
+        use arcnix_core::automation::copilot::executor::{Fetch, Link, ToolHost};
+        use arcnix_core::automation::copilot::server_reads::{Connect, SshOpener};
+        let identity = SshOpener::new(&profile, &fingerprint, "arcnix-test", 77).identity();
+        let host = crate::automation::copilot_reads::tool_host();
+        let probe = || {
+            let registration = std::sync::OnceLock::new();
+            let read = host.fetch(&Fetch {
+                identity: &identity,
+                link: Link(17),
+                args: &Args::Read {
+                    path: "/welcome.txt".into(),
+                    start: 1,
+                    end: 3,
+                },
+                cancel: &AtomicBool::new(false),
+                registration: &registration,
+                limit: 4096,
+            });
+            (read, registration.get().copied())
+        };
+        let (read, registration) = probe();
+        if crate::automation::copilot_reads::SERVER_READS {
+            assert_eq!(read.unwrap()["lines"][0], "Arcnix SFTP fixture");
+            assert_eq!(
+                host.known_secrets(&identity, registration),
+                Some(vec!["arcnix-test".to_owned()])
+            );
+        } else {
+            assert!(read.is_err() && registration.is_none());
+        }
         send(77, Action::Remote("/".into()))?;
         match receive(&rx)?.update {
             Update::Remote(remote::DirectoryListing {
@@ -2859,6 +2967,11 @@ mod tests {
             matches!(lost.update, Update::ConnectionLost(_)),
             "socket loss must clear connected state"
         );
+        assert!(readable().is_empty(), "a lost connection leaves no reader");
+        // Its secrets are gone with it, and its reads are refused.
+        assert_eq!(host.known_secrets(&identity, registration), None);
+        assert!(probe().0.is_err());
+        host.close(Link(17), &identity);
         send(
             77,
             Action::transfer(
@@ -3007,7 +3120,7 @@ mod tests {
                 fingerprint,
             },
         )?;
-        assert!(matches!(receive(&rx)?.update, Update::Connected(true, _)));
+        assert!(matches!(receive(&rx)?.update, Update::Connected(true, ..)));
         send(3, Action::PackageDetect)?;
         assert!(matches!(
             receive(&rx)?.update,

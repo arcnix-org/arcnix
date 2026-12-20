@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use arcnix_core::automation::copilot::attachments::Source;
 use arcnix_core::connection::local_shells::WindowsProfile;
 use arcnix_core::desktop::server_apps::{NewTabPosition, TerminalPalette};
 use base64::Engine;
@@ -121,6 +122,34 @@ impl TerminalState {
             .map(|session| session.id)
             .chain((self.active.id > 0).then_some(self.active.id))
             .collect()
+    }
+    /// Adds a background tab with `id`, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn add_tab_for_test(&mut self, id: u64, unshown_output: bool) {
+        let mut packets = VecDeque::new();
+        if unshown_output {
+            packets.push_back(Packet {
+                id: 1,
+                data: STANDARD.encode("waiting"),
+                bytes: 7,
+            });
+        }
+        self.background.push(SessionState {
+            id,
+            packets,
+            ..SessionState::default()
+        });
+    }
+
+    /// Whether everything tab `id` printed has reached its xterm: none of its output waits here.
+    pub(crate) fn tab_output_shown(&self, id: u64) -> bool {
+        self.session(id)
+            .is_some_and(|session| session.packets.is_empty())
+    }
+
+    /// The ids of this server's terminal tabs, for the copilot to address one.
+    pub(crate) fn tab_ids(&self) -> Vec<u64> {
+        self.ids()
     }
     pub(crate) fn session_count(&self) -> usize {
         self.background.len() + usize::from(self.active.id > 0)
@@ -888,12 +917,24 @@ impl Ui {
             "explain" if !context.too_large && !context.selection.trim().is_empty() => {
                 self.explain_terminal_text(context.selection, false)
             }
+            "ask_copilot" => self.ask_copilot(
+                Source::TerminalSelection,
+                Source::TerminalSelection.name(),
+                if context.too_large {
+                    Err(TOO_LARGE.into())
+                } else {
+                    Ok(context.selection)
+                },
+            ),
             "rename" => self.terminal_begin_name(context.id),
             "close" if context.id > 0 => self.terminal_close_tab(context.id),
             _ => {}
         }
     }
 }
+/// Why a selection too large to read is not attached.
+const TOO_LARGE: &str = "The selection is too large to read (64 KiB maximum).";
+
 pub(crate) fn disconnected(s: &mut SessionMut<'_>) {
     terminal_commands::reset(&mut s.terminal.commands);
     *s.terminal = TerminalState::default();

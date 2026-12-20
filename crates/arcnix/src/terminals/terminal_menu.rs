@@ -40,6 +40,13 @@ fn enabled(s: &State, context: &Context, action: &str) -> bool {
                 && !context.too_large
                 && !context.selection.trim().is_empty()
         }
+        // Too large to read is still offered: the chip then says it was skipped.
+        "ask_copilot" => {
+            !context.tab
+                && status.is_some()
+                && s.selected.is_some()
+                && (context.too_large || !context.selection.trim().is_empty())
+        }
         "new_tab" => {
             s.terminal_available() && s.terminal.session_count() < terminal_worker::SESSION_LIMIT
         }
@@ -197,6 +204,9 @@ pub(crate) fn menu(ui: Ui) -> impl Widget {
                                         None,
                                     )
                                 }
+                            }),
+                            crate::automation::COPILOT_PREVIEW.then(|| {
+                                action(surface.clone(), context, "ask_copilot", "Ask Copilot", None)
                             }),
                             text().class("menu-divider").content(""),
                         ))

@@ -514,12 +514,12 @@ class Authentication(paramiko.ServerInterface):
         self.audited = username
         self.audit_auth(username, "password")
         username = self.username = self.account(username)
-        self.sftp_enabled = username not in ("arcnix-nosftp", "arcnix-windows")
+        self.sftp_enabled = username not in ("arcnix-nosftp", "arcnix-windows", "arcnix-git")
         if username.startswith("arcnix-interactive"):
             return paramiko.AUTH_FAILED
         if username == "arcnix-word":
             return paramiko.AUTH_SUCCESSFUL if password == "passed" else paramiko.AUTH_FAILED
-        return paramiko.AUTH_SUCCESSFUL if username in ("arcnix", "arcnix-nosftp", "arcnix-no-terminal", "arcnix-nosystemd", "arcnix-windows") and password == "arcnix-test" else paramiko.AUTH_FAILED
+        return paramiko.AUTH_SUCCESSFUL if username in ("arcnix", "arcnix-nosftp", "arcnix-no-terminal", "arcnix-nosystemd", "arcnix-windows", "arcnix-git", "arcnix-sftp-only", "arcnix-forced-sftp") and password == "arcnix-test" else paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
         username = self.account(username)
@@ -570,6 +570,8 @@ class Authentication(paramiko.ServerInterface):
         return True
 
     def check_channel_shell_request(self, channel):
+        if self.username in ("arcnix-git", "arcnix-sftp-only", "arcnix-forced-sftp"):
+            return False
         return self.interactive(channel, "/fixture")
 
     def interactive(self, channel, directory, session_id=None):
@@ -833,6 +835,28 @@ class Authentication(paramiko.ServerInterface):
         channel.close()
 
     def check_channel_exec_request(self, channel, command):
+        if self.username == "arcnix-forced-sftp":
+            # As OpenSSH's ForceCommand internal-sftp: every command runs the SFTP server, which
+            # waits for requests on its input and ends when the input closes.
+            def forced():
+                try:
+                    while channel.recv(4096):
+                        pass
+                    channel.send_exit_status(0)
+                finally:
+                    channel.close()
+            threading.Thread(target=forced, daemon=True).start()
+            return True
+        if self.username in ("arcnix-git", "arcnix-sftp-only"):
+            # A Git-only host, as GitHub is, or an SFTP-only account: it authenticates, then
+            # refuses every command. Only arcnix-git also refuses SFTP.
+            def refuse():
+                time.sleep(.02)
+                channel.sendall_stderr(b"Invalid command: '" + command[:200] + b"'\n  You appear to be using ssh to clone a git:// URL.\n")
+                channel.send_exit_status(128)
+                channel.close()
+            threading.Thread(target=refuse, daemon=True).start()
+            return True
         if command.startswith(b'# arcnix:terminal:resume\n'):
             try:
                 parts=shlex.split(command.decode().split('\n',1)[1])

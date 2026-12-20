@@ -280,6 +280,20 @@ pub struct PendingConnection {
     /// The address this handshake reached, so a follow-up check of the
     /// server's key offer talks to the same machine.
     peer: Option<SocketAddr>,
+    /// The connection's socket, kept only to shut it down from another thread.
+    socket: Option<TcpStream>,
+}
+
+/// Shuts a session's connection down from any thread, at once and without waiting for the
+/// session, which is unusable after. Every later socket call of the session fails at once. One
+/// already waiting on the socket returns at once on Unix; on Windows, where a shutdown does not
+/// wake a waiting call, it returns at the session's timeout (the profile's, 3 to 120 seconds).
+pub struct Interrupter(TcpStream);
+
+impl Interrupter {
+    pub fn interrupt(&self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Both);
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileLocation {
@@ -290,6 +304,8 @@ pub struct FileLocation {
 pub struct RemoteSession {
     resume_scope: String,
     session: Session,
+    /// The connection's socket, kept only to shut it down from another thread.
+    socket: Option<TcpStream>,
     sftp: Option<Sftp>,
     pub(super) host_os: std::sync::OnceLock<crate::connection::host::HostOs>,
     connection_id: std::sync::OnceLock<String>,
@@ -663,13 +679,19 @@ impl PendingConnection {
             profile: profile.clone(),
             fingerprint,
             peer: socket.peer_addr().ok(),
+            socket: Some(socket),
         })
     }
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
-    pub fn authenticate(self, secret: &str, expected_fingerprint: &str) -> Result<RemoteSession> {
+    pub fn authenticate(
+        mut self,
+        secret: &str,
+        expected_fingerprint: &str,
+    ) -> Result<RemoteSession> {
         let resume_scope = resume::endpoint_scope(&self.profile, expected_fingerprint);
+        let socket = self.socket.take();
         let session = self.authenticate_transport(secret, expected_fingerprint)?;
         let sftp = match session.sftp() {
             Ok(sftp) => Some(sftp),
@@ -684,6 +706,7 @@ impl PendingConnection {
         Ok(RemoteSession {
             resume_scope,
             session,
+            socket,
             sftp,
             host_os: Default::default(),
             connection_id: Default::default(),
@@ -754,6 +777,13 @@ impl PendingConnection {
 }
 
 impl RemoteSession {
+    /// A handle that shuts this session's connection down from another thread, without waiting
+    /// for whatever the session is doing.
+    pub fn interrupter(&self) -> Option<Interrupter> {
+        let socket = self.socket.as_ref()?.try_clone().ok()?;
+        Some(Interrupter(socket))
+    }
+
     pub(crate) fn connection_id(&self) -> &str {
         self.connection_id.get_or_init(new_id)
     }
@@ -1834,6 +1864,32 @@ impl RemoteSession {
 
     /// A partial listing is suitable for display, but never for a tree operation.
     pub fn browse_dir(&self, path: &str) -> Result<DirectoryListing> {
+        let (listing, _) = self.browse_dir_within(path, usize::MAX, &|| true)?;
+        Ok(listing)
+    }
+
+    /// What `path` resolves to on the server, following links (`realpath`). A path that does not
+    /// exist does not resolve.
+    pub fn resolve_path(&self, path: &str) -> Result<String> {
+        validate_path(path)?;
+        let resolved = self
+            .sftp()?
+            .realpath_bytes(Path::new(path))
+            .context("Cannot resolve remote path")?;
+        let resolved = String::from_utf8(resolved).context("Remote path is not UTF-8")?;
+        validate_path(&resolved)?;
+        Ok(resolved)
+    }
+
+    /// Like [`Self::browse_dir`], but stops taking entries once their names and paths reach
+    /// `limit` bytes, or as soon as `active` turns false (which fails the listing). Returns
+    /// whether every entry was taken; entries are in the server's order.
+    pub fn browse_dir_within(
+        &self,
+        path: &str,
+        limit: usize,
+        active: &dyn Fn() -> bool,
+    ) -> Result<(DirectoryListing, bool)> {
         validate_path(path)?;
         let canonical = self
             .sftp()?
@@ -1844,6 +1900,8 @@ impl RemoteSession {
         validate_path(&canonical)?;
         let mut entries = Vec::new();
         let mut skipped_unsupported = 0;
+        let mut taken = 0usize;
+        let mut complete = true;
         let mut directory = self
             .sftp()?
             .opendir(Path::new(&canonical))
@@ -1851,6 +1909,7 @@ impl RemoteSession {
         while let Some((filename, stat)) =
             next_child(&mut directory).context("Cannot list remote directory")?
         {
+            ensure!(active(), "Listing stopped");
             ensure!(
                 entries.len() + skipped_unsupported < TREE_ENTRY_LIMIT,
                 "目录超过 {TREE_ENTRY_LIMIT} 个项目"
@@ -1860,6 +1919,13 @@ impl RemoteSession {
                 continue;
             };
             let path = format!("{}/{name}", canonical.trim_end_matches('/'));
+            // Each entry's name and path, and room for its other fields.
+            let size = name.len() + path.len() + 64;
+            if taken.saturating_add(size) > limit {
+                complete = false;
+                break;
+            }
+            taken += size;
             validate_path(&path)?;
             let is_symlink = stat.file_type().is_symlink();
             let is_dir = stat.is_dir()
@@ -1880,11 +1946,14 @@ impl RemoteSession {
             });
         }
         crate::files::local::sort_entries(&mut entries);
-        Ok(DirectoryListing {
-            path: canonical,
-            entries,
-            skipped_unsupported,
-        })
+        Ok((
+            DirectoryListing {
+                path: canonical,
+                entries,
+                skipped_unsupported,
+            },
+            complete,
+        ))
     }
     pub fn create_file(&self, path: &str) -> Result<()> {
         validate_path(path)?;
@@ -1947,11 +2016,7 @@ impl RemoteSession {
         let stat = self.sftp()?.lstat(path)?;
         ensure!(stat.is_file(), "Choose a regular file");
         let size = stat.size.context("Missing file size")?;
-        ensure!(
-            size <= limit as u64,
-            "File exceeds {} MiB",
-            limit / (1024 * 1024)
-        );
+        ensure!(size <= limit as u64, "File exceeds {}", size_limit(limit));
         let mut file = self.sftp()?.open(path)?;
         ensure!(file.stat()?.is_file(), "Choose a regular file");
         Ok((file, size))
@@ -2959,6 +3024,17 @@ impl RemoteSession {
     }
 
     pub fn exec(&self, command: &str) -> Result<CommandOutput> {
+        self.exec_with(command, false)
+    }
+
+    /// [`Self::exec`] with the command's input closed at once, as `ssh -n` does: a server that
+    /// runs something else for every command (`ForceCommand internal-sftp`) ends it at once
+    /// instead of waiting for input until the timeout.
+    pub fn exec_without_input(&self, command: &str) -> Result<CommandOutput> {
+        self.exec_with(command, true)
+    }
+
+    fn exec_with(&self, command: &str, close_input: bool) -> Result<CommandOutput> {
         ensure!(!command.contains('\0'), "Command contains NUL");
         let mut channel = self
             .session
@@ -2967,6 +3043,11 @@ impl RemoteSession {
         channel
             .exec(command)
             .context("Cannot execute remote command")?;
+        if close_input {
+            channel
+                .send_eof()
+                .context("Cannot close the remote command's input")?;
+        }
         self.session.set_blocking(false);
         let result = (|| {
             let deadline = Instant::now() + TIMEOUT;
@@ -3144,6 +3225,16 @@ fn validate_download_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A read limit as an error names it: whole MiB, otherwise KiB (a 256 KiB limit is not "0 MiB").
+fn size_limit(limit: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if limit >= MIB && limit.is_multiple_of(MIB) {
+        format!("{} MiB", limit / MIB)
+    } else {
+        format!("{} KiB", limit.div_ceil(1024))
+    }
+}
+
 fn validate_path(path: &str) -> Result<()> {
     ensure!(
         !path.is_empty() && !path.contains('\0'),
@@ -3294,6 +3385,14 @@ fn replace_local(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Review 4: Ask Copilot's 256 KiB read limit was named "0 MiB".
+    #[test]
+    fn read_limits_are_named_in_the_unit_that_fits() {
+        assert_eq!(size_limit(256 * 1024), "256 KiB");
+        assert_eq!(size_limit(1024 * 1024), "1 MiB");
+        assert_eq!(size_limit(4 * 1024 * 1024), "4 MiB");
+        assert_eq!(size_limit(1536 * 1024), "1536 KiB");
+    }
     fn kexinit(lists: &[&[u8]]) -> Vec<u8> {
         let mut payload = vec![20];
         payload.extend([7; 16]);
@@ -3450,5 +3549,46 @@ mod tests {
         assert!(remote_partial("file")?.starts_with(".arcnix-"));
         assert!(remote_partial("folder/").is_err());
         Ok(())
+    }
+
+    /// The interrupter shuts the socket down from another thread. Every later read on it fails at
+    /// once on every system; on Unix a read already blocked on it returns at once too.
+    #[test]
+    fn an_interrupter_ends_reads_on_the_socket_at_once() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect = || {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let server = listener.accept().unwrap().0;
+            client
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            (client, server)
+        };
+        let ended = |read: io::Result<usize>| read.map_or(true, |n| n == 0);
+
+        let (mut client, _server) = connect();
+        Interrupter(client.try_clone().unwrap()).interrupt();
+        let started = Instant::now();
+        assert!(ended(client.read(&mut [0u8; 16])), "no data after it");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        #[cfg(unix)]
+        {
+            let (mut client, _server) = connect();
+            let interrupter = Interrupter(client.try_clone().unwrap());
+            let blocked = std::thread::spawn(move || {
+                let started = Instant::now();
+                (ended(client.read(&mut [0u8; 16])), started.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            interrupter.interrupt();
+            let (ended, waited) = blocked.join().unwrap();
+            assert!(ended, "the blocked read ended without data");
+            assert!(
+                waited < Duration::from_secs(5),
+                "it did not wait for its timeout"
+            );
+        }
     }
 }

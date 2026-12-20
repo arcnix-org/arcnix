@@ -5,21 +5,24 @@
 //! conversation, and queues the person's actions for the worker, which checks each one again
 //! before anything is written. What the panel checks here decides only what it offers: Allow on a
 //! consent card is offered only while the card's frozen destination is still the panel's.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
+use arcnix_core::automation::copilot::attachments::{self, Attachment, Source};
 use arcnix_core::automation::copilot::executor::Card;
-use arcnix_core::automation::copilot::host::Command;
-pub(crate) use arcnix_core::automation::copilot::host::HistoryEntry;
+use arcnix_core::automation::copilot::host::{Command, Listed};
+use arcnix_core::automation::copilot::redaction::Redactor;
+use arcnix_core::automation::copilot::server_tools::Unsent;
 use arcnix_core::automation::copilot::servers::Level;
-use arcnix_core::automation::copilot::worker::{Item, Question, RerunCard};
+use arcnix_core::automation::copilot::worker::{self, Item, Question, RerunCard};
 use arcnix_core::automation::copilot::{
     runtime as copilot_runtime, servers as copilot_servers, settings as copilot_settings,
 };
 use serde_json::Value;
 
+use crate::automation::copilot_desktop::{self, MessageContext};
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::icon_action;
 use crate::*;
@@ -29,10 +32,8 @@ use crate::*;
 #[derive(Clone, Default)]
 pub(crate) struct Panel {
     pub(crate) open: bool,
-    pub(crate) revision: u64,
-    pub(crate) selecting: bool,
-    pub(crate) history: Option<Vec<HistoryEntry>>,
-    initialized: bool,
+    /// Per-server display preference only. Never changes the context of a message.
+    pub(crate) show_context: bool,
     pub(crate) composer: String,
     /// The conversation shown: its session id. `None` starts a new one with the next message.
     pub(crate) conversation: Option<String>,
@@ -41,15 +42,172 @@ pub(crate) struct Panel {
     pub(crate) error: String,
     /// Refused text that could not go back into the composer without overwriting newer edits.
     pub(crate) returned: Vec<String>,
+    /// The activity rows opened to their steps: by conversation and the row's first entry.
+    pub(crate) expanded: HashSet<(Option<String>, usize)>,
+    /// The server's conversations while History is open.
+    pub(crate) history: Option<Vec<Listed>>,
+    /// The title being typed while the conversation is renamed.
+    pub(crate) renaming: Option<String>,
+    /// Whether opening the panel already resumed a conversation, or the person chose one: it
+    /// resumes once.
+    pub(crate) resumed: bool,
+    /// Bumped when the person moves to another conversation or a new one: what an earlier command
+    /// shows or returns is then ignored (from 1244aa5).
+    pub(crate) revision: u64,
+    /// A conversation is being chosen (resumed, opened from History, or a first message is on its
+    /// way): nothing is sent meanwhile.
+    pub(crate) selecting: bool,
+    /// The attachments the next message carries, redacted, as their chips preview them.
+    pub(crate) attachments: Vec<Attachment>,
+    /// The attachment chip whose content is shown, by its position.
+    pub(crate) previewing: Option<usize>,
+    /// What Ask Copilot chose while the runtime was not running yet: made into attachments
+    /// once it runs, for the destination it was chosen for.
+    pub(crate) waiting: Vec<Asked>,
+    /// Ask Copilot's file checks and reads the server has not answered yet, by request serial: a
+    /// reply nobody waits for is dropped.
+    pub(crate) reading: Vec<Reading>,
+}
+
+/// What Ask Copilot chose, before it is redacted into an attachment.
+#[derive(Clone)]
+pub(crate) struct Asked {
+    pub(crate) source: Source,
+    pub(crate) label: String,
+    /// What was read, or why it could not be.
+    pub(crate) content: Result<String, String>,
+    pub(crate) bound: Bound,
+}
+
+/// The destination something was asked for, as this window knew it then (review 4): it is
+/// attached for that destination or not at all, never moved to another one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Bound {
+    /// The recipient the panel showed when it was chosen: the runtime's while one runs, otherwise
+    /// the one this window's settings name (review 5). `None` when that cannot be known; such an
+    /// item is attached nowhere, and the person is asked to add it again.
+    pub(crate) recipient: Option<String>,
+    /// The server identity the session had authenticated.
+    pub(crate) identity: Option<arcnix_core::automation::copilot::servers::Identity>,
+}
+
+impl Bound {
+    /// What the selected session is asked for now.
+    pub(crate) fn now(s: &State) -> Self {
+        Self {
+            recipient: intended_recipient(s),
+            identity: s.authenticated.clone(),
+        }
+    }
+
+    /// Whether what was asked for this destination may be attached for `expected`.
+    fn fits(&self, expected: &arcnix_core::automation::copilot::host::Expected) -> bool {
+        self.recipient.as_deref() == Some(expected.recipient.as_str())
+            && self.identity.is_some()
+            && self.identity == expected.identity
+    }
+}
+
+/// The recipient the panel's header names now (see `recipient_label`): the running runtime's
+/// destination, or else the one this window's settings make. Settings make one recipient for
+/// every preset whether a key is saved or not, except Custom, whose keyed and keyless routes
+/// differ; while no runtime says which, its recipient is not known.
+fn intended_recipient(s: &State) -> Option<String> {
+    if let Some(destination) = &s.copilot.destination {
+        return Some(destination.recipient.clone());
+    }
+    let ai = &s.config.settings.ai;
+    let keyed = copilot_settings::recipient_of(ai, true)?;
+    (copilot_settings::recipient_of(ai, false).as_deref() == Some(keyed.as_str())).then_some(keyed)
+}
+
+/// An Ask Copilot file check or read the server has not answered yet.
+#[derive(Clone)]
+pub(crate) struct Reading {
+    pub(crate) serial: u64,
+    pub(crate) source: Source,
+    pub(crate) path: String,
+    /// The editor's text, which goes once its path is checked.
+    pub(crate) draft: Option<String>,
+    pub(crate) bound: Bound,
+}
+
+/// Said when Ask Copilot items were dropped rather than moved to another destination.
+pub(crate) const DROPPED: &str = "Arcnix dropped what Ask Copilot added, because the provider or the server connection changed. Ask Copilot again to add it.";
+/// Said when Ask Copilot items were dropped because the panel could not tell which provider
+/// they would go to.
+pub(crate) const UNKNOWN_RECIPIENT: &str = "Arcnix dropped what Ask Copilot added, because it could not tell which provider would receive it. Ask Copilot again now that the provider is shown.";
+
+/// The notice for items dropped from a panel: any chosen while the recipient was unknown, or
+/// else moved ones.
+fn dropped_notice<'a>(bounds: impl IntoIterator<Item = &'a Bound>) -> Option<&'static str> {
+    let mut notice = None;
+    for bound in bounds {
+        if bound.recipient.is_none() {
+            return Some(UNKNOWN_RECIPIENT);
+        }
+        notice = Some(DROPPED);
+    }
+    notice
+}
+
+/// Drops this panel's Ask Copilot items that were not chosen for `recipient`, waiting or still
+/// being read, and says so. An item whose recipient was not known is dropped too: it is never
+/// taken for whichever recipient comes first.
+pub(crate) fn drop_moved(panel: &mut Panel, recipient: &str) {
+    let kept = |bound: &Bound| bound.recipient.as_deref() == Some(recipient);
+    let (waiting, dropped): (Vec<Asked>, Vec<Asked>) = std::mem::take(&mut panel.waiting)
+        .into_iter()
+        .partition(|asked| kept(&asked.bound));
+    let (reading, unread): (Vec<Reading>, Vec<Reading>) = std::mem::take(&mut panel.reading)
+        .into_iter()
+        .partition(|read| kept(&read.bound));
+    panel.waiting = waiting;
+    panel.reading = reading;
+    let bounds = dropped
+        .iter()
+        .map(|asked| &asked.bound)
+        .chain(unread.iter().map(|read| &read.bound));
+    if let Some(notice) = dropped_notice(bounds) {
+        panel.error = notice.into();
+    }
 }
 
 impl Panel {
+    /// Adds an attachment to the composer: at most [`attachments::MAX_PER_MESSAGE`], and the
+    /// same one once.
+    pub(crate) fn attach(&mut self, attachment: Attachment) {
+        if self.attachments.contains(&attachment) {
+            return;
+        }
+        if self.attachments.len() >= attachments::MAX_PER_MESSAGE {
+            self.error = "A message carries at most 8 attachments.".into();
+            return;
+        }
+        self.attachments.push(attachment);
+    }
+}
+
+impl Panel {
+    /// New conversation: the next message starts one, and nothing resumes or shows another until
+    /// the person chooses it.
     pub(crate) fn new_conversation(&mut self) {
         self.revision += 1;
-        self.initialized = true;
         self.selecting = false;
         self.conversation = None;
         self.history = None;
+        self.renaming = None;
+        self.resumed = true;
+        self.error.clear();
+    }
+
+    /// The person, or opening the panel, chose to show another conversation.
+    pub(crate) fn select(&mut self) {
+        self.revision += 1;
+        self.selecting = true;
+        self.history = None;
+        self.renaming = None;
+        self.resumed = true;
         self.error.clear();
     }
 }
@@ -68,8 +226,42 @@ pub(crate) struct Shared {
     /// Where messages go now, as the thread last reported it: what the panel shows, and what a
     /// message is sent for.
     pub(crate) destination: Option<arcnix_core::automation::copilot::host::Destination>,
-    /// Each server's SSH connection generation, as the thread last heard it.
-    pub(crate) connections: HashMap<String, u64>,
+    /// Each server's SSH connection, as the thread last heard it.
+    pub(crate) connections: HashMap<String, super::copilot_thread::Connection>,
+    /// Downloading the pinned runtime, when it is not installed.
+    pub(crate) download: RuntimeDownload,
+}
+
+/// The runtime's download, offered while it is not installed (design: States, "Runtime not
+/// installed": its size, a Download button, progress and Cancel).
+#[derive(Clone, Debug, Default)]
+pub(crate) enum RuntimeDownload {
+    #[default]
+    Idle,
+    Downloading {
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        percent: u64,
+    },
+    Failed(String),
+}
+
+impl RuntimeDownload {
+    pub(crate) fn downloading(&self) -> bool {
+        matches!(self, Self::Downloading { .. })
+    }
+}
+
+/// What the Download row says before a download: the package's size, a local package in
+/// development builds, or that none is published for this system.
+pub(crate) fn download_text(size: Option<u64>) -> String {
+    match size {
+        Some(0) => "Install the copilot runtime from the local package.".into(),
+        Some(size) => format!(
+            "Download the copilot runtime ({} MB). It is verified before it is installed.",
+            size.div_ceil(1_000_000)
+        ),
+        None => "The copilot runtime is not available for this system yet.".into(),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,6 +291,10 @@ pub(crate) struct View {
     pub(crate) registered: bool,
     /// Why the conversation can only be read, when it can.
     pub(crate) read_only: Option<&'static str>,
+    /// Its title; empty while it has none.
+    pub(crate) title: String,
+    /// The provider it is bound to, while that is another than the runtime's.
+    pub(crate) other_provider: Option<String>,
 }
 
 /// The design's States table, for one server tab, in the order the panel checks them.
@@ -246,7 +442,18 @@ pub(crate) struct CardView {
     pub(crate) warning: Option<&'static str>,
 }
 
+/// Said on a card whose content was cut (F2): what Allow sends is not the whole.
+const PARTIAL: &str = "partial: part of it was left out";
+
 impl CardView {
+    /// Whether the content says it was cut (the result's `truncated` report).
+    fn truncated(&self) -> bool {
+        serde_json::from_str::<Value>(&self.content)
+            .ok()
+            .and_then(|content| content.get("truncated").and_then(Value::as_bool))
+            == Some(true)
+    }
+
     pub(crate) fn of(card: &Card) -> Self {
         let path = card
             .args
@@ -274,6 +481,9 @@ impl CardView {
         self.content.len()
     }
 }
+
+/// What the runtime may still hide after Allow (follow-up F3/F4): said on every card.
+const RUNTIME_MASKING: &str = "The copilot runtime may also hide long hexadecimal or base64 runs before the provider gets this.";
 
 /// Files named like `.env` or `*credentials*` (design: Redaction inside Arcnix, Paths).
 fn secrets_like(path: &str) -> bool {
@@ -335,6 +545,17 @@ fn server(s: &State) -> Option<(&ServerProfile, Option<Level>)> {
     Some((profile, level))
 }
 
+/// `None` without a provider; otherwise whether the copilot can use it, and why not (owner
+/// decision 10: only the first release's four, and nothing switches provider).
+fn provider_check(ai: &arcnix_core::automation::ai::AiSettings) -> Option<Result<(), String>> {
+    (!ai.is_off()).then(|| {
+        copilot_settings::available(ai)
+            .and_then(|()| copilot_settings::route(ai, true))
+            .map(drop)
+            .map_err(|error| format!("{error:#}"))
+    })
+}
+
 pub(crate) fn current_status(s: &State) -> Status {
     if (panel(s).selecting || (panel(s).conversation.is_some() && view(s).is_none()))
         && matches!(s.copilot.phase, Phase::Running)
@@ -349,11 +570,7 @@ pub(crate) fn current_status(s: &State) -> Status {
     status(&Inputs {
         validated: copilot_runtime::validated_platform(),
         installed: s.copilot.installed,
-        provider: (!ai.is_off()).then(|| {
-            copilot_settings::route(ai, true)
-                .map(drop)
-                .map_err(|error| format!("{error:#}"))
-        }),
+        provider: provider_check(ai),
         level,
         trusted,
         phase: &s.copilot.phase,
@@ -367,12 +584,323 @@ pub(crate) fn current_status(s: &State) -> Status {
 fn send_command(s: &State) -> Option<Command> {
     let server = s.selected.clone()?;
     let panel = panel(s);
+    let expected = s.copilot.destination.as_ref()?.expected(&server);
+    let context = expected
+        .identity
+        .as_ref()
+        .and_then(|identity| copilot_desktop::message_context(s, &server, identity));
     Some(Command::Send {
-        expected: s.copilot.destination.as_ref()?.expected(&server),
+        expected,
         server,
         session: panel.conversation.clone(),
         text: panel.composer.clone(),
+        context,
+        attachments: panel.attachments.clone(),
     })
+}
+
+/// The attachments Ask Copilot chose for the selected server, for the copilot to redact, once it
+/// runs and the server has an identity.
+pub(crate) fn attach_commands(s: &mut State) -> Vec<Command> {
+    if s.copilot.phase != Phase::Running || s.copilot.commands.is_none() {
+        return Vec::new();
+    }
+    let Some(server) = s.selected.clone() else {
+        return Vec::new();
+    };
+    let Some(expected) = s
+        .copilot
+        .destination
+        .as_ref()
+        .map(|destination| destination.expected(&server))
+        .filter(|expected| expected.identity.is_some())
+    else {
+        return Vec::new();
+    };
+    let panel = panel_mut(s);
+    let (fit, moved): (Vec<Asked>, Vec<Asked>) = std::mem::take(&mut panel.waiting)
+        .into_iter()
+        .partition(|asked| asked.bound.fits(&expected));
+    if let Some(notice) = dropped_notice(moved.iter().map(|asked| &asked.bound)) {
+        panel.error = notice.into();
+    }
+    fit.into_iter()
+        .map(|asked| Command::Attach {
+            server: server.clone(),
+            source: asked.source,
+            label: asked.label,
+            content: asked.content,
+            expected: expected.clone(),
+        })
+        .collect()
+}
+
+/// The server's answer to an Ask Copilot file check or read, as what to add for the destination
+/// it was asked for: text, or why nothing of it is sent. An answer nobody waits for (a stale
+/// request, or one dropped since) adds nothing; a Files read that failed says so instead.
+pub(crate) fn file_answer(
+    s: &mut State,
+    serial: u64,
+    result: Result<Result<Vec<u8>, Unsent>, String>,
+) -> Option<Asked> {
+    use arcnix_core::automation::copilot::host::{NEVER_SENT, PATH_UNCHECKED, THROUGH_A_LINK};
+    let panel = panel_mut(s);
+    let at = panel
+        .reading
+        .iter()
+        .position(|read| read.serial == serial)?;
+    let reading = panel.reading.remove(at);
+    let content = match (result, reading.draft) {
+        (Ok(Ok(_)), Some(draft)) => Ok(draft),
+        (Ok(Ok(bytes)), None) => String::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+            .ok_or_else(|| "This file is not text.".to_owned()),
+        (Ok(Err(Unsent::NeverSent)), _) => Err(NEVER_SENT.to_owned()),
+        (Ok(Err(Unsent::Link)), _) => Err(THROUGH_A_LINK.to_owned()),
+        (Err(_), Some(_)) => Err(PATH_UNCHECKED.to_owned()),
+        (Err(error), None) => {
+            panel.open = true;
+            panel.error = format!(
+                "{} {error}",
+                i18n::translate("Arcnix could not read the file:")
+            );
+            return None;
+        }
+    };
+    Some(Asked {
+        source: reading.source,
+        label: reading.path,
+        content,
+        bound: reading.bound,
+    })
+}
+
+/// An attachment chip's title: where it came from, and what it is.
+pub(crate) fn attachment_title(attachment: &Attachment) -> String {
+    let source = i18n::translate(attachment.source.name());
+    if attachment.label == attachment.source.name() {
+        return source;
+    }
+    format!("{source}: {}", attachment.label)
+}
+
+/// What an attachment chip says of how much is sent: all of it, cut, or nothing, and why.
+pub(crate) fn attachment_note(attachment: &Attachment) -> String {
+    if let Some(reason) = &attachment.skipped {
+        return format!(
+            "{} {}",
+            i18n::translate("Skipped:"),
+            i18n::translate(reason)
+        );
+    }
+    let size = crate::shared::formatting::bytes(attachment.content.len() as u64);
+    let lines = match attachment.lines {
+        1 => i18n::translate("1 line."),
+        n => i18n::translate(&format!("{n} lines.")),
+    };
+    let sent = match attachment.cut_from {
+        Some(total) => i18n::translate(&format!(
+            "Cut: the first {size} of {} is sent.",
+            crate::shared::formatting::bytes(total as u64)
+        )),
+        None => i18n::translate(&format!("{size}, sent whole.")),
+    };
+    let mut note = format!(
+        "{} {lines} {sent}",
+        i18n::translate(attachment_scope(attachment.source))
+    );
+    if attachment.redactions > 0 {
+        note.push(' ');
+        note.push_str(&i18n::translate(&format!(
+            "{} redacted.",
+            attachment.redactions
+        )));
+    }
+    note
+}
+
+/// What an entry point attaches, as its chip says before anything is sent (review 4): the editor
+/// and Logs attach more than a selection, and say so.
+pub(crate) fn attachment_scope(source: Source) -> &'static str {
+    match source {
+        Source::TerminalSelection => "The text selected in the terminal.",
+        Source::Editor => "The whole text in the editor, unsaved edits included, not a selection.",
+        Source::Logs => "Every line Logs shows with its current filter.",
+        Source::Service => "The selected row of Services.",
+        Source::File => "The whole file, as saved on the server.",
+    }
+}
+
+/// The command that resumes the selected server's conversation when its panel opens: once per
+/// panel, while it shows none and the person did not choose New conversation or another one,
+/// and only while the runtime runs and the server has an identity. Marks it done.
+pub(crate) fn resume_command(s: &mut State) -> Option<Command> {
+    if s.copilot.phase != Phase::Running || s.copilot.commands.is_none() {
+        return None;
+    }
+    let server = s.selected.clone()?;
+    s.copilot.destination.as_ref()?.identities.get(&server)?;
+    let panel = panel_mut(s);
+    if !panel.open || panel.conversation.is_some() || panel.resumed {
+        return None;
+    }
+    panel.select();
+    Some(Command::Open {
+        server,
+        session: None,
+    })
+}
+
+/// What continuing a conversation with the current provider sends, said before it is done
+/// (design: Recipient binding): the provider, and the whole history with its tool results.
+pub(crate) fn continue_text(s: &State) -> Option<String> {
+    let view = view(s)?;
+    view.other_provider.as_ref()?;
+    let tools = view
+        .items
+        .iter()
+        .filter(|item| matches!(item, Item::Tool { .. }))
+        .count();
+    Some(format!(
+        "Continue this conversation with {}? With your next message, its whole history goes there, including {} tool results and any summaries.",
+        recipient_label(s),
+        tools
+    ))
+}
+
+/// A conversation's title as the panel shows it.
+fn title_text(title: &str) -> String {
+    if title.trim().is_empty() {
+        i18n::translate("Untitled conversation")
+    } else {
+        title.to_owned()
+    }
+}
+
+/// A History entry's second line: the provider it is bound to and when it was last used.
+fn listed_meta(listed: &Listed) -> String {
+    let when = crate::shared::formatting::timestamp(u64::try_from(listed.last_used).ok());
+    format!("{} · {when}", listed.provider)
+}
+
+/// The chips of the context block the next message would carry (F1): the fields the desktop
+/// builds under the server's names setting. The worker may leave out more (names off for the
+/// session's registration, a field redaction would change), and the chips under the sent message
+/// show what went. None while a turn runs, as a steer carries none.
+fn composer_chips(s: &State) -> Vec<(String, String)> {
+    if view(s).is_some_and(|v| v.running) {
+        return Vec::new();
+    }
+    let Some(Command::Send {
+        context: Some(context),
+        ..
+    }) = send_command(s)
+    else {
+        return Vec::new();
+    };
+    chips(&context.bounded(true, &Redactor::new([])))
+}
+
+/// A block's fields as chips: label and value.
+fn chips(context: &MessageContext) -> Vec<(String, String)> {
+    context
+        .fields()
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// A row of chips, each "label: value", the label translated.
+fn chip_row(chips: impl Into<Bond<Vec<(String, String)>>>) -> impl Widget {
+    let chips: Bond<Vec<(String, String)>> = chips.into();
+    row().class("copilot-chips").fill(
+        each(chips)
+            .key(|(label, value)| format!("{label}\u{0}{value}"))
+            .children(|chip| {
+                text()
+                    .class("copilot-chip")
+                    .content(chip.value.map(|(label, value)| {
+                        let label = i18n::translate(label.as_str());
+                        if value.is_empty() {
+                            label
+                        } else {
+                            format!("{label}: {value}")
+                        }
+                    }))
+            }),
+    )
+}
+
+/// The attachments the next message carries (design: Context chips): each with what it is, how
+/// much of it is sent, a preview of exactly that, and Remove.
+fn attachment_chips(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let items = state.map(|s| {
+        panel(s)
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| (index, attachment.clone()))
+            .collect::<Vec<_>>()
+    });
+    col().class("copilot-attachments").fill(
+        each(items)
+            .key(|(index, attachment)| format!("{index}\u{0}{}", attachment.label))
+            .children(move |item| {
+                let index = item.value.get().0;
+                let preview = ui.clone();
+                let remove = ui.clone();
+                let open = state.map(move |s| panel(s).previewing == Some(index));
+                col()
+                    .class(item.value.map(|(_, a)| {
+                        if a.skipped.is_some() {
+                            "copilot-attachment skipped".to_owned()
+                        } else {
+                            "copilot-attachment".to_owned()
+                        }
+                    }))
+                    .fill((
+                        row().class("copilot-attachment-head").fill((
+                            text()
+                                .class("copilot-attachment-title")
+                                .content(item.value.map(|(_, a)| attachment_title(a))),
+                            when(item.value.map(|(_, a)| a.skipped.is_none()), move || {
+                                let preview = preview.clone();
+                                icon_action("Preview attachment", Icon::OpenDocument).on_press(
+                                    move || {
+                                        preview.state.revise(|s| {
+                                            let panel = panel_mut(s);
+                                            panel.previewing = match panel.previewing {
+                                                Some(shown) if shown == index => None,
+                                                _ => Some(index),
+                                            };
+                                        })
+                                    },
+                                )
+                            }),
+                            icon_action("Remove attachment", Icon::Close).on_press(move || {
+                                remove.state.revise(|s| {
+                                    let panel = panel_mut(s);
+                                    if index < panel.attachments.len() {
+                                        panel.attachments.remove(index);
+                                    }
+                                    panel.previewing = None;
+                                })
+                            }),
+                        )),
+                        text()
+                            .class("copilot-attachment-note")
+                            .content(item.value.map(|(_, a)| attachment_note(a))),
+                        when(open, move || {
+                            text()
+                                .class("copilot-attachment-preview")
+                                .selectable(true)
+                                .content(item.value.map(|(_, a)| a.content.clone()))
+                        }),
+                    ))
+            }),
+    )
 }
 
 /// Who receives what the copilot sends: the running runtime's recipient, whichever window saved
@@ -384,6 +912,30 @@ fn recipient_label(s: &State) -> String {
     }
 }
 
+/// The short header uses the active route, even after a change in another window.
+/// Keep the full label available in the details and on consent cards.
+fn model_text(label: &str) -> String {
+    if let Some((route, url)) = label.rsplit_once(" · ")
+        && url.contains("://")
+        && let Some((_, model)) = route.split_once(" · ")
+        && !model.is_empty()
+    {
+        return model.to_owned();
+    }
+    label.to_owned()
+}
+
+/// Expanded provider details.
+fn recipient_text(label: &str) -> String {
+    let parts: Vec<&str> = label.split(" · ").collect();
+    match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() && last.contains("://") => {
+            format!("{} · {last}", rest.join(" / "))
+        }
+        _ => label.to_owned(),
+    }
+}
+
 fn level_label(level: Level) -> &'static str {
     match level {
         Level::Off => "Off",
@@ -392,39 +944,358 @@ fn level_label(level: Level) -> &'static str {
     }
 }
 
-/// One line for a conversation entry. Replies are plain text: nothing in them is fetched.
-fn item_text(item: &Item) -> String {
-    match item {
-        Item::User { text, .. } | Item::Reply { text, .. } => text.clone(),
-        Item::Thinking { text, .. } => {
-            let first: String = text.chars().take(120).collect();
-            format!("{} {first}", i18n::translate("Thinking:"))
+/// Arcnix's tools by the name the panel shows, and what it says while one runs.
+const TOOLS: [(&str, &str, &str); 10] = [
+    (
+        "arcnix.context.get",
+        "Server context",
+        "Looking at the server…",
+    ),
+    (
+        "arcnix.server.processes",
+        "Process list",
+        "Reading the process list…",
+    ),
+    (
+        "arcnix.server.services",
+        "Service list",
+        "Reading the services…",
+    ),
+    (
+        "arcnix.server.service_status",
+        "Service status",
+        "Checking a service…",
+    ),
+    ("arcnix.server.disks", "Disk usage", "Reading disk usage…"),
+    ("arcnix.server.logs", "System logs", "Reading the logs…"),
+    ("arcnix.files.list", "Folder listing", "Listing a folder…"),
+    ("arcnix.files.read", "File contents", "Reading a file…"),
+    (
+        "arcnix.terminal.read",
+        "Terminal output",
+        "Reading the terminal…",
+    ),
+    (
+        "arcnix.command.draft",
+        "Command draft",
+        "Drafting a command…",
+    ),
+];
+
+/// The tool `name` names, however the runtime spelled it (`arcnix.server.disks`,
+/// `arcnix_server_disks`).
+fn known_tool(name: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
+    let plain = |name: &str| -> String {
+        name.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    let wanted = plain(name);
+    TOOLS.iter().find(|(id, ..)| plain(id) == wanted)
+}
+
+/// One tool call of the copilot's work, by the name the panel shows: Arcnix's label for its own
+/// tools (an English source string), otherwise the runtime's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Step {
+    pub(crate) name: String,
+    pub(crate) label: String,
+    pub(crate) state: StepState,
+    pub(crate) duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepState {
+    Running,
+    Done,
+    Failed,
+    Skipped,
+}
+
+/// The copilot's work between two messages, shown as one line that opens to its steps. Its
+/// reasoning is never shown, only that it is thinking.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Activity {
+    pub(crate) steps: Vec<Step>,
+    /// What it is doing now, while its turn runs and nothing came after it.
+    pub(crate) live: Option<&'static str>,
+    /// The turn's token use, when this is the turn's last activity.
+    pub(crate) tokens: Option<(u64, u64)>,
+}
+
+impl Activity {
+    /// The line the panel shows for it: an English source string, whose counts the catalog
+    /// translates as a template.
+    pub(crate) fn summary(&self) -> String {
+        if let Some(live) = self.live {
+            return live.to_owned();
         }
-        Item::Tool {
-            name,
-            ended,
-            duration_ms,
-            ..
-        } => {
-            let state = match ended.as_deref() {
-                None => i18n::translate("running"),
-                Some(status) => i18n::translate(status),
-            };
-            match duration_ms {
-                Some(ms) => format!("{name} · {state} · {ms} ms"),
-                None => format!("{name} · {state}"),
-            }
+        let failed = self
+            .steps
+            .iter()
+            .filter(|step| step.state == StepState::Failed)
+            .count();
+        let used = match self.steps.len() {
+            0 => return "Details".to_owned(),
+            1 => "Used 1 tool".to_owned(),
+            count => format!("Used {count} tools"),
+        };
+        match failed {
+            0 => used,
+            failed => format!("{used} · {failed} failed"),
         }
-        Item::Ended { outcome, error, .. } => match (outcome.as_str(), error) {
-            ("completed", _) => String::new(),
-            (_, Some(error)) => format!("{} {error}", i18n::translate(outcome)),
-            (_, None) => i18n::translate(outcome),
-        },
-        Item::Command { reason, .. } => {
-            format!("{} {reason}", i18n::translate("Suggested command:"))
-        }
-        Item::Notice(text) => i18n::translate(text),
     }
+
+    fn failed(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.state == StepState::Failed)
+    }
+}
+
+/// A row of the conversation as the panel shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Row {
+    User {
+        text: String,
+        pending: bool,
+        /// The context block it carried, as chips (F1).
+        context: Vec<(String, String)>,
+        /// The attachments it carried, as chips: where each came from, and what it is.
+        attached: Vec<(String, String)>,
+    },
+    /// A reply or a command draft.
+    Answer(Item),
+    Activity(Activity),
+    /// Something the person should read, never folded away: a notice, or why a turn ended early.
+    /// `text` is an English source string; `detail` is shown as it came, after it.
+    Notice {
+        text: String,
+        detail: Option<String>,
+        problem: bool,
+    },
+}
+
+impl Row {
+    /// Rows are kept by their first entry and kind: one that changes kind is built again.
+    fn kind(&self) -> u8 {
+        match self {
+            Self::User { .. } => 0,
+            Self::Answer(_) => 1,
+            Self::Activity(_) => 2,
+            Self::Notice { .. } => 3,
+        }
+    }
+}
+
+/// Why a turn ended without completing, for the person.
+fn ended_text(outcome: &str) -> String {
+    match outcome {
+        "errored" => "The reply failed.",
+        "rate_limited" => "The provider is limiting requests. Wait a moment, then send again.",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// The conversation's rows, each with the index of its first entry: messages and replies as they
+/// are, each run of reasoning and tool calls folded into one activity row, and notices.
+pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
+    let mut rows: Vec<(usize, Row)> = Vec::new();
+    for (index, item) in view.items.iter().enumerate() {
+        match item {
+            Item::User {
+                text, confirmed, ..
+            } => rows.push((
+                index,
+                Row::User {
+                    text: text.clone(),
+                    pending: !confirmed,
+                    context: Vec::new(),
+                    attached: Vec::new(),
+                },
+            )),
+            Item::Attached { attachments, .. } => {
+                if let Some((_, Row::User { attached, .. })) = rows
+                    .iter_mut()
+                    .rev()
+                    .find(|(_, row)| matches!(row, Row::User { .. }))
+                {
+                    *attached = attachments
+                        .iter()
+                        .map(|sent| {
+                            let source = if sent.cut {
+                                format!("{} (cut)", sent.source.name())
+                            } else {
+                                sent.source.name().to_owned()
+                            };
+                            // A label that only repeats the source is not said twice.
+                            let label = if sent.label == sent.source.name() {
+                                String::new()
+                            } else {
+                                sent.label.clone()
+                            };
+                            (source, label)
+                        })
+                        .collect();
+                }
+            }
+            Item::Context { context, .. } => {
+                if let Some((
+                    _,
+                    Row::User {
+                        context: chips_of, ..
+                    },
+                )) = rows
+                    .iter_mut()
+                    .rev()
+                    .find(|(_, row)| matches!(row, Row::User { .. }))
+                {
+                    *chips_of = chips(context);
+                }
+            }
+            Item::Reply { .. } | Item::Command { .. } => {
+                rows.push((index, Row::Answer(item.clone())));
+            }
+            Item::Thinking { .. } | Item::Tool { .. } => {
+                if !matches!(rows.last(), Some((_, Row::Activity(_)))) {
+                    rows.push((index, Row::Activity(Activity::default())));
+                }
+                if let (
+                    Some((_, Row::Activity(activity))),
+                    Item::Tool {
+                        name,
+                        ended,
+                        duration_ms,
+                        ..
+                    },
+                ) = (rows.last_mut(), item)
+                {
+                    activity.steps.push(Step {
+                        name: name.clone(),
+                        label: known_tool(name).map_or_else(|| name.clone(), |t| t.1.to_owned()),
+                        state: match ended.as_deref() {
+                            None => StepState::Running,
+                            // Restored from History without its outcome: shown as done, untimed.
+                            Some("complete" | worker::RESTORED) => StepState::Done,
+                            Some("skipped" | "aborted") => StepState::Skipped,
+                            Some(_) => StepState::Failed,
+                        },
+                        duration_ms: *duration_ms,
+                    });
+                }
+            }
+            Item::Ended {
+                outcome,
+                error,
+                tokens,
+                ..
+            } => {
+                if let Some(tokens) = tokens {
+                    let turn = rows
+                        .iter()
+                        .rposition(|(_, row)| matches!(row, Row::User { .. }))
+                        .map_or(0, |at| at + 1);
+                    let last = rows[turn..]
+                        .iter_mut()
+                        .rev()
+                        .find_map(|(_, row)| match row {
+                            Row::Activity(activity) => Some(activity),
+                            _ => None,
+                        });
+                    match last {
+                        Some(activity) => activity.tokens = Some(*tokens),
+                        None => rows.push((
+                            index,
+                            Row::Activity(Activity {
+                                tokens: Some(*tokens),
+                                ..Activity::default()
+                            }),
+                        )),
+                    }
+                }
+                match outcome.as_str() {
+                    "completed" => {}
+                    "interrupted" => rows.push((
+                        index,
+                        Row::Notice {
+                            text: "Stopped.".into(),
+                            detail: None,
+                            problem: false,
+                        },
+                    )),
+                    outcome => rows.push((
+                        index,
+                        Row::Notice {
+                            text: ended_text(outcome),
+                            detail: error.clone(),
+                            problem: true,
+                        },
+                    )),
+                }
+            }
+            Item::Notice(text) => rows.push((
+                index,
+                Row::Notice {
+                    text: text.clone(),
+                    detail: None,
+                    problem: true,
+                },
+            )),
+        }
+    }
+    if view.running {
+        match rows.last_mut() {
+            Some((_, Row::Activity(activity))) => {
+                let running = activity
+                    .steps
+                    .iter()
+                    .rev()
+                    .find(|step| step.state == StepState::Running);
+                activity.live = Some(match running {
+                    Some(step) => known_tool(&step.name).map_or("Working…", |t| t.2),
+                    None => "Thinking…",
+                });
+            }
+            // The reply streaming in shows the progress itself.
+            Some((_, Row::Answer(Item::Reply { done: false, .. }))) => {}
+            _ => rows.push((
+                view.items.len(),
+                Row::Activity(Activity {
+                    live: Some("Thinking…"),
+                    ..Activity::default()
+                }),
+            )),
+        }
+    }
+    rows
+}
+
+/// A step's line in an opened activity.
+fn step_text(step: &Step) -> String {
+    let label = i18n::translate(&step.label);
+    match (step.state, step.duration_ms) {
+        (StepState::Running, _) => format!("{label} · {}", i18n::translate("running")),
+        (StepState::Failed, _) => format!("{label} · {}", i18n::translate("failed")),
+        (StepState::Skipped, _) => format!("{label} · {}", i18n::translate("skipped")),
+        (StepState::Done, Some(ms)) if ms >= 1000 => {
+            format!("{label} · {:.1} s", ms as f64 / 1000.0)
+        }
+        (StepState::Done, Some(ms)) => format!("{label} · {ms} ms"),
+        (StepState::Done, None) => label,
+    }
+}
+
+/// The turn's token use, in an opened activity.
+fn tokens_text(tokens: (u64, u64)) -> String {
+    format!(
+        "{} {} · {} {}",
+        i18n::translate("Tokens in"),
+        tokens.0,
+        i18n::translate("out"),
+        tokens.1
+    )
 }
 
 /// A part of a reply: prose as rendered HTML, or a top-level code block's text.
@@ -493,28 +1364,6 @@ fn reply_parts(item: &Item) -> Vec<(usize, Part)> {
     }
 }
 
-fn item_class(item: &Item) -> &'static str {
-    match item {
-        Item::User {
-            confirmed: false, ..
-        } => "copilot-item copilot-user pending",
-        Item::User { .. } => "copilot-item copilot-user",
-        Item::Reply { .. } => "copilot-item copilot-reply",
-        Item::Command { .. } => "copilot-item copilot-command",
-        Item::Thinking { .. } => "copilot-item copilot-thinking subtle",
-        Item::Tool { .. } => "copilot-item copilot-tool subtle",
-        Item::Ended { .. } | Item::Notice(_) => "copilot-item copilot-notice subtle",
-    }
-}
-
-/// The last turn's token use, for the footer.
-fn tokens(view: &View) -> Option<(u64, u64)> {
-    view.items.iter().rev().find_map(|item| match item {
-        Item::Ended { tokens, .. } => *tokens,
-        _ => None,
-    })
-}
-
 /// The answers a question card sends: the chosen option of its first question, or the typed text.
 fn answers(question: &Question, label: Option<&str>, typed: &str) -> Value {
     let count = question.questions.as_array().map_or(1, Vec::len).max(1);
@@ -539,30 +1388,177 @@ impl Ui {
         }
     }
 
+    /// Opening the panel resumes the server's most recent conversation it can continue (design:
+    /// Conversations, Default), once the runtime runs.
     pub(crate) fn resume_copilot(&self) {
-        if self.state.with(|s| {
-            panel(s).open
-                && !panel(s).initialized
-                && s.copilot.destination.is_some()
-                && s.copilot.commands.is_some()
-        }) {
-            self.select_copilot(None);
+        if let Some(command) = self.state.revise(resume_command) {
+            self.copilot_command(command);
+        }
+        for command in self.state.revise(attach_commands) {
+            self.copilot_command(command);
         }
     }
 
-    fn select_copilot(&self, session: Option<String>) {
-        let Some(server) = self.state.with(|s| s.selected.clone()) else {
+    /// Ask Copilot on a Files entry: the file is read once its path, as asked for and as the
+    /// server resolves it, passes the copilot's read policy. A never-sent path is not read: its
+    /// chip says it is skipped.
+    pub(crate) fn ask_copilot_file(&self, path: &str) {
+        self.ask_copilot_path(Source::File, path, None);
+    }
+
+    /// Ask Copilot on the editor's file: its whole text, saved or not, once its path passes the
+    /// same policy as a Files entry's.
+    pub(crate) fn ask_copilot_editor(&self, path: &str, draft: String) {
+        self.ask_copilot_path(Source::Editor, path, Some(draft));
+    }
+
+    fn ask_copilot_path(&self, source: Source, path: &str, draft: Option<String>) {
+        if !COPILOT_PREVIEW {
+            return;
+        }
+        if arcnix_core::automation::copilot::server_tools::excluded(path) {
+            self.ask_copilot(
+                source,
+                path,
+                Err(arcnix_core::automation::copilot::host::NEVER_SENT.into()),
+            );
+            return;
+        }
+        let bound = self.state.with(Bound::now);
+        let serial = self.send(crate::worker::Action::CopilotFile {
+            path: path.to_owned(),
+            read: draft.is_none(),
+        });
+        self.state.revise(|s| {
+            panel_mut(s).reading.push(Reading {
+                serial,
+                source,
+                path: path.to_owned(),
+                draft,
+                bound,
+            })
+        });
+    }
+
+    /// The server's answer to an Ask Copilot file check or read (see [`file_answer`]).
+    pub(crate) fn copilot_file_read(
+        &self,
+        serial: u64,
+        result: Result<Result<Vec<u8>, Unsent>, String>,
+    ) {
+        if let Some(asked) = self.state.revise(|s| file_answer(s, serial, result)) {
+            self.ask(asked);
+        }
+    }
+
+    /// Ask Copilot (design: Entry points): opens the selected server's panel with what the person
+    /// chose as an attachment chip, once the copilot has redacted it. Nothing is sent until they
+    /// send a message.
+    pub(crate) fn ask_copilot(&self, source: Source, label: &str, content: Result<String, String>) {
+        if !COPILOT_PREVIEW {
+            return;
+        }
+        let bound = self.state.with(Bound::now);
+        self.ask(Asked {
+            source,
+            label: label.to_owned(),
+            content,
+            bound,
+        });
+    }
+
+    /// Adds what Ask Copilot chose, for the destination it was chosen for, and opens the panel.
+    fn ask(&self, asked: Asked) {
+        let opened = self.state.revise(|s| {
+            let panel = panel_mut(s);
+            panel.waiting.push(asked);
+            panel.history = None;
+            panel.error.clear();
+            !std::mem::replace(&mut panel.open, true)
+        });
+        if opened {
+            self.start_copilot();
+        }
+        self.resume_copilot();
+    }
+
+    /// Opens History, or closes it.
+    fn copilot_history(&self) {
+        let server = self.state.revise(|s| {
+            let server = s.selected.clone()?;
+            let panel = panel_mut(s);
+            if panel.history.take().is_some() {
+                return None;
+            }
+            Some(server)
+        });
+        if let Some(server) = server {
+            self.copilot_command(Command::History { server });
+        }
+    }
+
+    /// Shows a conversation chosen in History.
+    fn copilot_open(&self, session: String) {
+        let Some(server) = self.state.revise(|s| {
+            let server = s.selected.clone()?;
+            panel_mut(s).select();
+            Some(server)
+        }) else {
             return;
         };
-        self.state.revise(|s| {
-            let p = panel_mut(s);
-            p.revision += 1;
-            p.initialized = true;
-            p.selecting = true;
-            p.history = None;
-            p.error.clear();
+        self.copilot_command(Command::Open {
+            server,
+            session: Some(session),
         });
-        self.copilot_command(Command::Show { server, session });
+    }
+
+    /// Continue with this provider: the conversation shown, bound to another provider, is bound
+    /// to the one the panel names now.
+    fn copilot_continue(&self) {
+        let command = self.state.with(|s| {
+            let server = s.selected.clone()?;
+            let session = panel(s).conversation.clone()?;
+            let expected = s.copilot.destination.as_ref()?.expected(&server);
+            Some(Command::Continue {
+                server,
+                session,
+                expected,
+            })
+        });
+        if let Some(command) = command {
+            self.copilot_command(command);
+        }
+    }
+
+    /// Starts renaming the conversation shown, with its title.
+    fn copilot_rename(&self) {
+        self.state.revise(|s| {
+            let title = view(s).map(|v| v.title.clone()).unwrap_or_default();
+            let panel = panel_mut(s);
+            if panel.conversation.is_some() {
+                panel.renaming = Some(title);
+            }
+        });
+    }
+
+    /// Saves the title typed, or with `false` drops it.
+    fn copilot_rename_done(&self, save: bool) {
+        let command = self.state.revise(|s| {
+            let server = s.selected.clone();
+            let panel = panel_mut(s);
+            let title = panel.renaming.take()?;
+            if !save || title.trim().is_empty() {
+                return None;
+            }
+            Some(Command::Rename {
+                server: server?,
+                session: panel.conversation.clone()?,
+                title,
+            })
+        });
+        if let Some(command) = command {
+            self.copilot_command(command);
+        }
     }
 
     fn copilot_command(&self, command: Command) -> bool {
@@ -600,6 +1596,8 @@ impl Ui {
                 panel.selecting = panel.conversation.is_none();
                 panel.composer.clear();
                 panel.error.clear();
+                panel.attachments.clear();
+                panel.previewing = None;
             });
         }
     }
@@ -648,9 +1646,11 @@ impl Ui {
     }
 
     fn copilot_new_conversation(&self) {
-        self.state.revise(|s| {
-            panel_mut(s).new_conversation();
-        });
+        self.state.revise(Self::copilot_new_conversation_in);
+    }
+
+    fn copilot_new_conversation_in(s: &mut State) {
+        panel_mut(s).new_conversation();
     }
 }
 
@@ -789,24 +1789,45 @@ fn card_widget(ui: Ui, card: CardView) -> impl Widget {
             text()
                 .class("copilot-card-title")
                 .content(i18n::bind("Send this to the AI provider?")),
-            text().class("subtle").content(format!(
-                "{} · {}@{} · {}",
-                card.tool, card.account, card.server, card.args
-            )),
+            text().class("copilot-card-meta").content(state.map({
+                let card = card.clone();
+                move |s| {
+                    let tool = known_tool(&card.tool).map_or(card.tool.as_str(), |t| t.1);
+                    let server = s
+                        .config
+                        .servers
+                        .iter()
+                        .find(|p| p.id == card.server)
+                        .map_or(card.server.as_str(), |p| p.name.as_str());
+                    format!(
+                        "{} · {}@{} · {}",
+                        i18n::translate(tool),
+                        card.account,
+                        server,
+                        card.args
+                    )
+                }
+            })),
             text()
                 .class("copilot-card-content")
                 .selectable(true)
                 .content(card.content.to_string()),
             text().class("subtle").content(format!(
-                "{} {} · {} {}",
+                "{} {} · {} {}{}",
                 card.size(),
                 i18n::translate("bytes"),
                 card.redactions,
-                i18n::translate("redactions")
+                i18n::translate("redactions"),
+                if card.truncated() {
+                    format!(" · {}", i18n::translate(PARTIAL))
+                } else {
+                    String::new()
+                }
             )),
             text().class("subtle").content(
                 state.map(|s| format!("{} {}", i18n::translate("Goes to"), recipient_label(s))),
             ),
+            text().class("subtle").content(i18n::bind(RUNTIME_MASKING)),
             when(card.warning.is_some(), move || {
                 text()
                     .class("copilot-card-warning")
@@ -928,16 +1949,350 @@ fn question_widget(ui: Ui, question: Question) -> impl Widget {
         ))
 }
 
+/// Opens or closes an activity row of the conversation shown.
+fn toggle_activity(ui: &Ui, first: usize) {
+    ui.state.revise(|s| {
+        let panel = panel_mut(s);
+        let key = (panel.conversation.clone(), first);
+        if !panel.expanded.remove(&key) {
+            panel.expanded.insert(key);
+        }
+    });
+}
+
+/// The activity in `row`, which stays an activity: rows are rebuilt when their kind changes.
+fn activity_of(row: &(usize, Row)) -> Activity {
+    match &row.1 {
+        Row::Activity(activity) => activity.clone(),
+        _ => Activity::default(),
+    }
+}
+
+fn activity_class(activity: &Activity) -> String {
+    if activity.live.is_some() {
+        "copilot-activity-summary live"
+    } else if activity.failed() {
+        "copilot-activity-summary failed"
+    } else {
+        "copilot-activity-summary"
+    }
+    .to_owned()
+}
+
+/// One line for the copilot's work, which opens to its steps and the turn's token use.
+fn activity_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
+    let state = ui.state;
+    let first = row.get().0;
+    let open = state.map(move |s| {
+        let panel = panel(s);
+        panel
+            .expanded
+            .contains(&(panel.conversation.clone(), first))
+    });
+    col().class("copilot-activity").fill((
+        sapid::button()
+            .class(row.map(|row| activity_class(&activity_of(row))))
+            .pressed(open)
+            .name(i18n::bind(row.map(|row| activity_of(row).summary())))
+            .fill((
+                text().class("copilot-activity-mark"),
+                text()
+                    .class("copilot-activity-text")
+                    .content(i18n::bind(row.map(|row| activity_of(row).summary()))),
+                text().class("copilot-activity-chevron"),
+            ))
+            .on_press(move || toggle_activity(&ui, first)),
+        when(open, move || {
+            col().class("copilot-activity-details").fill((
+                each(row.map(|row| {
+                    activity_of(row)
+                        .steps
+                        .into_iter()
+                        .enumerate()
+                        .collect::<Vec<_>>()
+                }))
+                .key(|(index, _)| *index)
+                .children(|step| {
+                    let step = step.value;
+                    text()
+                        .class(step.map(|(_, step)| {
+                            if step.state == StepState::Failed {
+                                "copilot-step failed"
+                            } else {
+                                "copilot-step"
+                            }
+                            .to_owned()
+                        }))
+                        .content(step.map(|(_, step)| step_text(step)))
+                }),
+                when(
+                    row.map(|row| activity_of(row).tokens.is_some()),
+                    move || {
+                        text().class("copilot-step").content(row.map(|row| {
+                            activity_of(row).tokens.map(tokens_text).unwrap_or_default()
+                        }))
+                    },
+                ),
+            ))
+        }),
+    ))
+}
+
+/// A row of the conversation. Rows are kept while their content changes (a reply streams in, an
+/// activity gains steps), so everything shown is bound to the row's value.
+fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
+    let state = ui.state;
+    let kind = row.get().1.kind();
+    let user = |row: &(usize, Row)| match &row.1 {
+        Row::User { text, .. } => text.clone(),
+        _ => String::new(),
+    };
+    let notice = |row: &(usize, Row)| match &row.1 {
+        Row::Notice { text, .. } => text.clone(),
+        _ => String::new(),
+    };
+    let detail = |row: &(usize, Row)| match &row.1 {
+        Row::Notice { detail, .. } => detail.clone().unwrap_or_default(),
+        _ => String::new(),
+    };
+    col().class("copilot-row").fill((
+        (kind == 0).then(|| {
+            col().class("copilot-sent").fill((
+                text()
+                    .class(row.map(|row| {
+                        match row.1 {
+                            Row::User { pending: true, .. } => "copilot-bubble pending",
+                            _ => "copilot-bubble",
+                        }
+                        .to_owned()
+                    }))
+                    .selectable(true)
+                    .content(row.map(user)),
+                chip_row(row.map(|row| match &row.1 {
+                    Row::User { attached, .. } => attached.clone(),
+                    _ => Vec::new(),
+                })),
+                when(state.map(|s| panel(s).show_context), move || {
+                    chip_row(row.map(|row| match &row.1 {
+                        Row::User { context, .. } => context.clone(),
+                        _ => Vec::new(),
+                    }))
+                }),
+            ))
+        }),
+        (kind == 1).then(|| {
+            let command = matches!(row.get().1, Row::Answer(Item::Command { .. }));
+            col()
+                .class(if command {
+                    "copilot-answer copilot-command"
+                } else {
+                    "copilot-answer"
+                })
+                .fill((
+                    command.then(|| {
+                        text().class("copilot-command-reason").content(row.map(
+                            |row| match &row.1 {
+                                Row::Answer(Item::Command { reason, .. }) => {
+                                    format!("{} {reason}", i18n::translate("Suggested command:"))
+                                }
+                                _ => String::new(),
+                            },
+                        ))
+                    }),
+                    each(row.map(|row| match &row.1 {
+                        Row::Answer(item) => reply_parts(item),
+                        _ => Vec::new(),
+                    }))
+                    .key(|(index, part)| (*index, matches!(part, Part::Code(_))))
+                    .children(|part| part_widget(part.value)),
+                ))
+        }),
+        (kind == 2).then(|| activity_widget(ui, row)),
+        (kind == 3).then(|| {
+            col()
+                .class(row.map(|row| {
+                    match row.1 {
+                        Row::Notice { problem: true, .. } => "copilot-notice problem",
+                        _ => "copilot-notice",
+                    }
+                    .to_owned()
+                }))
+                .fill((
+                    text().content(i18n::bind(row.map(notice))),
+                    when(row.map(move |row| !detail(row).is_empty()), move || {
+                        text()
+                            .class("copilot-notice-detail")
+                            .selectable(true)
+                            .content(row.map(detail))
+                    }),
+                ))
+        }),
+    ))
+}
+
+/// The conversation's title, with Rename; while renaming, the title being typed.
+fn title_row(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let (start, save, done, typing) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
+    let cancel = ui.clone();
+    fragment((
+        when(
+            state.map(|s| panel(s).conversation.is_some() && panel(s).renaming.is_none()),
+            move || {
+                let start = start.clone();
+                row().class("copilot-title-row").fill((
+                    text()
+                        .class("copilot-conversation-title")
+                        .content(state.map(|s| {
+                            title_text(&view(s).map(|v| v.title.clone()).unwrap_or_default())
+                        })),
+                    icon_action("Rename conversation", Icon::Edit)
+                        .class("icon-button")
+                        .on_press(move || start.copilot_rename()),
+                ))
+            },
+        ),
+        when(state.map(|s| panel(s).renaming.is_some()), move || {
+            let (save, done, typing, cancel) =
+                (save.clone(), done.clone(), typing.clone(), cancel.clone());
+            row().class("copilot-title-row").fill((
+                sapid::text_field()
+                    .class("copilot-title-input")
+                    .name(i18n::bind("Conversation title"))
+                    .value(state.map(|s| panel(s).renaming.clone().unwrap_or_default()))
+                    .on_value_change(move |value| {
+                        typing.state.revise(|s| panel_mut(s).renaming = Some(value))
+                    })
+                    .on(
+                        glory::render::EventKind::Keyboard,
+                        move |event| match event {
+                            Event::Keyboard {
+                                command: glory::render::KeyboardCommand::Submit,
+                                ..
+                            } => done.copilot_rename_done(true),
+                            Event::Keyboard {
+                                command: glory::render::KeyboardCommand::Dismiss,
+                                ..
+                            } => done.copilot_rename_done(false),
+                            _ => {}
+                        },
+                    ),
+                sapid::button()
+                    .class("button compact primary")
+                    .label(i18n::bind("Save"))
+                    .on_press(move || save.copilot_rename_done(true)),
+                sapid::button()
+                    .class("button compact")
+                    .label(i18n::bind("Cancel"))
+                    .on_press(move || cancel.copilot_rename_done(false)),
+            ))
+        }),
+    ))
+}
+
+/// History: the server's conversations, most recently used first. Those of an earlier identity
+/// or another provider open read-only.
+fn history_widget(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let close = ui.clone();
+    col().class("copilot-history").fill((
+        row().class("copilot-history-header").fill((
+            text()
+                .class("copilot-history-heading")
+                .content(i18n::bind("History")),
+            icon_action("Close History", Icon::Close)
+                .class("icon-button")
+                .on_press(move || close.copilot_history()),
+        )),
+        when(
+            state.map(|s| panel(s).history.as_ref().is_some_and(Vec::is_empty)),
+            || {
+                text()
+                    .class("subtle")
+                    .content(i18n::bind("No conversations with this server yet."))
+            },
+        ),
+        each(state.map(|s| panel(s).history.clone().unwrap_or_default()))
+            .key(|listed| listed.session.clone())
+            .children(move |item| {
+                let listed = item.value.get();
+                let open = ui.clone();
+                let session = listed.session.clone();
+                let current = state.map({
+                    let session = session.clone();
+                    move |s| panel(s).conversation.as_deref() == Some(session.as_str())
+                });
+                sapid::button()
+                    .class("copilot-history-item")
+                    .pressed(current)
+                    .on_press(move || open.copilot_open(session.clone()))
+                    .fill((
+                        text()
+                            .class("copilot-history-title")
+                            .content(title_text(&listed.title)),
+                        text()
+                            .class("copilot-history-meta subtle")
+                            .content(listed_meta(&listed)),
+                        when(listed.read_only.is_some(), move || {
+                            text()
+                                .class("copilot-history-meta subtle")
+                                .content(i18n::translate("Read-only"))
+                        }),
+                    ))
+            }),
+    ))
+}
+
 /// The panel, docked beside the server's workspace.
+/// Downloads the runtime while it is not installed: its size and Download, then progress and
+/// Cancel, then the error and Download again.
+fn download_row(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let size = copilot_thread::runtime_download_size();
+    let (start, cancel) = (ui.clone(), ui.clone());
+    col().class("copilot-status copilot-download").fill((
+        text()
+            .class("subtle")
+            .content(i18n::bind(state.map(move |s| match &s.copilot.download {
+                RuntimeDownload::Idle => download_text(size),
+                RuntimeDownload::Downloading { percent, .. } => {
+                    format!("Downloading the copilot runtime… {percent}%")
+                }
+                RuntimeDownload::Failed(error) => error.clone(),
+            }))),
+        when(state.map(|s| s.copilot.download.downloading()), move || {
+            let cancel = cancel.clone();
+            sapid::button()
+                .class("button compact")
+                .label(i18n::bind("Cancel"))
+                .on_press(move || cancel.cancel_copilot_download())
+        }),
+        when(
+            state.map(move |s| size.is_some() && !s.copilot.download.downloading()),
+            move || {
+                let start = start.clone();
+                sapid::button()
+                    .class("button compact primary")
+                    .label(i18n::bind(if size == Some(0) {
+                        "Install"
+                    } else {
+                        "Download"
+                    }))
+                    .on_press(move || start.download_copilot_runtime())
+            },
+        ),
+    ))
+}
+
 pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
     let state = ui.state;
-    let history = ui.clone();
-    let choose = ui.clone();
     let (new, close, compose, submit, dismiss) =
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let (send, stop, cards, questions, drafts) =
         (ui.clone(), ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let (returned, restart, sizing, reruns) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
+    let download = ui.clone();
+    let (conversation, history, titles) = (ui.clone(), ui.clone(), ui.clone());
     col()
         .class("copilot-panel")
         .name(i18n::bind("Copilot"))
@@ -947,40 +2302,75 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
         .fill((
             splitter(sizing),
             row().class("copilot-header").fill((
-                col().class("copilot-header-text").fill((
-                    text().class("copilot-title").content(
-                        state.map(|s| server(s).map(|(p, _)| p.name.clone()).unwrap_or_default()),
-                    ),
-                    text().class("subtle").content(i18n::bind(state.map(|s| {
-                        server(s)
-                            .and_then(|(_, level)| level)
-                            .map(level_label)
-                            .unwrap_or_default()
-                            .to_owned()
-                    }))),
-                    text().class("subtle").content(state.map(recipient_label)),
-                )),
-                col().class("copilot-actions").fill((
-                    sapid::button()
-                        .class("button")
-                        .label(i18n::bind("History"))
-                        .on_press(move || {
-                            if history.state.with(|s| panel(s).history.is_some()) {
-                                history.state.revise(|s| panel_mut(s).history = None);
-                            } else if let Some(server) = history.state.with(|s| s.selected.clone())
-                            {
-                                history.copilot_command(Command::History { server });
-                            }
-                        }),
-                    sapid::button()
-                        .class("button")
-                        .label(i18n::bind("New conversation"))
-                        .on_press(move || new.copilot_new_conversation()),
-                )),
+                icons::glyph(Icon::Assistant),
+                text().class("copilot-title").content(i18n::bind("Copilot")),
+                text().class("copilot-target").content(
+                    state.map(|s| server(s).map(|(p, _)| p.name.clone()).unwrap_or_default()),
+                ),
+                icon_action("History", Icon::History)
+                    .class(state.map(|s| {
+                        if panel(s).history.is_some() {
+                            "icon-button copilot-history-toggle active"
+                        } else {
+                            "icon-button copilot-history-toggle"
+                        }
+                        .to_owned()
+                    }))
+                    .on_press(move || history.copilot_history()),
+                icon_action("New conversation", Icon::Plus)
+                    .class("icon-button")
+                    .on_press(move || new.copilot_new_conversation()),
                 icon_action("Close Copilot", Icon::Close)
                     .class("icon-button")
                     .on_press(move || close.toggle_copilot()),
             )),
+            col().class("copilot-meta").fill((
+                row().class("copilot-meta-line").fill((
+                    crate::view().class(state.map(|s| {
+                        if current_status(s) == Status::Ready {
+                            "copilot-dot ready"
+                        } else {
+                            "copilot-dot"
+                        }
+                        .to_owned()
+                    })),
+                    text()
+                        .class("copilot-model")
+                        .content(state.map(|s| model_text(&recipient_label(s)))),
+                    sapid::button()
+                        .class("copilot-activity-summary copilot-context-toggle")
+                        .name(i18n::bind("Permissions and message context"))
+                        .pressed(state.map(|s| panel(s).show_context))
+                        .fill((
+                            text().content(i18n::bind("Context")),
+                            text().class("copilot-activity-chevron"),
+                        ))
+                        .on_press(move || {
+                            state.revise(|s| {
+                                let panel = panel_mut(s);
+                                panel.show_context = !panel.show_context;
+                            });
+                        }),
+                )),
+                when(state.map(|s| panel(s).show_context), move || {
+                    col().class("copilot-context-details").fill((
+                        text().content(i18n::bind(state.map(|s| {
+                            server(s)
+                                .and_then(|(_, level)| level)
+                                .map(level_label)
+                                .unwrap_or_default()
+                                .to_owned()
+                        }))),
+                        text()
+                            .class("copilot-destination")
+                            .selectable(true)
+                            .content(state.map(|s| recipient_text(&recipient_label(s)))),
+                    ))
+                }),
+            )),
+            when(state.map(|s| panel(s).history.is_none()), move || {
+                title_row(titles.clone())
+            }),
             when(
                 state.map(|s| current_status(s).message().is_some()),
                 move || {
@@ -989,96 +2379,68 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     ))
                 },
             ),
-            when(
-                state.map(|s| matches!(current_status(s), Status::Failed(_))),
-                move || {
-                    let restart = restart.clone();
-                    sapid::button()
-                        .class("button")
-                        .label(i18n::bind("Restart"))
-                        .on_press(move || restart.start_copilot())
-                },
-            ),
-            when(
-                state.map(|s| view(s).and_then(|v| v.read_only).is_some()),
-                move || {
-                    text()
-                        .class("copilot-status subtle")
-                        .content(i18n::bind(state.map(|s| {
-                            view(s)
-                                .and_then(|v| v.read_only)
-                                .unwrap_or_default()
-                                .to_owned()
-                        })))
-                },
-            ),
-            when(state.map(|s| panel(s).history.is_some()), move || {
-                let choose = choose.clone();
-                col().class("copilot-history").fill((
-                    when(
-                        state.map(|s| panel(s).history.as_ref().is_some_and(Vec::is_empty)),
-                        || {
-                            text()
-                                .class("subtle")
-                                .content(i18n::bind("No conversations yet."))
-                        },
-                    ),
-                    each(state.map(|s| panel(s).history.clone().unwrap_or_default()))
-                        .key(|entry| entry.session.clone())
-                        .children(move |row| {
-                            let choose = choose.clone();
-                            let id = row.value.get().session;
-                            col().fill((
-                                sapid::button()
-                                    .class("button")
-                                    .label(row.value.map(|entry| {
-                                        let title = if entry.title.is_empty() {
-                                            &entry.session
-                                        } else {
-                                            &entry.title
-                                        };
-                                        format!("{} · {title}", entry.provider)
-                                    }))
-                                    .on_press(move || choose.select_copilot(Some(id.clone()))),
-                                when(row.value.map(|entry| entry.read_only), || {
-                                    text().class("subtle").content(i18n::bind("Read-only"))
-                                }),
-                            ))
-                        }),
-                ))
-            }),
-            col().class("copilot-conversation").fill(
-                each(state.map(|s| {
-                    view(s)
-                        .map(|v| v.items.iter().cloned().enumerate().collect::<Vec<_>>())
-                        .unwrap_or_default()
-                }))
-                .key(|(index, _)| *index)
-                .children(|item| {
-                    let entry = item.value;
-                    let reply = |item: &Item| matches!(item, Item::Reply { .. });
-                    let command = |item: &Item| matches!(item, Item::Command { .. });
-                    col()
-                        .class(entry.map(|(_, item)| item_class(item).to_owned()))
-                        .fill((
-                            when(entry.map(move |(_, item)| !reply(item)), move || {
-                                text()
-                                    .selectable(true)
-                                    .content(entry.map(|(_, item)| item_text(item)))
-                            }),
-                            when(
-                                entry.map(move |(_, item)| reply(item) || command(item)),
-                                move || {
-                                    each(entry.map(|(_, item)| reply_parts(item)))
-                                        .key(|(index, part)| {
-                                            (*index, matches!(part, Part::Code(_)))
-                                        })
-                                        .children(|part| part_widget(part.value))
-                                },
-                            ),
+            fragment((
+                when(
+                    state.map(|s| {
+                        current_status(s) == Status::NotInstalled
+                            && s.copilot.phase != Phase::Starting
+                    }),
+                    move || download_row(download.clone()),
+                ),
+                when(
+                    state.map(|s| matches!(current_status(s), Status::Failed(_))),
+                    move || {
+                        let restart = restart.clone();
+                        sapid::button()
+                            .class("button")
+                            .label(i18n::bind("Restart"))
+                            .on_press(move || restart.start_copilot())
+                    },
+                ),
+            )),
+            fragment((
+                when(
+                    state.map(|s| view(s).and_then(|v| v.read_only).is_some()),
+                    move || {
+                        text()
+                            .class("copilot-status subtle")
+                            .content(i18n::bind(state.map(|s| {
+                                view(s)
+                                    .and_then(|v| v.read_only)
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            })))
+                    },
+                ),
+                when(state.map(|s| continue_text(s).is_some()), {
+                    let ui = conversation.clone();
+                    move || {
+                        let ui = ui.clone();
+                        col().class("copilot-status copilot-continue").fill((
+                            text().content(i18n::bind(
+                                state.map(|s| continue_text(s).unwrap_or_default()),
+                            )),
+                            sapid::button()
+                                .class("button compact primary")
+                                .label(i18n::bind("Continue with this provider"))
+                                .enabled(state.map(|s| current_status(s) == Status::Ready))
+                                .on_press(move || ui.copilot_continue()),
                         ))
+                    }
                 }),
-            ),
+            )),
+            when(state.map(|s| panel(s).history.is_some()), {
+                let ui = conversation.clone();
+                move || history_widget(ui.clone())
+            }),
+            when(state.map(|s| panel(s).history.is_none()), move || {
+                let conversation = conversation.clone();
+                col().class("copilot-conversation").fill(
+                    each(state.map(|s| view(s).map(rows).unwrap_or_default()))
+                        .key(|(index, row)| (*index, row.kind()))
+                        .children(move |row| row_widget(conversation.clone(), row.value)),
+                )
+            }),
             col().class("copilot-cards").fill((
                 each(state.map(|s| view(s).map(|v| v.cards.clone()).unwrap_or_default()))
                     .key(|card| card.call_id.clone())
@@ -1144,7 +2506,11 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     .class("error")
                     .content(i18n::bind(state.map(|s| panel(s).error.clone())))
             }),
-            row().class("copilot-composer").fill((
+            col().class("copilot-compose").fill((
+                attachment_chips(ui.clone()),
+                when(state.map(|s| panel(s).show_context), move || {
+                    chip_row(state.map(composer_chips))
+                }),
                 sapid::text_field()
                     .class("copilot-input")
                     .multiline(true)
@@ -1172,46 +2538,34 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                             _ => {}
                         },
                     ),
-                sapid::button()
-                    .class("button primary")
-                    .label(i18n::bind(state.map(|s| {
-                        if view(s).is_some_and(|v| v.running) {
-                            "Steer"
-                        } else {
-                            "Send"
-                        }
-                        .to_owned()
-                    })))
-                    .enabled(
-                        state.map(|s| can_send(&current_status(s), view(s), &panel(s).composer)),
-                    )
-                    .on_press(move || send.copilot_send()),
-                when(
-                    state.map(|s| view(s).is_some_and(|v| v.running)),
-                    move || {
-                        let stop = stop.clone();
-                        sapid::button()
-                            .class("button")
-                            .label(i18n::bind("Stop"))
-                            .on_press(move || stop.copilot_stop())
-                    },
-                ),
+                row().class("copilot-compose-actions").fill((
+                    when(
+                        state.map(|s| view(s).is_some_and(|v| v.running)),
+                        move || {
+                            let stop = stop.clone();
+                            sapid::button()
+                                .class("button compact")
+                                .label(i18n::bind("Stop"))
+                                .on_press(move || stop.copilot_stop())
+                        },
+                    ),
+                    sapid::button()
+                        .class("button compact primary")
+                        .label(i18n::bind(state.map(|s| {
+                            if view(s).is_some_and(|v| v.running) {
+                                "Steer"
+                            } else {
+                                "Send"
+                            }
+                            .to_owned()
+                        })))
+                        .enabled(
+                            state
+                                .map(|s| can_send(&current_status(s), view(s), &panel(s).composer)),
+                        )
+                        .on_press(move || send.copilot_send()),
+                )),
             )),
-            when(
-                state.map(|s| view(s).and_then(tokens).is_some()),
-                move || {
-                    text()
-                        .class("copilot-footer subtle")
-                        .content(state.map(|s| {
-                            let (input, output) = view(s).and_then(tokens).unwrap_or_default();
-                            format!(
-                                "{} {input} · {} {output}",
-                                i18n::translate("Tokens in"),
-                                i18n::translate("out")
-                            )
-                        }))
-                },
-            ),
         ))
 }
 
@@ -1222,6 +2576,43 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Owner decision 10: a provider outside the first release's four makes the panel say why,
+    /// in both languages; one of the four does not. Checked apart from the platform, which comes
+    /// first in the panel's order (CI runs on platforms not yet validated).
+    #[test]
+    fn an_unavailable_provider_is_explained_in_the_panel() {
+        use arcnix_core::config::model::Language::SimplifiedChinese;
+
+        let mut state = State::new(crate::AppConfig::default(), String::new(), String::new());
+        let ai = &mut state.config.settings.ai;
+        ai.provider = "ollama".into();
+        ai.model = "llama3".into();
+        let Some(Err(reason)) = provider_check(ai) else {
+            panic!("{:?}", provider_check(ai))
+        };
+        assert!(
+            reason.starts_with("The copilot does not work with Ollama"),
+            "{reason}"
+        );
+        assert_eq!(
+            crate::shared::i18n::translate_for(&reason, SimplifiedChinese),
+            "Copilot 暂不支持 Ollama（本机）。请在设置中选择 DeepSeek、OpenAI、Anthropic 或 Gemini 后使用。提问、解释和调查仍可使用 Ollama（本机）。"
+        );
+        assert_eq!(ai.provider, "ollama", "not switched");
+        let phase = Phase::Running;
+        let inputs = Inputs {
+            provider: Some(Err(reason.clone())),
+            ..ready(&phase, None)
+        };
+        assert_eq!(status(&inputs), Status::Unavailable(reason));
+
+        ai.provider = "deepseek".into();
+        ai.model = "deepseek-chat".into();
+        assert_eq!(provider_check(ai), Some(Ok(())));
+        ai.provider = String::new();
+        assert_eq!(provider_check(ai), None);
+    }
 
     fn ready<'a>(phase: &'a Phase, view: Option<&'a View>) -> Inputs<'a> {
         Inputs {
@@ -1343,6 +2734,8 @@ mod tests {
         running: false,
         registered: false,
         read_only: None,
+        title: String::new(),
+        other_provider: None,
     };
 
     fn card(path: &str, expires: Instant) -> CardView {
@@ -1360,6 +2753,18 @@ mod tests {
             redactions: 2,
             expires,
         })
+    }
+
+    /// F2: a card says when what Allow sends was cut, from the result's own report.
+    #[test]
+    fn a_cut_result_is_said_to_be_partial() {
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut cut = card("/var/log/syslog", later);
+        assert!(!cut.truncated(), "text that is not a report");
+        cut.content = Arc::from(r#"{"lines":["a"],"redacted":0,"truncated":true}"#);
+        assert!(cut.truncated());
+        cut.content = Arc::from(r#"{"lines":["a"],"redacted":0,"truncated":false}"#);
+        assert!(!cut.truncated());
     }
 
     /// Allow is offered only while the card's frozen server, account and recipient are still the
@@ -1427,7 +2832,8 @@ mod tests {
         }
     }
 
-    /// Top-level code blocks become text with Copy; prose around them is rendered.
+    /// From 1244aa5: a reply part's text stays bound to its row while it streams and when the
+    /// final reply replaces it, so the rendered reply and Copy follow the live value.
     #[test]
     fn streamed_parts_keep_the_same_binding_through_the_final_reply() {
         let runtime = glory::Runtime::new();
@@ -1444,6 +2850,7 @@ mod tests {
         }
     }
 
+    /// Top-level code blocks become text with Copy; prose around them is rendered.
     #[test]
     fn replies_split_at_top_level_code_blocks() {
         let reply = "Restart it:\n\n```sh\nsystemctl restart nginx\n```\n\nThen check **status**.";
@@ -1514,6 +2921,180 @@ mod tests {
 
     /// Slice 5 review 5: a message carries the destination the panel shows (recipient, runtime and
     /// the server's identity), and the panel names that destination's recipient.
+    /// The composer holds at most eight attachments, each once, and each chip says how much of it
+    /// is sent: all of it, cut, or nothing and why; and how many redactions it carries.
+    #[test]
+    fn attachment_chips_say_what_is_sent() {
+        use arcnix_core::automation::copilot::attachments::MAX_BYTES;
+        let make_from = |source: Source, content: &str| {
+            Attachment::prepare(
+                source,
+                "journal",
+                content,
+                &Redactor::new(["hunter2".to_owned()]),
+                serde_json::from_value(serde_json::json!("sha256:a")).unwrap(),
+                "r",
+            )
+        };
+        let make = |content: &str| make_from(Source::Logs, content);
+        let mut panel = Panel::default();
+        panel.attach(make("one"));
+        panel.attach(make("one"));
+        assert_eq!(panel.attachments.len(), 1, "the same one once");
+        for n in 0..10 {
+            panel.attach(make(&format!("line {n}")));
+        }
+        assert_eq!(panel.attachments.len(), attachments::MAX_PER_MESSAGE);
+        assert_eq!(panel.error, "A message carries at most 8 attachments.");
+
+        let whole = make("login hunter2");
+        assert_eq!(attachment_title(&whole), "Logs: journal");
+        assert_eq!(
+            attachment_note(&whole),
+            "Every line Logs shows with its current filter. 1 line. 22 B, sent whole. 1 redacted."
+        );
+        // Review 4: what Logs attaches is every line shown, counted before it is cut.
+        let cut = make(&"0123456789abcdef\n".repeat(MAX_BYTES / 17 + 10));
+        assert!(
+            attachment_note(&cut).starts_with(
+                "Every line Logs shows with its current filter. 3865 lines. Cut: the first "
+            ),
+            "{}",
+            attachment_note(&cut)
+        );
+        // The editor attaches its whole text, and does not claim a selection.
+        let editor = make_from(Source::Editor, "a\nb\nc\n");
+        let note = attachment_note(&editor);
+        assert_eq!(
+            note,
+            "The whole text in the editor, unsaved edits included, not a selection. 3 lines. 6 B, sent whole."
+        );
+        let zh = crate::shared::i18n::translate_for(
+            attachment_scope(Source::Editor),
+            arcnix_core::config::model::Language::SimplifiedChinese,
+        );
+        assert_eq!(zh, "编辑器中的全部文本（包括未保存的修改），而非选中部分。");
+        let count = crate::shared::i18n::translate_for(
+            "3 lines.",
+            arcnix_core::config::model::Language::SimplifiedChinese,
+        );
+        assert_eq!(count, "3 行。");
+        let skipped = make("   ");
+        assert_eq!(
+            attachment_note(&skipped),
+            "Skipped: There is nothing to send."
+        );
+    }
+
+    /// Continue with this provider says, before anything is rebound, which provider gets the
+    /// conversation and how many tool results its history holds; in both languages.
+    #[test]
+    fn continuing_says_what_goes_where() {
+        let mut state = State::new(crate::AppConfig::default(), String::new(), String::new());
+        state.selected = Some("A".into());
+        state.copilot_panel.conversation = Some("S".into());
+        let tool = |id: &str| Item::Tool {
+            tool_call_id: id.into(),
+            name: "arcnix_server_processes".into(),
+            ended: Some("complete".into()),
+            duration_ms: None,
+        };
+        let mut shown = View {
+            items: vec![tool("c1"), tool("c2")],
+            read_only: Some(
+                "This conversation is bound to another provider. Continue with this provider first.",
+            ),
+            ..View::default()
+        };
+        state.copilot.views = Arc::new(HashMap::from([("S".to_owned(), shown.clone())]));
+        assert_eq!(continue_text(&state), None, "bound to this provider");
+        shown.other_provider = Some("Other AI".into());
+        state.copilot.views = Arc::new(HashMap::from([("S".to_owned(), shown)]));
+        state.copilot.destination = Some(arcnix_core::automation::copilot::host::Destination {
+            recipient: "r".into(),
+            label: "DeepSeek · deepseek-chat · https://api.deepseek.com".into(),
+            generation: 1,
+            identities: Default::default(),
+        });
+        let text = continue_text(&state).unwrap();
+        assert!(text.contains("with DeepSeek · deepseek-chat · https://api.deepseek.com?"));
+        assert!(text.contains("including 2 tool results"), "{text}");
+        let zh = crate::shared::i18n::translate_for(
+            &text,
+            arcnix_core::config::model::Language::SimplifiedChinese,
+        );
+        assert!(
+            zh.starts_with("要用 DeepSeek · deepseek-chat · https://api.deepseek.com 继续")
+                && zh.contains("包括 2 个工具结果"),
+            "{zh}"
+        );
+    }
+
+    /// A restored tool call whose outcome the runtime did not keep shows as done, not failed.
+    #[test]
+    fn a_restored_step_without_its_outcome_is_not_a_failure() {
+        let view = View {
+            items: vec![Item::Tool {
+                tool_call_id: "c1".into(),
+                name: "arcnix_server_processes".into(),
+                ended: Some(worker::RESTORED.into()),
+                duration_ms: None,
+            }],
+            ..View::default()
+        };
+        let [(_, Row::Activity(activity))] = &rows(&view)[..] else {
+            panic!("one activity row")
+        };
+        assert_eq!(activity.steps[0].state, StepState::Done);
+    }
+
+    /// History (design: Conversations, Default): an open panel showing no conversation asks once
+    /// to resume the server's latest, only while the runtime runs and the server has an identity;
+    /// not again, not after New conversation, and not over a conversation shown.
+    #[test]
+    fn an_opened_panel_resumes_once() {
+        use arcnix_core::automation::copilot::host::Destination;
+        use arcnix_core::automation::copilot::servers::Identity;
+
+        let mut state = State::new(crate::AppConfig::default(), String::new(), String::new());
+        state.selected = Some("A".into());
+        state.copilot_panel.open = true;
+        assert_eq!(resume_command(&mut state), None, "no runtime");
+        let (commands, _inputs) = std::sync::mpsc::channel();
+        state.copilot.commands = Some(commands);
+        state.copilot.phase = Phase::Running;
+        assert_eq!(resume_command(&mut state), None, "no destination yet");
+        let identity: Identity = serde_json::from_value(serde_json::json!("sha256:a")).unwrap();
+        state.copilot.destination = Some(Destination {
+            recipient: "r".into(),
+            label: String::new(),
+            generation: 1,
+            identities: [("A".to_owned(), identity)].into(),
+        });
+        state.copilot_panel.open = false;
+        assert_eq!(resume_command(&mut state), None, "closed");
+        state.copilot_panel.open = true;
+        let resume = Some(Command::Open {
+            server: "A".into(),
+            session: None,
+        });
+        assert_eq!(resume_command(&mut state), resume);
+        assert_eq!(resume_command(&mut state), None, "once");
+
+        state.copilot_panel = Panel {
+            open: true,
+            conversation: Some("S".into()),
+            ..Panel::default()
+        };
+        assert_eq!(resume_command(&mut state), None, "one is shown");
+        state.copilot_panel.conversation = None;
+        state.selected = Some("B".into());
+        assert_eq!(resume_command(&mut state), None, "B has no identity");
+        state.selected = Some("A".into());
+        Ui::copilot_new_conversation_in(&mut state);
+        assert_eq!(resume_command(&mut state), None, "the person chose New");
+    }
+
     #[test]
     fn a_message_is_sent_for_the_destination_shown() {
         use arcnix_core::automation::copilot::host::{Destination, Expected};
@@ -1552,6 +3133,8 @@ mod tests {
                 session: None,
                 text: "Why is nginx down?".into(),
                 expected,
+                context: None,
+                attachments: Vec::new(),
             })
         );
         state.selected = Some("B".into());
@@ -1595,5 +3178,584 @@ mod tests {
         let loaded: arcnix_core::config::model::AppSettings =
             serde_json::from_value(saved).unwrap();
         assert_eq!(loaded.copilot_panel_widths, set.copilot_panel_widths);
+    }
+    #[test]
+    fn streaming_parts_follow_text_changes_in_retained_rows() {
+        let app = glory::ui::App::memory();
+        let rows = app.scope().cage(vec![
+            (0usize, Part::Prose("<p>服务器</p>".into())),
+            (1, Part::Code("pri".into())),
+        ]);
+        app.mount(
+            each(rows)
+                .key(|(index, part)| (*index, matches!(part, Part::Code(_))))
+                .children(|part| part_widget(part.value)),
+        )
+        .unwrap();
+        for (html, code) in [
+            ("<p>服务器运行正常。</p>", "print(1)"),
+            ("<p>完整的最终回复</p>", "print(2)"),
+            ("<p>另一段对话</p>", "print(3)"),
+        ] {
+            rows.revise(|rows| {
+                rows[0].1 = Part::Prose(html.into());
+                rows[1].1 = Part::Code(code.into());
+            });
+            app.flush().unwrap();
+            let tree = app.tree();
+            let mut nodes = tree.roots().to_vec();
+            let mut texts = Vec::new();
+            while let Some(id) = nodes.pop() {
+                let node = tree.node(id).unwrap();
+                nodes.extend_from_slice(&node.children);
+                if let glory::render::Props::Text(t) = node.descriptor.view().props {
+                    texts.push(t.content.to_string());
+                }
+            }
+            assert!(texts.iter().any(|t| t == html), "{texts:?}");
+            assert!(texts.iter().any(|t| t == code), "{texts:?}");
+            assert!(!texts.iter().any(|t| t == "<p>服务器</p>" || t == "pri"));
+        }
+    }
+
+    const REASONING: &str = "private chain of thought that the panel must never show";
+
+    fn tool(id: &str, name: &str, ended: Option<&str>, ms: Option<u64>) -> Item {
+        Item::Tool {
+            tool_call_id: id.into(),
+            name: name.into(),
+            ended: ended.map(str::to_owned),
+            duration_ms: ms,
+        }
+    }
+
+    fn user(turn: &str, text: &str) -> Item {
+        Item::User {
+            turn_id: turn.into(),
+            text: text.into(),
+            confirmed: true,
+        }
+    }
+
+    fn thinking(turn: &str) -> Item {
+        Item::Thinking {
+            turn_id: turn.into(),
+            text: REASONING.into(),
+        }
+    }
+
+    fn keys(rows: &[(usize, Row)]) -> Vec<(usize, u8)> {
+        rows.iter()
+            .map(|(index, row)| (*index, row.kind()))
+            .collect()
+    }
+
+    fn activity(row: &(usize, Row)) -> &Activity {
+        match &row.1 {
+            Row::Activity(activity) => activity,
+            other => panic!("not an activity: {other:?}"),
+        }
+    }
+
+    /// Reasoning and tool calls between two messages fold into one activity row, by readable
+    /// names; reasoning text is in no row; the turn's tokens go into its last activity.
+    #[test]
+    fn work_folds_into_one_activity_row_without_reasoning() {
+        let view = View {
+            items: vec![
+                user("T1", "How is it?"),
+                thinking("T1"),
+                tool(
+                    "tc-1",
+                    "arcnix_server_processes",
+                    Some("complete"),
+                    Some(40),
+                ),
+                tool(
+                    "tc-2",
+                    "arcnix.server.service_status",
+                    Some("error"),
+                    Some(1500),
+                ),
+                thinking("T1"),
+                Item::Reply {
+                    segment: "s1".into(),
+                    text: "All good.".into(),
+                    done: true,
+                },
+                Item::Ended {
+                    turn_id: "T1".into(),
+                    outcome: "completed".into(),
+                    error: None,
+                    tokens: Some((1200, 80)),
+                },
+            ],
+            ..View::default()
+        };
+        let rows = rows(&view);
+        assert_eq!(keys(&rows), [(0, 0), (1, 2), (5, 1)]);
+        let work = activity(&rows[1]);
+        assert_eq!(
+            work.steps
+                .iter()
+                .map(|step| (step.label.as_str(), step.state))
+                .collect::<Vec<_>>(),
+            [
+                ("Process list", StepState::Done),
+                ("Service status", StepState::Failed)
+            ]
+        );
+        assert_eq!(work.tokens, Some((1200, 80)));
+        assert_eq!(work.live, None);
+        assert_eq!(work.summary(), "Used 2 tools · 1 failed");
+        assert_eq!(step_text(&work.steps[0]), "Process list · 40 ms");
+        assert_eq!(step_text(&work.steps[1]), "Service status · failed");
+        assert!(!format!("{rows:?}").contains(REASONING));
+        // A tool Arcnix has no label for keeps the runtime's name; one tool is said so.
+        let other = super::rows(&View {
+            items: vec![tool("tc-3", "web_search", Some("complete"), Some(2500))],
+            ..View::default()
+        });
+        assert_eq!(activity(&other[0]).summary(), "Used 1 tool");
+        assert_eq!(
+            step_text(&activity(&other[0]).steps[0]),
+            "web_search · 2.5 s"
+        );
+    }
+
+    /// While a turn runs, its last activity says what it is doing (never the reasoning); before
+    /// anything arrived, a Thinking row stands in; a reply streaming in needs none.
+    #[test]
+    fn a_running_turn_says_what_it_is_doing() {
+        let running = |items: Vec<Item>| {
+            rows(&View {
+                items,
+                running: true,
+                ..View::default()
+            })
+        };
+        let waiting = running(vec![user("T1", "Hi")]);
+        assert_eq!(keys(&waiting), [(0, 0), (1, 2)]);
+        assert_eq!(activity(&waiting[1]).summary(), "Thinking…");
+
+        let thinking_rows = running(vec![user("T1", "Hi"), thinking("T1")]);
+        assert_eq!(keys(&thinking_rows), [(0, 0), (1, 2)]);
+        assert_eq!(activity(&thinking_rows[1]).summary(), "Thinking…");
+
+        let reading = running(vec![
+            user("T1", "Hi"),
+            thinking("T1"),
+            tool("tc-1", "arcnix.server.services", Some("complete"), Some(9)),
+            tool("tc-2", "arcnix.server.logs", None, None),
+        ]);
+        assert_eq!(activity(&reading[1]).summary(), "Reading the logs…");
+        assert_eq!(
+            step_text(&activity(&reading[1]).steps[1]),
+            "System logs · running"
+        );
+
+        let streaming = running(vec![
+            user("T1", "Hi"),
+            Item::Reply {
+                segment: "s1".into(),
+                text: "Part".into(),
+                done: false,
+            },
+        ]);
+        assert_eq!(keys(&streaming), [(0, 0), (1, 1)]);
+        assert!(!format!("{reading:?}{thinking_rows:?}").contains(REASONING));
+    }
+
+    /// F1: a message's context block shows as chips under it, exactly the fields it carried; a
+    /// message without one has none.
+    #[test]
+    fn a_message_shows_the_context_it_carried() {
+        let sent = MessageContext {
+            system: Some("Linux".into()),
+            window: Some("files".into()),
+            ..MessageContext::default()
+        };
+        let rows = rows(&View {
+            items: vec![
+                user("T1", "Hi"),
+                Item::Context {
+                    turn_id: "T1".into(),
+                    context: sent,
+                },
+                user("T2", "Again"),
+            ],
+            ..View::default()
+        });
+        let chips: Vec<_> = rows
+            .iter()
+            .map(|(_, row)| match row {
+                Row::User { context, .. } => context.clone(),
+                _ => panic!("only messages"),
+            })
+            .collect();
+        assert_eq!(
+            chips,
+            [
+                vec![
+                    ("System".to_owned(), "Linux".to_owned()),
+                    ("Window".to_owned(), "files".to_owned())
+                ],
+                vec![]
+            ]
+        );
+    }
+
+    /// A turn that failed, was stopped or hit a limit says so in a row of its own, which is never
+    /// folded into an activity; a turn without tool calls keeps its tokens in a Details row.
+    #[test]
+    fn early_ends_and_notices_stay_in_view() {
+        let rows = rows(&View {
+            items: vec![
+                user("T1", "Hi"),
+                Item::Ended {
+                    turn_id: "T1".into(),
+                    outcome: "errored".into(),
+                    error: Some("401 Unauthorized".into()),
+                    tokens: None,
+                },
+                user("T2", "Again"),
+                Item::Ended {
+                    turn_id: "T2".into(),
+                    outcome: "interrupted".into(),
+                    error: None,
+                    tokens: Some((10, 0)),
+                },
+                Item::Notice(CALL_LIMIT.into()),
+            ],
+            ..View::default()
+        });
+        assert_eq!(
+            keys(&rows),
+            [(0, 0), (1, 3), (2, 0), (3, 2), (3, 3), (4, 3)]
+        );
+        assert_eq!(
+            rows[1].1,
+            Row::Notice {
+                text: "The reply failed.".into(),
+                detail: Some("401 Unauthorized".into()),
+                problem: true,
+            }
+        );
+        assert_eq!(activity(&rows[3]).summary(), "Details");
+        assert_eq!(activity(&rows[3]).tokens, Some((10, 0)));
+        assert_eq!(
+            rows[4].1,
+            Row::Notice {
+                text: "Stopped.".into(),
+                detail: None,
+                problem: false,
+            }
+        );
+        assert!(
+            matches!(&rows[5].1, Row::Notice { text, problem: true, .. } if text == CALL_LIMIT)
+        );
+    }
+
+    const CALL_LIMIT: &str = arcnix_core::automation::copilot::worker::CALL_LIMIT_NOTICE;
+
+    /// A row keeps its key (first entry and kind) as the conversation grows, so the panel updates
+    /// it in place instead of building it again.
+    #[test]
+    fn rows_keep_their_keys_as_the_conversation_grows() {
+        let items = vec![
+            user("T1", "How is it?"),
+            thinking("T1"),
+            tool("tc-1", "arcnix.server.disks", Some("complete"), Some(5)),
+            tool("tc-2", "arcnix.server.logs", Some("complete"), Some(5)),
+            Item::Reply {
+                segment: "s1".into(),
+                text: "Fine.".into(),
+                done: true,
+            },
+            Item::Ended {
+                turn_id: "T1".into(),
+                outcome: "completed".into(),
+                error: None,
+                tokens: Some((1, 1)),
+            },
+            user("T2", "And now?"),
+            tool("tc-3", "arcnix.context.get", Some("complete"), Some(5)),
+        ];
+        let full = keys(&rows(&View {
+            items: items.clone(),
+            ..View::default()
+        }));
+        for end in 1..=items.len() {
+            let prefix = keys(&rows(&View {
+                items: items[..end].to_vec(),
+                ..View::default()
+            }));
+            assert!(
+                prefix.iter().all(|key| full.contains(key)),
+                "{end}: {prefix:?} / {full:?}"
+            );
+        }
+    }
+
+    /// The compact header shows the model. Its details still name the full destination.
+    #[test]
+    fn the_header_names_the_provider_model_and_destination() {
+        assert_eq!(
+            model_text("DeepSeek · deepseek-chat · https://api.deepseek.com"),
+            "deepseek-chat"
+        );
+        assert_eq!(model_text("Custom"), "Custom");
+        assert_eq!(model_text(""), "");
+        assert_eq!(
+            recipient_text("DeepSeek · deepseek-chat · https://api.deepseek.com"),
+            "DeepSeek / deepseek-chat · https://api.deepseek.com"
+        );
+        assert_eq!(recipient_text(""), "");
+        assert_eq!(recipient_text("Custom"), "Custom");
+    }
+
+    /// The whole panel, mounted on Glory's in-memory renderer, through one turn: what it is doing
+    /// while it runs, the consent card in full beside the folded work, the reply streaming into
+    /// its row, the folded work opening to its steps, and a failure said in its own row. The
+    /// reasoning never shows.
+    #[test]
+    fn the_panel_streams_folds_its_work_and_keeps_consent_in_view() {
+        use base64::Engine as _;
+        use glory::render::memory::Memory;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Rc::new(ConfigStore::at(root.path().join("config.json")));
+        let mut config = AppConfig::default();
+        let fingerprint = format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode([7_u8; 32])
+        );
+        config
+            .trust_host("web.example.net", 22, &fingerprint)
+            .unwrap();
+        config.servers = vec![ServerProfile {
+            id: "server-1".into(),
+            name: "Test".into(),
+            host: "web.example.net".into(),
+            port: 22,
+            username: "arcnix".into(),
+            ..ServerProfile::default()
+        }];
+        config.settings.ai.provider = "deepseek".into();
+        config.settings.ai.model = "deepseek-chat".into();
+        let host_window = WindowApp::new();
+        let renderer = glory::App::new(Memory::new);
+        let scope = renderer.scope().clone();
+        crate::i18n::init(&scope, config.settings.language);
+        let state = scope.cage(State::new(
+            config,
+            root.path().to_string_lossy().into_owned(),
+            String::new(),
+        ));
+        crate::i18n::desktop::init(&scope, state);
+        let (update_controller, _) = updates_ui::start().unwrap();
+        let (batch_events, _) = async_channel::bounded(16);
+        let ui = Ui {
+            #[cfg(windows)]
+            webview_data_root: Rc::new(store.webview_data_root().unwrap()),
+            player: video_player::Player::new(host_window.renderer().clone(), &scope),
+            update_controller,
+            transfer_limiter: Default::default(),
+            batch_controller: Rc::new(std::cell::RefCell::new(None)),
+            batch_events,
+            logger: Rc::new(client_logs::Logger::new(store.path())),
+            state,
+            store,
+            writable: scope.cage(true),
+            scope,
+            shell_focus: renderer.scope().cage(None),
+        };
+        let show = |items: Vec<Item>, running: bool, cards: Vec<CardView>| {
+            ui.state.revise(|s| {
+                s.copilot.views = Arc::new(HashMap::from([(
+                    "S1".to_owned(),
+                    View {
+                        items,
+                        cards,
+                        running,
+                        registered: true,
+                        ..View::default()
+                    },
+                )]));
+            });
+        };
+        ui.state.revise(|s| {
+            s.selected = Some("server-1".into());
+            s.connected = true;
+            s.copilot_panel.open = true;
+            s.copilot_panel.conversation = Some("S1".into());
+            s.copilot.installed = true;
+            s.copilot.phase = Phase::Running;
+        });
+        show(Vec::new(), false, Vec::new());
+        renderer.mount(panel_widget(ui.clone())).unwrap();
+        let visible = || -> Vec<String> {
+            renderer.flush().unwrap();
+            let tree = renderer.tree();
+            let mut pending: Vec<_> = tree.roots().iter().rev().copied().collect();
+            let mut out = Vec::new();
+            while let Some(id) = pending.pop() {
+                let node = tree.node(id).unwrap();
+                if !node.placed || node.suspended || node.descriptor.view().hidden() {
+                    continue;
+                }
+                if let glory::render::Props::Text(t) = node.descriptor.view().props
+                    && !t.content.is_empty()
+                {
+                    out.push(t.content.to_string());
+                }
+                pending.extend(node.children.iter().rev().copied());
+            }
+            out
+        };
+        let has = |texts: &[String], text: &str| texts.iter().any(|t| t == text);
+
+        // A short header and no repeated context by default. Expanding shows the actual
+        // fields on the sent message. History never shows the active title above its list.
+        let view = View {
+            registered: true,
+            title: "Current conversation".into(),
+            items: vec![
+                user("T0", "A test"),
+                Item::Context {
+                    turn_id: "T0".into(),
+                    context: MessageContext {
+                        system: Some("Linux".into()),
+                        ..MessageContext::default()
+                    },
+                },
+            ],
+            ..View::default()
+        };
+        state.revise(|s| {
+            s.copilot.views = Arc::new(HashMap::from([("S1".to_owned(), view)]));
+        });
+        let texts = visible();
+        assert!(has(&texts, "deepseek-chat"), "{texts:?}");
+        assert!(has(&texts, "Current conversation"), "{texts:?}");
+        assert!(!has(&texts, "System: Linux"));
+        assert!(!texts.iter().any(|t| t.contains("api.deepseek.com")));
+        state.revise(|s| s.copilot_panel.show_context = true);
+        let texts = visible();
+        assert!(has(&texts, "System: Linux"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("api.deepseek.com")));
+        state.revise(|s| {
+            s.copilot_panel.show_context = false;
+            s.copilot_panel.history = Some(Vec::new());
+        });
+        let texts = visible();
+        assert!(has(&texts, "History"), "{texts:?}");
+        assert!(!has(&texts, "Current conversation"));
+        state.revise(|s| s.copilot_panel.history = None);
+        assert!(has(&visible(), "Current conversation"));
+
+        // Running, reading the logs, with a card waiting.
+        let mut items = vec![
+            user("T1", "Check the worker"),
+            thinking("T1"),
+            tool("tc-1", "arcnix.server.services", Some("complete"), Some(12)),
+            tool("tc-2", "arcnix.server.logs", None, None),
+        ];
+        show(
+            items.clone(),
+            true,
+            vec![card("", Instant::now() + Duration::from_secs(60))],
+        );
+        let texts = visible();
+        assert!(has(&texts, "Reading the logs…"), "{texts:?}");
+        assert!(has(&texts, "Send this to the AI provider?"), "{texts:?}");
+        assert!(has(&texts, "listen 80;\n"), "the card's content: {texts:?}");
+        assert!(has(&texts, RUNTIME_MASKING), "{texts:?}");
+        assert!(!has(&texts, "Service list · 12 ms"), "folded: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains(REASONING)), "{texts:?}");
+
+        // The read finished and the reply streams in, in the same rows.
+        items[3] = tool("tc-2", "arcnix.server.logs", Some("complete"), Some(640));
+        items.push(Item::Reply {
+            segment: "s1".into(),
+            text: "The worker".into(),
+            done: false,
+        });
+        show(items.clone(), true, Vec::new());
+        let texts = visible();
+        assert!(has(&texts, "Used 2 tools"), "{texts:?}");
+        assert!(has(&texts, "<p>The worker</p>\n"), "{texts:?}");
+        if let Some(Item::Reply { text, .. }) = items.last_mut() {
+            text.push_str(" stopped: redis is down.");
+        }
+        show(items.clone(), true, Vec::new());
+        let texts = visible();
+        assert!(
+            has(&texts, "<p>The worker stopped: redis is down.</p>\n"),
+            "{texts:?}"
+        );
+        assert!(!has(&texts, "<p>The worker</p>\n"), "{texts:?}");
+        assert!(!has(&texts, "Send this to the AI provider?"), "{texts:?}");
+
+        // Opened, the work lists its steps; the reasoning still never shows.
+        ui.state.revise(|s| {
+            s.copilot_panel.expanded.insert((Some("S1".into()), 1));
+        });
+        let texts = visible();
+        assert!(has(&texts, "Service list · 12 ms"), "{texts:?}");
+        assert!(has(&texts, "System logs · 640 ms"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains(REASONING)), "{texts:?}");
+
+        // A failed turn says so, with the provider's reason.
+        items.push(Item::Ended {
+            turn_id: "T1".into(),
+            outcome: "errored".into(),
+            error: Some("401 Unauthorized".into()),
+            tokens: Some((900, 40)),
+        });
+        show(items, false, Vec::new());
+        let texts = visible();
+        assert!(has(&texts, "The reply failed."), "{texts:?}");
+        assert!(has(&texts, "401 Unauthorized"), "{texts:?}");
+        assert!(has(&texts, "Tokens in 900 · out 40"), "{texts:?}");
+
+        // Another conversation with rows at the same indices shows its own text, and back.
+        let first = ui.state.get().copilot.views["S1"].clone();
+        let other = View {
+            items: vec![
+                user("T9", "Another question"),
+                thinking("T9"),
+                tool("tc-9", "arcnix.server.disks", Some("complete"), Some(3)),
+                Item::Reply {
+                    segment: "s9".into(),
+                    text: "```\ndf -h\n```".into(),
+                    done: true,
+                },
+            ],
+            registered: true,
+            ..View::default()
+        };
+        ui.state.revise(|s| {
+            s.copilot.views = Arc::new(HashMap::from([
+                ("S1".to_owned(), first.clone()),
+                ("S2".to_owned(), other),
+            ]));
+            s.copilot_panel.conversation = Some("S2".into());
+        });
+        let texts = visible();
+        assert!(has(&texts, "Another question"), "{texts:?}");
+        assert!(has(&texts, "Used 1 tool"), "{texts:?}");
+        assert!(has(&texts, "df -h\n"), "the copied code follows: {texts:?}");
+        assert!(!has(&texts, "Check the worker"), "{texts:?}");
+        assert!(!has(&texts, "The reply failed."), "{texts:?}");
+        ui.state
+            .revise(|s| s.copilot_panel.conversation = Some("S1".into()));
+        let texts = visible();
+        assert!(has(&texts, "Check the worker"), "{texts:?}");
+        assert!(
+            has(&texts, "<p>The worker stopped: redis is down.</p>\n"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.starts_with("df -h")), "{texts:?}");
     }
 }

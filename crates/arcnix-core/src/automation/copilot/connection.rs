@@ -32,6 +32,8 @@ pub struct Inbound {
     pub method: String,
     pub params: Value,
     pub id: Option<Value>,
+    /// When it was decoded: a call's time runs from here, however long it then waits in a queue.
+    pub received: Instant,
 }
 
 /// What a connection delivers, in the order it read it.
@@ -373,6 +375,7 @@ fn read_loop(mut reader: impl BufRead, shared: &Shared, events: &Sender<Event>) 
                     method,
                     params,
                     id,
+                    received: Instant::now(),
                 };
                 seq += 1;
                 // Nobody may listen any more, but answers can still be awaited.

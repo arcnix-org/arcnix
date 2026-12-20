@@ -367,6 +367,13 @@ impl Index {
         })
     }
 
+    /// A conversation of the index, whatever it allows now.
+    pub fn conversation(&self, session_id: &str) -> Option<&Conversation> {
+        self.conversations
+            .iter()
+            .find(|c| c.session_id == session_id)
+    }
+
     /// Marks a conversation as used now.
     pub fn touch(&mut self, session_id: &str, now: i64) -> Result<()> {
         self.update(session_id, |c| c.last_used = c.last_used.max(now))

@@ -92,7 +92,7 @@ To verify the package with fake credentials and loopback providers, run these co
 
 ```powershell
 $env:ARCNIX_TEST_OCTOS_PACKAGE = $env:ARCNIX_OCTOS_PACKAGE
-cargo test --locked -p arcnix-core --test copilot_runtime_integration -- --ignored
+cargo test --locked -p arcnix-core --features test-support --test copilot_runtime_integration -- --ignored
 cargo test --locked -p arcnix --features copilot-preview the_thread_binds_messages_and_reports_idle_changes -- --ignored
 ```
 

@@ -34,12 +34,25 @@ impl Identity {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// An identity from its digest text, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_digest(digest: &str) -> Self {
+        Self(digest.into())
+    }
 }
 
 /// The identity of `profile`, or `None` while its host key has not been trusted: the copilot works
 /// only with a server whose key Arcnix has verified.
 pub fn identity(config: &AppConfig, profile: &ServerProfile) -> Option<Identity> {
     let fingerprint = config.trusted_fingerprint(&profile.host, profile.port)?;
+    Some(authenticated(profile, fingerprint))
+}
+
+/// The identity an SSH connection authenticated: `profile` as it connected, at the host key it
+/// verified. Reads go through a connection only while this equals the saved [`identity`], so a
+/// connection made for another host, port, account or key never serves them.
+pub fn authenticated(profile: &ServerProfile, fingerprint: &str) -> Identity {
     let fields = json!([
         "arcnix.server-identity.v1",
         profile.id,
@@ -48,7 +61,7 @@ pub fn identity(config: &AppConfig, profile: &ServerProfile) -> Option<Identity>
         profile.username,
         fingerprint,
     ]);
-    Some(Identity(digest(&canonical(&fields))))
+    Identity(digest(&canonical(&fields)))
 }
 
 /// A server's copilot permission level.
@@ -68,8 +81,10 @@ pub enum Level {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permission {
     pub level: Level,
-    /// Send names and paths automatically (owner decision 5; the design proposes on). Off, the
-    /// context block and tool responses replace them, and `arcnix.files.list` asks like content.
+    /// Send names and paths automatically. Off by default (owner decision 5, Dec 18): a new
+    /// profile, a server without saved settings and a server whose identity changed all start
+    /// off. Off, the context block and tool responses replace them, and `arcnix.files.list` asks
+    /// like content.
     pub send_names: bool,
 }
 
@@ -77,7 +92,7 @@ impl Default for Permission {
     fn default() -> Self {
         Self {
             level: Level::AskBeforeContent,
-            send_names: true,
+            send_names: false,
         }
     }
 }
@@ -110,6 +125,13 @@ pub fn set_permission(profile: &mut ServerProfile, identity: &Identity, permissi
         level: permission.level,
         send_names: permission.send_names,
     });
+}
+
+/// Whether a session registered `tools` with names and paths sent automatically: exactly when
+/// `arcnix.files.list` is metadata (see [`tools`]). Off, its automatic responses are concealed
+/// ([`super::names`]).
+pub fn names_sent(tools: &BTreeMap<String, ToolClass>) -> bool {
+    tools.get("arcnix.files.list") == Some(&ToolClass::Metadata)
 }
 
 /// The tools a session registers under `permission`, and how each is gated (design: Tools).
@@ -177,6 +199,18 @@ mod tests {
             .trust_host(&profile.host, 22, &fingerprint(42))
             .unwrap();
         (config, profile)
+    }
+
+    /// The registration says whether names are sent, for every permission.
+    #[test]
+    fn the_registered_tools_say_whether_names_are_sent() {
+        for level in [Level::Off, Level::MetadataOnly, Level::AskBeforeContent] {
+            for send_names in [false, true] {
+                let tools = tools(Permission { level, send_names });
+                let expected = send_names && level != Level::Off;
+                assert_eq!(names_sent(&tools), expected, "{level:?} {send_names}");
+            }
+        }
     }
 
     #[test]
@@ -254,6 +288,42 @@ mod tests {
             serde_json::to_value(ServerProfile::default()).unwrap()["copilot"],
             serde_json::Value::Null,
             "nothing is saved for a server never set"
+        );
+    }
+
+    /// Owner decision 5 (Dec 18): names and paths are off until the person turns them on, for a
+    /// server never set and for a new identity, while a saved opt-in holds for its identity.
+    #[test]
+    fn names_and_paths_are_off_until_turned_on_for_the_identity() {
+        let (mut config, mut profile) = setup();
+        let first = identity(&config, &profile).unwrap();
+        let default = permission(&profile, &first);
+        assert_eq!(default.level, Level::AskBeforeContent);
+        assert!(!default.send_names);
+        assert!(!names_sent(&tools(default)));
+        assert_eq!(tools(default)["arcnix.files.list"], ToolClass::Content);
+
+        let opted_in = Permission {
+            send_names: true,
+            ..default
+        };
+        set_permission(&mut profile, &first, opted_in);
+        let saved: ServerProfile =
+            serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
+        assert_eq!(
+            permission(&saved, &first),
+            opted_in,
+            "the saved choice holds"
+        );
+        assert!(names_sent(&tools(permission(&saved, &first))));
+
+        config
+            .trust_host(&profile.host, 22, &fingerprint(43))
+            .unwrap();
+        let replaced = identity(&config, &profile).unwrap();
+        assert!(
+            !permission(&saved, &replaced).send_names,
+            "a new identity starts off"
         );
     }
 

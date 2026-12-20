@@ -70,7 +70,7 @@ impl Bridge {
             fingerprint,
         })?;
         ensure!(
-            matches!(bridge.receive()?.update, Update::Connected(true, _)),
+            matches!(bridge.receive()?.update, Update::Connected(true, ..)),
             "expected SFTP connection"
         );
         Ok(bridge)
