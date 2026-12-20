@@ -89,7 +89,20 @@ The `copilot-tasks` feature lets the copilot prepare a server task for you to re
 cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
 ```
 
-Set a trusted server's Copilot access to **Ask before changes** in its settings. The copilot can then call `arcnix.task.propose`, and the proposal appears as a card marked **Not run**. **Review task…** opens the usual script dialog for that server only, with the script editable. Nothing runs until you check the targets and start the task yourself. The proposal is checked again at each step: the same server shown, connected as it was when proposed, and still set to Ask before changes. The model is told only that the proposal was shown and that nothing ran. Without the feature, a saved Ask before changes applies as Ask before reading content.
+Set a trusted server's Copilot access to **Ask before changes** in its settings. The copilot can then call `arcnix.task.propose`, and the proposal appears as a card marked **Not run**. **Review task…** opens the usual script dialog for that server only, with the script editable. Nothing runs until you check the targets and start the task yourself. The proposal is checked again at each step: the same server shown, connected as it was when proposed, and still set to Ask before changes.
+
+Each card shows the proposal's state:
+
+- **Not run**: it can be reviewed.
+- **Under review**: its task dialog is open.
+- **Checked**: its target was checked, and the task waits for your start.
+- **Submitted**: you started the task. Starting it consumes the proposal, so it never starts another task. **View task** opens the task record, which shows how it ran.
+- **Dismissed**: you dismissed it.
+- **Expired**: it is no longer valid. This happens after a runtime restart or a provider change, a revoked conversation, a lowered level, or a change to the connection, account or host key. Undoing the change does not revive it.
+
+When a proposed task will run as root, the dialog says so with the server and account, and so does the start button's area. This covers an administrator task, whether or not sudo asks for a password, and a root account.
+
+The model is told only that the proposal was shown and that nothing ran. Without the feature, a saved Ask before changes applies as Ask before reading content. A configuration saved with Ask before changes can't be read by builds without M2a. This is accepted for the preview and is to be fixed before release.
 
 ### Copilot preview on Windows x64
 
