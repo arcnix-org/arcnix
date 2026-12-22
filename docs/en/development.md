@@ -89,7 +89,7 @@ The `copilot-tasks` feature lets the copilot prepare a server task for you to re
 cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
 ```
 
-Set a trusted server's Copilot access to **Ask before changes** in its settings. The copilot can then call `arcnix.task.propose`, and the proposal appears as a card marked **Not run**. **Review task…** opens the usual script dialog for that server only, with the script editable. Nothing runs until you check the targets and start the task yourself. The proposal is checked again at each step: the same server shown, connected as it was when proposed, and still set to Ask before changes.
+Task proposals need no permission of their own. On a trusted server at the default Copilot access, **Ask before reading content**, the copilot can call `arcnix.task.propose`; at **Metadata only** and **Off** it cannot. The proposal appears as a card marked **Not run**. **Review task…** opens the usual script dialog for that server only, with the script editable. The copilot cannot run the task: nothing runs until you check the targets and start the task yourself. Your start authorizes that task once, on that server, and nothing after it. The proposal is checked again at each step: the same server shown, connected as it was when proposed, and still at a level that allows task proposals.
 
 Each card shows the proposal's state:
 
@@ -102,7 +102,9 @@ Each card shows the proposal's state:
 
 When a proposed task will run as root, the dialog says so with the server and account, and so does the start button's area. This covers an administrator task, whether or not sudo asks for a password, and a root account.
 
-The model is told only that the proposal was shown and that nothing ran. Without the feature, a saved Ask before changes applies as Ask before reading content. A configuration saved with Ask before changes can't be read by builds without M2a. This is accepted for the preview and is to be fixed before release.
+The model is told only that the proposal was shown and that nothing ran. Without the feature, no level offers task proposals.
+
+Earlier M2a previews had a separate level, Ask before changes, saved as `ask_before_changes`. It is now read as Ask before reading content, and the next save of the configuration writes `ask_before_content`. The names switch and the other levels are unchanged. Builds from before M2a still can't read a file that contains `ask_before_changes`: save it once with a current build first, for example by saving any server or setting.
 
 ### Copilot preview on Windows x64
 
