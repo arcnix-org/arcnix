@@ -23,11 +23,11 @@ use super::connection::{CallError, CloseReason, Connection, Event, Inbound};
 use super::conversations::{Cursor, Index, OpenRefused};
 use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
 use super::executor::{
-    self, Admitted, Card, Context, Decision, Executor, Handled, Kind, ResultSink, SessionState,
-    ToolClass, ToolHost,
+    self, Admitted, Approval, Approved, Card, Commands, Context, Decision, Executor, Handled, Kind,
+    Output, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
 };
 use super::protocol::{SteerDropped, TurnTerminal, user_rows};
-use super::reader::{Pool, ReadDone};
+use super::reader::{Pool, ReadDone, RunDone};
 use super::runtime::{Layout, Snapshot};
 use super::servers::Identity;
 use super::session::{
@@ -121,8 +121,31 @@ pub enum Item {
         proposal: Box<super::executor::TaskProposal>,
         withdrawn: bool,
     },
+    /// A command the person approved (M2b), and what became of it. Kept only in the live
+    /// transcript; nothing here can run it again.
+    Run {
+        call_id: String,
+        command: String,
+        administrator: bool,
+        shown: RunShown,
+    },
     /// Something the worker tells the person.
     Notice(String),
+}
+
+/// What the panel shows of an approved command. The output stays in Arcnix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunShown {
+    /// Approved: it is being sent, or runs.
+    Running,
+    /// It was never sent, for this reason.
+    NotRun(Kind),
+    Finished {
+        finish: super::journal::Finish,
+        output: Output,
+    },
+    /// It was sent, and its result is not known. The output is what arrived.
+    Unknown { output: Output },
 }
 
 /// The row `session/hydrate` puts in place of the rows it left out of a long transcript.
@@ -542,7 +565,8 @@ pub enum Sent {
 pub struct Worker<H: ToolHost> {
     connection: Arc<Connection>,
     registrations: Registrations,
-    executor: Executor<H, Sink>,
+    /// Shared with the threads approved commands run on.
+    executor: Arc<Executor<H, Sink>>,
     pub(super) ledger: Ledger,
     /// The running turn of each session.
     running: HashMap<String, String>,
@@ -553,6 +577,8 @@ pub struct Worker<H: ToolHost> {
     transcripts: HashMap<String, Transcript>,
     bound: HashMap<String, Bound>,
     cards: BTreeMap<String, Card>,
+    /// The command cards waiting for the person (M2b).
+    runs: BTreeMap<String, RunCard>,
     questions: BTreeMap<String, Question>,
     /// Re-run intents, by approval id.
     reruns: BTreeMap<String, RerunCard>,
@@ -584,7 +610,7 @@ impl<H: ToolHost> Worker<H> {
         let sink = Arc::new(Sink(Arc::clone(&connection)));
         Self {
             registrations: Registrations::new(generation),
-            executor: Executor::new(context, host, sink),
+            executor: Arc::new(Executor::new(context, host, sink)),
             connection,
             ledger: Ledger::default(),
             running: HashMap::new(),
@@ -593,11 +619,17 @@ impl<H: ToolHost> Worker<H> {
             transcripts: HashMap::new(),
             bound: HashMap::new(),
             cards: BTreeMap::new(),
+            runs: BTreeMap::new(),
             questions: BTreeMap::new(),
             reruns: BTreeMap::new(),
             closed: None,
             pool,
         }
+    }
+
+    /// Lets approved commands run (M2b).
+    pub fn enable_commands(&self, commands: Commands) {
+        self.executor.enable_commands(commands);
     }
 
     /// Applies every read result as it arrives, until no read is left. For tests, whose fake reads
@@ -988,6 +1020,9 @@ impl<H: ToolHost> Worker<H> {
     /// The person's answer to a consent card.
     pub fn decide(&mut self, call_id: &str, decision: Decision) -> Handled {
         let card = self.cards.remove(call_id);
+        if decision == Decision::Decline {
+            self.runs.remove(call_id);
+        }
         let handled = self.executor.decide(call_id, decision);
         if let (Some(card), Handled::Answered(Some(kind))) = (card, &handled)
             && let Some(notice) = turn_notice(*kind)
@@ -995,6 +1030,105 @@ impl<H: ToolHost> Worker<H> {
             self.limit_reached(&card.session_id, &card.turn_id, notice);
         }
         handled
+    }
+
+    /// The person approved a command's card, as they saw it (M2b). It runs on a thread of its own,
+    /// which answers the call and journals the end whatever happens to this worker meanwhile.
+    /// Returns whether it was approved; if not, its card may have changed and is shown again.
+    pub fn approve_run(&mut self, approval: Approval, now: Instant) -> bool {
+        let call_id = approval.call_id.clone();
+        let card = self.runs.remove(&call_id);
+        let ticket = match self.executor.approve_run(approval, now) {
+            Approved::Run(ticket) => ticket,
+            Approved::Done(handled) => {
+                if let Some(card) = card {
+                    self.on_handled(&card.session_id, &card.turn_id, handled);
+                }
+                return false;
+            }
+        };
+        if let Some(card) = card {
+            let transcript = self.transcripts.entry(card.session_id).or_default();
+            transcript.items.push(Item::Run {
+                call_id: call_id.clone(),
+                command: card.command,
+                administrator: card.administrator,
+                shown: RunShown::Running,
+            });
+        }
+        let (executor, pool) = (Arc::clone(&self.executor), Arc::clone(&self.pool));
+        let running = ticket.clone();
+        let spawned = std::thread::Builder::new()
+            .name("copilot-command".into())
+            .spawn(move || {
+                let (handled, end, output) = executor.run(&running);
+                pool.run_ended(RunDone {
+                    session_id: running.session_id.clone(),
+                    call_id: running.call_id.clone(),
+                    handled,
+                    end,
+                    output,
+                });
+            });
+        if spawned.is_err() {
+            let end = RunEnd::Refused(Kind::NotRun);
+            let (handled, end) = self.executor.finish_run(&ticket, end, now);
+            self.on_run_done(RunDone {
+                session_id: ticket.session_id.clone(),
+                call_id,
+                handled,
+                end,
+                output: Output::default(),
+            });
+            return false;
+        }
+        true
+    }
+
+    /// Asks an approved command to stop. One that was sent may go on on the server.
+    pub fn stop_run(&self, call_id: &str) -> bool {
+        self.executor.stop_run(call_id)
+    }
+
+    /// Shows what became of an approved command, also one an earlier worker started. Returns its
+    /// session.
+    pub fn on_run_done(&mut self, done: RunDone) -> String {
+        let RunDone {
+            session_id,
+            call_id,
+            handled,
+            end,
+            output,
+        } = done;
+        let transcript = self.transcripts.entry(session_id.clone()).or_default();
+        let at = transcript
+            .items
+            .iter()
+            .rposition(|item| matches!(item, Item::Run { call_id: c, .. } if *c == call_id));
+        if let Handled::AskingRun(card) = handled
+            && self.executor.asks_run(&call_id)
+        {
+            // sudo wants a password: nothing was sent, and the card asks again.
+            if let Some(at) = at {
+                transcript.items.remove(at);
+            }
+            self.runs.insert(call_id, *card);
+            return session_id;
+        }
+        if let Some(Item::Run { shown, .. }) = at.and_then(|at| transcript.items.get_mut(at)) {
+            *shown = match end {
+                RunEnd::Finished(finish) => RunShown::Finished { finish, output },
+                RunEnd::Unknown => RunShown::Unknown { output },
+                RunEnd::Refused(kind) => RunShown::NotRun(kind),
+                RunEnd::Password { .. } => RunShown::NotRun(Kind::SudoUnavailable),
+            };
+        }
+        session_id
+    }
+
+    /// The command cards waiting for the person.
+    pub fn runs(&self) -> impl Iterator<Item = &RunCard> {
+        self.runs.values()
     }
 
     /// Notes once per turn that it reached a limit. Of what the server's connection does not
@@ -1086,6 +1220,7 @@ impl<H: ToolHost> Worker<H> {
         self.voided(voided);
         self.pool.close_all();
         self.cards.clear();
+        self.runs.clear();
         self.questions.clear();
         // Nothing more is written on the connection: the runtime's approvals end with it.
         self.reruns.clear();
@@ -1096,6 +1231,7 @@ impl<H: ToolHost> Worker<H> {
     fn voided(&mut self, call_ids: Vec<String>) {
         for call_id in call_ids {
             self.cards.remove(&call_id);
+            self.runs.remove(&call_id);
         }
     }
 
@@ -1166,6 +1302,7 @@ impl<H: ToolHost> Worker<H> {
                 if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
                     self.executor.cancel(call_id);
                     self.cards.remove(call_id);
+                    self.runs.remove(call_id);
                     self.pool.cut_abandoned(now);
                 }
             }
@@ -1213,7 +1350,8 @@ impl<H: ToolHost> Worker<H> {
         }
         self.questions
             .retain(|_, q| q.session_id != session_id || q.turn_id != terminal.turn_id);
-        self.executor.turn_ended(session_id, &terminal.turn_id);
+        let ended = self.executor.turn_ended(session_id, &terminal.turn_id);
+        self.voided(ended);
         let turn = terminal.turn_id.clone();
         self.end_reruns(|card| card.rerun.session_id == session_id && card.rerun.turn_id == turn);
         let consumed =
@@ -1267,6 +1405,9 @@ impl<H: ToolHost> Worker<H> {
         match handled {
             Handled::Asking(card) => {
                 self.cards.insert(card.call_id.clone(), *card);
+            }
+            Handled::AskingRun(card) => {
+                self.runs.insert(card.call_id.clone(), *card);
             }
             Handled::Drafted(draft) => {
                 let transcript = self.transcripts.entry(draft.session_id).or_default();
@@ -1347,9 +1488,11 @@ impl<H: ToolHost> Worker<H> {
             .get("args")
             .filter(|args| args.is_object())
             .ok_or(UNMATCHED_RERUN)?;
-        let content = self
-            .ticket(session_id)
-            .is_some_and(|ticket| ticket.tools.get(&tool) == Some(&ToolClass::Content));
+        let content = self.ticket(session_id).is_some_and(|ticket| {
+            let class = ticket.tools.get(&tool);
+            // A command allowed to repeat still opens its own card, which warns.
+            matches!(class, Some(ToolClass::Content | ToolClass::Command))
+        });
         let ambiguous = self.reruns.values().any(|card| {
             card.rerun.session_id == session_id && card.rerun.tool_call_id == tool_call_id
         });

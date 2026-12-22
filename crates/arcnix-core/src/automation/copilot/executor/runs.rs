@@ -1,0 +1,834 @@
+//! Approved commands (Octos M2b; design: Approvals, Revalidation, Commands).
+//!
+//! A command goes one way, each step under the executor's lock:
+//!
+//! 1. **Prepared.** The call is journaled, then its card shows the exact command and where it would
+//!    run ([`RunCard`]). Nothing is sent.
+//! 2. **Approved.** The person approves the card by its digest, which covers the command, the
+//!    server identity and account, the privilege, the timeout, the conversation, the turn, the tool
+//!    call, both connection generations, the registration, the recipient, the settings revision and
+//!    every earlier attempt the card warned about. A card that changed since is shown again.
+//! 3. **Dispatching.** Once the server is ready, [`RunGate::submit`] checks all of it again, with
+//!    the configuration as saved at that moment, uses up the approval and syncs the journal. Only
+//!    then does it hand out the command line, once. Retirement, disconnects, revocations and
+//!    cancellations take the same lock: each comes before it, and nothing is sent, or after it, and
+//!    the command is accounted for.
+//! 4. **An end.** What the server reported is `finished`. A command that was handed out without
+//!    such a report is `outcome_unknown`, whatever the reason. Nothing is ever sent again: another
+//!    attempt is another call with another approval, and its card warns about this one.
+//!
+//! The model gets a receipt: the exit code, the duration and the sizes. The output goes to the
+//! panel only ([`Output`] cannot be serialized), and there is no way here to send it.
+use std::sync::MutexGuard;
+use std::time::SystemTime;
+
+use zeroize::{Zeroize, Zeroizing};
+
+use super::super::journal::{Finish, Journal, Operation, State as Journaled, Unresolved};
+use super::*;
+
+/// Kept, besides the command's own timeout, to connect and sign in before it is sent.
+pub const RUN_PREPARE: Duration = Duration::from_secs(15);
+/// The most output kept for the panel of each stream, newest last.
+pub const OUTPUT_TAIL: usize = 64 * 1024;
+
+/// What runs commands need: the journal, and the configuration as saved now.
+pub struct Commands {
+    /// Shared by every runtime of a supervisor: a command outlives the runtime that asked for it.
+    pub journal: Arc<Mutex<Journal>>,
+    pub authority: Authority,
+}
+
+/// Whether a command may still run on the server the identity names, by the configuration as saved
+/// now: called in the step that sends it, so a revocation nobody applied yet counts.
+pub type Authority = Box<dyn Fn(&Identity) -> Result<(), Kind> + Send + Sync>;
+
+/// A secret the person typed. It is never shown, logged or saved.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password(Zeroizing<String>);
+impl Password {
+    pub fn new(text: String) -> Self {
+        Self(Zeroizing::new(text))
+    }
+}
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Password")
+    }
+}
+
+/// Whether sudo needs a password, as the last attempt found out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Asks {
+    #[default]
+    NotYet,
+    Needed,
+    Rejected,
+}
+
+/// What the person approves: one command, on one server, once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunCard {
+    pub call_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    /// The exact command line.
+    pub command: String,
+    pub reason: String,
+    pub administrator: bool,
+    pub timeout: Duration,
+    pub server: String,
+    pub account: String,
+    /// Earlier attempts at the same command here whose outcome is not known. While there are any,
+    /// the person must say they checked.
+    pub unresolved: Vec<Unresolved>,
+    pub password: Asks,
+    /// When it stops accepting an approval. An estimate (design: Deadlines).
+    pub expires: Instant,
+    /// Covers all of the above but `password` and `expires`, and everything the call is bound to.
+    pub digest: String,
+}
+
+/// The person's approval of a card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Approval {
+    pub call_id: String,
+    /// The digest of the card as it was shown.
+    pub digest: String,
+    /// The person checked what became of the earlier attempts the card listed.
+    pub checked_earlier: bool,
+    pub password: Option<Password>,
+}
+
+/// What approving did.
+#[derive(Debug, PartialEq)]
+pub enum Approved {
+    /// Run it: [`Executor::finish_run`] must be given its end.
+    Run(Box<RunTicket>),
+    /// Nothing was approved.
+    Done(Handled),
+}
+
+/// An approved command to run. It does not hold the command: only [`RunGate::submit`] does.
+#[derive(Clone, Debug)]
+pub struct RunTicket {
+    pub call_id: String,
+    pub session_id: String,
+    pub identity: Identity,
+    pub administrator: bool,
+    pub password: Option<Password>,
+    pub timeout: Duration,
+    /// The server must be ready to take the command by then.
+    pub ready_by: Instant,
+    pub cancel: Arc<AtomicBool>,
+}
+impl PartialEq for RunTicket {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancel, &other.cancel)
+    }
+}
+
+/// The approved command line. Made only by the step that sends it, once for each approval.
+pub struct Submission(String);
+impl Submission {
+    pub fn into_line(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+impl Drop for Submission {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+impl fmt::Debug for Submission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Submission")
+    }
+}
+
+/// What a host calls while it runs a command.
+pub trait RunGate: Sync {
+    /// The server is ready to take the command: the step that sends it. From the moment this
+    /// returns the command, it counts as sent. On an error nothing may be sent.
+    fn submit(&self) -> Result<Submission, Kind>;
+    /// The server confirmed that it started.
+    fn started(&self);
+}
+
+/// A command for [`ToolHost::run`].
+pub struct Run<'a> {
+    pub identity: &'a Identity,
+    pub administrator: bool,
+    pub password: Option<&'a str>,
+    /// How long the command may run once sent.
+    pub timeout: Duration,
+    pub ready_by: Instant,
+    pub cancel: &'a AtomicBool,
+    pub gate: &'a dyn RunGate,
+}
+
+/// How a run ended, as the host saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    /// It was not sent.
+    Refused(Kind),
+    /// sudo wants a password, or refused the one it got. It was not sent.
+    Password { rejected: bool },
+    /// The server reported its end.
+    Finished(Finish),
+    /// It was sent, and no end was reported.
+    Unknown,
+}
+
+/// What a command printed, for the panel. It is not serializable, and its text shows in no log.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Output {
+    stdout: Tail,
+    stderr: Tail,
+}
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Tail {
+    kept: Vec<u8>,
+    total: u64,
+}
+impl Tail {
+    fn push(&mut self, bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        self.kept.extend_from_slice(bytes);
+        let excess = self.kept.len().saturating_sub(OUTPUT_TAIL);
+        self.kept.drain(..excess);
+    }
+}
+impl Output {
+    pub fn stdout(&mut self, bytes: &[u8]) {
+        self.stdout.push(bytes);
+    }
+    pub fn stderr(&mut self, bytes: &[u8]) {
+        self.stderr.push(bytes);
+    }
+    /// The bytes each stream had, kept or not.
+    pub fn sizes(&self) -> (u64, u64) {
+        (self.stdout.total, self.stderr.total)
+    }
+    /// The end of each stream, as text.
+    pub fn text(&self) -> (String, String) {
+        let text = |tail: &Tail| String::from_utf8_lossy(&tail.kept).into_owned();
+        (text(&self.stdout), text(&self.stderr))
+    }
+    /// Takes `secret` out of what is kept.
+    pub fn redact(&mut self, secret: &str) {
+        let secret = secret.as_bytes();
+        if secret.is_empty() {
+            return;
+        }
+        for tail in [&mut self.stdout, &mut self.stderr] {
+            let mut clean = Vec::with_capacity(tail.kept.len());
+            let mut rest = tail.kept.as_slice();
+            while let Some(at) = rest.windows(secret.len()).position(|part| part == secret) {
+                clean.extend_from_slice(&rest[..at]);
+                clean.extend_from_slice(b"[redacted]");
+                rest = &rest[at + secret.len()..];
+            }
+            clean.extend_from_slice(rest);
+            tail.kept.zeroize();
+            tail.kept = clean;
+        }
+    }
+}
+impl fmt::Debug for Output {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (stdout, stderr) = self.sizes();
+        write!(f, "Output({stdout} + {stderr} bytes)")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// A card asks for it, or asks again.
+    Prepared,
+    /// Approved, and not sent.
+    Approved,
+    /// Handed out by [`RunGate::submit`]: it may have run.
+    Sent,
+    /// Journaled as ended.
+    Ended,
+}
+
+/// A command call's part of its record.
+pub(super) struct RunRecord {
+    op: String,
+    effect: String,
+    phase: Phase,
+    card: RunCard,
+    /// The wall clock when the call was received: it goes on while the computer sleeps, and
+    /// [`Instant`] may not.
+    wall: SystemTime,
+    cancel: Arc<AtomicBool>,
+}
+
+impl RunRecord {
+    fn unsent(&self) -> bool {
+        matches!(self.phase, Phase::Prepared | Phase::Approved)
+    }
+}
+
+fn epoch(wall: SystemTime) -> u64 {
+    wall.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn seconds_now() -> u64 {
+    epoch(SystemTime::now())
+}
+
+/// Whether the computer slept, or its clock jumped, between two moments: the time the runtime
+/// counted is then not known (design: Deadlines).
+fn suspended(from: (Instant, SystemTime), to: (Instant, SystemTime)) -> bool {
+    let counted = to.0.saturating_duration_since(from.0);
+    let passed = to.1.duration_since(from.1).unwrap_or_default();
+    passed > counted + TRANSPORT_ALLOWANCE
+}
+
+/// What a command would do: the same for every attempt at it on this server, account and privilege.
+fn effect(identity: &Identity, administrator: bool, command: &str) -> String {
+    let server = identity
+        .authenticated
+        .as_ref()
+        .map(|server| server.as_str());
+    let privilege = if administrator { "root" } else { "account" };
+    digest(&canonical(&json!([
+        "arcnix.effect.v1",
+        server,
+        identity.account,
+        privilege,
+        "command",
+        command
+    ])))
+}
+
+fn occurrence_digest(call: &Call) -> String {
+    digest(&canonical(&json!([
+        "arcnix.occurrence.v1",
+        call.session_id,
+        call.turn_id,
+        call.tool_call_id,
+        call.args_digest
+    ])))
+}
+
+/// The digest an approval names: everything the command is bound to.
+fn approval_digest(call: &Call, binding: &Binding, op: &str, card: &RunCard) -> String {
+    let registration = binding.registration.map(|r| (r.generation, r.version));
+    let unresolved: Vec<&str> = card.unresolved.iter().map(|u| u.op.as_str()).collect();
+    digest(&canonical(&json!({
+        "v": "arcnix.approval.v1",
+        "op": op,
+        "tool": call.name,
+        "call": [call.call_id, call.session_id, call.turn_id, call.tool_call_id, call.args_digest],
+        "command": card.command,
+        "administrator": card.administrator,
+        "timeout_secs": card.timeout.as_secs(),
+        "server": binding.server,
+        "account": binding.account,
+        "identity": binding.authenticated.as_ref().map(|identity| identity.as_str()),
+        "ssh_generation": binding.ssh_generation,
+        "generation": binding.generation,
+        "registration": registration,
+        "revision": binding.revision,
+        "recipient": binding.recipient,
+        "unresolved": unresolved,
+    })))
+}
+
+/// What the model gets for a finished command. It names no output, and none is sent with it.
+fn receipt(finish: &Finish) -> Value {
+    json!({
+        "status": "finished",
+        "exit_code": finish.exit_code,
+        "duration_ms": finish.duration_ms,
+        "stdout_bytes": finish.stdout_bytes,
+        "stderr_bytes": finish.stderr_bytes,
+        "output_complete": finish.complete,
+        "output": "Kept in Arcnix. The person can see it; you cannot.",
+    })
+}
+
+/// What a call already in the journal is answered.
+fn journaled(state: Journaled) -> Result<Value, Kind> {
+    match state {
+        Journaled::Finished(finish) => Ok(receipt(&finish)),
+        Journaled::Dispatching | Journaled::Started | Journaled::Unknown => {
+            Err(Kind::OutcomeUnknown)
+        }
+        Journaled::Prepared | Journaled::Approved | Journaled::Cancelled => Err(Kind::Cancelled),
+    }
+}
+
+fn journal(commands: &Commands) -> MutexGuard<'_, Journal> {
+    commands
+        .journal
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// When a command must be ready to be sent, so that it can run its whole timeout and be reported
+/// within the call's window.
+fn ready_by(received: Instant, call: &Call, timeout: Duration) -> Option<Instant> {
+    deadline(received, call.timeout).checked_sub(timeout)
+}
+
+impl<H: ToolHost, S: ResultSink> Executor<H, S> {
+    /// Lets this executor run approved commands. Without it, every one is refused.
+    pub fn enable_commands(&self, commands: Commands) {
+        let _ = self.commands.set(commands);
+    }
+
+    /// A checked and bound call of the command tool: journals it and opens its card.
+    pub(super) fn prepare_run(
+        &self,
+        inner: &mut Inner,
+        call: &Call,
+        identity: &Identity,
+        args: Args,
+        now: Instant,
+    ) -> Handled {
+        let Args::Run {
+            command,
+            reason,
+            administrator,
+            timeout_secs,
+        } = args
+        else {
+            return self.answer(inner, &call.call_id, Err(Kind::InvalidArgs));
+        };
+        let Some(commands) = self.commands.get() else {
+            return self.answer(inner, &call.call_id, Err(Kind::NotPermitted));
+        };
+        if !identity.connected() {
+            return self.answer(inner, &call.call_id, Err(Kind::NotConnected));
+        }
+        let timeout = Duration::from_secs(timeout_secs);
+        let received = inner.records[&call.call_id].received;
+        let expires =
+            ready_by(received, call, timeout).and_then(|ready| ready.checked_sub(RUN_PREPARE));
+        let Some(expires) = expires.filter(|expires| *expires >= now + MIN_DECISION) else {
+            return self.answer(inner, &call.call_id, Err(Kind::InsufficientTime));
+        };
+        let effect = effect(identity, administrator, &command);
+        let occurrence = occurrence_digest(call);
+        let mut journal = journal(commands);
+        // The same call before a restart: it is answered with what became of it.
+        if let Some(state) = journal.occurrence(&occurrence) {
+            drop(journal);
+            return self.answer(inner, &call.call_id, journaled(state));
+        }
+        let wall = SystemTime::now();
+        let operation = Operation {
+            occurrence,
+            effect: effect.clone(),
+            server: identity
+                .authenticated
+                .as_ref()
+                .map(|server| server.as_str().to_owned())
+                .unwrap_or_default(),
+            administrator,
+            timeout_secs,
+        };
+        let Ok(op) = journal.prepared(operation, epoch(wall)) else {
+            drop(journal);
+            return self.answer(inner, &call.call_id, Err(Kind::NotRun));
+        };
+        let unresolved = journal.unresolved(&effect, &op, epoch(wall));
+        drop(journal);
+        let record = inner
+            .records
+            .get_mut(&call.call_id)
+            .expect("the record was just made");
+        let mut card = RunCard {
+            call_id: call.call_id.clone(),
+            session_id: call.session_id.clone(),
+            turn_id: call.turn_id.clone(),
+            command,
+            reason,
+            administrator,
+            timeout,
+            server: record.binding.server.clone(),
+            account: record.binding.account.clone(),
+            unresolved,
+            password: Asks::NotYet,
+            expires,
+            digest: String::new(),
+        };
+        card.digest = approval_digest(call, &record.binding, &op, &card);
+        let waited = now.saturating_duration_since(received);
+        record.run = Some(RunRecord {
+            op,
+            effect,
+            phase: Phase::Prepared,
+            card: card.clone(),
+            wall: wall.checked_sub(waited).unwrap_or(wall),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        record.state = State::Asking;
+        Handled::AskingRun(Box::new(card))
+    }
+
+    /// The person approved a card. The approval holds for exactly what the card showed; if that is
+    /// not what would run now, or an earlier attempt it did not list turned up, the card is shown
+    /// again and nothing is approved. Only the panel calls this: nothing the runtime sends can.
+    pub fn approve_run(&self, approval: Approval, now: Instant) -> Approved {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let call_id = approval.call_id.as_str();
+        let pending = inner.records.get(call_id).is_some_and(|record| {
+            record.state == State::Asking
+                && record
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.phase == Phase::Prepared)
+        });
+        let Some(commands) = self.commands.get().filter(|_| pending) else {
+            return Approved::Done(Handled::Silent(Silent::NotPending));
+        };
+        if let Err(kind) = inner.revalidate(call_id, now) {
+            return Approved::Done(self.settle(inner, call_id, kind));
+        }
+        let record = inner.records.get_mut(call_id).expect("it is pending");
+        let run = record.run.as_mut().expect("it is a command");
+        let mut journal = journal(commands);
+        let earlier = journal.unresolved(&run.effect, &run.op, seconds_now());
+        run.card.unresolved = earlier;
+        run.card.digest = approval_digest(&record.call, &record.binding, &run.op, &run.card);
+        if approval.digest != run.card.digest
+            || (!run.card.unresolved.is_empty() && !approval.checked_earlier)
+        {
+            return Approved::Done(Handled::AskingRun(Box::new(run.card.clone())));
+        }
+        if journal
+            .approved(&run.op, &run.card.digest, seconds_now())
+            .is_err()
+        {
+            drop(journal);
+            return Approved::Done(self.answer(inner, call_id, Err(Kind::NotRun)));
+        }
+        run.phase = Phase::Approved;
+        run.cancel = Arc::new(AtomicBool::new(false));
+        record.state = State::Approved;
+        let ready_by = ready_by(record.received, &record.call, run.card.timeout)
+            .expect("checked when its card opened")
+            .min(now + RUN_PREPARE);
+        Approved::Run(Box::new(RunTicket {
+            call_id: call_id.to_owned(),
+            session_id: record.call.session_id.clone(),
+            identity: Identity {
+                server: record.binding.server.clone(),
+                account: record.binding.account.clone(),
+                ssh_generation: record.binding.ssh_generation,
+                authenticated: record.binding.authenticated.clone(),
+            },
+            administrator: run.card.administrator,
+            password: approval.password,
+            timeout: run.card.timeout,
+            ready_by,
+            cancel: Arc::clone(&run.cancel),
+        }))
+    }
+
+    /// The step that sends a command (see the module). At most one call for each approval gets it.
+    fn submit(&self, ticket: &RunTicket, now: (Instant, SystemTime)) -> Result<Submission, Kind> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let commands = self.commands.get().ok_or(Kind::NotPermitted)?;
+        let record = inner
+            .records
+            .get(&ticket.call_id)
+            .ok_or(Kind::NotApproved)?;
+        let run = record.run.as_ref().ok_or(Kind::NotApproved)?;
+        if !Arc::ptr_eq(&run.cancel, &ticket.cancel) {
+            return Err(Kind::NotApproved);
+        }
+        if record.state != State::Approved || run.phase != Phase::Approved {
+            return Err(match record.state {
+                State::Cancelled => Kind::Cancelled,
+                _ => Kind::NotApproved,
+            });
+        }
+        let checked = (|| {
+            if ticket.cancel.load(Ordering::Acquire) {
+                return Err(Kind::Cancelled);
+            }
+            inner
+                .revalidate(&ticket.call_id, now.0)
+                .map_err(|failed| match failed {
+                    Revalidation::Connection => Kind::StaleRegistration,
+                    Revalidation::Kind(kind) => kind,
+                })?;
+            (commands.authority)(&ticket.identity)?;
+            let ready = ready_by(record.received, &record.call, run.card.timeout);
+            if ready.is_none_or(|ready| now.0 > ready)
+                || suspended((record.received, run.wall), now)
+            {
+                return Err(Kind::InsufficientTime);
+            }
+            // What runs is what was approved: the digest is made again from the record.
+            let mut journal = journal(commands);
+            let earlier = journal.unresolved(&run.effect, &run.op, seconds_now());
+            let mut card = run.card.clone();
+            card.unresolved = earlier;
+            if args_digest(&record.call.args) != record.call.args_digest
+                || approval_digest(&record.call, &record.binding, &run.op, &card) != run.card.digest
+            {
+                return Err(Kind::NotApproved);
+            }
+            journal
+                .dispatching(&run.op, seconds_now())
+                .map_err(|_| Kind::NotRun)
+        })();
+        if let Err(kind) = checked {
+            // Used up: the host's end answers it, and nothing may ask for this command again.
+            ticket.cancel.store(true, Ordering::Release);
+            return Err(kind);
+        }
+        let record = inner
+            .records
+            .get_mut(&ticket.call_id)
+            .expect("it was checked");
+        record.state = State::Running;
+        let run = record.run.as_mut().expect("it was checked");
+        run.phase = Phase::Sent;
+        Ok(Submission(run.card.command.clone()))
+    }
+
+    fn run_started(&self, ticket: &RunTicket) {
+        let inner = self.lock();
+        let run = inner
+            .records
+            .get(&ticket.call_id)
+            .and_then(|record| record.run.as_ref())
+            .filter(|run| run.phase == Phase::Sent && Arc::ptr_eq(&run.cancel, &ticket.cancel));
+        if let Some((run, commands)) = run.zip(self.commands.get()) {
+            // Failing changes nothing: `dispatching` already says it may have run.
+            let _ = journal(commands).started(&run.op, seconds_now());
+        }
+    }
+
+    /// Runs an approved command to its end on this thread, and answers its call.
+    pub fn run(&self, ticket: &RunTicket) -> (Handled, RunEnd, Output) {
+        struct Gate<'a, H, S>(&'a Executor<H, S>, &'a RunTicket);
+        impl<H: ToolHost, S: ResultSink> RunGate for Gate<'_, H, S> {
+            fn submit(&self) -> Result<Submission, Kind> {
+                self.0.submit(self.1, (Instant::now(), SystemTime::now()))
+            }
+            fn started(&self) {
+                self.0.run_started(self.1);
+            }
+        }
+        let run = Run {
+            identity: &ticket.identity,
+            administrator: ticket.administrator,
+            password: ticket.password.as_ref().map(|password| password.0.as_str()),
+            timeout: ticket.timeout,
+            ready_by: ticket.ready_by,
+            cancel: &ticket.cancel,
+            gate: &Gate(self, ticket),
+        };
+        // A host that panicked reported no end: what was sent decides what it means.
+        let (end, output) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.host.run(&run)))
+                .unwrap_or((RunEnd::Refused(Kind::NotRun), Output::default()));
+        let (handled, end) = self.finish_run(ticket, end, Instant::now());
+        (handled, end, output)
+    }
+
+    /// The end of a run. Whether the command was sent is this executor's own knowledge, never the
+    /// host's: one that was sent is `finished` only with the server's report and otherwise unknown,
+    /// and one that was not sent was not run, whatever the host says. Returns the end that holds.
+    pub fn finish_run(&self, ticket: &RunTicket, end: RunEnd, now: Instant) -> (Handled, RunEnd) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let late = (Handled::Silent(Silent::Late), RunEnd::Refused(Kind::NotRun));
+        let call_id = ticket.call_id.as_str();
+        let Some((record, commands)) = inner.records.get_mut(call_id).zip(self.commands.get())
+        else {
+            return late;
+        };
+        let state = record.state.clone();
+        let Some(run) = record
+            .run
+            .as_mut()
+            .filter(|run| Arc::ptr_eq(&run.cancel, &ticket.cancel))
+        else {
+            return late;
+        };
+        match run.phase {
+            Phase::Sent => {
+                run.phase = Phase::Ended;
+                let end = match end {
+                    RunEnd::Finished(finish) => RunEnd::Finished(finish),
+                    _ => RunEnd::Unknown,
+                };
+                let op = run.op.clone();
+                {
+                    // Failing leaves `dispatching`, which is read as unknown: the answer below is
+                    // still what happened.
+                    let mut journal = journal(commands);
+                    let _ = match end {
+                        RunEnd::Finished(finish) => journal.finished(&op, finish, seconds_now()),
+                        _ => journal.unknown(&op, seconds_now()),
+                    };
+                }
+                let outcome = match &end {
+                    RunEnd::Finished(finish) => Ok(receipt(finish)),
+                    _ => Err(Kind::OutcomeUnknown),
+                };
+                let handled = match state {
+                    State::Running => self.answer_run(inner, call_id, outcome),
+                    State::Cancelled => Handled::Silent(Silent::Cancelled),
+                    _ => Handled::Silent(Silent::StaleConnection),
+                };
+                (handled, end)
+            }
+            Phase::Approved => {
+                if let RunEnd::Password { rejected } = end
+                    && state == State::Approved
+                    && now <= run.card.expires
+                {
+                    // Nothing was sent: the same card asks again, with the password.
+                    run.phase = Phase::Prepared;
+                    run.cancel.store(true, Ordering::Release);
+                    run.card.password = if rejected {
+                        Asks::Rejected
+                    } else {
+                        Asks::Needed
+                    };
+                    let card = run.card.clone();
+                    record.state = State::Asking;
+                    if let Err(kind) = inner.revalidate(call_id, now) {
+                        return (self.settle(inner, call_id, kind), end);
+                    }
+                    return (Handled::AskingRun(Box::new(card)), end);
+                }
+                let kind = match end {
+                    RunEnd::Refused(kind) => kind,
+                    RunEnd::Password { .. } => Kind::SudoUnavailable,
+                    RunEnd::Finished(_) | RunEnd::Unknown => Kind::NotRun,
+                };
+                let handled = self.answer(inner, call_id, Err(kind));
+                (handled, RunEnd::Refused(kind))
+            }
+            Phase::Prepared | Phase::Ended => late,
+        }
+    }
+
+    /// Whether the command's card still waits for the person.
+    pub fn asks_run(&self, call_id: &str) -> bool {
+        let inner = self.lock();
+        let record = inner.records.get(call_id);
+        record.is_some_and(|record| record.run.is_some() && record.state == State::Asking)
+    }
+
+    /// Asks a command that is running, or about to, to stop. One that was sent may go on on the
+    /// server: its outcome is then unknown. Returns whether there was one.
+    pub fn stop_run(&self, call_id: &str) -> bool {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let Some(record) = inner.records.get(call_id) else {
+            return false;
+        };
+        match record.state {
+            State::Approved => {
+                self.answer(inner, call_id, Err(Kind::Cancelled));
+                true
+            }
+            State::Running => {
+                if let Some(run) = &record.run {
+                    run.cancel.store(true, Ordering::Release);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends the command cards and approvals of a turn that ended. A command already sent goes on
+    /// and is journaled. Returns their call ids.
+    pub(super) fn end_turn_runs(&self, session_id: &str, turn_id: &str) -> Vec<String> {
+        self.void(&mut self.lock(), |record| {
+            record.run.is_some()
+                && record.call.session_id == session_id
+                && record.call.turn_id == turn_id
+        })
+    }
+
+    /// Records that a command which was not sent never will be. Called wherever a call ends.
+    pub(super) fn end_unsent(&self, record: &mut Record) {
+        let Some((run, commands)) = record.run.as_mut().zip(self.commands.get()) else {
+            return;
+        };
+        if run.unsent() {
+            run.phase = Phase::Ended;
+            run.cancel.store(true, Ordering::Release);
+            // Failing leaves `prepared` or `approved`, which is read as cancelled.
+            let _ = journal(commands).cancelled(&run.op, seconds_now());
+        }
+    }
+
+    /// What a repeated delivery of a command call is answered: what became of it, never a new run.
+    pub(super) fn replay_run(&self, record: &Record) -> Option<Result<Value, Kind>> {
+        let run = record.run.as_ref()?;
+        let state = self
+            .commands
+            .get()
+            .and_then(|commands| journal(commands).state(&run.op));
+        Some(match (state, &record.state) {
+            (
+                None | Some(Journaled::Cancelled),
+                State::Answered {
+                    kind: Some(kind), ..
+                },
+            ) => Err(*kind),
+            (Some(state), _) => journaled(state),
+            (None, _) => Err(Kind::NotRun),
+        })
+    }
+
+    /// Answers a command that was sent. The turn's limits do not apply: what happened is told.
+    fn answer_run(
+        &self,
+        inner: &mut Inner,
+        call_id: &str,
+        outcome: Result<Value, Kind>,
+    ) -> Handled {
+        let record = inner.records.get_mut(call_id).expect("it was running");
+        let kind = outcome.as_ref().err().copied();
+        let handled = self.write(
+            record.binding.generation,
+            &record.call.session_id,
+            call_id,
+            outcome,
+        );
+        record.state = State::Answered {
+            kind,
+            delivered: !matches!(handled, Handled::Undelivered(_)),
+        };
+        handled
+    }
+}
+
+impl Record {
+    /// Tells a command that was sent to stop, as far as this side can.
+    pub(super) fn stop_run(&self) {
+        if let Some(run) = &self.run {
+            run.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// When a command's card stops accepting an approval.
+    pub(super) fn run_expires(&self) -> Option<Instant> {
+        self.run.as_ref().map(|run| run.card.expires)
+    }
+}
+
+#[cfg(test)]
+#[path = "runs_tests.rs"]
+mod tests;

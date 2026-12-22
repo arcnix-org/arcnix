@@ -106,6 +106,26 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
 
 早期的 M2a 预览版有一个单独的级别“修改前询问”，保存为 `ask_before_changes`。现在它按“读取内容前询问”读取，下次保存配置时写为 `ask_before_content`。名称开关和其他级别保持不变。M2a 之前的版本仍无法读取含有 `ask_before_changes` 的文件：请先用当前版本保存一次，例如保存任意服务器或设置。
 
+### Copilot 命令（M2b，开发中）
+
+`copilot-commands` 功能是让 Copilot 请求运行单条命令的构建门槛。所有正式版本都不启用它，`copilot-preview` 和 `copilot-tasks` 也都不会启用它。批准卡片和服务器设置尚未实现，因此目前即使启用该功能，应用中也无法允许或批准命令。
+
+`crates/arcnix-core/src/automation/copilot/` 中已实现的部分：
+
+- `servers.rs` 的 `may_run_commands`：授权策略。服务器需要单独的授权（针对其确切身份保存为 `copilot_commands`），并处于“读取内容前询问”级别。允许任务提议不会带来此授权。
+- `executor/runs.rs`：批准，以及发送命令的唯一步骤。批准对应命令所绑定全部内容的摘要，只能使用一次。该步骤会重新检查全部内容、读取已保存的配置，并在交出命令前将日志同步到磁盘。
+- `journal.rs`：每条命令的结果，位于 `apps/octos/journal/commands.jsonl`。它保留摘要、状态、时间、退出码和大小 7 天，从不记录命令、输出或密码。
+- `server_runs.rs`：服务器上的固定辅助程序，先完成登录验证，再读取一整行、运行并报告结束。没有报告结束的命令结果未知，绝不会自动重新发送。
+
+模型只会得到退出码、耗时和输出大小。输出保留在 Arcnix 中。
+
+`tools/command_fixture.py` 是一个回环 SSH 服务器，在临时主目录中用真实 shell 运行命令，使测试能够统计实际运行的次数：
+
+```bash
+python tools/command_fixture.py --ready artifacts/command-fixture.json
+ARCNIX_TEST_COMMAND_FIXTURE=$PWD/artifacts/command-fixture.json cargo test --locked -p arcnix-core --test copilot_commands_integration -- --ignored --test-threads=1
+```
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

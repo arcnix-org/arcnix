@@ -4664,6 +4664,7 @@ Copilot 可以查询进程、服务、磁盘和文件夹列表，建议命令，
 Copilot 可以查询进程、服务和磁盘，建议命令，并请求列出文件夹或读取日志、文件和终端输出，每项都会先给你查看。它还可以准备任务，供你在任务对话框中审阅，但不能运行任务：在你亲自启动之前，什么都不会运行。	The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output, each shown to you first. It can also prepare tasks for you to review in the task dialog. It cannot run them: nothing runs until you start a task yourself.
 任务提议	Task proposal
 正在准备任务…	Preparing a task…
+正在请求运行命令…	Asking to run a command…
 未运行	Not run
 已忽略，未运行任何内容。	Dismissed. Nothing ran.
 目标服务器：{server}	Target server: {server}

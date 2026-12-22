@@ -18,14 +18,15 @@
 //! A runtime that stops by itself is not restarted on its own: the panel offers Restart.
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::connection::{Connection, Event};
 use super::conversations::Index;
 use super::executor::ToolHost;
 use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
+use super::journal::Journal;
 use super::reader::Pool;
 use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
@@ -138,6 +139,10 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     any_provider: bool,
     /// Whether the hosts it starts register task proposals where a server allows them (M2a).
     changes: bool,
+    /// The journal of the commands the copilot ran, while this build runs any (M2b): shared by
+    /// every host, since a command outlives the runtime that asked for it. An error is why none
+    /// may run.
+    commands: Option<Result<Arc<Mutex<Journal>>, String>>,
 }
 
 /// A digest of the configuration file's bytes, or `None` when it cannot be read.
@@ -176,7 +181,30 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             saved: None,
             any_provider: false,
             changes: false,
+            commands: None,
         }
+    }
+
+    /// Lets the copilot ask to run commands on servers the person allowed it on (M2b, see
+    /// [`super::servers::may_run_commands`]). The desktop sets it only in builds with the
+    /// `copilot-commands` feature. Opens the journal, which ends what an earlier process left. When
+    /// that fails, no server registers the tool.
+    #[must_use]
+    pub fn with_commands(mut self, commands: bool) -> Self {
+        self.commands = commands.then(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            Journal::open(&self.layout.journal(), now)
+                .map(|journal| Arc::new(Mutex::new(journal)))
+                .map_err(|error| format!("{error:#}"))
+        });
+        self
+    }
+
+    /// Why commands cannot run although this build allows them.
+    pub fn commands_error(&self) -> Option<&str> {
+        self.commands.as_ref()?.as_ref().err().map(String::as_str)
     }
 
     /// Lets the copilot propose tasks on servers whose level allows them (M2a, see
@@ -255,6 +283,12 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
                 host.on_read_done(done);
             }
         }
+        // While no runtime runs, the transcripts wait for the next one: so do these.
+        if let Some(host) = &mut self.host {
+            for done in self.pool.take_runs() {
+                host.on_run_done(done);
+            }
+        }
         taken
     }
 
@@ -290,6 +324,9 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
                 }
                 if let Some(handover) = self.handover.take() {
                     host.adopt(handover);
+                }
+                for done in self.pool.take_runs() {
+                    host.on_run_done(done);
                 }
                 self.destination = Some(host.destination(&self.label));
                 self.host = Some(host);
@@ -335,7 +372,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.label = settings::label(committed.settings());
         self.stop = Some(started.stop);
         self.events = Some(started.events);
-        Ok(Host::new(
+        let host = Host::new(
             worker,
             index,
             snapshot,
@@ -343,7 +380,11 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             self.settings.clone(),
             provider,
         )
-        .with_changes(self.changes))
+        .with_changes(self.changes);
+        Ok(match &self.commands {
+            Some(Ok(journal)) => host.with_commands(Arc::clone(journal)),
+            _ => host,
+        })
     }
 
     /// Terminates the runtime at once, keeping its conversations for the next start.

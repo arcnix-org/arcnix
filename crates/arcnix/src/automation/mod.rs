@@ -25,6 +25,12 @@ pub(crate) const COPILOT_PREVIEW: bool = cfg!(feature = "copilot-preview");
 /// [`COPILOT_PREVIEW`]: removing that gate never enables task proposals.
 pub(crate) const COPILOT_TASKS: bool = cfg!(feature = "copilot-tasks");
 
+/// Whether the copilot may ask to run commands (Octos M2b, the `copilot-commands` feature): only
+/// then does a server the person allowed it on register `arcnix.server.run`. Neither
+/// [`COPILOT_PREVIEW`] nor [`COPILOT_TASKS`] turns it on. The approval card and the server setting
+/// are not built yet, so even a build with it offers no way to allow or approve a command.
+pub(crate) const COPILOT_COMMANDS: bool = cfg!(feature = "copilot-commands");
+
 #[cfg(test)]
 mod tests {
     /// R-2: no build the workflows make, released or not, shows the copilot before the M1 criteria
@@ -53,6 +59,10 @@ mod tests {
                 !workflow.contains("copilot-tasks"),
                 "{name} must not build task proposals"
             );
+            assert!(
+                !workflow.contains("copilot-commands"),
+                "{name} must not build command execution"
+            );
         }
         let manifest = include_str!("../../Cargo.toml");
         let features = manifest
@@ -66,11 +76,20 @@ mod tests {
                 .all(|line| !line.trim_start().starts_with("default")),
             "the desktop crate has no default features"
         );
-        // Neither gate implies the other: removing the preview gate leaves M2a off.
-        for line in features.lines().map(str::trim) {
-            if line.starts_with("copilot-preview") || line.starts_with("copilot-tasks") {
-                assert!(line.ends_with("= []"), "{line}");
-            }
-        }
+        // No gate implies another: removing the preview gate leaves M2a off, and M2a leaves M2b
+        // off.
+        let gates: Vec<&str> = features
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("copilot-"))
+            .collect();
+        assert_eq!(
+            gates,
+            [
+                "copilot-preview = []",
+                "copilot-tasks = []",
+                "copilot-commands = []"
+            ]
+        );
     }
 }

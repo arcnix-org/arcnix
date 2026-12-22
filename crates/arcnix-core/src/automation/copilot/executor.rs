@@ -38,6 +38,12 @@ use super::args::{self, Unfit};
 use super::canonical::{args_digest, canonical, digest};
 use super::redaction::{Ambiguous, Redactor};
 
+mod runs;
+pub use runs::{
+    Approval, Approved, Asks, Authority, Commands, OUTPUT_TAIL, Output, Password, RUN_PREPARE, Run,
+    RunCard, RunEnd, RunGate, RunTicket, Submission,
+};
+
 /// The window of a call that names none: the registration's `call_timeout_ms`.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_millis(180_000);
 /// Kept free at the end of a call's window to report the result (design: Deadlines).
@@ -76,9 +82,10 @@ pub const M1_TOOLS: [&str; 10] = [
     "arcnix.command.draft",
 ];
 
-/// Every tool Arcnix answers: M1's, and M2a's task proposal. A session registers those its
-/// server's permission allows (see [`super::servers::tools`]).
-pub const TOOLS: [&str; 11] = [
+/// Every tool Arcnix answers: M1's, M2a's task proposal and M2b's command. A session registers
+/// those its server's permission allows (see [`super::servers::tools`] and
+/// [`super::servers::may_run_commands`]).
+pub const TOOLS: [&str; 12] = [
     M1_TOOLS[0],
     M1_TOOLS[1],
     M1_TOOLS[2],
@@ -90,6 +97,7 @@ pub const TOOLS: [&str; 11] = [
     M1_TOOLS[8],
     M1_TOOLS[9],
     super::servers::TASK_TOOL,
+    super::servers::RUN_TOOL,
 ];
 
 /// How a permitted tool is gated in a session.
@@ -101,6 +109,8 @@ pub enum ToolClass {
     Content,
     /// A draft card in the panel, or a task proposal; nothing runs.
     Draft,
+    /// A command that runs once the person approved exactly it (M2b).
+    Command,
 }
 
 /// A server identity and the SSH connection it is reached through.
@@ -180,6 +190,12 @@ pub enum Kind {
     NoShell,
     /// The server's SSH connection offers no file access (SFTP): asking again cannot help.
     NoFiles,
+    /// A command did not run.
+    NotRun,
+    /// The account cannot run commands as administrator.
+    SudoUnavailable,
+    /// A command was sent, and its result is not known.
+    OutcomeUnknown,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
@@ -203,6 +219,9 @@ impl Kind {
             Self::AmbiguousRange => "ambiguous_range",
             Self::NoShell => "shell_unavailable",
             Self::NoFiles => "sftp_unavailable",
+            Self::NotRun => "not_run",
+            Self::SudoUnavailable => "sudo_unavailable",
+            Self::OutcomeUnknown => "outcome_unknown",
         }
     }
 
@@ -256,6 +275,15 @@ impl Kind {
             Self::NoFiles => {
                 "This server's SSH connection offers no file access (SFTP), so Arcnix cannot list \
                  or read its files. Do not call the file tools for it again."
+            }
+            Self::NotRun => "The command did not run: it was never sent to the server.",
+            Self::SudoUnavailable => {
+                "The command did not run: this account could not become administrator on the server."
+            }
+            Self::OutcomeUnknown => {
+                "The command was sent, but its result is not known: it may have run, or may still \
+                 be running. Do not send it again. Tell the person, and suggest how to check what \
+                 it did."
             }
         }
     }
@@ -423,6 +451,8 @@ pub enum Handled {
     Reading,
     /// A card is open for the person.
     Asking(Box<Card>),
+    /// A command's card is open for the person (M2b).
+    AskingRun(Box<RunCard>),
     /// The result was written: `None` with the data, or the error kind. A written result is not
     /// necessarily acknowledged by the runtime.
     Answered(Option<Kind>),
@@ -574,6 +604,12 @@ pub trait ToolHost: Send + Sync + 'static {
     /// trust changed, or the runtime was retired. It must not wait for a read in progress, which
     /// should then fail fast.
     fn close(&self, _link: Link, _identity: &Identity) {}
+    /// Runs one approved command on the server `run` names, on a thread of its own (M2b). The host
+    /// gets the command from [`RunGate::submit`], when the server is ready to take it, sends it at
+    /// most once, and never tries again. A host that cannot run commands refuses.
+    fn run(&self, _run: &Run<'_>) -> (RunEnd, Output) {
+        (RunEnd::Refused(Kind::NotRun), Output::default())
+    }
 }
 
 /// Writes `peer/tool/result` requests. It is called under the executor's lock, so it must only
@@ -599,6 +635,10 @@ struct Binding {
 enum State {
     Reading,
     Asking,
+    /// A command the person approved, which was not sent yet.
+    Approved,
+    /// A command that was sent: it is answered when it ends, and nothing else ends it.
+    Running,
     /// Answered with the data (`None`) or an error kind; `delivered` is false when the write
     /// failed.
     Answered {
@@ -610,6 +650,13 @@ enum State {
     Void,
 }
 
+impl State {
+    /// Whether the call still waits for its answer, and its binding must hold.
+    fn is_open(&self) -> bool {
+        matches!(self, Self::Reading | Self::Asking | Self::Approved)
+    }
+}
+
 struct Record {
     call: Call,
     binding: Binding,
@@ -619,6 +666,8 @@ struct Record {
     /// While it is read: when the read must have finished, what a late read is answered, and
     /// the flag that tells the reader to stop.
     read: Option<Reading>,
+    /// For a command: its operation, card and progress.
+    run: Option<runs::RunRecord>,
 }
 
 struct Reading {
@@ -659,6 +708,8 @@ pub struct Executor<H, S> {
     inner: Mutex<Inner>,
     host: Arc<H>,
     sink: Arc<S>,
+    /// Set only where commands may run (M2b).
+    commands: OnceLock<Commands>,
 }
 
 impl<H: ToolHost, S: ResultSink> Executor<H, S> {
@@ -673,6 +724,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             }),
             host,
             sink,
+            commands: OnceLock::new(),
         }
     }
 
@@ -821,7 +873,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 match bound {
                     // Without the app's confirmation only after an allowed repeat, once.
                     Ok(binding)
-                        if binding.class == ToolClass::Content
+                        if matches!(binding.class, ToolClass::Content | ToolClass::Command)
                             && !call.confirm_required
                             && !inner.reruns.remove(&rerun) =>
                     {
@@ -856,6 +908,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     state: State::Reading,
                     card: None,
                     read: None,
+                    run: None,
                 },
             );
             match (problem, args) {
@@ -893,6 +946,9 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                             other => other,
                         },
                     )
+                }
+                (None, Some(args @ Args::Run { .. })) => {
+                    Err(self.prepare_run(&mut inner, &call, &identity, args, now))
                 }
                 // A draft reads nothing: it is answered at once and shown.
                 (None, Some(Args::Draft { command, reason })) => {
@@ -996,7 +1052,9 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             State::Reading => {}
             State::Cancelled => return Handled::Silent(Silent::Cancelled),
             State::Void => return Handled::Silent(Silent::StaleConnection),
-            State::Asking | State::Answered { .. } => return Handled::Silent(Silent::Late),
+            State::Asking | State::Approved | State::Running | State::Answered { .. } => {
+                return Handled::Silent(Silent::Late);
+            }
         }
         let call = record.call.clone();
         let args = &ticket.args;
@@ -1044,7 +1102,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     return self.answer(&mut inner, call_id, Err(Kind::AmbiguousRange));
                 }
             },
-            ToolClass::Metadata | ToolClass::Draft => redactor.value(&result),
+            ToolClass::Metadata | ToolClass::Draft | ToolClass::Command => redactor.value(&result),
         };
         // Redacted whole, then held to the tool's limits, then said how partial it is: the card
         // previews exactly what the model would get, the report included.
@@ -1056,7 +1114,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     ToolClass::Content => {
                         args::visible_redactions(args, &result, &fitted, redactions)
                     }
-                    ToolClass::Metadata | ToolClass::Draft => redactions,
+                    ToolClass::Metadata | ToolClass::Draft | ToolClass::Command => redactions,
                 };
                 if class != ToolClass::Draft {
                     args::report(&mut fitted, redactions);
@@ -1130,10 +1188,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         else {
             return Handled::Silent(Silent::NotPending);
         };
-        let card = record.card.clone().expect("an asking record has a card");
+        let card = record.card.clone();
         if decision == Decision::Decline {
             return self.answer(&mut inner, call_id, Err(Kind::Declined));
         }
+        // A command has no such card: only [`Self::approve_run`] approves one.
+        let Some(card) = card else {
+            return Handled::Silent(Silent::NotPending);
+        };
         if let Err(kind) = inner.revalidate(call_id, now) {
             return self.settle(&mut inner, call_id, kind);
         }
@@ -1148,9 +1210,17 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     pub fn cancel(&self, call_id: &str) -> bool {
         let mut inner = self.lock();
         match inner.records.get_mut(call_id) {
-            Some(record) if matches!(record.state, State::Reading | State::Asking) => {
+            Some(record) if record.state.is_open() => {
                 record.state = State::Cancelled;
                 record.stop_reading();
+                self.end_unsent(record);
+                true
+            }
+            // Its command was sent: the runtime wants no answer, and the journal still gets its
+            // end. Told to stop, it is unknown unless the server reported its end first.
+            Some(record) if record.state == State::Running => {
+                record.state = State::Cancelled;
+                record.stop_run();
                 true
             }
             _ => false,
@@ -1169,15 +1239,15 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let mut inner = self.lock();
         inner.context.generation = generation;
         inner.context.retired = false;
-        inner.void_where(|record| record.binding.generation != generation)
+        self.void(&mut inner, |record| record.binding.generation != generation)
     }
 
-    /// The current connection is being replaced: nothing more is sent on it. Returns the call ids
-    /// voided.
-    /// A turn ended: its usage is forgotten.
-    pub fn turn_ended(&self, session_id: &str, turn_id: &str) {
+    /// A turn ended: its usage is forgotten, and the commands it asked for that were not sent never
+    /// will be. Returns those calls' ids.
+    pub fn turn_ended(&self, session_id: &str, turn_id: &str) -> Vec<String> {
         let turn = (session_id.to_owned(), turn_id.to_owned());
         self.lock().turns.remove(&turn);
+        self.end_turn_runs(session_id, turn_id)
     }
 
     /// The person allowed a repeat: one call matching it may be read without the app's
@@ -1197,12 +1267,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         self.lock().reruns.remove(rerun);
     }
 
+    /// The current connection is being replaced: nothing more is sent on it. Returns the call ids
+    /// voided.
     pub fn retire(&self) -> Vec<String> {
         let mut inner = self.lock();
         inner.context.retired = true;
         inner.turns.clear();
         inner.reruns.clear();
-        inner.void_where(|_| true)
+        self.void(&mut inner, |_| true)
     }
 
     /// New settings: their revision and recipient. Open cards bound to the old ones are answered.
@@ -1267,7 +1339,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let open: Vec<String> = inner
             .records
             .iter()
-            .filter(|(_, record)| matches!(record.state, State::Asking | State::Reading))
+            .filter(|(_, record)| record.state.is_open())
             .map(|(call_id, _)| call_id.clone())
             .collect();
         let mut answered = Vec::new();
@@ -1298,6 +1370,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 if let Some(record) = inner.records.get_mut(call_id) {
                     record.state = State::Void;
                     record.stop_reading();
+                    self.end_unsent(record);
                 }
                 Handled::Silent(Silent::StaleConnection)
             }
@@ -1337,11 +1410,30 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         };
         record.card = None;
         record.stop_reading();
+        self.end_unsent(record);
         handled
     }
 
+    /// Ends the open calls `affected` selects without answering them. Returns their ids.
+    fn void(&self, inner: &mut Inner, affected: impl Fn(&Record) -> bool) -> Vec<String> {
+        let mut voided = Vec::new();
+        for (call_id, record) in &mut inner.records {
+            if record.state.is_open() && affected(record) {
+                record.state = State::Void;
+                record.card = None;
+                record.stop_reading();
+                self.end_unsent(record);
+                voided.push(call_id.clone());
+            }
+        }
+        voided
+    }
+
     fn replay(&self, inner: &Inner, generation: u64, call: &Call) -> Handled {
-        let outcome = match inner.records.get(&call.call_id).map(|record| &record.state) {
+        let record = inner.records.get(&call.call_id);
+        let run = record.and_then(|record| self.replay_run(record));
+        let outcome = match record.map(|record| &record.state) {
+            _ if run.is_some() => run.expect("checked"),
             Some(State::Answered {
                 kind: None,
                 delivered: true,
@@ -1404,24 +1496,11 @@ enum Revalidation {
 }
 
 impl Inner {
-    /// Whether a call is still being read or asked.
+    /// Whether a call still waits for its one answer.
     fn is_live(&self, call_id: &str) -> bool {
         self.records
             .get(call_id)
-            .is_some_and(|record| matches!(record.state, State::Reading | State::Asking))
-    }
-
-    fn void_where(&mut self, affected: impl Fn(&Record) -> bool) -> Vec<String> {
-        let mut voided = Vec::new();
-        for (call_id, record) in &mut self.records {
-            if matches!(record.state, State::Reading | State::Asking) && affected(record) {
-                record.state = State::Void;
-                record.card = None;
-                record.stop_reading();
-                voided.push(call_id.clone());
-            }
-        }
-        voided
+            .is_some_and(|record| record.state.is_open() || record.state == State::Running)
     }
 
     /// The binding of a new call, or why the call cannot be bound.
@@ -1492,7 +1571,18 @@ impl Inner {
         if session.tools.get(&call.name) != Some(&binding.class) {
             return fail(Kind::NotPermitted);
         }
-        if record.card.as_ref().is_some_and(|card| now > card.expires) {
+        let expires = match record.state {
+            State::Asking => record.run_expires(),
+            // Approved in time: the step that sends it has a deadline of its own.
+            _ => None,
+        };
+        if record
+            .card
+            .as_ref()
+            .map(|card| card.expires)
+            .or(expires)
+            .is_some_and(|expires| now > expires)
+        {
             return fail(Kind::Expired);
         }
         Ok(())
@@ -2382,7 +2472,7 @@ mod tests {
             rig.deliver(&forged),
             Handled::Answered(Some(Kind::NotApproved))
         );
-        let unknown = frame("S", "arcnix.server.run", json!({"command": "id"}));
+        let unknown = frame("S", "arcnix.server.reboot", json!({"command": "id"}));
         assert_eq!(
             rig.deliver(&unknown),
             Handled::Answered(Some(Kind::NotApproved))

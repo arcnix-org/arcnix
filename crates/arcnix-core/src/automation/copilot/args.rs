@@ -60,6 +60,9 @@ pub const REASON_MAX_BYTES: usize = 1_024;
 pub const TASK_NAME_MAX_BYTES: usize = 200;
 /// A task proposal's script, at most: the task dialog's own limit (`validate_command`).
 pub const SCRIPT_MAX_BYTES: usize = 8_192;
+/// How long a command may run, in seconds, when the call does not say, and at most (M2b).
+pub const RUN_SECS_DEFAULT: u64 = 30;
+pub const RUN_SECS_MAX: u64 = 120;
 /// A file version token, at most.
 pub const VERSION_MAX_BYTES: usize = 128;
 /// A text field of a service's status, at most.
@@ -124,6 +127,13 @@ pub enum Args {
         script: String,
         administrator: bool,
     },
+    /// One command to run once the person approved exactly it (M2b).
+    Run {
+        command: String,
+        reason: String,
+        administrator: bool,
+        timeout_secs: u64,
+    },
 }
 
 impl Args {
@@ -141,6 +151,7 @@ impl Args {
             Self::Terminal { .. } => "arcnix.terminal.read",
             Self::Draft { .. } => "arcnix.command.draft",
             Self::Task { .. } => super::servers::TASK_TOOL,
+            Self::Run { .. } => super::servers::RUN_TOOL,
         }
     }
 
@@ -152,7 +163,8 @@ impl Args {
             | Self::Services
             | Self::ServiceStatus { .. }
             | Self::Disks
-            | Self::Logs { .. } => Needs::Commands,
+            | Self::Logs { .. }
+            | Self::Run { .. } => Needs::Commands,
             Self::List { .. } | Self::Read { .. } => Needs::Files,
             Self::Context | Self::Terminal { .. } | Self::Draft { .. } | Self::Task { .. } => {
                 Needs::Neither
@@ -219,6 +231,7 @@ fn declared(tool: &str) -> Option<&'static [&'static str]> {
         "arcnix.terminal.read" => &["tab", "lines"],
         "arcnix.command.draft" => &["command", "reason"],
         "arcnix.task.propose" => &["name", "purpose", "script", "administrator"],
+        "arcnix.server.run" => &["command", "reason", "administrator", "timeout_secs"],
         _ => return None,
     })
 }
@@ -277,6 +290,12 @@ pub fn parse(tool: &str, args: &Value) -> Result<Args, Invalid> {
             purpose: required(fields.text("purpose", REASON_MAX_BYTES)?, "purpose")?,
             script: required(fields.script("script")?, "script")?,
             administrator: fields.boolean("administrator")?.unwrap_or(false),
+        },
+        "arcnix.server.run" => Args::Run {
+            command: required(fields.text("command", COMMAND_MAX_BYTES)?, "command")?,
+            reason: required(fields.text("reason", REASON_MAX_BYTES)?, "reason")?,
+            administrator: fields.boolean("administrator")?.unwrap_or(false),
+            timeout_secs: fields.count("timeout_secs", RUN_SECS_DEFAULT, RUN_SECS_MAX)?,
         },
         _ => return Err(Invalid::UnknownTool),
     })
@@ -586,7 +605,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [&str; 11] = super::super::executor::TOOLS;
+    const ALL: [&str; 12] = super::super::executor::TOOLS;
 
     /// F2: every partial view says so, and nothing else does.
     #[test]
@@ -668,8 +687,54 @@ mod tests {
                 "purpose": "Compress application logs older than 30 days.",
                 "script": "set -eu\nfind /var/log/app -name '*.log' -mtime +30 -exec gzip {} +",
             }),
+            "arcnix.server.run" => json!({
+                "command": "systemctl restart nginx",
+                "reason": "It stopped after the certificate was renewed.",
+            }),
             _ => json!({}),
         }
+    }
+
+    /// A command: one line, with a bounded time, and an administrator flag that is false unless
+    /// given.
+    #[test]
+    fn a_command_is_one_bounded_line() {
+        let with = |field: &str, value: Value| {
+            let mut args = valid("arcnix.server.run");
+            args[field] = value;
+            parse("arcnix.server.run", &args)
+        };
+        assert_eq!(
+            with("command", json!("  echo 'a  b' \\ ")),
+            Ok(Args::Run {
+                command: "  echo 'a  b' \\ ".into(),
+                reason: "It stopped after the certificate was renewed.".into(),
+                administrator: false,
+                timeout_secs: RUN_SECS_DEFAULT,
+            })
+        );
+        for refused in [
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "a\tb",
+            "\u{1b}[2J",
+            "echo \u{202E}txt.exe",
+            "rm\u{200B} -rf",
+        ] {
+            let refused = with("command", json!(refused));
+            assert_eq!(refused, Err(Invalid::Characters("command")));
+        }
+        assert_eq!(with("command", json!(" ")), Err(Invalid::Empty("command")));
+        assert!(with("command", json!("x".repeat(COMMAND_MAX_BYTES))).is_ok());
+        let long = with("command", json!("x".repeat(COMMAND_MAX_BYTES + 1)));
+        assert_eq!(long, Err(Invalid::TooLong("command")));
+        for seconds in [0, RUN_SECS_MAX + 1] {
+            let refused = with("timeout_secs", json!(seconds));
+            assert_eq!(refused, Err(Invalid::Range("timeout_secs")));
+        }
+        let missing = parse("arcnix.server.run", &json!({"command": "uptime"}));
+        assert_eq!(missing, Err(Invalid::Missing("reason")));
     }
 
     /// Each tool takes its documented arguments, and nothing else: no server selector, no field of
@@ -689,7 +754,7 @@ mod tests {
             }
         }
         assert_eq!(
-            parse("arcnix.server.run", &json!({})),
+            parse("arcnix.server.reboot", &json!({})),
             Err(Invalid::UnknownTool)
         );
         assert_eq!(

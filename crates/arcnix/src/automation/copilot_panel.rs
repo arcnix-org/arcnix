@@ -947,7 +947,7 @@ fn level_label(level: Level) -> &'static str {
 }
 
 /// Arcnix's tools by the name the panel shows, and what it says while one runs.
-const TOOLS: [(&str, &str, &str); 11] = [
+const TOOLS: [(&str, &str, &str); 12] = [
     (
         "arcnix.context.get",
         "Server context",
@@ -983,6 +983,7 @@ const TOOLS: [(&str, &str, &str); 11] = [
         "Drafting a command…",
     ),
     ("arcnix.task.propose", "Task proposal", "Preparing a task…"),
+    ("arcnix.server.run", "Command", "Asking to run a command…"),
 ];
 
 /// The tool `name` names, however the runtime spelled it (`arcnix.server.disks`,
@@ -1165,6 +1166,8 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
                 rows.push((index, Row::Answer(item.clone())));
             }
             Item::Task { proposal, .. } => rows.push((index, Row::Task(proposal.clone()))),
+            // Its card is not built yet, and nothing here can approve a command (M2b).
+            Item::Run { .. } => {}
             Item::Thinking { .. } | Item::Tool { .. } => {
                 if !matches!(rows.last(), Some((_, Row::Activity(_)))) {
                     rows.push((index, Row::Activity(Activity::default())));

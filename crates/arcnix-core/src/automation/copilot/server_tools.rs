@@ -108,9 +108,11 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
                 .map_err(failed)?;
             file_range(path, &bytes, &version, *start, *end)
         }
-        Args::Context | Args::Terminal { .. } | Args::Draft { .. } | Args::Task { .. } => {
-            Err("This tool does not read the server.".into())
-        }
+        Args::Context
+        | Args::Terminal { .. }
+        | Args::Draft { .. }
+        | Args::Task { .. }
+        | Args::Run { .. } => Err("This tool does not read the server.".into()),
     }
 }
 

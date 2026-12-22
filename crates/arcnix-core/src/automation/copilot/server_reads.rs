@@ -32,7 +32,9 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::args::Needs;
-use super::executor::{Fetch, Identity, Link, ToolHost};
+use super::executor::{
+    Fetch, Identity, Kind, Link, Output, Run, RunEnd, RunGate, Submission, ToolHost,
+};
 use crate::config::model::ServerProfile;
 use crate::connection::remote::{Interrupter, PendingConnection, RemoteSession};
 
@@ -87,6 +89,10 @@ pub trait Connect: Send + Sync + 'static {
     fn read(&self, session: &mut Self::Session, read: &Fetch<'_>) -> Result<Value, String>;
     /// Secrets the server's output must never carry to the model: what it authenticated with.
     fn secrets(&self) -> Vec<String>;
+    /// Runs one approved command through `session`, opened for it alone.
+    fn run(&self, _session: &mut Self::Session, _run: &Run<'_>) -> (RunEnd, Output) {
+        (RunEnd::Refused(Kind::NotRun), Output::default())
+    }
     /// Whether `session` still answers, asked only after one of its reads failed: one that does
     /// not is dropped, so the link's next read opens a new one.
     fn alive(&self, session: &mut Self::Session) -> bool;
@@ -167,6 +173,17 @@ impl Connect for SshOpener {
             _ => {}
         }
         super::server_tools::read(session, read)
+    }
+
+    /// The server must run commands at all: a Git-only or SFTP-only account is refused before the
+    /// command exists here.
+    fn run(&self, session: &mut RemoteSession, run: &Run<'_>) -> (RunEnd, Output) {
+        let refused = |kind| (RunEnd::Refused(kind), Output::default());
+        match session.command_shell() {
+            Ok(true) => super::server_runs::run(session, run),
+            Ok(false) => refused(Kind::NoShell),
+            Err(_) => refused(Kind::NotConnected),
+        }
     }
 
     /// One SFTP round trip on the channel file reads use, or an SSH keepalive where the
@@ -451,6 +468,45 @@ impl<C: Connect> ToolHost for ServerReads<C> {
 
     fn current_secrets(&self, identity: &Identity) -> Option<Vec<String>> {
         self.opener(identity).map(|(_, opener)| opener.secrets())
+    }
+
+    /// Opens a session for this command alone, as the identity it was approved for, and closes it
+    /// after. The connection must still be the server's when the command is sent. The command
+    /// outlives a server connection that ends later: its own session goes on to its end.
+    fn run(&self, run: &Run<'_>) -> (RunEnd, Output) {
+        struct Current<'a, C: Connect>(&'a ServerReads<C>, &'a Run<'a>, u64);
+        impl<C: Connect> RunGate for Current<'_, C> {
+            fn submit(&self) -> Result<Submission, Kind> {
+                let Self(reads, run, registration) = self;
+                match reads.opener(run.identity) {
+                    Some((now, _)) if now == *registration => run.gate.submit(),
+                    _ => Err(Kind::NotConnected),
+                }
+            }
+            fn started(&self) {
+                self.1.gate.started();
+            }
+        }
+        let refused = |kind| (RunEnd::Refused(kind), Output::default());
+        let Some((registration, opener)) = self.opener(run.identity) else {
+            return refused(Kind::NotConnected);
+        };
+        if run.cancel.load(Ordering::Acquire) {
+            return refused(Kind::Cancelled);
+        }
+        let Ok((mut session, interrupt)) = opener.open() else {
+            return refused(Kind::NotConnected);
+        };
+        let gate = Current(self, run, registration);
+        let ended = opener.run(
+            &mut session,
+            &Run {
+                gate: &gate,
+                ..*run
+            },
+        );
+        interrupt();
+        ended
     }
 
     fn close(&self, link: Link, _: &Identity) {

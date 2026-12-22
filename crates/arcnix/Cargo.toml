@@ -25,6 +25,10 @@ copilot-preview = []
 # default "Ask before reading content". Separate from copilot-preview, so removing that gate never
 # turns this on. Off in every release until M2a's acceptance criteria pass.
 copilot-tasks = []
+# Lets the copilot ask to run commands (Octos M2b), on servers the person allowed it on. Separate from
+# both gates above. Off in every release until M2b's acceptance criteria pass; its approval card is not
+# built yet.
+copilot-commands = []
 
 [dependencies]
 portable-pty.workspace = true

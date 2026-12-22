@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::canonical::canonical;
-use super::executor::{Fetch, Identity, Kind, Link, ReadTicket, ToolHost};
+use super::executor::{Fetch, Handled, Identity, Kind, Link, Output, ReadTicket, RunEnd, ToolHost};
 
 /// Reads a lane holds, the one in progress included (owner decision D2: one running, four
 /// waiting).
@@ -58,6 +58,17 @@ const RECHECK: Duration = Duration::from_millis(50);
 pub struct ReadDone {
     pub ticket: ReadTicket,
     pub result: Result<Value, Kind>,
+}
+
+/// An approved command that ended (M2b). Its call was already answered and its end journaled, on
+/// the thread it ran on; this only tells the panel.
+#[derive(Debug)]
+pub struct RunDone {
+    pub session_id: String,
+    pub call_id: String,
+    pub handled: Handled,
+    pub end: RunEnd,
+    pub output: Output,
 }
 
 /// A lane per identity: server, account, SSH connection generation and the identity it
@@ -106,6 +117,8 @@ struct Shared<H> {
     threads: AtomicUsize,
     next: AtomicU64,
     ready: Mutex<VecDeque<ReadDone>>,
+    /// Commands that ended. The person approved each, so there are few.
+    runs: Mutex<Vec<RunDone>>,
     room: Condvar,
     /// Whether a wakeup is on its way: one is enough however many results wait.
     signalled: AtomicBool,
@@ -170,6 +183,7 @@ impl<H: ToolHost> Pool<H> {
                 threads: AtomicUsize::new(0),
                 next: AtomicU64::new(1),
                 ready: Mutex::new(VecDeque::new()),
+                runs: Mutex::new(Vec::new()),
                 room: Condvar::new(),
                 signalled: AtomicBool::new(false),
                 waker: Mutex::new(None),
@@ -189,7 +203,13 @@ impl<H: ToolHost> Pool<H> {
             .waker
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(waker));
-        if !self.shared.ready().is_empty() {
+        let runs = !self
+            .shared
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if runs || !self.shared.ready().is_empty() {
             self.shared.signalled.store(false, Ordering::Release);
             self.shared.wake();
         }
@@ -209,6 +229,30 @@ impl<H: ToolHost> Pool<H> {
             self.shared.wake();
         }
         taken
+    }
+
+    /// Keeps the end of a command until the copilot's thread takes it, and wakes that thread.
+    pub fn run_ended(&self, done: RunDone) {
+        let mut runs = self
+            .shared
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        runs.push(done);
+        drop(runs);
+        self.shared.wake();
+    }
+
+    /// The commands that ended since the last call. Called after [`Self::take_ready`], which lets
+    /// the next one wake the thread again.
+    pub fn take_runs(&self) -> Vec<RunDone> {
+        std::mem::take(
+            &mut *self
+                .shared
+                .runs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Results waiting to be taken.

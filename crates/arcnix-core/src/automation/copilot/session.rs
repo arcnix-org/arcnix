@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use super::args::{
     COMMAND_MAX_BYTES, FILE_LINES_DEFAULT, FILE_LINES_MAX, LOG_LINES_DEFAULT, LOG_LINES_MAX,
-    PATH_MAX_BYTES, REASON_MAX_BYTES, SCRIPT_MAX_BYTES, TAB_MAX_BYTES, TASK_NAME_MAX_BYTES,
-    TERMINAL_LINES_DEFAULT, TERMINAL_LINES_MAX, UNIT_MAX_BYTES,
+    PATH_MAX_BYTES, REASON_MAX_BYTES, RUN_SECS_DEFAULT, RUN_SECS_MAX, SCRIPT_MAX_BYTES,
+    TAB_MAX_BYTES, TASK_NAME_MAX_BYTES, TERMINAL_LINES_DEFAULT, TERMINAL_LINES_MAX, UNIT_MAX_BYTES,
 };
 use super::connection::{CallError, Connection};
 use super::conversations::{Cursor, Index, Opening, Refused};
@@ -47,15 +47,25 @@ pub fn model_name(tool: &str) -> String {
 }
 
 /// What each M1 tool declares (design: Tools, catalog by phase). Content tools are `outward` and
-/// confirmed by Arcnix's own card; drafts `act`; everything else reads metadata.
+/// confirmed by Arcnix's own card; drafts `act`; the command is `destructive` and confirmed by
+/// Arcnix's own card; everything else reads metadata.
 fn declaration(tool: &str, class: ToolClass) -> Value {
     let (description, input_schema) = schema(tool);
     let mut declaration = json!({
         "name": tool,
         "description": description,
         "input_schema": input_schema,
-        "risk": if class == ToolClass::Draft { "act" } else { "read" },
+        "risk": match class {
+            ToolClass::Draft => "act",
+            ToolClass::Command => "destructive",
+            ToolClass::Metadata | ToolClass::Content => "read",
+        },
     });
+    // Arcnix's own card confirms it. Whatever the runtime asked or skipped, Arcnix runs nothing
+    // without its own approval of exactly this call.
+    if class == ToolClass::Command {
+        declaration["confirm"] = json!("app");
+    }
     if class == ToolClass::Content {
         declaration["outward"] = json!(true);
         declaration["confirm"] = json!("app");
@@ -206,6 +216,33 @@ fn schema(tool: &str) -> (&'static str, Value) {
                     },
                 }),
                 &["name", "purpose", "script"],
+            ),
+        ),
+        "arcnix.server.run" => (
+            "Ask to run one command on this server. The person sees exactly this command and must approve it; it then runs once, in the SSH account's shell, with no terminal and no input. You get its exit code, duration and output sizes, never its output. Never repeat a command whose outcome is unknown. For several commands or a script, propose a task instead when that tool is available.",
+            object(
+                json!({
+                    "command": text(
+                        COMMAND_MAX_BYTES,
+                        "One command line, shown and run exactly as written: no line breaks, tabs \
+                         or other control characters. It must end by itself and ask nothing. Never \
+                         include passwords or tokens",
+                    ),
+                    "reason": text(REASON_MAX_BYTES, "Why it should run, in one line"),
+                    "administrator": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Whether it must run as an administrator (sudo). The person \
+                                        enters any password in Arcnix",
+                    },
+                    "timeout_secs": {
+                        "type": "integer", "minimum": 1, "maximum": RUN_SECS_MAX,
+                        "default": RUN_SECS_DEFAULT,
+                        "description": "How long it may run. One that takes longer has an unknown \
+                                        outcome",
+                    },
+                }),
+                &["command", "reason"],
             ),
         ),
         _ => ("", none()),

@@ -194,6 +194,41 @@ pub fn tools(permission: Permission, changes: bool) -> BTreeMap<String, ToolClas
     tools
 }
 
+/// The M2b tool: one command, run only after the person approved exactly it (design: Commands).
+pub const RUN_TOOL: &str = "arcnix.server.run";
+
+/// The person allowed the copilot to ask to run commands on a server (M2b), for one identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandGrant {
+    identity: Identity,
+}
+
+/// Whether the copilot may ask to run a command on `profile` at `identity` (M2b): the one policy
+/// behind the tool's registration and the check in the step that sends a command. All of these
+/// must hold:
+///
+/// - `commands`, the build's gate (the desktop's `copilot-commands` feature);
+/// - a grant the person gave for exactly this identity. A server never set, or whose address,
+///   account or host key changed, has none. Allowing task proposals (M2a) never gives one;
+/// - the "Ask before reading content" level, so lowering the level takes commands away too.
+///
+/// It lets the copilot ask, and nothing more: each command still needs its own approval.
+pub fn may_run_commands(profile: &ServerProfile, identity: &Identity, commands: bool) -> bool {
+    commands
+        && profile
+            .copilot_commands
+            .as_ref()
+            .is_some_and(|grant| grant.identity == *identity)
+        && permission(profile, identity).level == Level::AskBeforeContent
+}
+
+/// Allows or stops the copilot asking to run commands on `profile` at `identity`.
+pub fn allow_commands(profile: &mut ServerProfile, identity: &Identity, allow: bool) {
+    profile.copilot_commands = allow.then(|| CommandGrant {
+        identity: identity.clone(),
+    });
+}
+
 /// The M2a tool: a task proposal for the person to review (design: Tools, catalog by phase).
 pub const TASK_TOOL: &str = "arcnix.task.propose";
 
@@ -285,6 +320,48 @@ mod tests {
             .trust_host(&profile.host, 22, &fingerprint(43))
             .unwrap();
         assert_ne!(identity(&config, &profile).unwrap(), first);
+    }
+
+    /// M2b's own policy: the build's gate, a grant for exactly this identity and the default level,
+    /// all of them. Nothing M2a allows gives it, and what a preview of M2a saved does not either.
+    #[test]
+    fn commands_need_their_own_grant_for_the_identity() {
+        let (mut config, mut profile) = setup();
+        let first = identity(&config, &profile).unwrap();
+        for changes in [false, true] {
+            assert!(!tools(permission(&profile, &first), changes).contains_key(RUN_TOOL));
+        }
+        assert!(!may_run_commands(&profile, &first, true), "never granted");
+        allow_commands(&mut profile, &first, true);
+        assert!(may_run_commands(&profile, &first, true));
+        assert!(
+            !may_run_commands(&profile, &first, false),
+            "the build's gate"
+        );
+        let saved = serde_json::to_string(&profile).unwrap();
+        let read: ServerProfile = serde_json::from_str(&saved).unwrap();
+        assert!(may_run_commands(&read, &first, true));
+
+        for level in [Level::Off, Level::MetadataOnly] {
+            let mut lowered = profile.clone();
+            let send_names = true;
+            set_permission(&mut lowered, &first, Permission { level, send_names });
+            assert!(!may_run_commands(&lowered, &first, true), "{level:?}");
+        }
+        config
+            .trust_host(&profile.host, 22, &fingerprint(43))
+            .unwrap();
+        let replaced = identity(&config, &profile).unwrap();
+        assert!(!may_run_commands(&profile, &replaced, true));
+        allow_commands(&mut profile, &first, false);
+        assert!(!may_run_commands(&profile, &first, true));
+        assert!(
+            serde_json::to_value(&profile)
+                .unwrap()
+                .get("copilot_commands")
+                .is_none(),
+            "nothing is saved once it is off"
+        );
     }
 
     #[test]

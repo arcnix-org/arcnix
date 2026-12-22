@@ -12,6 +12,7 @@
 //! person did not see (design: Registration lifecycle). Its text goes back to the panel.
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -19,13 +20,15 @@ use serde_json::Value;
 use super::attachments::{Attachment, Source};
 use super::connection::Event;
 use super::conversations::{Index, Refused, Standing};
-use super::executor::{self, Card, Decision, ToolClass, ToolHost};
-use super::reader::ReadDone;
+use super::executor::{self, Card, Decision, Kind, RunCard, ToolClass, ToolHost};
+use super::journal::Journal;
+use super::reader::{ReadDone, RunDone};
 use super::redaction::Redactor;
 use super::runtime::{Layout, Snapshot};
 use super::server_tools;
 use super::servers::{self, Identity, Level};
 use super::session::{Blocked, SendError};
+use super::settings::freshness;
 use super::worker::{Bound, Carried, Checks, Item, Question, RerunCard, Sent, Worker};
 use crate::config::model::ServerProfile;
 use crate::config::store::ConfigStore;
@@ -69,6 +72,13 @@ pub enum Command {
         session: String,
         question_id: String,
         answers: Value,
+    },
+    /// The person approved a command's card, as it was shown to them (M2b). Declining one is
+    /// [`Command::Decide`].
+    ApproveRun(super::executor::Approval),
+    /// Asks an approved command to stop.
+    StopRun {
+        call_id: String,
     },
     /// The person's answer to a re-run card.
     Rerun {
@@ -233,6 +243,8 @@ pub struct ConversationView {
     pub questions: Vec<Question>,
     /// Requests to repeat a read whose outcome is unknown.
     pub reruns: Vec<RerunCard>,
+    /// The commands waiting for the person's approval (M2b).
+    pub runs: Vec<RunCard>,
     pub drafts: Vec<String>,
     pub running: bool,
     /// Whether the session's tools are registered on the current connection.
@@ -274,6 +286,8 @@ pub struct Host<H: ToolHost> {
     /// Whether this build lets the copilot propose tasks (M2a, the desktop's `copilot-tasks`
     /// feature). Without it, no server's sessions register the task proposal.
     changes: bool,
+    /// Whether approved commands may run here (M2b, the desktop's `copilot-commands` feature).
+    commands: bool,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -327,6 +341,34 @@ fn now() -> i64 {
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
+/// Reads the saved configuration in the step that sends a command: the settings, the server's
+/// identity and account, and the person's grant must be what the command was approved under, also
+/// when nothing applied a change yet.
+fn authority(settings: PathBuf, snapshot: Snapshot) -> executor::Authority {
+    Box::new(move |connected| {
+        let current = freshness(&settings).is_ok_and(|now| snapshot.is_current(&now));
+        if !current {
+            return Err(Kind::ConfigChanged);
+        }
+        let config = ConfigStore::at(settings.clone())
+            .load()
+            .map_err(|_| Kind::ConfigChanged)?;
+        let profile = config
+            .servers
+            .iter()
+            .find(|profile| profile.id == connected.server && profile.username == connected.account)
+            .ok_or(Kind::IdentityChanged)?;
+        let identity = servers::identity(&config, profile)
+            .filter(|identity| connected.authenticated.as_ref() == Some(identity))
+            .ok_or(Kind::IdentityChanged)?;
+        if servers::may_run_commands(profile, &identity, true) {
+            Ok(())
+        } else {
+            Err(Kind::NotPermitted)
+        }
+    })
+}
+
 impl<H: ToolHost> Host<H> {
     pub fn new(
         worker: Worker<H>,
@@ -348,7 +390,19 @@ impl<H: ToolHost> Host<H> {
             returned: HashMap::new(),
             transports: HashMap::new(),
             changes: false,
+            commands: false,
         }
+    }
+
+    /// Lets this host register the command tool where a server allows it, and run what the person
+    /// approves (M2b). `journal` outlives the host: commands do.
+    pub fn with_commands(mut self, journal: Arc<Mutex<Journal>>) -> Self {
+        self.worker.enable_commands(executor::Commands {
+            journal,
+            authority: authority(self.settings.clone(), self.snapshot.clone()),
+        });
+        self.commands = true;
+        self
     }
 
     /// Lets this host register task proposals where a server's level allows them (M2a).
@@ -475,8 +529,12 @@ impl<H: ToolHost> Host<H> {
         if permission.level == Level::Off {
             return Err(Refusal::Off);
         }
+        let mut tools = servers::tools(permission, self.changes);
+        if servers::may_run_commands(&profile, &identity, self.commands) {
+            tools.insert(servers::RUN_TOOL.to_owned(), executor::ToolClass::Command);
+        }
         Ok(Target {
-            tools: servers::tools(permission, self.changes),
+            tools,
             identity,
             profile,
         })
@@ -831,6 +889,23 @@ impl<H: ToolHost> Host<H> {
                 self.worker.decide(&call_id, decision);
                 Ok(Done::Nothing)
             }
+            Command::ApproveRun(approval) => {
+                // The card's session must still hold, as saved now.
+                let session = self
+                    .worker
+                    .runs()
+                    .find(|card| card.call_id == approval.call_id)
+                    .map(|card| card.session_id.clone());
+                if let Some(session) = session {
+                    self.refresh_session(&session);
+                }
+                self.worker.approve_run(approval, Instant::now());
+                Ok(Done::Nothing)
+            }
+            Command::StopRun { call_id } => {
+                self.worker.stop_run(&call_id);
+                Ok(Done::Nothing)
+            }
             Command::Rerun { approval_id, allow } => {
                 if allow {
                     // Allow lets a read through: the card's session must still hold, as saved now.
@@ -980,6 +1055,11 @@ impl<H: ToolHost> Host<H> {
         }
     }
 
+    /// An approved command ended, perhaps one an earlier runtime asked for.
+    pub fn on_run_done(&mut self, done: RunDone) -> String {
+        self.worker.on_run_done(done)
+    }
+
     /// A conversation as the panel shows it, read-only when it is not the server's current
     /// identity's or not bound to the runtime's recipient.
     pub fn view(&self, server: &str, session: &str) -> ConversationView {
@@ -1001,6 +1081,12 @@ impl<H: ToolHost> Host<H> {
             cards: self
                 .worker
                 .cards()
+                .filter(|card| card.session_id == session)
+                .cloned()
+                .collect(),
+            runs: self
+                .worker
+                .runs()
                 .filter(|card| card.session_id == session)
                 .cloned()
                 .collect(),
@@ -1961,6 +2047,252 @@ pub(crate) mod tests {
         host.handle(send(&host, "server-1", Some(&session)))
             .unwrap();
         assert_eq!(proposes(&asked), [true, false]);
+    }
+
+    /// Runs commands without a server, counting them. `ready` is called just before each is taken.
+    #[derive(Default)]
+    struct Runs {
+        executed: Mutex<Vec<String>>,
+        ready: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl ToolHost for Runs {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Err("not in this test".into())
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn run(&self, run: &executor::Run<'_>) -> (executor::RunEnd, executor::Output) {
+            if let Some(ready) = self.ready.lock().unwrap().take() {
+                ready();
+            }
+            let mut output = executor::Output::default();
+            match run.gate.submit() {
+                Ok(command) => self.executed.lock().unwrap().push(command.into_line()),
+                Err(kind) => return (executor::RunEnd::Refused(kind), output),
+            }
+            output.stdout(b"marker-output");
+            let finish = super::super::journal::Finish {
+                exit_code: 0,
+                duration_ms: 1,
+                stdout_bytes: 13,
+                stderr_bytes: 0,
+                complete: true,
+            };
+            (executor::RunEnd::Finished(finish), output)
+        }
+    }
+
+    /// Saves the person's choice about commands for the server as it is saved now.
+    fn save_commands(settings: &std::path::Path, allow: bool) {
+        let store = ConfigStore::at(settings.to_path_buf());
+        let mut config = store.load().unwrap();
+        let identity = servers::identity(&config, &config.servers[0]).unwrap();
+        servers::allow_commands(&mut config.servers[0], &identity, allow);
+        store.save(&config).unwrap();
+    }
+
+    fn commands_host() -> (Host<Runs>, Asked, tempfile::TempDir) {
+        let (host, asked, root) = host_with(Level::AskBeforeContent, Runs::default());
+        let journal = Journal::open(&host.layout.journal(), 1).unwrap();
+        let host = host.with_commands(Arc::new(Mutex::new(journal)));
+        (host, asked, root)
+    }
+
+    fn declares_commands(asked: &Asked) -> bool {
+        let asked = asked.lock().unwrap();
+        let last = asked.iter().rfind(|(m, _)| m == "peer/tools/register");
+        let tools = last.unwrap().1["tools"].as_array().unwrap().clone();
+        tools.iter().any(|tool| {
+            let run = tool["name"] == servers::RUN_TOOL;
+            assert!(!run || (tool["risk"] == "destructive" && tool["confirm"] == "app"));
+            run
+        })
+    }
+
+    /// M2b's gate and the person's own grant are both needed, and what M2a allows gives neither.
+    #[test]
+    fn commands_register_only_with_the_gate_and_a_grant() {
+        for (gate, grant) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (host, asked, _root) = if gate {
+                commands_host()
+            } else {
+                host_with(Level::AskBeforeContent, Runs::default())
+            };
+            let mut host = host.with_changes(true);
+            if grant {
+                save_commands(&host.settings, true);
+            }
+            host.handle(send(&host, "server-1", None)).unwrap();
+            assert_eq!(declares_commands(&asked), gate && grant, "{gate} {grant}");
+        }
+    }
+
+    /// An open command card in a new conversation, which the person was shown.
+    fn with_a_run() -> (Host<Runs>, Asked, tempfile::TempDir, String, RunCard) {
+        let (mut host, asked, root) = commands_host();
+        save_commands(&host.settings, true);
+        host.handle(connected(&host, "server-1", 1)).unwrap();
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        let args = serde_json::json!({"command": "uptime", "reason": "To see the load."});
+        host.on_event(Event::Inbound(super::super::connection::Inbound {
+            generation: host.worker().generation(),
+            seq: 0,
+            method: "peer/tool/call".into(),
+            params: serde_json::json!({
+                "call_id": "call-1", "session_id": session, "turn_id": "T",
+                "tool_call_id": "tc-1", "name": "arcnix.server.run",
+                "args_digest": super::super::canonical::args_digest(&args), "args": args,
+                "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
+            }),
+            id: None,
+            received: std::time::Instant::now(),
+        }));
+        let card = host.view("server-1", &session).runs[0].clone();
+        (host, asked, root, session, card)
+    }
+    fn approve(host: &mut Host<Runs>, card: &RunCard) {
+        let approval = executor::Approval {
+            call_id: card.call_id.clone(),
+            digest: card.digest.clone(),
+            checked_earlier: false,
+            password: None,
+        };
+        host.handle(Command::ApproveRun(approval)).unwrap();
+    }
+    /// What the panel shows of the command once it ended.
+    fn shown(host: &mut Host<Runs>, session: &str) -> super::super::worker::RunShown {
+        use super::super::worker::RunShown;
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            for done in host.worker().pool().take_runs() {
+                host.on_run_done(done);
+            }
+            let view = host.view("server-1", session);
+            assert!(view.runs.is_empty(), "the card is gone");
+            for item in view.items {
+                match item {
+                    Item::Run { shown, .. } if shown != RunShown::Running => return shown,
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < until, "the command did not end");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    fn answers(asked: &Asked) -> Vec<Value> {
+        let asked = asked.lock().unwrap();
+        let results = asked.iter().filter(|(m, _)| m == "peer/tool/result");
+        results.map(|(_, params)| params.clone()).collect()
+    }
+
+    #[test]
+    fn an_approved_command_shows_its_output_and_sends_a_receipt() {
+        use super::super::worker::RunShown;
+        let (mut host, asked, _root, session, card) = with_a_run();
+        assert!(answers(&asked).is_empty());
+        // Allow for a consent card is no approval of a command.
+        let allow = Command::Decide {
+            call_id: card.call_id.clone(),
+            allow: true,
+        };
+        host.handle(allow).unwrap();
+        assert!(
+            host.worker()
+                .pool()
+                .host()
+                .executed
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        approve(&mut host, &card);
+        let RunShown::Finished { output, .. } = shown(&mut host, &session) else {
+            panic!("it finished")
+        };
+        assert_eq!(output.text().0, "marker-output");
+        assert_eq!(
+            *host.worker().pool().host().executed.lock().unwrap(),
+            ["uptime"]
+        );
+        let answers = answers(&asked);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["data"]["exit_code"], 0);
+        assert!(!answers[0].to_string().contains("marker-output"));
+    }
+
+    /// A change that was only saved, after the approval and before the server was ready: nothing
+    /// told the host, and the step that sends reads it itself.
+    #[test]
+    fn a_change_only_saved_stops_an_approved_command() {
+        use super::super::worker::RunShown;
+        type Save = fn(&std::path::Path);
+        let changes: [(&str, Save, Kind); 6] = [
+            (
+                "commands off",
+                |s| save_commands(s, false),
+                Kind::NotPermitted,
+            ),
+            (
+                "level lowered",
+                |s| {
+                    save_server(s, 42, Level::MetadataOnly);
+                    save_commands(s, true);
+                },
+                Kind::NotPermitted,
+            ),
+            (
+                "another host key",
+                |s| {
+                    save_server(s, 43, Level::AskBeforeContent);
+                    save_commands(s, true);
+                },
+                Kind::IdentityChanged,
+            ),
+            (
+                "another account",
+                |s| {
+                    save_server_as(s, 42, Level::AskBeforeContent, "root");
+                    save_commands(s, true);
+                },
+                Kind::IdentityChanged,
+            ),
+            (
+                "server removed",
+                |s| {
+                    let store = ConfigStore::at(s.to_path_buf());
+                    let mut config = store.load().unwrap();
+                    config.servers.clear();
+                    store.save(&config).unwrap();
+                },
+                Kind::IdentityChanged,
+            ),
+            (
+                "unreadable",
+                |s| std::fs::write(s, "{").unwrap(),
+                Kind::ConfigChanged,
+            ),
+        ];
+        for (name, save, kind) in changes {
+            let (mut host, asked, _root, session, card) = with_a_run();
+            let settings = host.settings.clone();
+            let runs = Arc::clone(host.worker().pool().host());
+            *runs.ready.lock().unwrap() = Some(Box::new(move || save(&settings)));
+            approve(&mut host, &card);
+            // The thread it runs on ends before anything else reads the configuration.
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while answers(&asked).is_empty() && Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(answers(&asked)[0]["error"]["kind"], kind.as_str(), "{name}");
+            assert!(runs.executed.lock().unwrap().is_empty(), "{name}");
+            assert_eq!(shown(&mut host, &session), RunShown::NotRun(kind), "{name}");
+        }
     }
 
     /// A proposal on a connected server, then its level lowered and raised again: withdrawn when

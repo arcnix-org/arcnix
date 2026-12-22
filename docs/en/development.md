@@ -106,6 +106,26 @@ The model is told only that the proposal was shown and that nothing ran. Without
 
 Earlier M2a previews had a separate level, Ask before changes, saved as `ask_before_changes`. It is now read as Ask before reading content, and the next save of the configuration writes `ask_before_content`. The names switch and the other levels are unchanged. Builds from before M2a still can't read a file that contains `ask_before_changes`: save it once with a current build first, for example by saving any server or setting.
 
+### Copilot commands (M2b, in progress)
+
+The `copilot-commands` feature is the build gate for letting the copilot ask to run one command. It is off in every release, and neither `copilot-preview` nor `copilot-tasks` enables it. The approval card and the server setting are not built yet, so for now even a build with the feature has no way to allow or approve a command in the app.
+
+What is in place, in `crates/arcnix-core/src/automation/copilot/`:
+
+- `servers.rs`, `may_run_commands`: the policy. A server needs its own grant, saved for its exact identity as `copilot_commands`, and the **Ask before reading content** level. Allowing task proposals gives no grant.
+- `executor/runs.rs`: the approval and the one step that sends a command. The approval names the digest of everything the command is bound to, and works once. The step checks it all again, reads the saved configuration, and syncs the journal before it hands out the command.
+- `journal.rs`: what became of each command, in `apps/octos/journal/commands.jsonl`. It keeps digests, states, times, exit codes and sizes for 7 days, never a command, output or password.
+- `server_runs.rs`: a fixed helper on the server that signs in first, reads one whole line, runs it and reports its end. A command with no reported end has an unknown outcome and is never sent again by itself.
+
+The model gets the exit code, the duration and the output sizes. The output stays in Arcnix.
+
+`tools/command_fixture.py` is a loopback SSH server that runs commands in a real shell inside a temporary home, so the tests can count what really ran:
+
+```bash
+python tools/command_fixture.py --ready artifacts/command-fixture.json
+ARCNIX_TEST_COMMAND_FIXTURE=$PWD/artifacts/command-fixture.json cargo test --locked -p arcnix-core --test copilot_commands_integration -- --ignored --test-threads=1
+```
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.

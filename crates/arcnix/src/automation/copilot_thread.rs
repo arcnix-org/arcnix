@@ -121,7 +121,11 @@ fn server_of(command: &Command) -> Option<&str> {
         | Command::Rename { server, .. }
         | Command::Continue { server, .. }
         | Command::Attach { server, .. } => Some(server),
-        Command::Stop { .. } | Command::Decide { .. } | Command::Rerun { .. } => None,
+        Command::Stop { .. }
+        | Command::Decide { .. }
+        | Command::ApproveRun(_)
+        | Command::StopRun { .. }
+        | Command::Rerun { .. } => None,
     }
 }
 
@@ -181,7 +185,8 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
     };
     let tools = super::copilot_reads::tool_host();
     let supervisor = Supervisor::new(owner, settings, Keychain, starter, tools)
-        .with_changes(super::COPILOT_TASKS);
+        .with_changes(super::COPILOT_TASKS)
+        .with_commands(super::COPILOT_COMMANDS);
     serve(supervisor, &sender, &inputs, &report);
 }
 

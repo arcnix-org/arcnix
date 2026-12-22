@@ -100,6 +100,10 @@ impl Layout {
     pub fn logs(&self) -> PathBuf {
         self.base.join("logs")
     }
+    /// What became of the commands the copilot asked to run (see [`super::journal`]).
+    pub fn journal(&self) -> PathBuf {
+        self.base.join("journal")
+    }
     pub fn profile_path(&self) -> PathBuf {
         self.state()
             .join("profiles")

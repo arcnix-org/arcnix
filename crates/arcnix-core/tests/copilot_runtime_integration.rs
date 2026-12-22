@@ -17,16 +17,19 @@ use std::{fs, thread};
 
 use anyhow::{Context, Result, ensure};
 use arcnix_core::automation::copilot::connection::{Connection, Event};
-use arcnix_core::automation::copilot::executor::{Fetch, Identity as Reader, ToolHost};
+use arcnix_core::automation::copilot::executor::{
+    Approval, Fetch, Identity as Reader, Output, Run, RunCard, RunEnd, ToolHost,
+};
 use arcnix_core::automation::copilot::handshake::{self, Capabilities};
-use arcnix_core::automation::copilot::host::{Command, Done, Refusal};
+use arcnix_core::automation::copilot::host::{Command, ConversationView, Done, Refusal};
+use arcnix_core::automation::copilot::journal::Finish;
 use arcnix_core::automation::copilot::runtime::{LOCKED_MARKER, Layout, Owner, child_env, command};
 use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
 use arcnix_core::automation::copilot::settings::{
     self, Account, Committed, Expected, KeyStore, read_committed, save_key, save_settings,
 };
 use arcnix_core::automation::copilot::supervisor::{Package, Supervisor};
-use arcnix_core::automation::copilot::worker::Item;
+use arcnix_core::automation::copilot::worker::{Item, RunShown};
 use arcnix_core::config::model::ServerProfile;
 use arcnix_core::config::store::ConfigStore;
 use arcnix_core::software::octos;
@@ -53,6 +56,8 @@ struct Request {
 struct Stub {
     base_url: String,
     requests: Arc<Mutex<Vec<Request>>>,
+    /// The tool call each message from the person is answered with: a model name and arguments.
+    call: Arc<Mutex<Option<(String, Value)>>>,
 }
 impl Stub {
     fn start() -> Result<Self> {
@@ -60,15 +65,22 @@ impl Stub {
         let base_url = format!("http://{}/v1", listener.local_addr()?);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
+        let call = Arc::new(Mutex::new(None));
+        let calls = Arc::clone(&call);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let recorded = Arc::clone(&recorded);
+                let (recorded, calls) = (Arc::clone(&recorded), Arc::clone(&calls));
                 thread::spawn(move || {
-                    let _ = serve(stream, &recorded);
+                    let call = calls.lock().unwrap().clone();
+                    let _ = serve(stream, &recorded, call);
                 });
             }
         });
-        Ok(Self { base_url, requests })
+        Ok(Self {
+            base_url,
+            requests,
+            call,
+        })
     }
     fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
@@ -95,7 +107,11 @@ impl Stub {
     }
 }
 
-fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
+fn serve(
+    stream: TcpStream,
+    recorded: &Mutex<Vec<Request>>,
+    call: Option<(String, Value)>,
+) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -142,10 +158,13 @@ fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
         body: framed.then_some(length),
         text: String::from_utf8_lossy(&body).into_owned(),
     });
-    let streamed = serde_json::from_slice::<serde_json::Value>(&body)
-        .is_ok_and(|request| request["stream"] == json!(true));
-    if method == "POST" && streamed {
-        return answer_streamed(stream);
+    let request = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+    if method == "POST" && request["stream"] == json!(true) {
+        let asked = request["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .is_some_and(|last| last["role"] == "user");
+        return answer_streamed(stream, call.filter(|_| asked));
     }
     let (status, body) = match (method.as_str(), path.as_str()) {
         _ if !framed => ("400 Bad Request", json!({"error": {"message": "framing"}})),
@@ -172,7 +191,7 @@ fn serve(stream: TcpStream, recorded: &Mutex<Vec<Request>>) -> Result<()> {
 }
 
 /// One short streamed reply, as an OpenAI-compatible server sends it.
-fn answer_streamed(mut stream: TcpStream) -> Result<()> {
+fn answer_streamed(mut stream: TcpStream, call: Option<(String, Value)>) -> Result<()> {
     let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
         json!({"id": "stub", "object": "chat.completion.chunk", "model": "mock-model",
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
@@ -181,10 +200,17 @@ fn answer_streamed(mut stream: TcpStream) -> Result<()> {
         stream,
         "HTTP/1.0 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
     )?;
-    for event in [
-        chunk(json!({"role": "assistant", "content": "ok"}), json!(null)),
-        chunk(json!({}), json!("stop")),
-    ] {
+    let (delta, finish) = match call {
+        Some((name, args)) => (
+            json!({"role": "assistant", "tool_calls": [{
+                "index": 0, "id": format!("tc-{}", uuid_v4()), "type": "function",
+                "function": {"name": name, "arguments": args.to_string()},
+            }]}),
+            json!("tool_calls"),
+        ),
+        None => (json!({"role": "assistant", "content": "ok"}), json!("stop")),
+    };
+    for event in [chunk(delta, json!(null)), chunk(json!({}), finish)] {
         write!(stream, "data: {event}\n\n")?;
     }
     write!(stream, "data: [DONE]\n\n")?;
@@ -651,8 +677,8 @@ fn save_server(path: &Path) -> Result<()> {
 }
 
 /// Delivers the runtime's messages, as the app's thread does between commands.
-fn pump(
-    supervisor: &mut Supervisor<NoReads, Package, FakeKey>,
+fn pump<H: ToolHost>(
+    supervisor: &mut Supervisor<H, Package, FakeKey>,
     events: &mut Vec<mpsc::Receiver<Event>>,
 ) {
     if let Some(started) = supervisor.take_events() {
@@ -880,5 +906,226 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
     assert!(replied(&other), "read-only transcript: {:?}", other.views());
     assert_eq!(a.completions(), [], "nothing sent to A");
     assert_eq!(b.completions().len(), 2, "nothing resent to B");
+    Ok(())
+}
+
+/// Runs commands without a server, counting them. While `hold` is set, one that was sent goes on
+/// until it is told to stop, and its end is not known.
+#[derive(Default)]
+struct Runs {
+    executed: Mutex<Vec<String>>,
+    hold: std::sync::atomic::AtomicBool,
+}
+impl ToolHost for Runs {
+    fn fetch(&self, _: &Fetch<'_>) -> Result<Value, String> {
+        Err("not in this test".into())
+    }
+    fn known_secrets(&self, _: &Reader, _: Option<u64>) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    fn current_secrets(&self, _: &Reader) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    fn run(&self, run: &Run<'_>) -> (RunEnd, Output) {
+        use std::sync::atomic::Ordering;
+        let mut output = Output::default();
+        match run.gate.submit() {
+            Ok(command) => self.executed.lock().unwrap().push(command.into_line()),
+            Err(kind) => return (RunEnd::Refused(kind), output),
+        }
+        run.gate.started();
+        output.stdout(b"marker-output");
+        if self.hold.load(Ordering::Acquire) {
+            let until = Instant::now() + TIMEOUT;
+            while !run.cancel.load(Ordering::Acquire) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            return (RunEnd::Unknown, output);
+        }
+        let finish = Finish {
+            exit_code: 4,
+            duration_ms: 1,
+            stdout_bytes: 13,
+            stderr_bytes: 0,
+            complete: true,
+        };
+        (RunEnd::Finished(finish), output)
+    }
+}
+
+/// M2b with the pinned runtime. It accepts the command's declaration and sends its calls to
+/// Arcnix's own card; the model gets a receipt and never the output. A command stopped after it was
+/// sent is unknown to the runtime too: it asks before the same call goes out again, and allowing
+/// that runs nothing by itself. Arcnix's card follows, warns, and needs its own approval.
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_BINARY, the pinned Octos runtime"]
+fn a_command_runs_only_on_arcnixs_own_approval() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let stub = Stub::start()?;
+    let args = json!({"command": "touch marker-command", "reason": "A test."});
+    *stub.call.lock().unwrap() = Some(("arcnix_server_run".into(), args));
+    let root = tempfile::tempdir()?;
+    let layout = Layout::open(&root.path().join("apps").join("octos"))?;
+    let executable = binary(&layout)?;
+    let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
+    settings_for(&stub, root.path())?;
+    let path = root.path().join("settings").join("config.json");
+    save_server(&path)?;
+    let store = ConfigStore::at(path.clone());
+    let mut config = store.load()?;
+    let identity = servers::identity(&config, &config.servers[0]).context("trusted")?;
+    set_permission(&mut config.servers[0], &identity, Permission::default());
+    servers::allow_commands(&mut config.servers[0], &identity, true);
+    store.save(&config)?;
+
+    let runs = Arc::new(Runs::default());
+    let package = Package {
+        executable,
+        version: "contract".into(),
+    };
+    let mut copilot = Supervisor::new(owner, path, FakeKey, package, Arc::clone(&runs))
+        .with_any_provider()
+        .with_commands(true);
+    assert_eq!(copilot.commands_error(), None);
+    copilot.start().map_err(anyhow::Error::msg)?;
+    let connected = Command::Connected {
+        server: "server-1".into(),
+        generation: Some(1),
+        authenticated: Some(identity),
+    };
+    ensure!(copilot.handle(connected).is_ok());
+    let mut events = Vec::new();
+
+    type Copilot = Supervisor<Runs, Package, FakeKey>;
+    type Events = Vec<mpsc::Receiver<Event>>;
+    fn say(copilot: &mut Copilot, session: Option<String>, text: &str) -> Result<String> {
+        let expected = copilot
+            .destination()
+            .context("running")?
+            .expected("server-1");
+        let sent = copilot.handle(Command::Send {
+            server: "server-1".into(),
+            session,
+            text: text.into(),
+            expected,
+            context: None,
+            attachments: Vec::new(),
+        });
+        match sent {
+            Ok(Done::Shown(session)) => Ok(session),
+            other => anyhow::bail!("not sent: {other:?}"),
+        }
+    }
+    fn until<T>(
+        copilot: &mut Copilot,
+        events: &mut Events,
+        what: &str,
+        find: impl Fn(&ConversationView) -> Option<T>,
+    ) -> Result<T> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            pump(copilot, events);
+            copilot.on_reads_ready();
+            if let Some(found) = copilot.views().iter().find_map(|(_, view)| find(view)) {
+                return Ok(found);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{what} did not happen: {:?}",
+                copilot.views()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let card = |view: &ConversationView| view.runs.first().cloned();
+    let ended = |view: &ConversationView| (!view.running).then_some(());
+    let approve = |copilot: &mut Copilot, card: &RunCard, checked_earlier| {
+        copilot.handle(Command::ApproveRun(Approval {
+            call_id: card.call_id.clone(),
+            digest: card.digest.clone(),
+            checked_earlier,
+            password: None,
+        }))
+    };
+    let count = || runs.executed.lock().unwrap().len();
+
+    // Asked, then approved: once, and the model gets the receipt.
+    let session = say(&mut copilot, None, "Please run it.")?;
+    let first = until(&mut copilot, &mut events, "the first card", card)?;
+    assert_eq!(first.command, "touch marker-command");
+    assert_eq!((count(), first.unresolved.len()), (0, 0));
+    ensure!(approve(&mut copilot, &first, false).is_ok());
+    until(&mut copilot, &mut events, "the first turn's end", ended)?;
+    assert_eq!(count(), 1);
+    let told = stub.completions().last().context("a receipt")?.text.clone();
+    assert!(told.contains("exit_code") && !told.contains("marker-output"));
+
+    // Declined: nothing runs, and the model is told so.
+    say(&mut copilot, Some(session.clone()), "Again.")?;
+    let second = until(&mut copilot, &mut events, "the second card", card)?;
+    let decline = Command::Decide {
+        call_id: second.call_id,
+        allow: false,
+    };
+    ensure!(copilot.handle(decline).is_ok());
+    until(&mut copilot, &mut events, "the second turn's end", ended)?;
+    let told = stub.completions().last().context("a refusal")?.text.clone();
+    assert!(told.contains("declined"));
+    assert_eq!(count(), 1);
+
+    // Sent, then the turn is stopped: unknown on both sides.
+    runs.hold.store(true, Ordering::Release);
+    say(&mut copilot, Some(session.clone()), "Once more.")?;
+    let third = until(&mut copilot, &mut events, "the third card", card)?;
+    ensure!(approve(&mut copilot, &third, false).is_ok());
+    let deadline = Instant::now() + TIMEOUT;
+    while count() < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let stop = Command::Stop {
+        session: session.clone(),
+    };
+    ensure!(copilot.handle(stop).is_ok());
+    until(&mut copilot, &mut events, "an unknown outcome", |view| {
+        view.items.iter().find_map(|item| match item {
+            Item::Run {
+                shown: RunShown::Unknown { .. },
+                ..
+            } => Some(()),
+            _ => None,
+        })
+    })?;
+    until(&mut copilot, &mut events, "the third turn's end", ended)?;
+    assert_eq!(count(), 2);
+    runs.hold.store(false, Ordering::Release);
+
+    // The same call again: the runtime asks first. Allowing that opens Arcnix's card, which warns.
+    say(&mut copilot, Some(session), "And again.")?;
+    let rerun = until(
+        &mut copilot,
+        &mut events,
+        "the runtime's question",
+        |view| {
+            assert!(view.runs.is_empty(), "Arcnix's card comes after it");
+            view.reruns.first().cloned()
+        },
+    )?;
+    assert_eq!(count(), 2);
+    let allow = Command::Rerun {
+        approval_id: rerun.approval_id,
+        allow: true,
+    };
+    ensure!(copilot.handle(allow).is_ok());
+    let fourth = until(&mut copilot, &mut events, "the fourth card", card)?;
+    assert_eq!((count(), fourth.unresolved.len()), (2, 1));
+    // Not without saying the earlier outcome was checked.
+    ensure!(approve(&mut copilot, &fourth, false).is_ok());
+    let fourth = until(&mut copilot, &mut events, "the same card again", card)?;
+    assert_eq!(count(), 2);
+    ensure!(approve(&mut copilot, &fourth, true).is_ok());
+    until(&mut copilot, &mut events, "the fourth turn's end", ended)?;
+    assert_eq!(count(), 3);
+    let journal = fs::read_to_string(layout.journal().join("commands.jsonl"))?;
+    assert!(!journal.contains("marker"), "{journal}");
     Ok(())
 }
