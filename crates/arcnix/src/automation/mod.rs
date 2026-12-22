@@ -20,8 +20,8 @@ pub(crate) mod task_target_picker;
 /// it: the copilot's code is built and tested in every build.
 pub(crate) const COPILOT_PREVIEW: bool = cfg!(feature = "copilot-preview");
 
-/// Whether the copilot may propose tasks (Octos M2a, the `copilot-tasks` feature): only then can a
-/// server be set to "Ask before changes" and register `arcnix.task.propose`. It is independent of
+/// Whether the copilot may propose tasks (Octos M2a, the `copilot-tasks` feature): only then does a
+/// server at "Ask before reading content" register `arcnix.task.propose`. It is independent of
 /// [`COPILOT_PREVIEW`]: removing that gate never enables task proposals.
 pub(crate) const COPILOT_TASKS: bool = cfg!(feature = "copilot-tasks");
 

@@ -655,20 +655,26 @@ pub(crate) mod tests {
 
     /// Every tool, with names and paths sent automatically (a server that opted in).
     pub(crate) fn all_tools() -> BTreeMap<String, ToolClass> {
-        servers::tools(Permission {
-            level: servers::Level::AskBeforeContent,
-            send_names: true,
-        })
+        servers::tools(
+            Permission {
+                level: servers::Level::AskBeforeContent,
+                send_names: true,
+            },
+            false,
+        )
     }
 
-    /// "Ask before changes" adds the task proposal, an `act` tool Arcnix answers itself: no
-    /// outward flag and no kernel confirmation, since nothing runs and nothing is sent.
+    /// With changes enabled, the default level adds the task proposal, an `act` tool Arcnix answers
+    /// itself: no outward flag and no kernel confirmation, since nothing runs and nothing is sent.
     #[test]
     fn task_proposals_are_declared_as_act() {
-        let tools = servers::tools(Permission {
-            level: servers::Level::AskBeforeChanges,
-            send_names: false,
-        });
+        let tools = servers::tools(
+            Permission {
+                level: servers::Level::AskBeforeContent,
+                send_names: false,
+            },
+            true,
+        );
         let params = register_params(SESSION, &tools);
         let declared = params["tools"].as_array().unwrap();
         assert_eq!(declared.len(), M1_TOOLS.len() + 1);
@@ -706,7 +712,7 @@ pub(crate) mod tests {
         assert_eq!(find("arcnix.command.draft")["risk"], "act");
         assert!(
             tools.iter().all(|t| t["name"] != "arcnix.task.propose"),
-            "the default level proposes no task"
+            "without changes enabled, no task is proposed"
         );
         assert_eq!(find("arcnix.server.disks").get("confirm"), None);
         for tool in tools {
@@ -719,10 +725,13 @@ pub(crate) mod tests {
         assert!(params.get("peer").is_none(), "a host session, not a peer");
 
         // Without names and paths, listing a folder is declared like content.
-        let quiet = servers::tools(Permission {
-            level: Level::AskBeforeContent,
-            send_names: false,
-        });
+        let quiet = servers::tools(
+            Permission {
+                level: Level::AskBeforeContent,
+                send_names: false,
+            },
+            false,
+        );
         let params = register_params(SESSION, &quiet);
         let listing = params["tools"]
             .as_array()
@@ -889,10 +898,13 @@ pub(crate) mod tests {
         assert!(!methods(&asked).iter().any(|m| m == "peer/tools/register"));
 
         // The registration answers with more than was permitted.
-        let lowered = servers::tools(Permission {
-            level: Level::MetadataOnly,
-            send_names: true,
-        });
+        let lowered = servers::tools(
+            Permission {
+                level: Level::MetadataOnly,
+                send_names: true,
+            },
+            false,
+        );
         let (connection, _) = runtime(Box::new(|method, params| match method {
             "peer/tools/register" => {
                 let mut answer = registered(params, 1);
@@ -1031,10 +1043,13 @@ pub(crate) mod tests {
         );
         // The permission was lowered after the send was queued: A must register again first, and
         // the queued send stays refused afterwards.
-        let lowered = servers::tools(Permission {
-            level: Level::MetadataOnly,
-            send_names: true,
-        });
+        let lowered = servers::tools(
+            Permission {
+                level: Level::MetadataOnly,
+                send_names: true,
+            },
+            false,
+        );
         assert_eq!(
             send(&current, &registrations, &lowered),
             Err(SendError::Blocked(Blocked::NotRegistered))

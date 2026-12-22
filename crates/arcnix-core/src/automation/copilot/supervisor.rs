@@ -179,8 +179,9 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         }
     }
 
-    /// Lets the copilot propose tasks on servers set to "Ask before changes" (M2a). The desktop
-    /// sets it only in builds with the `copilot-tasks` feature.
+    /// Lets the copilot propose tasks on servers whose level allows them (M2a, see
+    /// [`super::servers::Permission::proposes_tasks`]). The desktop sets it only in builds with the
+    /// `copilot-tasks` feature.
     #[must_use]
     pub fn with_changes(mut self, changes: bool) -> Self {
         self.changes = changes;

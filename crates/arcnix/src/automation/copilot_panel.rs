@@ -542,11 +542,8 @@ fn view(s: &State) -> Option<&View> {
 /// The selected server and its copilot identity and permission level.
 fn server(s: &State) -> Option<(&ServerProfile, Option<Level>)> {
     let profile = selected_profile(s)?;
-    let level = copilot_servers::identity(&s.config, profile).map(|identity| {
-        copilot_servers::permission(profile, &identity)
-            .within(super::COPILOT_TASKS)
-            .level
-    });
+    let level = copilot_servers::identity(&s.config, profile)
+        .map(|identity| copilot_servers::permission(profile, &identity).level);
     Some((profile, level))
 }
 
@@ -946,7 +943,6 @@ fn level_label(level: Level) -> &'static str {
         Level::Off => "Off",
         Level::MetadataOnly => "Metadata only",
         Level::AskBeforeContent => "Ask before reading content",
-        Level::AskBeforeChanges => "Ask before changes",
     }
 }
 

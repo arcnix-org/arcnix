@@ -1641,10 +1641,13 @@ mod tests {
         let (connection, asked) = runtime(Box::new(faithful));
         let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(SecretHost));
         let a = world.a.clone();
-        let names_off = tools(Permission {
-            level: Level::AskBeforeContent,
-            send_names: false,
-        });
+        let names_off = tools(
+            Permission {
+                level: Level::AskBeforeContent,
+                send_names: false,
+            },
+            false,
+        );
         assert!(!super::super::servers::names_sent(&names_off));
         let bound = bound(&world);
         worker
@@ -2507,10 +2510,13 @@ mod tests {
             worker.send(&checks(&world, &all_tools()), &queued, "hello"),
             Err(SendError::Blocked(Blocked::NotRegistered))
         );
-        let lowered = servers::tools(Permission {
-            level: Level::MetadataOnly,
-            send_names: true,
-        });
+        let lowered = servers::tools(
+            Permission {
+                level: Level::MetadataOnly,
+                send_names: true,
+            },
+            false,
+        );
         worker.unregister(&a, &host_identity(), &lowered);
         assert_eq!(
             worker.send(&checks(&world, &lowered), &queued, "hello"),
@@ -2663,10 +2669,13 @@ mod tests {
         let (connection, asked) = runtime(Box::new(faithful));
         let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(Host));
         let a = world.a.clone();
-        let tools = super::super::servers::tools(super::super::servers::Permission {
-            level: super::super::servers::Level::AskBeforeChanges,
-            send_names: false,
-        });
+        let tools = super::super::servers::tools(
+            super::super::servers::Permission {
+                level: super::super::servers::Level::AskBeforeContent,
+                send_names: false,
+            },
+            true,
+        );
         let binding = bound(&world);
         worker
             .open(&mut world.index, &a, binding, host_identity(), tools)

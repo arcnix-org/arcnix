@@ -3037,7 +3037,7 @@ mod tests {
         })
     }
 
-    /// With "Ask before changes": a proposal reads nothing and runs nothing. It is answered at once
+    /// With the tool registered: a proposal reads nothing and runs nothing. It is answered at once
     /// with a receipt that says nothing ran, and shown bound to its session's server as connected
     /// at the call. A repeated delivery gets the receipt again, not a second proposal.
     #[test]
@@ -3075,16 +3075,16 @@ mod tests {
         assert_eq!(rig.host.reads(), 0);
     }
 
-    /// Without the level the tool is not permitted, even within a running turn; a server that is
-    /// not connected as its identity gets no proposal; malformed arguments are refused.
+    /// Without its registration the tool is not permitted, even within a running turn; a server
+    /// that is not connected as its identity gets no proposal; malformed arguments are refused.
     #[test]
-    fn a_task_proposal_needs_its_level_a_connection_and_valid_arguments() {
+    fn a_task_proposal_needs_its_registration_a_connection_and_valid_arguments() {
         let rig = rig();
         let propose = |args: Value| frame("S", super::super::servers::TASK_TOOL, args);
         assert_eq!(
             rig.deliver(&propose(task_args())),
             Handled::Answered(Some(Kind::NotPermitted)),
-            "the default level registers no proposal"
+            "this session registered no proposal"
         );
         with_session(&rig.executor, |state| {
             state

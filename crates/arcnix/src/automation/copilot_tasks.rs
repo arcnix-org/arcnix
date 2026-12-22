@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 
 use arcnix_core::automation::copilot::executor::TaskProposal;
-use arcnix_core::automation::copilot::servers::Level;
 use arcnix_core::automation::copilot::worker::Item;
 use arcnix_core::automation::operations::Snippet;
 use arcnix_core::automation::scripts::Template;
@@ -32,7 +31,7 @@ pub(crate) const PREVIEW_LINES: usize = 6;
 pub(crate) const UNAVAILABLE: &str = "Task proposals are not available in this build.";
 pub(crate) const SWITCH: &str = "Show this server to review the task.";
 pub(crate) const STALE: &str = "The server is no longer connected as it was when the task was proposed. Ask the copilot again.";
-pub(crate) const NOT_ALLOWED: &str = "This server no longer allows task proposals. Change its copilot access to Ask before changes, then ask again.";
+pub(crate) const NOT_ALLOWED: &str = "This server no longer allows task proposals. Change its copilot access to Ask before reading content, then ask again.";
 pub(crate) const ONLY_TARGET: &str = "A proposed task runs only on the server it was proposed for.";
 pub(crate) const BUSY: &str = "Finish or close the current task dialog first.";
 /// The runtime restarted, the session was revoked, or the proposal is gone from it.
@@ -119,8 +118,10 @@ pub(crate) enum Shown {
 }
 
 /// Why `proposal` no longer holds, whatever server is shown: this build allows task proposals,
-/// its server is still connected as the proposal was bound, and still set to "Ask before
-/// changes". Each of these, once lost, expires the proposal for good.
+/// its server is still connected as the proposal was bound, and its level still allows them (the
+/// core's own policy,
+/// [`Permission::proposes_tasks`](arcnix_core::automation::copilot::servers::Permission::proposes_tasks)).
+/// Each of these, once lost, expires the proposal for good.
 pub(crate) fn revoked(s: &State, proposal: &TaskProposal, tasks: bool) -> Option<&'static str> {
     if !tasks {
         return Some(UNAVAILABLE);
@@ -128,7 +129,7 @@ pub(crate) fn revoked(s: &State, proposal: &TaskProposal, tasks: bool) -> Option
     let Some(permission) = super::copilot_desktop::held_permission(s, &proposal.identity) else {
         return Some(STALE);
     };
-    if permission.within(tasks).level != Level::AskBeforeChanges {
+    if !permission.proposes_tasks(tasks) {
         return Some(NOT_ALLOWED);
     }
     None
@@ -449,10 +450,14 @@ pub(crate) fn dismiss(s: &mut State, key: &Key) {
 
 /// Whether the active task may be started, as far as its proposal goes.
 pub(crate) fn startable(s: &State) -> bool {
+    startable_within(s, super::COPILOT_TASKS)
+}
+
+pub(crate) fn startable_within(s: &State, tasks: bool) -> bool {
     s.scripts
         .active
         .as_deref()
-        .is_none_or(|task| check_start(s, task).is_ok())
+        .is_none_or(|task| check_start_within(s, task, tasks).is_ok())
 }
 
 /// The task the card's View task opens: its record, while the history keeps it.
@@ -693,7 +698,7 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use arcnix_core::automation::copilot::executor::Identity;
-    use arcnix_core::automation::copilot::servers;
+    use arcnix_core::automation::copilot::servers::{self, Level};
     use arcnix_core::config::model::ServerProfile;
 
     use super::*;
@@ -753,7 +758,7 @@ mod tests {
 
     #[test]
     fn a_proposal_holds_only_while_its_binding_and_level_do() {
-        let (state, proposal) = connected(Level::AskBeforeChanges);
+        let (state, proposal) = connected(Level::AskBeforeContent);
         assert_eq!(problem_within(&state, &proposal, true), None);
         assert_eq!(
             problem_within(&state, &proposal, false),
@@ -794,7 +799,7 @@ mod tests {
         assert_eq!(problem_within(&state, &other, true), Some(STALE));
 
         // Lowered: revoked for this and every later step.
-        for level in [Level::Off, Level::MetadataOnly, Level::AskBeforeContent] {
+        for level in [Level::Off, Level::MetadataOnly] {
             let (lowered, proposal) = connected(level);
             assert_eq!(
                 problem_within(&lowered, &proposal, true),
@@ -839,9 +844,9 @@ mod tests {
         observe_within(s, true);
     }
 
-    /// A proposal on server-1, connected, at Ask before changes, as the thread reported it.
+    /// A proposal on server-1, connected, at the default level, as the thread reported it.
     fn offered() -> (State, TaskProposal, Key) {
-        let (mut s, proposal) = connected(Level::AskBeforeChanges);
+        let (mut s, proposal) = connected(Level::AskBeforeContent);
         s.copilot.destination = runtime("r1", 1);
         report(&mut s, &[(&proposal, false)]);
         let key = Key::of(&proposal);
@@ -908,10 +913,10 @@ mod tests {
     #[test]
     fn a_revoked_level_restored_revives_nothing() {
         let (mut s, _, key) = offered();
-        set_level(&mut s, Level::AskBeforeContent);
+        set_level(&mut s, Level::MetadataOnly);
         sweep_within(&mut s, true);
         assert_eq!(stage(&s, &key), Stage::Expired(NOT_ALLOWED));
-        set_level(&mut s, Level::AskBeforeChanges);
+        set_level(&mut s, Level::AskBeforeContent);
         sweep_within(&mut s, true);
         assert_eq!(stage(&s, &key), Stage::Expired(NOT_ALLOWED));
         assert_eq!(review(&mut s, &key).err(), Some(NOT_ALLOWED));
@@ -919,8 +924,83 @@ mod tests {
         let (mut s, _, key) = offered();
         set_level(&mut s, Level::Off);
         assert!(review(&mut s, &key).is_err());
-        set_level(&mut s, Level::AskBeforeChanges);
+        set_level(&mut s, Level::AskBeforeContent);
         assert_eq!(review(&mut s, &key).err(), Some(NOT_ALLOWED));
+    }
+
+    /// Option B: on a server whose copilot settings were never touched, a proposal can be reviewed,
+    /// checked and started with no other permission. Only the person's start submits it, once, and
+    /// that authorizes nothing else: another proposal still needs its own review and start.
+    #[test]
+    fn a_proposal_on_an_untouched_server_needs_only_its_own_start() {
+        let (mut s, proposal) = connected(Level::AskBeforeContent);
+        s.config.servers[0].copilot = None;
+        s.copilot.destination = runtime("r1", 1);
+        let mut next = proposal.clone();
+        next.call_id = "call-2".into();
+        report(&mut s, &[(&proposal, false), (&next, false)]);
+        let (key, other) = (Key::of(&proposal), Key::of(&next));
+        let idle = |s: &State| !s.scripts.submitted && !s.scripts.auto_submit;
+        assert_eq!(shown_within(&s, &key, true), Shown::NotRun);
+        review(&mut s, &key).unwrap();
+        assert!(idle(&s));
+        prepared(&mut s, &key, "task-1");
+        assert!(idle(&s), "reviewed and checked, nothing was started");
+        let started = check_start_within(&s, "task-1", true).unwrap().unwrap();
+        consume(&mut s, &started);
+        assert!(check_start_within(&s, "task-1", true).is_err(), "once");
+        assert_eq!(s.config.servers[0].copilot, None, "no permission changed");
+        assert_eq!(stage(&s, &other), Stage::Open);
+        assert!(review(&mut s, &other).is_err(), "while the task runs");
+    }
+
+    /// Lowering the level to either lower one expires a proposal at every step before its start,
+    /// and restoring the level revives nothing: not the card, the open dialog or the checked task.
+    #[test]
+    fn a_downgrade_at_any_step_is_final() {
+        for level in [Level::Off, Level::MetadataOnly] {
+            for steps in 0..3 {
+                let (mut s, proposal, key) = offered();
+                if steps > 0 {
+                    review(&mut s, &key).unwrap();
+                }
+                if steps > 1 {
+                    prepared(&mut s, &key, "task-1");
+                    assert!(startable_within(&s, true));
+                }
+                set_level(&mut s, level);
+                assert_eq!(shown_within(&s, &key, true), Shown::Expired(NOT_ALLOWED));
+                sweep_within(&mut s, true);
+                set_level(&mut s, Level::AskBeforeContent);
+                report(&mut s, &[(&proposal, false)]);
+                assert_eq!(stage(&s, &key), Stage::Expired(NOT_ALLOWED));
+                assert_eq!(review(&mut s, &key).err(), Some(NOT_ALLOWED));
+                assert!(check(&s, &key).is_err());
+                if steps > 1 {
+                    assert!(check_start_within(&s, "task-1", true).is_err());
+                    assert!(!startable_within(&s, true), "the start stays disabled");
+                }
+            }
+        }
+    }
+
+    /// Without the `copilot-tasks` gate, no level lets a proposal be reviewed, checked or started.
+    #[test]
+    fn a_build_without_task_proposals_refuses_every_step() {
+        let (mut s, _, key) = offered();
+        review(&mut s, &key).unwrap();
+        assert!(check_targets_within(&s, &key, &only("server-1"), "echo hi", false).is_err());
+        prepared(&mut s, &key, "task-1");
+        assert!(check_start_within(&s, "task-1", false).is_err());
+        assert_eq!(shown_within(&s, &key, false), Shown::Expired(UNAVAILABLE));
+        sweep_within(&mut s, false);
+        assert_eq!(stage(&s, &key), Stage::Expired(UNAVAILABLE));
+        // This build's own gate, as the window uses it.
+        let (s, _, key) = offered();
+        assert_eq!(
+            shown(&s, &key) == Shown::NotRun,
+            cfg!(feature = "copilot-tasks")
+        );
     }
 
     #[test]
@@ -1042,9 +1122,9 @@ mod tests {
         s.selected = Some("server-2".into());
         assert!(check(&s, &key).is_err(), "another server shown");
         s.selected = Some("server-1".into());
-        set_level(&mut s, Level::AskBeforeContent);
+        set_level(&mut s, Level::MetadataOnly);
         sweep_within(&mut s, true);
-        set_level(&mut s, Level::AskBeforeChanges);
+        set_level(&mut s, Level::AskBeforeContent);
         assert!(check(&s, &key).is_err(), "lowered meanwhile");
         // Not opened through its card: refused.
         let (s, _, key) = offered();
@@ -1066,7 +1146,7 @@ mod tests {
         s.selected = Some("server-1".into());
         set_level(&mut s, Level::MetadataOnly);
         sweep_within(&mut s, true);
-        set_level(&mut s, Level::AskBeforeChanges);
+        set_level(&mut s, Level::AskBeforeContent);
         assert!(check_start_within(&s, "task-1", true).is_err());
         // Never started, it ends; expired, it stays expired.
         task_ended_within(&mut s, "task-1", true);
@@ -1231,7 +1311,6 @@ mod tests {
             NOT_ALLOWED,
             ONLY_TARGET,
             BUSY,
-            "Ask before changes",
             "Task proposal",
             "Preparing a task…",
             "Not run",
@@ -1317,7 +1396,7 @@ mod tests {
     /// (the tool refuses `{{`), for its own server only.
     #[test]
     fn the_template_is_the_proposal_literally() -> anyhow::Result<()> {
-        let (_, mut proposal) = connected(Level::AskBeforeChanges);
+        let (_, mut proposal) = connected(Level::AskBeforeContent);
         proposal.script = "echo \"$1\" '${HOME}' {} %s\nprintf '%s\\n' \"$(date)\"\n".into();
         proposal.administrator = true;
         let template = template(&proposal);

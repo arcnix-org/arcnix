@@ -271,8 +271,8 @@ pub struct Host<H: ToolHost> {
     /// What each server's reads may use, as last seen: its account and connected SSH generation,
     /// authenticated as the identity saved; `None` when it may read through nothing.
     transports: HashMap<String, Option<executor::Identity>>,
-    /// Whether this build lets the copilot propose changes (M2a, the desktop's `copilot-tasks`
-    /// feature). Without it, "Ask before changes" holds as "Ask before reading content".
+    /// Whether this build lets the copilot propose tasks (M2a, the desktop's `copilot-tasks`
+    /// feature). Without it, no server's sessions register the task proposal.
     changes: bool,
 }
 
@@ -471,12 +471,12 @@ impl<H: ToolHost> Host<H> {
             .cloned()
             .ok_or(Refusal::UnknownServer)?;
         let identity = servers::identity(&config, &profile).ok_or(Refusal::Untrusted)?;
-        let permission = servers::permission(&profile, &identity).within(self.changes);
+        let permission = servers::permission(&profile, &identity);
         if permission.level == Level::Off {
             return Err(Refusal::Off);
         }
         Ok(Target {
-            tools: servers::tools(permission),
+            tools: servers::tools(permission, self.changes),
             identity,
             profile,
         })
@@ -1910,10 +1910,10 @@ pub(crate) mod tests {
         assert_eq!(asked.lock().unwrap().len(), before, "nothing written");
     }
 
-    /// M2a's gate: "Ask before changes" registers the task proposal only on a host with changes
-    /// enabled. Without them it registers what "Ask before reading content" does, so a build
-    /// without the feature never offers a change tool, whatever was saved. Lowering the level
-    /// takes the tool away before the next turn.
+    /// M2a's gate: the default level registers the task proposal only on a host with changes
+    /// enabled, so a build without the feature never offers it, whatever was saved: also not for a
+    /// configuration an M2a preview saved with `ask_before_changes`. Lowering the level takes the
+    /// tool away before the next turn.
     #[test]
     fn task_proposals_register_only_with_changes_enabled() {
         let proposes = |asked: &Asked| -> Vec<bool> {
@@ -1931,21 +1931,33 @@ pub(crate) mod tests {
                 })
                 .collect()
         };
-        let (mut gated, asked, _root) = host(Level::AskBeforeChanges);
-        let Ok(Done::Shown(_)) = gated.handle(send(&gated, "server-1", None)) else {
-            panic!("a new conversation")
+        let legacy = |host: &Host<NoTools>| {
+            let saved = std::fs::read_to_string(&host.settings).unwrap();
+            assert!(saved.contains("ask_before_content"));
+            let legacy = saved.replace("ask_before_content", "ask_before_changes");
+            std::fs::write(&host.settings, legacy).unwrap();
         };
-        assert_eq!(registered_tools(&asked), [10]);
-        assert_eq!(proposes(&asked), [false]);
+        for (changes, saved_by_a_preview) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let (host, asked, _root) = host(Level::AskBeforeContent);
+            let mut host = host.with_changes(changes);
+            if saved_by_a_preview {
+                legacy(&host);
+            }
+            let Ok(Done::Shown(_)) = host.handle(send(&host, "server-1", None)) else {
+                panic!("a new conversation")
+            };
+            assert_eq!(registered_tools(&asked), [10 + usize::from(changes)]);
+            assert_eq!(proposes(&asked), [changes]);
+        }
 
-        let (host, asked, _root) = host(Level::AskBeforeChanges);
+        let (host, asked, _root) = host(Level::AskBeforeContent);
         let mut host = host.with_changes(true);
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
-        assert_eq!(registered_tools(&asked), [11]);
-        assert_eq!(proposes(&asked), [true]);
-        save_server(&host.settings.clone(), 42, Level::AskBeforeContent);
+        save_server(&host.settings.clone(), 42, Level::MetadataOnly);
         host.handle(send(&host, "server-1", Some(&session)))
             .unwrap();
         assert_eq!(proposes(&asked), [true, false]);
@@ -1955,7 +1967,7 @@ pub(crate) mod tests {
     /// lowered, and still withdrawn once raised (M2a review).
     #[test]
     fn a_lowered_level_withdraws_task_proposals_for_good() {
-        let (host, _asked, _root) = host_with(Level::AskBeforeChanges, Reads);
+        let (host, _asked, _root) = host_with(Level::AskBeforeContent, Reads);
         let mut host = host.with_changes(true);
         host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
@@ -1999,10 +2011,10 @@ pub(crate) mod tests {
         refresh(&mut host);
         assert_eq!(withdrawn(&host), [false], "an unchanged level keeps it");
         let settings = host.settings.clone();
-        save_server(&settings, 42, Level::AskBeforeContent);
+        save_server(&settings, 42, Level::MetadataOnly);
         refresh(&mut host);
         assert_eq!(withdrawn(&host), [true], "lowered, it is withdrawn");
-        save_server(&settings, 42, Level::AskBeforeChanges);
+        save_server(&settings, 42, Level::AskBeforeContent);
         refresh(&mut host);
         assert_eq!(withdrawn(&host), [true], "raised again, it stays withdrawn");
     }
