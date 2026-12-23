@@ -222,6 +222,16 @@ fn server_tools_read_the_server_through_their_link() -> Result<()> {
     };
     let errors = fetch(&reads, 1, &identity, &errors).unwrap();
     assert_ne!(errors["lines"], logs["lines"], "asked with the severity");
+    for lines in [300, 301, 500] {
+        let most = Args::Logs {
+            unit: None,
+            lines,
+            errors_only: false,
+        };
+        let most = fetch(&reads, 1, &identity, &most)
+            .map_err(|error| anyhow::anyhow!("{lines} lines: {error}"))?;
+        assert_eq!(most["lines"], logs["lines"], "{lines} lines");
+    }
 
     let file = fetch(&reads, 1, &identity, &tools[6]).unwrap();
     assert!(!file["lines"].as_array().unwrap().is_empty());

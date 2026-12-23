@@ -529,6 +529,7 @@ fn logs(remote: &RemoteSession, unit: &str, lines: usize, errors_only: bool) -> 
         priority,
         period,
         limit: lines.clamp(1, MAX_LOG_LINES),
+        context: 0,
     })?;
     let period = if period == JournalPeriod::Boot {
         "since the last boot"
