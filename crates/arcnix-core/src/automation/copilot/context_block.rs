@@ -5,7 +5,8 @@
 //! chips, one per field:
 //!
 //! - the server's system and the focused window's kind, in fixed words;
-//! - the service selected in that window, if any.
+//! - the service selected in that window, if any, with a placeholder for what may name a person in
+//!   it, as in the services list ([`super::names`]).
 //!
 //! It never names the server, the SSH account or a path: those leave only in something the person
 //! allowed or attached. A message an earlier version sent may hold them, and its chips still show
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::canonical::canonical;
+use super::names;
 use super::redaction::Redactor;
 
 /// The most a block may hold, its header included.
@@ -51,6 +53,10 @@ pub struct Context {
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The server's accounts, so none leaves within the service's name. Never sent or kept; `None`
+    /// when they are not known, and then no service is sent.
+    #[serde(skip)]
+    pub accounts: Option<Vec<String>>,
 }
 
 impl Context {
@@ -84,10 +90,16 @@ impl Context {
         ]
     }
 
-    /// The block as sent: without the server, account and path; only fields that are short
+    /// The block as sent: without the server, account and path; with `placeholder` in place of what
+    /// may name a person in the service's name ([`super::names`]); only fields that are short
     /// single-line text; and without a field redaction would change. The three that are left are
     /// within [`MAX_BYTES`] however long they are.
-    pub fn bounded(mut self, redactor: &Redactor) -> Self {
+    pub fn bounded(
+        mut self,
+        redactor: &Redactor,
+        mut placeholder: impl FnMut(&str) -> Option<String>,
+    ) -> Self {
+        let accounts = self.accounts.take();
         self.server = None;
         self.account = None;
         self.path = None;
@@ -102,6 +114,11 @@ impl Context {
                 *slot = None;
             }
         }
+        self.service = self.service.zip(accounts).and_then(|(unit, accounts)| {
+            let accounts = names::accounts(accounts.iter().map(String::as_str));
+            names::service(&unit, &accounts, &mut placeholder)
+                .filter(|name| name.len() <= FIELD_MAX_BYTES)
+        });
         self
     }
 
@@ -137,13 +154,39 @@ mod tests {
             server: Some("web-01".into()),
             account: Some("deploy".into()),
             path: Some("/etc/nginx".into()),
+            accounts: Some(vec!["alice".into()]),
+        }
+    }
+
+    fn hidden(_: &str) -> Option<String> {
+        Some("concealed".into())
+    }
+
+    /// A service's name leaves without what may name a person, and not at all while the server's
+    /// accounts are not known. The accounts are never written.
+    #[test]
+    fn the_block_names_no_account_in_a_service() {
+        for (service, shown) in [
+            ("syncthing@alice.service", "syncthing@concealed.service"),
+            ("backup-alice.service", "backup-concealed.service"),
+            ("nginx.service", "nginx.service"),
+        ] {
+            let mut context = full();
+            context.service = Some(service.into());
+            assert!(!context.text().contains("accounts"));
+            let sent = context.clone().bounded(&Redactor::new([]), hidden);
+            assert_eq!(sent.service.as_deref(), Some(shown));
+            assert!(!sent.text().contains("alice"));
+            context.accounts = None;
+            let sent = context.bounded(&Redactor::new([]), hidden);
+            assert_eq!(sent.service, None);
         }
     }
 
     /// No name, account or path leaves, whatever the desktop sent.
     #[test]
     fn the_block_leaves_out_names_accounts_and_paths() {
-        let sent = full().bounded(&Redactor::new([]));
+        let sent = full().bounded(&Redactor::new([]), hidden);
         assert_eq!(
             sent.fields(),
             [
@@ -167,7 +210,7 @@ mod tests {
         ] {
             let mut context = full();
             context.service = Some(service);
-            let sent = context.bounded(&Redactor::new(["s3cret".to_owned()]));
+            let sent = context.bounded(&Redactor::new(["s3cret".to_owned()]), hidden);
             assert_eq!(sent.fields(), [("System", "Linux"), ("Window", "files")]);
         }
     }
@@ -182,18 +225,22 @@ mod tests {
                 system: longest.clone(),
                 window: longest.clone(),
                 service: longest,
+                accounts: Some(Vec::new()),
                 ..Context::default()
             };
-            let sent = context.clone().bounded(&Redactor::new([]));
+            let sent = context.clone().bounded(&Redactor::new([]), hidden);
             assert!(sent.text().len() <= MAX_BYTES);
-            assert_eq!(sent, context, "all three fit");
+            assert_eq!(sent.fields(), context.fields(), "all three fit");
         }
     }
 
     /// A message read back from the runtime's history is the person's text and the block, again.
     #[test]
     fn a_message_splits_into_text_and_block() {
-        let context = full();
+        let context = Context {
+            accounts: None,
+            ..full()
+        };
         let message = format!("Why is nginx down?\n{}", context.text());
         assert_eq!(split(&message), ("Why is nginx down?", Some(context)));
         assert_eq!(split("plain"), ("plain", None));

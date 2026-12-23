@@ -345,7 +345,7 @@ fn turn(
                 session: session.clone(),
                 text: ASK.into(),
                 expected,
-                context,
+                context: context.map(Box::new),
                 attachments: std::mem::take(&mut app.attachments),
             },
             0,

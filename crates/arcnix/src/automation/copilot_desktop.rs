@@ -403,10 +403,17 @@ pub(crate) fn message_context(
         && s.metrics.section == crate::monitoring::monitor_ui::Section::Services)
         .then(|| s.operations.selected_service().map(str::to_owned))
         .flatten();
+    // For the worker, which hides them in the service's name: they are not sent.
+    let accounts = s.operations.accounts().map(|accounts| {
+        let mut accounts = accounts.to_vec();
+        accounts.push(profile.username.clone());
+        accounts
+    });
     Some(MessageContext {
         system: system.map(str::to_owned),
         window: Some(window(live.page).to_owned()),
         service,
+        accounts,
         ..MessageContext::default()
     })
 }
@@ -698,6 +705,26 @@ mod tests {
                 ..MessageContext::default()
             }
         );
+
+        // The selected service goes with the accounts to hide in its name, the SSH account too;
+        // when they were not read, the worker sends no service.
+        state.workspace_page = WorkspacePage::Monitor;
+        state.metrics.section = crate::monitoring::monitor_ui::Section::Services;
+        for (read, accounts, sent) in [
+            (
+                Some(vec!["alice".to_owned()]),
+                Some(vec!["alice".to_owned(), "deploy".to_owned()]),
+                Some("deploy-sync@hidden.service".replace("deploy", "hidden")),
+            ),
+            (None, None, None),
+        ] {
+            state.operations.select("deploy-sync@alice.service", read);
+            let context = block(&state);
+            assert_eq!(context.accounts, accounts);
+            let redactor = arcnix_core::automation::copilot::redaction::Redactor::new([]);
+            let bounded = context.bounded(&redactor, |_| Some("hidden".into()));
+            assert_eq!(bounded.service, sent);
+        }
 
         state.connected = false;
         assert_eq!(message_context(&state, "server-1", &authenticated), None);

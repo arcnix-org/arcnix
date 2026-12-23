@@ -44,7 +44,7 @@ pub enum Command {
         /// The destination the panel showed when the person sent it.
         expected: Expected,
         /// The context block the panel showed as chips (F1), bounded and redacted again here.
-        context: Option<super::context_block::Context>,
+        context: Option<Box<super::context_block::Context>>,
         /// The attachments the person added, as their chips previewed them. Each must have been
         /// made for this server identity and recipient; they are redacted again when sent.
         attachments: Vec<super::attachments::Attachment>,
@@ -745,10 +745,13 @@ impl<H: ToolHost> Host<H> {
                     identity: &target.identity,
                     permitted: &target.tools,
                 };
-                match self
-                    .worker
-                    .send_with(&checks, &ticket, &text, attachments, context)
-                {
+                match self.worker.send_with(
+                    &checks,
+                    &ticket,
+                    &text,
+                    attachments,
+                    context.map(|context| *context),
+                ) {
                     Ok(sent) => {
                         let _ = self.index.touch(&session, now());
                         if matches!(sent, Sent::Turn(_)) {

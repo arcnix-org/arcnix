@@ -221,3 +221,64 @@ fn ends_on_a_real_server() -> Result<()> {
     assert_eq!(on.ran()?.len(), 1, "it went on");
     Ok(())
 }
+
+/// A real systemd's services: the login's `user@<id>` and every other instance leave without what
+/// may name a person, no name holds the account, and the name the copilot got asks for the real
+/// one.
+#[test]
+#[ignore = "requires the disposable command VM"]
+fn real_services_leave_without_account_names() -> Result<()> {
+    use arcnix_core::automation::copilot::args::Args;
+    use arcnix_core::automation::copilot::executor::{Fetch, Link};
+    use arcnix_core::automation::copilot::names::{Services, conceal};
+
+    let account = account("deploy")?;
+    let identity = account
+        .connected
+        .executor
+        .session_identity("S")
+        .context("a session")?;
+    let read = |args: &Args| {
+        let fetch = Fetch {
+            link: Link(77),
+            args,
+            identity: &identity,
+            cancel: &std::sync::atomic::AtomicBool::new(false),
+            registration: &std::sync::OnceLock::new(),
+            limit: 1 << 20,
+        };
+        use arcnix_core::automation::copilot::executor::ToolHost;
+        account
+            .connected
+            .reads
+            .fetch(&fetch)
+            .map_err(anyhow::Error::msg)
+    };
+    let raw = read(&Args::Services)?;
+    let mut kept = Services::default();
+    let list = conceal(&Args::Services, &json!({}), raw.clone(), &mut kept).context("a list")?;
+    let units = |list: &Value| -> Vec<String> {
+        let rows = list["services"].as_array().unwrap().iter();
+        rows.map(|row| row["unit"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (real, shown) = (units(&raw), units(&list));
+    assert_eq!(real.len(), shown.len());
+    assert!(!list.to_string().contains("deploy") && list.get("accounts").is_none());
+    let at = real
+        .iter()
+        .position(|unit| unit.starts_with("user@") && unit != "user@.service")
+        .context("a login has its user@ service")?;
+    assert!(shown[at].starts_with("user@concealed-"), "{}", shown[at]);
+    let asked = json!({"unit": shown[at]});
+    assert_eq!(kept.resolve(&asked), Ok(json!({"unit": real[at]})));
+    let args = Args::ServiceStatus {
+        unit: real[at].clone(),
+    };
+    let status = conceal(&args, &asked, read(&args)?, &mut kept).context("a status")?;
+    assert_eq!(status["unit"], shown[at]);
+    assert_eq!(status["active_state"], "active");
+    // Ordinary services keep their names.
+    assert!(shown.iter().any(|unit| unit == "ssh.service"));
+    Ok(())
+}

@@ -87,17 +87,36 @@ No server has copilot settings of its own. On every server whose host key you tr
 
 | What | When it happens |
 | --- | --- |
-| Look up processes, services, disks and the kind of window in focus | At once. The answer holds no server name, account name (other than `root`) or path (other than `/`), and it is redacted. The names of processes and services are sent |
-| List a folder; read a file, logs or a terminal | Only after you allow that one read, with exactly what will be sent shown first |
+| Look up processes, services, disks and the kind of window in focus | At once. The answer holds no server name, account name (other than `root`) or path (other than `/`), and it is redacted. The names of processes and services are sent, except the parts of a service name that may name a person |
+| List a folder; read a file, logs or a terminal | Arcnix may read and redact it on your computer at once. Nothing of it is sent to the AI provider unless you allow it, each time, from a card that shows exactly what would be sent |
 | Suggest a command (`arcnix.command.draft`) | At once. It is only text to copy: nothing runs and nothing waits for approval |
 | Propose a task (`arcnix.task.propose`) | At once, as a card. It runs only if you review it and start it |
 | Run a command (`arcnix.server.run`) | Only after you approve exactly that command |
 
 The provider and model in Settings are the only choices to make. The build features below still decide whether task proposals and commands exist at all.
 
+**Read first, then ask.** Asking is about sending, not about reading. To show you exactly what would be sent, Arcnix reads the folder, file, logs or terminal over your own connection first, and redacts the secrets it recognizes. If you decline, what was read is dropped and the model is told only that you declined. For a command, only the account's user id is read before the card opens.
+
+**Service names.** A service name can hold an account name, as in `syncthing@alice.service`. What the copilot gets by itself, in a services list, a service's status or the context of a message, has a placeholder there, such as `syncthing@concealed-1f2e3d4c.service`. The service, its state and the rest of the name stay. Hidden are:
+
+- the instance of a template service, whatever it is, except terminals (`getty@tty1`), root's id and Debian's default PostgreSQL cluster (`postgresql@16-main`);
+- any account of the server that is a word of the name, as in `backup-alice.service`. Arcnix reads the list of accounts together with the services, and never sends it.
+
+The copilot can use a placeholder in its other tools, commands and scripts included. Arcnix puts the real name back before it reads, and shows it on the card, so you approve the real command. A placeholder lasts until Arcnix or the copilot restarts; an older one is refused, and the copilot is told to list the services again. If the accounts cannot be read, no services list is sent. `names.rs` holds these rules.
+
+This has limits. An account run together with another word (`alicebackup.service`), or one the server does not list, such as a directory account, is not recognized outside an instance. A service named after a stock account loses that word too: with an account `ubuntu`, `ubuntu-advantage.service` becomes `concealed-…-advantage.service`. The names of processes are sent as they are.
+
 **Suggest or run.** When you ask the copilot to run something, it should call `arcnix.server.run`, which opens the approval card. When you ask how to do something, it should suggest a command. The tools' descriptions say so, and the answer to a suggestion tells the model that nothing ran, that nothing waits for approval, and which tool to use if you did ask to run it. What a model writes is still up to the model, so the panel says it too: a suggested command is marked **Not run, and not waiting for approval**, and only a card with **Run** is a request.
 
-**Settings from earlier builds.** Earlier previews saved an access level, a names switch and a commands switch for each server (`copilot` and `copilot_commands` in the configuration). They are ignored, whatever they hold, and left out the next time the configuration is saved. They never count as approval. A server that was set to **Off** or **Metadata only** has the tools above like any other.
+**Settings from earlier builds.** Earlier previews saved an access level, a names switch and a commands switch for each server (`copilot` and `copilot_commands` in the configuration). They are ignored, whatever they hold, and left out the next time the configuration is saved. They never count as approval.
+
+A server that was set to **Off** or **Metadata only** therefore has the tools above like any other, and nothing announces it. There is no switch to turn the copilot off for one server. What that means in practice:
+
+- Nothing about a server is sent until you send a message in a conversation of that server.
+- From then on, the redacted lookups in the first row happen by themselves. Everything else still asks.
+- An earlier build does not get its choices back once this one has saved the configuration: it starts from its own defaults, which are not **Off**.
+
+These settings only ever existed in previews, so there is no migration step and no notice in the app.
 
 ### Copilot task proposals (M2a preview)
 

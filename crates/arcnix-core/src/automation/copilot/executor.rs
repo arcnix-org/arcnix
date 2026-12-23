@@ -36,6 +36,7 @@ use serde_json::{Map, Value, json};
 pub use super::args::Args;
 use super::args::{self, Unfit};
 use super::canonical::{args_digest, canonical, digest};
+use super::names::{Services, Unresolved};
 use super::redaction::{Ambiguous, Redactor};
 
 mod runs;
@@ -195,6 +196,8 @@ pub enum Kind {
     SudoUnavailable,
     /// A command was sent, and its result is not known.
     OutcomeUnknown,
+    /// A concealed name in the arguments that Arcnix cannot fill in (see [`super::names`]).
+    UnknownName,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
@@ -221,6 +224,7 @@ impl Kind {
             Self::NotRun => "not_run",
             Self::SudoUnavailable => "sudo_unavailable",
             Self::OutcomeUnknown => "outcome_unknown",
+            Self::UnknownName => "unknown_name",
         }
     }
 
@@ -283,6 +287,11 @@ impl Kind {
                 "The command was sent, but its result is not known: it may have run, or may still \
                  be running. Do not send it again. Tell the person, and suggest how to check what \
                  it did."
+            }
+            Self::UnknownName => {
+                "Arcnix cannot fill in a concealed- name in these arguments. List the services \
+                 again and use a name from that list. If that fails too, ask the person for the \
+                 name."
             }
         }
     }
@@ -708,6 +717,8 @@ struct Inner {
     occurrences: HashMap<Occurrence, String>,
     /// Allowed repeats, each binding one call.
     reruns: HashSet<Rerun>,
+    /// What each conversation's copilot was not told in service names (see [`super::names`]).
+    services: HashMap<String, Services>,
     /// Each turn's calls and result bytes so far, by session and turn.
     turns: HashMap<(String, String), Usage>,
 }
@@ -734,6 +745,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 records: HashMap::new(),
                 occurrences: HashMap::new(),
                 reruns: HashSet::new(),
+                services: HashMap::new(),
                 turns: HashMap::new(),
             }),
             host,
@@ -893,9 +905,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     {
                         Err(Kind::NotApproved)
                     }
-                    Ok(binding) => args::parse(&call.name, &call.args)
-                        .map(|args| (binding, args))
-                        .map_err(|_| Kind::InvalidArgs),
+                    // Checked, shown and used with the real names in place of the concealed ones.
+                    Ok(binding) => inner
+                        .resolved(&call)
+                        .map_err(|_| Kind::UnknownName)
+                        .and_then(|args| {
+                            args::parse(&call.name, &args).map_err(|_| Kind::InvalidArgs)
+                        })
+                        .map(|args| (binding, args)),
                     Err(kind) => Err(kind),
                 }
             } else {
@@ -1097,7 +1114,11 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         // the fields the policy knows (redaction may rename a key that holds a secret); redaction
         // then covers what the policy kept, and anything it put in.
         let result = if inner.records[call_id].binding.class == ToolClass::Metadata {
-            super::names::conceal(args, result)
+            let services = inner.services.entry(call.session_id.clone()).or_default();
+            match super::names::conceal(args, &call.args, result, services) {
+                Some(result) => result,
+                None => return self.answer(&mut inner, call_id, Err(Kind::Failed)),
+            }
         } else {
             result
         };
@@ -1154,6 +1175,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         if used + snapshot.len() > TURN_MAX_RESULT_BYTES {
             return self.answer(&mut inner, call_id, Err(Kind::LimitReached));
         }
+        let shown_args = inner.resolved(&call);
         let record = inner
             .records
             .get_mut(call_id)
@@ -1162,12 +1184,15 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             let data = serde_json::from_str(&snapshot).expect("a snapshot is JSON");
             return self.answer(&mut inner, call_id, Ok(data));
         }
+        let Ok(shown_args) = shown_args else {
+            return self.answer(&mut inner, call_id, Err(Kind::UnknownName));
+        };
         let card = Card {
             call_id: call.call_id.clone(),
             session_id: call.session_id.clone(),
             turn_id: call.turn_id.clone(),
             tool: call.name.clone(),
-            args: call.args.clone(),
+            args: shown_args,
             server: record.binding.server.clone(),
             account: record.binding.account.clone(),
             recipient: record.binding.recipient.clone(),
@@ -1293,6 +1318,13 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             inner.context.recipient = recipient.to_owned();
         }
         self.sweep(Instant::now())
+    }
+
+    /// The placeholder the copilot of `session_id` gets for `text`, a part of a service's name.
+    pub fn conceal_name(&self, session_id: &str, text: &str) -> Option<String> {
+        let mut inner = self.lock();
+        let services = inner.services.entry(session_id.to_owned()).or_default();
+        services.placeholder(text)
     }
 
     /// The server identity `session_id` is registered for, while it is.
@@ -1504,6 +1536,15 @@ enum Revalidation {
 }
 
 impl Inner {
+    /// The arguments of `call` with the real names in place of the concealed ones its copilot was
+    /// given. The call keeps its own: its digest and its record are of what the copilot wrote.
+    fn resolved(&self, call: &Call) -> Result<Value, Unresolved> {
+        match self.services.get(&call.session_id) {
+            Some(services) => services.resolve(&call.args),
+            None => Services::default().resolve(&call.args),
+        }
+    }
+
     /// Whether a call still waits for its one answer.
     /// Lets a call be read until `deadline`, after which it is answered `late`.
     fn start_reading(
@@ -2770,7 +2811,8 @@ mod tests {
         let rig = rig();
         rig.host.data.lock().unwrap().insert(
             "web-01".into(),
-            json!({"services": [{"name": "k3y-backup", "state": "active"}, {"name": "nginx"}],
+            json!({"accounts": [],
+                "services": [{"unit": "k3y-backup", "state": "active"}, {"unit": "nginx"}],
                 "k3y": "label", "note": "s3cr3t-value"}),
         );
         let services = frame("S", "arcnix.server.services", json!({}));
@@ -3052,6 +3094,79 @@ mod tests {
                 "arcnix.server.service_status",
                 json!({"unit": "nginx.service"})
             )),
+            Handled::Answered(Some(Kind::Failed))
+        );
+    }
+
+    /// Service names leave without what may name a person, and the names the copilot got work in
+    /// its later calls: the server, the person and the drafts get the real ones. A name of another
+    /// conversation or an earlier run is refused before anything is read.
+    #[test]
+    fn a_concealed_service_name_works_in_later_calls() {
+        const SERVICES: &str = "arcnix.server.services";
+        const STATUS: &str = "arcnix.server.service_status";
+        let rig = rig();
+        with_session(&rig.executor, |state| {
+            state.tools = super::super::servers::tools(true, false);
+        });
+        let answers = |data: Value| rig.host.data.lock().unwrap().insert("web-01".into(), data);
+        let sent = || rig.sink.results().last().unwrap()["data"].clone();
+        answers(json!({"total": 2, "accounts": ["alice"], "services": [
+            {"unit": "syncthing@alice.service", "active": "failed"},
+            {"unit": "nginx.service", "active": "active"},
+        ]}));
+        assert_eq!(
+            rig.deliver(&frame("S", SERVICES, json!({}))),
+            Handled::Answered(None)
+        );
+        let list = sent();
+        assert!(!list.to_string().contains("alice"), "{list}");
+        assert_eq!(list["services"][1]["unit"], "nginx.service");
+        let unit = list["services"][0]["unit"].as_str().unwrap().to_owned();
+
+        answers(json!({"unit": "syncthing@alice.service", "active_state": "failed"}));
+        let status = frame("S", STATUS, json!({"unit": unit}));
+        let Admitted::Read(ticket) = rig
+            .executor
+            .admit(G, &status, Instant::now(), Instant::now())
+        else {
+            panic!("a read")
+        };
+        let real = Args::ServiceStatus {
+            unit: "syncthing@alice.service".into(),
+        };
+        assert_eq!(ticket.args, real, "the server is asked for the real one");
+        assert_eq!(
+            rig.deliver(&frame("S", STATUS, json!({"unit": unit}))),
+            Handled::Answered(None)
+        );
+        assert_eq!(sent()["unit"], json!(unit));
+
+        // The person sees the real name before the logs leave.
+        answers(json!({"lines": ["started"]}));
+        let logs = json!({"unit": unit, "lines": 5});
+        let card = asking(rig.deliver(&frame("S", "arcnix.server.logs", logs)));
+        assert_eq!(card.args["unit"], "syncthing@alice.service");
+
+        let draft = json!({"command": format!("systemctl status {unit}"), "reason": "Look."});
+        let Handled::Drafted(draft) = rig.deliver(&frame("S", "arcnix.command.draft", draft))
+        else {
+            panic!("a draft")
+        };
+        assert_eq!(draft.command, "systemctl status syncthing@alice.service");
+        assert!(!sent().to_string().contains("alice"));
+
+        let reads = rig.host.reads();
+        let stale = json!({"unit": "syncthing@concealed-00000000.service"});
+        assert_eq!(
+            rig.deliver(&frame("S", STATUS, stale)),
+            Handled::Answered(Some(Kind::UnknownName))
+        );
+        // Without the server's accounts the list cannot be told safe.
+        answers(json!({"total": 0, "services": []}));
+        assert_eq!(rig.host.reads(), reads);
+        assert_eq!(
+            rig.deliver(&frame("S", SERVICES, json!({}))),
             Handled::Answered(Some(Kind::Failed))
         );
     }

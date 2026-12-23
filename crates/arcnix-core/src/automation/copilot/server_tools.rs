@@ -62,7 +62,14 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
     let failed = |error: anyhow::Error| format!("{error:#}");
     match read.args {
         Args::Processes => Ok(processes(session.read_process_inventory().map_err(failed)?)),
-        Args::Services => Ok(services(session.list_services().map_err(failed)?)),
+        Args::Services => {
+            let mut result = services(session.list_services().map_err(failed)?);
+            // What to hide in the names (see `names`): these go no further than Arcnix.
+            let mut accounts = session.list_accounts().map_err(failed)?;
+            accounts.push(read.identity.account.clone());
+            result[super::names::ACCOUNTS] = json!(accounts);
+            Ok(result)
+        }
         Args::ServiceStatus { unit } => {
             if session.host_os().map_err(failed)? != HostOs::Linux {
                 return Err("Service status needs a Linux server with systemd.".into());
@@ -223,6 +230,22 @@ fn fit_rows(base: Map<String, Value>, key: &str, rows: Vec<Value>) -> Value {
         result["omitted"] = omitted.into();
     }
     result
+}
+
+/// Cuts the rows of `result[key]` to the budget again, after they became longer.
+pub fn refit(result: &mut Map<String, Value>, key: &str) {
+    let Some(Value::Array(rows)) = result.remove(key) else {
+        return;
+    };
+    let before = result.remove("omitted").and_then(|count| count.as_u64());
+    let fitted = fit_rows(std::mem::take(result), key, rows);
+    if let Value::Object(fitted) = fitted {
+        *result = fitted;
+    }
+    let omitted = before.unwrap_or(0) + result.get("omitted").and_then(Value::as_u64).unwrap_or(0);
+    if omitted > 0 {
+        result.insert("omitted".into(), omitted.into());
+    }
 }
 
 /// The log entries as lines, oldest first: time, unit and message.
@@ -880,6 +903,22 @@ mod tests {
             .collect();
         assert_eq!(units, ["d.service", "c.service", "a.service", "b.service"]);
         assert!(!canonical(&result).contains("SECRET-DESCRIPTION"));
+    }
+
+    /// Rows that became longer are cut to the budget again, and every cut one is counted.
+    #[test]
+    fn rows_that_grew_are_cut_again() {
+        let list = (0..2_000).map(|n| service(&format!("job@{n}.service"), "active"));
+        let mut result = services(list.collect());
+        let object = result.as_object_mut().unwrap();
+        for row in object["services"].as_array_mut().unwrap() {
+            row["unit"] = "x".repeat(60).into();
+        }
+        refit(object, "services");
+        let kept = object["services"].as_array().unwrap().len();
+        assert_eq!(object["omitted"], 2_000 - kept);
+        assert_eq!(object["total"], 2_000);
+        assert!(canonical(&result).len() <= METADATA_BUDGET && kept > 100);
     }
 
     /// `systemctl show` becomes exactly the status fields, which the executor accepts; the

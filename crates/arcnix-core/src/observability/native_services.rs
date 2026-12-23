@@ -92,6 +92,51 @@ pub(super) fn list_darwin(remote: &RemoteSession) -> Result<Vec<Service>> {
     parse_darwin_services(&checked_command(remote, DARWIN_LIST, "launchd services")?.stdout)
 }
 
+/// Every account and its id: `getent` where there is one (Linux), the local directory on macOS.
+const UNIX_ACCOUNTS: &str = "# arcnix:accounts:list
+if test -x /usr/bin/dscl; then /usr/bin/dscl . -list /Users UniqueID; else { getent passwd 2>/dev/null || cat /etc/passwd; } | awk -F: '{ print $1, $3 }'; fi";
+
+/// Those of people, from `first` up; `nobody` is not one. An entry without an id may be anyone's,
+/// so it counts.
+fn parse_accounts(output: &str, first: u32) -> Result<Vec<String>> {
+    let mut accounts = Vec::new();
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        // A name may hold spaces; the id comes last. macOS writes the id of `nobody` as -2.
+        let (name, id) = line.rsplit_once(char::is_whitespace).unwrap_or((line, ""));
+        match id.parse::<i64>() {
+            Ok(id) if id < i64::from(first) || id == 65534 => {}
+            Ok(_) => accounts.push(name.trim().to_owned()),
+            Err(_) => accounts.push(line.to_owned()),
+        }
+    }
+    ensure!(accounts.len() <= 20_000, "Too many accounts");
+    Ok(accounts)
+}
+
+pub(super) fn accounts_unix(remote: &RemoteSession, first: u32) -> Result<Vec<String>> {
+    let output = checked_command(remote, UNIX_ACCOUNTS, "Accounts")?.stdout;
+    ensure!(!output.trim().is_empty(), "The server listed no accounts");
+    parse_accounts(&output, first)
+}
+
+/// The people who signed in to a Windows server, by their profile's folder: this also lists domain
+/// accounts, and works on a domain controller. A folder may be `name.DOMAIN`.
+const WINDOWS_ACCOUNTS: &str = r#"
+$result=@(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-*' | ForEach-Object {
+    $leaf = Split-Path $_.ProfileImagePath -Leaf
+    $leaf
+    $leaf.Split('.')[0]
+})
+"#;
+
+pub(super) fn accounts_windows(remote: &RemoteSession) -> Result<Vec<String>> {
+    json::<Vec<String>>(remote, WINDOWS_ACCOUNTS, "Windows accounts")
+}
+
 fn darwin_job(remote: &RemoteSession, id: &str) -> Result<Service> {
     ensure!(darwin_label(id), "Invalid launchd service label");
     list_darwin(remote)?
@@ -333,4 +378,20 @@ $result = $true
         _ => unreachable!("native platforms checked during review"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    #[test]
+    fn accounts_of_people_are_told_from_the_systems() {
+        let linux = "root 0\nwww-data 33\nalice 1000\nnobody 65534\ncorp 70001\n";
+        assert_eq!(parse_accounts(linux, 1000).unwrap(), ["alice", "corp"]);
+        let mac =
+            "_www                    70\nalice                   501\nnobody                  -2\n";
+        assert_eq!(parse_accounts(mac, 500).unwrap(), ["alice"]);
+        // An entry of an old directory service has no id.
+        assert_eq!(parse_accounts("+ \nbob \n", 1000).unwrap(), ["+", "bob"]);
+    }
 }

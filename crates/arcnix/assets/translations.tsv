@@ -4503,7 +4503,7 @@ Copilot 暂不支持 {label}。请在设置中选择 DeepSeek、OpenAI、Anthrop
 Copilot 启动时，会在发送任何消息之前使用你的 API 密钥向这个端点读取模型列表和服务器信息。这些请求不包含对话内容。	When the copilot starts, it asks this endpoint for its model list and server details, with your API key, before any message is sent. These requests carry no conversation content.
 测试连接会发送一个简短请求，服务商可能会对此计费。列出模型会使用你的 API 密钥读取服务商的模型列表。	Test connection sends one short request, which the provider may bill. List models reads the provider's model list with your API key.
 Copilot 只联系这里选择的服务商。它在启动时以及首次打开对话时，可能会向服务商读取模型列表和服务器信息。这些请求带有你的 API 密钥，不包含对话内容。	The copilot contacts only the provider chosen here. When it starts, and when a conversation is first opened, it may ask the provider for its model list and server details. Those requests carry your API key and no conversation content.
-你的消息在你发送时才会发出。Copilot 会自行查询进程、服务和磁盘，但不包含真实的账号名称和路径。每次读取文件夹、文件、日志或终端输出之前都会先询问你。列出模型和测试连接也会联系服务商。	Your messages are sent when you send them. The copilot looks up processes, services and disks by itself, without real account names or paths. It asks each time before it reads folders, files, logs or terminal output. List models and Test connection also contact the provider.
+你的消息在你发送时才会发出。Copilot 会自行查询进程、服务和磁盘，但不包含真实的账号名称和路径。需要文件夹、文件、日志或终端输出时，Arcnix 可能会先读取并遮盖其中识别出的机密。随后你会看到将要发送的确切内容，只有你允许后才会发给服务商。列出模型和测试连接也会联系服务商。	Your messages are sent when you send them. The copilot looks up processes, services and disks by itself, without real account names or paths. When it needs a folder, file, log or terminal output, Arcnix may read it first and hide the secrets it finds. You then see exactly what would be sent, and none of it goes to the provider unless you allow it. List models and Test connection also contact the provider.
 切换服务商会开始新的 Copilot 对话。之前的对话保留为只读历史，并标注其服务商。Copilot 启动时，会在发送任何消息之前使用新服务商的 API 密钥读取其模型列表。	Switching the provider starts new copilot conversations. Earlier ones stay as read-only history, marked with their provider. When the copilot starts, it asks the new provider for its model list, with its API key, before any message is sent.
 切换服务商	Switch provider
 新对话	New conversation
@@ -4732,5 +4732,6 @@ Copilot 无法运行命令：Arcnix 无法保存命令记录。	The copilot cann
 正在建议命令…	Suggesting a command…
 未运行，也没有等待批准。	Not run, and not waiting for approval.
 Copilot 无法在这里运行命令。未运行任何内容。	The copilot cannot run commands here. Nothing ran.
-Copilot 每次读取文件夹、文件、日志或终端内容以及运行命令之前都会先询问你。	Copilot asks each time before it reads folders, files, logs or terminal text, and before it runs a command.
-Copilot 每次读取文件夹、文件、日志或终端内容之前都会先询问你。	Copilot asks each time before it reads folders, files, logs or terminal text.
+Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。运行命令之前也会询问你。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command.
+Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider.
+内容由 Arcnix 读取并脱敏，尚未发送给服务商。	Read and redacted by Arcnix. Nothing has been sent to the provider yet.

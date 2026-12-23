@@ -589,7 +589,7 @@ fn send_command(s: &State) -> Option<Command> {
         server,
         session: panel.conversation.clone(),
         text: panel.composer.clone(),
-        context,
+        context: context.map(Box::new),
         attachments: panel.attachments.clone(),
     })
 }
@@ -802,7 +802,8 @@ fn composer_chips(s: &State) -> Vec<(String, String)> {
     else {
         return Vec::new();
     };
-    chips(&context.bounded(&Redactor::new([])))
+    // The worker makes the placeholders: the name says here only that a part will be hidden.
+    chips(&context.bounded(&Redactor::new([]), |_| Some("concealed".into())))
 }
 
 /// A block's fields as chips: label and value.
@@ -939,11 +940,12 @@ fn recipient_text(label: &str) -> String {
     }
 }
 
-/// When the copilot asks, on every server: it has no permissions to set.
+/// When the copilot asks, on every server: it has no permissions to set. A read comes before its
+/// card, which shows what was read.
 const ASKS: &str = if super::COPILOT_COMMANDS {
-    "Copilot asks each time before it reads folders, files, logs or terminal text, and before it runs a command."
+    "Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command."
 } else {
-    "Copilot asks each time before it reads folders, files, logs or terminal text."
+    "Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider."
 };
 
 /// Arcnix's tools by the name the panel shows, and what it says while one runs.
@@ -1372,6 +1374,9 @@ fn parts(text: &str) -> Vec<Part> {
     }
     parts
 }
+
+/// On every card for something that was read.
+const NOT_SENT: &str = "Read and redacted by Arcnix. Nothing has been sent to the provider yet.";
 
 /// Under every suggested command.
 const SUGGESTION_NOTE: &str = "Not run, and not waiting for approval.";
@@ -1811,6 +1816,7 @@ fn card_widget(ui: Ui, card: CardView) -> impl Widget {
             text()
                 .class("copilot-card-title")
                 .content(i18n::bind("Send this to the AI provider?")),
+            text().class("subtle").content(i18n::bind(NOT_SENT)),
             text().class("copilot-card-meta").content(state.map({
                 let card = card.clone();
                 move |s| {
@@ -4025,6 +4031,7 @@ pub(crate) mod tests {
         }
         for text in [
             SUGGESTION_NOTE,
+            NOT_SENT,
             ASKS,
             "Command suggestion",
             "Suggesting a command…",
@@ -4116,6 +4123,7 @@ pub(crate) mod tests {
         assert!(has(&texts, "Reading the logs…"), "{texts:?}");
         assert!(has(&texts, "Send this to the AI provider?"), "{texts:?}");
         assert!(has(&texts, "listen 80;\n"), "the card's content: {texts:?}");
+        assert!(has(&texts, NOT_SENT), "{texts:?}");
         assert!(has(&texts, RUNTIME_MASKING), "{texts:?}");
         assert!(!has(&texts, "Service list · 12 ms"), "folded: {texts:?}");
         assert!(!texts.iter().any(|t| t.contains(REASONING)), "{texts:?}");

@@ -13,6 +13,8 @@ pub(crate) struct OperationsState {
     platform: Option<HostOs>,
     services: Vec<Service>,
     selected: String,
+    /// The server's accounts, read with the services; `None` when not known.
+    accounts: Option<Vec<String>>,
     inspect_after_list: bool,
     filter: String,
     pending: Option<(u64, Kind)>,
@@ -27,6 +29,17 @@ impl OperationsState {
     /// The service selected in the services list, if any.
     pub(crate) fn selected_service(&self) -> Option<&str> {
         (!self.selected.is_empty()).then_some(self.selected.as_str())
+    }
+
+    /// The server's accounts as read with the services, if they were.
+    pub(crate) fn accounts(&self) -> Option<&[String]> {
+        self.accounts.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select(&mut self, unit: &str, accounts: Option<Vec<String>>) {
+        self.selected = unit.to_owned();
+        self.accounts = accounts;
     }
 }
 fn ready(s: &State) -> bool {
@@ -260,11 +273,12 @@ pub(crate) fn event(ui: &Ui, serial: u64, event: OpEvent) {
         let op = &mut s.operations;
         op.pending = None;
         match event {
-            OpEvent::Services(platform, items) if kind == Kind::List => {
+            OpEvent::Services(platform, items, accounts) if kind == Kind::List => {
                 if !items.iter().any(|v| v.unit == op.selected) {
                     op.selected.clear();
                 }
                 op.services = items;
+                op.accounts = accounts;
                 op.loaded = true;
                 op.platform = Some(platform);
                 if std::mem::take(&mut op.inspect_after_list) && !op.selected.is_empty() {

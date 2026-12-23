@@ -1343,3 +1343,26 @@ fn without_the_gate_nothing_runs() {
     assert_eq!(handled, Handled::Answered(Some(Kind::NotPermitted)));
     assert_eq!(server.count(), 0);
 }
+
+/// A concealed service name in a command is the real one on the card, in what is approved and on
+/// the server, and the answer holds neither. One that cannot be filled in opens no card.
+#[test]
+fn a_command_runs_with_the_real_name_the_person_saw() {
+    let rig = rig();
+    let name = rig.executor.conceal_name("S", "alice").unwrap();
+    let command = |name: &str| {
+        let command = format!("systemctl restart syncthing@{name}.service");
+        json!({"command": command, "reason": REASON})
+    };
+    let card = shown(rig.deliver(&frame_with(1, command(&name))));
+    let real = "systemctl restart syncthing@alice.service";
+    assert_eq!(card.command, real);
+    let (handled, ..) = rig.run(&card);
+    assert_eq!(handled, Handled::Answered(None));
+    assert_eq!(*rig.server.executed.lock().unwrap(), [real]);
+    assert!(!rig.sent.last().to_string().contains("alice"));
+
+    let stale = rig.deliver(&frame_with(2, command("concealed-00000000")));
+    assert_eq!(stale, Handled::Answered(Some(Kind::UnknownName)));
+    assert_eq!(rig.server.count(), 1);
+}

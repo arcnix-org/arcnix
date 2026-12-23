@@ -112,11 +112,14 @@ fn schema(tool: &str, runs: bool) -> (&'static str, Value) {
             none(),
         ),
         "arcnix.server.processes" => ("The server's running processes.", none()),
-        "arcnix.server.services" => ("The server's services and their states.", none()),
+        "arcnix.server.services" => (
+            "The server's services and their states. A concealed- part of a name stands for one Arcnix keeps to itself, such as an account. Use the name unchanged in Arcnix's other tools, also in commands and scripts: Arcnix puts the real name in. Do not guess what it stands for.",
+            none(),
+        ),
         "arcnix.server.service_status" => (
             "One service's state, as structured fields.",
             object(
-                json!({"unit": unit("The systemd unit, such as nginx.service")}),
+                json!({"unit": unit("The systemd unit, as listed or as the person named it, such as nginx.service")}),
                 &["unit"],
             ),
         ),

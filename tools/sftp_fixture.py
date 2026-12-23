@@ -1155,6 +1155,9 @@ class Authentication(paramiko.ServerInterface):
                             channel.sendall(f"{unit} {values.get(unit,'enabled' if unit=='nginx.service' else 'disabled')} enabled\n".encode())
                         channel.sendall(b'not-loaded.service disabled disabled\n')
                     channel.send_exit_status(0)
+            elif text.startswith("# arcnix:accounts:list"):
+                channel.sendall(b"root 0\nwww-data 33\narcnix 1000\nalice 1001\nnobody 65534\n")
+                channel.send_exit_status(0)
             elif text.startswith("# arcnix:services:inspect"):
                 unit = shlex.split(text.splitlines()[-1])[-2]
                 state = self.services.get(unit, "not-found")

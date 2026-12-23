@@ -946,7 +946,11 @@ impl<H: ToolHost> Worker<H> {
             .collect();
         let context = context
             .zip(secrets)
-            .map(|(context, secrets)| context.bounded(&super::redaction::Redactor::new(secrets)))
+            .map(|(context, secrets)| {
+                context.bounded(&super::redaction::Redactor::new(secrets), |text| {
+                    self.executor.conceal_name(session_id, text)
+                })
+            })
             .filter(|context| !context.is_empty());
         let block = context.as_ref().map(super::context_block::Context::text);
         let mut extra = attached.clone();
@@ -1758,11 +1762,12 @@ mod tests {
         let ticket = worker.ticket(&a).unwrap();
         let context = Context {
             system: Some("Linux".into()),
-            window: Some("files".into()),
-            service: None,
+            window: Some("monitor".into()),
+            service: Some("syncthing@alice.service".into()),
             server: Some("web-01".into()),
             account: Some("deploy".into()),
             path: Some("/etc/nginx".into()),
+            accounts: Some(Vec::new()),
         };
         let Sent::Turn(turn) = worker
             .send_with(
@@ -1776,11 +1781,14 @@ mod tests {
         else {
             panic!("a new turn")
         };
+        // The part of the service's name that may name a person is the placeholder the copilot can
+        // use in its calls.
+        let name = worker.executor.conceal_name(&a, "alice").unwrap();
         let expected = Context {
-            server: None,
-            account: None,
-            path: None,
-            ..context.clone()
+            system: context.system.clone(),
+            window: context.window.clone(),
+            service: Some(format!("syncthing@{name}.service")),
+            ..Context::default()
         };
         let started = written(&asked, "turn/start");
         let input = started[0]["input"].as_array().unwrap();
@@ -1789,7 +1797,9 @@ mod tests {
         let block = input[1]["text"].as_str().unwrap();
         assert!(block.starts_with(HEADER));
         assert_eq!(block, expected.text());
-        assert!(!block.contains("web-01") && !block.contains("/etc") && !block.contains("deploy"));
+        for name in ["web-01", "/etc", "deploy", "alice"] {
+            assert!(!block.contains(name), "{block}");
+        }
         let transcript = worker.transcript(&a).unwrap();
         assert!(transcript.items().contains(&Item::Context {
             turn_id: turn.clone(),
@@ -1875,6 +1885,7 @@ mod tests {
             server: Some("web-01".into()),
             account: Some("deploy".into()),
             path: Some("/etc/nginx".into()),
+            accounts: Some(Vec::new()),
         };
         worker
             .send_with(
