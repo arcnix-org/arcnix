@@ -195,7 +195,7 @@ It prepares the VM, prints the password of each account and starts the app with 
 
 When you are done, `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` deletes the VM. Delete `artifacts/m2b-preview` and the keychain entries ending in `(m2b-preview)` too.
 
-### Copilot file edits (M2c, in development)
+### Copilot file edits (M2c)
 
 The `copilot-edits` feature lets the copilot ask to change one text file on a server. It is off in every release, and no other feature enables it. It is a build gate and not a setting: like commands, edits have no per-server switch.
 

@@ -195,7 +195,7 @@ python3 tools/copilot_preview.py
 
 完成后，运行 `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` 删除虚拟机，并删除 `artifacts/m2b-preview` 和以 `(m2b-preview)` 结尾的钥匙串条目。
 
-### Copilot 文件编辑（M2c，开发中）
+### Copilot 文件编辑（M2c）
 
 `copilot-edits` 功能让 Copilot 可以请求更改服务器上的一个文本文件。所有正式版本都不启用它，其他功能也不会启用它。它是构建开关，不是设置：与命令一样，文件编辑没有按服务器设置的开关。
 

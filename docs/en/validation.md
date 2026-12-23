@@ -2,6 +2,8 @@
 
 ## Copilot File Edits, M2c, Access and Saving as Administrator (2026-12-23)
 
+**Acceptance: passed.** The repository owner ran all seven local acceptance scenarios, with a scripted model and with a live DeepSeek model, including the version token fix below.
+
 **Automated checks** on macOS ARM64, all passed unless said otherwise: 882 core tests, 333 desktop tests in each of five feature sets, 8 edit, 11 read and 34 file tests against a loopback SFTP server (edits and files also under umask 077), 9 command tests, 9 tests against the Ubuntu VM with real sshd and sudo, 6 against the pinned Octos runtime, and the panel end to end for commands, for edits as the account, and for edits through the VM's real sudo. The 19 tests of `save_edit.py` ran in that VM. The model in these tests is scripted.
 
 - **Fixed: no edit reached its card with the pinned runtime.** Octos masks runs of 64 or more hexadecimal digits in what the model gets, and the file's version token was one. The repository owner found it with a scripted provider and with DeepSeek. The token now has the same whole digest in two groups of 32. The panel tests had made the token themselves; in them the scripted model now reads the file through Octos and names the token it received. Without the fix no card opens and they fail.
@@ -13,7 +15,7 @@
 - **Fixed: the edit tests did not build on Windows.** Windows CI passed on `0a33268`.
 - Through the VM's real sudo: no password, a wrong one and the right one on one card; an access control list and an attribute that stay; a hard link, the immutable flag and set-user-ID permissions that are refused, also for root itself; a conflict; a 1 MiB file; and two accounts sudo refuses. A failed save as the account did not turn into one through sudo.
 - `save_edit.py` on real files, as root and as an ordinary account: who can open the file, another owner or group, another writer at the last moment, a folder that was moved, links, a default access control list of the folder, steps that fail or only claim to work, and a file that differs after the replacement.
-- Not tested: a live model, a manual run of the graphical interface, a connection lost during a save on a real server, SELinux, real network file systems (their names are simulated), and servers other than Ubuntu 24.04. Lost connections are tested with commands on the VM, which use the same exchange with the server, and with edits on the loopback server.
+- Not covered by the automated checks: a connection lost during a save on a real server, SELinux, real network file systems (their names are simulated), and servers other than Ubuntu 24.04. Lost connections are tested with commands on the VM, which use the same exchange with the server, and with edits on the loopback server.
 
 ## Copilot File Edits, M2c, First Increment (2026-12-22)
 
