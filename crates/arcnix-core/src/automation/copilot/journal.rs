@@ -18,9 +18,9 @@
 //! - **Unresolved operations.** [`Journal::unresolved`] finds earlier attempts at the same effect
 //!   (server, account, privilege and exact command, or file, version and result) whose outcome is
 //!   not known, whatever conversation they came from. They only warn; they never authorize.
-//! - **Privacy.** It keeps digests, states, times, exit codes, sizes, and whether it was a command
-//!   or a file edit. No command, path, file content, reason, output, conversation text or password
-//!   is ever written.
+//! - **Privacy.** It keeps digests, states, times, exit codes, sizes, whether it was a command or a
+//!   file edit, and whether the account is root (not which account it is). No command, path, file
+//!   content, reason, output, conversation text or password is ever written.
 //! - **Activity log (M2d).** [`Journal::log`] is what the person sees of it, by server. It reads
 //!   the same records, so it can show nothing the journal does not keep, and it changes nothing.
 //! - **Failing closed.** A record that cannot be written and synced is taken back and the step it
@@ -37,6 +37,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+use super::executor::Privilege;
 
 /// How long an operation is kept, and how long an unknown outcome warns, in seconds: 7 days.
 pub const RETENTION: u64 = 7 * 24 * 60 * 60;
@@ -118,7 +120,7 @@ pub enum Work {
     Edit,
 }
 
-/// What identifies an operation. Every field but the flags and numbers is a digest.
+/// What identifies an operation. Every field but the kinds, flags and numbers is a digest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
     /// The call it came from: session, turn, tool call and arguments.
@@ -133,6 +135,10 @@ pub struct Operation {
     /// Missing in records written before the activity log (M2d).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<Work>,
+    /// What the account is without `administrator`. Missing in earlier records, which is not the
+    /// same as [`Privilege::Unknown`]: there, the server was asked and did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privilege: Option<Privilege>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +206,8 @@ pub struct Logged {
     /// `None` when an earlier version recorded it and its end does not tell.
     pub work: Option<Work>,
     pub administrator: bool,
+    /// What the account is without `administrator`; `None` when an earlier version recorded it.
+    pub privilege: Option<Privilege>,
     pub state: State,
     /// When the copilot asked. All times are seconds since the epoch.
     pub asked: u64,
@@ -468,6 +476,7 @@ impl Journal {
                 op: op.clone(),
                 work,
                 administrator: entry.operation.administrator,
+                privilege: entry.operation.privilege,
                 state: entry.state,
                 asked: entry.asked,
                 approved: entry.approved,
@@ -616,6 +625,7 @@ mod tests {
             administrator: false,
             timeout_secs: 30,
             work: Some(Work::Command),
+            privilege: Some(Privilege::Account),
         }
     }
     fn file(dir: &Path) -> PathBuf {
@@ -792,6 +802,7 @@ mod tests {
         journal.cancelled(&declined, NOW + 11).unwrap();
         let elsewhere = Operation {
             server: "sha256:other".into(),
+            privilege: Some(Privilege::Root),
             ..operation("c", "G")
         };
         let other = journal.prepared(elsewhere, NOW + 12).unwrap();
@@ -802,6 +813,7 @@ mod tests {
             op: finished,
             work: Some(Work::Command),
             administrator: false,
+            privilege: Some(Privilege::Account),
             state: State::Finished(DONE),
             asked: NOW,
             approved: Some(NOW + 5),
@@ -811,6 +823,7 @@ mod tests {
             op: declined,
             work: Some(Work::Edit),
             administrator: true,
+            privilege: Some(Privilege::Account),
             state: State::Cancelled,
             asked: NOW + 10,
             approved: None,
@@ -827,6 +840,7 @@ mod tests {
         let journal = Journal::open(dir.path(), NOW + 20).unwrap();
         let again = journal.log(NOW + 20);
         assert_eq!(again["sha256:server"], log["sha256:server"]);
+        assert_eq!(again["sha256:other"][0].privilege, Some(Privilege::Root));
         assert_eq!(again["sha256:other"][0].state, State::Cancelled);
         assert!(journal.size() > written, "the cancellation");
         let expired = journal.log(NOW + 8 + RETENTION);
