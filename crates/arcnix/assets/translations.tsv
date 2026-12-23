@@ -4829,3 +4829,6 @@ Arcnix 会将此命令输入新的终端标签页。在其中按 Enter 键即可
 起始文件夹（留空则使用主文件夹）	Folder to start in (empty for the home folder)
 请输入以 / 开头的完整文件夹路径	Enter the folder's full path, starting with /
 Octoscode 响应无效	Invalid Octoscode response
+正在检查版本…	Checking the versions…
+Arcnix 尚未运行这些程序。“检查版本”会将它们各运行一次，且只使用 --version。	Arcnix has not run these programs. Check versions runs each of them once, with --version only.
+检查版本	Check versions

@@ -297,7 +297,8 @@ Octoscode is a separate coding agent with a terminal interface. Arcnix finds it 
 | Provider key | this computer's credential store | entered in Octoscode, kept on the server |
 | After closing | stops with Arcnix | its Octos server keeps running in the background |
 
-- **Finding it.** The search (`software/octoscode.rs`) asks the account's login shell for `octoscode` and `octos`, then looks in the usual install folders. It runs only `--version` of what it finds, and changes nothing.
+- **Finding it.** The search (`software/octoscode.rs`) asks the account's login shell for `octoscode` and `octos`, then looks in the usual install folders. It finds paths only: it runs nothing it finds, and changes nothing.
+- **Checking versions.** **Check versions** in the dialog runs `--version` of exactly the paths shown, once each. Nothing does this by itself, and opening Octoscode does not need it. An Octos that is too old is only known after the check.
 - **Opening it.** The dialog shows the account, whether it is root, the versions and paths, an optional folder, and the exact command. **Open in terminal** types that command into a new tab. Only the person presses Enter.
 - **No download.** Octoscode downloads and runs an Octos server when it finds none. The command sets `OCTOSCODE_NO_AUTO_INSTALL=1`, so it stops with an error instead. The dialog says so before it opens.
 - **No credentials.** Arcnix sends the command line and nothing else: no key, no provider setting and no environment of this computer.

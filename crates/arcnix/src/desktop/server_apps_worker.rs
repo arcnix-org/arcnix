@@ -55,8 +55,10 @@ pub enum Action {
         query: Option<String>,
     },
     ComposeList,
-    /// Whether the server has Octoscode, and which. Changes nothing.
+    /// Whether the server has Octoscode, and where. Runs nothing it finds, and changes nothing.
     Octoscode,
+    /// Runs `--version` of the programs that were found and shown.
+    OctoscodeVersions(Box<arcnix_core::software::octoscode::Found>),
     ReadPreferences,
     #[cfg(windows)]
     ReadCookies(String),
@@ -339,6 +341,9 @@ pub fn handle(
         Action::Octoscode => {
             Reply::Octoscode(Box::new(arcnix_core::software::octoscode::find(session)?))
         }
+        Action::OctoscodeVersions(found) => Reply::Octoscode(Box::new(
+            arcnix_core::software::octoscode::check(session, &found)?,
+        )),
         Action::SystemUpdate => {
             Reply::SystemUpdate(arcnix_core::software::system_update::read(session)?)
         }

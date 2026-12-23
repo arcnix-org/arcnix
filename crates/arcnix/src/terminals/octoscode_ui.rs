@@ -23,6 +23,8 @@ const CREDENTIALS: &str = "It uses its own AI provider key, which you enter in O
 const STAYS: &str = "Octoscode starts an Octos server in the background here. It can keep running after you close the terminal, until you end the octos process.";
 
 const LOOKING: &str = "Looking for Octoscode on this server…";
+const CHECKING: &str = "Checking the versions…";
+const NOT_CHECKED: &str = "Arcnix has not run these programs. Check versions runs each of them once, with --version only.";
 const NOT_FOUND: &str = "Octoscode was not found for this account. Arcnix looked where the account's login shell finds programs, and in the usual install folders.";
 const NO_BACKEND: &str = "The Octos server that Octoscode needs was not found. Octoscode would normally download it when it starts; Arcnix turns that off, so it will stop with an error unless its settings name another server.";
 const OLD_BACKEND: &str =
@@ -33,6 +35,8 @@ const START: &str =
 #[derive(Clone, Default)]
 pub(crate) struct View {
     pending: Option<u64>,
+    /// The pending request is a version check.
+    checking: bool,
     found: Option<Found>,
     directory: String,
     error: String,
@@ -81,6 +85,13 @@ fn describe(name: &str, program: &Program) -> String {
         Some(version) => format!("{name} {version} · {}", program.path),
         None => format!("{name} · {}", program.path),
     }
+}
+
+/// Whether something was found and not run yet.
+fn unchecked(s: &State) -> bool {
+    let found = s.octoscode.found.as_ref();
+    found
+        .is_some_and(|found| !found.checked && (found.octoscode.is_some() || found.octos.is_some()))
 }
 
 /// What the account can do, as the server said it.
@@ -134,7 +145,28 @@ impl Ui {
         self.state.revise(|s| {
             let view = &mut s.octoscode;
             view.found = None;
+            view.checking = false;
             view.pending = result.ok();
+            view.error = result.err().map_or("", |(_, message)| message).into();
+        });
+    }
+
+    /// Runs `--version` of the programs that are shown. Only the person asks for it.
+    fn check_octoscode(&self) {
+        let found = self.state.with(|s| {
+            (showing(s) && on_server(s) && s.octoscode.pending.is_none() && unchecked(s))
+                .then(|| s.octoscode.found.clone())
+                .flatten()
+        });
+        let Some(found) = found else {
+            return;
+        };
+        let action = AppAction::OctoscodeVersions(Box::new(found));
+        let result = self.submit_worker(Action::ServerApps(action));
+        self.state.revise(|s| {
+            let view = &mut s.octoscode;
+            view.pending = result.ok();
+            view.checking = true;
             view.error = result.err().map_or("", |(_, message)| message).into();
         });
     }
@@ -206,8 +238,11 @@ fn body(ui: &Ui) -> impl Widget + use<> {
                 Some(profile) => format!("{} @ {}", profile.username, profile.name),
                 None => String::new(),
             })),
-        when(state.map(|s| s.octoscode.pending.is_some()), || {
-            text().class("subtle").content(i18n::bind(LOOKING))
+        when(state.map(|s| s.octoscode.pending.is_some()), move || {
+            text().class("subtle").content(i18n::bind(state.map(|s| {
+                let checking = s.octoscode.checking;
+                (if checking { CHECKING } else { LOOKING }).to_owned()
+            })))
         }),
         when(state.map(|s| !s.octoscode.error.is_empty()), move || {
             text()
@@ -221,6 +256,9 @@ fn body(ui: &Ui) -> impl Widget + use<> {
         line(|s| {
             let program = s.octoscode.found.as_ref()?.octos.as_ref()?;
             Some(describe("Octos", program))
+        }),
+        when(state.map(unchecked), || {
+            text().class("hint").content(i18n::bind(NOT_CHECKED))
         }),
         when(state.map(|s| problem(s).is_some()), move || {
             text().class("octoscode-problem").content(i18n::bind(
@@ -254,7 +292,13 @@ fn body(ui: &Ui) -> impl Widget + use<> {
 fn buttons(ui: &Ui) -> impl IntoChildren + use<> {
     let state = ui.state;
     let (cancel, again, start) = (ui.clone(), ui.clone(), ui.clone());
+    let check = ui.clone();
     (
+        when(state.map(unchecked), move || {
+            let check = check.clone();
+            btn("Check versions", move || check.check_octoscode())
+                .enabled(state.map(|s| on_server(s) && s.octoscode.pending.is_none()))
+        }),
         btn("Look again", move || again.find_octoscode())
             .enabled(state.map(|s| on_server(s) && s.octoscode.pending.is_none())),
         btn("Cancel", move || cancel.close_dialog()),
@@ -281,6 +325,7 @@ mod tests {
     fn installed() -> Found {
         Found {
             root: Some(false),
+            checked: true,
             octoscode: program("/home/arcnix/.cargo/bin/octoscode", "0.3.1"),
             octos: program("/home/arcnix/.octos/bin/octos", "2.0.3"),
         }
@@ -391,6 +436,33 @@ mod tests {
         assert!(has(&bench, "Connection lost") && !bench.offers("Open in terminal"));
     }
 
+    /// What was found is shown without being run. Its versions are read once the person asks, and
+    /// opening it does not need them.
+    #[test]
+    fn versions_are_checked_only_when_asked() {
+        let mut found = installed();
+        found.checked = false;
+        for program in [&mut found.octoscode, &mut found.octos] {
+            program.as_mut().unwrap().version = None;
+        }
+        let bench = bench(found);
+        let state = bench.ui.state;
+        assert!(has(&bench, "Octoscode · /home/arcnix/.cargo/bin/octoscode"));
+        assert!(has(&bench, NOT_CHECKED) && bench.offers("Open in terminal"));
+        state.with(|s| assert!(s.octoscode.pending.is_none(), "nothing asks by itself"));
+
+        bench.press("Check versions");
+        state.with(|s| assert!(s.octoscode.checking && s.octoscode.found.is_some()));
+        answer(&bench, Ok(installed()));
+        assert!(!has(&bench, NOT_CHECKED) && !bench.offers("Check versions"));
+        assert!(has(
+            &bench,
+            "Octoscode 0.3.1 · /home/arcnix/.cargo/bin/octoscode"
+        ));
+        bench.press("Look again");
+        state.with(|s| assert!(!s.octoscode.checking));
+    }
+
     /// Only for a connected server, for the search the dialog last asked for, and without anything
     /// of this computer's in the command.
     #[test]
@@ -425,6 +497,9 @@ mod tests {
             CREDENTIALS,
             STAYS,
             LOOKING,
+            CHECKING,
+            NOT_CHECKED,
+            "Check versions",
             NOT_FOUND,
             NO_BACKEND,
             OLD_BACKEND,

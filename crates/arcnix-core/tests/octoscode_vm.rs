@@ -49,7 +49,11 @@ printf '#!/bin/sh\n[ "$1" = --version ] && { echo "octoscode 0.3.1 (test)"; exit
 printf '#!/bin/sh\necho "octos 2.0.3"\n' > "$HOME/.octos/bin/octos"
 chmod 700 "$HOME/.local/bin/octoscode" "$HOME/.octos/bin/octos""#;
     remote.exec(put)?;
-    let found = octoscode::find(&remote);
+    let shown = octoscode::find(&remote);
+    let found = shown
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))
+        .and_then(|shown| octoscode::check(&remote, shown));
     let opened = found
         .as_ref()
         .ok()
@@ -59,7 +63,8 @@ chmod 700 "$HOME/.local/bin/octoscode" "$HOME/.octos/bin/octos""#;
     remote.exec(
         r#"rm -f "$HOME/.local/bin/octoscode" "$HOME/.octos/bin/octos"; rmdir "$HOME/.local/bin" "$HOME/.local" "$HOME/.octos/bin" "$HOME/.octos" 2>/dev/null || :"#,
     )?;
-    let found = found?;
+    let (shown, found) = (shown?, found?);
+    assert_eq!((shown.checked, shown.backend()), (false, Backend::Unknown));
     let octoscode = found.octoscode.as_ref().context("not found")?;
     assert_eq!(octoscode.path, "/home/free/.local/bin/octoscode");
     assert_eq!(octoscode.version, Some(Version::new(0, 3, 1)));
