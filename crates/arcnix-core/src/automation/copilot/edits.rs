@@ -453,7 +453,26 @@ mod tests {
             assert_eq!(plan("/f", &token, raw, &now), Err(Kind::Conflict));
         }
         assert_eq!(plan("/g", &token, raw, &read), Err(Kind::Conflict));
-        assert_eq!(plan("/f", "v1.00", raw, &read), Err(Kind::Conflict));
+        // Only the whole token as it was given: not masked, cut, regrouped or in other letters.
+        let mut last = token.clone();
+        last.pop();
+        for other in [
+            "v2.00",
+            "v2.[hex-redacted]",
+            &token[..35],
+            &last,
+            &token[3..],
+            &format!("v2.{}", token[3..].replace('.', "")),
+            &token.replace("v2.", "v1."),
+            &token.to_uppercase(),
+            &format!("{token} "),
+        ] {
+            assert_eq!(
+                plan("/f", other, raw, &read),
+                Err(Kind::Conflict),
+                "{other}"
+            );
+        }
         // A content that is not the version's is no file to plan on.
         assert_eq!(plan("/f", &token, "a \n", &read), Err(Kind::Conflict));
     }

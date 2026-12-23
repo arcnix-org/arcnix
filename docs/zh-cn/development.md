@@ -230,6 +230,7 @@ python3 tools/copilot_preview.py
 
 位于 `crates/arcnix-core/src/automation/copilot/`：
 
+- `server_tools.rs`：`version_token` 标识文件的某一版本。Octos 会在模型看到之前屏蔽连续 64 位或更长的十六进制数字，因此摘要分为两组，每组 32 位。模型必须原样返回该令牌。
 - `edits.rs`：根据真实文件同时生成新内容及其差异。批准的摘要同时涵盖两者。
 - `executor/runs.rs`：文件编辑与命令使用相同的批准、凭据、日志和唯一的发送步骤。
 - `save_edit.py`：执行保存的程序。`server_runs.rs` 启动它的方式与命令的辅助程序相同：先登录，等待其就绪，用掉批准，只交付一次更改，并且只相信带有随机密钥的结果。如果卡片说明以 root 身份保存而它不是 root，或者相反，它不保存任何内容。

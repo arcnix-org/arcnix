@@ -230,6 +230,7 @@ Arcnix also reads the file again after the program says it saved. If anything di
 
 In `crates/arcnix-core/src/automation/copilot/`:
 
+- `server_tools.rs`: `version_token` names a file at one version. Octos masks runs of 64 or more hexadecimal digits before the model sees them, so the digest is in two groups of 32. The model must return the token exactly.
 - `edits.rs`: makes the new content and its diff together from the real file. The approval's digest covers both.
 - `executor/runs.rs`: edits use the same approval, tickets, journal and single sending step as commands.
 - `save_edit.py`: the program that saves. `server_runs.rs` starts it as it starts a command's helper: sign in, wait until it is ready, use up the approval, hand over the change once, and believe only an end that carries the random key. It saves nothing if the card said root and it is not root, or the other way round.

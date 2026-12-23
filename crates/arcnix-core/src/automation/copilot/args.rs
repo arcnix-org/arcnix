@@ -760,7 +760,7 @@ mod tests {
             }),
             "arcnix.files.edit" => json!({
                 "path": "/etc/nginx/nginx.conf",
-                "version": "v1.00ff",
+                "version": "v2.00.ff",
                 "edits": [{"current": "listen 80;", "replacement": "listen 8080;"}],
                 "reason": "The port is taken.",
             }),

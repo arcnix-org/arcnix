@@ -405,8 +405,8 @@ fn turn(
 }
 
 /// What the model receives of an allowed card: its content exactly, except that the pinned
-/// runtime masks long hexadecimal runs (here, a file's version token) as `[hex-redacted]` before
-/// the provider sees them. It may only take away: any other difference fails.
+/// runtime masks runs of 64 or more hexadecimal digits as `[hex-redacted]` before the provider sees
+/// them. It may only take away: any other difference fails.
 fn as_the_runtime_sends(card: &str) -> String {
     let mut out = String::new();
     let mut run = String::new();
@@ -415,7 +415,7 @@ fn as_the_runtime_sends(card: &str) -> String {
             run.push(c);
             continue;
         }
-        if run.len() >= 32 {
+        if run.len() >= 64 {
             out.push_str("[hex-redacted]");
         } else {
             out.push_str(&run);
@@ -1061,10 +1061,10 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         as_the_runtime_sends(&card.content),
         "exactly the preview"
     );
-    assert!(
-        allowed.contains("[hex-redacted]") && card.content.contains("\"version\":\"v1."),
-        "the runtime masks the version token: {allowed}"
-    );
+    // An edit has to name the version it read, so the runtime must leave that whole.
+    let version = |text: &str| serde_json::from_str::<Value>(text).unwrap()["version"].clone();
+    assert!(version(&allowed).is_string() && version(&allowed) == version(&card.content));
+    assert!(!allowed.contains("[hex-redacted]"), "{allowed}");
     assert!(card.content.contains(&file_mark) && card.redactions > 0);
     // F2: the report reaches the provider as previewed, counting the redactions the card shows.
     assert!(
@@ -1616,6 +1616,21 @@ impl Desk {
             authenticated: generation.map(|_| self.authenticated.clone()),
         });
     }
+    /// Has the model read the first line of `path`, which the person allows, and returns the
+    /// version token out of the result the provider received: what a real model has to name in an
+    /// edit. Nothing here makes one, because the runtime may change what it passes on.
+    #[cfg(feature = "copilot-edits")]
+    fn token_read(&self, id: &str, path: &str) -> String {
+        let args = json!({"path": path, "start": 1, "end": 1});
+        self.provider.queue(id, "arcnix.files.read", args);
+        self.live.ask();
+        self.live.until("Send this to the AI provider?");
+        self.live.bench.press("Allow");
+        settle(&self.live);
+        let result = self.provider.result(id).expect("the file's first line");
+        let result: Value = serde_json::from_str(&result).unwrap();
+        result["version"].as_str().expect("a token").to_owned()
+    }
     /// All that is in the journal of commands and edits.
     fn journal(&self) -> String {
         walk(self.home.path())
@@ -1906,19 +1921,14 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     desk.quit();
 }
 
-/// M2c from end to end, but for the WebView: the scripted model proposes changes to a file of the
-/// loopback SFTP fixture, and only the panel's own button saves one, once. The model gets a receipt
-/// and none of the lines it had not named.
+/// M2c from end to end, but for the WebView: the scripted model reads a file of the loopback SFTP
+/// fixture through the pinned runtime and proposes changes to it with the version token it was
+/// given, unchanged. Only the panel's own button saves one, once. The model gets a receipt and none
+/// of the lines it had not read.
 #[cfg(feature = "copilot-edits")]
 #[test]
 #[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the loopback SSH fixture"]
 fn a_change_is_shown_approved_and_saved_from_the_panel() {
-    use std::os::unix::fs::MetadataExt;
-
-    use arcnix_core::automation::copilot::server_tools::version_token;
-    use arcnix_core::files::text_files::Version;
-    use sha2::{Digest, Sha256};
-
     let addr = std::env::var("ARCNIX_TEST_SSH_ADDR").expect("set it");
     let addr: SocketAddr = addr.parse().unwrap();
     assert!(addr.ip().is_loopback());
@@ -1928,19 +1938,6 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     let hidden = format!("HIDDEN{}", std::process::id());
     let before = format!("port = 80\n# {hidden}\n");
     std::fs::write(&file, &before).unwrap();
-    // As the read tool would have told the model.
-    let token = || {
-        let (bytes, meta) = (std::fs::read(&file).unwrap(), file.metadata().unwrap());
-        let version = Version {
-            hash: Sha256::digest(&bytes).into(),
-            size: meta.len(),
-            modified: Some(meta.mtime() as u64),
-            mode: meta.mode() & 0o7777,
-            uid: Some(meta.uid()),
-            gid: Some(meta.gid()),
-        };
-        version_token("/panel-edit.conf", &version).unwrap()
-    };
     let profile = ServerProfile {
         id: SERVER.into(),
         name: "File fixture".into(),
@@ -1952,7 +1949,8 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     };
     let desk = desk(&profile, "arcnix-test", 93);
     let (live, provider) = (&desk.live, &desk.provider);
-    let queue = |id: &str, token: String| {
+    let queue = |id: &str| {
+        let token = desk.token_read(&format!("{id}_read"), "/panel-edit.conf");
         let args = json!({
             "path": "/panel-edit.conf", "version": token, "reason": format!("Reason {id}."),
             "edits": [{"current": "port = 80\n", "replacement": "port = 8080\n"}],
@@ -1961,7 +1959,7 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     };
     let now = || std::fs::read_to_string(&file).unwrap();
 
-    queue("call_declined", token());
+    queue("call_declined");
     live.ask();
     live.until("Reason call_declined.");
     live.until("Save this change?");
@@ -1975,7 +1973,7 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     assert_eq!(now(), before);
 
     // Someone else changes the file while the card is open: theirs stays.
-    queue("call_conflict", token());
+    queue("call_conflict");
     live.ask();
     live.until("Reason call_conflict.");
     live.until("Save this change?");
@@ -1988,7 +1986,7 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     let refusal = provider.result("call_conflict").expect("an answer");
     assert!(refusal.contains("not the version you read"), "{refusal}");
 
-    queue("call_saved", token());
+    queue("call_saved");
     live.ask();
     live.until("Reason call_saved.");
     live.until("Save this change?");
@@ -2021,7 +2019,6 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
 #[test]
 #[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the disposable command VM"]
 fn an_administrators_save_goes_through_the_panel() {
-    use arcnix_core::automation::copilot::server_tools::version_token;
     use arcnix_core::connection::remote::PendingConnection;
 
     let ready = std::env::var("ARCNIX_TEST_COMMAND_VM").expect("set it");
@@ -2064,9 +2061,9 @@ fn an_administrators_save_goes_through_the_panel() {
     let desk = desk(&profile("deploy"), &password("deploy"), 94);
     let (live, provider) = (&desk.live, &desk.provider);
     let queue = |id: &str, administrator: bool| {
-        let read = root.read_versioned_file(&path, 1024 * 1024, &|| true);
+        let token = desk.token_read(&format!("{id}_read"), &path);
         let args = json!({
-            "path": path, "version": version_token(&path, &read.unwrap().1).unwrap(),
+            "path": path, "version": token,
             "reason": format!("Reason {id}."), "administrator": administrator,
             "edits": [{"current": "port = 80\n", "replacement": "port = 8080\n"}],
         });

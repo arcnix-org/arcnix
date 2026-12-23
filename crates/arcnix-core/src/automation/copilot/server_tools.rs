@@ -293,6 +293,10 @@ fn token_key() -> Result<&'static [u8; 32], String> {
 }
 
 /// The token of `path` at `version`: keyed, so it names the state without revealing it.
+///
+/// Its form is part of the contract with the runtime, which masks runs of 64 or more hexadecimal
+/// digits in what the model gets. The whole digest is in two groups of 32, so the model can hand it
+/// back. The dots are compared like the rest: only the exact token names the version.
 pub fn version_token(path: &str, version: &Version) -> Result<String, String> {
     let encoded = serde_json::to_vec(version).map_err(|error| error.to_string())?;
     let mut hash = Sha256::new();
@@ -302,7 +306,8 @@ pub fn version_token(path: &str, version: &Version) -> Result<String, String> {
     hash.update(&encoded);
     let digest = hash.finalize();
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!("v1.{hex}"))
+    let (first, second) = hex.split_at(32);
+    Ok(format!("v2.{first}.{second}"))
 }
 
 /// Lines of context on each side of a content range, at most (design: How consent works, step 3).
@@ -747,8 +752,17 @@ mod tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        assert_ne!(token, format!("v1.{unkeyed}"));
-        assert!(!token.contains(&"01".repeat(32)), "not the content's hash");
+        // The whole digest, in groups the runtime does not mask.
+        let groups: Vec<&str> = token.split('.').collect();
+        assert_eq!(groups[0], "v2");
+        assert_eq!(
+            groups[1..].iter().map(|g| g.len()).collect::<Vec<_>>(),
+            [32, 32]
+        );
+        let digest = groups[1..].concat();
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(digest, unkeyed);
+        assert_ne!(digest, "01".repeat(32), "not the content's hash");
     }
 
     /// A file range carries the whole lines around it as context, up to 200 lines or 16 KiB a
