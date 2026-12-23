@@ -57,6 +57,8 @@ pub enum Action {
     ComposeList,
     /// Whether the server has Octoscode, and which. Changes nothing.
     Octoscode,
+    /// Puts the reviewed installation script in a file for the person to run. Installs nothing.
+    OctoscodeInstaller(Box<arcnix_core::software::octoscode_install::Installation>),
     ReadPreferences,
     #[cfg(windows)]
     ReadCookies(String),
@@ -186,6 +188,8 @@ pub enum Reply {
     AgentStopped,
     ShellHistory(Vec<String>),
     Octoscode(Box<arcnix_core::software::octoscode::Found>),
+    /// The line that runs the installation script.
+    OctoscodeInstaller(String),
     ProcessDetails(Box<arcnix_core::observability::process_actions::Details>),
     ProcessSignal(arcnix_core::observability::process_actions::Outcome),
     SoftwarePackages(Vec<arcnix_core::software::packages::Package>),
@@ -339,6 +343,9 @@ pub fn handle(
         Action::Octoscode => {
             Reply::Octoscode(Box::new(arcnix_core::software::octoscode::find(session)?))
         }
+        Action::OctoscodeInstaller(installation) => Reply::OctoscodeInstaller(
+            arcnix_core::software::octoscode_install::stage(session, &installation)?,
+        ),
         Action::SystemUpdate => {
             Reply::SystemUpdate(arcnix_core::software::system_update::read(session)?)
         }

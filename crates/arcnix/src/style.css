@@ -3837,6 +3837,7 @@ button,
 .octoscode-problem { color: var(--danger); line-height: 1.6; }
 .octoscode-facts { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; font-size: var(--font-label); line-height: 1.6; }
 .octoscode-command { overflow-wrap: anywhere; }
+.octoscode-script { max-height: 320px; overflow: auto; white-space: pre-wrap; user-select: text; flex: none; }
 .terminal-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
 .terminal-body > .terminal-surface { flex: 1; }
 .terminal-commands { display: flex; flex-direction: column; gap: 8px; width: 300px; min-width: 220px; max-width: 45%; padding: 10px; border-left: 1px solid var(--line); background: var(--surface); overflow: hidden; }

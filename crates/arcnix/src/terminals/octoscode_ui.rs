@@ -5,6 +5,7 @@
 //! the dialog says so before it opens, and says that its provider key is its own. Arcnix hands it a
 //! command line and nothing else.
 use arcnix_core::software::octoscode::{Backend, Found, Program};
+use arcnix_core::software::octoscode_install::{Installation, Refusal};
 
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::btn;
@@ -30,11 +31,21 @@ const OLD_BACKEND: &str =
 const START: &str =
     "Arcnix types this command into a new terminal tab. Press Enter there to start Octoscode.";
 
+const INSTALLS: &str = "Arcnix can install the missing programs for this account, in its home folder. They are fixed versions from the publisher's releases on GitHub, checked against the SHA-256 digests in the script. This server downloads up to 110 MB.";
+const INSTALL_LIMITS: &str = "The script needs no administrator access, starts no service, changes no shell profile and replaces nothing. It does not set up an AI provider key.";
+const INSTALL_START: &str = "Read the script first. Arcnix saves it as a private file in the home folder and types the line that runs it into a new terminal tab. Press Enter there to install, then open this dialog again.";
+const NO_PLATFORM: &str = "Arcnix has no Octoscode installation for this system. Install it on the server as its publisher describes.";
+const NO_GLIBC: &str = "Arcnix cannot install the missing programs here: the published packages need a newer system, such as Ubuntu 24.04 or Debian 13.";
+
 #[derive(Clone, Default)]
 pub(crate) struct View {
     pending: Option<u64>,
     found: Option<Found>,
     directory: String,
+    /// The person asked to see the installation.
+    installing: bool,
+    /// The line that runs the saved script, until its tab is open.
+    installer: Option<String>,
     error: String,
 }
 
@@ -72,8 +83,35 @@ fn directory(s: &State) -> Result<Option<String>, &'static str> {
     }
 }
 
+/// Whether the dialog offers to open it: not while an installation is reviewed.
+fn opens(s: &State) -> bool {
+    !s.octoscode.installing && command(s).is_some()
+}
+
 fn ready(s: &State) -> bool {
-    on_server(s) && s.octoscode.pending.is_none() && command(s).is_some()
+    on_server(s) && s.octoscode.pending.is_none() && opens(s)
+}
+
+/// The installation shown for review.
+fn installation(s: &State) -> Option<Installation> {
+    if !s.octoscode.installing {
+        return None;
+    }
+    s.octoscode.found.as_ref()?.installation().ok()
+}
+
+fn installable(s: &State) -> bool {
+    let found = s.octoscode.found.as_ref();
+    !s.octoscode.installing && found.is_some_and(|found| found.installation().is_ok())
+}
+
+/// Why nothing can be installed here, when something is missing.
+fn refusal(s: &State) -> Option<&'static str> {
+    match s.octoscode.found.as_ref()?.installation() {
+        Err(Refusal::Platform) => Some(NO_PLATFORM),
+        Err(Refusal::Glibc) => Some(NO_GLIBC),
+        Err(Refusal::Nothing) | Ok(_) => None,
+    }
 }
 
 fn describe(name: &str, program: &Program) -> String {
@@ -134,6 +172,7 @@ impl Ui {
         self.state.revise(|s| {
             let view = &mut s.octoscode;
             view.found = None;
+            view.installing = false;
             view.pending = result.ok();
             view.error = result.err().map_or("", |(_, message)| message).into();
         });
@@ -157,28 +196,64 @@ impl Ui {
             self.terminal_with_command_in(command, directory);
         }
     }
+
+    /// Saves the script that is shown, and nothing else. It is the one on the screen: what the
+    /// server answered cannot change in between without closing the review.
+    fn save_octoscode_installer(&self) {
+        let installation = self.state.with(|s| {
+            (showing(s) && on_server(s) && s.octoscode.pending.is_none())
+                .then(|| installation(s))
+                .flatten()
+        });
+        let Some(installation) = installation else {
+            return;
+        };
+        let action = AppAction::OctoscodeInstaller(Box::new(installation));
+        let result = self.submit_worker(Action::ServerApps(action));
+        self.state.revise(|s| {
+            let view = &mut s.octoscode;
+            view.pending = result.ok();
+            view.error = result.err().map_or("", |(_, message)| message).into();
+        });
+    }
+
+    /// Types the line that runs the saved script into a new tab. Only the person starts it.
+    pub(crate) fn show_octoscode_installer(&self) {
+        let line = self.state.revise(|s| {
+            let line = s.octoscode.installer.take();
+            line.filter(|_| showing(s) && on_server(s))
+        });
+        if let Some(line) = line {
+            self.terminal_with_command(line);
+        }
+    }
 }
 
-/// Takes the reply this server's dialog waits for; others are handed back.
+/// Takes the reply this server's dialog waits for, and says whether the installer is ready to be
+/// shown; other replies are handed back.
 pub(crate) fn apply(
     session: &mut SessionMut<'_>,
     serial: u64,
     result: std::result::Result<Reply, String>,
-) -> Option<std::result::Result<Reply, String>> {
+) -> std::result::Result<bool, Box<std::result::Result<Reply, String>>> {
     if session.octoscode.pending != Some(serial) {
         return match result {
-            Ok(Reply::Octoscode(_)) => None,
-            other => Some(other),
+            Ok(Reply::Octoscode(_) | Reply::OctoscodeInstaller(_)) => Ok(false),
+            other => Err(Box::new(other)),
         };
     }
     let view = &mut *session.octoscode;
     view.pending = None;
     match result {
         Ok(Reply::Octoscode(found)) => view.found = Some(*found),
+        Ok(Reply::OctoscodeInstaller(line)) => {
+            view.installer = Some(line);
+            return Ok(true);
+        }
         Ok(_) => view.error = "Invalid Octoscode response".into(),
         Err(error) => view.error = error,
     }
-    None
+    Ok(false)
 }
 
 pub(crate) fn dialog(ui: Ui) -> impl Widget {
@@ -233,7 +308,27 @@ fn body(ui: &Ui) -> impl Widget + use<> {
             text().content(i18n::bind(CREDENTIALS)),
             text().content(i18n::bind(STAYS)),
         )),
-        when(state.map(|s| command(s).is_some()), move || {
+        when(state.map(|s| refusal(s).is_some()), move || {
+            text().class("octoscode-problem").content(i18n::bind(
+                state.map(|s| refusal(s).unwrap_or_default().to_owned()),
+            ))
+        }),
+        when(state.map(|s| installation(s).is_some()), move || {
+            col().class("form-stack").fill((
+                text().content(i18n::bind(INSTALLS)),
+                text().content(i18n::bind(INSTALL_LIMITS)),
+                text()
+                    .class("fingerprint octoscode-script")
+                    .selectable(true)
+                    .content(state.map(|s| {
+                        installation(s)
+                            .map(|shown| shown.script)
+                            .unwrap_or_default()
+                    })),
+                text().class("hint").content(i18n::bind(INSTALL_START)),
+            ))
+        }),
+        when(state.map(opens), move || {
             col().class("form-stack").fill((
                 field(
                     "Folder to start in (empty for the home folder)",
@@ -254,13 +349,30 @@ fn body(ui: &Ui) -> impl Widget + use<> {
 fn buttons(ui: &Ui) -> impl IntoChildren + use<> {
     let state = ui.state;
     let (cancel, again, start) = (ui.clone(), ui.clone(), ui.clone());
+    let install = ui.clone();
     (
+        when(state.map(installable), move || {
+            btn("Review installation", move || {
+                state.revise(|s| s.octoscode.installing = true);
+            })
+        }),
         btn("Look again", move || again.find_octoscode())
             .enabled(state.map(|s| on_server(s) && s.octoscode.pending.is_none())),
         btn("Cancel", move || cancel.close_dialog()),
-        btn("Open in terminal", move || start.start_octoscode())
+        when(state.map(|s| installation(s).is_some()), move || {
+            let install = install.clone();
+            btn("Put in terminal", move || {
+                install.save_octoscode_installer()
+            })
             .class("button primary")
-            .enabled(state.map(ready)),
+            .enabled(state.map(|s| on_server(s) && s.octoscode.pending.is_none()))
+        }),
+        when(state.map(|s| !s.octoscode.installing), move || {
+            let start = start.clone();
+            btn("Open in terminal", move || start.start_octoscode())
+                .class("button primary")
+                .enabled(state.map(ready))
+        }),
     )
 }
 
@@ -281,6 +393,9 @@ mod tests {
     fn installed() -> Found {
         Found {
             root: Some(false),
+            system: "Linux".into(),
+            machine: "x86_64".into(),
+            glibc: Some((2, 39)),
             octoscode: program("/home/arcnix/.cargo/bin/octoscode", "0.3.1"),
             octos: program("/home/arcnix/.octos/bin/octos", "2.0.3"),
         }
@@ -301,7 +416,7 @@ mod tests {
             s.octoscode.error.clear();
             s.octoscode.pending = Some(7);
             let reply = found.map(|found| Reply::Octoscode(Box::new(found)));
-            assert!(apply(&mut s.session_mut(), 7, reply).is_none());
+            assert!(matches!(apply(&mut s.session_mut(), 7, reply), Ok(false)));
         });
     }
 
@@ -402,10 +517,10 @@ mod tests {
                 octoscode: program("/other/octoscode", "9.9.9"),
                 ..installed()
             })));
-            assert!(apply(&mut s.session_mut(), 6, late).is_none());
+            assert!(matches!(apply(&mut s.session_mut(), 6, late), Ok(false)));
             assert!(!command(s).unwrap().contains("/other/"));
             let other = Err("not this dialog's".to_owned());
-            assert!(apply(&mut s.session_mut(), 6, other).is_some());
+            assert!(apply(&mut s.session_mut(), 6, other).is_err());
         });
         state.with(|s| assert_eq!(offered(s), AVAILABLE));
         state.revise(|s| s.connected = false);
@@ -413,6 +528,83 @@ mod tests {
         state.with(|s| assert!(!offered(s)));
         bench.ui.start_octoscode();
         state.with(|s| assert_eq!(s.terminal.session_count(), 0));
+    }
+
+    /// The whole script is read before anything is put on the server, and what is put in the tab
+    /// waits for the person's Enter.
+    #[test]
+    fn an_installation_is_read_first_and_waits_for_enter() {
+        let missing = Found {
+            octoscode: None,
+            octos: None,
+            ..installed()
+        };
+        let bench = bench(missing.clone());
+        let state = bench.ui.state;
+        assert!(!bench.offers("Put in terminal"));
+        bench.ui.save_octoscode_installer();
+        state.with(|s| assert!(s.octoscode.pending.is_none(), "nothing unread is saved"));
+
+        bench.press("Review installation");
+        let script = missing.installation().unwrap().script;
+        for text in [INSTALLS, INSTALL_LIMITS, INSTALL_START, &script, APPROVALS] {
+            assert!(has(&bench, text), "{text}");
+        }
+        assert!(bench.offers("Put in terminal") && !bench.offers("Open in terminal"));
+
+        let line = "sh '/home/arcnix/.arcnix-octoscode.x'";
+        let ready = |line: &str| {
+            state.revise(|s| {
+                s.octoscode.pending = Some(8);
+                let reply = Ok(Reply::OctoscodeInstaller(line.into()));
+                assert!(matches!(apply(&mut s.session_mut(), 8, reply), Ok(true)));
+            });
+            bench.ui.show_octoscode_installer();
+        };
+        ready(line);
+        state.with(|s| {
+            assert!(!showing(s));
+            assert_eq!(s.terminal.staged(), (line, None, false));
+        });
+        // One that arrives after the dialog was closed opens nothing.
+        ready("sh '/home/arcnix/.arcnix-octoscode.y'");
+        state.with(|s| {
+            assert_eq!(s.terminal.session_count(), 1);
+            assert!(s.octoscode.installer.is_none());
+        });
+    }
+
+    #[test]
+    fn an_installation_is_offered_only_where_it_can_run() {
+        let bench = bench(installed());
+        assert!(!bench.offers("Review installation"));
+        for (system, glibc, said) in [
+            ("Linux", Some((2, 35)), NO_GLIBC),
+            ("Linux", None, NO_GLIBC),
+            ("Darwin", None, NO_PLATFORM),
+        ] {
+            let found = Found {
+                system: system.into(),
+                glibc,
+                octos: None,
+                ..installed()
+            };
+            answer(&bench, Ok(found));
+            assert!(has(&bench, said) && !bench.offers("Review installation"));
+        }
+        // A review ends with a new search: the script shown is always for the last answer.
+        answer(
+            &bench,
+            Ok(Found {
+                octos: None,
+                ..installed()
+            }),
+        );
+        bench.press("Review installation");
+        assert!(bench.offers("Put in terminal"));
+        bench.ui.state.revise(|s| s.octoscode.pending = None);
+        bench.press("Look again");
+        assert!(!bench.offers("Put in terminal"));
     }
 
     #[test]
@@ -429,6 +621,13 @@ mod tests {
             NO_BACKEND,
             OLD_BACKEND,
             START,
+            INSTALLS,
+            INSTALL_LIMITS,
+            INSTALL_START,
+            NO_PLATFORM,
+            NO_GLIBC,
+            "Review installation",
+            "Put in terminal",
             "Look again",
             "Folder to start in (empty for the home folder)",
             "Enter the folder's full path, starting with /",
