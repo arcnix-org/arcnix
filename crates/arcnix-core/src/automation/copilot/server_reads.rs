@@ -25,18 +25,21 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::args::Needs;
+use super::edits::Change;
 use super::executor::{
-    Fetch, Identity, Kind, Link, Output, Run, RunEnd, RunGate, Submission, ToolHost,
+    Fetch, Identity, Kind, Link, Output, Run, RunCard, RunEnd, RunGate, Submission, ToolHost,
 };
 use crate::config::model::ServerProfile;
 use crate::connection::remote::{Interrupter, PendingConnection, RemoteSession};
+use crate::files::text_files::Version;
 
 /// A read's error when the server's SSH connection runs no commands. The executor answers it as
 /// [`super::executor::Kind::NoShell`]: the model is told not to try again, and the person why.
@@ -89,7 +92,12 @@ pub trait Connect: Send + Sync + 'static {
     fn read(&self, session: &mut Self::Session, read: &Fetch<'_>) -> Result<Value, String>;
     /// Secrets the server's output must never carry to the model: what it authenticated with.
     fn secrets(&self) -> Vec<String>;
-    /// Runs one approved command through `session`, opened for it alone.
+    /// The version now of the file a card's change is for, read through `session`.
+    fn inspect(&self, _session: &mut Self::Session, _change: &Change) -> Result<Version, Kind> {
+        Err(Kind::NotConnected)
+    }
+    /// Runs one approved command, or saves one approved edit, through `session`, opened for it
+    /// alone.
     fn run(&self, _session: &mut Self::Session, _run: &Run<'_>) -> (RunEnd, Output) {
         (RunEnd::Refused(Kind::NotRun), Output::default())
     }
@@ -176,14 +184,25 @@ impl Connect for SshOpener {
     }
 
     /// The server must run commands at all: a Git-only or SFTP-only account is refused before the
-    /// command exists here.
+    /// command exists here. An edit needs file access only.
     fn run(&self, session: &mut RemoteSession, run: &Run<'_>) -> (RunEnd, Output) {
         let refused = |kind| (RunEnd::Refused(kind), Output::default());
+        if let Some((path, base)) = run.edits() {
+            return if session.sftp_available() {
+                super::server_edits::save(session, run, path, base)
+            } else {
+                refused(Kind::NoFiles)
+            };
+        }
         match session.command_shell() {
             Ok(true) => super::server_runs::run(session, run),
             Ok(false) => refused(Kind::NoShell),
             Err(_) => refused(Kind::NotConnected),
         }
+    }
+
+    fn inspect(&self, session: &mut RemoteSession, change: &Change) -> Result<Version, Kind> {
+        super::server_edits::version(session, change)
     }
 
     /// One SFTP round trip on the channel file reads use, or an SSH keepalive where the
@@ -248,6 +267,27 @@ fn note(read: &Fetch<'_>, registration: u64) -> Result<(), String> {
     } else {
         Err("The server's connection changed during the read.".into())
     }
+}
+
+/// How long past its own limit a save may hang before its connection is shut down.
+const SAVE_GRACE: Duration = Duration::from_secs(3);
+/// How long looking at a file again may take.
+const INSPECT_TIME: Duration = Duration::from_secs(30);
+
+/// Does `work`, and shuts its connection down if it is not done by `until`: it then ends soon.
+fn within<T>(until: Instant, interrupt: &Interrupt, work: impl FnOnce() -> T) -> T {
+    std::thread::scope(|scope| {
+        let (done, waiting) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            let left = until.saturating_duration_since(Instant::now());
+            if waiting.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout) {
+                interrupt();
+            }
+        });
+        let result = work();
+        drop(done);
+        result
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -498,9 +538,39 @@ impl<C: Connect> ToolHost for ServerReads<C> {
             return refused(Kind::NotConnected);
         };
         let gate = Current(self, run, registration);
-        let ended = opener.run(&mut session, &run.behind(&gate));
+        let run = run.behind(&gate);
+        let ended = if run.edits().is_some() {
+            // A command watches its own time while it waits; a file operation may just hang.
+            let until = run.ready_by() + run.timeout() + SAVE_GRACE;
+            within(until, &interrupt, || opener.run(&mut session, &run))
+        } else {
+            opener.run(&mut session, &run)
+        };
         interrupt();
         ended
+    }
+
+    /// Through the server's connection now, whichever it is, if it is the same account of the same
+    /// server identity.
+    fn inspect(&self, card: &RunCard) -> Result<Version, Kind> {
+        let change = card.work.change().ok_or(Kind::Failed)?;
+        let opener = {
+            let openers = lock(&self.openers);
+            let (_, opener) = openers.get(&card.server).ok_or(Kind::NotConnected)?;
+            let now = opener.identity();
+            if now.account != card.account
+                || now.authenticated.is_none()
+                || now.authenticated != card.authenticated
+            {
+                return Err(Kind::NotConnected);
+            }
+            Arc::clone(opener)
+        };
+        let (mut session, interrupt) = opener.open().map_err(|_| Kind::NotConnected)?;
+        let until = Instant::now() + INSPECT_TIME;
+        let found = within(until, &interrupt, || opener.inspect(&mut session, change));
+        interrupt();
+        found
     }
 
     fn close(&self, link: Link, _: &Identity) {
@@ -513,14 +583,29 @@ impl<C: Connect> ToolHost for ServerReads<C> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::sync::{OnceLock, mpsc};
-    use std::time::Duration;
 
     use serde_json::json;
 
     use super::*;
     use crate::automation::copilot::executor::Args;
+
+    /// A save or a look that hangs is let go by shutting its connection down, and one that ends in
+    /// time keeps its connection.
+    #[test]
+    fn work_that_hangs_is_interrupted_and_other_work_is_not() {
+        let (cut, waiting) = mpsc::channel::<()>();
+        let interrupt: Interrupt = Box::new(move || cut.send(()).unwrap());
+        let soon = Instant::now() + Duration::from_millis(50);
+        let hung = within(soon, &interrupt, || {
+            waiting.recv_timeout(Duration::from_secs(10)).is_ok()
+        });
+        assert!(hung, "it hung until its connection was shut down");
+        let later = Instant::now() + Duration::from_secs(60);
+        assert_eq!(within(later, &interrupt, || 7), 7);
+        assert!(waiting.try_recv().is_err());
+    }
 
     /// Opens fake sessions, counting opens and interrupts; opens can be held until released, in
     /// turn. Its reads can fail, and its sessions stop answering.

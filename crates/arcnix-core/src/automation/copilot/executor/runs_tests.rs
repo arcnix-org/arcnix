@@ -98,7 +98,7 @@ impl ToolHost for Server {
             _ => {}
         }
         let command = match run.submit() {
-            Ok(command) => command.into_line(),
+            Ok(command) => command.into_line().unwrap(),
             Err(kind) => return (RunEnd::Refused(kind), output),
         };
         if does == Does::AsksTwice {
@@ -163,7 +163,7 @@ fn session() -> SessionState {
             generation: G,
             version: 3,
         }),
-        tools: BTreeMap::from([class("arcnix.server.run", ToolClass::Command)]),
+        tools: BTreeMap::from([class("arcnix.server.run", ToolClass::Change)]),
     }
 }
 
@@ -291,8 +291,8 @@ fn an_approved_command_runs_once_and_only_its_receipt_is_sent() {
     let rig = rig();
     let card = rig.card(1);
     assert_eq!(
-        (card.command.as_str(), card.administrator),
-        (COMMAND, false)
+        (&card.work, card.administrator),
+        (&Work::Command(COMMAND.into()), false)
     );
     assert_eq!(
         (card.server.as_str(), card.account.as_str()),
@@ -965,7 +965,9 @@ fn an_approval_runs_with_its_own_parameters_only() {
         ("timeout", |r| {
             run_of(r).card.timeout = Duration::from_secs(120)
         }),
-        ("command", |r| run_of(r).card.command.push('x')),
+        ("command", |r| {
+            run_of(r).card.work = Work::Command("x".into())
+        }),
         ("server", |r| r.binding.server = "web-02".into()),
         ("account", |r| r.binding.account = "root".into()),
         ("identity", |r| {
@@ -1356,7 +1358,7 @@ fn a_command_runs_with_the_real_name_the_person_saw() {
     };
     let card = shown(rig.deliver(&frame_with(1, command(&name))));
     let real = "systemctl restart syncthing@alice.service";
-    assert_eq!(card.command, real);
+    assert_eq!(card.work, Work::Command(real.into()));
     let (handled, ..) = rig.run(&card);
     assert_eq!(handled, Handled::Answered(None));
     assert_eq!(*rig.server.executed.lock().unwrap(), [real]);

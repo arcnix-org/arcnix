@@ -75,15 +75,26 @@ pub fn address(profile: &ServerProfile) -> String {
     }
 }
 
-/// The tools every session registers, and how each is gated (design: Tools). `changes` and
-/// `commands` are the build's gates for task proposals (M2a) and commands (M2b), the desktop's
-/// `copilot-tasks` and `copilot-commands` features.
+/// What a build lets the copilot ask for beyond reading: the desktop's `copilot-tasks`,
+/// `copilot-commands` and `copilot-edits` features. None implies another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gates {
+    /// Task proposals (M2a).
+    pub tasks: bool,
+    /// Commands (M2b).
+    pub commands: bool,
+    /// File edits (M2c).
+    pub edits: bool,
+}
+
+/// The tools every session registers, and how each is gated (design: Tools), in a build with
+/// `gates`.
 ///
 /// Registering a tool authorizes nothing. Content is sent only from a card the person allowed, a
-/// task starts only when the person starts it, and a command runs once, on the person's approval
-/// of exactly it.
-pub fn tools(changes: bool, commands: bool) -> BTreeMap<String, ToolClass> {
-    use ToolClass::{Command, Content, Draft, Metadata};
+/// task starts only when the person starts it, and a command runs, or a file edit is saved, once,
+/// on the person's approval of exactly it.
+pub fn tools(gates: Gates) -> BTreeMap<String, ToolClass> {
+    use ToolClass::{Change, Content, Draft, Metadata};
     let mut tools = BTreeMap::from(
         [
             ("arcnix.context.get", Metadata),
@@ -100,17 +111,24 @@ pub fn tools(changes: bool, commands: bool) -> BTreeMap<String, ToolClass> {
         ]
         .map(|(name, class)| (name.to_owned(), class)),
     );
-    if changes {
+    if gates.tasks {
         tools.insert(TASK_TOOL.to_owned(), Draft);
     }
-    if commands {
-        tools.insert(RUN_TOOL.to_owned(), Command);
+    if gates.commands {
+        tools.insert(RUN_TOOL.to_owned(), Change);
+    }
+    if gates.edits {
+        tools.insert(EDIT_TOOL.to_owned(), Change);
     }
     tools
 }
 
 /// The M2b tool: one command, run only after the person approved exactly it (design: Commands).
 pub const RUN_TOOL: &str = "arcnix.server.run";
+
+/// The M2c tool: an edit of one file, saved only after the person approved the exact change
+/// (design: File edits).
+pub const EDIT_TOOL: &str = "arcnix.files.edit";
 
 /// The M2a tool: a task proposal for the person to review (design: Tools, catalog by phase).
 pub const TASK_TOOL: &str = "arcnix.task.propose";
@@ -226,8 +244,8 @@ mod tests {
     /// terminal text asks. The build's gates add one tool each, and change no other.
     #[test]
     fn every_tool_is_registered_and_gated_by_what_it_reveals() {
-        use ToolClass::{Command, Content, Draft, Metadata};
-        let base = tools(false, false);
+        use ToolClass::{Change, Content, Draft, Metadata};
+        let base = tools(Gates::default());
         let mut all = M1_TOOLS.to_vec();
         all.sort_unstable();
         assert_eq!(base.keys().map(String::as_str).collect::<Vec<_>>(), all);
@@ -246,11 +264,17 @@ mod tests {
         );
         assert_eq!(of(Draft), ["arcnix.command.draft"]);
         assert_eq!(of(Metadata).len(), 5);
-        assert!(of(Command).is_empty());
-        for (changes, commands) in [(true, false), (false, true), (true, true)] {
-            let mut gated = tools(changes, commands);
-            assert_eq!(gated.remove(TASK_TOOL), changes.then_some(Draft));
-            assert_eq!(gated.remove(RUN_TOOL), commands.then_some(Command));
+        assert!(of(Change).is_empty());
+        for bits in 1..8u8 {
+            let gates = Gates {
+                tasks: bits & 1 != 0,
+                commands: bits & 2 != 0,
+                edits: bits & 4 != 0,
+            };
+            let mut gated = tools(gates);
+            assert_eq!(gated.remove(TASK_TOOL), gates.tasks.then_some(Draft));
+            assert_eq!(gated.remove(RUN_TOOL), gates.commands.then_some(Change));
+            assert_eq!(gated.remove(EDIT_TOOL), gates.edits.then_some(Change));
             assert_eq!(gated, base);
         }
     }

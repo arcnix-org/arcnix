@@ -7,8 +7,8 @@
 //! - **Signing in comes first.** For an administrator the helper runs through sudo: it is ready
 //!   only once sudo accepted the account. A wrong password or a refusal ends before there is a
 //!   command.
-//! - **One step sends it.** The command line exists here only after [`RunGate::submit`] returned
-//!   it, when the helper is ready. That step revalidates everything and writes the journal first.
+//! - **One step sends it.** The command line exists here only after [`Run::submit`] returned it,
+//!   when the helper is ready. That step revalidates everything and writes the journal first.
 //! - **A line cut short does not run.** The helper runs nothing unless it read a whole line.
 //! - **An end must be proven.** The command shares the helper's stderr, and can find the name its
 //!   reports carry in the process list. So with the command line the helper reads a random key,
@@ -223,7 +223,7 @@ struct Progress {
     /// Why it ended before the command was sent.
     refused: Option<RunEnd>,
     preamble: Vec<u8>,
-    /// When [`RunGate::submit`] returned the command. From here on it may have run.
+    /// When [`Run::submit`] returned the command. From here on it may have run.
     submitted: Option<Instant>,
     finished: Option<(i32, Instant)>,
     /// Two proven ends that differ.
@@ -423,7 +423,9 @@ fn on_report(
                 Ok(command) => {
                     progress.submitted = Some(Instant::now());
                     // The key first: only the whole of the last line starts anything.
-                    let command = Zeroizing::new(command.into_line());
+                    let Some(command) = command.into_line().map(Zeroizing::new) else {
+                        bail!("This is not a command");
+                    };
                     let key = &progress.reports.key;
                     let mut lines =
                         Zeroizing::new(Vec::with_capacity(key.len() + command.len() + 2));

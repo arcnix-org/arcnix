@@ -100,15 +100,7 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
             ))
         }
         Args::Read { path, start, end } => {
-            let resolved = session.resolve_path(path).map_err(failed)?;
-            if excluded(path) || excluded(&resolved) {
-                return Err(NEVER_READ.into());
-            }
-            if resolved != *path {
-                return Err(
-                    "The path goes through a link: ask for the path it resolves to.".into(),
-                );
-            }
+            plain_path(session, path)?;
             let active = || !read.cancel.load(std::sync::atomic::Ordering::Acquire);
             let (bytes, version) = session
                 .read_versioned_file(path, read.limit, &active)
@@ -118,12 +110,32 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
         Args::Context | Args::Terminal { .. } | Args::Draft { .. } | Args::Task { .. } => {
             Err("This tool does not read the server.".into())
         }
+        Args::Edit { path, .. } => super::server_edits::content(session, path, read),
         // Only who it would run as: the command itself never comes this way.
         Args::Run { .. } => super::server_runs::account(session, read),
     }
 }
 
 const NEVER_READ: &str = "This path is never read.";
+
+/// An edit's error when its file cannot be edited: not UTF-8 text, or over 1 MiB. Answered as
+/// [`super::executor::Kind::NotText`].
+pub const NOT_EDITABLE: &str = "The file is not text that can be edited.";
+
+/// Refuses a file's path that is never read, or that goes through a link: what is read or changed
+/// is the file the path names.
+pub(super) fn plain_path(session: &RemoteSession, path: &str) -> Result<(), String> {
+    let resolved = session
+        .resolve_path(path)
+        .map_err(|error| format!("{error:#}"))?;
+    if excluded(path) || excluded(&resolved) {
+        return Err(NEVER_READ.into());
+    }
+    if resolved != path {
+        return Err("The path goes through a link: ask for the path it resolves to.".into());
+    }
+    Ok(())
+}
 
 /// Why Ask Copilot sends nothing of a file (design: Entry points; the never-sent list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

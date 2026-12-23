@@ -1,5 +1,13 @@
 # 0.1 Validation Log
 
+## Copilot File Edits, M2c, First Increment (2026-12-22)
+
+**Automated checks** on macOS ARM64, all passed: 871 core tests, 330 desktop tests in each of five feature sets, 7 edit, 11 read and 34 file tests against a loopback SFTP server, 9 command tests, 7 tests against the Ubuntu VM with real sshd, 6 against the pinned Octos runtime, and the panel end to end for commands and for edits. The model in these tests is scripted.
+
+- Faults are injected before and after every step of a save: a changed or removed file, a refused replacement, a lost connection before and after the replacement, contradicting reports, a journal that cannot be written, a crash, a panic, repeated calls and simultaneous approvals. The file on the server is compared with what the journal and the model were told.
+- On the VM's real OpenSSH server: an account's own file, a file of another account saved by root, a file the account may read but not replace, and a conflict. Owner, group and mode stayed.
+- Not tested: a live model, a manual run of the graphical interface, access control lists, SELinux, and servers other than Ubuntu 24.04.
+
 ## Copilot Commands and Authorization, M2b (2026-12-22)
 
 **Acceptance (Preview 2): automated integration testing at the level of the panel.** On commit `af4d734`, with a real DeepSeek model, the pinned Octos 2.1.0 runtime and an Ubuntu VM over SSH. All four scenarios passed: a command suggestion, an approved command, a declined command, and approval before a file's content is sent. It was not a manual acceptance of the graphical interface, and the repository owner did not perform one. The simplified permission model and the choice between suggesting and running worked as intended.

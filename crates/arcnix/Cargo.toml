@@ -27,6 +27,9 @@ copilot-tasks = []
 # Lets the copilot ask to run commands (Octos M2b), each on its own approval. Separate from both
 # gates above. Off in every release until M2b's acceptance criteria pass.
 copilot-commands = []
+# Lets the copilot ask to change files (Octos M2c), each change on its own approval. Separate from
+# the gates above. Off in every release until M2c's acceptance criteria pass.
+copilot-edits = []
 
 [dependencies]
 portable-pty.workspace = true

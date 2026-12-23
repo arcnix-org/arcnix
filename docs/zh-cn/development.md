@@ -195,6 +195,47 @@ python3 tools/copilot_preview.py
 
 完成后，运行 `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` 删除虚拟机，并删除 `artifacts/m2b-preview` 和以 `(m2b-preview)` 结尾的钥匙串条目。
 
+### Copilot 文件编辑（M2c，开发中）
+
+`copilot-edits` 功能让 Copilot 可以请求更改服务器上的一个文本文件。所有正式版本都不启用它，其他功能也不会启用它。它是构建开关，不是设置：与命令一样，文件编辑没有按服务器设置的开关。
+
+**Copilot 发送的内容。**路径、它读取的版本，以及若干原文片段及其替换内容，从不发送整个文件。Arcnix 会重新读取真实文件。文件必须仍是 Copilot 读取的版本，且每个片段必须恰好出现一次；否则不会打开卡片，Copilot 会被告知重新读取。包含 `[redacted` 标记的替换内容会被拒绝，因此被隐藏的文本绝不会被标记覆盖。
+
+**批准。**卡片显示路径、账户、服务器及其完整的主机和 SSH 端口，以及真实文件的确切差异。差异中可能有 Copilot 从未见过的行，这些内容只保留在 Arcnix 中。卡片包含全部差异；过大的更改会被拒绝（256 KB 或 4,000 行）。屏幕上不可见的字符以其编码显示。“保存更改”只批准该卡片一次。账户是 root，或服务器没有说明时，卡片会发出警告。
+
+**保存。**新内容先上传到文件旁边，再一步替换原文件。Arcnix 会在使用批准之前、上传之前以及替换前的最后一刻，将文件与已批准的版本比较。如果不一致，则不写入任何内容。Arcnix 无法锁定文件：他人在最后一次比较与替换之间所做的更改会丢失，卡片会说明这一点。
+
+**结果。**Copilot 得到不含内容的回执。如果服务器没有确认保存，卡片显示“结果未知”。“立即查看文件”会说明文件目前与批准的结果一致、与编辑前的版本一致，还是两者都不是，但这绝不会确定先前的结果。在你点击“我已检查”之前，同一更改不能再次批准；这一步本身不批准任何内容。
+
+**限制**
+
+- 只使用账户自身的权限，暂不支持通过 sudo 保存。
+- 仅限不超过 1 MiB、只使用一种换行符的 UTF-8 文本。不支持链接，也不支持 Copilot 不能读取的路径。
+- 不支持创建、删除、移动文件或更改权限。
+- 在 OpenSSH 上，替换文件需要账户能在 Linux 服务器上运行命令，与内置编辑器相同。对于其他账户，保存会被拒绝，文件保持不变。
+- 保存会替换文件：指向旧文件的硬链接仍保留旧内容，访问控制列表不会复制。
+- 如果上传期间连接断开，原文件旁边可能会留下一个 `.part` 文件。
+
+#### 工作原理
+
+位于 `crates/arcnix-core/src/automation/copilot/`：
+
+- `edits.rs`：根据真实文件同时生成新内容及其差异。批准的摘要同时涵盖两者。
+- `executor/runs.rs`：文件编辑与命令使用相同的批准、凭据、日志和唯一的发送步骤。
+- `server_edits.rs` 和 `RemoteSession::replace_versioned_file`：比较、上传、再次比较并替换。请求服务器替换文件之后，只有服务器确认且文件内容确为批准的结果，才算已保存；只有服务器拒绝且文件仍是批准时的版本，才算未保存。其他情况均为未知。
+- `journal.rs`：与命令共用同一文件，增加 `applied` 和 `unchanged` 状态，不包含路径、内容或差异。
+
+#### 测试
+
+`executor/edits_tests.rs` 在模拟服务器的每个步骤前后注入故障。`copilot_edits_integration` 通过 `tools/sftp_fixture.py` 保存真实文件；它可以在替换之前或之后断开连接、给出矛盾的报告，或让其他写入者介入：
+
+```bash
+python tools/sftp_fixture.py --ready artifacts/sftp-fixture.json
+ARCNIX_TEST_SSH_ADDR=127.0.0.1:<port> ARCNIX_TEST_FIXTURE=$PWD/artifacts/sftp-fixture.json cargo test --locked -p arcnix-core --test copilot_edits_integration -- --ignored --test-threads=1
+```
+
+`copilot_commands_vm` 还会通过虚拟机的真实 sshd 保存文件。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

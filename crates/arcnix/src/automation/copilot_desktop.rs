@@ -59,7 +59,7 @@ impl Ask {
 
 /// What reaches the UI from the reader threads.
 pub(crate) enum Message {
-    Ask(Ask),
+    Ask(Box<Ask>),
     /// A reader stopped waiting: a capture asked for it is obsolete.
     Abandoned,
 }
@@ -151,13 +151,15 @@ impl Desktop {
             desktop: self,
             abandoned,
         };
-        self.asks.try_send(Message::Ask(ask)).map_err(|error| {
-            if error.is_full() {
-                "The desktop is busy: ask again shortly.".to_owned()
-            } else {
-                "The desktop is not running.".to_owned()
-            }
-        })?;
+        self.asks
+            .try_send(Message::Ask(Box::new(ask)))
+            .map_err(|error| {
+                if error.is_full() {
+                    "The desktop is busy: ask again shortly.".to_owned()
+                } else {
+                    "The desktop is not running.".to_owned()
+                }
+            })?;
         loop {
             if read.cancel.load(Ordering::Acquire) {
                 return Err("The read is no longer wanted.".into());
@@ -538,7 +540,7 @@ impl Ui {
             while let Ok(message) = receiver.recv().await {
                 ui.take_back_obsolete_capture();
                 if let Message::Ask(ask) = message {
-                    ui.answer_desktop_read(ask);
+                    ui.answer_desktop_read(*ask);
                 }
             }
         });
@@ -631,7 +633,7 @@ pub(crate) mod smoke {
         let until = std::time::Instant::now() + within;
         let ask = loop {
             match desktop().receiver.try_recv() {
-                Ok(Message::Ask(ask)) => break ask,
+                Ok(Message::Ask(ask)) => break *ask,
                 Ok(Message::Abandoned) => {}
                 Err(_) if std::time::Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -1079,7 +1081,7 @@ mod tests {
         let until = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             match desktop.receiver.try_recv() {
-                Ok(Message::Ask(ask)) => return ask,
+                Ok(Message::Ask(ask)) => return *ask,
                 Ok(Message::Abandoned) => {}
                 Err(_) => {
                     assert!(std::time::Instant::now() < until, "nothing was asked");

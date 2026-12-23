@@ -1,6 +1,6 @@
-//! Approved copilot commands (Octos M2b) on a real OpenSSH server with real sudo: the disposable VM
-//! of tools/copilot_command_vm.py, and no other. Each command adds a line to a file of its own
-//! there, so what really ran is counted.
+//! Approved copilot commands (Octos M2b) and file edits (M2c) on a real OpenSSH server with real
+//! sudo: the disposable VM of tools/copilot_command_vm.py, and no other. Each command adds a line
+//! to a file of its own there, so what really ran is counted.
 //!
 //! Run with ARCNIX_TEST_COMMAND_VM=<its ready file>
 //! cargo test -p arcnix-core --test copilot_commands_vm -- --ignored
@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use anyhow::{Context as _, Result};
-use arcnix_core::automation::copilot::executor::{Asks, Doubt, Handled, Kind, Privilege, RunEnd};
+use arcnix_core::automation::copilot::args::Args;
+use arcnix_core::automation::copilot::executor::{
+    Asks, Doubt, Fetch, Handled, Kind, Link, Privilege, RunCard, RunEnd, ToolHost,
+};
+use arcnix_core::automation::copilot::servers;
 use arcnix_core::config::model::{AuthMethod, ServerProfile};
 use serde_json::{Value, json};
 
@@ -280,5 +284,93 @@ fn real_services_leave_without_account_names() -> Result<()> {
     assert_eq!(status["active_state"], "active");
     // Ordinary services keep their names.
     assert!(shown.iter().any(|unit| unit == "ssh.service"));
+    Ok(())
+}
+
+/// Approved file edits (Octos M2c) through the real sshd, whose SFTP does not replace files by
+/// itself: the account's own `mv` does. Owner, group and mode stay, a file the account may read but
+/// not replace stays as it was, and neither leaves anything beside it.
+#[test]
+#[ignore = "requires the disposable command VM"]
+fn an_approved_edit_is_saved_on_a_real_server() -> Result<()> {
+    let edit = |on: &Account, path: &str| -> Result<RunCard> {
+        let identity = on.connected.executor.session_identity("S").context("S")?;
+        let args = Args::Read {
+            path: path.into(),
+            start: 1,
+            end: 1,
+        };
+        let read = on.connected.reads.fetch(&Fetch {
+            link: Link(0),
+            args: &args,
+            identity: &identity,
+            cancel: &Default::default(),
+            registration: &Default::default(),
+            limit: 64 * 1024,
+        });
+        let read = read.map_err(anyhow::Error::msg)?;
+        let args = json!({
+            "path": path, "version": read["version"],
+            "edits": [{"current": "port = 80\n", "replacement": "port = 8080\n"}],
+        });
+        match on.connected.ask(servers::EDIT_TOOL, args) {
+            Handled::AskingRun(card) => Ok(*card),
+            other => anyhow::bail!("expected a card, got {other:?}"),
+        }
+    };
+    let deploy = account("deploy")?;
+    let root = account("root")?;
+    let dir = format!("{}-edit", deploy.count);
+    let (mine, theirs) = (
+        format!("{dir}/mine.conf"),
+        format!("{dir}/root/theirs.conf"),
+    );
+    // All in a directory of this test's own.
+    let shell = |on: &Account, command: String| {
+        let (_, end, output) = on.connected.run(json!({ "command": command }));
+        assert_eq!(code(&end), Some(0), "{command}: {output:?}");
+        output.text().0
+    };
+    let text = "# app\\nport = 80\\n";
+    shell(
+        &deploy,
+        format!("mkdir {dir} && printf '{text}' > {mine} && chmod 640 {mine}"),
+    );
+    shell(
+        &root,
+        format!("mkdir {dir}/root && printf '{text}' > {theirs} && chmod 644 {theirs}"),
+    );
+    let state = |path: &str| shell(&root, format!("stat -c '%U %G %a' {path}; cat {path}"));
+
+    let card = edit(&deploy, &mine)?;
+    assert_eq!(card.privilege, Privilege::Account);
+    let (_, end, _) = deploy.connected.approve(&card, None);
+    assert!(matches!(end, RunEnd::Applied { .. }), "{end:?}");
+    assert_eq!(state(&mine), "deploy deploy 640\n# app\nport = 8080\n");
+
+    // Root saves a file of another account, which stays that account's.
+    shell(&deploy, format!("printf '{text}' > {mine}"));
+    let card = edit(&root, &mine)?;
+    assert_eq!(card.privilege, Privilege::Root);
+    let (_, end, _) = root.connected.approve(&card, None);
+    assert!(matches!(end, RunEnd::Applied { .. }), "{end:?}");
+    assert_eq!(state(&mine), "deploy deploy 640\n# app\nport = 8080\n");
+
+    // Readable, and not this account's to replace.
+    let card = edit(&deploy, &theirs)?;
+    let (_, end, _) = deploy.connected.approve(&card, None);
+    assert_eq!(end, RunEnd::Unchanged(Kind::NotSaved));
+    assert_eq!(state(&theirs), "root root 644\n# app\nport = 80\n");
+
+    // Changed by someone else since it was read.
+    let card = edit(&root, &theirs)?;
+    shell(&root, format!("echo '# more' >> {theirs}"));
+    let (_, end, _) = root.connected.approve(&card, None);
+    assert_eq!(end, RunEnd::Refused(Kind::Conflict));
+    assert_eq!(state(&theirs), "root root 644\n# app\nport = 80\n# more\n");
+
+    let left = shell(&root, format!("find {dir} -type f | sort"));
+    assert_eq!(left, format!("{mine}\n{theirs}\n"));
+    shell(&root, format!("rm -r {dir}"));
     Ok(())
 }

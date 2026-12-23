@@ -970,8 +970,25 @@ class Authentication(paramiko.ServerInterface):
                     assert source.is_file() and target.is_file() and not source.is_symlink() and not target.is_symlink()
                     if target.name.startswith("fixture-replace-denied-"):
                         raise PermissionError("Fixture replacement denied")
+                    # A test names one fault for one file: see copilot_edits_integration.rs.
+                    marker = target.with_name(target.name + ".replace-fault")
+                    fault = marker.read_text() if marker.exists() else ""
+                    if fault:
+                        marker.unlink()
+                    if fault == "lost-before":
+                        self.transport.close()
+                        return
+                    if fault == "refused-after":
+                        # The command fails, but not without having replaced the file.
+                        os.replace(source, target)
+                        raise PermissionError("Fixture replacement reported as denied")
                     os.replace(source, target)
                     Files.moved(source, target)
+                    if fault == "lost-after":
+                        self.transport.close()
+                        return
+                    if fault == "overwritten":
+                        target.write_text("third\n")
                     channel.send_exit_status(0)
                 except (OSError, AssertionError, ValueError) as error:
                     channel.sendall_stderr((str(error) + "\n").encode())

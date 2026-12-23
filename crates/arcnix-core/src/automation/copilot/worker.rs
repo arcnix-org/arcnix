@@ -22,6 +22,7 @@ use super::canonical::args_digest;
 use super::connection::{CallError, CloseReason, Connection, Event, Inbound};
 use super::conversations::{Cursor, Index, OpenRefused};
 use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
+use super::edits::Found;
 use super::executor::{
     self, Admitted, Approval, Approved, Card, Commands, Context, Decision, Doubt, Executor,
     Handled, Kind, Output, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
@@ -121,7 +122,8 @@ pub enum Item {
         proposal: Box<super::executor::TaskProposal>,
         withdrawn: bool,
     },
-    /// A command the copilot asked to run (M2b), and what became of it. Kept only in the live
+    /// A command the copilot asked to run (M2b), or a file edit it asked to save (M2c), and what
+    /// became of it. Kept only in the live
     /// transcript: a conversation restored from history never offers it. It approves nothing by
     /// itself: only a card among [`Worker::runs`] can be approved.
     Run { card: Box<RunCard>, shown: RunShown },
@@ -144,13 +146,27 @@ pub enum RunShown {
         finish: super::journal::Finish,
         output: Output,
     },
+    /// The file has the approved change (M2c).
+    Saved,
     /// It was sent, and its result is not known. The output is what arrived.
     Unknown {
         why: Doubt,
         output: Output,
+        /// For an edit, what the person saw when they looked at the file again.
+        look: Look,
         /// The person checked what became of it.
         checked: bool,
     },
+}
+
+/// What is known of a file beside an edit whose outcome is unknown. It never settles the outcome:
+/// someone else may have written the file since, and a late save may still land.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Look {
+    #[default]
+    NotYet,
+    Looking,
+    Found(Found),
 }
 
 /// The row `session/hydrate` puts in place of the rows it left out of a long transcript.
@@ -225,6 +241,12 @@ impl Transcript {
     pub fn on_run(&mut self, news: RunNews, asks: bool) -> Option<RunCard> {
         let (_, call_id) = news.of();
         let (card, shown) = self.run_mut(&call_id)?;
+        if let RunNews::Found { found, .. } = news {
+            if let RunShown::Unknown { look, .. } = shown {
+                *look = Look::Found(found);
+            }
+            return None;
+        }
         let RunNews::Ended(RunDone {
             handled,
             end,
@@ -246,9 +268,12 @@ impl Transcript {
         }
         *shown = match end {
             RunEnd::Finished(finish) => RunShown::Finished { finish, output },
+            RunEnd::Applied { .. } => RunShown::Saved,
+            RunEnd::Unchanged(kind) => RunShown::NotRun(kind),
             RunEnd::Unknown(why) => RunShown::Unknown {
                 why,
                 output,
+                look: Look::NotYet,
                 checked: false,
             },
             RunEnd::Refused(kind) => RunShown::NotRun(kind),
@@ -1149,6 +1174,41 @@ impl<H: ToolHost> Worker<H> {
         self.executor.stop_run(call_id)
     }
 
+    /// The person wants to see what the file of an edit whose outcome is unknown is now. It is read
+    /// on a thread of its own, changes nothing and settles nothing. Returns whether it is read.
+    pub fn inspect_run(&mut self, call_id: &str) -> bool {
+        let found = self
+            .transcripts
+            .iter_mut()
+            .find_map(|(session, transcript)| Some((session, transcript.run_mut(call_id)?)));
+        let Some((session_id, (card, RunShown::Unknown { look, .. }))) = found else {
+            return false;
+        };
+        let Some(change) = card.work.change().cloned() else {
+            return false;
+        };
+        if *look == Look::Looking {
+            return false;
+        }
+        let (session_id, call_id) = (session_id.clone(), call_id.to_owned());
+        let (card, pool) = (card.clone(), Arc::clone(&self.pool));
+        let spawned = std::thread::Builder::new()
+            .name("copilot-inspect".into())
+            .spawn(move || {
+                let now = pool.host().inspect(&card);
+                pool.run_news(RunNews::Found {
+                    session_id,
+                    call_id,
+                    found: now.map_or(Found::Unread, |now| change.found(&now)),
+                });
+            });
+        *look = match spawned {
+            Ok(_) => Look::Looking,
+            Err(_) => Look::Found(Found::Unread),
+        };
+        true
+    }
+
     /// Shows what became of an approved command, also one an earlier worker started. Returns its
     /// session.
     pub fn on_run(&mut self, news: RunNews) -> String {
@@ -1584,7 +1644,7 @@ impl<H: ToolHost> Worker<H> {
         let content = self.ticket(session_id).is_some_and(|ticket| {
             let class = ticket.tools.get(&tool);
             // A command allowed to repeat still opens its own card, which warns.
-            matches!(class, Some(ToolClass::Content | ToolClass::Command))
+            matches!(class, Some(ToolClass::Content | ToolClass::Change))
         });
         let ambiguous = self.reruns.values().any(|card| {
             card.rerun.session_id == session_id && card.rerun.tool_call_id == tool_call_id
@@ -2872,7 +2932,10 @@ mod tests {
         let (connection, asked) = runtime(Box::new(faithful));
         let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(Host));
         let a = world.a.clone();
-        let tools = super::super::servers::tools(true, false);
+        let tools = super::super::servers::tools(super::super::servers::Gates {
+            tasks: true,
+            ..Default::default()
+        });
         let binding = bound(&world);
         worker
             .open(&mut world.index, &a, binding, host_identity(), tools)

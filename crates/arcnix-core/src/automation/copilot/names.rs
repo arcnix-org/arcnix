@@ -166,12 +166,29 @@ impl Services {
         };
         let mut resolved = object.clone();
         for (key, value) in &mut resolved {
-            if let Value::String(text) = value {
-                let shell = matches!(key.as_str(), "command" | "script");
-                *text = self.text(text, shell)?;
-            }
+            // In a file too, a backslash may be read as something else.
+            let shell = matches!(key.as_str(), "command" | "script" | "edits");
+            self.within(value, shell)?;
         }
         Ok(Value::Object(resolved))
+    }
+
+    fn within(&self, value: &mut Value, shell: bool) -> Result<(), Unresolved> {
+        match value {
+            Value::String(text) => *text = self.text(text, shell)?,
+            Value::Array(items) => {
+                for item in items {
+                    self.within(item, shell)?;
+                }
+            }
+            Value::Object(fields) => {
+                for item in fields.values_mut() {
+                    self.within(item, shell)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn text(&self, text: &str, shell: bool) -> Result<String, Unresolved> {

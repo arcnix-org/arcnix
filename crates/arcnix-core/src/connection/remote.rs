@@ -1004,11 +1004,11 @@ impl RemoteSession {
                 && before.uid == after.uid
                 && before.gid == after.gid
                 && before.mtime == after.mtime,
-            "Remote file changed while reading; reopen it."
+            ChangedWhileRead
         );
         ensure!(
             after.is_file() && after.size == Some(bytes.len() as u64),
-            "Remote file changed while reading; reopen it."
+            ChangedWhileRead
         );
         let version = crate::files::text_files::Version {
             hash: Sha256::digest(&bytes).into(),
@@ -1058,6 +1058,62 @@ impl RemoteSession {
             "The server file changed. Your cached copy was kept."
         );
         Ok(published)
+    }
+
+    /// Puts `bytes` in the place of the file `path`, once, if it still is `baseline`, and says how
+    /// sure that is. It never tries again. `check` can stop it until the step that replaces the
+    /// file; what happens from then on is told as it is, whatever `check` says by then.
+    pub fn replace_versioned_file(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        baseline: &crate::files::text_files::Version,
+        limit: usize,
+        check: impl Fn() -> Result<()>,
+    ) -> Replaced {
+        use crate::connection::file_capabilities::VersionConflict;
+        let compare = || {
+            check()?;
+            let now = self.read_versioned_file(path, limit, &|| check().is_ok());
+            let (_, now) = check().and(now)?;
+            ensure!(
+                now == *baseline,
+                VersionConflict("The server file changed before it was replaced.")
+            );
+            Ok(())
+        };
+        // Whether a request to replace the file is out and was not answered with a refusal. There
+        // are two ways to ask, and the second, a command, follows only a refusal of the first.
+        let asked = std::cell::Cell::new(false);
+        let refused_once = std::cell::Cell::new(false);
+        let before_asking = || {
+            asked.set(false);
+            if refused_once.replace(true) && !self.command_shell()? {
+                bail!(ReplaceRefused(
+                    "The server cannot replace a file for this account.".into()
+                ));
+            }
+            compare()?;
+            asked.set(true);
+            Ok(())
+        };
+        let published = compare().and_then(|()| {
+            self.publish_bytes(path, bytes, Some(baseline), &check, |_| {}, before_asking)
+        });
+        let now = || self.read_versioned_file(path, limit, &|| true);
+        match published {
+            Ok(()) => match now() {
+                Ok((now, _)) if now == bytes => Replaced::Done,
+                Ok(_) => Replaced::Differs,
+                Err(_) => Replaced::Unknown,
+            },
+            Err(error) if !asked.get() => Replaced::Unchanged(error),
+            // A refusal by the server is believed only while the file is as it was.
+            Err(error) if refused(&error) && now().is_ok_and(|(_, now)| now == *baseline) => {
+                Replaced::Unchanged(error)
+            }
+            Err(_) => Replaced::Unknown,
+        }
     }
 
     fn publish_text(
@@ -2398,8 +2454,10 @@ impl RemoteSession {
             .context("无法确认远程覆盖结果，请刷新目标目录")?;
         ensure!(
             output.exit_code == 0,
-            "服务器未能安全覆盖目标（需支持 mv -fT）：{}",
-            output.stderr.trim()
+            ReplaceRefused(format!(
+                "服务器未能安全覆盖目标（需支持 mv -fT）：{}",
+                output.stderr.trim()
+            ))
         );
         Ok(())
     }
@@ -3320,6 +3378,47 @@ fn path_string(path: &Path) -> Result<String> {
         .map(str::to_owned)
         .context("Remote path is not valid Unicode")
 }
+/// How [`RemoteSession::replace_versioned_file`] ended.
+#[derive(Debug)]
+pub enum Replaced {
+    /// The file was replaced, and then read back as the new content.
+    Done,
+    /// The file was not replaced.
+    Unchanged(anyhow::Error),
+    /// The server was asked to replace it, and did not say whether it did.
+    Unknown,
+    /// The server said it replaced it, and the file is something else.
+    Differs,
+}
+
+/// A file was not the same before and after it was read.
+#[derive(Debug)]
+pub(crate) struct ChangedWhileRead;
+impl std::fmt::Display for ChangedWhileRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Remote file changed while reading; reopen it.")
+    }
+}
+impl std::error::Error for ChangedWhileRead {}
+
+/// The server ran the command that replaces a file, and it failed.
+#[derive(Debug)]
+struct ReplaceRefused(String);
+impl std::fmt::Display for ReplaceRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ReplaceRefused {}
+
+/// Whether the server itself refused to replace a file, as opposed to not answering.
+fn refused(error: &anyhow::Error) -> bool {
+    error.is::<ReplaceRefused>()
+        || error.downcast_ref::<ssh2::Error>().is_some_and(
+            |error| matches!(error.code(), ErrorCode::SFTP(code) if !matches!(code, 6 | 7)),
+        )
+}
+
 fn remote_partial(path: &str) -> Result<String> {
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
     ensure!(

@@ -3987,6 +3987,16 @@ button,
 .copilot-run.unknown:not(.checked) { border-color: var(--copilot-warn-line); }
 .copilot-run-purpose { line-height: 1.55; overflow-wrap: anywhere; }
 .copilot-run-line { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+/* A file edit (M2c): the whole diff, wrapped and never cut. Its signs say what its colors do. */
+.copilot-edit-path { font: 12.5px/1.6 ui-monospace, Menlo, 'Cascadia Code', Consolas, monospace; font-weight: 600; overflow-wrap: anywhere; user-select: text; unicode-bidi: isolate; direction: ltr; }
+.copilot-diff { display: flex; flex-direction: column; max-height: 360px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--input); }
+.copilot-diff-hunk { display: flex; flex-direction: column; flex: none; min-width: 0; }
+.copilot-diff-hunk + .copilot-diff-hunk { border-top: 1px dashed var(--line); }
+.copilot-diff-lines { display: block; padding: 0 9px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.6 ui-monospace, Menlo, 'Cascadia Code', Consolas, monospace; user-select: text; unicode-bidi: isolate; direction: ltr; }
+.copilot-diff-lines.removed { background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.copilot-diff-lines.added { background: color-mix(in srgb, var(--copilot-ok) 16%, transparent); }
+.copilot-edit-look { align-self: flex-start; }
+.copilot-diff-note { padding: 0 9px; color: var(--muted); font-size: var(--font-small); line-height: 1.6; }
 /* Wrapped, never cut: all of the command is in the box, which scrolls when it is long. */
 .copilot-run-command { display: block; max-height: 220px; overflow: auto; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--input); white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.6 ui-monospace, Menlo, 'Cascadia Code', Consolas, monospace; user-select: text; unicode-bidi: isolate; direction: ltr; }
 .copilot-run-long, .copilot-run-target, .copilot-run-outcome, .copilot-run-cut { color: var(--muted); font-size: var(--font-small); line-height: 1.55; overflow-wrap: anywhere; }

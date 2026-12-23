@@ -139,6 +139,15 @@ impl ToolHost for Reads {
             readers.close(link, identity);
         }
     }
+    fn inspect(
+        &self,
+        card: &executor::RunCard,
+    ) -> Result<arcnix_core::files::text_files::Version, executor::Kind> {
+        match self {
+            Self::Off => Err(executor::Kind::NotConnected),
+            Self::On(readers) => readers.inspect(card),
+        }
+    }
     fn run(&self, run: &executor::Run<'_>) -> (executor::RunEnd, executor::Output) {
         match self {
             Self::Off => (

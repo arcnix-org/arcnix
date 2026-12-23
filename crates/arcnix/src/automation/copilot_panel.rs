@@ -481,8 +481,19 @@ impl CardView {
     }
 }
 
-/// Said before the reason a command journal cannot be used (M2b).
-const NO_COMMANDS: &str = "The copilot cannot run commands: Arcnix cannot keep its record of them.";
+/// Said before the reason the journal of commands (M2b) and file edits (M2c) cannot be used.
+const NO_COMMANDS: &str = no_changes(super::COPILOT_COMMANDS, super::COPILOT_EDITS);
+const fn no_changes(commands: bool, edits: bool) -> &'static str {
+    match (commands, edits) {
+        (true, true) => {
+            "The copilot cannot run commands or change files: Arcnix cannot keep its record of them."
+        }
+        (false, true) => {
+            "The copilot cannot change files: Arcnix cannot keep its record of the changes."
+        }
+        _ => "The copilot cannot run commands: Arcnix cannot keep its record of them.",
+    }
+}
 
 /// What the runtime may still hide after Allow (follow-up F3/F4): said on every card.
 const RUNTIME_MASKING: &str = "The copilot runtime may also hide long hexadecimal or base64 runs before the provider gets this.";
@@ -942,14 +953,26 @@ fn recipient_text(label: &str) -> String {
 
 /// When the copilot asks, on every server: it has no permissions to set. A read comes before its
 /// card, which shows what was read.
-const ASKS: &str = if super::COPILOT_COMMANDS {
-    "Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command."
-} else {
-    "Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider."
-};
+const ASKS: &str = asks(super::COPILOT_COMMANDS, super::COPILOT_EDITS);
+const fn asks(commands: bool, edits: bool) -> &'static str {
+    match (commands, edits) {
+        (true, true) => {
+            "Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command or changes a file."
+        }
+        (true, false) => {
+            "Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command."
+        }
+        (false, true) => {
+            "Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it changes a file."
+        }
+        (false, false) => {
+            "Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider."
+        }
+    }
+}
 
 /// Arcnix's tools by the name the panel shows, and what it says while one runs.
-const TOOLS: [(&str, &str, &str); 12] = [
+const TOOLS: [(&str, &str, &str); 13] = [
     (
         "arcnix.context.get",
         "Server context",
@@ -986,6 +1009,7 @@ const TOOLS: [(&str, &str, &str); 12] = [
     ),
     ("arcnix.task.propose", "Task proposal", "Preparing a task…"),
     ("arcnix.server.run", "Command", "Asking to run a command…"),
+    ("arcnix.files.edit", "File edit", "Asking to change a file…"),
 ];
 
 /// The tool `name` names, however the runtime spelled it (`arcnix.server.disks`,
@@ -1885,11 +1909,15 @@ fn card_widget(ui: Ui, card: CardView) -> impl Widget {
 fn rerun_widget(ui: Ui, rerun: RerunView) -> impl Widget {
     let (run, decline) = (ui.clone(), ui);
     let (run_id, decline_id) = (rerun.approval_id.clone(), rerun.approval_id.clone());
-    // Allowing a command here only lets the copilot ask for it: its own card still decides.
-    let again = if known_tool(&rerun.tool).is_some_and(|tool| tool.0 == copilot_servers::RUN_TOOL) {
-        "Nothing runs yet. Arcnix shows you the command again, to run or decline."
-    } else {
-        "The copilot reads it again. You see what it read before anything is sent."
+    // Allowing a command or an edit here only lets the copilot ask for it: its own card decides.
+    let again = match known_tool(&rerun.tool).map(|tool| tool.0) {
+        Some(copilot_servers::RUN_TOOL) => {
+            "Nothing runs yet. Arcnix shows you the command again, to run or decline."
+        }
+        Some(copilot_servers::EDIT_TOOL) => {
+            "Nothing is changed yet. Arcnix shows you the change again, to save or decline."
+        }
+        _ => "The copilot reads it again. You see what it read before anything is sent.",
     };
     col()
         .class("copilot-card")
@@ -4029,14 +4057,18 @@ pub(crate) mod tests {
         for asks in ["Run this command?", "Run", "Decline"] {
             assert!(!has(asks), "{asks}");
         }
+        let gates = [(false, false), (true, false), (false, true), (true, true)];
         for text in [
             SUGGESTION_NOTE,
             NOT_SENT,
-            ASKS,
             "Command suggestion",
             "Suggesting a command…",
             "Provider and message context",
-        ] {
+        ]
+        .into_iter()
+        .chain(gates.map(|(commands, edits)| asks(commands, edits)))
+        .chain(gates.map(|(commands, edits)| no_changes(commands, edits)))
+        {
             let zh = crate::shared::i18n::translate_for(text, SimplifiedChinese);
             assert_ne!(zh, text);
         }
