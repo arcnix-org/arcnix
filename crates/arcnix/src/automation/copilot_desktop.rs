@@ -23,10 +23,9 @@
 //! UI; past that, reads are refused.
 //!
 //! The context holds structured fields only (design: Context sent with each message): the
-//! server's system, the focused window's kind, and the server's terminal tabs; and, while the
-//! server's Send names and paths automatically is on, its display name, the SSH account and,
-//! while a Files window has the focus, its folder. With the switch off, the server is "this
-//! server", an account other than `root` is `user-1`, and no path or tab name is sent.
+//! server's system, the focused window's kind, and the server's terminal tabs.
+//! The server is "this server", an account other than `root` is `user-1`, and no path or tab name
+//! is sent.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -256,8 +255,6 @@ struct Live<'a> {
     epoch: u64,
     authenticated: Option<&'a servers::Identity>,
     terminal: &'a crate::terminal::TerminalState,
-    remote_path: &'a str,
-    remote_ready: bool,
     page: WorkspacePage,
     platform: Option<HostOs>,
 }
@@ -269,8 +266,6 @@ fn live<'a>(s: &'a State, server: &str) -> Option<Live<'a>> {
             epoch: s.epoch,
             authenticated: s.authenticated.as_ref(),
             terminal: &s.terminal,
-            remote_path: &s.remote_path,
-            remote_ready: s.remote_ready,
             page: s.workspace_page,
             platform: s.metrics.remote_platform,
         });
@@ -281,33 +276,22 @@ fn live<'a>(s: &'a State, server: &str) -> Option<Live<'a>> {
         epoch: parked.epoch,
         authenticated: parked.authenticated.as_ref(),
         terminal: &parked.terminal,
-        remote_path: &parked.remote_path,
-        remote_ready: parked.remote_ready,
         page: parked.workspace_page,
         platform: parked.metrics.remote_platform,
     })
 }
 
-/// The server's saved permission, if it is still connected as `identity` was bound (see
-/// [`holding`]): what a task proposal is checked against again (M2a).
-pub(crate) fn held_permission(s: &State, identity: &Identity) -> Option<servers::Permission> {
-    holding(s, identity)
-        .ok()
-        .map(|(_, _, permission)| permission)
+/// Whether the server is still connected as `identity` was bound (see [`holding`]): what a task
+/// proposal is checked against again (M2a).
+pub(crate) fn held(s: &State, identity: &Identity) -> bool {
+    holding(s, identity).is_ok()
 }
 
 /// The server's session, if it is still connected as `identity` was bound; otherwise why not.
 fn holding<'a>(
     s: &'a State,
     identity: &Identity,
-) -> Result<
-    (
-        Live<'a>,
-        &'a arcnix_core::config::model::ServerProfile,
-        servers::Permission,
-    ),
-    String,
-> {
+) -> Result<(Live<'a>, &'a arcnix_core::config::model::ServerProfile), String> {
     const MOVED: &str = "The server is no longer connected as this conversation's account.";
     let live = live(s, &identity.server).ok_or(MOVED)?;
     let profile = s
@@ -324,8 +308,7 @@ fn holding<'a>(
     if !held {
         return Err(MOVED.into());
     }
-    let permission = servers::permission(profile, &saved);
-    Ok((live, profile, permission))
+    Ok((live, profile))
 }
 
 fn tabs(live: &Live<'_>) -> Vec<String> {
@@ -365,25 +348,16 @@ fn window(page: WorkspacePage) -> &'static str {
 
 /// `arcnix.context.get` for a server held as `identity`.
 fn context(s: &State, identity: &Identity) -> Result<Value, String> {
-    let (live, profile, permission) = holding(s, identity)?;
+    let (live, profile) = holding(s, identity)?;
     let mut context = serde_json::Map::new();
-    if permission.send_names {
-        let name = if profile.name.is_empty() {
-            &profile.host
-        } else {
-            &profile.name
-        };
-        context.insert("server".into(), name.clone().into());
-        context.insert("account".into(), profile.username.clone().into());
+    // No name, account or folder: the core would conceal them, and they do not even get there.
+    context.insert("server".into(), "this server".into());
+    let account = if profile.username == "root" {
+        "root"
     } else {
-        context.insert("server".into(), "this server".into());
-        let account = if profile.username == "root" {
-            "root"
-        } else {
-            "user-1"
-        };
-        context.insert("account".into(), account.into());
-    }
+        "user-1"
+    };
+    context.insert("account".into(), account.into());
     let system = match live.platform {
         Some(HostOs::Linux) => Some("Linux"),
         Some(HostOs::MacOs) => Some("macOS"),
@@ -394,22 +368,13 @@ fn context(s: &State, identity: &Identity) -> Result<Value, String> {
         context.insert("system".into(), system.into());
     }
     context.insert("window".into(), window(live.page).into());
-    // The folder of the Files window, only while that window has the focus.
-    if permission.send_names
-        && matches!(live.page, WorkspacePage::Files(_))
-        && live.remote_ready
-        && live.remote_path.starts_with('/')
-    {
-        context.insert("folder".into(), live.remote_path.into());
-    }
     context.insert("terminal_tabs".into(), json!(tabs(&live)));
     Ok(Value::Object(context))
 }
 
 /// The context block for a message to the conversation of `identity` (design: Context sent
 /// with each message; F1): the server's system, the focused window's kind and the service
-/// selected in it, and, while Send names and paths automatically is on, the server's display
-/// name, the SSH account and the focused folder or file. `None` while `server` is not connected
+/// selected in it, and no name, account or path. `None` while `server` is not connected
 /// with the `authenticated` identity the panel shows. The worker bounds and redacts it again
 /// before it is sent.
 pub(crate) fn message_context(
@@ -427,7 +392,7 @@ pub(crate) fn message_context(
         ssh_generation: live(s, server).map(|live| live.epoch),
         authenticated: Some(authenticated.clone()),
     };
-    let (live, profile, permission) = holding(s, &identity).ok()?;
+    let (live, _) = holding(s, &identity).ok()?;
     let system = match live.platform {
         Some(HostOs::Linux) => Some("Linux"),
         Some(HostOs::MacOs) => Some("macOS"),
@@ -438,34 +403,12 @@ pub(crate) fn message_context(
         && s.metrics.section == crate::monitoring::monitor_ui::Section::Services)
         .then(|| s.operations.selected_service().map(str::to_owned))
         .flatten();
-    let mut context = MessageContext {
+    Some(MessageContext {
         system: system.map(str::to_owned),
         window: Some(window(live.page).to_owned()),
         service,
         ..MessageContext::default()
-    };
-    if permission.send_names {
-        let name = if profile.name.is_empty() {
-            &profile.host
-        } else {
-            &profile.name
-        };
-        context.server = Some(name.clone());
-        context.account = Some(profile.username.clone());
-        context.path = match live.page {
-            WorkspacePage::Files(_) if live.remote_ready && live.remote_path.starts_with('/') => {
-                Some(live.remote_path.to_owned())
-            }
-            WorkspacePage::Editor => s
-                .remote_editor
-                .as_ref()
-                .map(|editor| editor.file())
-                .filter(|(path, epoch)| *epoch == live.epoch && path.starts_with('/'))
-                .map(|(path, _)| path.to_owned()),
-            _ => None,
-        };
-    }
-    Some(context)
+    })
 }
 
 pub(crate) use arcnix_core::automation::copilot::context_block::Context as MessageContext;
@@ -738,31 +681,17 @@ mod tests {
         }
     }
 
-    /// F1: the block for a message: the system and the window's kind always; the server's name,
-    /// the account and the focused folder only with names on; the service selected in the
-    /// services list; nothing for a server not connected as the panel's identity.
+    /// F1: the block for a message: the system, the window's kind and the service selected in the
+    /// services list, never the server's name, the account or the focused folder; nothing for a
+    /// server not connected as the panel's identity.
     #[test]
-    fn a_message_carries_what_the_names_policy_allows() {
-        let (mut state, identity) = connected(true);
+    fn a_message_carries_no_names() {
+        let (mut state, identity) = connected();
         let authenticated = identity.authenticated.clone().unwrap();
         let block = |state: &State| message_context(state, "server-1", &authenticated).unwrap();
+        state.workspace_page = WorkspacePage::Files(Default::default());
         assert_eq!(
             block(&state),
-            MessageContext {
-                system: Some("Linux".into()),
-                window: Some("terminal".into()),
-                server: Some("Web".into()),
-                account: Some("deploy".into()),
-                ..MessageContext::default()
-            }
-        );
-        state.workspace_page = WorkspacePage::Files(Default::default());
-        assert_eq!(block(&state).path.as_deref(), Some("/srv/app"));
-
-        let (mut off, _) = connected(false);
-        off.workspace_page = WorkspacePage::Files(Default::default());
-        assert_eq!(
-            block(&off),
             MessageContext {
                 system: Some("Linux".into()),
                 window: Some("files".into()),
@@ -770,22 +699,17 @@ mod tests {
             }
         );
 
-        off.connected = false;
-        assert_eq!(message_context(&off, "server-1", &authenticated), None);
+        state.connected = false;
+        assert_eq!(message_context(&state, "server-1", &authenticated), None);
     }
 
     /// server-1 selected and connected at epoch 4 as `deploy`, with terminal tabs 1 and 2 and tab 3
-    /// with output not shown yet, the files at /srv/app, on Linux; `send_names` as given.
-    fn connected(send_names: bool) -> (State, Identity) {
+    /// with output not shown yet, the files at /srv/app, on Linux.
+    fn connected() -> (State, Identity) {
         let mut config = AppConfig::default();
-        let mut profile = profile("deploy");
+        let profile = profile("deploy");
         config.trust_host(&profile.host, 22, KEY).unwrap();
         let saved = servers::identity(&config, &profile).unwrap();
-        let permission = servers::Permission {
-            level: servers::Level::AskBeforeContent,
-            send_names,
-        };
-        servers::set_permission(&mut profile, &saved, permission);
         config.servers.push(profile);
         let mut state = State::new(config, String::new(), String::new());
         state.selected = Some("server-1".into());
@@ -817,45 +741,26 @@ mod tests {
         }
     }
 
-    /// The context holds the server's structured fields, names and the folder included while
-    /// they are sent automatically.
+    /// The context holds structured fields: no name, path or account other than root, also with a
+    /// folder in focus.
     #[test]
-    fn the_context_holds_structured_fields() {
-        let (mut state, identity) = connected(true);
-        assert_eq!(
-            answer(&state, &ask(&identity, Args::Context)),
-            Answer::Now(Ok(json!({
-                "server": "Web", "account": "deploy", "system": "Linux", "window": "terminal",
-                "terminal_tabs": ["1", "2", "3"],
-            }))),
-            "no folder: the Files window is not in focus"
-        );
-        state.workspace_page = WorkspacePage::Files(1);
-        assert_eq!(
-            answer(&state, &ask(&identity, Args::Context)),
-            Answer::Now(Ok(json!({
-                "server": "Web", "account": "deploy", "system": "Linux", "window": "files",
-                "folder": "/srv/app", "terminal_tabs": ["1", "2", "3"],
-            })))
-        );
-    }
-
-    /// With the switch off: no name, path or account other than root.
-    #[test]
-    fn with_names_off_the_context_names_nothing() {
-        let (state, identity) = connected(false);
-        let Answer::Now(Ok(context)) = answer(&state, &ask(&identity, Args::Context)) else {
-            panic!("an answer")
-        };
-        assert_eq!(
-            context,
-            json!({
-                "server": "this server", "account": "user-1", "system": "Linux",
-                "window": "terminal", "terminal_tabs": ["1", "2", "3"],
-            })
-        );
-        for name in ["Web", "web-01", "deploy", "/srv"] {
-            assert!(!context.to_string().contains(name), "{name}");
+    fn the_context_names_nothing() {
+        let (mut state, identity) = connected();
+        for (page, window) in [
+            (WorkspacePage::Terminal, "terminal"),
+            (WorkspacePage::Files(1), "files"),
+        ] {
+            state.workspace_page = page;
+            let Answer::Now(Ok(context)) = answer(&state, &ask(&identity, Args::Context)) else {
+                panic!("an answer")
+            };
+            assert_eq!(
+                context,
+                json!({
+                    "server": "this server", "account": "user-1", "system": "Linux",
+                    "window": window, "terminal_tabs": ["1", "2", "3"],
+                })
+            );
         }
     }
 
@@ -863,7 +768,7 @@ mod tests {
     /// authenticated identity, saved as it is now. Parked servers are answered the same way.
     #[test]
     fn a_server_no_longer_held_as_bound_answers_nothing() {
-        let (state, identity) = connected(true);
+        let (state, identity) = connected();
         type Change = Box<dyn Fn(&mut State, &mut Identity)>;
         let mut changes: Vec<(&str, Change)> = vec![
             ("disconnected", Box::new(|s, _| s.connected = false)),
@@ -916,7 +821,7 @@ mod tests {
         let Answer::Now(Ok(context)) = answer(&parked_state, &ask(&identity, Args::Context)) else {
             panic!("a parked server answers")
         };
-        assert_eq!(context["server"], "Web");
+        assert_eq!(context["server"], "this server");
         assert_eq!(context["terminal_tabs"], json!(["1", "2", "3"]));
     }
 
@@ -931,7 +836,7 @@ mod tests {
     /// `terminal.js` for that tab of the server's workspace. Another tab is refused at once.
     #[test]
     fn a_terminal_read_asks_for_a_shown_tab_of_its_server() {
-        let (state, identity) = connected(true);
+        let (state, identity) = connected();
         assert_eq!(
             answer(&state, &ask(&identity, terminal("1"))),
             Answer::Capture {
@@ -972,7 +877,7 @@ mod tests {
     /// context; the newest line is the end.
     #[test]
     fn a_capture_is_checked_again_when_it_comes_back() {
-        let (state, identity) = connected(true);
+        let (state, identity) = connected();
         let reply = |before: Option<Vec<&str>>, missing: bool| Captured {
             request: 1,
             missing,
@@ -1011,7 +916,7 @@ mod tests {
     #[test]
     fn a_capture_is_redacted_with_its_context() {
         use arcnix_core::automation::copilot::redaction::Redactor;
-        let (state, identity) = connected(true);
+        let (state, identity) = connected();
         let body = "SYNTHETICTERMINALMARKERONLYXYZ0";
         let captured = captured(
             &state,
@@ -1055,7 +960,7 @@ mod tests {
     /// answer for the older is not taken for the newer.
     #[test]
     fn a_newer_capture_replaces_a_waiting_one() {
-        let (_, identity) = connected(true);
+        let (_, identity) = connected();
         let desktop = Desktop::new();
         let (first, first_answer) = mpsc::channel();
         let mut older = ask(&identity, terminal("1"));
@@ -1079,7 +984,7 @@ mod tests {
     /// waits for the UI's answer only while its read is wanted.
     #[test]
     fn readers_wait_for_the_ui_only_while_wanted() {
-        let (state, identity) = connected(true);
+        let (state, identity) = connected();
         let desktop = Desktop::new();
         desktop.set_tabs(connected_tabs(&state));
         assert_eq!(desktop.terminal_tabs(&identity), ["1", "2", "3"]);
@@ -1107,7 +1012,7 @@ mod tests {
                 panic!("the context is answered now")
             };
             ask.reply.send(result).unwrap();
-            assert_eq!(reader.join().unwrap().unwrap()["server"], "Web");
+            assert_eq!(reader.join().unwrap().unwrap()["server"], "this server");
         });
 
         let stopped = AtomicBool::new(true);
@@ -1161,7 +1066,7 @@ mod tests {
     /// `terminal.js` for nothing once the UI gets to it, and leaves nothing waiting.
     #[test]
     fn a_read_cancelled_before_the_ui_takes_it_captures_nothing() {
-        let (state, identity) = connected(true);
+        let (state, identity) = connected();
         let desktop = Arc::new(Desktop::new());
         let cancel = Arc::new(AtomicBool::new(false));
         let reader = asking(&desktop, &identity, &cancel);
@@ -1181,7 +1086,7 @@ mod tests {
     /// request back; it never drops a newer capture that replaced it.
     #[test]
     fn an_abandoned_capture_is_dropped_and_never_displaces_a_newer_one() {
-        let (state, identity) = connected(true);
+        let (state, identity) = connected();
         let desktop = Arc::new(Desktop::new());
         let cancel = Arc::new(AtomicBool::new(false));
         let reader = asking(&desktop, &identity, &cancel);
@@ -1217,7 +1122,7 @@ mod tests {
     /// At most [`QUEUE`] messages wait for the UI; past that a read is refused at once.
     #[test]
     fn asks_waiting_for_the_ui_are_bounded() {
-        let (_, identity) = connected(true);
+        let (_, identity) = connected();
         let desktop = Desktop::new();
         for _ in 0..QUEUE {
             desktop.asks.try_send(Message::Abandoned).unwrap();

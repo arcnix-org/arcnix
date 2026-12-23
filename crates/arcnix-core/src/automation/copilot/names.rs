@@ -1,7 +1,7 @@
 //! Names and paths in automatic tool responses (design: Data disclosure, Names and paths).
 //!
-//! While a server's Send names and paths automatically is off, a metadata response the copilot
-//! answers on its own carries no account and no path:
+//! A metadata response, which Arcnix gives without asking the person, carries no account and no
+//! path:
 //!
 //! - accounts other than `root` become `user-1`, `user-2` and so on: process owners (by uid; uid 0
 //!   is `root` and stays 0) and the context's SSH account;
@@ -15,7 +15,7 @@
 //! because the inspection tools need them; a program named by its path (as macOS reports them)
 //! keeps only its last part. Content (logs, file ranges, terminal text) is not touched here: it
 //! asks each time and is sent as the person previewed it, names included, and so is
-//! `arcnix.files.list`, which asks like content while the switch is off.
+//! `arcnix.files.list`.
 
 use std::collections::HashMap;
 
@@ -23,7 +23,7 @@ use serde_json::{Map, Value};
 
 use super::args::Args;
 
-/// The context's server name while names are not sent.
+/// The context's server name.
 pub const THIS_SERVER: &str = "this server";
 
 #[derive(Default)]

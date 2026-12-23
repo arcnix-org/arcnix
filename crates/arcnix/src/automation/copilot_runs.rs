@@ -175,9 +175,7 @@ fn outcome(card: &RunCard, shown: &RunShown) -> Option<String> {
             Kind::SudoUnavailable => {
                 "This account cannot use sudo for this on the server. Nothing ran."
             }
-            Kind::NotPermitted => {
-                "The copilot may no longer ask to run commands on this server. Nothing ran."
-            }
+            Kind::NotPermitted => "The copilot cannot run commands here. Nothing ran.",
             Kind::NotConnected | Kind::StaleRegistration => {
                 "The connection, the settings or the copilot changed first. Nothing ran."
             }

@@ -5,15 +5,17 @@
 //! chips, one per field:
 //!
 //! - the server's system and the focused window's kind, in fixed words;
-//! - the service selected in that window, if any;
-//! - while Send names and paths automatically is on: the server's display name, the SSH account and
-//!   the focused folder or file path.
+//! - the service selected in that window, if any.
+//!
+//! It never names the server, the SSH account or a path: those leave only in something the person
+//! allowed or attached. A message an earlier version sent may hold them, and its chips still show
+//! them.
 //!
 //! Fields are short single-line text, never free-form content: a field that is too long or holds
 //! a control character is left out. The block goes through the same redaction as a tool result,
 //! and a field that redaction would change is left out rather than masked, so the chips the
-//! transcript keeps are exactly what was sent. The names-and-paths fields are left out here too
-//! when the conversation's registration does not send names, whatever the desktop put in.
+//! transcript keeps are exactly what was sent. The server, account and path are left out here
+//! too, whatever the desktop put in.
 //!
 //! The block is sent as a second text item after the person's text. The runtime joins text items
 //! into one message, so a message read back from its history is split again by [`split`].
@@ -82,15 +84,13 @@ impl Context {
         ]
     }
 
-    /// The block as sent: only fields that are short single-line text; without the names and
-    /// paths unless `names` is on; without a field redaction would change; and held to
-    /// [`MAX_BYTES`] by leaving out the path, then the service, then the server's name.
-    pub fn bounded(mut self, names: bool, redactor: &Redactor) -> Self {
-        if !names {
-            self.server = None;
-            self.account = None;
-            self.path = None;
-        }
+    /// The block as sent: without the server, account and path; only fields that are short
+    /// single-line text; and without a field redaction would change. The three that are left are
+    /// within [`MAX_BYTES`] however long they are.
+    pub fn bounded(mut self, redactor: &Redactor) -> Self {
+        self.server = None;
+        self.account = None;
+        self.path = None;
         for slot in self.slots() {
             let keep = slot.as_deref().is_some_and(|value| {
                 !value.is_empty()
@@ -101,16 +101,6 @@ impl Context {
             if !keep {
                 *slot = None;
             }
-        }
-        for drop in [
-            |c: &mut Self| c.path = None,
-            |c: &mut Self| c.service = None,
-            |c: &mut Self| c.server = None,
-        ] {
-            if self.text().len() <= MAX_BYTES {
-                break;
-            }
-            drop(&mut self);
         }
         self
     }
@@ -150,10 +140,10 @@ mod tests {
         }
     }
 
-    /// With names and paths off, no name, account or path leaves, whatever the desktop sent.
+    /// No name, account or path leaves, whatever the desktop sent.
     #[test]
-    fn names_off_leaves_out_names_accounts_and_paths() {
-        let sent = full().bounded(false, &Redactor::new([]));
+    fn the_block_leaves_out_names_accounts_and_paths() {
+        let sent = full().bounded(&Redactor::new([]));
         assert_eq!(
             sent.fields(),
             [
@@ -163,52 +153,41 @@ mod tests {
             ]
         );
         assert!(!sent.text().contains("web-01") && !sent.text().contains("/etc"));
-        assert_eq!(full().bounded(true, &Redactor::new([])), full());
     }
 
     /// A field that redaction would change, or that is long or not one line, is left out, so the
     /// chips are what was sent.
     #[test]
     fn a_field_redaction_would_change_is_left_out() {
-        let mut context = full();
-        context.path = Some("/srv/app/s3cret-backup".into());
-        context.server = Some("api_key=AKIAABCDEFGHIJKLMNOP".into());
-        context.service = Some("two\nlines".into());
-        context.account = Some("x".repeat(FIELD_MAX_BYTES + 1));
-        let sent = context.bounded(true, &Redactor::new(["s3cret".to_owned()]));
-        assert_eq!(
-            sent.fields(),
-            [("System", "Linux"), ("Window", "files")],
-            "{sent:?}"
-        );
+        for service in [
+            "s3cret-backup.service".to_owned(),
+            "api_key=AKIAABCDEFGHIJKLMNOP".into(),
+            "two\nlines".into(),
+            "x".repeat(FIELD_MAX_BYTES + 1),
+        ] {
+            let mut context = full();
+            context.service = Some(service);
+            let sent = context.bounded(&Redactor::new(["s3cret".to_owned()]));
+            assert_eq!(sent.fields(), [("System", "Linux"), ("Window", "files")]);
+        }
     }
 
-    /// The block holds at most 2 KiB, the path given up first: fields at their longest fit,
-    /// but text that JSON escapes can double them.
+    /// The block holds at most 2 KiB, with every field at its longest and also when JSON escapes
+    /// double it.
     #[test]
     fn the_block_holds_at_most_two_kib() {
-        let longest = "d".repeat(FIELD_MAX_BYTES);
-        let mut context = Context {
-            system: Some(longest.clone()),
-            window: Some(longest.clone()),
-            service: Some(longest.clone()),
-            server: Some(longest.clone()),
-            account: Some(longest.clone()),
-            path: Some(longest),
-        };
-        let sent = context.clone().bounded(true, &Redactor::new([]));
-        assert!(sent.text().len() <= MAX_BYTES);
-        assert_eq!(sent, context, "all six fit");
-        let quoted = "\"".repeat(FIELD_MAX_BYTES);
-        context.service = Some(quoted.clone());
-        context.path = Some(quoted);
-        let sent = context.bounded(true, &Redactor::new([]));
-        assert!(sent.text().len() <= MAX_BYTES, "{}", sent.text().len());
-        assert_eq!(
-            (sent.path.is_none(), sent.service.is_none()),
-            (true, false),
-            "the path goes first"
-        );
+        for longest in ["d", "\""] {
+            let longest = Some(longest.repeat(FIELD_MAX_BYTES));
+            let context = Context {
+                system: longest.clone(),
+                window: longest.clone(),
+                service: longest,
+                ..Context::default()
+            };
+            let sent = context.clone().bounded(&Redactor::new([]));
+            assert!(sent.text().len() <= MAX_BYTES);
+            assert_eq!(sent, context, "all three fit");
+        }
     }
 
     /// A message read back from the runtime's history is the person's text and the block, again.

@@ -146,7 +146,7 @@ struct Rig {
     server: Arc<Server>,
     sent: Arc<Sent>,
     journal: Arc<Mutex<Journal>>,
-    allowed: Arc<Mutex<Result<Permit, Kind>>>,
+    allowed: Arc<Mutex<Result<String, Kind>>>,
     dir: Arc<tempfile::TempDir>,
 }
 
@@ -167,13 +167,6 @@ fn session() -> SessionState {
     }
 }
 
-fn permit(grant: &str, address: &str) -> Permit {
-    Permit {
-        grant: grant.into(),
-        address: address.into(),
-    }
-}
-
 fn open(dir: &Path) -> Arc<Mutex<Journal>> {
     Arc::new(Mutex::new(Journal::open(dir, seconds_now()).unwrap()))
 }
@@ -188,7 +181,7 @@ fn rig_on(dir: Arc<tempfile::TempDir>, journal: Arc<Mutex<Journal>>, server: Ser
     };
     let (server, sent) = (Arc::new(server), Arc::new(Sent::default()));
     let executor = Executor::new(context, Arc::clone(&server), Arc::clone(&sent));
-    let allowed = Arc::new(Mutex::new(Ok(permit("grant-1", ADDRESS))));
+    let allowed = Arc::new(Mutex::new(Ok(ADDRESS.to_owned())));
     let answer = Arc::clone(&allowed);
     executor.enable_commands(Commands {
         journal: Arc::clone(&journal),
@@ -534,8 +527,8 @@ fn nothing_opens_when_the_call_ended_while_its_account_was_read() {
             rig.executor
                 .identity_changed("web-01", "deploy", Some((2, id)));
         }),
-        ("revoked, saved only", |rig| {
-            *rig.allowed.lock().unwrap() = Err(Kind::NotPermitted);
+        ("changed, saved only", |rig| {
+            *rig.allowed.lock().unwrap() = Err(Kind::IdentityChanged);
         }),
         ("retired", |rig| drop(rig.executor.retire())),
         ("out of time", |rig| {
@@ -622,7 +615,7 @@ fn every_part_of_the_command_is_in_the_digest() {
 /// Each change after the approval, up to the moment the server is ready, sends nothing.
 #[test]
 fn a_change_after_the_approval_sends_nothing() {
-    type Change = fn(&Executor<Server, Sent>, &Mutex<Result<Permit, Kind>>, &Mutex<Journal>);
+    type Change = fn(&Executor<Server, Sent>, &Mutex<Result<String, Kind>>, &Mutex<Journal>);
     fn session_with(executor: &Executor<Server, Sent>, change: impl FnOnce(&mut SessionState)) {
         let mut state = session();
         change(&mut state);
@@ -688,14 +681,14 @@ fn a_change_after_the_approval_sends_nothing() {
             "recipient_changed",
         ),
         (
-            "revoked, saved only",
-            |_, a, _| *a.lock().unwrap() = Err(Kind::NotPermitted),
-            "not_permitted",
+            "another identity, saved only",
+            |_, a, _| *a.lock().unwrap() = Err(Kind::IdentityChanged),
+            "identity_changed",
         ),
         (
             "another address, saved only",
-            |_, a, _| *a.lock().unwrap() = Ok(permit("grant-1", "web-02.example.net:22")),
-            "not_permitted",
+            |_, a, _| *a.lock().unwrap() = Ok("web-02.example.net:22".into()),
+            "identity_changed",
         ),
         (
             "cancelled by the runtime",
@@ -1056,19 +1049,19 @@ fn a_replaced_ticket_sends_nothing() {
     assert!(!sent.load(Ordering::Acquire) && rig.server.count() == 0);
 }
 
-/// The person took the permission away and gave it back before anything applied that: what was
-/// asked for under the first grant does not run under the second, approved or not.
+/// The server is reached at another address now, and nothing applied that yet: what was asked for
+/// at the first is not run, approved or not.
 #[test]
-fn a_permission_given_back_revives_nothing() {
+fn another_address_runs_nothing_asked_for_before() {
     let rig = rig();
     let (waiting, approved) = (rig.card(1), rig.card(2));
     let approved = ticket(rig.approve(&approved));
-    *rig.allowed.lock().unwrap() = Ok(permit("grant-2", ADDRESS));
+    *rig.allowed.lock().unwrap() = Ok("web-02.example.net:22".into());
     let (_, end, _) = rig.executor.run(&approved, &|| {});
-    assert_eq!(end, RunEnd::Refused(Kind::NotPermitted));
+    assert_eq!(end, RunEnd::Refused(Kind::IdentityChanged));
     assert_eq!(
         rig.approve(&waiting),
-        Approved::Done(Handled::Answered(Some(Kind::NotPermitted)))
+        Approved::Done(Handled::Answered(Some(Kind::IdentityChanged)))
     );
     assert_eq!(
         rig.approve(&waiting),

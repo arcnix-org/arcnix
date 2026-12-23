@@ -1089,7 +1089,7 @@ fn copilot_disclosures() -> impl Widget {
             "The copilot contacts only the provider chosen here. When it starts, and when a conversation is first opened, it may ask the provider for its model list and server details. Those requests carry your API key and no conversation content.",
         )),
         text().class("subtle").content(i18n::bind(
-            "Your messages are sent when you send them. Each server's copilot setting decides what the copilot may look at; logs, files and terminal output are sent only after you allow them. List models and Test connection also contact the provider.",
+            "Your messages are sent when you send them. The copilot looks up processes, services and disks by itself, without real account names or paths. It asks each time before it reads folders, files, logs or terminal output. List models and Test connection also contact the provider.",
         )),
         text().class("field-label").content(i18n::bind("What the copilot keeps")),
         text().class("subtle").content(i18n::bind(

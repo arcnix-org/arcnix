@@ -15,7 +15,6 @@ use arcnix_core::automation::copilot::executor::Card;
 use arcnix_core::automation::copilot::host::{Command, Listed};
 use arcnix_core::automation::copilot::redaction::Redactor;
 use arcnix_core::automation::copilot::server_tools::Unsent;
-use arcnix_core::automation::copilot::servers::Level;
 use arcnix_core::automation::copilot::worker::{self, Item, Question, RerunCard};
 use arcnix_core::automation::copilot::{
     runtime as copilot_runtime, servers as copilot_servers, settings as copilot_settings,
@@ -315,8 +314,6 @@ pub(crate) enum Status {
     NoProvider,
     /// The provider cannot be used by the copilot, with the reason.
     Unavailable(String),
-    /// The server's permission level is Off.
-    Off,
     /// The server's host key is not trusted, so it has no identity.
     Untrusted,
     Elsewhere,
@@ -335,7 +332,6 @@ pub(crate) struct Inputs<'a> {
     pub(crate) installed: bool,
     /// `None` without a provider; otherwise whether the copilot can use it.
     pub(crate) provider: Option<Result<(), String>>,
-    pub(crate) level: Level,
     pub(crate) trusted: bool,
     pub(crate) phase: &'a Phase,
     pub(crate) connected: bool,
@@ -358,9 +354,6 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         None => return Status::NoProvider,
         Some(Err(reason)) => return Status::Unavailable(reason.clone()),
         Some(Ok(())) => {}
-    }
-    if inputs.level == Level::Off {
-        return Status::Off;
     }
     if !inputs.trusted {
         return Status::Untrusted;
@@ -388,9 +381,6 @@ impl Status {
             Self::NotInstalled => "The copilot runtime is not installed.".into(),
             Self::NoProvider => "Choose an AI provider in Settings to use the copilot.".into(),
             Self::Unavailable(reason) => reason.clone(),
-            Self::Off => {
-                "The copilot is off for this server. Turn it on in the server's settings.".into()
-            }
             Self::Untrusted => {
                 "Connect to this server once and trust its host key to use the copilot.".into()
             }
@@ -549,12 +539,10 @@ fn view(s: &State) -> Option<&View> {
         .and_then(|session| s.copilot.views.get(session))
 }
 
-/// The selected server and its copilot identity and permission level.
-fn server(s: &State) -> Option<(&ServerProfile, Option<Level>)> {
-    let profile = selected_profile(s)?;
-    let level = copilot_servers::identity(&s.config, profile)
-        .map(|identity| copilot_servers::permission(profile, &identity).level);
-    Some((profile, level))
+/// Whether Arcnix trusts the selected server's host key, so the copilot has an identity for it.
+fn trusted(s: &State) -> bool {
+    selected_profile(s)
+        .is_some_and(|profile| copilot_servers::identity(&s.config, profile).is_some())
 }
 
 /// `None` without a provider; otherwise whether the copilot can use it, and why not (owner
@@ -575,16 +563,11 @@ pub(crate) fn current_status(s: &State) -> Status {
         return Status::Reconnecting;
     }
     let ai = &s.config.settings.ai;
-    let (trusted, level) = match server(s) {
-        Some((_, Some(level))) => (true, level),
-        _ => (false, Level::MetadataOnly),
-    };
     status(&Inputs {
         validated: copilot_runtime::validated_platform(),
         installed: s.copilot.installed,
         provider: provider_check(ai),
-        level,
-        trusted,
+        trusted: trusted(s),
         phase: &s.copilot.phase,
         connected: s.connected,
         view: view(s),
@@ -805,10 +788,9 @@ fn listed_meta(listed: &Listed) -> String {
     format!("{} · {when}", listed.provider)
 }
 
-/// The chips of the context block the next message would carry (F1): the fields the desktop
-/// builds under the server's names setting. The worker may leave out more (names off for the
-/// session's registration, a field redaction would change), and the chips under the sent message
-/// show what went. None while a turn runs, as a steer carries none.
+/// The chips of the context block the next message would carry (F1). The worker may leave out more
+/// (a field redaction would change), and the chips under the sent message show what went. None
+/// while a turn runs, as a steer carries none.
 fn composer_chips(s: &State) -> Vec<(String, String)> {
     if view(s).is_some_and(|v| v.running) {
         return Vec::new();
@@ -820,7 +802,7 @@ fn composer_chips(s: &State) -> Vec<(String, String)> {
     else {
         return Vec::new();
     };
-    chips(&context.bounded(true, &Redactor::new([])))
+    chips(&context.bounded(&Redactor::new([])))
 }
 
 /// A block's fields as chips: label and value.
@@ -957,13 +939,12 @@ fn recipient_text(label: &str) -> String {
     }
 }
 
-fn level_label(level: Level) -> &'static str {
-    match level {
-        Level::Off => "Off",
-        Level::MetadataOnly => "Metadata only",
-        Level::AskBeforeContent => "Ask before reading content",
-    }
-}
+/// When the copilot asks, on every server: it has no permissions to set.
+const ASKS: &str = if super::COPILOT_COMMANDS {
+    "Copilot asks each time before it reads folders, files, logs or terminal text, and before it runs a command."
+} else {
+    "Copilot asks each time before it reads folders, files, logs or terminal text."
+};
 
 /// Arcnix's tools by the name the panel shows, and what it says while one runs.
 const TOOLS: [(&str, &str, &str); 12] = [
@@ -998,8 +979,8 @@ const TOOLS: [(&str, &str, &str); 12] = [
     ),
     (
         "arcnix.command.draft",
-        "Command draft",
-        "Drafting a command…",
+        "Command suggestion",
+        "Suggesting a command…",
     ),
     ("arcnix.task.propose", "Task proposal", "Preparing a task…"),
     ("arcnix.server.run", "Command", "Asking to run a command…"),
@@ -1391,6 +1372,9 @@ fn parts(text: &str) -> Vec<Part> {
     }
     parts
 }
+
+/// Under every suggested command.
+const SUGGESTION_NOTE: &str = "Not run, and not waiting for approval.";
 
 /// A reply's parts; a command draft is one code block, shown after its reason. Nothing runs it:
 /// the person copies it.
@@ -2147,6 +2131,8 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
                     }))
                     .key(|(index, part)| (*index, matches!(part, Part::Code(_))))
                     .children(|part| part_widget(part.value)),
+                    // Whatever the reply says: a suggestion runs nothing and asks nothing.
+                    command.then(|| text().class("subtle").content(i18n::bind(SUGGESTION_NOTE))),
                 ))
         }),
         (kind == 2).then(|| activity_widget(ui.clone(), row)),
@@ -2562,9 +2548,11 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
             row().class("copilot-header").fill((
                 icons::glyph(Icon::Assistant),
                 text().class("copilot-title").content(i18n::bind("Copilot")),
-                text().class("copilot-target").content(
-                    state.map(|s| server(s).map(|(p, _)| p.name.clone()).unwrap_or_default()),
-                ),
+                text().class("copilot-target").content(state.map(|s| {
+                    selected_profile(s)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default()
+                })),
                 icon_action("History", Icon::History)
                     .class(state.map(|s| {
                         if panel(s).history.is_some() {
@@ -2597,7 +2585,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         .content(state.map(|s| model_text(&recipient_label(s)))),
                     sapid::button()
                         .class("copilot-activity-summary copilot-context-toggle")
-                        .name(i18n::bind("Permissions and message context"))
+                        .name(i18n::bind("Provider and message context"))
                         .pressed(state.map(|s| panel(s).show_context))
                         .fill((
                             text().content(i18n::bind("Context")),
@@ -2612,13 +2600,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 )),
                 when(state.map(|s| panel(s).show_context), move || {
                     col().class("copilot-context-details").fill((
-                        text().content(i18n::bind(state.map(|s| {
-                            server(s)
-                                .and_then(|(_, level)| level)
-                                .map(level_label)
-                                .unwrap_or_default()
-                                .to_owned()
-                        }))),
+                        text().content(i18n::bind(ASKS)),
                         text()
                             .class("copilot-destination")
                             .selectable(true)
@@ -2891,7 +2873,6 @@ pub(crate) mod tests {
             validated: true,
             installed: true,
             provider: Some(Ok(())),
-            level: Level::MetadataOnly,
             trusted: true,
             phase,
             connected: true,
@@ -2910,7 +2891,7 @@ pub(crate) mod tests {
         assert_eq!(status(&ready(&running, Some(&registered))), Status::Ready);
         assert_eq!(status(&ready(&running, None)), Status::Ready);
         type Change = Box<dyn Fn(&mut Inputs)>;
-        let cases: [(&str, Change, Status); 11] = [
+        let cases: [(&str, Change, Status); 10] = [
             (
                 "platform",
                 Box::new(|i| i.validated = false),
@@ -2931,7 +2912,6 @@ pub(crate) mod tests {
                 Box::new(|i| i.provider = Some(Err("Azure is not supported yet.".into()))),
                 Status::Unavailable("Azure is not supported yet.".into()),
             ),
-            ("off", Box::new(|i| i.level = Level::Off), Status::Off),
             (
                 "untrusted",
                 Box::new(|i| i.trusted = false),
@@ -2982,7 +2962,7 @@ pub(crate) mod tests {
         // Earlier states win: an unvalidated platform says so whatever else is wrong.
         let mut inputs = ready(&Phase::Elsewhere, None);
         inputs.validated = false;
-        inputs.level = Level::Off;
+        inputs.trusted = false;
         assert_eq!(status(&inputs), Status::NotValidated);
         // A read-only conversation is readable, not reconnecting, and never sends.
         let history = View {
@@ -4007,6 +3987,51 @@ pub(crate) mod tests {
             let key = std::cell::Cell::new(0);
             glory::html::serialize(&self.renderer.tree(), |_| Some(key.replace(key.get() + 1)))
                 .unwrap()
+        }
+    }
+
+    /// A suggested command says that it did not run and waits for nothing, whatever the reply after
+    /// it claims, and it offers nothing to approve. The context line says when the copilot asks.
+    #[test]
+    fn a_suggested_command_never_looks_like_a_request() {
+        use arcnix_core::config::model::Language::SimplifiedChinese;
+        let bench = Bench::new();
+        let command = Item::Command {
+            command: "uptime".into(),
+            reason: "To see the load.".into(),
+        };
+        let view = View {
+            registered: true,
+            items: vec![
+                command,
+                Item::Reply {
+                    segment: "T1".into(),
+                    text: "The command is waiting for your approval.".into(),
+                    done: true,
+                },
+            ],
+            ..View::default()
+        };
+        bench.ui.state.revise(|s| {
+            s.copilot.views = Arc::new(HashMap::from([("S1".to_owned(), view)]));
+            s.copilot_panel.show_context = true;
+        });
+        let texts = bench.texts();
+        let has = |text: &str| texts.iter().any(|line| line == text);
+        assert!(has("Suggested command: To see the load.") && has("uptime"));
+        assert!(has(SUGGESTION_NOTE) && has(ASKS), "{texts:?}");
+        for asks in ["Run this command?", "Run", "Decline"] {
+            assert!(!has(asks), "{asks}");
+        }
+        for text in [
+            SUGGESTION_NOTE,
+            ASKS,
+            "Command suggestion",
+            "Suggesting a command…",
+            "Provider and message context",
+        ] {
+            let zh = crate::shared::i18n::translate_for(text, SimplifiedChinese);
+            assert_ne!(zh, text);
         }
     }
 

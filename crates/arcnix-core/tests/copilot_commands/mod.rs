@@ -11,7 +11,7 @@ use anyhow::Result;
 use arcnix_core::automation::copilot::canonical::args_digest;
 use arcnix_core::automation::copilot::executor::{
     Admitted, Approval, Approved, Commands, Context, Executor, Fetch, Handled, Kind, Link, Output,
-    Password, Permit, Registration, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
+    Password, Registration, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
 };
 use arcnix_core::automation::copilot::journal::Journal;
 use arcnix_core::automation::copilot::server_reads::{Connect, ServerReads, SshOpener};
@@ -73,12 +73,7 @@ pub fn connect(profile: &ServerProfile, password: &str) -> Result<Connected> {
     let address = servers::address(profile);
     executor.enable_commands(Commands {
         journal: Arc::new(Mutex::new(Journal::open(data.path(), 1)?)),
-        authority: Box::new(move |_| {
-            Ok(Permit {
-                grant: "grant".into(),
-                address: address.clone(),
-            })
-        }),
+        authority: Box::new(move |_| Ok(address.clone())),
     });
     Ok(Connected {
         reads,

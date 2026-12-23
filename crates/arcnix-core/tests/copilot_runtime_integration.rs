@@ -24,7 +24,7 @@ use arcnix_core::automation::copilot::handshake::{self, Capabilities};
 use arcnix_core::automation::copilot::host::{Command, ConversationView, Done, Refusal};
 use arcnix_core::automation::copilot::journal::Finish;
 use arcnix_core::automation::copilot::runtime::{LOCKED_MARKER, Layout, Owner, child_env, command};
-use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
+use arcnix_core::automation::copilot::servers;
 use arcnix_core::automation::copilot::settings::{
     self, Account, Committed, Expected, KeyStore, read_committed, save_key, save_settings,
 };
@@ -651,7 +651,7 @@ impl ToolHost for NoReads {
 fn save_server(path: &Path) -> Result<()> {
     let store = ConfigStore::at(path.to_path_buf());
     let mut config = store.load()?;
-    let mut profile = ServerProfile {
+    let profile = ServerProfile {
         id: "server-1".into(),
         name: "Web".into(),
         host: "web-01.example.net".into(),
@@ -665,12 +665,6 @@ fn save_server(path: &Path) -> Result<()> {
         format!("SHA256:{encoded}")
     };
     config.trust_host(&profile.host, 22, &fingerprint)?;
-    let identity = servers::identity(&config, &profile).context("trusted")?;
-    let permission = Permission {
-        level: Level::MetadataOnly,
-        send_names: true,
-    };
-    set_permission(&mut profile, &identity, permission);
     config.servers.push(profile);
     store.save(&config)?;
     Ok(())
@@ -972,11 +966,8 @@ fn a_command_runs_only_on_arcnixs_own_approval() -> Result<()> {
     let path = root.path().join("settings").join("config.json");
     save_server(&path)?;
     let store = ConfigStore::at(path.clone());
-    let mut config = store.load()?;
+    let config = store.load()?;
     let identity = servers::identity(&config, &config.servers[0]).context("trusted")?;
-    set_permission(&mut config.servers[0], &identity, Permission::default());
-    servers::allow_commands(&mut config.servers[0], &identity, true);
-    store.save(&config)?;
 
     let runs = Arc::new(Runs::default());
     let package = Package {

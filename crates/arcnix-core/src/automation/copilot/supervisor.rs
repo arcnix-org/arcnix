@@ -185,9 +185,9 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         }
     }
 
-    /// Lets the copilot ask to run commands on servers the person allowed it on (M2b, see
-    /// [`super::servers::may_run_commands`]). The desktop sets it only in builds with the
-    /// `copilot-commands` feature. Opens the journal, which ends what an earlier process left. When
+    /// Lets the copilot ask to run commands, each on its own approval (M2b, see
+    /// [`super::servers::tools`]). The desktop sets it only in builds with the `copilot-commands`
+    /// feature. Opens the journal, which ends what an earlier process left. When
     /// that fails, no server registers the tool.
     #[must_use]
     pub fn with_commands(mut self, commands: bool) -> Self {
@@ -207,9 +207,8 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.commands.as_ref()?.as_ref().err().map(String::as_str)
     }
 
-    /// Lets the copilot propose tasks on servers whose level allows them (M2a, see
-    /// [`super::servers::Permission::proposes_tasks`]). The desktop sets it only in builds with the
-    /// `copilot-tasks` feature.
+    /// Lets the copilot propose tasks (M2a, see [`super::servers::tools`]). The desktop sets it
+    /// only in builds with the `copilot-tasks` feature.
     #[must_use]
     pub fn with_changes(mut self, changes: bool) -> Self {
         self.changes = changes;
@@ -536,7 +535,6 @@ mod tests {
     use super::super::executor;
     use super::super::host::Expected;
     use super::super::host::tests::{save_server, save_server_as};
-    use super::super::servers::Level;
     use super::super::session::tests::World;
     use super::super::settings::Account;
     use super::super::settings::tests::{FakeKeys, save_key_now, save_settings_now};
@@ -596,7 +594,7 @@ mod tests {
             keys,
             ..
         } = World::new();
-        save_server(&settings, 42, Level::AskBeforeContent);
+        save_server(&settings, 42);
         let scripted = Scripted::default();
         let keys = Keys(Rc::new(RefCell::new(keys)));
         let mut supervisor = Supervisor::new(
@@ -977,7 +975,7 @@ mod tests {
             panic!("a new conversation")
         };
         assert!(view(&supervisor, &session).registered);
-        save_server_as(&settings, 7, Level::AskBeforeContent, "deploy");
+        save_server_as(&settings, 7, "deploy");
         supervisor.tick(Instant::now() + CHECK_INTERVAL);
         let after = view(&supervisor, &session);
         assert!(!after.registered);
@@ -1096,7 +1094,7 @@ mod tests {
         let (mut supervisor, _scripted, _keys, settings, _root) = running();
         let before = supervisor.destination().unwrap().identities["server-1"].clone();
         let queued = send(&supervisor, None);
-        save_server_as(&settings, 7, Level::AskBeforeContent, "deploy");
+        save_server_as(&settings, 7, "deploy");
         supervisor.tick(Instant::now() + CHECK_INTERVAL);
         let after = supervisor.destination().unwrap().identities["server-1"].clone();
         assert_ne!(before, after);
@@ -1151,7 +1149,7 @@ mod tests {
         let views = supervisor.views_changed().expect("the expiry is reported");
         assert!(views[0].1.cards.is_empty());
 
-        save_server_as(&settings, 42, Level::AskBeforeContent, "root");
+        save_server_as(&settings, 42, "root");
         supervisor.tick(start + Duration::from_secs(183));
         let views = supervisor
             .views_changed()

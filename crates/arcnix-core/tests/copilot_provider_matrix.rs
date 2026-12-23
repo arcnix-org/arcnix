@@ -24,7 +24,7 @@ use arcnix_core::automation::copilot::connection::Event;
 use arcnix_core::automation::copilot::executor::{Fetch, Identity as Reader, ToolHost};
 use arcnix_core::automation::copilot::host::{Command, Done};
 use arcnix_core::automation::copilot::runtime::{Layout, Owner};
-use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
+use arcnix_core::automation::copilot::servers;
 use arcnix_core::automation::copilot::settings::{
     self, Account, Expected, KeyStore, save_key, save_settings,
 };
@@ -504,7 +504,7 @@ fn save(path: &Path, preset: &Preset) -> Result<()> {
     }
     let store = ConfigStore::at(path.to_path_buf());
     let mut config = store.load()?;
-    let mut profile = ServerProfile {
+    let profile = ServerProfile {
         id: "server-1".into(),
         name: "Web".into(),
         host: "web-01.example.net".into(),
@@ -518,12 +518,6 @@ fn save(path: &Path, preset: &Preset) -> Result<()> {
         format!("SHA256:{key}")
     };
     config.trust_host(&profile.host, 22, &fingerprint)?;
-    let identity = servers::identity(&config, &profile).context("trusted")?;
-    let permission = Permission {
-        level: Level::MetadataOnly,
-        send_names: true,
-    };
-    set_permission(&mut profile, &identity, permission);
     config.servers.push(profile);
     store.save(&config)?;
     Ok(())

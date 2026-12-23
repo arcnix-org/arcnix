@@ -1451,18 +1451,13 @@ mod tests {
         path
     }
 
-    /// Saves server-1 as `username`, trusted with a synthetic host key, at `level`.
-    fn save_server_as(
-        path: &Path,
-        username: &str,
-        level: arcnix_core::automation::copilot::servers::Level,
-    ) {
-        use arcnix_core::automation::copilot::servers::{self, Permission, set_permission};
+    /// Saves server-1 as `username`, trusted with a synthetic host key.
+    fn save_server_as(path: &Path, username: &str) {
         use arcnix_core::config::model::ServerProfile;
         use arcnix_core::config::store::ConfigStore;
         let store = ConfigStore::at(path.to_path_buf());
         let mut config = store.load().unwrap();
-        let mut profile = ServerProfile {
+        let profile = ServerProfile {
             id: "server-1".into(),
             name: "Web".into(),
             host: "web-01.example.net".into(),
@@ -1477,12 +1472,6 @@ mod tests {
                 .trust_host(&profile.host, 22, &format!("SHA256:{key}"))
                 .unwrap();
         }
-        let identity = servers::identity(&config, &profile).unwrap();
-        let permission = Permission {
-            level,
-            send_names: true,
-        };
-        set_permission(&mut profile, &identity, permission);
         config.servers.retain(|p| p.id != profile.id);
         config.servers.push(profile);
         store.save(&config).unwrap();
@@ -1516,14 +1505,13 @@ mod tests {
     fn held_server_reads_never_hold_up_the_thread() {
         use arcnix_core::automation::copilot::connection::Inbound;
         use arcnix_core::automation::copilot::executor::{Identity, TURN_MAX_CALLS};
-        use arcnix_core::automation::copilot::servers::Level;
         use arcnix_core::automation::copilot::testing::{Gate, Scripted, until};
         use serde_json::json;
 
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("apps").join("octos");
         let path = settings_at(root.path(), "http://127.0.0.1:9/v1");
-        save_server_as(&path, "deploy", Level::AskBeforeContent);
+        save_server_as(&path, "deploy");
 
         let scripted = Scripted::default();
         let gate = Arc::new(Gate::default());
@@ -1716,7 +1704,6 @@ mod tests {
     #[test]
     fn held_server_reads_leave_consent_expiry_and_stop_working() {
         use arcnix_core::automation::copilot::connection::Inbound;
-        use arcnix_core::automation::copilot::servers::Level;
         use arcnix_core::automation::copilot::testing::{Gate, Scripted, until};
         use arcnix_core::automation::copilot::worker::{RERUN_TTL, TURN_MAX_DURATION};
         use serde_json::json;
@@ -1724,7 +1711,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("apps").join("octos");
         let path = settings_at(root.path(), "http://127.0.0.1:9/v1");
-        save_server_as(&path, "deploy", Level::AskBeforeContent);
+        save_server_as(&path, "deploy");
         let scripted = Scripted::default();
         let gate = Arc::new(Gate::default());
         let (sender, inputs) = mpsc::channel();
@@ -1938,7 +1925,6 @@ mod tests {
     fn the_thread_binds_messages_and_reports_idle_changes() {
         use std::sync::Mutex;
 
-        use arcnix_core::automation::copilot::servers::Level;
         use arcnix_core::automation::copilot::settings::{Expected, current, save_settings};
         use arcnix_core::automation::copilot::worker::Item;
         use arcnix_core::software::octos;
@@ -1956,7 +1942,7 @@ mod tests {
             .unwrap();
         assert_eq!(octos::installed(&base).as_ref(), Some(&component));
         let path = settings_at(root.path(), &a.url);
-        let save_server = |username: &str| save_server_as(&path, username, Level::MetadataOnly);
+        let save_server = |username: &str| save_server_as(&path, username);
         save_server("deploy");
 
         let package = Package {

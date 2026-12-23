@@ -787,13 +787,6 @@ impl<H: ToolHost> Worker<H> {
         self.end_reruns(|card| card.rerun.session_id == session_id);
     }
 
-    /// The session's server no longer allows task proposals: they are withdrawn for good.
-    pub fn withdraw_proposals(&mut self, session_id: &str) {
-        if let Some(transcript) = self.transcripts.get_mut(session_id) {
-            transcript.withdraw_proposals();
-        }
-    }
-
     /// What a restart carries over for a session: its server, its transcript, and the text of a
     /// turn the restart interrupts.
     pub fn carry(&self) -> Vec<Carried> {
@@ -953,11 +946,7 @@ impl<H: ToolHost> Worker<H> {
             .collect();
         let context = context
             .zip(secrets)
-            .map(|(context, secrets)| {
-                // The names and paths go only where the session's registration sends them.
-                let names = super::servers::names_sent(&ticket.tools);
-                context.bounded(names, &super::redaction::Redactor::new(secrets))
-            })
+            .map(|(context, secrets)| context.bounded(&super::redaction::Redactor::new(secrets)))
             .filter(|context| !context.is_empty());
         let block = context.as_ref().map(super::context_block::Context::text);
         let mut extra = attached.clone();
@@ -1737,7 +1726,6 @@ mod tests {
     use super::super::canonical::args_digest;
     use super::super::conversations::Opening;
     use super::super::reader::tests::{Gate, until};
-    use super::super::servers::{self, Level, Permission};
     use super::super::session::tests::{
         Answer, Asked, World, all_tools, faithful, methods, runtime,
     };
@@ -1757,7 +1745,7 @@ mod tests {
     }
 
     /// F1: a new turn carries the context block as a second text item after the person's text,
-    /// without names and paths unless the session's registration sends them; the transcript keeps
+    /// without names and paths; the transcript keeps
     /// what was sent, for the chips. A steer carries no block, and the person's text read back
     /// from the runtime is split from the block again.
     #[test]
@@ -1788,16 +1776,11 @@ mod tests {
         else {
             panic!("a new turn")
         };
-        let names = super::super::servers::names_sent(&ticket.tools);
-        let expected = if names {
-            context.clone()
-        } else {
-            Context {
-                server: None,
-                account: None,
-                path: None,
-                ..context.clone()
-            }
+        let expected = Context {
+            server: None,
+            account: None,
+            path: None,
+            ..context.clone()
         };
         let started = written(&asked, "turn/start");
         let input = started[0]["input"].as_array().unwrap();
@@ -1806,11 +1789,7 @@ mod tests {
         let block = input[1]["text"].as_str().unwrap();
         assert!(block.starts_with(HEADER));
         assert_eq!(block, expected.text());
-        if !names {
-            assert!(
-                !block.contains("web-01") && !block.contains("/etc") && !block.contains("deploy")
-            );
-        }
+        assert!(!block.contains("web-01") && !block.contains("/etc") && !block.contains("deploy"));
         let transcript = worker.transcript(&a).unwrap();
         assert!(transcript.items().contains(&Item::Context {
             turn_id: turn.clone(),
@@ -1873,34 +1852,20 @@ mod tests {
         }
     }
 
-    /// F1, enforced by the worker itself: with names off in the session's registration, the block
-    /// carries no name, account or path even when the desktop put them in; and a field holding a
-    /// secret of the server's connection is left out, not masked.
+    /// F1, enforced by the worker itself: the block carries no name, account or path even when the
+    /// desktop put them in; and a field holding a secret of the server's connection is left out,
+    /// not masked.
     #[test]
     fn the_worker_bounds_the_block_it_is_given() {
         use super::super::context_block::Context;
-        use super::super::servers::{Level, Permission, tools};
         let mut world = World::new();
         let (connection, asked) = runtime(Box::new(faithful));
         let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(SecretHost));
         let a = world.a.clone();
-        let names_off = tools(
-            Permission {
-                level: Level::AskBeforeContent,
-                send_names: false,
-            },
-            false,
-        );
-        assert!(!super::super::servers::names_sent(&names_off));
+        let tools = all_tools();
         let bound = bound(&world);
         worker
-            .open(
-                &mut world.index,
-                &a,
-                bound,
-                host_identity(),
-                names_off.clone(),
-            )
+            .open(&mut world.index, &a, bound, host_identity(), tools.clone())
             .unwrap();
         let ticket = worker.ticket(&a).unwrap();
         let given = Context {
@@ -1913,7 +1878,7 @@ mod tests {
         };
         worker
             .send_with(
-                &checks(&world, &names_off),
+                &checks(&world, &tools),
                 &ticket,
                 "Hi",
                 Vec::new(),
@@ -2109,10 +2074,8 @@ mod tests {
         super::super::context_block::Context {
             system: Some("Linux".into()),
             window: Some("files".into()),
-            service: None,
-            server: Some("web-01".into()),
-            account: Some("deploy".into()),
-            path: Some("/srv/demo-pa55word-dir".into()),
+            service: Some("demo-pa55word.service".into()),
+            ..Default::default()
         }
     }
 
@@ -2184,13 +2147,11 @@ mod tests {
         else {
             panic!("a new turn")
         };
-        let names = super::super::servers::names_sent(&ticket.tools);
-        assert!(names, "names on, so only the secret takes the path out");
         let started = written(&asked, "turn/start");
         let block = started[0]["input"][1]["text"].as_str().unwrap();
         assert!(!block.contains("pa55word"), "{block}");
         let expected = super::super::context_block::Context {
-            path: None,
+            service: None,
             ..sent_context()
         };
         assert_eq!(block, expected.text());
@@ -2252,7 +2213,7 @@ mod tests {
                 "call_id": format!("call-{n}"), "session_id": a, "turn_id": turn,
                 "tool_call_id": format!("tc-{n}"), "name": name,
                 "args_digest": args_digest(&args), "args": args, "tools_version": 1,
-                "confirm_required": false, "timeout_ms": 180_000,
+                "confirm_required": name == "arcnix.files.list", "timeout_ms": 180_000,
             });
             worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
             for _ in 0..200 {
@@ -2753,36 +2714,24 @@ mod tests {
             worker.send(&checks(&world, &all_tools()), &queued, "hello"),
             Err(SendError::Blocked(Blocked::NotRegistered))
         );
-        let lowered = servers::tools(
-            Permission {
-                level: Level::MetadataOnly,
-                send_names: true,
-            },
-            false,
-        );
-        worker.unregister(&a, &host_identity(), &lowered);
+        let fewer = super::super::session::tests::fewer_tools();
+        worker.unregister(&a, &host_identity(), &fewer);
         assert_eq!(
-            worker.send(&checks(&world, &lowered), &queued, "hello"),
+            worker.send(&checks(&world, &fewer), &queued, "hello"),
             Err(SendError::Blocked(Blocked::NotRegistered))
         );
         let bound = bound(&world);
         worker
-            .open(
-                &mut world.index,
-                &a,
-                bound,
-                host_identity(),
-                lowered.clone(),
-            )
+            .open(&mut world.index, &a, bound, host_identity(), fewer.clone())
             .unwrap();
         assert_eq!(
-            worker.send(&checks(&world, &lowered), &queued, "hello"),
+            worker.send(&checks(&world, &fewer), &queued, "hello"),
             Err(SendError::Blocked(Blocked::Obsolete))
         );
         let current = worker.ticket(&a).unwrap();
         assert_eq!(current.registration.version, 2);
         assert!(matches!(
-            worker.send(&checks(&world, &lowered), &current, "hello"),
+            worker.send(&checks(&world, &fewer), &current, "hello"),
             Ok(Sent::Turn(_))
         ));
         assert_eq!(written(&asked, "turn/start").len(), 1);
@@ -2899,7 +2848,7 @@ mod tests {
             }]
         );
         let results = arrived(&asked, "peer/tool/result", 2);
-        assert_eq!(results[0]["data"], executor::draft_receipt());
+        assert_eq!(results[0]["data"], executor::draft_receipt(false));
         assert_eq!(worker.cards().count(), 0);
     }
 
@@ -2912,13 +2861,7 @@ mod tests {
         let (connection, asked) = runtime(Box::new(faithful));
         let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(Host));
         let a = world.a.clone();
-        let tools = super::super::servers::tools(
-            super::super::servers::Permission {
-                level: super::super::servers::Level::AskBeforeContent,
-                send_names: false,
-            },
-            true,
-        );
+        let tools = super::super::servers::tools(true, false);
         let binding = bound(&world);
         worker
             .open(&mut world.index, &a, binding, host_identity(), tools)

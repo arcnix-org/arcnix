@@ -25,7 +25,7 @@
 //! - [`handshake`]: `client_hello` and the checks before any session.
 //! - [`settings`]: the provider route, the recipient, and the counters that keep the runtime
 //!   current, with one writer for keys.
-//! - [`servers`]: the server identity digest and each server's permission level and tools.
+//! - [`servers`]: the server identity digest and the tools every session registers.
 //! - [`conversations`]: the conversation index, with each conversation's identity and recipient.
 //! - [`session`]: opening a conversation's session with its tools, and the checkpoint before every
 //!   send.

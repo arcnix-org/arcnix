@@ -3,7 +3,6 @@ pub(crate) mod copilot_desktop;
 pub(crate) mod copilot_panel;
 pub(crate) mod copilot_reads;
 pub(crate) mod copilot_runs;
-pub(crate) mod copilot_servers_ui;
 pub(crate) mod copilot_tasks;
 pub(crate) mod copilot_thread;
 pub(crate) mod operations;
@@ -22,14 +21,13 @@ pub(crate) mod task_target_picker;
 pub(crate) const COPILOT_PREVIEW: bool = cfg!(feature = "copilot-preview");
 
 /// Whether the copilot may propose tasks (Octos M2a, the `copilot-tasks` feature): only then does a
-/// server at "Ask before reading content" register `arcnix.task.propose`. It is independent of
+/// session register `arcnix.task.propose`. It is independent of
 /// [`COPILOT_PREVIEW`]: removing that gate never enables task proposals.
 pub(crate) const COPILOT_TASKS: bool = cfg!(feature = "copilot-tasks");
 
 /// Whether the copilot may ask to run commands (Octos M2b, the `copilot-commands` feature): only
-/// then does a server the person allowed it on register `arcnix.server.run`. Neither
-/// [`COPILOT_PREVIEW`] nor [`COPILOT_TASKS`] turns it on. Even in a build with it, a server starts
-/// without that permission, and each command needs its own approval.
+/// then does a session register `arcnix.server.run`. Neither [`COPILOT_PREVIEW`] nor
+/// [`COPILOT_TASKS`] turns it on. Even in a build with it, each command needs its own approval.
 pub(crate) const COPILOT_COMMANDS: bool = cfg!(feature = "copilot-commands");
 
 #[cfg(test)]

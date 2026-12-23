@@ -23,8 +23,8 @@
 //!   person allowed that repeat on a re-run card, matched by connection, session, turn, tool call,
 //!   tool and argument digest, and each allowed repeat binds one call. Any other is refused. What
 //!   it reads still opens its own card.
-//! - **Changes void their own work.** A lowered permission, a lost or replaced SSH connection, or
-//!   new settings answer the affected open cards at once. Cards of other servers are untouched.
+//! - **Changes void their own work.** A removed tool, a lost or replaced SSH connection, or new
+//!   settings answer the affected open cards at once. Cards of other servers are untouched.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,8 +40,8 @@ use super::redaction::{Ambiguous, Redactor};
 
 mod runs;
 pub use runs::{
-    Approval, Approved, Asks, Authority, Commands, Doubt, OUTPUT_TAIL, Output, Password, Permit,
-    Privilege, RUN_DECISION, RUN_PREPARE, Run, RunCard, RunEnd, RunGate, RunTicket, Submission,
+    Approval, Approved, Asks, Authority, Commands, Doubt, OUTPUT_TAIL, Output, Password, Privilege,
+    RUN_DECISION, RUN_PREPARE, Run, RunCard, RunEnd, RunGate, RunTicket, Submission,
 };
 
 /// The window of a call that names none: the registration's `call_timeout_ms`.
@@ -83,8 +83,7 @@ pub const M1_TOOLS: [&str; 10] = [
 ];
 
 /// Every tool Arcnix answers: M1's, M2a's task proposal and M2b's command. A session registers
-/// those its server's permission allows (see [`super::servers::tools`] and
-/// [`super::servers::may_run_commands`]).
+/// those of [`super::servers::tools`].
 pub const TOOLS: [&str; 12] = [
     M1_TOOLS[0],
     M1_TOOLS[1],
@@ -504,9 +503,24 @@ pub struct CommandDraft {
     pub reason: String,
 }
 
-/// What the model gets for a draft: it was shown, and nothing ran.
-pub fn draft_receipt() -> Value {
-    serde_json::json!({"shown": true, "ran": false})
+/// What the model gets for a draft: it was shown, nothing ran and nothing waits for approval.
+/// `runs` is whether its session registered the tool that asks: a model that was asked to run the
+/// command, and drafted it, is told how to ask.
+pub fn draft_receipt(runs: bool) -> Value {
+    let next = if runs {
+        "If the person asked you to run it, call arcnix_server_run with it now."
+    } else {
+        "You cannot run commands here. If the person asked you to run it, tell them so."
+    };
+    serde_json::json!({
+        "shown": true,
+        "ran": false,
+        "awaiting_approval": false,
+        "note": format!(
+            "This is only a suggestion on screen. Do not say that it ran or is waiting for \
+             approval. {next}"
+        ),
+    })
 }
 
 /// A read admitted by [`Executor::admit`]: what a reader runs, and what binds it. The deadline is
@@ -959,6 +973,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 }
                 // A draft reads nothing: it is answered at once and shown.
                 (None, Some(Args::Draft { command, reason })) => {
+                    let runs =
+                        inner
+                            .context
+                            .sessions
+                            .get(&call.session_id)
+                            .is_some_and(|session| {
+                                session.tools.contains_key(super::servers::RUN_TOOL)
+                            });
                     let draft = CommandDraft {
                         call_id: call.call_id.clone(),
                         session_id: call.session_id.clone(),
@@ -967,7 +989,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                         reason,
                     };
                     Err(
-                        match self.answer(&mut inner, &call.call_id, Ok(draft_receipt())) {
+                        match self.answer(&mut inner, &call.call_id, Ok(draft_receipt(runs))) {
                             Handled::Answered(None) => Handled::Drafted(Box::new(draft)),
                             other => other,
                         },
@@ -1071,16 +1093,10 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             return self.answer(&mut inner, call_id, Err(Kind::NotConnected));
         };
         let redactor = Redactor::new(known);
-        // An automatic response names no account or path while the server's Send names and paths
-        // automatically is off: its registration says so. This goes first, while the response
-        // has the fields the policy knows (redaction may rename a key that holds a secret);
-        // redaction then covers what the policy kept, and anything it put in.
-        let names_sent = inner
-            .context
-            .sessions
-            .get(&call.session_id)
-            .is_some_and(|session| super::servers::names_sent(&session.tools));
-        let result = if inner.records[call_id].binding.class == ToolClass::Metadata && !names_sent {
+        // An automatic response names no account or path. This goes first, while the response has
+        // the fields the policy knows (redaction may rename a key that holds a secret); redaction
+        // then covers what the policy kept, and anything it put in.
+        let result = if inner.records[call_id].binding.class == ToolClass::Metadata {
             super::names::conceal(args, result)
         } else {
             result
@@ -2596,7 +2612,7 @@ mod tests {
                 Some("recipient_changed"),
             ),
             change(
-                "permission lowered",
+                "tools removed",
                 |e| with_session(e, |s| s.tools = metadata_only()),
                 Some("not_permitted"),
             ),
@@ -3148,9 +3164,34 @@ mod tests {
         assert_eq!(shown.turn_id, draft["turn_id"].as_str().unwrap());
         assert_eq!(rig.host.reads(), 0);
         assert_eq!(rig.sink.results().len(), 1);
-        assert_eq!(rig.sink.results()[0]["data"], draft_receipt());
+        assert_eq!(rig.sink.results()[0]["data"], draft_receipt(false));
         assert_eq!(rig.deliver(&draft), Handled::Replayed(None));
         assert_eq!(rig.host.reads(), 0);
+    }
+
+    /// The receipt of a draft leaves nothing to misread: nothing ran and nothing waits. Only a
+    /// session that can ask to run commands is told how.
+    #[test]
+    fn a_draft_says_that_nothing_waits_for_approval() {
+        let args = json!({"command": "uptime", "reason": "The load."});
+        for runs in [false, true] {
+            let rig = rig();
+            with_session(&rig.executor, |state| {
+                if runs {
+                    let tool = super::super::servers::RUN_TOOL.to_owned();
+                    state.tools.insert(tool, ToolClass::Command);
+                }
+            });
+            let handled = rig.deliver(&frame("S", "arcnix.command.draft", args.clone()));
+            assert!(matches!(handled, Handled::Drafted(_)), "never a card");
+            let data = rig.sink.results()[0]["data"].clone();
+            assert_eq!(data["ran"], false);
+            assert_eq!(data["awaiting_approval"], false);
+            let note = data["note"].as_str().unwrap();
+            assert!(note.contains("Do not say that it ran or is waiting for approval"));
+            assert_eq!(note.contains("call arcnix_server_run"), runs, "{note}");
+            assert_eq!(note.contains("You cannot run commands here"), !runs);
+        }
     }
 
     fn task_args() -> Value {
@@ -3237,7 +3278,7 @@ mod tests {
             rig.deliver(&propose(task_args())),
             Handled::Answered(Some(Kind::NotConnected))
         );
-        // Lowered again: refused within the same turn.
+        // The tool removed again: refused within the same turn.
         with_session(&rig.executor, |state| {
             state.identity = session("web-01").identity;
             state.tools.remove(super::super::servers::TASK_TOOL);

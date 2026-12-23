@@ -10,8 +10,8 @@
 //!   panel drops it when the recipient changes.
 //! - It goes in the turn's input after the person's text and before the context block, as its own
 //!   text item, and is read back from the runtime as a chip under the message.
-//! - Names and paths in an attachment are sent as previewed, whatever the names switch says
-//!   (design: Names and paths).
+//! - Names and paths in an attachment are sent as previewed: the person chose to add it (design:
+//!   Names and paths).
 use serde::{Deserialize, Serialize};
 
 use super::redaction::Redactor;

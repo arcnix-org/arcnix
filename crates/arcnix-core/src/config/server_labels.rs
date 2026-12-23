@@ -39,20 +39,18 @@ pub fn parse_tags(value: &str) -> Result<Vec<String>> {
     validate("", &tags)?;
     Ok(tags)
 }
-/// Whether `after` differs from `before` only in what never touches the connection: the labels
-/// and the copilot settings. Saving such a change keeps the server connected.
+/// Whether `after` differs from `before` only in what never touches the connection: the labels.
+/// Saving such a change keeps the server connected.
 pub fn same_except_labels(before: &ServerProfile, after: &ServerProfile) -> bool {
     let mut comparable = before.clone();
     apply_labels(&mut comparable, after);
     &comparable == after
 }
 
-/// Copies the labels and the copilot settings from `from`.
+/// Copies the labels from `from`.
 pub fn apply_labels(target: &mut ServerProfile, from: &ServerProfile) {
     target.environment.clone_from(&from.environment);
     target.tags.clone_from(&from.tags);
-    target.copilot.clone_from(&from.copilot);
-    target.copilot_commands.clone_from(&from.copilot_commands);
 }
 pub fn searchable(profile: &ServerProfile, group: &str) -> String {
     format!(
@@ -122,50 +120,5 @@ mod tests {
         edited.host = "different.example".into();
         assert!(!same_except_labels(&original, &edited));
         Ok(())
-    }
-
-    /// The copilot's permission for a server is set in its profile, and saving it keeps the server
-    /// connected, like a label.
-    #[test]
-    fn copilot_settings_do_not_change_the_connection() {
-        use base64::Engine;
-
-        use crate::automation::copilot::servers::{self, Level, Permission};
-        let original = ServerProfile {
-            id: "server-1".into(),
-            host: "web.example.net".into(),
-            port: 22,
-            username: "deploy".into(),
-            ..ServerProfile::default()
-        };
-        let mut config = crate::config::model::AppConfig::default();
-        let fingerprint = format!(
-            "SHA256:{}",
-            base64::engine::general_purpose::STANDARD_NO_PAD.encode([42_u8; 32])
-        );
-        config.trust_host(&original.host, 22, &fingerprint).unwrap();
-        let identity = servers::identity(&config, &original).unwrap();
-        let mut edited = original.clone();
-        let off = Permission {
-            level: Level::Off,
-            send_names: true,
-        };
-        servers::set_permission(&mut edited, &identity, off);
-        assert!(same_except_labels(&original, &edited));
-        let mut commands = original.clone();
-        servers::allow_commands(&mut commands, &identity, true);
-        assert!(same_except_labels(&original, &commands));
-        let mut stored = original.clone();
-        apply_labels(&mut stored, &commands);
-        assert!(servers::may_run_commands(&stored, &identity, true));
-
-        // The save keeps the stored profile and copies the labels and copilot settings onto it.
-        let mut stored = original.clone();
-        apply_labels(&mut stored, &edited);
-        assert_eq!(stored, edited);
-        assert_eq!(servers::permission(&stored, &identity), off);
-
-        edited.username = "root".into();
-        assert!(!same_except_labels(&original, &edited));
     }
 }
