@@ -123,6 +123,11 @@ fn badge(shown: &RunShown, edit: bool) -> Option<&'static str> {
         RunShown::Saved => "Saved",
         RunShown::Finished { finish, .. } if finish.exit_code == 0 => "Completed",
         RunShown::Finished { .. } => "Failed",
+        // Of an edit only: what became of it is known, and it is not what was approved.
+        RunShown::Unknown {
+            why: Doubt::AccessDiffers,
+            ..
+        } => "Permissions differ",
         RunShown::Unknown { .. } => "Outcome unknown",
         RunShown::NotRun(Kind::Declined) => "Declined",
         RunShown::NotRun(Kind::Cancelled) => "Cancelled",
@@ -186,6 +191,8 @@ fn outcome(card: &RunCard, shown: &RunShown) -> Option<String> {
             Doubt::NoReport => {
                 "The connection ended before the server reported a result. The command may have run in full or in part, or may still be running."
             }
+            // An edit's only.
+            Doubt::AccessDiffers => return None,
             Doubt::Conflicting => {
                 "What the server reported about the result does not agree. The command ran, but how it ended is not known."
             }

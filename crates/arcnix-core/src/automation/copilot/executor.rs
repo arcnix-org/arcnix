@@ -212,8 +212,12 @@ pub enum Kind {
     ChangeTooLarge,
     /// An edit was not saved, and the file is as it was.
     NotSaved,
+    /// An edit was not saved: the file's mode, owner or group would not have been kept.
+    AccessNotKept,
     /// An edit may have been saved: its result is not known.
     SaveUnknown,
+    /// The file has the approved content, and not the mode, owner and group it had.
+    AccessDiffers,
     /// A concealed name in the arguments that Arcnix cannot fill in (see [`super::names`]).
     UnknownName,
 }
@@ -248,6 +252,8 @@ impl Kind {
             Self::NotText => "not_text",
             Self::ChangeTooLarge => "too_large",
             Self::NotSaved => "not_saved",
+            Self::AccessNotKept => "permissions_not_kept",
+            Self::AccessDiffers => "saved_with_other_permissions",
             Self::UnknownName => "unknown_name",
         }
     }
@@ -335,6 +341,16 @@ impl Kind {
                  the file would be over 1 MiB. Make a smaller change."
             }
             Self::NotSaved => "The change was not saved: the file is as it was.",
+            Self::AccessNotKept => {
+                "The change was not saved: the server could not keep the file's permissions, owner \
+                 or group. The file is as it was. Do not send the same change again: tell the \
+                 person."
+            }
+            Self::AccessDiffers => {
+                "The file has the approved content, but its permissions, owner or group are not \
+                 what they were. Do not send the change again, and do not try to repair it by \
+                 yourself: tell the person to check the file."
+            }
             Self::SaveUnknown => {
                 "The change may have been saved: its result is not known. Do not send it again. \
                  Tell the person to check the file."

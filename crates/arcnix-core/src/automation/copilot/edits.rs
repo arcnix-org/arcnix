@@ -86,6 +86,8 @@ impl fmt::Debug for Change {
 pub enum Found {
     /// It matches the approved result.
     Result,
+    /// It has the approved content, and not the mode, owner and group from before the edit.
+    Content,
     /// It matches the version before the edit.
     Base,
     /// It is something else.
@@ -149,7 +151,11 @@ impl Change {
     /// What `now` is, beside this change.
     pub fn found(&self, now: &Version) -> Found {
         if now.hash == self.result {
-            Found::Result
+            if now.same_access(&self.base) {
+                Found::Result
+            } else {
+                Found::Content
+            }
         } else if *now == self.base {
             Found::Base
         } else {
@@ -266,11 +272,16 @@ fn hunks(before: &str, after: &str) -> Option<Vec<Vec<Line>>> {
     Some(hunks)
 }
 
+/// How [`visible`] begins a code. It stands for nothing else there: where the text itself has it,
+/// that shows as a code too, so no text can pass for a hidden character or the other way around.
+const CODE: char = '⟨';
+
 /// `text` with every character a screen hides, or that reorders what is around it, as its code.
+/// Two texts that differ never show the same.
 pub fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c != '\t' && unseen(c) {
+        if c == CODE || c != '\t' && unseen(c) {
             out.push_str(&format!("⟨U+{:04X}⟩", u32::from(c)));
         } else {
             out.push(c);
@@ -279,10 +290,35 @@ pub fn visible(text: &str) -> String {
     out
 }
 
+/// What [`visible`] made, cut into plain text and codes (`true`), for a view that marks the codes.
+pub fn codes(shown: &str) -> Vec<(bool, &str)> {
+    let mut parts = Vec::new();
+    let mut rest = shown;
+    while let Some(start) = rest.find(CODE) {
+        let (plain, codes) = rest.split_at(start);
+        // Codes in a row are one part.
+        let mut end = 0;
+        while codes[end..].starts_with(CODE) {
+            end += codes[end..]
+                .find('⟩')
+                .map_or(codes.len() - end, |at| at + '⟩'.len_utf8());
+        }
+        parts.extend([(false, plain), (true, &codes[..end])]);
+        rest = &codes[end..];
+    }
+    parts.push((false, rest));
+    parts.retain(|(_, part)| !part.is_empty());
+    parts
+}
+
+/// Characters that show as nothing or as an ordinary space, or that reorder what is around them.
 fn unseen(c: char) -> bool {
     super::args::hidden(c)
         || matches!(c,
-            '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+            '\u{A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}'
+            | '\u{2800}' | '\u{3000}'
+            | '\u{13430}'..='\u{1345F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+            | '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
             | '\u{180B}'..='\u{180F}'
             | '\u{2028}' | '\u{2029}'
             | '\u{2065}'
@@ -477,6 +513,62 @@ mod tests {
         );
     }
 
+    /// Text that spells a code is not taken for the character, nor the character for the text: the
+    /// two have different diffs and different digests.
+    #[test]
+    fn a_written_code_is_not_a_hidden_character() {
+        let (written, hidden) = ("a⟨U+200B⟩b", "a\u{200B}b");
+        assert_eq!(visible(hidden), "a⟨U+200B⟩b");
+        assert_eq!(visible(written), "a⟨U+27E8⟩U+200B⟩b");
+        assert_eq!(visible(&visible(written)), "a⟨U+27E8⟩U+27E8⟩U+200B⟩b");
+        let made = |text| change("keep\n", &[edit("keep", text)]).unwrap();
+        assert_ne!(diff(&made(written)), diff(&made(hidden)));
+        assert_ne!(made(written).digest(), made(hidden).digest());
+        // Turning one into the other is a change that shows.
+        let turned = change(&format!("{written}\n"), &[edit(written, hidden)]).unwrap();
+        assert_eq!(diff(&turned), ["-a⟨U+27E8⟩U+200B⟩b", "+a⟨U+200B⟩b"]);
+        assert_eq!(turned.bytes(), format!("{hidden}\n").as_bytes());
+
+        // No two short texts of these characters show the same.
+        let parts = ["⟨", "⟩", "U+200B", "U+27E8", "\u{200B}", "\u{A0}", " ", "a"];
+        let mut shown = std::collections::HashMap::new();
+        for index in 0..parts.len().pow(4) {
+            let picked = (0..4).map(|n| parts[index / parts.len().pow(n) % parts.len()]);
+            let text: String = picked.collect();
+            let before = shown.insert(visible(&text), text.clone());
+            assert!(before.is_none_or(|before| before == text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_shown_text_is_cut_into_text_and_codes() {
+        for (text, parts) in [
+            ("", vec![]),
+            ("ab", vec![(false, "ab")]),
+            (
+                "a\u{200B}\u{200C}b⟨U+200B⟩",
+                vec![
+                    (false, "a"),
+                    (true, "⟨U+200B⟩⟨U+200C⟩"),
+                    (false, "b"),
+                    (true, "⟨U+27E8⟩"),
+                    (false, "U+200B⟩"),
+                ],
+            ),
+        ] {
+            assert_eq!(codes(&visible(text)), parts);
+        }
+        // Not made by `visible`: nothing is lost.
+        assert_eq!(codes("a⟨b"), [(false, "a"), (true, "⟨b")]);
+    }
+
+    /// Spaces that are not the ordinary one look like it.
+    #[test]
+    fn other_spaces_show_by_their_code() {
+        let shown = visible("a\u{A0}b\u{3000}c\u{2009}d e\tf");
+        assert_eq!(shown, "a⟨U+00A0⟩b⟨U+3000⟩c⟨U+2009⟩d e\tf");
+    }
+
     #[test]
     fn what_cannot_be_shown_whole_is_refused() {
         let wide = format!("{}\nend\n", "x".repeat(DIFF_MAX_BYTES));
@@ -513,11 +605,22 @@ mod tests {
     }
 
     #[test]
-    fn what_a_file_is_now_is_one_of_three() {
+    fn what_a_file_is_now_is_told_apart() {
         let made = change("a\n", &[edit("a", "b")]).unwrap();
         assert_eq!(made.found(&version("b\n")), Found::Result);
         assert_eq!(made.found(&version("a\n")), Found::Base);
         assert_eq!(made.found(&version("c\n")), Found::Other);
+        // The new content under another mode, owner or group is not the approved result.
+        for alter in [
+            (|now: &mut Version| now.mode = 0o644) as fn(&mut Version),
+            |now| now.uid = Some(0),
+            |now| now.gid = Some(0),
+            |now| now.gid = None,
+        ] {
+            let mut now = version("b\n");
+            alter(&mut now);
+            assert_eq!(made.found(&now), Found::Content);
+        }
         // The old text written again is not the version before.
         let mut again = version("a\n");
         again.modified = Some(1_798_000_009);

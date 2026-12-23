@@ -2199,8 +2199,8 @@ pub(crate) mod tests {
                 size: text.len() as u64,
                 modified: None,
                 mode: 0o600,
-                uid: None,
-                gid: None,
+                uid: Some(1000),
+                gid: Some(1000),
             }
         }
     }

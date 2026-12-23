@@ -4,7 +4,7 @@
 //!
 //! The diff is the approved one, made in the core from the real file: it has text the copilot never
 //! saw, and stays here. All of it is in the box, wrapped and never cut.
-use arcnix_core::automation::copilot::edits::{Change, Found, Line, Tag, visible};
+use arcnix_core::automation::copilot::edits::{Change, Found, Line, Tag, codes, visible};
 use arcnix_core::automation::copilot::executor::{Doubt, Kind, Privilege, RunCard};
 use arcnix_core::automation::copilot::host::Command;
 use arcnix_core::automation::copilot::worker::{Look, RunShown};
@@ -16,6 +16,8 @@ use crate::*;
 const CHECKS: &str = "Before saving, Arcnix checks that the file is still the version shown here. It cannot lock the file, so a change made at the same moment could be lost.";
 /// Said when the diff may be longer than its box.
 const SCROLL: &str = "The change is longer than this box. Scroll to read all of it.";
+/// The most parts one block is cut into to mark its codes: more would only slow the panel down.
+const MARKS_MAX: usize = 4_000;
 const LONG_LINES: usize = 12;
 const LONG_CHARS: usize = 400;
 const NO_BREAK: &str = "No line break at the end of the file";
@@ -42,6 +44,9 @@ pub(super) fn outcome(shown: &RunShown) -> Option<&'static str> {
             Doubt::Conflicting => {
                 "After the save, the file was not the approved result. Something else may have changed it at the same time."
             }
+            Doubt::AccessDiffers => {
+                "The new content is in the file, but its permissions, owner or group are not what they were. Arcnix does not try to repair this. Check the file on the server."
+            }
         },
         RunShown::NotRun(why) => match why {
             Kind::Declined => "You declined it. Nothing was changed.",
@@ -61,6 +66,9 @@ pub(super) fn outcome(shown: &RunShown) -> Option<&'static str> {
             }
             Kind::NoFiles => {
                 "This server's SSH connection offers no file access. Nothing was changed."
+            }
+            Kind::AccessNotKept => {
+                "The server could not keep the file's permissions, owner or group, so Arcnix did not save. Nothing was changed."
             }
             _ => "It could not be saved. Nothing was changed.",
         },
@@ -126,6 +134,28 @@ fn blocks(hunk: &[Line]) -> Vec<(Tag, String, bool)> {
     blocks
 }
 
+/// `content` with the codes of hidden characters marked, as text of its own. Without the marks too,
+/// a code reads differently from the same letters in the file ([`visible`]).
+fn marked(class: &'static str, content: String) -> impl Widget {
+    let parts = codes(&content);
+    let coded = parts.iter().any(|(code, _)| *code);
+    let spans = (coded && parts.len() <= MARKS_MAX).then(|| {
+        let spans = parts.iter().map(|(code, part)| {
+            text()
+                .kind(TextKind::Inline)
+                .selectable(true)
+                .class(if *code { "copilot-diff-code" } else { "" })
+                .content((*part).to_owned())
+        });
+        view().class(class).fill(spans.collect::<Vec<_>>())
+    });
+    let plain = spans.is_none();
+    fragment((
+        spans,
+        plain.then(|| text().class(class).selectable(true).content(content)),
+    ))
+}
+
 fn block(tag: Tag, content: String, unended: bool) -> impl Widget {
     let class = match tag {
         Tag::Same => "copilot-diff-lines",
@@ -133,7 +163,7 @@ fn block(tag: Tag, content: String, unended: bool) -> impl Widget {
         Tag::Added => "copilot-diff-lines added",
     };
     fragment((
-        text().class(class).selectable(true).content(content),
+        marked(class, content),
         unended.then(|| {
             text()
                 .class("copilot-diff-note")
@@ -152,10 +182,7 @@ pub(super) fn change_box(change: &Change, asking: bool) -> impl Widget + use<> {
             .fill(fragment(blocks.collect::<Vec<_>>()))
     });
     col().class("copilot-run-line").fill((
-        text()
-            .class("copilot-edit-path")
-            .selectable(true)
-            .content(visible(change.path())),
+        marked("copilot-edit-path", visible(change.path())),
         text()
             .class("copilot-run-long")
             .content(i18n::bind(size_text(change))),
@@ -175,6 +202,9 @@ fn look_text(look: Look) -> Option<&'static str> {
         Look::Looking => "Looking at the file…",
         Look::Found(Found::Result) => {
             "The file currently matches the approved result. The earlier outcome is unknown."
+        }
+        Look::Found(Found::Content) => {
+            "The file currently has the approved content, but its permissions, owner or group are not what they were before the edit."
         }
         Look::Found(Found::Base) => {
             "The file currently matches the version before the edit. The earlier outcome is unknown."
@@ -284,7 +314,9 @@ mod tests {
             "Lines added: 3. Lines removed: 2.",
             "    1   # app",
             "    2 - port = 80\n    3 - name = one",
-            "    2 + port = 8080\n    3 + host = a⟨U+202E⟩b\n    4 + name = two",
+            "    2 + port = 8080\n    3 + host = a",
+            "⟨U+202E⟩",
+            "b\n    4 + name = two",
             NO_BREAK,
             CHECKS,
             "arcnix @ Test (web.example.net:22)",
@@ -318,6 +350,32 @@ mod tests {
         assert!(!shown.bench.offers("Look at the file now"));
     }
 
+    /// A hidden character is a marked part of its own. The same letters written in the file are
+    /// plain text there, and read differently even without the mark.
+    #[test]
+    fn a_written_code_and_a_hidden_character_look_different() {
+        let shown = Shown::new();
+        for (call_id, text, code, rest) in [
+            ("call-1", "x\u{200B}y", "⟨U+200B⟩", "y"),
+            ("call-2", "x⟨U+200B⟩y", "⟨U+27E8⟩", "U+200B⟩y"),
+        ] {
+            let mut asked = edit(call_id);
+            asked.work = change("a\n", &[("a", text)]);
+            shown.report(&asked, RunShown::Asking);
+            let texts = shown.bench.texts();
+            let at = texts.iter().rposition(|text| text == "    1 + x").unwrap();
+            assert_eq!(texts[at + 1..at + 3], [code, rest]);
+            let html = shown.bench.html();
+            assert_eq!(html.matches("copilot-diff-code").count(), 1);
+        }
+        // Too many to mark one by one: all of them are still there, as text.
+        let mut asked = edit("call-3");
+        asked.work = change("a\n", &[("a", &"b\u{200B}".repeat(MARKS_MAX))]);
+        shown.report(&asked, RunShown::Asking);
+        let whole = format!("    1 + {}", "b⟨U+200B⟩".repeat(MARKS_MAX));
+        assert!(shown.has(&whole));
+    }
+
     /// A large change is in the card to its last line.
     #[test]
     fn a_long_change_is_never_cut() {
@@ -332,6 +390,21 @@ mod tests {
         let added = added.unwrap();
         assert_eq!(added.lines().count(), 3_900);
         assert!(added.ends_with(" 3900 + line 3899"));
+    }
+
+    /// The new content under other permissions is not shown as saved, nor as unknown: the card says
+    /// what is known, and offers no second try.
+    #[test]
+    fn a_save_under_other_permissions_is_no_success() {
+        let shown = Shown::new();
+        let asked = edit("call-1");
+        shown.report(&asked, unknown(Doubt::AccessDiffers, Look::NotYet, false));
+        assert!(shown.has("Permissions differ"));
+        assert!(shown.says("its permissions, owner or group are not what they were"));
+        assert!(!shown.has("Saved") && !shown.has("Outcome unknown"));
+        assert!(!shown.bench.offers("Save change") && shown.bench.offers("I checked it"));
+        shown.report(&edit("call-2"), RunShown::NotRun(Kind::AccessNotKept));
+        assert!(shown.has("Not saved") && shown.says("so Arcnix did not save"));
     }
 
     #[test]
@@ -365,6 +438,12 @@ mod tests {
                 Look::Found(Found::Result),
                 Some(
                     "The file currently matches the approved result. The earlier outcome is unknown.",
+                ),
+            ),
+            (
+                Look::Found(Found::Content),
+                Some(
+                    "The file currently has the approved content, but its permissions, owner or group are not what they were before the edit.",
                 ),
             ),
             (
@@ -443,6 +522,7 @@ mod tests {
             "Saved",
             "Saving…",
             "Not saved",
+            "Permissions differ",
             "Changes to the file",
             "Look at the file now",
             "Asking to change a file…",
@@ -465,7 +545,14 @@ mod tests {
             };
             texts.push(privilege_text(&asked).unwrap().into());
         }
-        let looks = [Found::Result, Found::Base, Found::Other, Found::Unread].map(Look::Found);
+        let looks = [
+            Found::Result,
+            Found::Content,
+            Found::Base,
+            Found::Other,
+            Found::Unread,
+        ]
+        .map(Look::Found);
         let looks = looks.into_iter().chain([Look::Looking]);
         texts.extend(looks.map(|look| look_text(look).unwrap().to_owned()));
         let mut rows = vec![RunShown::Preparing, RunShown::Running, RunShown::Saved];
@@ -475,6 +562,7 @@ mod tests {
                 Doubt::TimedOut,
                 Doubt::NoReport,
                 Doubt::Conflicting,
+                Doubt::AccessDiffers,
             ]
             .map(|why| unknown(why, Look::NotYet, false)),
         );
@@ -489,6 +577,7 @@ mod tests {
                 Kind::IdentityChanged,
                 Kind::NoFiles,
                 Kind::NotSaved,
+                Kind::AccessNotKept,
             ]
             .map(RunShown::NotRun),
         );

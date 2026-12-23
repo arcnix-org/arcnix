@@ -29,6 +29,8 @@ enum Does {
     RefusesLate(Kind),
     /// The connection ends right after the edit was handed out: nothing was written.
     LostSent,
+    /// It was written, and the file's mode, owner or group is not what it was.
+    SavesOpen,
     /// It was written, and the connection ends before that was confirmed.
     LostSaved,
     /// It was written, and the host fails badly.
@@ -148,6 +150,7 @@ impl ToolHost for Server {
         self.writes.fetch_add(1, Ordering::SeqCst);
         ended(match does {
             Does::LostSaved => RunEnd::Unknown(Doubt::NoReport),
+            Does::SavesOpen => RunEnd::Unknown(Doubt::AccessDiffers),
             Does::Denies => RunEnd::Refused(Kind::NotRun),
             Does::Confuses => RunEnd::Finished(Finish {
                 exit_code: 0,
@@ -594,6 +597,7 @@ fn a_second_edit_of_the_same_version_conflicts() {
 fn every_fault_is_told_as_it_is() {
     use Does::{
         AsksTwice, Confuses, Denies, Invents, LostBefore, LostSaved, LostSent, Panics, RefusesLate,
+        SavesOpen,
     };
     let unknown = ("outcome_unknown", Journaled::Unknown);
     for (fault, writes, (kind, state)) in [
@@ -610,6 +614,17 @@ fn every_fault_is_told_as_it_is() {
             RefusesLate(Kind::NotSaved),
             0,
             ("not_saved", Journaled::Unchanged),
+        ),
+        (
+            RefusesLate(Kind::AccessNotKept),
+            0,
+            ("permissions_not_kept", Journaled::Unchanged),
+        ),
+        // Replaced, and not as approved: no success, and the journal keeps it to be checked.
+        (
+            SavesOpen,
+            1,
+            ("saved_with_other_permissions", Journaled::Unknown),
         ),
         // After it, without one.
         (LostSent, 0, unknown),

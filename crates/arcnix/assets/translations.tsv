@@ -4767,6 +4767,10 @@ Copilot 无法在这里编辑文件。未更改任何内容。	The copilot canno
 立即查看文件	Look at the file now
 正在查看文件…	Looking at the file…
 文件目前与批准的结果一致。先前的结果仍然未知。	The file currently matches the approved result. The earlier outcome is unknown.
+文件目前具有批准的内容，但其权限、所有者或所属组与编辑前不同。	The file currently has the approved content, but its permissions, owner or group are not what they were before the edit.
+权限不一致	Permissions differ
+新内容已写入文件，但其权限、所有者或所属组与之前不同。Arcnix 不会尝试修复。请在服务器上检查该文件。	The new content is in the file, but its permissions, owner or group are not what they were. Arcnix does not try to repair this. Check the file on the server.
+服务器无法保留文件的权限、所有者或所属组，因此 Arcnix 没有保存。未更改任何内容。	The server could not keep the file's permissions, owner or group, so Arcnix did not save. Nothing was changed.
 文件目前与编辑前的版本一致。先前的结果仍然未知。	The file currently matches the version before the edit. The earlier outcome is unknown.
 文件已变为其他内容。先前的结果仍然未知。	The file has changed to something else. The earlier outcome is unknown.
 现在无法读取文件。先前的结果仍然未知。	The file could not be read now. The earlier outcome is unknown.

@@ -4,7 +4,9 @@
 //! checked before the approval is used up, again before anything is uploaded and again right before
 //! the new file takes the old one's place ([`RemoteSession::replace_versioned_file`]). The new
 //! content is written beside the file and put in its place in one step, so a save that stops
-//! anywhere leaves the old file whole. Nothing locks the file: a change made between the last check
+//! anywhere leaves the old file whole. Its mode, owner and group are compared before that step and
+//! after it: a server that does not keep them either changes nothing, or the save is not told as
+//! one. Nothing locks the file: a change made between the last check
 //! and that step is not seen.
 use std::time::{Duration, Instant};
 
@@ -15,7 +17,7 @@ use super::edits::Change;
 use super::executor::{Doubt, Fetch, Kind, Output, Run, RunEnd};
 use super::server_tools::{self, NOT_EDITABLE};
 use crate::connection::file_capabilities::FileErrorKind;
-use crate::connection::remote::{ChangedWhileRead, RemoteSession, Replaced};
+use crate::connection::remote::{AccessNotKept, ChangedWhileRead, RemoteSession, Replaced};
 use crate::files::text_files::{LIMIT, Version};
 
 /// The whole file an edit names, with its version, and the effective user id of the account that
@@ -54,6 +56,9 @@ pub(super) fn version(session: &RemoteSession, change: &Change) -> Result<Versio
 fn left_alone(error: &anyhow::Error) -> Kind {
     if error.is::<ChangedWhileRead>() {
         return Kind::Conflict;
+    }
+    if error.is::<AccessNotKept>() {
+        return Kind::AccessNotKept;
     }
     match FileErrorKind::classify(error) {
         FileErrorKind::Conflict | FileErrorKind::NotFound => Kind::Conflict,
@@ -115,5 +120,6 @@ pub(super) fn save(
             Doubt::NoReport
         })),
         Replaced::Differs => ended(RunEnd::Unknown(Doubt::Conflicting)),
+        Replaced::AccessDiffers => ended(RunEnd::Unknown(Doubt::AccessDiffers)),
     }
 }

@@ -3995,6 +3995,8 @@ button,
 .copilot-diff-lines { display: block; padding: 0 9px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.6 ui-monospace, Menlo, 'Cascadia Code', Consolas, monospace; user-select: text; unicode-bidi: isolate; direction: ltr; }
 .copilot-diff-lines.removed { background: color-mix(in srgb, var(--danger) 14%, transparent); }
 .copilot-diff-lines.added { background: color-mix(in srgb, var(--copilot-ok) 16%, transparent); }
+/* A character the screen would hide. Text of the file never looks like this. */
+.copilot-diff-code { padding: 0 2px; border: 1px solid var(--copilot-warn-line); border-radius: 4px; background: var(--copilot-warn-bg); color: var(--copilot-warn-text); font-weight: 600; }
 .copilot-edit-look { align-self: flex-start; }
 .copilot-diff-note { padding: 0 9px; color: var(--muted); font-size: var(--font-small); line-height: 1.6; }
 /* Wrapped, never cut: all of the command is in the box, which scrolls when it is long. */

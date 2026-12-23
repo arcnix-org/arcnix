@@ -5,6 +5,11 @@
 //! Run with ARCNIX_TEST_SSH_ADDR=127.0.0.1:<port> and ARCNIX_TEST_FIXTURE=<its ready file>
 //! cargo test -p arcnix-core --test copilot_edits_integration -- --ignored --test-threads=1.
 use std::net::SocketAddr;
+// This file must build on Windows too, where the fixture's tests are not run.
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as symlink;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
@@ -250,7 +255,7 @@ fn an_edit_never_leaves_the_path_it_names() -> Result<()> {
     let token = rig.token("/edit-target.conf")?;
     let link = rig.root.join("edit-link.conf");
     let _ = fs::remove_file(&link);
-    std::os::unix::fs::symlink(rig.root.join("edit-target.conf"), &link)?;
+    symlink(rig.root.join("edit-target.conf"), &link)?;
     fs::create_dir_all(rig.root.join(".ssh"))?;
     rig.plant(".ssh/config", BEFORE)?;
     for path in [
@@ -266,7 +271,7 @@ fn an_edit_never_leaves_the_path_it_names() -> Result<()> {
     rig.plant("edit-other.conf", BEFORE)?;
     let target = rig.root.join("edit-target.conf");
     fs::remove_file(&target)?;
-    std::os::unix::fs::symlink(rig.root.join("edit-other.conf"), &target)?;
+    symlink(rig.root.join("edit-other.conf"), &target)?;
     assert_eq!(rig.save(&card), RunEnd::Refused(Kind::Conflict));
     assert_eq!(rig.file("edit-other.conf"), BEFORE.as_bytes());
     assert!(target.is_symlink() && rig.journaled("cancelled"));
@@ -334,6 +339,55 @@ fn a_refused_replacement_is_not_saved() -> Result<()> {
         assert_eq!(rig.file("edit-sftp-only.conf"), BEFORE.as_bytes());
         assert_eq!(rig.left_over(), Vec::<PathBuf>::new(), "{account}");
     }
+    Ok(())
+}
+
+/// The file's mode, owner and group are part of what is kept. A server that would not keep them
+/// changes nothing, and one that did not is never told as saved: the person is told what is known,
+/// and nothing is tried again or repaired.
+#[test]
+#[ignore = "requires loopback SSH fixture"]
+fn a_save_that_does_not_keep_the_permissions_is_not_a_success() -> Result<()> {
+    let rig = rig()?;
+    // Before the replacement. The server says it set the mode of the new file, and did not.
+    fs::create_dir_all(rig.root.join("fixture-mode-ignored-edits"))?;
+    let name = "fixture-mode-ignored-edits/app.conf";
+    let card = rig.planted(name)?;
+    assert_ne!(card.work.change().unwrap().base().mode, 0o600);
+    assert_eq!(rig.save(&card), RunEnd::Unchanged(Kind::AccessNotKept));
+    assert_eq!(rig.file(name), BEFORE.as_bytes());
+    assert_eq!(
+        (rig.told().as_str(), rig.journaled("unchanged")),
+        ("permissions_not_kept", true)
+    );
+    assert_eq!(
+        fs::read_dir(rig.root.join("fixture-mode-ignored-edits"))?.count(),
+        1
+    );
+    // After it. The content is the approved one each time.
+    for fault in ["mode-changed", "owner-changed", "group-changed"] {
+        let name = format!("edit-{fault}.conf");
+        rig.plant(&name, BEFORE)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(rig.root.join(&name), fs::Permissions::from_mode(0o600))?;
+        }
+        let card = rig.card(&format!("/{name}"), &[("port = 80", "port = 8080")])?;
+        rig.fault(&name, fault)?;
+        let end = rig.save(&card);
+        assert_eq!(end, RunEnd::Unknown(Doubt::AccessDiffers), "{fault}");
+        assert_eq!(rig.file(&name), AFTER.as_bytes(), "{fault}");
+        assert_eq!(rig.told(), "saved_with_other_permissions", "{fault}");
+        assert!(rig.journaled("unknown"), "{fault}");
+        let now = rig.connected.reads.inspect(&card);
+        let now = now.map_err(anyhow::Error::msg)?;
+        assert_eq!(card.work.change().unwrap().found(&now), Found::Content);
+        // The new state can be read and edited like any other.
+        let card = rig.card(&format!("/{name}"), &[("port = 8080", "port = 80")])?;
+        assert!(matches!(rig.save(&card), RunEnd::Applied { .. }), "{fault}");
+    }
+    assert_eq!(rig.left_over(), Vec::<PathBuf>::new());
     Ok(())
 }
 

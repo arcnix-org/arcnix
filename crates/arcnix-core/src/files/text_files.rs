@@ -126,6 +126,13 @@ pub struct Version {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
 }
+impl Version {
+    /// Whether both are known to have the same mode, owner and group.
+    pub(crate) fn same_access(&self, other: &Self) -> bool {
+        let known = self.uid.is_some() && self.gid.is_some();
+        known && (self.mode, self.uid, self.gid) == (other.mode, other.uid, other.gid)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Document {
     pub path: String,

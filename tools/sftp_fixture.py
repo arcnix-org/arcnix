@@ -981,6 +981,7 @@ class Authentication(paramiko.ServerInterface):
                     if fault == "refused-after":
                         # The command fails, but not without having replaced the file.
                         os.replace(source, target)
+                        Files.moved(source, target)
                         raise PermissionError("Fixture replacement reported as denied")
                     os.replace(source, target)
                     Files.moved(source, target)
@@ -989,6 +990,12 @@ class Authentication(paramiko.ServerInterface):
                         return
                     if fault == "overwritten":
                         target.write_text("third\n")
+                    if fault == "mode-changed":
+                        Files.modes[str(target)] = 0o644
+                    if fault in ("owner-changed", "group-changed"):
+                        info = target.stat()
+                        Files.owners[str(target)] = (
+                            info.st_uid + (fault == "owner-changed"), info.st_gid + (fault == "group-changed"))
                     channel.send_exit_status(0)
                 except (OSError, AssertionError, ValueError) as error:
                     channel.sendall_stderr((str(error) + "\n").encode())
@@ -1666,6 +1673,8 @@ class DelayedHandle(paramiko.SFTPHandle):
 class Files(paramiko.SFTPServerInterface):
     # Windows cannot represent Linux mode bits; retain them for protocol tests.
     modes = {}
+    # Owners and groups the tests pretend a file has.
+    owners = {}
     aliases = {}
 
     @classmethod
@@ -1675,6 +1684,8 @@ class Files(paramiko.SFTPServerInterface):
             attributes.st_mode = stat.S_IFLNK | 0o777
         if str(path) in cls.modes:
             attributes.st_mode = (attributes.st_mode & ~0o7777) | cls.modes[str(path)]
+        if str(path) in cls.owners:
+            attributes.st_uid, attributes.st_gid = cls.owners[str(path)]
         return attributes
 
     @classmethod
@@ -1683,6 +1694,10 @@ class Files(paramiko.SFTPServerInterface):
         cls.modes.pop(str(target), None)
         if mode is not None:
             cls.modes[str(target)] = mode
+        owner = cls.owners.pop(str(source), None)
+        cls.owners.pop(str(target), None)
+        if owner is not None:
+            cls.owners[str(target)] = owner
 
     def __init__(self, server, *args, root, **kwargs):
         super().__init__(server, *args, **kwargs)
@@ -1882,8 +1897,11 @@ class Files(paramiko.SFTPServerInterface):
         try:
             target = self.path(path)
             target.stat()
-            if attributes.st_mode is not None:
+            # Says yes and does nothing, as some servers do.
+            if attributes.st_mode is not None and "fixture-mode-ignored-" not in path:
                 self.modes[str(target)] = attributes.st_mode & 0o7777
+            if attributes.st_uid is not None and attributes.st_gid is not None:
+                self.owners[str(target)] = (attributes.st_uid, attributes.st_gid)
             return paramiko.SFTP_OK
         except OSError as exc:
             return self.error(exc)

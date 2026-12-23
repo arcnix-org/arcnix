@@ -350,6 +350,9 @@ pub enum Doubt {
     /// What the server said about its end does not agree. For an edit: the server replaced the
     /// file, which was something else right after.
     Conflicting,
+    /// An edit's file has the approved content, and not the mode, owner and group it had. It is no
+    /// success, and the person checks it like any other end that is not one.
+    AccessDiffers,
 }
 
 /// What a command printed, for the panel. It is not serializable, and its text shows in no log.
@@ -1060,6 +1063,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     RunEnd::Finished(finish) => Ok(receipt(finish)),
                     RunEnd::Applied { .. } => Ok(saved_receipt()),
                     RunEnd::Unchanged(kind) => Err(*kind),
+                    RunEnd::Unknown(Doubt::AccessDiffers) if edit => Err(Kind::AccessDiffers),
                     _ => Err(doubtful(edit)),
                 };
                 let handled = match state {
@@ -1182,6 +1186,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     kind: Some(kind), ..
                 },
             ) => Err(*kind),
+            // The journal knows it as unknown. This process knows more.
+            (
+                Some(Journaled::Unknown | Journaled::Checked),
+                State::Answered {
+                    kind: Some(Kind::AccessDiffers),
+                    ..
+                },
+            ) => Err(Kind::AccessDiffers),
             (Some(state), _) => journaled(state, edit),
             (None, _) => Err(undone(edit)),
         })

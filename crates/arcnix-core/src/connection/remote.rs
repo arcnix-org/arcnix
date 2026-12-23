@@ -1049,7 +1049,7 @@ impl RemoteSession {
             Ok(())
         };
         unchanged(&current)?;
-        self.publish_bytes(path, bytes, Some(baseline), &check, progress, || {
+        self.publish_bytes(path, bytes, Some(baseline), &check, progress, |_| {
             unchanged(&verify()?)
         })?;
         let published = verify()?;
@@ -1063,6 +1063,9 @@ impl RemoteSession {
     /// Puts `bytes` in the place of the file `path`, once, if it still is `baseline`, and says how
     /// sure that is. It never tries again. `check` can stop it until the step that replaces the
     /// file; what happens from then on is told as it is, whatever `check` says by then.
+    ///
+    /// The mode, owner and group are kept for certain or the file is left alone: the uploaded copy
+    /// is read back with them right before it takes the file's place, and the file right after.
     pub fn replace_versioned_file(
         &self,
         path: &str,
@@ -1086,13 +1089,22 @@ impl RemoteSession {
         // are two ways to ask, and the second, a command, follows only a refusal of the first.
         let asked = std::cell::Cell::new(false);
         let refused_once = std::cell::Cell::new(false);
-        let before_asking = || {
+        let before_asking = |partial: &str| {
             asked.set(false);
             if refused_once.replace(true) && !self.command_shell()? {
                 bail!(ReplaceRefused(
                     "The server cannot replace a file for this account.".into()
                 ));
             }
+            check()?;
+            let copy = self.read_versioned_file(partial, limit, &|| check().is_ok());
+            let (content, copy) = check().and(copy)?;
+            ensure!(
+                copy.same_access(baseline),
+                AccessNotKept("The server did not keep the file's permissions, owner or group.")
+            );
+            ensure!(content == bytes, "The uploaded copy is not what was sent.");
+            // Last, as near to the replacement as it can be.
             compare()?;
             asked.set(true);
             Ok(())
@@ -1103,8 +1115,9 @@ impl RemoteSession {
         let now = || self.read_versioned_file(path, limit, &|| true);
         match published {
             Ok(()) => match now() {
-                Ok((now, _)) if now == bytes => Replaced::Done,
-                Ok(_) => Replaced::Differs,
+                Ok((content, _)) if content != bytes => Replaced::Differs,
+                Ok((_, now)) if !now.same_access(baseline) => Replaced::AccessDiffers,
+                Ok(_) => Replaced::Done,
                 Err(_) => Replaced::Unknown,
             },
             Err(error) if !asked.get() => Replaced::Unchanged(error),
@@ -1123,7 +1136,7 @@ impl RemoteSession {
         existing: Option<&crate::files::text_files::Version>,
         check: impl Fn() -> Result<()>,
     ) -> Result<crate::files::text_files::Document> {
-        self.publish_bytes(path, bytes, existing, &check, |_| {}, || {
+        self.publish_bytes(path, bytes, existing, &check, |_| {}, |_| {
             if let Some(version) = existing {
                 let latest = self.read_text(path, &check)?;
                 ensure!(&latest.version == version,
@@ -1135,6 +1148,7 @@ impl RemoteSession {
             .context(file_admin::SavePublished)
     }
 
+    /// `verify` gets the path of the uploaded copy, right before each request to put it in place.
     fn publish_bytes(
         &self,
         path: &str,
@@ -1142,7 +1156,7 @@ impl RemoteSession {
         existing: Option<&crate::files::text_files::Version>,
         check: &impl Fn() -> Result<()>,
         progress: impl Fn(u64),
-        verify: impl Fn() -> Result<()>,
+        verify: impl Fn(&str) -> Result<()>,
     ) -> Result<()> {
         let partial = remote_partial(path)?;
         let mut output = self.sftp()?.open_mode(
@@ -1178,11 +1192,11 @@ impl RemoteSession {
                             mtime: None,
                         },
                     )
-                    .context(
+                    .context(AccessNotKept(
                         "Cannot preserve remote file ownership; original file was not replaced",
-                    )?;
+                    ))?;
                 check()?;
-                self.replace_remote_checked(&partial, path, verify)?;
+                self.replace_remote_checked(&partial, path, || verify(&partial))?;
             } else {
                 self.rename(&partial, path)?;
             }
@@ -2428,7 +2442,7 @@ impl RemoteSession {
                     mtime: None,
                 },
             )
-            .context("无法保留目标权限，未覆盖原文件")?;
+            .context(AccessNotKept("无法保留目标权限，未覆盖原文件"))?;
         // SFTP v3 ignores rename flags and OpenSSH's ordinary rename refuses
         // replacement. The Rust ssh2 wrapper lacks the posix-rename binding.
         // Try the protocol operation first, then use one guarded same-directory
@@ -3389,7 +3403,19 @@ pub enum Replaced {
     Unknown,
     /// The server said it replaced it, and the file is something else.
     Differs,
+    /// The file has the new content, and not the mode, owner and group it had.
+    AccessDiffers,
 }
+
+/// The new file would not have the mode, owner and group of the one it replaces.
+#[derive(Debug)]
+pub(crate) struct AccessNotKept(&'static str);
+impl std::fmt::Display for AccessNotKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for AccessNotKept {}
 
 /// A file was not the same before and after it was read.
 #[derive(Debug)]
