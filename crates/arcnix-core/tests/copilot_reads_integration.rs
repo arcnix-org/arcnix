@@ -185,6 +185,7 @@ fn server_tools_read_the_server_through_their_link() -> Result<()> {
         Args::Logs {
             unit: None,
             lines: 10,
+            errors_only: false,
         },
         Args::Read {
             path: "/welcome.txt".into(),
@@ -209,10 +210,18 @@ fn server_tools_read_the_server_through_their_link() -> Result<()> {
     let one = Args::Logs {
         unit: Some("ssh.service".into()),
         lines: 10,
+        errors_only: false,
     };
     let one = fetch(&reads, 1, &identity, &one).unwrap();
     assert_eq!(one["lines"].as_array().map(Vec::len), Some(1));
     assert!(one["lines"][0].as_str().unwrap().contains("ssh.service"));
+    let errors = Args::Logs {
+        unit: None,
+        lines: 10,
+        errors_only: true,
+    };
+    let errors = fetch(&reads, 1, &identity, &errors).unwrap();
+    assert_ne!(errors["lines"], logs["lines"], "asked with the severity");
 
     let file = fetch(&reads, 1, &identity, &tools[6]).unwrap();
     assert!(!file["lines"].as_array().unwrap().is_empty());

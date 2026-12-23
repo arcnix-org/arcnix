@@ -88,15 +88,18 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
                 .map_err(failed)?;
             Ok(listing(found, complete))
         }
-        Args::Logs { unit, lines } => {
-            if session.host_os().map_err(failed)? != HostOs::Linux {
-                return Err("Logs need a Linux server with systemd.".into());
-            }
+        Args::Logs {
+            unit,
+            lines,
+            errors_only,
+        } => {
+            let os = session.host_os().map_err(failed)?;
             let lines = usize::try_from(*lines).map_err(|_| "Too many lines.".to_owned())?;
-            let query = log_query(unit.as_deref(), lines);
+            let query = log_query(os, unit.as_deref(), lines, *errors_only)?;
             Ok(with_log_context(
                 log_lines(&session.read_system_logs(&query).map_err(failed)?),
                 lines,
+                os == HostOs::Linux && !errors_only,
             ))
         }
         Args::Read { path, start, end } => {
@@ -342,21 +345,41 @@ fn context(side: &[&str], before: bool) -> Option<Vec<String>> {
     Some(taken)
 }
 
-/// The journal for this boot, newest `lines` entries and up to [`CONTEXT_LINES`] older ones, which
-/// are the context the lines are redacted with.
-pub fn log_query(unit: Option<&str>, lines: usize) -> LogQuery {
-    LogQuery {
-        source: LogSource::Journal,
-        unit: unit.unwrap_or_default().to_owned(),
-        priority: None,
-        period: JournalPeriod::Boot,
-        limit: lines + CONTEXT_LINES,
+/// The system's log, newest `lines` entries and up to [`CONTEXT_LINES`] older ones, which are the
+/// context the lines are redacted with: the journal and Windows' System events since the last boot,
+/// and macOS's unified log, which is large, for the last hour without its info and debug messages.
+/// Only the journal can be read for one unit.
+pub fn log_query(
+    os: HostOs,
+    unit: Option<&str>,
+    lines: usize,
+    errors_only: bool,
+) -> Result<LogQuery, String> {
+    let (source, period, all) = match os {
+        HostOs::Linux => (LogSource::Journal, JournalPeriod::Boot, None),
+        HostOs::Windows => (LogSource::WindowsSystem, JournalPeriod::Boot, None),
+        HostOs::MacOs => (LogSource::Unified, JournalPeriod::RecentHour, Some(5)),
+        HostOs::Unknown => {
+            return Err("Logs need Linux with systemd, macOS or Windows.".into());
+        }
+    };
+    if unit.is_some() && os != HostOs::Linux {
+        return Err("Only a Linux server's logs can be read for one unit.".into());
     }
+    Ok(LogQuery {
+        source,
+        unit: unit.unwrap_or_default().to_owned(),
+        priority: if errors_only { Some(3) } else { all },
+        period,
+        limit: lines + CONTEXT_LINES,
+    })
 }
 
 /// Splits the oldest entries beyond the `lines` asked for off into the context before them. The
-/// newest entry is the journal's end for now, so nothing follows.
-pub fn with_log_context(mut result: Value, lines: usize) -> Value {
+/// newest entry is the journal's end for now, so nothing follows. `whole` says that no entries were
+/// left out for their severity or time. When some may have been, what surrounds the lines is not
+/// known, and the redactor treats them as text that continues.
+pub fn with_log_context(mut result: Value, lines: usize, whole: bool) -> Value {
     let Some(Value::Array(all)) = result.get_mut("lines") else {
         return result;
     };
@@ -369,7 +392,7 @@ pub fn with_log_context(mut result: Value, lines: usize) -> Value {
     let older: Vec<&str> = older.iter().map(String::as_str).collect();
     result["lines"] = json!(asked);
     // Fewer entries than asked for plus context: the journal (for this boot) starts here.
-    let before = if all.len() < lines + CONTEXT_LINES {
+    let before = if whole && all.len() < lines + CONTEXT_LINES {
         context(&older, true)
     } else {
         context(&older, true).filter(|before| !before.is_empty())
@@ -377,7 +400,9 @@ pub fn with_log_context(mut result: Value, lines: usize) -> Value {
     if let Some(before) = before {
         result[CONTEXT_BEFORE] = json!(before);
     }
-    result[CONTEXT_AFTER] = json!([]);
+    if whole {
+        result[CONTEXT_AFTER] = json!([]);
+    }
     result
 }
 
@@ -812,22 +837,52 @@ mod tests {
     fn log_lines_carry_older_entries_as_context() {
         let lines =
             |n: usize| json!({"lines": (1..=n).map(|i| format!("e{i}")).collect::<Vec<_>>()});
-        let full = with_log_context(lines(CONTEXT_LINES + 3), 3);
+        let full = with_log_context(lines(CONTEXT_LINES + 3), 3, true);
         assert_eq!(full["lines"], json!(["e201", "e202", "e203"]));
         assert_eq!(
             full[CONTEXT_BEFORE].as_array().unwrap().len(),
             CONTEXT_LINES
         );
         assert_eq!(full[CONTEXT_AFTER], json!([]));
-        let query = log_query(Some("nginx.service"), 3);
+        let query = log_query(HostOs::Linux, Some("nginx.service"), 3, false).unwrap();
         assert_eq!(
             (query.limit, query.unit.as_str()),
             (3 + CONTEXT_LINES, "nginx.service")
         );
         assert!(matches!(query.period, JournalPeriod::Boot));
-        let short = with_log_context(lines(2), 3);
+        let short = with_log_context(lines(2), 3, true);
         assert_eq!(short["lines"], json!(["e1", "e2"]));
         assert_eq!(short[CONTEXT_BEFORE], json!([]), "the journal starts here");
+
+        // Entries were left out: nothing is said to start or end here.
+        let errors = with_log_context(lines(2), 3, false);
+        assert_eq!(errors["lines"], json!(["e1", "e2"]));
+        assert!(errors.get(CONTEXT_BEFORE).is_none() && errors.get(CONTEXT_AFTER).is_none());
+        let errors = with_log_context(lines(5), 3, false);
+        assert_eq!(errors[CONTEXT_BEFORE], json!(["e1", "e2"]));
+    }
+
+    /// Each system's own log, bounded, and errors only on request. A unit is never dropped
+    /// silently where it cannot be asked for.
+    #[test]
+    fn each_system_has_its_log_query() {
+        let query = |os, errors_only| {
+            let query = log_query(os, None, 10, errors_only).unwrap();
+            assert_eq!(query.limit, 10 + CONTEXT_LINES);
+            (query.source, query.period, query.priority)
+        };
+        let (boot, hour) = (JournalPeriod::Boot, JournalPeriod::RecentHour);
+        for (os, source, period, all) in [
+            (HostOs::Linux, LogSource::Journal, boot, None),
+            (HostOs::Windows, LogSource::WindowsSystem, boot, None),
+            (HostOs::MacOs, LogSource::Unified, hour, Some(5)),
+        ] {
+            assert_eq!(query(os, false), (source, period, all));
+            assert_eq!(query(os, true), (source, period, Some(3)));
+            let one = log_query(os, Some("nginx.service"), 10, true);
+            assert_eq!(one.is_ok(), os == HostOs::Linux, "{os:?}");
+        }
+        assert!(log_query(HostOs::Unknown, None, 10, false).is_err());
     }
 
     /// Log entries become lines of time, unit and message, oldest first.
@@ -856,6 +911,7 @@ mod tests {
         let logs = Args::Logs {
             unit: None,
             lines: 100,
+            errors_only: false,
         };
         assert!(args::fit(&logs, lines).is_ok());
     }
