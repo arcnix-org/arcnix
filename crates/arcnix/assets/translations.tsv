@@ -4739,6 +4739,17 @@ Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端�
 文件编辑	File edit
 正在请求更改文件…	Asking to change a file…
 保存更改	Save change
+以管理员身份保存此更改？	Save this change as administrator?
+以管理员身份保存	Save as administrator
+sudo 未接受该密码。未更改任何内容。	sudo did not accept that password. Nothing was changed.
+仅用于保存此更改一次。不会保存，也绝不会发送给 AI 服务商。	Used once, to save this change. It is not saved and never sent to the AI provider.
+通过 sudo 以管理员（root）身份保存，这可以更改服务器上的任何文件，包括此账户无权更改的文件。	Saves as administrator (root) through sudo, which can change any file on the server, also one this account may not change.
+权限、所有者、所属组、访问控制列表和 SELinux 标签都会保留。如果文件有硬链接，或有 Arcnix 无法保留的其他属性，则不会更改任何内容。	Permissions, owner, group, access control lists and SELinux labels are kept. If the file has hard links or anything else Arcnix cannot keep, nothing is changed.
+权限、所有者和所属组会保留，硬链接和访问控制列表不会保留。	Permissions, owner and group are kept. Hard links and access control lists are not.
+此账户无法在服务器上为此使用 sudo。未更改任何内容。	This account cannot use sudo for this on the server. Nothing was changed.
+以 root 身份保存需要 Linux 服务器，并且 /usr/bin 中有 Python 3。未更改任何内容。	Saving as root needs a Linux server with Python 3 in /usr/bin. Nothing was changed.
+该文件有另一个名称（硬链接），该名称会保留旧内容。未更改任何内容。	The file has another name (a hard link), which would keep the old content. Nothing was changed.
+该文件具有会丢失的特殊权限、属性或标志。未更改任何内容。	The file has special permissions, attributes or flags that would be lost. Nothing was changed.
 未保存	Not saved
 文件的更改	Changes to the file
 新增行数：{added}。删除行数：{removed}。	Lines added: {added}. Lines removed: {removed}.

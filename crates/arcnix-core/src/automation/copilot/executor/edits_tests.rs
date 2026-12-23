@@ -53,6 +53,10 @@ struct Server {
     file: Mutex<(String, u64)>,
     writes: AtomicUsize,
     euid: Mutex<Value>,
+    /// What sudo wants, if it wants a password.
+    password: Option<String>,
+    /// Every save that was tried: whether through sudo, and whether as root in any way.
+    tried: Mutex<Vec<(bool, bool)>>,
     /// Called when the server is ready, just before the edit is taken, and just after.
     ready: Mutex<Option<Hook>>,
     sent: Mutex<Option<Hook>>,
@@ -64,6 +68,8 @@ impl Default for Server {
             file: Mutex::new((BEFORE.into(), 100)),
             writes: AtomicUsize::new(0),
             euid: Mutex::new(json!(1000)),
+            password: None,
+            tried: Mutex::default(),
             ready: Mutex::default(),
             sent: Mutex::default(),
         }
@@ -118,7 +124,14 @@ impl ToolHost for Server {
         let ended = |end| (end, Output::default());
         let does = *self.does.lock().unwrap();
         let (path, base) = run.edits().expect("an edit says what it is for");
-        assert_eq!((path, run.administrator()), (PATH, false));
+        assert_eq!(path, PATH);
+        let tried = (run.administrator(), run.as_root());
+        self.tried.lock().unwrap().push(tried);
+        assert!(run.administrator() || run.password().is_none());
+        if run.administrator() && self.password.as_deref() != run.password() {
+            let rejected = run.password().is_some();
+            return ended(RunEnd::Password { rejected });
+        }
         let applied = RunEnd::Applied {
             duration: Duration::from_millis(5),
         };
@@ -252,6 +265,14 @@ fn frame(n: u32) -> Value {
     frame_with(n, &args_for(&read, "port = 80\n", "port = 8080\n"))
 }
 
+/// The same change, to be saved as administrator.
+fn administrator(n: u32) -> Value {
+    let read = version(BEFORE, 100);
+    let mut args = args_for(&read, "port = 80\n", "port = 8080\n");
+    args["administrator"] = json!(true);
+    frame_with(n, &args)
+}
+
 impl Rig {
     fn deliver(&self, frame: &Value) -> Handled {
         self.executor.on_call(G, frame)
@@ -268,10 +289,24 @@ impl Rig {
         self.executor.approve_run(approval, Instant::now())
     }
     fn save(&self, card: &RunCard) -> RunEnd {
-        match self.approve(card) {
-            Approved::Run(ticket) => self.executor.run(&ticket, &|| {}).1,
+        self.save_with(card, None).1
+    }
+    fn save_with(&self, card: &RunCard, password: Option<&str>) -> (Handled, RunEnd) {
+        let approval = Approval {
+            call_id: card.call_id.clone(),
+            digest: card.digest.clone(),
+            password: password.map(|text| Password::new(text.into())),
+        };
+        match self.executor.approve_run(approval, Instant::now()) {
+            Approved::Run(ticket) => {
+                let (handled, end, _) = self.executor.run(&ticket, &|| {});
+                (handled, end)
+            }
             other => panic!("not approved: {other:?}"),
         }
+    }
+    fn tried(&self) -> Vec<(bool, bool)> {
+        self.server.tried.lock().unwrap().clone()
     }
     fn state(&self, n: u32) -> Option<Journaled> {
         state_in(&self.journal.lock().unwrap(), n)
@@ -512,6 +547,129 @@ fn without_the_gate_nothing_is_asked() {
         .clear();
     rig.deliver(&frame(1));
     assert_eq!(rig.told(), "not_permitted");
+}
+
+// ---------------------------------------------------------------- administrator
+
+/// sudo wants a password: none, then a wrong one, then the right one, on the same card and each
+/// time with a press. Until then nothing is handed out. It is saved once, and the password is in
+/// nothing that is kept or sent.
+#[test]
+fn an_administrators_edit_waits_for_sudo() {
+    let server = Server {
+        password: Some("marker-password".into()),
+        ..Server::default()
+    };
+    let rig = rig_on(Arc::new(tempfile::tempdir().unwrap()), server);
+    let card = shown(rig.deliver(&administrator(1)));
+    assert!(card.administrator && card.password == Asks::NotYet);
+    for (given, asks) in [(None, Asks::Needed), (Some("wrong"), Asks::Rejected)] {
+        let (handled, end) = rig.save_with(&card, given);
+        assert_eq!(
+            end,
+            RunEnd::Password {
+                rejected: given.is_some()
+            }
+        );
+        let again = shown(handled);
+        assert_eq!((again.password, &again.digest), (asks, &card.digest));
+        assert_eq!(rig.sent.0.lock().unwrap().len(), 0, "the model waits");
+        let journal = std::fs::read_to_string(rig.dir.path().join("commands.jsonl")).unwrap();
+        assert!(!journal.contains("dispatching"), "nothing was handed out");
+        assert_eq!(rig.server.writes(), 0);
+    }
+    let (_, end) = rig.save_with(&card, Some("marker-password"));
+    assert!(matches!(end, RunEnd::Applied { .. }));
+    assert_eq!(rig.tried(), [(true, true); 3]);
+    assert_eq!(
+        (rig.server.writes(), rig.server.text().as_str()),
+        (1, AFTER)
+    );
+    let journal = std::fs::read_to_string(rig.dir.path().join("commands.jsonl")).unwrap();
+    let sent = json!(*rig.sent.0.lock().unwrap()).to_string();
+    for text in [journal, sent, format!("{card:?}")] {
+        assert!(!text.contains("marker-password"), "{text}");
+    }
+}
+
+/// The account may not replace the file: the save fails, and that is all. Saving as administrator
+/// is another call, with a card and an approval of its own.
+#[test]
+fn a_failed_save_never_becomes_an_administrators() {
+    let rig = does(Does::RefusesLate(Kind::NotSaved));
+    let card = rig.card(1);
+    assert!(!card.administrator);
+    rig.save(&card);
+    assert_eq!((rig.told().as_str(), rig.tried().len()), ("not_saved", 1));
+    assert!(matches!(rig.approve(&card), Approved::Done(_)));
+    rig.deliver(&frame(1));
+    assert_eq!(rig.tried(), [(false, false)], "nothing was tried again");
+
+    *rig.server.does.lock().unwrap() = Does::Saves;
+    let asked = shown(rig.deliver(&administrator(2)));
+    assert!(asked.administrator && asked.work == card.work);
+    assert_ne!(asked.digest, card.digest);
+    // The approval of the first card is none for this one.
+    let borrowed = RunCard {
+        digest: card.digest.clone(),
+        ..asked.clone()
+    };
+    assert!(matches!(
+        rig.approve(&borrowed),
+        Approved::Done(Handled::AskingRun(_))
+    ));
+    assert_eq!(rig.tried().len(), 1);
+    assert!(matches!(rig.save(&asked), RunEnd::Applied { .. }));
+    assert_eq!(rig.tried(), [(false, false), (true, true)]);
+}
+
+/// A record that became an administrator's after the approval saves nothing.
+#[test]
+fn an_approval_does_not_become_an_administrators() {
+    let rig = rig();
+    let Approved::Run(ticket) = rig.approve(&rig.card(1)) else {
+        panic!("approved");
+    };
+    let mut inner = rig.executor.lock();
+    let record = inner.records.get_mut("call-1").unwrap();
+    record.run.as_mut().unwrap().card.administrator = true;
+    drop(inner);
+    let (_, end, _) = rig.executor.run(&ticket, &|| {});
+    assert_eq!(end, RunEnd::Refused(Kind::NotApproved));
+    assert_eq!((rig.tried().len(), rig.server.writes()), (0, 0));
+}
+
+/// An unknown outcome warns about the same change whoever would save it next: the file is the same.
+#[test]
+fn an_unknown_save_warns_across_privileges() {
+    for (first, second) in [
+        (frame(1), administrator(2)),
+        (administrator(1), frame(2)),
+        (administrator(1), administrator(2)),
+    ] {
+        let rig = does(Does::LostSent);
+        rig.save(&shown(rig.deliver(&first)));
+        assert_eq!(rig.told(), "outcome_unknown");
+        *rig.server.does.lock().unwrap() = Does::Saves;
+        let card = shown(rig.deliver(&second));
+        assert_eq!(card.unresolved.len(), 1);
+        assert!(matches!(
+            rig.approve(&card),
+            Approved::Done(Handled::AskingRun(_))
+        ));
+        assert_eq!(rig.server.writes(), 0);
+    }
+}
+
+/// An account that is root saves as root without asking for an administrator.
+#[test]
+fn root_itself_saves_as_root() {
+    for (euid, root) in [(json!(0), true), (json!(1000), false), (Value::Null, false)] {
+        let rig = rig();
+        *rig.server.euid.lock().unwrap() = euid;
+        rig.save(&rig.card(1));
+        assert_eq!(rig.tried(), [(false, root)]);
+    }
 }
 
 // ---------------------------------------------------------------- other writers

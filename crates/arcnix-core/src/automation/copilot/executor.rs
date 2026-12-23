@@ -198,6 +198,12 @@ pub enum Kind {
     NotRun,
     /// The account cannot run commands as administrator.
     SudoUnavailable,
+    /// The server has no Python 3 to save a file as root with.
+    NoHelper,
+    /// The file has another hard link, which a save would cut off.
+    HardLinked,
+    /// The file has attributes, flags or special permissions that a save as root would lose.
+    Attributes,
     /// A command was sent, and its result is not known.
     OutcomeUnknown,
     /// The file is not the version the model read, or is no longer there.
@@ -245,6 +251,9 @@ impl Kind {
             Self::NoFiles => "sftp_unavailable",
             Self::NotRun => "not_run",
             Self::SudoUnavailable => "sudo_unavailable",
+            Self::NoHelper => "python_unavailable",
+            Self::HardLinked => "hard_linked",
+            Self::Attributes => "special_attributes",
             Self::OutcomeUnknown | Self::SaveUnknown => "outcome_unknown",
             Self::Conflict => "conflict",
             Self::NoMatch => "no_match",
@@ -312,7 +321,19 @@ impl Kind {
             }
             Self::NotRun => "The command did not run: it was never sent to the server.",
             Self::SudoUnavailable => {
-                "The command did not run: this account could not become administrator on the server."
+                "Nothing was done: this account could not become administrator on the server."
+            }
+            Self::NoHelper => {
+                "The change was not saved: saving as root needs a Linux server with Python 3 in \
+                 /usr/bin. The file is as it was."
+            }
+            Self::HardLinked => {
+                "The change was not saved: the file has another name (a hard link), which would \
+                 keep the old content. The file is as it was. Tell the person."
+            }
+            Self::Attributes => {
+                "The change was not saved: the file has special permissions, attributes or flags \
+                 that would be lost. The file is as it was. Tell the person."
             }
             Self::OutcomeUnknown => {
                 "The command was sent, but its result is not known: it may have run, or may still \
@@ -340,7 +361,10 @@ impl Kind {
                 "Nothing was changed: the change is too large for the person to review at once, or \
                  the file would be over 1 MiB. Make a smaller change."
             }
-            Self::NotSaved => "The change was not saved: the file is as it was.",
+            Self::NotSaved => {
+                "The change was not saved: the file is as it was. Do not ask to save it as \
+                 administrator instead unless the person asks for that."
+            }
             Self::AccessNotKept => {
                 "The change was not saved: the server could not keep the file's permissions, owner \
                  or group. The file is as it was. Do not send the same change again: tell the \

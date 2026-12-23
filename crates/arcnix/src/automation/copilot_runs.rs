@@ -413,8 +413,7 @@ fn built(ui: Ui, run: RunView) -> impl Widget {
     let (icon, title) = match (edit.is_some(), shown == RunShown::Asking) {
         (false, true) => (Icon::Terminal, "Run this command?"),
         (false, false) => (Icon::Terminal, "Command"),
-        (true, true) => (Icon::Edit, "Save this change?"),
-        (true, false) => (Icon::Edit, "File edit"),
+        (true, asking) => (Icon::Edit, copilot_edits::title(&card, asking)),
     };
     let looked = match shown {
         RunShown::Unknown { look, .. } if edit.is_some() => Some(look),
@@ -441,11 +440,7 @@ fn built(ui: Ui, run: RunView) -> impl Widget {
                 .class("copilot-run-purpose")
                 .selectable(true)
                 .content(card.reason.clone()),
-            fragment((
-                command_box(&card),
-                edit.as_ref()
-                    .map(|change| copilot_edits::change_box(change, asking)),
-            )),
+            fragment((command_box(&card), copilot_edits::change_box(&card, asking))),
             target(&ui, &card, &shown),
             asking.then(|| privilege_line(&card)).flatten(),
             asking.then(|| earlier(&ui, &card, asks)).flatten(),
@@ -577,6 +572,9 @@ fn password(ui: &Ui, card: &RunCard) -> Option<impl Widget + use<>> {
     let line = match card.password {
         Asks::NotYet => return None,
         Asks::Needed => format!("sudo needs the password of {}.", card.account),
+        Asks::Rejected if card.work.is_edit() => {
+            "sudo did not accept that password. Nothing was changed.".to_owned()
+        }
         Asks::Rejected => "sudo did not accept that password. Nothing ran.".to_owned(),
     };
     let class = if card.password == Asks::Rejected {
@@ -606,9 +604,11 @@ fn password(ui: &Ui, card: &RunCard) -> Option<impl Widget + use<>> {
                         });
                     }
                 }),
-            text().class("subtle").content(i18n::bind(
-                "Used once, for this command. It is not saved and never sent to the AI provider.",
-            )),
+            text().class("subtle").content(i18n::bind(if card.work.is_edit() {
+                "Used once, to save this change. It is not saved and never sent to the AI provider."
+            } else {
+                "Used once, for this command. It is not saved and never sent to the AI provider."
+            })),
         )),
     )
 }
@@ -640,8 +640,8 @@ fn actions(ui: &Ui, card: &RunCard, asks: bool) -> impl Widget + use<> {
         sapid::button()
             .class("button primary copilot-run-approve")
             .label(i18n::bind(
-                if card.work.change().is_some() {
-                    "Save change"
+                if card.work.is_edit() {
+                    copilot_edits::save_label(card)
                 } else if card.administrator {
                     "Run as administrator"
                 } else {

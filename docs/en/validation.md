@@ -1,5 +1,16 @@
 # 0.1 Validation Log
 
+## Copilot File Edits, M2c, Permissions and Saving as Administrator (2026-12-23)
+
+**Automated checks** on macOS ARM64, all passed unless said otherwise: 882 core tests, 333 desktop tests in each of five feature sets, 8 edit, 11 read and 34 file tests against a loopback SFTP server, 9 command tests, 8 tests against the Ubuntu VM with real sshd and sudo, 6 against the pinned Octos runtime, and the panel end to end for commands and for edits as the account. The 15 tests of `save_as_root.py` ran as root in that VM. The model in these tests is scripted.
+
+- **Fixed: a save that changed the file's permissions was told as saved.** Tests now cover a server that ignores the permissions of the new file, and one where permissions, owner or group differ after the replacement.
+- **Fixed: text such as `⟨U+200B⟩` looked like a hidden character in the diff.** A test compares all combinations of a set of such texts and characters: no two show the same.
+- **Fixed: the edit tests did not build on Windows.** Only Windows CI can confirm this.
+- Through the VM's real sudo: no password, a wrong one and the right one on one card; an access control list and an attribute that stay; a hard link, the immutable flag and set-user-ID permissions that are refused, also for root itself; a conflict; a 1 MiB file; and two accounts sudo refuses. A failed save as the account did not turn into one through sudo.
+- `save_as_root.py` on real files: another writer at the last moment, a folder that was moved, links, a default access control list of the folder, steps that fail or only claim to work, and a file that differs after the replacement.
+- Not tested: a live model, a manual run of the graphical interface, an administrator's save through the whole panel, a connection lost during a save as root on a real server, SELinux, network file systems, and servers other than Ubuntu 24.04. Lost connections are tested with commands, which use the same exchange with the server.
+
 ## Copilot File Edits, M2c, First Increment (2026-12-22)
 
 **Automated checks** on macOS ARM64, all passed: 871 core tests, 330 desktop tests in each of five feature sets, 7 edit, 11 read and 34 file tests against a loopback SFTP server, 9 command tests, 7 tests against the Ubuntu VM with real sshd, 6 against the pinned Octos runtime, and the panel end to end for commands and for edits. The model in these tests is scripted.

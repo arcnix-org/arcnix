@@ -273,6 +273,7 @@ pub struct Run<'a> {
     identity: &'a Identity,
     edits: Option<&'a Change>,
     administrator: bool,
+    root: bool,
     password: Option<&'a str>,
     timeout: Duration,
     ready_by: Instant,
@@ -290,6 +291,10 @@ impl<'a> Run<'a> {
     }
     pub fn administrator(&self) -> bool {
         self.administrator
+    }
+    /// Whether the card said that it runs as root: through sudo, or because the account is root.
+    pub fn as_root(&self) -> bool {
+        self.root
     }
     pub fn password(&self) -> Option<&'a str> {
         self.password
@@ -472,16 +477,19 @@ fn suspended(from: (Instant, SystemTime), to: (Instant, SystemTime)) -> bool {
     passed > counted + TRANSPORT_ALLOWANCE
 }
 
-/// What the work would do: the same for every attempt at it on this server, account and privilege.
+/// What the work would do: the same for every attempt at it on this server and account, and for a
+/// command with the same privilege.
 fn effect(identity: &Identity, administrator: bool, work: &Work) -> String {
     let server = identity
         .authenticated
         .as_ref()
         .map(|server| server.as_str());
     let privilege = if administrator { "root" } else { "account" };
-    let (operation, exactly) = match work {
-        Work::Command(command) => ("command", json!(command)),
-        Work::Edit(change) => ("edit", change.effect()),
+    let (operation, privilege, exactly) = match work {
+        Work::Command(command) => ("command", privilege, json!(command)),
+        // The same file gets the same content, whoever saves it: an attempt as the account warns
+        // about one as root, and the other way around.
+        Work::Edit(change) => ("edit", "any", change.effect()),
     };
     digest(&canonical(&json!([
         "arcnix.effect.v1",
@@ -758,9 +766,16 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 },
                 None,
             ) => (Work::Command(command), reason, administrator, timeout_secs),
-            (Args::Edit { reason, .. }, Some(change)) => {
+            (
+                Args::Edit {
+                    reason,
+                    administrator,
+                    ..
+                },
+                Some(change),
+            ) => {
                 let work = Work::Edit(Arc::new(change));
-                (work, reason, false, SAVE_TIME.as_secs())
+                (work, reason, administrator, SAVE_TIME.as_secs())
             }
             _ => return self.answer(inner, &call.call_id, Err(Kind::InvalidArgs)),
         };
@@ -1002,6 +1017,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             identity: &identity,
             edits: card.work.change().map(Arc::as_ref),
             administrator: card.administrator,
+            root: card.administrator || card.privilege == Privilege::Root,
             password: ticket.password.as_ref().map(|password| password.0.as_str()),
             timeout: card.timeout,
             ready_by: ticket.ready_by,
@@ -1075,7 +1091,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             }
             Phase::Approved => {
                 if let RunEnd::Password { rejected } = end
-                    && !edit
+                    && run.card.administrator
                     && state == State::Approved
                     && now <= run.card.expires
                 {
@@ -1098,7 +1114,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     // A host that gave up says no more than that nothing ran.
                     RunEnd::Refused(Kind::NotRun) => undone(edit),
                     RunEnd::Refused(kind) => kind,
-                    RunEnd::Password { .. } if !edit => Kind::SudoUnavailable,
+                    RunEnd::Password { .. } if run.card.administrator => Kind::SudoUnavailable,
                     _ => undone(edit),
                 };
                 let handled = self.answer(inner, call_id, Err(kind));

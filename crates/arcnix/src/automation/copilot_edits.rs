@@ -14,6 +14,11 @@ use crate::*;
 
 /// Said on the card: what the check does, and what it cannot do.
 const CHECKS: &str = "Before saving, Arcnix checks that the file is still the version shown here. It cannot lock the file, so a change made at the same moment could be lost.";
+/// Said beside it when the file is saved as root.
+const ROOT_CHECKS: &str = "Permissions, owner, group, access control lists and SELinux labels are kept. If the file has hard links or anything else Arcnix cannot keep, nothing is changed.";
+/// Said instead when it is not: this way there is no telling whether the file has either.
+const ACCOUNT_CHECKS: &str =
+    "Permissions, owner and group are kept. Hard links and access control lists are not.";
 /// Said when the diff may be longer than its box.
 const SCROLL: &str = "The change is longer than this box. Scroll to read all of it.";
 /// The most parts one block is cut into to mark its codes: more would only slow the panel down.
@@ -67,6 +72,18 @@ pub(super) fn outcome(shown: &RunShown) -> Option<&'static str> {
             Kind::NoFiles => {
                 "This server's SSH connection offers no file access. Nothing was changed."
             }
+            Kind::SudoUnavailable => {
+                "This account cannot use sudo for this on the server. Nothing was changed."
+            }
+            Kind::NoHelper => {
+                "Saving as root needs a Linux server with Python 3 in /usr/bin. Nothing was changed."
+            }
+            Kind::HardLinked => {
+                "The file has another name (a hard link), which would keep the old content. Nothing was changed."
+            }
+            Kind::Attributes => {
+                "The file has special permissions, attributes or flags that would be lost. Nothing was changed."
+            }
             Kind::AccessNotKept => {
                 "The server could not keep the file's permissions, owner or group, so Arcnix did not save. Nothing was changed."
             }
@@ -77,12 +94,33 @@ pub(super) fn outcome(shown: &RunShown) -> Option<&'static str> {
 
 /// Root may save any file, and an account nobody could check is not taken for harmless.
 pub(super) fn privilege_text(card: &RunCard) -> Option<&'static str> {
-    match card.privilege {
-        Privilege::Root => Some("Saves as root: this account can change any file on the server."),
-        Privilege::Unknown => {
+    match (card.privilege, card.administrator) {
+        (Privilege::Root, _) => {
+            Some("Saves as root: this account can change any file on the server.")
+        }
+        (_, true) => Some(
+            "Saves as administrator (root) through sudo, which can change any file on the server, also one this account may not change.",
+        ),
+        (Privilege::Unknown, false) => {
             Some("May save as root: Arcnix could not check this account's privileges.")
         }
-        Privilege::Account => None,
+        (Privilege::Account, false) => None,
+    }
+}
+
+pub(super) fn title(card: &RunCard, asking: bool) -> &'static str {
+    match (asking, card.administrator) {
+        (true, false) => "Save this change?",
+        (true, true) => "Save this change as administrator?",
+        (false, _) => "File edit",
+    }
+}
+
+pub(super) fn save_label(card: &RunCard) -> &'static str {
+    if card.administrator {
+        "Save as administrator"
+    } else {
+        "Save change"
     }
 }
 
@@ -173,7 +211,9 @@ fn block(tag: Tag, content: String, unended: bool) -> impl Widget {
 }
 
 /// The file, how much changes, and the whole diff in a box that scrolls.
-pub(super) fn change_box(change: &Change, asking: bool) -> impl Widget + use<> {
+pub(super) fn change_box(card: &RunCard, asking: bool) -> Option<impl Widget + use<>> {
+    let change = card.work.change()?;
+    let root = card.administrator || card.privilege == Privilege::Root;
     let hunks = change.hunks().iter().map(|hunk| {
         let blocks = blocks(hunk).into_iter();
         let blocks = blocks.map(|(tag, text, unended)| block(tag, text, unended));
@@ -181,18 +221,24 @@ pub(super) fn change_box(change: &Change, asking: bool) -> impl Widget + use<> {
             .class("copilot-diff-hunk")
             .fill(fragment(blocks.collect::<Vec<_>>()))
     });
-    col().class("copilot-run-line").fill((
-        marked("copilot-edit-path", visible(change.path())),
-        text()
-            .class("copilot-run-long")
-            .content(i18n::bind(size_text(change))),
-        long(change).then(|| text().class("copilot-run-long").content(i18n::bind(SCROLL))),
-        col()
-            .class("copilot-diff")
-            .name(i18n::bind("Changes to the file"))
-            .fill(fragment(hunks.collect::<Vec<_>>())),
-        asking.then(|| text().class("subtle").content(i18n::bind(CHECKS))),
-    ))
+    Some(
+        col().class("copilot-run-line").fill((
+            marked("copilot-edit-path", visible(change.path())),
+            text()
+                .class("copilot-run-long")
+                .content(i18n::bind(size_text(change))),
+            long(change).then(|| text().class("copilot-run-long").content(i18n::bind(SCROLL))),
+            col()
+                .class("copilot-diff")
+                .name(i18n::bind("Changes to the file"))
+                .fill(fragment(hunks.collect::<Vec<_>>())),
+            asking.then(|| text().class("subtle").content(i18n::bind(CHECKS))),
+            asking.then(|| {
+                let kept = if root { ROOT_CHECKS } else { ACCOUNT_CHECKS };
+                text().class("subtle").content(i18n::bind(kept))
+            }),
+        )),
+    )
 }
 
 /// What the file is now, which never says what became of the edit.
@@ -244,7 +290,7 @@ mod tests {
     use std::sync::Arc;
 
     use arcnix_core::automation::copilot::edits::{Edit, plan};
-    use arcnix_core::automation::copilot::executor::{Approval, Output, Work};
+    use arcnix_core::automation::copilot::executor::{Approval, Asks, Output, Password, Work};
     use arcnix_core::automation::copilot::journal::Unresolved;
     use arcnix_core::automation::copilot::server_tools::version_token;
     use arcnix_core::config::model::Language::SimplifiedChinese;
@@ -319,6 +365,7 @@ mod tests {
             "b\n    4 + name = two",
             NO_BREAK,
             CHECKS,
+            ACCOUNT_CHECKS,
             "arcnix @ Test (web.example.net:22)",
         ] {
             assert!(shown.has(text), "{text:?} in {:#?}", shown.bench.texts());
@@ -490,6 +537,66 @@ mod tests {
         ));
     }
 
+    /// Saving as administrator is said in the title, in a line of its own and on the button. sudo's
+    /// password is asked for on the same card, once for each press, and is forgotten after it.
+    #[test]
+    fn an_administrators_save_says_so_and_asks_for_the_password() {
+        let shown = Shown::new();
+        let mut asked = edit("call-1");
+        asked.administrator = true;
+        shown.report(&asked, RunShown::Asking);
+        for text in [
+            "Save this change as administrator?",
+            PATH,
+            ROOT_CHECKS,
+            CHECKS,
+        ] {
+            assert!(shown.has(text), "{text}");
+        }
+        assert!(shown.says("Saves as administrator (root) through sudo"));
+        assert!(!shown.has("Save this change?") && !shown.bench.offers("Save change"));
+        assert!(!shown.bench.types("typed"), "not before sudo asks");
+        shown.bench.press("Save as administrator");
+        shown.bench.press("Save as administrator");
+        assert_eq!(shown.sent().len(), 1);
+
+        for (asks, line) in [
+            (Asks::Needed, "sudo needs the password of arcnix."),
+            (
+                Asks::Rejected,
+                "sudo did not accept that password. Nothing was changed.",
+            ),
+        ] {
+            shown.report(&asked, RunShown::Preparing);
+            asked.password = asks;
+            shown.report(&asked, RunShown::Asking);
+            assert!(shown.has(line), "{line}");
+            assert!(shown.says("Used once, to save this change."));
+            assert!(!shown.says("Nothing ran") && !shown.says("for this command"));
+            shown.bench.press("Save as administrator");
+            assert!(shown.sent().is_empty(), "it needs the password");
+            assert!(shown.bench.types("typed"));
+            shown.bench.press("Save as administrator");
+            let sent = shown.sent();
+            let [Command::ApproveRun(approval)] = sent.as_slice() else {
+                panic!("{sent:?}")
+            };
+            assert_eq!(approval.password, Some(Password::new("typed".into())));
+        }
+        shown.report(&asked, RunShown::Saved);
+        assert!(shown.has("arcnix @ Test (web.example.net:22) · As administrator"));
+        for kind in [
+            Kind::SudoUnavailable,
+            Kind::NoHelper,
+            Kind::HardLinked,
+            Kind::Attributes,
+        ] {
+            shown.report(&asked, RunShown::NotRun(kind));
+            assert!(shown.has("Not saved") && shown.says("Nothing was changed."));
+            assert!(!shown.bench.offers("Save as administrator"), "{kind}");
+        }
+    }
+
     #[test]
     fn a_card_warns_of_root() {
         for (privilege, line) in [
@@ -509,6 +616,9 @@ mod tests {
             };
             shown.report(&asked, RunShown::Asking);
             assert!(shown.has(line));
+            let kept = [ROOT_CHECKS, ACCOUNT_CHECKS].map(|line| shown.has(line));
+            let root = privilege == Privilege::Root;
+            assert_eq!(kept, [root, !root]);
         }
     }
 
@@ -527,7 +637,13 @@ mod tests {
             "Look at the file now",
             "Asking to change a file…",
             "Nothing is changed yet. Arcnix shows you the change again, to save or decline.",
+            "Save this change as administrator?",
+            "Save as administrator",
+            "sudo did not accept that password. Nothing was changed.",
+            "Used once, to save this change. It is not saved and never sent to the AI provider.",
             CHECKS,
+            ROOT_CHECKS,
+            ACCOUNT_CHECKS,
             SCROLL,
             NO_BREAK,
         ]
@@ -545,6 +661,9 @@ mod tests {
             };
             texts.push(privilege_text(&asked).unwrap().into());
         }
+        let mut asked = edit("c");
+        asked.administrator = true;
+        texts.push(privilege_text(&asked).unwrap().into());
         let looks = [
             Found::Result,
             Found::Content,
@@ -578,6 +697,10 @@ mod tests {
                 Kind::NoFiles,
                 Kind::NotSaved,
                 Kind::AccessNotKept,
+                Kind::SudoUnavailable,
+                Kind::NoHelper,
+                Kind::HardLinked,
+                Kind::Attributes,
             ]
             .map(RunShown::NotRun),
         );

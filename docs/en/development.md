@@ -201,20 +201,30 @@ The `copilot-edits` feature lets the copilot ask to change one text file on a se
 
 **What the copilot sends.** The path, the version it read, and passages with their replacements. It never sends a whole file. Arcnix reads the real file again. The file must be the version the copilot read, and each passage must be in it exactly once. If not, no card opens, and the copilot is told to read again. A replacement with a `[redacted` mark is refused, so hidden text is never overwritten by its mark.
 
-**Approval.** The card shows the path, the account, the server with its full host and SSH port, and the exact diff of the real file. The diff may contain lines the copilot never saw. It stays in Arcnix. All of it is in the card, and a change too large for that is refused (256 KB or 4,000 lines). Characters a screen would hide are shown by their code. **Save change** approves that card once. The card warns when the account is root, or when the server does not tell.
+**Approval.** The card shows the path, the account, the server with its full host and SSH port, and the exact diff of the real file. The diff may contain lines the copilot never saw. It stays in Arcnix. All of it is in the card, and a change too large for that is refused (256 KB or 4,000 lines). Characters a screen would hide are shown by their code, as a marked part of their own. The character that begins a code is itself shown as one, so text such as `⟨U+200B⟩` in the file never looks like the hidden character. **Save change** approves that card once. The card warns when the account is root, or when the server does not tell.
 
 **Saving.** The new content is uploaded beside the file and then takes its place in one step. Arcnix compares the file with the approved version before the approval is used, before the upload and right before that step. If the file differs, nothing is written. Arcnix cannot lock the file: a change by someone else between the last comparison and the replacement would be lost, and the card says so.
+
+**Permissions, owner and group** are kept for certain, or the save is not told as one. The uploaded copy is read back with them right before the replacement: if they are not the file's, nothing is changed. The file is read again right after. If they differ then, the card says **Permissions differ** and that the new content is in the file. Arcnix neither repairs this nor tries again, and the same change stays blocked until you press **I checked it**.
+
+**As administrator.** The account's own rights are the default. The copilot can ask to save as administrator, for a file the account may read and not change. That is a request of its own, with its own card: the title and the button say so, and a warning says that this can change any file. A save that failed never turns into one. sudo's password is asked for on that card once sudo wants it, is used once, and goes only to sudo. A save by an account that is root goes the same way, without sudo.
+
+Such a save is done by a fixed program on the server (`save_as_root.py`), which gets the change only once it runs as root. Besides the comparisons above, it checks what SFTP cannot show:
+
+- Kept, and compared before and after the replacement: permissions, owner, group, the access control list, the SELinux label and `user.*` attributes.
+- Refused, with the file as it was: a file with another hard link; set-user-ID, set-group-ID or sticky permissions; the immutable or append-only flag, or any other inode flag a new file there would not have; and any other extended attribute, such as a capability or a signature.
 
 **Result.** The copilot gets a receipt without content. If the server does not confirm the save, the card says **Outcome unknown**. **Look at the file now** tells whether the file currently matches the approved result, the version before the edit, or neither. That never settles the earlier outcome. The same change stays blocked until you press **I checked it**, which approves nothing by itself.
 
 **Limits**
 
-- Only the account's own rights are used. Saving through sudo is not available yet.
+- Saving as root needs a Linux server with Python 3 in `/usr/bin`. The account must be able to read the file itself: Arcnix never reads a file through sudo for the copilot.
 - UTF-8 text of at most 1 MiB with one kind of line ending. No links, and none of the paths the copilot may not read.
 - Creating, deleting, moving and changing permissions are not available.
 - On OpenSSH, replacing a file needs an account that may run commands on a Linux server, as in the built-in editor. For other accounts the save is refused, and the file stays as it was.
-- The save replaces the file: a hard link to the old one keeps the old content, and access control lists are not copied.
-- If the connection is lost during the upload, a `.part` file can stay beside the original.
+- Without root, SFTP shows neither hard links nor access control lists. The save replaces the file: a hard link to the old one keeps the old content, and an access control list is lost. The card says so.
+- A program that has the file open keeps the old one until it opens the file again, as after a save in most editors.
+- If the connection is lost during the upload, a `.part` file can stay beside the original. A save as root that is killed can leave a `.arcnix-…` folder that only root can open.
 
 #### How it works
 
@@ -223,6 +233,7 @@ In `crates/arcnix-core/src/automation/copilot/`:
 - `edits.rs`: makes the new content and its diff together from the real file. The approval's digest covers both.
 - `executor/runs.rs`: edits use the same approval, tickets, journal and single sending step as commands.
 - `server_edits.rs` and `RemoteSession::replace_versioned_file`: compare, upload, compare and replace. Once the server was asked to replace the file, an edit counts as saved only if the server says so and the file then has the approved content. It counts as not saved only if the server refused and the file is still the approved version. Anything else is unknown.
+- `save_as_root.py`: the program for saves as root. `server_runs.rs` starts it as it starts an administrator's command: sign in, wait until it is ready, use up the approval, hand over the change once, and believe only an end that carries the random key.
 - `journal.rs`: the same file as for commands, with the states `applied` and `unchanged`. It holds no path, content or diff.
 
 #### Tests
@@ -234,7 +245,11 @@ python tools/sftp_fixture.py --ready artifacts/sftp-fixture.json
 ARCNIX_TEST_SSH_ADDR=127.0.0.1:<port> ARCNIX_TEST_FIXTURE=$PWD/artifacts/sftp-fixture.json cargo test --locked -p arcnix-core --test copilot_edits_integration -- --ignored --test-threads=1
 ```
 
-`copilot_commands_vm` also saves files through the VM's real sshd.
+`copilot_commands_vm` also saves files through the VM's real sshd and sudo. `save_as_root.py` has tests of its own on real files, with other writers and failures at each step. They need Linux and root, run in CI, and are skipped elsewhere:
+
+```bash
+sudo /usr/bin/python3 -m unittest discover -s tools -p test_copilot_save_as_root.py
+```
 
 ### Copilot preview on Windows x64
 

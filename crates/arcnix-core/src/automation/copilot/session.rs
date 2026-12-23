@@ -286,6 +286,14 @@ fn schema(tool: &str, runs: bool) -> (&'static str, Value) {
                         ),
                     },
                     "reason": text(REASON_MAX_BYTES, "Why the file should change, in one line"),
+                    "administrator": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Whether to save as administrator (sudo), for a file this \
+                                        account may read and not change. Leave it out otherwise. \
+                                        Never set it by yourself after a save failed: ask the \
+                                        person first. They enter any password in Arcnix",
+                    },
                 }),
                 &["path", "version", "edits", "reason"],
             ),

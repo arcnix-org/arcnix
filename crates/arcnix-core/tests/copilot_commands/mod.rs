@@ -101,7 +101,7 @@ impl Connected {
         let mut args = args;
         args["reason"] = json!("A test.");
         let frame = json!({
-            "call_id": format!("call-{n}"), "session_id": "S", "turn_id": "T",
+            "call_id": format!("call-{n}"), "session_id": "S", "turn_id": format!("T-{n}"),
             "tool_call_id": format!("tc-{n}"), "name": tool,
             "args_digest": args_digest(&args), "args": args,
             "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,

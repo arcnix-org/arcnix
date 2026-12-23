@@ -149,6 +149,7 @@ pub enum Args {
         version: String,
         edits: Vec<Edit>,
         reason: String,
+        administrator: bool,
     },
 }
 
@@ -249,7 +250,7 @@ fn declared(tool: &str) -> Option<&'static [&'static str]> {
         "arcnix.command.draft" => &["command", "reason"],
         "arcnix.task.propose" => &["name", "purpose", "script", "administrator"],
         "arcnix.server.run" => &["command", "reason", "administrator", "timeout_secs"],
-        "arcnix.files.edit" => &["path", "version", "edits", "reason"],
+        "arcnix.files.edit" => &["path", "version", "edits", "reason", "administrator"],
         _ => return None,
     })
 }
@@ -324,6 +325,7 @@ pub fn parse(tool: &str, args: &Value) -> Result<Args, Invalid> {
                 version: required(fields.text("version", VERSION_MAX_BYTES)?, "version")?,
                 edits: required(fields.edits("edits")?, "edits")?,
                 reason: required(fields.text("reason", REASON_MAX_BYTES)?, "reason")?,
+                administrator: fields.boolean("administrator")?.unwrap_or(false),
             }
         }
         _ => return Err(Invalid::UnknownTool),
@@ -1177,9 +1179,23 @@ mod tests {
                 json!([{"current": current, "replacement": replacement}]),
             )
         };
-        let Ok(Args::Edit { edits, .. }) = one(json!("a\n\tb"), json!("")) else {
+        let Ok(Args::Edit {
+            edits,
+            administrator,
+            ..
+        }) = one(json!("a\n\tb"), json!(""))
+        else {
             panic!("lines, tabs and deleting are fine")
         };
+        assert!(!administrator, "only when it says so");
+        let asked = with("administrator", json!(true));
+        assert!(matches!(
+            asked,
+            Ok(Args::Edit {
+                administrator: true,
+                ..
+            })
+        ));
         assert_eq!(
             (edits[0].current.as_str(), edits[0].replacement.as_str()),
             ("a\n\tb", "")
@@ -1227,8 +1243,12 @@ mod tests {
                 Invalid::Unknown("content".into()),
             ),
             (
-                with("administrator", json!(true)),
-                Invalid::Unknown("administrator".into()),
+                with("administrator", json!("yes")),
+                Invalid::Type("administrator"),
+            ),
+            (
+                with("sudo_password", json!("x")),
+                Invalid::Unknown("sudo_password".into()),
             ),
         ] {
             assert_eq!(result, Err(invalid));
