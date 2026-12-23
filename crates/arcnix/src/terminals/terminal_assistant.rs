@@ -116,15 +116,6 @@ fn insertable(s: &State) -> Option<&str> {
         .filter(|command| writable(s) && terminal::tab_key(s) == bar.session && typeable(command))
 }
 
-/// Forget the suggestion, explanation and error, and drop a reply on its way.
-pub(crate) fn clear(s: &mut State) {
-    let bar = bar_mut(s);
-    bar.busy = None;
-    bar.command = None;
-    bar.explanation = None;
-    bar.error.clear();
-}
-
 /// Whether a request is on its way.
 pub(crate) fn busy(s: &State) -> bool {
     bar(s).busy.is_some()
@@ -484,12 +475,13 @@ mod tests {
     }
 
     #[test]
-    fn cleared_or_superseded_requests_ignore_late_replies() {
+    fn closed_or_superseded_requests_ignore_late_replies() {
         let mut s = State::new(AppConfig::default(), String::new(), String::new());
         bar_mut(&mut s).busy = Some(2);
         assert!(finish_request(&mut s, 1).is_none());
         assert!(busy(&s));
-        clear(&mut s);
+        // As closing the bar does.
+        bar_mut(&mut s).busy = None;
         assert!(finish_request(&mut s, 2).is_none());
     }
 
