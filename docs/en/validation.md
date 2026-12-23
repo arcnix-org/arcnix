@@ -1,5 +1,13 @@
 # 0.1 Validation Log
 
+## Octoscode on a Server, M3a (2026-12-23)
+
+**Automated checks** on macOS ARM64, all passed: 894 core tests, 342 desktop tests in each of six feature sets, the search and the command over real SSH to the Ubuntu 24.04 VM, and the unchanged Copilot suites.
+
+- **By hand in that VM,** with the published Octoscode 0.3.1 and Octos 2.0.3 and no provider key: the exact command opened Octoscode's first setup screen in a terminal. Without Octos it stopped with a clear error and downloaded nothing.
+- **Found there:** the Octos server Octoscode starts was still running almost seven minutes after the terminal was closed. The dialog says so.
+- Not tested: a real macOS server, the dialog in the running app, and Octoscode with a provider key.
+
 ## Copilot Logs on More Servers, M2d (2026-12-23)
 
 Copilot can now read only the errors of a server's log, and the system logs of macOS and Windows servers, as Investigate can. Each read still asks first and shows the exact redacted lines.
