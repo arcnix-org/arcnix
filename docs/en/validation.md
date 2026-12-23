@@ -1,5 +1,12 @@
 # 0.1 Validation Log
 
+## Investigate Removed, M2d (2026-12-23)
+
+The terminal assistant's Investigate agent is removed; the Copilot covers its reads (processes, services, one service's status, disks and logs) and its task proposals. Ask and Explain are unchanged and keep every provider.
+
+- What differs in the Copilot: log content is sent only after the person allows it, only DeepSeek, OpenAI, Anthropic and Gemini can be used, and one service's status needs a Linux server.
+- Releases are still built without the Copilot, so this must not ship before a release that includes it.
+
 ## Copilot Logs on More Servers, M2d (2026-12-23)
 
 Copilot can now read only the errors of a server's log, and the system logs of macOS and Windows servers, as Investigate can. Each read still asks first and shows the exact redacted lines.

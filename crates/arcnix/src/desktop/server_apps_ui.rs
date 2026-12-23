@@ -446,7 +446,6 @@ pub(crate) enum SessionFollowUp {
     RefreshClock,
     RefreshProcesses,
     RefreshAfterProcessSignal,
-    AgentThink,
     RememberImageOpen(String),
     PickerReadDirectory(String),
     #[cfg(windows)]
@@ -489,9 +488,6 @@ impl Ui {
             }
             Ok(SessionFollowUp::RefreshAfterProcessSignal) => {
                 processes_ui::refresh_after_signal(self);
-            }
-            Ok(SessionFollowUp::AgentThink) => {
-                self.agent_think();
             }
             Ok(SessionFollowUp::RememberImageOpen(path)) => {
                 file_open::remember(
@@ -661,11 +657,6 @@ impl State {
         };
         let result = match process_details_ui::apply(&mut session, target, serial, result) {
             Ok(true) => return Ok(SessionFollowUp::RefreshAfterProcessSignal),
-            Ok(false) => return Ok(SessionFollowUp::None),
-            Err(remaining) => *remaining,
-        };
-        let result = match terminal_agent::apply(&mut session, target, serial, result) {
-            Ok(true) => return Ok(SessionFollowUp::AgentThink),
             Ok(false) => return Ok(SessionFollowUp::None),
             Err(remaining) => *remaining,
         };

@@ -859,9 +859,9 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
         navigation::SettingsSection::Assistant,
         settings_title(),
         Some(if COPILOT_PREVIEW {
-            "Choose one AI provider for the whole application, shared by all servers and by the copilot. Ask, Explain and Investigate send their requests only when you ask: command generation sends your request, operating system and shell names; Explain sends the text you select; Investigate also sends the displayed server results, including processes, services, disk usage and recent logs."
+            "Choose one AI provider for the whole application, shared by all servers and by the copilot. Ask and Explain send their requests only when you ask: command generation sends your request, operating system and shell names; Explain sends the text you select."
         } else {
-            "Choose one AI provider for the whole application, shared by all servers. Command generation sends your request, operating system and shell names; Explain sends the text you select. Investigate also sends the displayed server results, including processes, services, disk usage and recent logs. Requests go to your selected provider only when you ask."
+            "Choose one AI provider for the whole application, shared by all servers. Command generation sends your request, operating system and shell names; Explain sends the text you select. Requests go to your selected provider only when you ask."
         }),
         (),
         col().class("preferences-stack assistant-settings").fill((
@@ -1082,7 +1082,7 @@ fn copilot_disclosures() -> impl Widget {
     col().class("preferences-stack assistant-disclosures").fill((
         text().class("field-label").content(i18n::bind("Providers")),
         text().class("subtle").content(i18n::bind(
-            "The copilot works with DeepSeek, OpenAI, Anthropic and Gemini for now. Other providers keep working in Ask, Explain and Investigate.",
+            "The copilot works with DeepSeek, OpenAI, Anthropic and Gemini for now. Other providers keep working in Ask and Explain.",
         )),
         text().class("field-label").content(i18n::bind("What the copilot sends")),
         text().class("subtle").content(i18n::bind(
@@ -1096,7 +1096,7 @@ fn copilot_disclosures() -> impl Widget {
             "Conversations, their titles and summaries, and the results you allowed are stored on this computer until you use Delete all copilot data. Deleting a single conversation isn't available.",
         )),
         text().class("subtle").content(i18n::bind(
-            "Ask, Explain and Investigate keep working as before. The copilot's rules for what is sent don't apply to them.",
+            "Ask and Explain keep working as before. The copilot's rules for what is sent don't apply to them.",
         )),
     ))
 }
@@ -1579,8 +1579,8 @@ mod tests {
         assert_eq!(request(&a, &keys).unwrap(), (A.into(), "fake-key-b".into()));
     }
 
-    /// Slice 4 follow-up review, finding 2: Test connection, List models, Ask, Explain and
-    /// Investigate read the pair their window shows. A stale or pending request never reaches
+    /// Slice 4 follow-up review, finding 2: Test connection, List models, Ask and
+    /// Explain read the pair their window shows. A stale or pending request never reaches
     /// its network callback, and is not sent to the newer settings either.
     #[test]
     fn stale_and_pending_requests_never_reach_the_network() {

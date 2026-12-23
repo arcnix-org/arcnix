@@ -402,7 +402,7 @@ pub fn read_committed(config_path: &Path, keys: &dyn KeyStore) -> Result<Committ
 
 /// The presets the copilot offers in its first release (owner decision 10, Dec 18): together they
 /// cover every request shape a keyed provider uses. Another preset is added only after it passes
-/// the owner's real-provider checklist. Ask, Explain and Investigate keep every preset.
+/// the owner's real-provider checklist. Ask and Explain keep every preset.
 pub const COPILOT_PRESETS: [&str; 4] = ["deepseek", "openai", "anthropic", "gemini"];
 
 /// Why the copilot cannot use `settings`' provider, if it cannot. Nothing switches to another
@@ -415,7 +415,7 @@ pub fn available(settings: &AiSettings) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "The copilot does not work with {label} yet. Choose DeepSeek, OpenAI, Anthropic or Gemini in Settings to use it. Ask, Explain and Investigate still work with {label}.",
+        "The copilot does not work with {label} yet. Choose DeepSeek, OpenAI, Anthropic or Gemini in Settings to use it. Ask and Explain still work with {label}.",
         label = preset.label
     )
 }
@@ -627,7 +627,7 @@ pub(crate) mod tests {
                         error.contains("DeepSeek, OpenAI, Anthropic or Gemini"),
                         "{error}"
                     );
-                    assert!(error.contains("Ask, Explain and Investigate"), "{error}");
+                    assert!(error.contains("Ask and Explain"), "{error}");
                 }
             }
         }
