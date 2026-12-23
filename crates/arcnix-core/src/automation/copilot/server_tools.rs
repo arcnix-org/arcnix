@@ -371,7 +371,8 @@ pub fn log_query(
         unit: unit.unwrap_or_default().to_owned(),
         priority: if errors_only { Some(3) } else { all },
         period,
-        limit: lines + CONTEXT_LINES,
+        limit: lines,
+        context: CONTEXT_LINES,
     })
 }
 
@@ -846,8 +847,8 @@ mod tests {
         assert_eq!(full[CONTEXT_AFTER], json!([]));
         let query = log_query(HostOs::Linux, Some("nginx.service"), 3, false).unwrap();
         assert_eq!(
-            (query.limit, query.unit.as_str()),
-            (3 + CONTEXT_LINES, "nginx.service")
+            (query.limit, query.context, query.unit.as_str()),
+            (3, CONTEXT_LINES, "nginx.service")
         );
         assert!(matches!(query.period, JournalPeriod::Boot));
         let short = with_log_context(lines(2), 3, true);
@@ -862,13 +863,43 @@ mod tests {
         assert_eq!(errors[CONTEXT_BEFORE], json!(["e1", "e2"]));
     }
 
+    /// A key that starts among the older entries is redacted in the lines asked for, at every count
+    /// a call may ask for: its body alone would not look like one behind a time and a unit.
+    #[test]
+    fn a_key_that_starts_in_the_context_is_redacted_at_every_count() {
+        use super::super::redaction::Redactor;
+        for asked in [1, 300, 301, 500] {
+            let mut all: Vec<_> = (0..asked + CONTEXT_LINES)
+                .map(|i| format!("12:00:00 app.service: line {i}"))
+                .collect();
+            all[CONTEXT_LINES - 2] = "12:00:00 app.service: -----BEGIN PRIVATE KEY-----".into();
+            all[CONTEXT_LINES - 1] = "12:00:00 app.service: MIIEvQIBADANBgkqhkiG9w0B".into();
+            all[CONTEXT_LINES] = "12:00:00 app.service: AQEFAASCBKcwggSjAgEAAoIB".into();
+            if asked > 2 {
+                all[CONTEXT_LINES + 1] = "12:00:00 app.service: -----END PRIVATE KEY-----".into();
+            }
+            for whole in [true, false] {
+                let read = with_log_context(json!({"lines": all}), asked, whole);
+                assert_eq!(read["lines"].as_array().unwrap().len(), asked);
+                let (sent, _) = Redactor::default().content(&read).unwrap();
+                let lines = sent["lines"].as_array().unwrap();
+                assert_eq!(lines.len(), asked);
+                assert!(!sent.to_string().contains("AQEFAASCBKcw"), "{asked}");
+                if asked > 2 {
+                    let last = format!("12:00:00 app.service: line {}", asked + CONTEXT_LINES - 1);
+                    assert_eq!(lines[asked - 1], json!(last));
+                }
+            }
+        }
+    }
+
     /// Each system's own log, bounded, and errors only on request. A unit is never dropped
     /// silently where it cannot be asked for.
     #[test]
     fn each_system_has_its_log_query() {
         let query = |os, errors_only| {
             let query = log_query(os, None, 10, errors_only).unwrap();
-            assert_eq!(query.limit, 10 + CONTEXT_LINES);
+            assert_eq!((query.limit, query.context), (10, CONTEXT_LINES));
             (query.source, query.period, query.priority)
         };
         let (boot, hour) = (JournalPeriod::Boot, JournalPeriod::RecentHour);

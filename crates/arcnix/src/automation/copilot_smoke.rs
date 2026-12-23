@@ -2034,7 +2034,9 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     live.bench.press("Activity log");
     live.until("Saved.");
     let shown = live.bench.texts();
-    assert!(shown.iter().any(|line| line == "File edit"), "{shown:#?}");
+    // The file fixture cannot say who the account is, and the log does not hide that.
+    let title = "File edit · Privileges unknown, possibly root";
+    assert!(shown.iter().any(|line| line == title), "{shown:#?}");
     for private in [hidden.as_str(), "8080", "panel-edit", "Reason"] {
         assert!(
             !shown.iter().any(|line| line.contains(private)),

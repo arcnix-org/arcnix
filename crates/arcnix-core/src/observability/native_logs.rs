@@ -16,6 +16,9 @@ pub(super) fn discover_darwin(remote: &RemoteSession) -> Result<LogCapabilities>
     })
 }
 
+/// Keeps the newest rows of its input that fit in 900,000 bytes, whole and in order.
+const NEWEST_ROWS: &str = "{ row[NR] = $0; size += length($0) + 1; while (size > 900000) { oldest++; size -= length(row[oldest]) + 1; delete row[oldest] } } END { for (i = oldest + 1; i <= NR; i++) print row[i] }";
+
 pub(super) fn darwin_command(query: &LogQuery) -> Result<String> {
     validate_query(query)?;
     ensure!(
@@ -37,6 +40,8 @@ pub(super) fn darwin_command(query: &LogQuery) -> Result<String> {
         _ => "--info --debug",
     };
     // Preserve log's exit status, keep only the latest rows, and exclude oversized JSON records.
+    // Rows are about 1.2 KB each: the oldest are left out where all would exceed what a command
+    // may return.
     // The command is built from fixed options and validated integers.
     Ok(format!(
         r#"
@@ -45,10 +50,11 @@ printf 'ARCNIX_UNIFIED_LOG_V1\n'
 export LC_ALL=C
 /usr/bin/log show --style ndjson --timezone UTC --no-pager --color none --no-loss {interval} {priority} |
   /usr/bin/awk 'length($0) <= 4096' |
-  /usr/bin/tail -n {}
+  /usr/bin/tail -n {} |
+  /usr/bin/awk '{NEWEST_ROWS}'
 ARCNIX_UNIFIED_LOG
 "#,
-        query.limit + 1
+        query.entries() + 1
     ))
 }
 
@@ -94,7 +100,7 @@ pub(super) fn parse_darwin(output: &str, query: &LogQuery) -> Result<LogSnapshot
             message: message.chars().take(4096).collect(),
         });
     }
-    let entries = entries.split_off(entries.len().saturating_sub(query.limit));
+    let entries = entries.split_off(entries.len().saturating_sub(query.entries()));
     Ok(LogSnapshot {
         source: LogSource::Unified,
         entries,
@@ -198,7 +204,7 @@ try {{
 }}
 "#,
         end = end.unwrap_or_default(),
-        limit = query.limit
+        limit = query.entries()
     ))
 }
 
@@ -213,7 +219,7 @@ pub(super) fn read_windows(remote: &RemoteSession, query: &LogQuery) -> Result<L
     let events = json::<Vec<Event>>(remote, &windows_script(query)?, "Windows Event Log")?;
     let entries = events
         .into_iter()
-        .take(query.limit)
+        .take(query.entries())
         .rev()
         .map(|row| LogEntry {
             timestamp: row.timestamp,
@@ -234,4 +240,86 @@ pub(super) fn read_windows(remote: &RemoteSession, query: &LogQuery) -> Result<L
         entries,
         warnings: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::system_logs::read_command;
+    use super::*;
+    use crate::automation::copilot::server_tools::{CONTEXT_LINES, log_query};
+    use crate::connection::host::HostOs;
+
+    /// Every count the copilot may ask for reaches every system's reader with its whole context.
+    #[test]
+    fn copilot_queries_are_accepted_up_to_their_most_lines() {
+        for lines in [1, 300, 301, 500] {
+            for errors_only in [false, true] {
+                let query = |os| log_query(os, None, lines, errors_only).unwrap();
+                let read = lines + CONTEXT_LINES;
+                let linux = read_command(&query(HostOs::Linux)).unwrap();
+                assert!(linux.contains(&format!(" -n {read} ")), "{linux}");
+                let mac = darwin_command(&query(HostOs::MacOs)).unwrap();
+                assert!(mac.contains(&format!("tail -n {} |", read + 1)), "{mac}");
+                let windows = windows_script(&query(HostOs::Windows)).unwrap();
+                assert!(
+                    windows.contains(&format!("-MaxEvents {read} ")),
+                    "{windows}"
+                );
+            }
+        }
+        for os in [HostOs::Linux, HostOs::MacOs, HostOs::Windows] {
+            let query = log_query(os, None, 501, false).unwrap();
+            assert!(read_command(&query).is_err(), "the limit itself stays");
+            assert!(darwin_command(&query).is_err() && windows_script(&query).is_err());
+        }
+    }
+
+    /// The parser keeps the context too, and the newest entries when there are more.
+    #[test]
+    fn unified_log_entries_keep_their_context() {
+        let query = log_query(HostOs::MacOs, None, 500, false).unwrap();
+        let rows: String = (0..705)
+            .map(|i| format!("{{\"eventMessage\":\"m{i}\",\"messageType\":\"Default\"}}\n"))
+            .collect();
+        let entries = parse_darwin(&format!("ARCNIX_UNIFIED_LOG_V1\n{rows}"), &query)
+            .unwrap()
+            .entries;
+        assert_eq!((entries.len(), entries[0].message.as_str()), (700, "m5"));
+    }
+
+    /// Too much output loses its oldest rows, never part of one and never the newest.
+    #[cfg(unix)]
+    #[test]
+    fn the_newest_rows_fit_in_what_a_command_may_return() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let kept = |rows: usize, width: usize| -> Vec<String> {
+            let mut awk = Command::new("awk")
+                .arg(NEWEST_ROWS)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input: String = (0..rows)
+                .map(|i| format!("{i:04}{}\n", "x".repeat(width - 5)))
+                .collect();
+            // All input is read before the first row is written, so neither side waits.
+            awk.stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let output = awk.wait_with_output().unwrap();
+            assert!(output.status.success() && output.stdout.len() <= 900_000);
+            let text = String::from_utf8(output.stdout).unwrap();
+            text.lines().map(str::to_owned).collect()
+        };
+        assert_eq!(kept(701, 1_200).len(), 701);
+        assert!(kept(0, 10).is_empty());
+        let cut = kept(701, 4_000);
+        assert_eq!(cut.len(), 225);
+        assert!(cut[0].starts_with("0476") && cut[224].starts_with("0700"));
+        assert!(cut.iter().all(|row| row.len() == 3_999));
+    }
 }
