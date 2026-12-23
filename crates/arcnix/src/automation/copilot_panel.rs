@@ -3959,6 +3959,11 @@ pub(crate) mod tests {
             }
         }
 
+        /// Shows a dialog or another widget beside the panel.
+        pub(crate) fn mount(&self, widget: impl Widget + 'static) {
+            self.renderer.mount(widget).unwrap();
+        }
+
         /// The nodes a person can see, in order.
         fn visible(&self) -> Vec<glory::render::NodeId> {
             self.renderer.flush().unwrap();

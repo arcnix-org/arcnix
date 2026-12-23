@@ -73,6 +73,10 @@ mod tests {
                 !workflow.contains("copilot-edits"),
                 "{name} must not build file edits"
             );
+            assert!(
+                !workflow.contains("octoscode"),
+                "{name} must not offer Octoscode before it is accepted"
+            );
         }
         let manifest = include_str!("../../Cargo.toml");
         let features = manifest
@@ -88,6 +92,7 @@ mod tests {
         );
         // No gate implies another: removing the preview gate leaves M2a off, M2a leaves M2b off,
         // and M2b leaves M2c off.
+        assert!(features.lines().any(|line| line == "octoscode = []"));
         let gates: Vec<&str> = features
             .lines()
             .map(str::trim)

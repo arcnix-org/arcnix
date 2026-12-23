@@ -151,6 +151,16 @@ impl TerminalState {
     pub(crate) fn tab_ids(&self) -> Vec<u64> {
         self.ids()
     }
+    /// The folder the shown tab is in, as far as its shell reported it.
+    pub(crate) fn current_directory(&self) -> Option<String> {
+        self.active.directory.clone()
+    }
+    /// What waits to be typed into the shown tab, its folder, and whether Enter would follow.
+    #[cfg(test)]
+    pub(crate) fn staged(&self) -> (&str, Option<&str>, bool) {
+        let tab = &self.active;
+        (&tab.paste, tab.directory.as_deref(), tab.submit)
+    }
     pub(crate) fn session_count(&self) -> usize {
         self.background.len() + usize::from(self.active.id > 0)
     }
@@ -608,7 +618,14 @@ impl Ui {
     }
     /// Stage one reviewed line in a fresh shell. Only the user submits it.
     pub(crate) fn terminal_with_command(&self, command: String) {
+        self.terminal_with_command_in(command, None);
+    }
+    /// The same, in `directory` instead of the home folder.
+    pub(crate) fn terminal_with_command_in(&self, command: String, directory: Option<String>) {
         if command.is_empty()
+            || directory
+                .as_deref()
+                .is_some_and(|directory| !directory_supported(directory))
             || command.chars().any(char::is_control)
             || !self.state.with(State::terminal_available)
         {
@@ -633,7 +650,7 @@ impl Ui {
             server_desktop::select_app(s, page);
         });
         // The command is written for the default shell, whatever the current tab runs.
-        self.terminal_open(100, 30, None, None, true);
+        self.terminal_open(100, 30, directory, None, true);
         self.state.revise(|s| s.terminal.paste = command);
     }
 
@@ -1295,6 +1312,7 @@ pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
     let reconnect = ui.clone();
     let assistant = ui.clone();
     let ui_commands = ui.clone();
+    let octoscode = ui.clone();
     row().class("terminal-controls").fill((
         tabs(ui, window),
         text()
@@ -1353,6 +1371,12 @@ pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
                 }))
                 .on_press(move || commands.toggle_terminal_commands())
         },
+        when(state.map(octoscode_ui::offered), move || {
+            let octoscode = octoscode.clone();
+            icon_action("Octoscode", Icon::Code)
+                .class("icon-button terminal-octoscode")
+                .on_press(move || octoscode.open_octoscode())
+        }),
         sapid::button()
             .class("icon-button terminal-overflow")
             .name(i18n::bind("Terminal actions"))

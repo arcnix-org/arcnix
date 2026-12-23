@@ -283,6 +283,26 @@ What limits a turn today: 24 tool calls, 512 KiB of results and 20 minutes. Each
 
 `a_spending_limit_stops_a_turn_without_a_word` in `copilot_runtime_integration.rs` checks this with the real runtime. If it fails with a new version, spending limits are worth another look. What Arcnix needs from Octos: limits and balances over stdio, and an event when one is reached.
 
+### Octoscode on a server (M3a)
+
+The `octoscode` feature adds an **Octoscode** button to the terminal of a connected Linux or macOS server. It is off in every release. It is not part of Copilot: no Copilot feature turns it on, and it turns none of them on.
+
+Octoscode is a separate coding agent with a terminal interface. Arcnix finds it and opens it, and does nothing else:
+
+| | Copilot | Octoscode on a server |
+| --- | --- | --- |
+| Runs | on this computer | on the server, as the signed-in account |
+| Asks before it acts | Arcnix, for every command and edit | Octoscode, by its own `/permissions`; Full Access does not ask |
+| Redaction, activity log | yes | no |
+| Provider key | this computer's credential store | entered in Octoscode, kept on the server |
+| After closing | stops with Arcnix | its Octos server keeps running in the background |
+
+- **Finding it.** The search (`software/octoscode.rs`) asks the account's login shell for `octoscode` and `octos`, then looks in the usual install folders. It runs only `--version` of what it finds, and changes nothing.
+- **Opening it.** The dialog shows the account, whether it is root, the versions and paths, an optional folder, and the exact command. **Open in terminal** types that command into a new tab. Only the person presses Enter.
+- **No download.** Octoscode downloads and runs an Octos server when it finds none. The command sets `OCTOSCODE_NO_AUTO_INSTALL=1`, so it stops with an error instead. The dialog says so before it opens.
+- **No credentials.** Arcnix sends the command line and nothing else: no key, no provider setting and no environment of this computer.
+- **The background server.** Octos 2.0.3 runs as `octos serve --shared`, listens on 127.0.0.1 and outlives the terminal. End the `octos` process to stop it.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.

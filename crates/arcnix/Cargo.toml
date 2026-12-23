@@ -30,6 +30,9 @@ copilot-commands = []
 # Lets the copilot ask to change files (Octos M2c), each change on its own approval. Separate from
 # the gates above. Off in every release until M2c's acceptance criteria pass.
 copilot-edits = []
+# Offers Octoscode in a connected server's terminal (Octos M3a). It is not part of the copilot: no
+# gate above turns it on, and it turns none of them on. Off in every release until it is accepted.
+octoscode = []
 
 [dependencies]
 portable-pty.workspace = true

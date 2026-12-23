@@ -4814,3 +4814,18 @@ Copilot 启动后会显示活动记录。	The activity log shows once the copilo
 已批准，但从未发送。未更改任何内容。	Approved, but never sent. Nothing was changed.
 结果未知。操作可能已全部或部分生效，请在服务器上检查。	Outcome unknown. It may have taken effect in full or in part. Check it on the server.
 从未收到结果。你已将其标记为已检查。	The outcome was never reported. You marked it as checked.
+Octoscode 是在此服务器上运行的独立代理，拥有你当前登录账号的全部权限。	Octoscode is a separate agent that runs on this server, with all the rights of the account you are signed in with.
+Octoscode 是在此服务器上运行的独立代理。此账号是 root，因此它可以更改这里的任何内容。	Octoscode is a separate agent that runs on this server. This account is root, so it can change anything here.
+Octoscode 是在此服务器上运行的独立代理，拥有你当前登录账号的全部权限。Arcnix 无法检查该账号是否为 root。	Octoscode is a separate agent that runs on this server, with all the rights of the account you are signed in with. Arcnix could not check whether that is root.
+Arcnix 不监管它。Copilot 的批准、脱敏和活动记录均不适用。Octoscode 遵循自己的权限模式，你可以在其中用 /permissions 更改。在 Full Access 模式下，它执行操作前不会询问。	Arcnix does not supervise it. Copilot's approvals, redaction and activity log do not apply. Octoscode follows its own permission mode, which you change there with /permissions. In Full Access it does not ask before it acts.
+它使用自己的 AI 服务商密钥，由你在 Octoscode 中输入，并保存在此服务器上。Arcnix 绝不会发送保存在此计算机上的密钥。	It uses its own AI provider key, which you enter in Octoscode and which is kept on this server. Arcnix never sends the key saved on this computer.
+Octoscode 会在此服务器的后台启动一个 Octos 服务器。关闭终端后它可能会继续运行，直到你结束 octos 进程。	Octoscode starts an Octos server in the background here. It can keep running after you close the terminal, until you end the octos process.
+正在此服务器上查找 Octoscode…	Looking for Octoscode on this server…
+未找到此账号可用的 Octoscode。Arcnix 查找了该账号登录 shell 的程序路径以及常用安装文件夹。	Octoscode was not found for this account. Arcnix looked where the account's login shell finds programs, and in the usual install folders.
+未找到 Octoscode 所需的 Octos 服务器。Octoscode 通常会在启动时自动下载；Arcnix 关闭了自动下载，因此除非其设置指定了其他服务器，否则它会报错并停止。	The Octos server that Octoscode needs was not found. Octoscode would normally download it when it starts; Arcnix turns that off, so it will stop with an error unless its settings name another server.
+找到的 Octos 服务器版本过旧，Octoscode 无法使用。请先在服务器上更新它。	The Octos server found is too old for Octoscode. Update it on the server first.
+Arcnix 会将此命令输入新的终端标签页。在其中按 Enter 键即可启动 Octoscode。	Arcnix types this command into a new terminal tab. Press Enter there to start Octoscode.
+重新查找	Look again
+起始文件夹（留空则使用主文件夹）	Folder to start in (empty for the home folder)
+请输入以 / 开头的完整文件夹路径	Enter the folder's full path, starting with /
+Octoscode 响应无效	Invalid Octoscode response

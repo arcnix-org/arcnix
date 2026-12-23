@@ -112,6 +112,8 @@ enum Dialog {
     FirewallChange,
     PortForwardRule,
     PortForwardDelete,
+    /// Octoscode on the connected server.
+    Octoscode,
     TerminalRename {
         id: u64,
     },
@@ -399,6 +401,7 @@ define_state! {
         disks: disks_ui::DiskState = Default::default(),
         compose: compose_ui::ComposeState = Default::default(),
         install: software_install_ui::InstallState = Default::default(),
+        octoscode: octoscode_ui::View = Default::default(),
         software: software::SoftwareState = Default::default(),
         operations: operations::OperationsState = Default::default(),
         metrics: observability::MetricState = Default::default(),
@@ -2542,6 +2545,7 @@ fn app(ui: Ui) -> impl Widget {
                     fragment((
                         resource_ports_ui::dialog(ui.clone()),
                         process_details_ui::dialog(ui.clone()),
+                        octoscode_ui::dialog(ui.clone()),
                     )),
                 )),
                 file_columns::dialog(ui.clone()),

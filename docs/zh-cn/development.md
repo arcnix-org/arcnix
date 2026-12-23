@@ -283,6 +283,26 @@ Arcnix 没有为 Copilot 提供花费限额，因为固定版本的运行时（O
 
 `copilot_runtime_integration.rs` 中的 `a_spending_limit_stops_a_turn_without_a_word` 使用真实运行时检查上述行为。如果它在新版本上失败，就值得重新考虑花费限额。Arcnix 需要 Octos 提供：通过 stdio 读取和设置限额及余额，以及达到限额时的事件。
 
+### 在服务器上使用 Octoscode（M3a）
+
+`octoscode` 功能会在已连接的 Linux 或 macOS 服务器的终端中添加 **Octoscode** 按钮。所有发布版本均关闭此功能。它不属于 Copilot：任何 Copilot 功能都不会启用它，它也不会启用任何 Copilot 功能。
+
+Octoscode 是一个带终端界面的独立编程代理。Arcnix 只负责查找并打开它：
+
+| | Copilot | 服务器上的 Octoscode |
+| --- | --- | --- |
+| 运行位置 | 此计算机 | 服务器，使用当前登录的账号 |
+| 执行操作前询问 | 由 Arcnix 对每条命令和每次编辑询问 | 由 Octoscode 按自己的 `/permissions` 询问；Full Access 不询问 |
+| 脱敏、活动记录 | 有 | 无 |
+| 服务商密钥 | 此计算机的凭据存储 | 在 Octoscode 中输入，保存在服务器上 |
+| 关闭后 | 随 Arcnix 停止 | 其 Octos 服务器继续在后台运行 |
+
+- **查找。**查找功能（`software/octoscode.rs`）先通过账号的登录 shell 查找 `octoscode` 和 `octos`，再查看常用安装文件夹。它只对找到的程序运行 `--version`，不更改任何内容。
+- **打开。**对话框显示账号、是否为 root、版本和路径、可选的文件夹以及确切的命令。**在终端中打开**会将该命令输入新标签页，只有用户自己按 Enter 键才会执行。
+- **不下载。**Octoscode 找不到 Octos 服务器时会下载并运行一个。该命令设置了 `OCTOSCODE_NO_AUTO_INSTALL=1`，因此它会报错并停止。对话框会在打开前说明这一点。
+- **不发送凭据。**Arcnix 只发送这条命令：不发送密钥、服务商设置或此计算机的环境变量。
+- **后台服务器。**Octos 2.0.3 以 `octos serve --shared` 运行，监听 127.0.0.1，并在终端关闭后继续运行。结束 `octos` 进程即可停止它。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

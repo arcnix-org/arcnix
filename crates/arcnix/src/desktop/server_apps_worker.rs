@@ -55,6 +55,8 @@ pub enum Action {
         query: Option<String>,
     },
     ComposeList,
+    /// Whether the server has Octoscode, and which. Changes nothing.
+    Octoscode,
     ReadPreferences,
     #[cfg(windows)]
     ReadCookies(String),
@@ -183,6 +185,7 @@ pub enum Reply {
     AgentSystem(arcnix_core::connection::host::HostOs),
     AgentStopped,
     ShellHistory(Vec<String>),
+    Octoscode(Box<arcnix_core::software::octoscode::Found>),
     ProcessDetails(Box<arcnix_core::observability::process_actions::Details>),
     ProcessSignal(arcnix_core::observability::process_actions::Outcome),
     SoftwarePackages(Vec<arcnix_core::software::packages::Package>),
@@ -333,6 +336,9 @@ pub fn handle(
         Action::DeviceInfo => Reply::DeviceInfo(
             arcnix_core::desktop::device_info::DeviceInfo::read_remote(session)?,
         ),
+        Action::Octoscode => {
+            Reply::Octoscode(Box::new(arcnix_core::software::octoscode::find(session)?))
+        }
         Action::SystemUpdate => {
             Reply::SystemUpdate(arcnix_core::software::system_update::read(session)?)
         }
