@@ -831,7 +831,10 @@ pub(crate) mod tests {
 
         let first = pool.take_ready(4);
         assert_eq!(first.len(), 4);
-        assert_eq!(wakeups.load(Ordering::SeqCst), 2, "more wait: woken again");
+        // By this thread, or by a reader that took the room first and is about to.
+        until("more wait: woken again", || {
+            wakeups.load(Ordering::SeqCst) == 2
+        });
         // Four taken, three were waiting: one slot is left.
         until("the waiting readers take the room", || pool.pending() == 0);
         assert_eq!(pool.ready(), COMPLETIONS - 1);
