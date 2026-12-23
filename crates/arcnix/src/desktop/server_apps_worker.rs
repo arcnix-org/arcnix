@@ -55,10 +55,12 @@ pub enum Action {
         query: Option<String>,
     },
     ComposeList,
-    /// Whether the server has Octoscode, and which. Changes nothing.
+    /// Whether the server has Octoscode, and where. Runs nothing it finds, and changes nothing.
     Octoscode,
     /// Puts the reviewed installation script in a file for the person to run. Installs nothing.
     OctoscodeInstaller(Box<arcnix_core::software::octoscode_install::Installation>),
+    /// Runs `--version` of the programs that were found and shown.
+    OctoscodeVersions(Box<arcnix_core::software::octoscode::Found>),
     ReadPreferences,
     #[cfg(windows)]
     ReadCookies(String),
@@ -346,6 +348,9 @@ pub fn handle(
         Action::OctoscodeInstaller(installation) => Reply::OctoscodeInstaller(
             arcnix_core::software::octoscode_install::stage(session, &installation)?,
         ),
+        Action::OctoscodeVersions(found) => Reply::Octoscode(Box::new(
+            arcnix_core::software::octoscode::check(session, &found)?,
+        )),
         Action::SystemUpdate => {
             Reply::SystemUpdate(arcnix_core::software::system_update::read(session)?)
         }

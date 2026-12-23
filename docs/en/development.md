@@ -297,7 +297,8 @@ Octoscode is a separate coding agent with a terminal interface. Arcnix finds it 
 | Provider key | this computer's credential store | entered in Octoscode, kept on the server |
 | After closing | stops with Arcnix | its Octos server keeps running in the background |
 
-- **Finding it.** The search (`software/octoscode.rs`) asks the account's login shell for `octoscode` and `octos`, then looks in the usual install folders. It runs only `--version` of what it finds, and changes nothing.
+- **Finding it.** The search (`software/octoscode.rs`) asks the account's login shell for `octoscode` and `octos`, then looks in the usual install folders. It finds paths only: it runs nothing it finds, and changes nothing.
+- **Checking versions.** **Check versions** in the dialog runs `--version` of exactly the paths shown, once each. Nothing does this by itself, and opening Octoscode does not need it. An Octos that is too old is only known after the check.
 - **Opening it.** The dialog shows the account, whether it is root, the versions and paths, an optional folder, and the exact command. **Open in terminal** types that command into a new tab. Only the person presses Enter.
 - **No download.** Octoscode downloads and runs an Octos server when it finds none. The command sets `OCTOSCODE_NO_AUTO_INSTALL=1`, so it stops with an error instead. The dialog says so before it opens.
 - **No credentials.** Arcnix sends the command line and nothing else: no key, no provider setting and no environment of this computer.
@@ -308,9 +309,10 @@ Octoscode is a separate coding agent with a terminal interface. Arcnix finds it 
 When Octoscode or Octos is missing, the dialog offers **Review installation** (`software/octoscode_install.rs`) on Linux servers with an x86-64 or ARM64 processor.
 
 - **Fixed packages.** Octoscode 0.3.1 and Octos 2.0.3, from the publisher's GitHub releases, with their SHA-256 digests in the script. To move to new versions, change the constants and the digests together, and check the glibc each needs.
-- **Read first.** The dialog shows the whole script. **Put in terminal** saves exactly that text in a private file in the home folder and types the line that runs it into a new tab. Only the person presses Enter. If they never do, the file `~/.arcnix-octoscode.*` stays there.
+- **Read first.** The dialog shows the whole script. **Put in terminal** saves exactly that text in a private file in the home folder and types a line into a new tab. That line reads the file once, checks its SHA-256 digest against the script that was shown, and runs what it checked. It removes the file, and ends with the script's own exit status. A file that was changed is not run and stays for inspection. Only the person presses Enter. If they never do, the file `~/.arcnix-octoscode.*` stays there.
 - **For one account.** Programs go to `~/.local/bin/octoscode` and `~/.octos/bin`. The script uses no sudo, starts no service, changes no shell profile, sets up no provider key and replaces nothing. It does not use a server task, because those start through sudo.
-- **All or nothing.** Everything is downloaded, checked and tried in a temporary folder before anything is put in place. A failure removes that folder.
+- **All or nothing.** Everything is downloaded, checked and tried in a temporary folder before anything is put in place. If one program can't be put in place, what this run already placed is taken back. A file is removed only while it is still the one this run made, and a folder only if this run made it and it is empty. `kill -9` or a power loss in that last moment can still leave part of it.
+- **Nothing is overwritten.** Files are put in place as hard links, which the system refuses to make where something exists, even if it appeared a moment before. `~/.octos` and `~/.local` must therefore be on the same file system as the home folder; otherwise the installation fails and changes nothing.
 - **Requirements.** glibc 2.38 for Octos (Ubuntu 24.04, Debian 13) or 2.35 when only Octoscode is missing, 600 MB of free space, curl or wget, and xz. Older systems, musl and other processors get an explanation instead.
 - **Removing it.** End the `octos` process, then delete the two paths above. `~/.octos` also holds Octos's profiles, sessions and provider key.
 

@@ -52,7 +52,11 @@ printf '#!/bin/sh\n[ "$1" = --version ] && { echo "octoscode 0.3.1 (test)"; exit
 printf '#!/bin/sh\necho "octos 2.0.3"\n' > "$HOME/.octos/bin/octos"
 chmod 700 "$HOME/.local/bin/octoscode" "$HOME/.octos/bin/octos""#;
     remote.exec(put)?;
-    let found = octoscode::find(&remote);
+    let shown = octoscode::find(&remote);
+    let found = shown
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))
+        .and_then(|shown| octoscode::check(&remote, shown));
     let opened = found
         .as_ref()
         .ok()
@@ -62,7 +66,8 @@ chmod 700 "$HOME/.local/bin/octoscode" "$HOME/.octos/bin/octos""#;
     remote.exec(
         r#"rm -f "$HOME/.local/bin/octoscode" "$HOME/.octos/bin/octos"; rmdir "$HOME/.local/bin" "$HOME/.local" "$HOME/.octos/bin" "$HOME/.octos" 2>/dev/null || :"#,
     )?;
-    let found = found?;
+    let (shown, found) = (shown?, found?);
+    assert_eq!((shown.checked, shown.backend()), (false, Backend::Unknown));
     let octoscode = found.octoscode.as_ref().context("not found")?;
     assert_eq!(octoscode.path, "/home/free/.local/bin/octoscode");
     assert_eq!(octoscode.version, Some(Version::new(0, 3, 1)));
@@ -92,14 +97,16 @@ fn it_is_installed_by_the_reviewed_script() -> Result<()> {
     ensure!(installation.octoscode && installation.octos);
 
     let line = stage(&remote, &installation)?;
-    let saved = line.split('\'').nth(1).context("the script's path")?;
+    let saved = line.split("octoscode-install '").nth(1);
+    let saved = saved.and_then(|rest| rest.split('\'').next());
+    let saved = saved.context("the script's path")?;
     let saved = remote.exec(&format!("stat -c %a '{saved}'; cat '{saved}'"))?;
     assert_eq!(saved.stdout, format!("600\n{}", installation.script));
     let run = |line: &str| -> Result<String> {
         let log = "/var/tmp/arcnix-octoscode-install.log";
         remote.exec(&format!(
             "rm -f {log}; nohup sh -c {} > {log} 2>&1 < /dev/null &",
-            quote(&format!("{line}; echo ENDED"))
+            quote(&format!("{line}; echo \"status $?\"; echo ENDED"))
         ))?;
         for _ in 0..300 {
             let said = remote.exec(&format!("cat {log}"))?.stdout;
@@ -111,8 +118,22 @@ fn it_is_installed_by_the_reviewed_script() -> Result<()> {
         }
         anyhow::bail!("the installation did not end")
     };
+    // Octos is taken back when Octoscode has nowhere to go.
+    remote.exec("echo mine > \"$HOME/.local\"")?;
+    let undone = run(&stage(&remote, &installation)?)?;
+    let kept = remote
+        .exec("cat \"$HOME/.local\" && rm \"$HOME/.local\"")?
+        .stdout;
+    let after_undone = remote.exec(left)?.stdout;
+    // A script that was changed after it was read is not run.
+    let changed = stage(&remote, &installation)?;
+    let file = changed.split("octoscode-install '").nth(1);
+    let file = file.and_then(|rest| rest.split('\'').next());
+    let file = file.context("the script's path")?;
+    let refused = remote.exec(&format!("echo 'exit 0' >> '{file}'; {changed}"))?;
+    remote.exec(&format!("rm -f '{file}'"))?;
     let said = run(&line)?;
-    let found = octoscode::find(&remote)?;
+    let found = octoscode::check(&remote, &octoscode::find(&remote)?)?;
     // A second run of the same script refuses, and changes nothing.
     let again = run(&stage(&remote, &installation)?)?;
     let running = remote.exec("pgrep -u \"$(id -u)\" -x octos || :")?.stdout;
@@ -121,7 +142,17 @@ fn it_is_installed_by_the_reviewed_script() -> Result<()> {
         "rm -rf \"$HOME/.octos\" \"$HOME/.local/bin/octoscode\"; rmdir \"$HOME/.local/bin\" \"$HOME/.local\"",
     )?;
 
+    assert!(undone.contains("/.local cannot be made"), "{undone}");
+    assert!(undone.contains("status 1\n") && kept == "mine\n");
+    let without_line = |text: &str| -> Vec<String> {
+        let own = |line: &&str| !line.contains("/.arcnix-octoscode.");
+        text.lines().filter(own).map(str::to_owned).collect()
+    };
+    assert_eq!(without_line(&after_undone), without_line(&before));
+    assert_eq!(refused.exit_code, 1);
+    assert!(refused.stderr.contains("is not the script you read"));
     assert!(said.contains("Installed Octoscode"), "{said}");
+    assert!(said.contains("status 0\n") && again.contains("status 1\n"));
     let version = |program: &Option<octoscode::Program>| program.as_ref()?.version.clone();
     assert_eq!(version(&found.octoscode), Some(OCTOSCODE_VERSION), "{said}");
     assert_eq!(version(&found.octos), Some(OCTOS_VERSION));
