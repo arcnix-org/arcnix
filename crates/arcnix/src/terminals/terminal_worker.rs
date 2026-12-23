@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arcnix_core::config::model::ServerProfile;
 use arcnix_core::connection::local_shells::{self, WindowsProfile};
@@ -11,6 +11,7 @@ use arcnix_core::connection::remote::PendingConnection;
 use arcnix_core::connection::terminal::{Pty, TerminalMode, TerminalSessionOpener};
 use zeroize::Zeroizing;
 
+use super::terminal_colors::{Colors, Question, Questions};
 use crate::worker::{Response, Update};
 
 pub const OUTPUT_WINDOW: usize = 256 * 1024;
@@ -141,6 +142,8 @@ struct Pending {
 #[derive(Clone)]
 pub struct InputPort {
     pending: Arc<Mutex<Pending>>,
+    /// The colours the session is shown in, once the interface said them.
+    colors: Arc<Mutex<Option<Colors>>>,
     wake: mpsc::SyncSender<()>,
     stop: Arc<AtomicBool>,
 }
@@ -150,6 +153,7 @@ impl InputPort {
         (
             Self {
                 pending: Arc::default(),
+                colors: Arc::default(),
                 wake,
                 stop,
             },
@@ -164,6 +168,22 @@ impl InputPort {
         pending.input.extend(bytes);
         self.notify();
         true
+    }
+    #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self::new(Arc::default()).0
+    }
+    #[cfg(test)]
+    pub(super) fn shown_in(&self) -> Option<Colors> {
+        *self.colors.lock().unwrap()
+    }
+    pub(super) fn show_in(&self, colors: Colors) {
+        *self.colors.lock().unwrap() = Some(colors);
+    }
+    /// Answers a program's question behind what was typed so far, if the colours are known.
+    fn answer(&self, question: Question) -> bool {
+        let colors = *self.colors.lock().unwrap();
+        colors.is_some_and(|colors| self.write(colors.answer(question).as_bytes()))
     }
     fn resize(&self, columns: u32, rows: u32) {
         self.pending.lock().unwrap().resize = Some((columns, rows));
@@ -203,6 +223,34 @@ impl InputPort {
             }
         }
         Ok(())
+    }
+}
+
+/// What a session's thread keeps between its turns.
+#[derive(Default)]
+struct Turns {
+    unconsumed: usize,
+    retry: Option<Vec<u8>>,
+    questions: Questions,
+}
+impl Turns {
+    /// One turn: writes what waits, and reads what the interface has room for. Questions about the
+    /// terminal's colours are answered here, not by the interface (see `terminal_colors`).
+    fn take(
+        &mut self,
+        input: &InputPort,
+        terminal: &mut dyn TerminalIo,
+        now: Instant,
+    ) -> anyhow::Result<arcnix_core::connection::terminal::Output> {
+        input.flush(terminal, &mut self.retry, &mut self.unconsumed)?;
+        let room = OUTPUT_WINDOW.saturating_sub(self.unconsumed).min(16_384);
+        let mut output = terminal.poll(room)?;
+        let answer = |question| input.answer(question);
+        let ended = output.exit_code.is_some();
+        output.bytes = self.questions.read(&output.bytes, now, answer);
+        output.bytes.extend(self.questions.release(now, ended));
+        self.unconsumed += output.bytes.len();
+        Ok(output)
     }
 }
 
@@ -384,18 +432,15 @@ fn spawn_session(
         {
             return;
         }
-        let mut unconsumed = 0usize;
-        let mut retry = None;
+        let mut turns = Turns::default();
         while current(&credentials, &generation, &stop) {
             let result: anyhow::Result<()> = (|| {
                 let _ = rx.recv_timeout(Duration::from_millis(12));
                 if !current(&credentials, &generation, &stop) {
                     return Ok(());
                 }
-                input.flush(terminal.as_mut(), &mut retry, &mut unconsumed)?;
-                let output = terminal.poll(OUTPUT_WINDOW.saturating_sub(unconsumed).min(16_384))?;
+                let output = turns.take(&input, terminal.as_mut(), Instant::now())?;
                 if !output.bytes.is_empty() {
-                    unconsumed += output.bytes.len();
                     anyhow::ensure!(
                         publish(
                             &events,
@@ -670,6 +715,89 @@ mod tests {
         }
         assert_eq!(pty.received, format!("{text}end").as_bytes());
         assert_eq!(unconsumed, OUTPUT_WINDOW - 256 * 5);
+        Ok(())
+    }
+
+    /// Octoscode 0.3.1 as it starts: it asks for both colours, waits 100 ms for the answers, and
+    /// takes whatever comes later for typing, without the escape characters.
+    #[derive(Default)]
+    struct Octoscode {
+        clock: Duration,
+        asked: bool,
+        reply: Vec<u8>,
+        colors: bool,
+        composer: Vec<u8>,
+    }
+    const ASKED: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+    impl TerminalIo for Octoscode {
+        fn try_input(&mut self, bytes: Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
+            if self.clock <= Duration::from_millis(100) && !self.colors {
+                self.reply.extend(bytes);
+                self.colors = self.reply.iter().filter(|byte| **byte == b'\\').count() == 2;
+            } else {
+                let text = String::from_utf8(bytes)?;
+                let text = text.replace("\x1b]", "").replace("\x1b\\", "");
+                self.composer.extend(text.bytes());
+            }
+            Ok(None)
+        }
+        fn resize(&mut self, _: u32, _: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self, _: usize) -> anyhow::Result<arcnix_core::connection::terminal::Output> {
+            let first = !std::mem::replace(&mut self.asked, true);
+            Ok(arcnix_core::connection::terminal::Output {
+                bytes: if first { ASKED.to_vec() } else { Vec::new() },
+                exit_code: None,
+            })
+        }
+    }
+
+    /// Runs it for a second while the page answers 400 ms after it got a question, as xterm does,
+    /// and the person types at 300 and 600 ms.
+    fn start_octoscode(colors: Option<Colors>) -> anyhow::Result<Octoscode> {
+        let (port, _wake) = InputPort::new(Arc::default());
+        if let Some(colors) = colors {
+            port.show_in(colors);
+        }
+        let (mut program, mut turns) = (Octoscode::default(), Turns::default());
+        let (start, tick) = (Instant::now(), Duration::from_millis(10));
+        let (mut page, mut late) = (Vec::new(), None);
+        for turn in 0..100 {
+            let clock = tick * turn;
+            program.clock = clock;
+            let output = turns.take(&port, &mut program, start + clock)?;
+            page.extend(output.bytes);
+            if late.is_none() && page.ends_with(ASKED) {
+                late = Some(turn + 40);
+            }
+            if late == Some(turn) {
+                let light = Colors::of(Default::default(), false);
+                assert!(port.write(light.answer(Question::Foreground).as_bytes()));
+                assert!(port.write(light.answer(Question::Background).as_bytes()));
+            }
+            match turn {
+                30 => assert!(port.write("say 10;rgb:".as_bytes())),
+                60 => assert!(port.write("2525/3333/4141 中文\r".as_bytes())),
+                _ => {}
+            }
+        }
+        Ok(program)
+    }
+
+    #[test]
+    fn a_late_page_does_not_type_the_colors_into_a_program() -> anyhow::Result<()> {
+        // Without the colours only the page can answer: this is what the person saw.
+        let before = start_octoscode(None)?;
+        let late = "10;rgb:2525/3333/414111;rgb:eded/f1f1/f5f5";
+        assert!(!before.colors);
+        assert!(String::from_utf8(before.composer)?.contains(late));
+
+        // With them the program has its answer in time, and gets every typed byte and no other.
+        let now = start_octoscode(Some(Colors::of(Default::default(), false)))?;
+        assert!(now.colors);
+        let typed = "say 10;rgb:2525/3333/4141 中文\r";
+        assert_eq!(String::from_utf8(now.composer)?, typed);
         Ok(())
     }
 

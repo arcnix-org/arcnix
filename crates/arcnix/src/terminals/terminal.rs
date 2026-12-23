@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
+use super::terminal_colors;
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{close_action, icon_action};
 use crate::terminal_worker::{Action as TerminalAction, Event as TerminalEvent};
@@ -114,6 +115,13 @@ impl TerminalState {
             Some(&mut self.active)
         } else {
             self.background.iter_mut().find(|session| session.id == id)
+        }
+    }
+    /// Lets the running sessions answer programs that ask for the colours their xterm shows.
+    fn show_in(&self, colors: terminal_colors::Colors) {
+        let sessions = self.background.iter().chain([&self.active]);
+        for port in sessions.filter_map(|session| session.input_port.as_ref()) {
+            port.show_in(colors);
         }
     }
     fn ids(&self) -> Vec<u64> {
@@ -1383,6 +1391,35 @@ pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
             .fill(icons::glyph(Icon::More)),
     ))
 }
+/// What `terminal.js` gets of the shown terminal. The sessions' threads get the colours in it with
+/// it, so both answer programs with the same ones.
+fn page_state(s: &State) -> String {
+    let prefs = &server_apps_ui::current(s).app_settings;
+    let dark = prefs.terminal.theme.is_dark(s.system_dark);
+    let palette = prefs.terminal.palette;
+    s.terminal
+        .show_in(terminal_colors::Colors::of(palette, dark));
+    serde_json::to_string(&Metadata {
+        dark,
+        palette,
+        font_family: prefs.terminal.font_family.css(),
+        font_size: prefs.terminal.font_size,
+        cursor_style: prefs.terminal.cursor_style,
+        cursor_blink: prefs.terminal.cursor_blink,
+        epoch: s.epoch,
+        id: s.terminal.id,
+        status: s.terminal.status,
+        clear: s.terminal.clear,
+        paste: &s.terminal.paste,
+        paste_revision: s.terminal.paste_revision,
+        submit: s.terminal.submit,
+        input_ack: s.terminal.input_ack,
+        sessions: s.terminal.ids(),
+        command: &s.terminal.command,
+    })
+    .unwrap_or_default()
+}
+
 fn packets(state: Cage<State>, window: u32) -> impl Widget {
     col().class("terminal-packets").fill(
         each(state.map(move |s| {
@@ -1527,28 +1564,9 @@ fn page(ui: Ui, window: u32) -> impl Widget {
                         handle_input(&bridge, value);
                     }
                 }),
-            text().class("terminal-state").content(state.map(|s| {
-                let prefs = &server_apps_ui::current(s).app_settings;
-                serde_json::to_string(&Metadata {
-                    dark: prefs.terminal.theme.is_dark(s.system_dark),
-                    palette: prefs.terminal.palette,
-                    font_family: prefs.terminal.font_family.css(),
-                    font_size: prefs.terminal.font_size,
-                    cursor_style: prefs.terminal.cursor_style,
-                    cursor_blink: prefs.terminal.cursor_blink,
-                    epoch: s.epoch,
-                    id: s.terminal.id,
-                    status: s.terminal.status,
-                    clear: s.terminal.clear,
-                    paste: &s.terminal.paste,
-                    paste_revision: s.terminal.paste_revision,
-                    submit: s.terminal.submit,
-                    input_ack: s.terminal.input_ack,
-                    sessions: s.terminal.ids(),
-                    command: &s.terminal.command,
-                })
-                .unwrap_or_default()
-            })),
+            text()
+                .class("terminal-state")
+                .content(state.map(page_state)),
             packets(state, window),
             row().class("terminal-body").fill((
                 view()
@@ -1573,6 +1591,36 @@ fn page(ui: Ui, window: u32) -> impl Widget {
 #[cfg(test)]
 mod reply_tests {
     use super::*;
+
+    /// Every tab answers with the colours the page was last given, also after a theme change.
+    #[test]
+    fn programs_get_the_colors_the_page_shows() {
+        use arcnix_core::desktop::server_apps::TerminalPalette;
+        use terminal_colors::Colors;
+
+        let mut s = State::new(Default::default(), "/".into(), String::new());
+        let port = terminal_worker::InputPort::for_test();
+        s.terminal.active.id = 1;
+        s.terminal.active.input_port = Some(port.clone());
+        let behind = terminal_worker::InputPort::for_test();
+        s.terminal.background.push(SessionState {
+            id: 2,
+            input_port: Some(behind.clone()),
+            ..Default::default()
+        });
+        assert_eq!(port.shown_in(), None);
+        let mut seen = Vec::new();
+        for dark in [true, false] {
+            s.system_dark = dark;
+            let page: serde_json::Value = serde_json::from_str(&page_state(&s)).unwrap();
+            let palette: TerminalPalette = serde_json::from_value(page["palette"].clone()).unwrap();
+            let colors = Colors::of(palette, page["dark"].as_bool().unwrap());
+            assert_eq!(port.shown_in(), Some(colors));
+            assert_eq!(behind.shown_in(), Some(colors));
+            seen.push(colors);
+        }
+        assert_ne!(seen[0], seen[1]);
+    }
 
     #[test]
     fn terminal_packets_and_fallback_notices_belong_to_the_worker_session() {
