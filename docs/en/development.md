@@ -271,6 +271,18 @@ sudo /usr/bin/python3 -m unittest discover -s tools -p test_copilot_save_edit.py
 
 The journal now also records whether an operation was a command or an edit. Entries from before that show **Command or file edit** where the outcome doesn't tell. `Journal::log` makes the log, `Supervisor::log_changed` reports it when a record was written, and `copilot_log.rs` shows it.
 
+### Copilot spending limits (not available)
+
+Arcnix offers no spending limit for the copilot, because the pinned runtime (Octos 2.1.0) cannot keep one reliably for an application like Arcnix:
+
+- Its spending limits belong to a signed-in profile owner. Over stdio, which Arcnix uses, they are not offered, and reading or setting them is refused.
+- A limit written into the profile file is enforced, but a turn that reaches it only waits. No request goes out, and the runtime sends no event, no error and no question. Arcnix could not tell this from a slow provider, show what was spent, or let you go on.
+- It counts at prices someone has to enter for the exact model. Without them every message fails. By its source it can price only OpenAI-style requests, so not Anthropic or Gemini.
+
+What limits a turn today: 24 tool calls, 512 KiB of results and 20 minutes. Each reply shows its token use. Set a hard limit with the provider, for example on the API key.
+
+`a_spending_limit_stops_a_turn_without_a_word` in `copilot_runtime_integration.rs` checks this with the real runtime. If it fails with a new version, spending limits are worth another look. What Arcnix needs from Octos: limits and balances over stdio, and an event when one is reached.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.

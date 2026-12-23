@@ -1259,3 +1259,102 @@ fn an_edit_is_saved_only_on_arcnixs_own_approval() -> Result<()> {
     assert!(!journal.contains("marker") && !journal.contains("app.conf"));
     Ok(())
 }
+
+/// Why Arcnix offers no spending limit (M2d). Over stdio the pinned runtime neither offers its
+/// limits nor lets anyone read or set them. A limit written into its profile is kept, but a turn
+/// that reaches it only waits: no request is sent, and nothing says why or asks. When a new pin
+/// fails here, look at spending limits again.
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_BINARY, the pinned Octos runtime"]
+fn a_spending_limit_stops_a_turn_without_a_word() -> Result<()> {
+    let stub = Stub::start()?;
+    let root = tempfile::tempdir()?;
+    let layout = Layout::open(&root.path().join("apps").join("octos"))?;
+    let binary = binary(&layout)?;
+    let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
+    owner.configure(&settings_for(&stub, root.path())?)?;
+    let mut profile: Value = serde_json::from_slice(&fs::read(layout.profile_path())?)?;
+    profile["config"]["spend_limits"] = json!({
+        "daily_microusd": 10,
+        "per_session_microusd": null,
+        "model_pricing": {"mock-model": {"input_per_million": 1.0, "output_per_million": 2.0}},
+    });
+    fs::write(layout.profile_path(), serde_json::to_vec(&profile)?)?;
+    let runtime_dir = socket_directory()?;
+    let env = child_env(&layout, runtime_dir.as_deref(), Some(FAKE_KEY));
+    let (runtime, events) = Connection::spawn(&mut command(&binary, &layout, &env))?;
+    let call = |method: &str, params: Value| runtime.call(method, params, TIMEOUT);
+
+    // Not offered, also to a client that asks for it.
+    let mut hello = handshake::client_hello("contract");
+    let features = hello["supported_features"].as_array_mut().unwrap();
+    features.push(json!("spend.limits.v1"));
+    call("client_hello", hello)?;
+    let offered = call("config/capabilities/list", json!({}))?.to_string();
+    assert!(
+        offered.contains("turn/start") && !offered.contains("spend"),
+        "{offered}"
+    );
+    let target = json!({"kind": "profile"});
+    let limits = json!({"daily_microusd": null, "per_session_microusd": null});
+    let set = json!({"target": target, "expected_revision": 0, "limits": limits});
+    for (method, params) in [
+        ("spend/limits/get", json!({"target": target})),
+        ("spend/limits/set", set),
+    ] {
+        let refused = call(method, params).expect_err(method).to_string();
+        assert!(refused.contains("not supported"), "{method}: {refused}");
+    }
+
+    let session = format!("_main:api:{}", uuid_v4());
+    call(
+        "session/open",
+        json!({"session_id": session, "profile_id": "_main", "work_mode": "chat"}),
+    )?;
+    call(
+        "session/tool_list/set",
+        json!({"session_id": session, "generic_tools": ["ask_user_question"]}),
+    )?;
+    let turn = uuid_v4();
+    let input = json!([{"kind": "text", "text": "hello"}]);
+    call(
+        "turn/start",
+        json!({"session_id": session, "turn_id": turn, "input": input}),
+    )?;
+    // A turn within its limit ends in well under a second here.
+    let mut told = Vec::new();
+    let mut listen = |time: Duration| {
+        let until = Instant::now() + time;
+        while let Ok(event) = events.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            // `session/open` lists what the runtime offers, checked above.
+            if let Event::Inbound(inbound) = event
+                && inbound.method != "session/open"
+            {
+                told.push(format!("{} {}", inbound.method, inbound.params));
+            }
+        }
+        told.join("\n").to_lowercase()
+    };
+    let before = listen(Duration::from_secs(8));
+    assert!(before.contains("turn/started"), "{before}");
+    for word in [
+        "turn_terminal",
+        "approval/requested",
+        "spend",
+        "limit reached",
+    ] {
+        assert!(!before.contains(word), "{word}: {before}");
+    }
+    assert!(stub.completions().is_empty(), "held back before it is sent");
+    let stopped = call(
+        "turn/interrupt",
+        json!({"session_id": session, "turn_id": turn}),
+    )?;
+    assert_eq!(stopped["interrupted"], json!(true), "{stopped}");
+    let after = listen(Duration::from_secs(3));
+    assert!(!after.contains("spend"), "still no reason: {after}");
+    assert!(stub.completions().is_empty());
+    runtime.stop(Duration::from_secs(10))?;
+    owner.delete_all(runtime_dir.as_deref())?;
+    Ok(())
+}
