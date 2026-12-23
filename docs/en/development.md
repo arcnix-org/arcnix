@@ -303,6 +303,17 @@ Octoscode is a separate coding agent with a terminal interface. Arcnix finds it 
 - **No credentials.** Arcnix sends the command line and nothing else: no key, no provider setting and no environment of this computer.
 - **The background server.** Octos 2.0.3 runs as `octos serve --shared`, listens on 127.0.0.1 and outlives the terminal. End the `octos` process to stop it.
 
+#### Installing it
+
+When Octoscode or Octos is missing, the dialog offers **Review installation** (`software/octoscode_install.rs`) on Linux servers with an x86-64 or ARM64 processor.
+
+- **Fixed packages.** Octoscode 0.3.1 and Octos 2.0.3, from the publisher's GitHub releases, with their SHA-256 digests in the script. To move to new versions, change the constants and the digests together, and check the glibc each needs.
+- **Read first.** The dialog shows the whole script. **Put in terminal** saves exactly that text in a private file in the home folder and types the line that runs it into a new tab. Only the person presses Enter. If they never do, the file `~/.arcnix-octoscode.*` stays there.
+- **For one account.** Programs go to `~/.local/bin/octoscode` and `~/.octos/bin`. The script uses no sudo, starts no service, changes no shell profile, sets up no provider key and replaces nothing. It does not use a server task, because those start through sudo.
+- **All or nothing.** Everything is downloaded, checked and tried in a temporary folder before anything is put in place. A failure removes that folder.
+- **Requirements.** glibc 2.38 for Octos (Ubuntu 24.04, Debian 13) or 2.35 when only Octoscode is missing, 600 MB of free space, curl or wget, and xz. Older systems, musl and other processors get an explanation instead.
+- **Removing it.** End the `octos` process, then delete the two paths above. `~/.octos` also holds Octos's profiles, sessions and provider key.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.

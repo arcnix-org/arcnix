@@ -303,6 +303,17 @@ Octoscode 是一个带终端界面的独立编程代理。Arcnix 只负责查找
 - **不发送凭据。**Arcnix 只发送这条命令：不发送密钥、服务商设置或此计算机的环境变量。
 - **后台服务器。**Octos 2.0.3 以 `octos serve --shared` 运行，监听 127.0.0.1，并在终端关闭后继续运行。结束 `octos` 进程即可停止它。
 
+#### 安装
+
+在使用 x86-64 或 ARM64 处理器的 Linux 服务器上，如果缺少 Octoscode 或 Octos，对话框会提供**查看安装脚本**（`software/octoscode_install.rs`）。
+
+- **固定的软件包。**Octoscode 0.3.1 和 Octos 2.0.3，来自发布者的 GitHub 发布版本，脚本中包含其 SHA-256 摘要。升级版本时，请同时更改常量和摘要，并检查各自所需的 glibc 版本。
+- **先阅读。**对话框显示完整的脚本。**放入终端**会将完全相同的文本保存为主文件夹中的私有文件，并将运行它的命令输入新标签页。只有用户自己按 Enter 键才会执行。如果始终没有按，`~/.arcnix-octoscode.*` 文件会保留在那里。
+- **仅用于一个账号。**程序安装到 `~/.local/bin/octoscode` 和 `~/.octos/bin`。脚本不使用 sudo，不启动服务，不更改 shell 配置文件，不设置服务商密钥，也不替换任何内容。它不使用服务器任务，因为服务器任务通过 sudo 启动。
+- **要么全部完成，要么什么都不留。**所有内容都先在临时文件夹中下载、检查和试运行，然后才放到最终位置。失败时会删除该文件夹。
+- **要求。**Octos 需要 glibc 2.38（Ubuntu 24.04、Debian 13），仅缺少 Octoscode 时需要 2.35；另需 600 MB 可用空间、curl 或 wget，以及 xz。对于较旧的系统、musl 和其他处理器，对话框会说明原因。
+- **移除。**结束 `octos` 进程，然后删除上述两个路径。`~/.octos` 还保存着 Octos 的配置文件、会话和服务商密钥。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

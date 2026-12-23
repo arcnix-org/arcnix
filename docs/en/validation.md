@@ -2,10 +2,12 @@
 
 ## Octoscode on a Server, M3a (2026-12-23)
 
-**Automated checks** on macOS ARM64, all passed: 894 core tests, 342 desktop tests in each of six feature sets, the search and the command over real SSH to the Ubuntu 24.04 VM, and the unchanged Copilot suites.
+**Automated checks** on macOS ARM64, all passed: 898 core tests, 344 desktop tests in each of six feature sets, the search and the command over real SSH to the Ubuntu 24.04 VM, and the unchanged Copilot suites.
 
 - **By hand in that VM,** with the published Octoscode 0.3.1 and Octos 2.0.3 and no provider key: the exact command opened Octoscode's first setup screen in a terminal. Without Octos it stopped with a clear error and downloaded nothing.
 - **Found there:** the Octos server Octoscode starts was still running almost seven minutes after the terminal was closed. The dialog says so.
+- **Installation,** in the same VM as an account without sudo: the reviewed script downloaded both published packages, checked them and put them in place, and Arcnix then found both. A second run refused. The VM was left as it was before. With stand-ins, a wrong digest or too little space left nothing behind, and an existing file was not replaced.
+- **Found there:** the published Octos 2.0.3 needs glibc 2.38. Ubuntu 22.04, Debian 12 and RHEL 9 are too old, and Arcnix says so instead of downloading it. The x86-64 packages were checked by digest, contents and required symbols, but not run.
 - Not tested: a real macOS server, the dialog in the running app, and Octoscode with a provider key.
 
 ## Copilot Logs on More Servers, M2d (2026-12-23)

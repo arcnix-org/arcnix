@@ -72,7 +72,7 @@ chmod 700 "$HOME/.local/bin/octoscode" "$HOME/.octos/bin/octos""#;
     Ok(())
 }
 
-/// The reviewed installation, without sudo: saved and run by the line the terminal gets, then
+/// The reviewed installation, as an account that may not use sudo: saved and run by the line the terminal gets, then
 /// found, and refused where it is already there.
 #[test]
 #[ignore = "requires tools/copilot_command_vm.py, and downloads the published packages"]
@@ -81,7 +81,7 @@ fn it_is_installed_by_the_reviewed_script() -> Result<()> {
         eprintln!("skipped: ARCNIX_TEST_OCTOSCODE_DOWNLOAD is not 1");
         return Ok(());
     }
-    let remote = connect("deploy")?;
+    let remote = connect("denied")?;
     let left = "find \"$HOME\" -mindepth 1 -maxdepth 1 | sort";
     let before = remote.exec(left)?.stdout;
     ensure!(!before.contains("/.octos") && !before.contains("/.local"));
