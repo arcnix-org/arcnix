@@ -1799,6 +1799,41 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     settle(&live);
     assert_eq!(count(), 2);
 
+    // No longer waited for: what arrived may not be all, here and in the message it is attached to,
+    // which the person sends.
+    let note = "[This output may be incomplete: the outcome of the command is unknown.]";
+    queue(
+        "call_stopped",
+        format!("{counted}echo half; sleep 20"),
+        false,
+    );
+    live.ask();
+    live.until("Reason call_stopped.");
+    live.until(&format!(
+        "{} @ Command fixture ({addr}) · Time limit 30 s",
+        profile.username
+    ));
+    live.bench.press("Run");
+    live.until("Running on the server. If you stop waiting, it may go on there.");
+    while count() < 3 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    live.bench.press("Stop waiting");
+    live.until("This output may be incomplete: Arcnix does not know how the command ended.");
+    settle(&live);
+    live.bench.press_last("Attach to message");
+    live.until("Command output (may be incomplete)");
+    assert!(!provider.received().contains(note), "only shown so far");
+    live.ask();
+    let deadline = Instant::now() + WAIT;
+    while !provider.received().contains(note) {
+        assert!(Instant::now() < deadline, "sent with the message");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    settle(&live);
+    assert_eq!(count(), 3);
+
     // The permission taken away while a card waits: the card closes, and nothing revives it.
     queue("call_revoked", format!("{counted}echo never"), false);
     live.ask();
@@ -1809,7 +1844,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     allow(true);
     live.bench.press("Run");
     settle(&live);
-    assert_eq!(count(), 2);
+    assert_eq!(count(), 3);
 
     let received = provider.received();
     for hidden in [

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use anyhow::{Context as _, Result};
-use arcnix_core::automation::copilot::executor::{Asks, Doubt, Handled, Kind, RunEnd};
+use arcnix_core::automation::copilot::executor::{Asks, Doubt, Handled, Kind, Privilege, RunEnd};
 use arcnix_core::config::model::{AuthMethod, ServerProfile};
 use serde_json::{Value, json};
 
@@ -137,6 +137,31 @@ fn sudo_without_a_password_and_root_itself() -> Result<()> {
         );
     }
     assert_eq!(root.ran()?, ["0", "0"]);
+    Ok(())
+}
+
+/// Real accounts: root under its own and under another name, ordinary ones whatever sudo gives
+/// them, and one whose user id the server does not tell. What each card says is what the command
+/// finds.
+#[test]
+#[ignore = "requires the disposable command VM"]
+fn a_card_tells_root_by_the_effective_user_id() -> Result<()> {
+    for (name, privilege, id) in [
+        ("deploy", Privilege::Account, None),
+        ("free", Privilege::Account, None),
+        ("root", Privilege::Root, Some("0\n")),
+        ("ops", Privilege::Root, Some("0\n")),
+        ("opaque", Privilege::Unknown, None),
+    ] {
+        let on = account(name)?;
+        let card = on.connected.card(json!({"command": "id -u"}));
+        assert_eq!((card.privilege, card.account.as_str()), (privilege, name));
+        assert!(card.address.ends_with(":22"), "{}", card.address);
+        let (_, end, output) = on.connected.approve(&card, None);
+        assert_eq!(code(&end), Some(0), "{name}");
+        let said = output.text().0;
+        assert_eq!(said == "0\n", id.is_some(), "{name}: {said}");
+    }
     Ok(())
 }
 

@@ -40,8 +40,8 @@ use super::redaction::{Ambiguous, Redactor};
 
 mod runs;
 pub use runs::{
-    Approval, Approved, Asks, Authority, Commands, Doubt, OUTPUT_TAIL, Output, Password,
-    RUN_PREPARE, Run, RunCard, RunEnd, RunGate, RunTicket, Submission,
+    Approval, Approved, Asks, Authority, Commands, Doubt, OUTPUT_TAIL, Output, Password, Permit,
+    Privilege, RUN_DECISION, RUN_PREPARE, Run, RunCard, RunEnd, RunGate, RunTicket, Submission,
 };
 
 /// The window of a call that names none: the registration's `call_timeout_ms`.
@@ -947,8 +947,15 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                         },
                     )
                 }
+                // A command's card says whether the account is root: that is read first.
                 (None, Some(args @ Args::Run { .. })) => {
-                    Err(self.prepare_run(&mut inner, &call, &identity, args, now))
+                    match self.check_account_by(&inner, &call, &identity, &args, now) {
+                        Ok((deadline, late)) => {
+                            Ok(inner
+                                .start_reading(&call, generation, identity, args, deadline, late))
+                        }
+                        Err(answer) => Err(self.answer(&mut inner, &call.call_id, answer)),
+                    }
                 }
                 // A draft reads nothing: it is answered at once and shown.
                 (None, Some(Args::Draft { command, reason })) => {
@@ -990,27 +997,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     if deadline <= now {
                         return Err(self.answer(&mut inner, &call.call_id, Err(late)));
                     }
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    let record = inner
-                        .records
-                        .get_mut(&call.call_id)
-                        .expect("the record was just made");
-                    record.read = Some(Reading {
-                        deadline,
-                        late,
-                        cancel: Arc::clone(&cancel),
-                    });
-                    Ok(ReadTicket {
-                        call_id: call.call_id.clone(),
-                        session_id: call.session_id.clone(),
-                        turn_id: call.turn_id.clone(),
-                        generation,
-                        identity,
-                        args,
-                        deadline,
-                        cancel,
-                        registration: Arc::default(),
-                    })
+                    Ok(inner.start_reading(&call, generation, identity, args, deadline, late))
                 }
                 (problem, _) => {
                     let kind = problem.unwrap_or(Kind::InvalidArgs);
@@ -1024,7 +1011,8 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     /// the call is still being read on its connection, within its deadline, and its whole binding
     /// still holds: runtime connection, server and account, SSH generation, registration,
     /// recipient, settings revision and permission. A content result becomes its card; a metadata
-    /// result is answered, within the turn's bytes.
+    /// result is answered, within the turn's bytes. What was read for a command is only whether its
+    /// account is root: its card opens with that, and nothing of it is sent.
     pub fn complete(
         &self,
         ticket: &ReadTicket,
@@ -1058,6 +1046,10 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         }
         let call = record.call.clone();
         let args = &ticket.args;
+        if matches!(args, Args::Run { .. }) {
+            let now = (now + began.elapsed()).max(Instant::now());
+            return self.account_checked(&mut inner, &call, ticket, result, known.is_some(), now);
+        }
         let result = match result {
             Ok(result) => result,
             Err(kind) => {
@@ -1497,6 +1489,39 @@ enum Revalidation {
 
 impl Inner {
     /// Whether a call still waits for its one answer.
+    /// Lets a call be read until `deadline`, after which it is answered `late`.
+    fn start_reading(
+        &mut self,
+        call: &Call,
+        generation: u64,
+        identity: Identity,
+        args: Args,
+        deadline: Instant,
+        late: Kind,
+    ) -> ReadTicket {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let record = self
+            .records
+            .get_mut(&call.call_id)
+            .expect("the record was just made");
+        record.read = Some(Reading {
+            deadline,
+            late,
+            cancel: Arc::clone(&cancel),
+        });
+        ReadTicket {
+            call_id: call.call_id.clone(),
+            session_id: call.session_id.clone(),
+            turn_id: call.turn_id.clone(),
+            generation,
+            identity,
+            args,
+            deadline,
+            cancel,
+            registration: Arc::default(),
+        }
+    }
+
     fn is_live(&self, call_id: &str) -> bool {
         self.records
             .get(call_id)

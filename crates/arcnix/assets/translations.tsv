@@ -4718,6 +4718,8 @@ Copilot 已不能在此服务器上请求运行命令。未运行任何内容。
 时间限制 {seconds} 秒	Time limit {seconds} s
 以 root 身份运行：此账户可以更改服务器上的任何内容。	Runs as root: this account can change anything on the server.
 通过 sudo 以管理员（root）身份运行。	Runs as administrator (root) through sudo.
+可能以 root 身份运行：Arcnix 无法检查此账户的权限。	May run as root: Arcnix could not check this account's privileges.
+以 root 身份	As root
 此命令已于 {time} 发送，可能仍在运行。请等待其结束或停止等待，然后再重新运行。	This command was already sent at {time} and may still be running. Wait for it to end, or stop waiting for it, before you run it again.
 此命令已于 {time} 发送，结果未知，可能已经执行。请先检查服务器，再重新运行。	This command was already sent at {time}, and its outcome is unknown. It may have run. Check the server before you run it again.
 我已检查	I checked it
@@ -4735,6 +4737,11 @@ sudo 密码	sudo password
 隐藏输出（{count} 行）	Hide output ({count} lines)
 附加到消息	Attach to message
 部分输出可能缺失：并非所有内容都已收到。	Some output may be missing: not all of it arrived.
+此输出可能不完整：Arcnix 不知道命令如何结束。	This output may be incomplete: Arcnix does not know how the command ended.
+未收到任何输出。该命令仍可能输出过内容。	No output was received. The command may still have printed some.
+命令输出（已截断）	Command output (cut)
+命令输出（可能不完整）	Command output (may be incomplete)
+命令输出（可能不完整，已截断）	Command output (may be incomplete, cut)
 输出仅保留在 Arcnix 中。Copilot 只能看到命令如何结束。	The output stays in Arcnix. The copilot only sees how the command ended.
 仅保留最后 {kept} KB。开头的 {count} 字节已省略。	Only the last {kept} KB are kept. The first {count} bytes are left out.
 命令的输出（以 Arcnix 保留的部分为准）。	What the command printed, as far as Arcnix kept it.

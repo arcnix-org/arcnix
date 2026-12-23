@@ -2,12 +2,14 @@
 //!
 //! A command goes one way, each step under the executor's lock:
 //!
-//! 1. **Prepared.** The call is journaled, then its card shows the exact command and where it would
-//!    run ([`RunCard`]). Nothing is sent.
+//! 1. **Prepared.** The account's effective user id is read. Then the call is journaled, and its
+//!    card shows the exact command, where it would run and whether that is as root ([`RunCard`]).
+//!    Nothing of the command is sent.
 //! 2. **Approved.** The person approves the card by its digest, which covers the command, the
-//!    server identity and account, the privilege, the timeout, the conversation, the turn, the tool
-//!    call, both connection generations, the registration, the recipient, the settings revision and
-//!    every earlier attempt the card warned about. A card that changed since is shown again.
+//!    server identity, address and account, the privilege, the timeout, the conversation, the turn,
+//!    the tool call, both connection generations, the registration, the recipient, the settings
+//!    revision and every earlier attempt the card warned about. A card that changed since is shown
+//!    again.
 //! 3. **Dispatching.** Once the server is ready, [`RunGate::submit`] checks all of it again, with
 //!    the configuration as saved at that moment, uses up the approval and syncs the journal. Only
 //!    then does it hand out the command line, once. Retirement, disconnects, revocations and
@@ -30,6 +32,10 @@ use super::*;
 
 /// Kept, besides the command's own timeout, to connect and sign in before it is sent.
 pub const RUN_PREPARE: Duration = Duration::from_secs(15);
+/// The least time the person has for a card once its account was checked. The call itself must
+/// leave [`MIN_DECISION`], so checking takes at most the difference from a call that leaves no
+/// more.
+pub const RUN_DECISION: Duration = Duration::from_secs(20);
 /// The most output kept for the panel of each stream, newest last.
 pub const OUTPUT_TAIL: usize = 64 * 1024;
 
@@ -40,11 +46,49 @@ pub struct Commands {
     pub authority: Authority,
 }
 
-/// The person's grant that lets commands run on the server the identity names, by the configuration
-/// as saved now. It is asked for when a card opens, when it is approved and in the step that sends
-/// the command, and must be the same one each time: a revocation nobody applied yet counts, and so
-/// does one that was taken back since.
-pub type Authority = Box<dyn Fn(&Identity) -> Result<String, Kind> + Send + Sync>;
+/// What lets commands run on the server the identity names, by the configuration as saved now. It
+/// is asked for when a card opens, when it is approved and in the step that sends the command, and
+/// must be the same each time: a revocation nobody applied yet counts, and so does one that was
+/// taken back since.
+pub type Authority = Box<dyn Fn(&Identity) -> Result<Permit, Kind> + Send + Sync>;
+
+/// The person's grant, and where the identity it is for is reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Permit {
+    pub grant: String,
+    /// The host and the SSH port of the profile whose identity was just compared, both always
+    /// said.
+    pub address: String,
+}
+
+/// Whether the account a command runs as is root, by its effective user id and not its name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Privilege {
+    /// Its effective user id is 0.
+    Root,
+    /// It is another.
+    Account,
+    /// The server did not say: it may be root.
+    #[default]
+    Unknown,
+}
+impl Privilege {
+    /// By what the host read for the command (`server_runs::account`).
+    fn of(read: &Value) -> Self {
+        match read["euid"].as_u64() {
+            Some(0) => Self::Root,
+            Some(_) => Self::Account,
+            None => Self::Unknown,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::Account => "account",
+            Self::Unknown => "unknown",
+        }
+    }
+}
 
 /// A secret the person typed. It is never shown, logged or saved.
 #[derive(Clone, PartialEq, Eq)]
@@ -84,6 +128,10 @@ pub struct RunCard {
     pub timeout: Duration,
     pub server: String,
     pub account: String,
+    /// The host and SSH port of the server identity it is approved for ([`Permit::address`]).
+    pub address: String,
+    /// What the account is without `administrator`, which is root in any case.
+    pub privilege: Privilege,
     /// Earlier attempts at the same command here whose outcome is not known. While there are any,
     /// it cannot be approved: the person checks them first, which is a decision of its own.
     pub unresolved: Vec<Unresolved>,
@@ -321,8 +369,8 @@ pub(super) struct RunRecord {
     effect: String,
     phase: Phase,
     card: RunCard,
-    /// The person's grant its card opened under ([`Authority`]).
-    grant: String,
+    /// What its card opened under ([`Authority`]).
+    permit: Permit,
     /// The wall clock when the call was received: it goes on while the computer sleeps, and
     /// [`Instant`] may not.
     wall: SystemTime,
@@ -335,10 +383,10 @@ impl RunRecord {
     }
 }
 
-/// Whether the grant a card opened under still holds.
-fn granted(commands: &Commands, identity: &Identity, grant: &str) -> Result<(), Kind> {
+/// Whether what a card opened under still holds.
+fn granted(commands: &Commands, identity: &Identity, permit: &Permit) -> Result<(), Kind> {
     let now = (commands.authority)(identity)?;
-    (now == grant).then_some(()).ok_or(Kind::NotPermitted)
+    (now == *permit).then_some(()).ok_or(Kind::NotPermitted)
 }
 
 fn epoch(wall: SystemTime) -> u64 {
@@ -398,7 +446,9 @@ fn approval_digest(call: &Call, binding: &Binding, op: &str, card: &RunCard) -> 
         "administrator": card.administrator,
         "timeout_secs": card.timeout.as_secs(),
         "server": binding.server,
+        "address": card.address,
         "account": binding.account,
+        "privilege": card.privilege.as_str(),
         "identity": binding.authenticated.as_ref().map(|identity| identity.as_str()),
         "ssh_generation": binding.ssh_generation,
         "generation": binding.generation,
@@ -494,49 +544,119 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let _ = self.commands.set(commands);
     }
 
-    /// A checked and bound call of the command tool: journals it and opens its card.
-    pub(super) fn prepare_run(
+    /// What must hold before a command is asked about, checked before its account is read and again
+    /// before its card opens: what it is permitted under, and when its card would expire, with at
+    /// least `decision` left from `now`. Otherwise the call's answer.
+    fn may_ask(
+        &self,
+        inner: &Inner,
+        call: &Call,
+        identity: &Identity,
+        timeout_secs: u64,
+        (now, decision): (Instant, Duration),
+    ) -> Result<(&Commands, Permit, Instant), Result<Value, Kind>> {
+        let commands = self.commands.get().ok_or(Err(Kind::NotPermitted))?;
+        if !identity.connected() {
+            return Err(Err(Kind::NotConnected));
+        }
+        let permit = (commands.authority)(identity).map_err(Err)?;
+        let received = inner.records[&call.call_id].received;
+        let expires = ready_by(received, call, Duration::from_secs(timeout_secs))
+            .and_then(|ready| ready.checked_sub(RUN_PREPARE))
+            .filter(|expires| *expires >= now + decision)
+            .ok_or(Err(Kind::InsufficientTime))?;
+        // The same call before a restart: it is answered with what became of it.
+        if let Some(state) = journal(commands).occurrence(&occurrence_digest(call)) {
+            return Err(journaled(state));
+        }
+        Ok((commands, permit, expires))
+    }
+
+    /// A checked and bound call of the command tool: until when its account may be read, and what
+    /// the call is answered after that. Otherwise its answer now.
+    pub(super) fn check_account_by(
+        &self,
+        inner: &Inner,
+        call: &Call,
+        identity: &Identity,
+        args: &Args,
+        now: Instant,
+    ) -> Result<(Instant, Kind), Result<Value, Kind>> {
+        let Args::Run { timeout_secs, .. } = args else {
+            return Err(Err(Kind::InvalidArgs));
+        };
+        let time = (now, MIN_DECISION);
+        let (.., expires) = self.may_ask(inner, call, identity, *timeout_secs, time)?;
+        let limit = inner.records[&call.call_id].received + READ_METADATA;
+        let floor = expires.checked_sub(RUN_DECISION).unwrap_or(now);
+        Ok(if floor <= limit {
+            (floor, Kind::InsufficientTime)
+        } else {
+            (limit, Kind::Timeout)
+        })
+    }
+
+    /// The account of a command was read, or could not be: its card opens either way, and says
+    /// which. Nothing opens for a connection that ended or runs no commands at all.
+    pub(super) fn account_checked(
         &self,
         inner: &mut Inner,
         call: &Call,
-        identity: &Identity,
-        args: Args,
+        ticket: &ReadTicket,
+        read: Result<Value, Kind>,
+        registered: bool,
         now: Instant,
     ) -> Handled {
+        let reading = inner.records[&call.call_id].read.as_ref();
+        let reading = reading.expect("still read");
+        if now >= reading.deadline {
+            let late = reading.late;
+            return self.answer(inner, &call.call_id, Err(late));
+        }
+        if let Err(kind) = inner.revalidate(&call.call_id, now) {
+            return self.settle(inner, &call.call_id, kind);
+        }
+        let privilege = match read {
+            Ok(_) if !registered => {
+                return self.answer(inner, &call.call_id, Err(Kind::NotConnected));
+            }
+            Ok(read) => Privilege::of(&read),
+            Err(Kind::NoShell) => return self.answer(inner, &call.call_id, Err(Kind::NoShell)),
+            Err(_) => Privilege::Unknown,
+        };
+        self.prepare_run(inner, call, ticket, privilege, now)
+    }
+
+    /// Journals a command and opens its card.
+    fn prepare_run(
+        &self,
+        inner: &mut Inner,
+        call: &Call,
+        ticket: &ReadTicket,
+        privilege: Privilege,
+        now: Instant,
+    ) -> Handled {
+        let identity = &ticket.identity;
         let Args::Run {
             command,
             reason,
             administrator,
             timeout_secs,
-        } = args
+        } = ticket.args.clone()
         else {
             return self.answer(inner, &call.call_id, Err(Kind::InvalidArgs));
         };
-        let Some(commands) = self.commands.get() else {
-            return self.answer(inner, &call.call_id, Err(Kind::NotPermitted));
-        };
-        if !identity.connected() {
-            return self.answer(inner, &call.call_id, Err(Kind::NotConnected));
-        }
-        let grant = match (commands.authority)(identity) {
-            Ok(grant) => grant,
-            Err(kind) => return self.answer(inner, &call.call_id, Err(kind)),
-        };
-        let timeout = Duration::from_secs(timeout_secs);
+        let time = (now, RUN_DECISION);
+        let (commands, permit, expires) =
+            match self.may_ask(inner, call, identity, timeout_secs, time) {
+                Ok(holds) => holds,
+                Err(answer) => return self.answer(inner, &call.call_id, answer),
+            };
         let received = inner.records[&call.call_id].received;
-        let expires =
-            ready_by(received, call, timeout).and_then(|ready| ready.checked_sub(RUN_PREPARE));
-        let Some(expires) = expires.filter(|expires| *expires >= now + MIN_DECISION) else {
-            return self.answer(inner, &call.call_id, Err(Kind::InsufficientTime));
-        };
+        let timeout = Duration::from_secs(timeout_secs);
         let effect = effect(identity, administrator, &command);
         let occurrence = occurrence_digest(call);
         let mut journal = journal(commands);
-        // The same call before a restart: it is answered with what became of it.
-        if let Some(state) = journal.occurrence(&occurrence) {
-            drop(journal);
-            return self.answer(inner, &call.call_id, journaled(state));
-        }
         let wall = SystemTime::now();
         let operation = Operation {
             occurrence,
@@ -570,6 +690,8 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             timeout,
             server: record.binding.server.clone(),
             account: record.binding.account.clone(),
+            address: permit.address.clone(),
+            privilege,
             unresolved,
             password: Asks::NotYet,
             expires,
@@ -582,7 +704,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             effect,
             phase: Phase::Prepared,
             card: card.clone(),
-            grant,
+            permit,
             wall: wall.checked_sub(waited).unwrap_or(wall),
             cancel: Arc::new(AtomicBool::new(false)),
         });
@@ -612,7 +734,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         }
         let record = inner.records.get_mut(call_id).expect("it is pending");
         let run = record.run.as_mut().expect("it is a command");
-        if let Err(kind) = granted(commands, &record.binding.identity(), &run.grant) {
+        if let Err(kind) = granted(commands, &record.binding.identity(), &run.permit) {
             return Approved::Done(self.answer(inner, call_id, Err(kind)));
         }
         let mut journal = journal(commands);
@@ -673,7 +795,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     Revalidation::Connection => Kind::StaleRegistration,
                     Revalidation::Kind(kind) => kind,
                 })?;
-            granted(commands, &record.binding.identity(), &run.grant)?;
+            granted(commands, &record.binding.identity(), &run.permit)?;
             let ready = ready_by(record.received, &record.call, run.card.timeout);
             if ready.is_none_or(|ready| now.0 > ready)
                 || suspended((record.received, run.wall), now)

@@ -11,6 +11,7 @@ const G: u64 = 1;
 const COMMAND: &str = "systemctl restart marker-command";
 const REASON: &str = "marker-reason";
 const OUTPUT: &str = "marker-output";
+const ADDRESS: &str = "web-01.example.net:22";
 const SECRET: &str = "marker-password";
 
 /// What the simulated server does with the command.
@@ -40,6 +41,8 @@ type Hook = Box<dyn FnOnce() + Send>;
 struct Server {
     does: Mutex<Option<Does>>,
     password: Option<&'static str>,
+    /// What it answers about its account, when that is not an ordinary one.
+    account: Mutex<Option<Result<Value, String>>>,
     /// What each run said about the server, the privilege and the timeout.
     asked: Mutex<Vec<(Identity, bool, Duration)>>,
     executed: Mutex<Vec<String>>,
@@ -60,11 +63,14 @@ fn call(hook: &Mutex<Option<Hook>>) {
     }
 }
 impl ToolHost for Server {
-    fn fetch(&self, _: &Fetch<'_>) -> Result<Value, String> {
-        Err("no reads".into())
+    /// Only the account is ever read, before the card.
+    fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String> {
+        assert!(matches!(read.args, Args::Run { .. }));
+        let account = self.account.lock().unwrap().clone();
+        account.unwrap_or_else(|| Ok(json!({"euid": 1000})))
     }
     fn known_secrets(&self, _: &Identity, _: Option<u64>) -> Option<Vec<String>> {
-        None
+        Some(Vec::new())
     }
     fn current_secrets(&self, _: &Identity) -> Option<Vec<String>> {
         None
@@ -140,7 +146,7 @@ struct Rig {
     server: Arc<Server>,
     sent: Arc<Sent>,
     journal: Arc<Mutex<Journal>>,
-    allowed: Arc<Mutex<Result<String, Kind>>>,
+    allowed: Arc<Mutex<Result<Permit, Kind>>>,
     dir: Arc<tempfile::TempDir>,
 }
 
@@ -161,6 +167,13 @@ fn session() -> SessionState {
     }
 }
 
+fn permit(grant: &str, address: &str) -> Permit {
+    Permit {
+        grant: grant.into(),
+        address: address.into(),
+    }
+}
+
 fn open(dir: &Path) -> Arc<Mutex<Journal>> {
     Arc::new(Mutex::new(Journal::open(dir, seconds_now()).unwrap()))
 }
@@ -175,7 +188,7 @@ fn rig_on(dir: Arc<tempfile::TempDir>, journal: Arc<Mutex<Journal>>, server: Ser
     };
     let (server, sent) = (Arc::new(server), Arc::new(Sent::default()));
     let executor = Executor::new(context, Arc::clone(&server), Arc::clone(&sent));
-    let allowed = Arc::new(Mutex::new(Ok("grant-1".to_owned())));
+    let allowed = Arc::new(Mutex::new(Ok(permit("grant-1", ADDRESS))));
     let answer = Arc::clone(&allowed);
     executor.enable_commands(Commands {
         journal: Arc::clone(&journal),
@@ -467,6 +480,110 @@ fn the_runtimes_word_is_no_approval() {
     assert_eq!(rig.server.count(), 0);
 }
 
+/// The card says whether the account is root by its effective user id, not its name, and that it is
+/// not known when the server did not say. The account's name and the administrator flag are as they
+/// were in every case.
+#[test]
+fn a_card_says_what_the_account_is() {
+    for (account, privilege) in [
+        (Ok(json!({"euid": 0})), Privilege::Root),
+        (Ok(json!({"euid": 1000})), Privilege::Account),
+        (Ok(json!({"euid": null})), Privilege::Unknown),
+        (Ok(json!({})), Privilege::Unknown),
+        (Ok(json!({"euid": "0"})), Privilege::Unknown),
+        (
+            Err("the server did not answer".to_owned()),
+            Privilege::Unknown,
+        ),
+    ] {
+        let rig = rig();
+        *rig.server.account.lock().unwrap() = Some(account.clone());
+        let card = rig.card(1);
+        assert_eq!(card.privilege, privilege, "{account:?}");
+        assert_eq!(
+            (card.account.as_str(), card.administrator),
+            ("deploy", false)
+        );
+        assert_eq!(card.address, ADDRESS);
+        assert_eq!((rig.server.count(), rig.sent.count()), (0, 0), "asked only");
+        rig.run(&card);
+        assert_eq!(
+            rig.server.count(),
+            1,
+            "{account:?}: a warning does not block"
+        );
+    }
+    // An account that runs no commands gets no card at all.
+    let rig = rig();
+    let none = super::super::super::server_reads::NO_SHELL;
+    *rig.server.account.lock().unwrap() = Some(Err(none.into()));
+    let refused = Handled::Answered(Some(Kind::NoShell));
+    assert_eq!(rig.deliver(&frame(1)), refused);
+    assert_eq!(rig.state(1), None);
+}
+
+/// While the account is read there is no card and nothing in the journal, and whatever ends the
+/// call meanwhile ends it for good: an answer that comes later opens nothing.
+#[test]
+fn nothing_opens_when_the_call_ended_while_its_account_was_read() {
+    type End = fn(&Rig);
+    let ends: [(&str, End); 5] = [
+        ("cancelled", |rig| assert!(rig.executor.cancel("call-1"))),
+        ("reconnected", |rig| {
+            let id = super::super::super::servers::Identity::from_digest("id-1");
+            rig.executor
+                .identity_changed("web-01", "deploy", Some((2, id)));
+        }),
+        ("revoked, saved only", |rig| {
+            *rig.allowed.lock().unwrap() = Err(Kind::NotPermitted);
+        }),
+        ("retired", |rig| drop(rig.executor.retire())),
+        ("out of time", |rig| {
+            let late = Instant::now() + READ_METADATA;
+            assert_eq!(rig.executor.expire_due(late), ["call-1"]);
+        }),
+    ];
+    for (name, end) in ends {
+        let rig = rig();
+        let now = Instant::now();
+        let Admitted::Read(ticket) = rig.executor.admit(G, &frame(1), now, now) else {
+            panic!("the account is read first");
+        };
+        assert_eq!(rig.state(1), None, "{name}");
+        end(&rig);
+        let read = Ok(json!({"euid": 1000}));
+        let handled = rig.executor.complete(&ticket, read, Instant::now());
+        assert!(!matches!(handled, Handled::AskingRun(_)), "{name}");
+        assert_eq!((rig.state(1), rig.server.count()), (None, 0), "{name}");
+    }
+}
+
+/// The longest command leaves the least time. Reading its account may use some of what the person
+/// has to decide, and never more than leaves [`RUN_DECISION`].
+#[test]
+fn reading_the_account_leaves_time_to_decide() {
+    let args = json!({"command": COMMAND, "reason": REASON, "timeout_secs": 120});
+    for (after, opens) in [(10, true), (14, false)] {
+        let rig = rig();
+        let now = Instant::now();
+        let Admitted::Read(ticket) = rig
+            .executor
+            .admit(G, &frame_with(1, args.clone()), now, now)
+        else {
+            panic!("the account is read first");
+        };
+        let then = now + Duration::from_secs(after);
+        let handled = rig
+            .executor
+            .complete(&ticket, Ok(json!({"euid": 1000})), then);
+        if opens {
+            assert!(shown(handled).expires >= then + RUN_DECISION);
+        } else {
+            assert_eq!(handled, Handled::Answered(Some(Kind::InsufficientTime)));
+        }
+    }
+}
+
 #[test]
 fn every_part_of_the_command_is_in_the_digest() {
     let rig = rig();
@@ -505,13 +622,13 @@ fn every_part_of_the_command_is_in_the_digest() {
 /// Each change after the approval, up to the moment the server is ready, sends nothing.
 #[test]
 fn a_change_after_the_approval_sends_nothing() {
-    type Change = fn(&Executor<Server, Sent>, &Mutex<Result<String, Kind>>, &Mutex<Journal>);
+    type Change = fn(&Executor<Server, Sent>, &Mutex<Result<Permit, Kind>>, &Mutex<Journal>);
     fn session_with(executor: &Executor<Server, Sent>, change: impl FnOnce(&mut SessionState)) {
         let mut state = session();
         change(&mut state);
         executor.session_changed("S", Some(state));
     }
-    let changes: [(&str, Change, &str); 13] = [
+    let changes: [(&str, Change, &str); 14] = [
         (
             "disconnected",
             |e, _, _| drop(e.identity_changed("web-01", "deploy", None)),
@@ -573,6 +690,11 @@ fn a_change_after_the_approval_sends_nothing() {
         (
             "revoked, saved only",
             |_, a, _| *a.lock().unwrap() = Err(Kind::NotPermitted),
+            "not_permitted",
+        ),
+        (
+            "another address, saved only",
+            |_, a, _| *a.lock().unwrap() = Ok(permit("grant-1", "web-02.example.net:22")),
             "not_permitted",
         ),
         (
@@ -839,7 +961,13 @@ fn an_approval_runs_with_its_own_parameters_only() {
     assert_eq!((asked[0].1, asked[0].2), (true, Duration::from_secs(7)));
 
     type Change = fn(&mut Record);
-    let changes: [(&str, Change); 7] = [
+    let changes: [(&str, Change); 9] = [
+        ("privilege", |r| {
+            run_of(r).card.privilege = Privilege::Root;
+        }),
+        ("address", |r| {
+            run_of(r).card.address = "web-01.example.net:2222".into();
+        }),
         ("administrator", |r| run_of(r).card.administrator = false),
         ("timeout", |r| {
             run_of(r).card.timeout = Duration::from_secs(120)
@@ -935,7 +1063,7 @@ fn a_permission_given_back_revives_nothing() {
     let rig = rig();
     let (waiting, approved) = (rig.card(1), rig.card(2));
     let approved = ticket(rig.approve(&approved));
-    *rig.allowed.lock().unwrap() = Ok("grant-2".into());
+    *rig.allowed.lock().unwrap() = Ok(permit("grant-2", ADDRESS));
     let (_, end, _) = rig.executor.run(&approved, &|| {});
     assert_eq!(end, RunEnd::Refused(Kind::NotPermitted));
     assert_eq!(

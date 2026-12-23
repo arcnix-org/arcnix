@@ -112,29 +112,29 @@ The `copilot-commands` feature lets the copilot ask to run one command on a serv
 
 **Permission.** Each server has its own switch, **Let the copilot ask to run commands**, in its editor's Copilot tab. It is off by default and needs **Ask before reading content**. It belongs to the server's address, account and host key. Lowering the access level turns it off, and turning it off closes every request that is waiting. Turning it on again revives none of them.
 
-**Approval.** A request appears as a card in the conversation, with the exact command, its purpose, the account and server, and the time limit. A card says so when the command runs as root, through sudo or because the account is root. **Run** approves that card once. Nothing approves a command automatically, and the copilot can never approve its own request.
+**Approval.** A request appears as a card in the conversation, with the exact command, its purpose, the account, the server with its full host and SSH port, and the time limit. Before the card opens, Arcnix reads the account's effective user id. The card warns when that is 0, whatever the account is called, and when the command runs through sudo. If the server does not tell the id, the card says that the command may run as root. **Run** approves that card once. Nothing approves a command automatically, and the copilot can never approve its own request.
 
 **Administrator.** Arcnix tries sudo without a password first, and asks for one only if sudo wants it. The password goes to sudo on the server, and is never sent to the model, saved or logged. Until sudo has accepted it, the command has not been sent.
 
 **Result.** The card then shows what became of the command. The model gets the exit status, duration and output sizes. The output stays in Arcnix, up to the last 64 KB of each stream. **Attach to message** adds it to your next message as an attachment: redacted, shown to you before you send it, and bound to the current provider and server.
 
-**Unknown outcomes.** If no result can be proven, the card says **Outcome unknown**. That happens when you stop waiting, the time limit passes, the connection is lost, or the server's reports contradict each other. Stopping only ends the wait: the command may go on. The same command cannot be approved again on that server until you press **I checked it**, which approves nothing by itself. The record of an unknown outcome is kept for 7 days.
+**Unknown outcomes.** If no result can be proven, the card says **Outcome unknown**. That happens when you stop waiting, the time limit passes, the connection is lost, or the server's reports contradict each other. Stopping only ends the wait: the command may go on. The same command cannot be approved again on that server until you press **I checked it**, which approves nothing by itself. Output shown beside an unknown outcome is marked as possibly incomplete, and an attachment made from it says so too, in its first line and on its chip. The record of an unknown outcome is kept for 7 days.
 
 #### How it works
 
 In `crates/arcnix-core/src/automation/copilot/`:
 
 - `servers.rs`: the policy (`command_grant`). Each time the person allows commands, the grant gets a new id, and a card can be approved only under the grant it was asked under.
-- `executor/runs.rs`: the approval and the one step that sends a command. A ticket only names its approval. The server, the privilege and the timeout come from the approved record, whose digest is computed again before anything is sent. The step also reads the saved configuration and syncs the journal first.
+- `executor/runs.rs`: the approval and the one step that sends a command. A ticket only names its approval. The server, the privilege and the timeout come from the approved record, whose digest is computed again before anything is sent. The digest also covers the address and the account's privilege as the card showed them. The step also reads the saved configuration and syncs the journal first.
 - `journal.rs`: `apps/octos/journal/commands.jsonl`, with digests, states, times, exit codes and sizes. It never holds a command, output or a password.
-- `server_runs.rs`: a fixed helper on the server. It signs in first, then reads a random key and the command. Only an end it reports with that key counts, so a command cannot imitate the report by printing it. An SSH exit status that contradicts the report makes the outcome unknown.
+- `server_runs.rs`: reads the account's effective user id for the card, within 5 seconds, and runs a fixed helper on the server. It signs in first, then reads a random key and the command. Only an end it reports with that key counts, so a command cannot imitate the report by printing it. An SSH exit status that contradicts the report makes the outcome unknown.
 
 Two decisions behind this:
 
 - When Octos asks to repeat a command whose outcome is unknown, its own question comes first and Arcnix's card second. The extra card stays: Octos's question approves nothing.
 - All servers share one journal. Entries are told apart by the server's identity, so an unknown outcome on one server never blocks another.
 
-The report's key protects against what a command prints. It does not protect against a server that is itself hostile: root, or the same account through a debugger, can read the helper's memory. Such a server can lie about any result.
+The report's key protects against what a command prints. It does not protect against a server that is itself hostile: root, or the same account through a debugger, can read the helper's memory. Such a server can lie about any result, and about the account's user id.
 
 #### Tests
 
@@ -152,17 +152,15 @@ Run mutation tests on a copy of the source with a Cargo target directory of its 
 
 #### Trying it (M2b Preview 1)
 
-Use the VM, a configuration of its own and keychain entries of its own. `ARCNIX_KEYCHAIN_SCOPE` works in development builds only. Without it, an API key you save also replaces the installed app's.
+On a Mac with Multipass and Rust:
 
 ```bash
-python tools/copilot_command_vm.py up --ready artifacts/command-vm.json
-mkdir -p artifacts/m2b-preview
-ARCNIX_KEYCHAIN_SCOPE=m2b-preview \
-ARCNIX_OCTOS_PACKAGE=/path/to/octos-2.1.0-1-macos-arm64.zip \
-cargo run --locked -p arcnix --features copilot-preview,copilot-tasks,copilot-commands -- --config artifacts/m2b-preview/config.json
+python3 tools/copilot_preview.py
 ```
 
-The ready file has the VM's address and a random password for each account: `deploy` (sudo with its password), `free` (sudo without one), `denied` (no sudo), `noterm` (sudo only from a terminal) and `root`. When you are done, `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` deletes the VM. Delete `artifacts/m2b-preview` and the keychain entries ending in `(m2b-preview)` too.
+It prepares the VM, prints the password of each account and starts the app with a configuration of its own, which lists those accounts: `deploy` (sudo with its password), `free` (sudo without one), `denied` (no sudo), `noterm` (sudo only from a terminal), `root`, `ops` (user id 0 under another name) and `opaque` (does not tell its user id). It uses a runtime package in `artifacts/` if there is one. Its keychain entries are its own too, through `ARCNIX_KEYCHAIN_SCOPE`, which works in development builds only: without it, an API key you save would replace the installed app's.
+
+When you are done, `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` deletes the VM. Delete `artifacts/m2b-preview` and the keychain entries ending in `(m2b-preview)` too.
 
 ### Copilot preview on Windows x64
 

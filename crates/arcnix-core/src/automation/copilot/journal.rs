@@ -10,7 +10,7 @@
 //!   command may be sent from here on), `started` (the server confirmed it), then one end:
 //!   `finished`, `cancelled` (never sent) or `unknown` (perhaps sent, and its result is not known).
 //!   Only the person makes an `unknown` one `checked`: they looked at what became of it. Only the
-//!   transitions in [`State::may_become`] are written.
+//!   transitions in `State::may_become` are written.
 //! - **Recovery.** Opening the journal ends what an earlier process left: `prepared` and `approved`
 //!   become `cancelled`, `dispatching` and `started` become `unknown`. Nothing is ever run again.
 //! - **Unresolved operations.** [`Journal::unresolved`] finds earlier attempts at the same effect

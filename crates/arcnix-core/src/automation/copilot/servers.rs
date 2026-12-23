@@ -64,6 +64,17 @@ pub fn authenticated(profile: &ServerProfile, fingerprint: &str) -> Identity {
     Identity(digest(&canonical(&fields)))
 }
 
+/// The host and SSH port of `profile` as the person approves them: whole, and the port always said.
+/// An IPv6 address is in brackets, so the port cannot be read as a part of it.
+pub fn address(profile: &ServerProfile) -> String {
+    let host = profile.host.trim_start_matches('[').trim_end_matches(']');
+    if host.contains(':') {
+        format!("[{host}]:{}", profile.port)
+    } else {
+        format!("{host}:{}", profile.port)
+    }
+}
+
 /// A server's copilot permission level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -283,6 +294,24 @@ mod tests {
     }
 
     /// The registration says whether names are sent, for every permission.
+    /// The port is always said, and an IPv6 address never runs into it.
+    #[test]
+    fn an_address_names_the_host_and_the_port() {
+        for (host, port, address) in [
+            ("web.example.net", 22, "web.example.net:22"),
+            ("192.0.2.7", 2222, "192.0.2.7:2222"),
+            ("2001:db8::7", 22, "[2001:db8::7]:22"),
+            ("[2001:db8::7]", 2222, "[2001:db8::7]:2222"),
+        ] {
+            let profile = ServerProfile {
+                host: host.into(),
+                port,
+                ..Default::default()
+            };
+            assert_eq!(super::address(&profile), address);
+        }
+    }
+
     #[test]
     fn the_registered_tools_say_whether_names_are_sent() {
         for level in [Level::Off, Level::MetadataOnly, Level::AskBeforeContent] {

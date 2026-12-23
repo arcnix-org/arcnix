@@ -16,7 +16,7 @@
 //! - [`server_reads`]: the reader's SSH sessions, one per link, opened through an opener bound to
 //!   one authenticated server connection (not yet used: real reads stay off);
 //! - [`server_tools`]: what each server tool reads through such a session, as structured JSON;
-//! - [`server_runs`]: one approved command on such a session, and [`journal`]: what became of each
+//! - `server_runs`: one approved command on such a session, and [`journal`]: what became of each
 //!   (M2b);
 //! - [`redaction`] and [`canonical`]: what every result passes through before it is sent, and the
 //!   encodings its digests use;

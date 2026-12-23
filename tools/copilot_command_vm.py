@@ -13,6 +13,8 @@ as root. It holds nothing but these accounts:
   denied    no sudo
   noterm    sudo only from a terminal (requiretty), which the copilot never has
   root      signs in directly
+  ops       has user id 0 under a name that does not say so
+  opaque    an ordinary account on which the server does not tell its user id
 """
 from __future__ import annotations
 
@@ -26,14 +28,16 @@ import sys
 
 NAME = "arcnix-m2b-commands"
 MARK = "/etc/arcnix-disposable"
-ACCOUNTS = ("deploy", "free", "denied", "noterm", "root")
+ACCOUNTS = ("deploy", "free", "denied", "noterm", "root", "ops", "opaque")
 SETUP = r"""set -eu
 [ "$(id -u)" = 0 ]
 umask 077
 while IFS=: read -r name password; do
-  if [ "$name" != root ]; then
-    id "$name" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$name"
-  fi
+  case "$name" in
+    root) ;;
+    ops) id ops >/dev/null 2>&1 || useradd --non-unique --uid 0 --gid 0 --create-home --shell /bin/bash ops ;;
+    *) id "$name" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$name" ;;
+  esac
   printf '%s:%s\n' "$name" "$password" | chpasswd
 done
 cat > /etc/sudoers.d/90-arcnix-test <<'S'
@@ -45,6 +49,16 @@ S
 chmod 440 /etc/sudoers.d/90-arcnix-test
 visudo -cq
 printf 'PasswordAuthentication yes\nPermitRootLogin yes\nMaxStartups 100\n' > /etc/ssh/sshd_config.d/10-arcnix-test.conf
+cat > /usr/local/bin/arcnix-opaque <<'S'
+#!/bin/sh
+case "$SSH_ORIGINAL_COMMAND" in
+  *arcnix-euid*) exit 1 ;;
+  "") exec /bin/bash -l ;;
+esac
+exec /bin/bash -c "$SSH_ORIGINAL_COMMAND"
+S
+chmod 755 /usr/local/bin/arcnix-opaque
+printf 'Match User opaque\n  ForceCommand /usr/local/bin/arcnix-opaque\nMatch all\n' > /etc/ssh/sshd_config.d/20-arcnix-opaque.conf
 sshd -t
 systemctl restart ssh
 """

@@ -7,9 +7,9 @@
 //! ended, and gets output only if the person attaches it to a message.
 use std::collections::HashMap;
 
-use arcnix_core::automation::copilot::attachments::Source;
+use arcnix_core::automation::copilot::attachments::{MAY_BE_INCOMPLETE, Source};
 use arcnix_core::automation::copilot::executor::{
-    Approval, Asks, Doubt, Kind, OUTPUT_TAIL, Output, Password, RunCard,
+    Approval, Asks, Doubt, Kind, OUTPUT_TAIL, Output, Password, Privilege, RunCard,
 };
 use arcnix_core::automation::copilot::host::Command;
 use arcnix_core::automation::copilot::worker::{Item, RunShown};
@@ -251,9 +251,64 @@ fn streams(output: &Output) -> Vec<Stream> {
     .collect()
 }
 
-/// What an attachment of the output carries: both streams, named, and what is missing from them.
-fn attached(streams: &[Stream]) -> String {
-    let mut out = String::new();
+/// How sure Arcnix is that it has all the command printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Coverage {
+    /// All of it arrived.
+    Whole,
+    /// It ended, and not all of its output arrived.
+    Missing,
+    /// Its outcome is unknown: it may have printed more, before or after Arcnix lost track of it.
+    Unknown,
+}
+
+impl Coverage {
+    /// Of the output beside `shown`, if there is any to show.
+    fn of(shown: &RunShown) -> Option<(Self, &Output)> {
+        match shown {
+            RunShown::Finished { finish, output } if finish.complete => Some((Self::Whole, output)),
+            RunShown::Finished { output, .. } => Some((Self::Missing, output)),
+            RunShown::Unknown { output, .. } => Some((Self::Unknown, output)),
+            _ => None,
+        }
+    }
+
+    /// What the output says of itself (an English source string).
+    fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Whole => None,
+            Self::Missing => Some("Some output may be missing: not all of it arrived."),
+            Self::Unknown => {
+                Some("This output may be incomplete: Arcnix does not know how the command ended.")
+            }
+        }
+    }
+
+    /// The first line of an attachment of it, for the person's preview and for the model. First,
+    /// so an attachment that is cut keeps it.
+    fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Whole => None,
+            Self::Missing => Some("[This output may be incomplete: not all of it arrived.]"),
+            Self::Unknown => {
+                Some("[This output may be incomplete: the outcome of the command is unknown.]")
+            }
+        }
+    }
+
+    /// What the attachment is called on its chip, and under the message once sent.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Whole => Source::CommandOutput.name(),
+            Self::Missing | Self::Unknown => MAY_BE_INCOMPLETE,
+        }
+    }
+}
+
+/// What an attachment of the output carries: whether it may be incomplete, then both streams,
+/// named, and what is missing from them.
+fn attached(streams: &[Stream], coverage: Coverage) -> String {
+    let mut out = coverage.note().unwrap_or_default().to_owned();
     for stream in streams {
         if !out.is_empty() {
             out.push_str("\n\n");
@@ -334,11 +389,6 @@ fn built(ui: Ui, run: RunView) -> impl Widget {
     };
     let asking = shown == RunShown::Asking;
     let text_of = outcome(&card, &shown);
-    let output = match &shown {
-        RunShown::Finished { finish, output } => Some((output.clone(), finish.complete)),
-        RunShown::Unknown { output, .. } => Some((output.clone(), true)),
-        _ => None,
-    };
     col()
         .class(class(&shown))
         .name(i18n::bind(title.to_owned()))
@@ -360,7 +410,7 @@ fn built(ui: Ui, run: RunView) -> impl Widget {
                 .content(card.reason.clone()),
             command_box(&card),
             target(&ui, &card, &shown),
-            asking.then(|| root_line(&card)).flatten(),
+            asking.then(|| privilege_line(&card)).flatten(),
             asking.then(|| earlier(&ui, &card, asks)).flatten(),
             asks.then(|| password(&ui, &card)).flatten(),
             asking.then(|| actions(&ui, &card, asks)),
@@ -370,7 +420,8 @@ fn built(ui: Ui, run: RunView) -> impl Widget {
                     .content(i18n::bind(line))
             }),
             after(&ui, &card, &shown),
-            output.and_then(|(output, complete)| output_box(&ui, &card, &output, complete)),
+            Coverage::of(&shown)
+                .map(|(coverage, output)| either_output(&ui, &card, output, coverage)),
         ))
 }
 
@@ -386,13 +437,20 @@ fn command_box(card: &RunCard) -> impl Widget + use<> {
     ))
 }
 
-/// Where it runs: the account, the server and its address. While it asks, also how long Arcnix
-/// waits, and once it was answered, whether it was for an administrator: until then a line of its
-/// own says that.
+/// Where it runs: the account, the server's name, and the host and SSH port the approval is for,
+/// whole. While it asks, also how long Arcnix waits, and once it was answered, whether it was as
+/// root: until then a line of its own says that.
 fn target(ui: &Ui, card: &RunCard, shown: &RunShown) -> impl Widget + use<> {
     let (server, account) = (card.server.clone(), card.account.clone());
+    // From the card, never from the server as saved now: it is what the approval covers.
+    let address = card.address.clone();
     let asking = *shown == RunShown::Asking;
-    let administrator = card.administrator && !asking;
+    let role = match (asking, card.privilege, card.administrator) {
+        (true, ..) => None,
+        (_, Privilege::Root, _) => Some("As root"),
+        (_, _, true) => Some("As administrator"),
+        _ => None,
+    };
     let seconds = asking.then_some(card.timeout.as_secs());
     text()
         .class("copilot-run-target")
@@ -400,13 +458,9 @@ fn target(ui: &Ui, card: &RunCard, shown: &RunShown) -> impl Widget + use<> {
         .content(ui.state.map(move |s| {
             let profile = s.config.servers.iter().find(|p| p.id == server);
             let name = profile.map_or(server.as_str(), |p| p.name.as_str());
-            let host = profile.map_or("", |p| p.host.as_str());
-            let mut line = format!("{account} @ {name}");
-            if !host.is_empty() && host != name {
-                line.push_str(&format!(" ({host})"));
-            }
-            if administrator {
-                line.push_str(&format!(" · {}", i18n::translate("As administrator")));
+            let mut line = format!("{account} @ {name} ({address})");
+            if let Some(role) = role {
+                line.push_str(&format!(" · {}", i18n::translate(role)));
             }
             if let Some(seconds) = seconds {
                 let limit = format!("Time limit {seconds} s");
@@ -416,15 +470,23 @@ fn target(ui: &Ui, card: &RunCard, shown: &RunShown) -> impl Widget + use<> {
         }))
 }
 
-/// Root, however it comes about: through sudo, or because the account is root.
-fn root_line(card: &RunCard) -> Option<impl Widget + use<>> {
-    let line = if card.account == "root" {
-        "Runs as root: this account can change anything on the server."
-    } else if card.administrator {
-        "Runs as administrator (root) through sudo."
-    } else {
-        return None;
-    };
+/// Root, however it comes about: because the account's effective user id is 0, whatever its name,
+/// or through sudo. When the server did not say, the card does not take the account for harmless.
+fn privilege_text(card: &RunCard) -> Option<&'static str> {
+    match (card.privilege, card.administrator) {
+        (Privilege::Root, _) => {
+            Some("Runs as root: this account can change anything on the server.")
+        }
+        (_, true) => Some("Runs as administrator (root) through sudo."),
+        (Privilege::Unknown, false) => {
+            Some("May run as root: Arcnix could not check this account's privileges.")
+        }
+        (Privilege::Account, false) => None,
+    }
+}
+
+fn privilege_line(card: &RunCard) -> Option<impl Widget + use<>> {
+    let line = privilege_text(card)?;
     Some(
         text()
             .class("copilot-task-admin")
@@ -578,17 +640,33 @@ fn after(ui: &Ui, card: &RunCard, shown: &RunShown) -> Option<impl Widget + use<
     )))
 }
 
-/// What it printed, in Arcnix only. Long output stays folded until the person opens it.
-fn output_box(
+/// The output, or that none arrived: that a command printed nothing is said only when it is known.
+fn either_output(
     ui: &Ui,
     card: &RunCard,
     output: &Output,
-    complete: bool,
-) -> Option<impl Widget + use<>> {
+    coverage: Coverage,
+) -> impl Widget + use<> {
     let streams = streams(output);
-    if streams.is_empty() {
-        return None;
-    }
+    let none = streams.is_empty() && coverage == Coverage::Unknown;
+    fragment((
+        none.then(|| {
+            text().class("copilot-card-warning").content(i18n::bind(
+                "No output was received. The command may still have printed some.",
+            ))
+        }),
+        (!streams.is_empty()).then(|| output_box(ui, card, streams, coverage)),
+    ))
+}
+
+/// What it printed, in Arcnix only. Long output stays folded until the person opens it; that it may
+/// be incomplete is said either way.
+fn output_box(
+    ui: &Ui,
+    card: &RunCard,
+    streams: Vec<Stream>,
+    coverage: Coverage,
+) -> impl Widget + use<> {
     let state = ui.state;
     let count: usize = streams.iter().map(|s| s.text.lines().count()).sum();
     let chars: usize = streams.iter().map(|s| s.text.len()).sum();
@@ -599,43 +677,41 @@ fn output_box(
         form.and_then(|form| form.open).unwrap_or(short)
     };
     let (label, shown) = (open.clone(), open.clone());
-    let attach = (ui.clone(), attached(&streams));
-    Some(
-        col().class("copilot-run-output").fill((
-            row().class("copilot-run-output-head").fill((
-                sapid::button()
-                    .class("button compact copilot-run-toggle")
-                    .pressed(state.map(open.clone()))
-                    .label(i18n::bind(state.map(move |s| toggle_text(label(s), count))))
-                    .on_press(move || {
-                        state.revise(|s| {
-                            let form = s.copilot.runs.entry(toggled.clone()).or_default();
-                            form.open = Some(!form.open.unwrap_or(short));
-                        });
-                    }),
-                sapid::button()
-                    .class("button compact")
-                    .label(i18n::bind("Attach to message"))
-                    .on_press(move || {
-                        let (ui, text) = &attach;
-                        let source = Source::CommandOutput;
-                        ui.ask_copilot(source, source.name(), Ok(text.clone()));
-                    }),
-            )),
-            (!complete).then(|| {
-                text().class("copilot-card-warning").content(i18n::bind(
-                    "Some output may be missing: not all of it arrived.",
-                ))
-            }),
-            when(state.map(shown), move || {
-                let streams = streams.clone();
-                fragment(streams.into_iter().map(stream_box).collect::<Vec<_>>())
-            }),
-            text().class("subtle").content(i18n::bind(
-                "The output stays in Arcnix. The copilot only sees how the command ended.",
-            )),
+    let attach = (ui.clone(), attached(&streams, coverage));
+    col().class("copilot-run-output").fill((
+        row().class("copilot-run-output-head").fill((
+            sapid::button()
+                .class("button compact copilot-run-toggle")
+                .pressed(state.map(open.clone()))
+                .label(i18n::bind(state.map(move |s| toggle_text(label(s), count))))
+                .on_press(move || {
+                    state.revise(|s| {
+                        let form = s.copilot.runs.entry(toggled.clone()).or_default();
+                        form.open = Some(!form.open.unwrap_or(short));
+                    });
+                }),
+            sapid::button()
+                .class("button compact")
+                .label(i18n::bind("Attach to message"))
+                .on_press(move || {
+                    let (ui, text) = &attach;
+                    let source = Source::CommandOutput;
+                    ui.ask_copilot(source, coverage.label(), Ok(text.clone()));
+                }),
         )),
-    )
+        coverage.warning().map(|warning| {
+            text()
+                .class("copilot-card-warning")
+                .content(i18n::bind(warning))
+        }),
+        when(state.map(shown), move || {
+            let streams = streams.clone();
+            fragment(streams.into_iter().map(stream_box).collect::<Vec<_>>())
+        }),
+        text().class("subtle").content(i18n::bind(
+            "The output stays in Arcnix. The copilot only sees how the command ended.",
+        )),
+    ))
 }
 
 fn stream_box(stream: Stream) -> impl Widget {
@@ -688,6 +764,8 @@ mod tests {
             timeout: Duration::from_secs(30),
             server: "server-1".into(),
             account: "arcnix".into(),
+            address: "web.example.net:22".into(),
+            privilege: Privilege::Account,
             unresolved: Vec::new(),
             password: Asks::NotYet,
             expires: Instant::now() + Duration::from_secs(60),
@@ -788,7 +866,7 @@ mod tests {
         assert!(shown.has("Runs as administrator (root) through sudo."));
         assert!(shown.says("3 lines, 5020 characters. Scroll to read all of it."));
         assert!(
-            shown.has("arcnix @ Test (web.example.net) · Time limit 30 s"),
+            shown.has("arcnix @ Test (web.example.net:22) · Time limit 30 s"),
             "{:?}",
             shown.bench.texts()
         );
@@ -818,7 +896,7 @@ mod tests {
 
         shown.report(&asked, RunShown::Preparing);
         assert!(!shown.bench.offers("Run as administrator"));
-        assert!(shown.has("arcnix @ Test (web.example.net) · As administrator"));
+        assert!(shown.has("arcnix @ Test (web.example.net:22) · As administrator"));
         shown.bench.press("Cancel");
         assert!(matches!(
             shown.sent().as_slice(),
@@ -982,10 +1060,117 @@ mod tests {
         assert!(matches!(shown.sent().as_slice(), [Command::StopRun { .. }]));
     }
 
+    /// Root is told by the effective user id, whatever the account is called, and an account nobody
+    /// could check is not taken for harmless.
+    #[test]
+    fn a_card_warns_of_root_by_what_the_account_is() {
+        let root = "Runs as root: this account can change anything on the server.";
+        let sudo = "Runs as administrator (root) through sudo.";
+        let unknown = "May run as root: Arcnix could not check this account's privileges.";
+        for (account, privilege, administrator, line) in [
+            ("ops", Privilege::Root, false, Some(root)),
+            ("ops", Privilege::Root, true, Some(root)),
+            ("root", Privilege::Root, false, Some(root)),
+            ("deploy", Privilege::Account, false, None),
+            ("deploy", Privilege::Account, true, Some(sudo)),
+            ("deploy", Privilege::Unknown, true, Some(sudo)),
+            ("deploy", Privilege::Unknown, false, Some(unknown)),
+            ("root", Privilege::Unknown, false, Some(unknown)),
+        ] {
+            let shown = Shown::new();
+            let mut asked = card("call-1");
+            asked.account = account.into();
+            (asked.privilege, asked.administrator) = (privilege, administrator);
+            shown.report(&asked, RunShown::Asking);
+            for text in [root, sudo, unknown] {
+                let case = format!("{account} {privilege:?} {administrator}: {text}");
+                assert_eq!(shown.has(text), line == Some(text), "{case}");
+            }
+        }
+        // Once answered, the row keeps saying it.
+        let shown = Shown::new();
+        let mut asked = card("call-1");
+        asked.privilege = Privilege::Root;
+        shown.report(&asked, finished(0, Output::default()));
+        assert!(shown.has("arcnix @ Test (web.example.net:22) · As root"));
+    }
+
+    /// The host and port are the approved identity's: whole however long, the default port said
+    /// too, and never what the server's profile says by now.
+    #[test]
+    fn a_card_names_the_approved_host_and_port() {
+        let long = format!("{}.example.net:2222", "a".repeat(180));
+        for address in ["[2001:db8::7]:22", "web.example.net:22", long.as_str()] {
+            let shown = Shown::new();
+            let mut asked = card("call-1");
+            asked.address = address.into();
+            shown.bench.ui.state.revise(|s| {
+                s.config.servers[0].host = "moved.example.net".into();
+                s.config.servers[0].port = 2022;
+            });
+            for row in [RunShown::Asking, finished(0, Output::default())] {
+                shown.report(&asked, row);
+                assert!(
+                    shown.says(&format!("arcnix @ Test ({address})")),
+                    "{address}"
+                );
+                assert!(!shown.says("moved.example.net"));
+            }
+        }
+    }
+
+    /// Output beside an unknown outcome says it may be incomplete, folded or not and checked or
+    /// not, and takes that along into a message.
+    #[test]
+    fn output_of_an_unknown_outcome_may_be_incomplete() {
+        let warning = "This output may be incomplete: Arcnix does not know how the command ended.";
+        let nothing = "No output was received. The command may still have printed some.";
+        let long = "line\n".repeat(400);
+        for why in [
+            Doubt::Stopped,
+            Doubt::TimedOut,
+            Doubt::NoReport,
+            Doubt::Conflicting,
+        ] {
+            for checked in [false, true] {
+                let unknown = |output| RunShown::Unknown {
+                    why,
+                    output,
+                    checked,
+                };
+                let shown = Shown::new();
+                for (id, printed) in [("call-1", "half\n"), ("call-2", long.as_str())] {
+                    shown.report(&card(id), unknown(output(printed, "")));
+                    assert!(shown.has(warning), "{why:?}");
+                }
+                shown.report(&card("call-3"), unknown(Output::default()));
+                assert!(shown.has(nothing) && !shown.has(warning));
+                assert!(!shown.bench.offers("Attach to message"));
+            }
+        }
+        // A command whose whole output is known to have arrived says neither.
+        let shown = Shown::new();
+        for (id, output) in [
+            ("call-1", output("all\n", "")),
+            ("call-2", Output::default()),
+        ] {
+            shown.report(&card(id), finished(0, output));
+            assert!(!shown.has(warning) && !shown.has(nothing));
+        }
+
+        let one = streams(&output("half\n", ""));
+        assert_eq!(
+            attached(&one, Coverage::Unknown),
+            "[This output may be incomplete: the outcome of the command is unknown.]\n\nstdout:\nhalf"
+        );
+        assert_eq!(attached(&one, Coverage::Whole), "stdout:\nhalf");
+        assert!(attached(&one, Coverage::Missing).starts_with("[This output may be incomplete:"));
+    }
+
     #[test]
     fn an_attachment_names_both_streams_and_what_is_missing() {
         let huge = "y".repeat(OUTPUT_TAIL + 10);
-        let text = attached(&streams(&output(&huge, "bad\n")));
+        let text = attached(&streams(&output(&huge, "bad\n")), Coverage::Whole);
         assert!(text.starts_with("stdout: (the first 10 bytes are left out)\nyyy"));
         assert!(text.ends_with("\n\nstderr:\nbad"));
     }
@@ -993,12 +1178,20 @@ mod tests {
     #[test]
     fn every_command_text_is_translated() {
         let mut root = card("c");
-        root.account = "root".into();
+        root.privilege = Privilege::Root;
         let mut texts: Vec<String> = [
             "Run this command?",
             "Command",
             "Runs as root: this account can change anything on the server.",
             "Runs as administrator (root) through sudo.",
+            "May run as root: Arcnix could not check this account's privileges.",
+            "As root",
+            "As administrator",
+            "This output may be incomplete: Arcnix does not know how the command ended.",
+            "No output was received. The command may still have printed some.",
+            "Command output (cut)",
+            "Command output (may be incomplete)",
+            "Command output (may be incomplete, cut)",
             "Run",
             "Run as administrator",
             "Decline",

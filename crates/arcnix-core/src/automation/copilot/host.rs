@@ -380,9 +380,12 @@ fn authority(settings: PathBuf, snapshot: Snapshot) -> executor::Authority {
         let identity = servers::identity(&config, profile)
             .filter(|identity| connected.authenticated.as_ref() == Some(identity))
             .ok_or(Kind::IdentityChanged)?;
-        servers::command_grant(profile, &identity)
-            .map(str::to_owned)
-            .ok_or(Kind::NotPermitted)
+        // The address of the very profile whose identity was just compared.
+        let grant = servers::command_grant(profile, &identity).ok_or(Kind::NotPermitted)?;
+        Ok(executor::Permit {
+            grant: grant.to_owned(),
+            address: servers::address(profile),
+        })
     })
 }
 
@@ -2081,7 +2084,7 @@ pub(crate) mod tests {
     }
     impl ToolHost for Runs {
         fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
-            Err("not in this test".into())
+            Ok(serde_json::json!({"euid": 1000}))
         }
         fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
             Some(Vec::new())
@@ -2177,6 +2180,7 @@ pub(crate) mod tests {
             id: None,
             received: std::time::Instant::now(),
         }));
+        host.finish_reads();
         let card = host.view("server-1", &session).runs[0].clone();
         (host, asked, root, session, card)
     }

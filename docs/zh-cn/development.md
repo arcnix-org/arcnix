@@ -112,29 +112,29 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
 
 **权限。**每台服务器在其编辑窗口的 Copilot 标签页中都有单独的开关“允许 Copilot 请求运行命令”。它默认关闭，并需要“读取内容前询问”级别。该权限绑定服务器的地址、账户和主机密钥。降低访问级别会关闭它；关闭它会结束所有正在等待的请求，重新开启也不会恢复这些请求。
 
-**批准。**请求以卡片形式显示在对话中，包含确切的命令、用途、账户和服务器以及时间限制。如果命令以 root 身份运行（通过 sudo，或账户本身就是 root），卡片会明确说明。“运行”只批准该卡片一次。没有任何自动批准，Copilot 也绝不能批准自己的请求。
+**批准。**请求以卡片形式显示在对话中，包含确切的命令、用途、账户、服务器及其完整的主机和 SSH 端口，以及时间限制。卡片打开之前，Arcnix 会读取账户的有效用户 ID。如果它是 0（无论账户叫什么名字），或命令通过 sudo 运行，卡片会发出警告。如果服务器没有给出该 ID，卡片会说明命令可能以 root 身份运行。“运行”只批准该卡片一次。没有任何自动批准，Copilot 也绝不能批准自己的请求。
 
 **管理员。**Arcnix 先尝试无密码 sudo，仅在 sudo 需要时才询问密码。密码只交给服务器上的 sudo，绝不会发送给模型、保存或写入日志。在 sudo 接受密码之前，命令尚未发送。
 
 **结果。**卡片随后显示命令的结果。模型得到退出状态、耗时和输出大小。输出保留在 Arcnix 中，每个流最多保留最后 64 KB。“附加到消息”会把它作为附件加入你的下一条消息：内容经过脱敏，发送前先显示给你，并绑定当前服务商和服务器。
 
-**结果未知。**如果无法证实结果，卡片显示“结果未知”。停止等待、超过时间限制、连接断开或服务器的报告相互矛盾时都会如此。停止只是结束等待，命令可能继续运行。在你点击“我已检查”之前，该服务器上的同一条命令不能再次批准；这一步本身不批准任何内容。未知结果的记录保留 7 天。
+**结果未知。**如果无法证实结果，卡片显示“结果未知”。停止等待、超过时间限制、连接断开或服务器的报告相互矛盾时都会如此。停止只是结束等待，命令可能继续运行。在你点击“我已检查”之前，该服务器上的同一条命令不能再次批准；这一步本身不批准任何内容。结果未知时显示的输出会标明可能不完整，由它生成的附件也会在第一行和附件标签上说明。未知结果的记录保留 7 天。
 
 #### 工作原理
 
 位于 `crates/arcnix-core/src/automation/copilot/`：
 
 - `servers.rs`：授权策略（`command_grant`）。每次允许命令时，授权都会得到新的 id，卡片只能在提出请求时的那次授权下批准。
-- `executor/runs.rs`：批准，以及发送命令的唯一步骤。凭据只指明对应的批准；服务器、权限和超时都取自已批准的记录，发送前会重新计算其摘要。该步骤还会先读取已保存的配置，并将日志同步到磁盘。
+- `executor/runs.rs`：批准，以及发送命令的唯一步骤。凭据只指明对应的批准；服务器、权限和超时都取自已批准的记录，发送前会重新计算其摘要。摘要还包括卡片上显示的地址和账户权限。该步骤还会先读取已保存的配置，并将日志同步到磁盘。
 - `journal.rs`：`apps/octos/journal/commands.jsonl`，包含摘要、状态、时间、退出码和大小，从不包含命令、输出或密码。
-- `server_runs.rs`：服务器上的固定辅助程序。它先完成登录验证，再读取随机密钥和命令。只有带该密钥的结束报告才有效，因此命令无法通过打印来伪造报告。SSH 退出状态与报告矛盾时，结果为未知。
+- `server_runs.rs`：为卡片读取账户的有效用户 ID（最多 5 秒），并运行服务器上的固定辅助程序。该程序先完成登录验证，再读取随机密钥和命令。只有带该密钥的结束报告才有效，因此命令无法通过打印来伪造报告。SSH 退出状态与报告矛盾时，结果为未知。
 
 其中的两项决定：
 
 - Octos 请求重复结果未知的命令时，先出现 Octos 自己的询问，然后是 Arcnix 的卡片。这张额外的卡片予以保留：Octos 的询问不批准任何内容。
 - 所有服务器共用一份日志，条目按服务器身份区分，因此一台服务器上的未知结果不会阻止另一台。
 
-报告密钥可以防范命令打印的内容，但不能防范本身怀有恶意的服务器：root 或使用调试器的同一账户可以读取辅助程序的内存。这样的服务器可以对任何结果撒谎。
+报告密钥可以防范命令打印的内容，但不能防范本身怀有恶意的服务器：root 或使用调试器的同一账户可以读取辅助程序的内存。这样的服务器可以对任何结果以及账户的用户 ID 撒谎。
 
 #### 测试
 
@@ -152,17 +152,15 @@ ARCNIX_TEST_COMMAND_VM=$PWD/artifacts/command-vm.json cargo test --locked -p arc
 
 #### 试用（M2b Preview 1）
 
-请使用该虚拟机、单独的配置和单独的钥匙串条目。`ARCNIX_KEYCHAIN_SCOPE` 仅在开发构建中有效；不设置时，你保存的 API 密钥也会替换已安装应用的密钥。
+在装有 Multipass 和 Rust 的 Mac 上：
 
 ```bash
-python tools/copilot_command_vm.py up --ready artifacts/command-vm.json
-mkdir -p artifacts/m2b-preview
-ARCNIX_KEYCHAIN_SCOPE=m2b-preview \
-ARCNIX_OCTOS_PACKAGE=/path/to/octos-2.1.0-1-macos-arm64.zip \
-cargo run --locked -p arcnix --features copilot-preview,copilot-tasks,copilot-commands -- --config artifacts/m2b-preview/config.json
+python3 tools/copilot_preview.py
 ```
 
-就绪文件包含虚拟机地址和每个账户的随机密码：`deploy`（sudo 需要密码）、`free`（sudo 无需密码）、`denied`（无 sudo）、`noterm`（仅能从终端使用 sudo）和 `root`。完成后，运行 `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` 删除虚拟机，并删除 `artifacts/m2b-preview` 和以 `(m2b-preview)` 结尾的钥匙串条目。
+它会准备虚拟机、显示每个账户的密码，并用单独的配置启动应用。该配置列出以下账户：`deploy`（sudo 需要密码）、`free`（sudo 无需密码）、`denied`（无 sudo）、`noterm`（仅能从终端使用 sudo）、`root`、`ops`（用户 ID 为 0 但名称不同）和 `opaque`（不给出用户 ID）。如果 `artifacts/` 中有运行时软件包，就会使用它。它的钥匙串条目也是单独的，通过 `ARCNIX_KEYCHAIN_SCOPE` 实现，该变量仅在开发构建中有效：不设置时，你保存的 API 密钥会替换已安装应用的密钥。
+
+完成后，运行 `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` 删除虚拟机，并删除 `artifacts/m2b-preview` 和以 `(m2b-preview)` 结尾的钥匙串条目。
 
 ### Windows x64 上的 Copilot 预览
 

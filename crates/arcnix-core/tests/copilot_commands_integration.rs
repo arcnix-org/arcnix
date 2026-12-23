@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use anyhow::{Context as _, Result};
-use arcnix_core::automation::copilot::executor::{Asks, Doubt, Handled, Kind, RunEnd};
+use arcnix_core::automation::copilot::executor::{Asks, Doubt, Handled, Kind, Privilege, RunEnd};
 use arcnix_core::config::model::{AuthMethod, ServerProfile};
 use serde_json::{Value, json};
 
@@ -161,7 +161,11 @@ fn every_login_shell_runs_it() -> Result<()> {
         for administrator in [false, true] {
             let command = r#"echo "a  b" 'c d' >> "$HOME/count"; exit 5"#;
             let args = json!({"command": command, "administrator": administrator});
-            let (_, end, output) = rig.run(args);
+            let card = rig.card(args);
+            assert_ne!(card.privilege, Privilege::Unknown, "{shell}");
+            let address = format!("127.0.0.1:{}", rig.fixture.profile.port);
+            assert_eq!(card.address, address);
+            let (_, end, output) = rig.approve(&card, None);
             assert_eq!(
                 code(&end),
                 Some(5),

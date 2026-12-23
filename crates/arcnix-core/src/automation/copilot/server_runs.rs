@@ -28,10 +28,11 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::executor::{Doubt, Kind, Output, Run, RunEnd};
+use super::executor::{Doubt, Fetch, Kind, Output, Run, RunEnd};
 use super::journal::Finish;
 use crate::automation::administrator::{Access, password_valid, sudo_refusal};
 use crate::automation::remote_tasks::quote;
@@ -55,6 +56,44 @@ const AS_ACCOUNT: &str = r#"exec sh -c "$2" arcnix-copilot-run "$1" "${SHELL:-/b
 /// Starts [`HELPER`] as root, through sudo unless the account is root. sudo speaks English, so its
 /// refusals can be told apart; the command gets the server's own language.
 const AS_ADMINISTRATOR: &str = r#"if [ "$(id -u)" = 0 ]; then exec sh -c "$2" arcnix-copilot-run "$1" /bin/sh; fi; command -v sudo >/dev/null 2>&1 || { printf "<%s nosudo>" "$1" >&2; exit 126; }; LC_ALL=C; export LC_ALL; exec sudo -S -p "<$1 password>" -- sh -c "unset LC_ALL; $2" arcnix-copilot-run "$1" /bin/sh"#;
+
+/// Prints the effective user id a command of this account runs with. The system's own `id` comes
+/// first, whatever the account put in its PATH.
+const EFFECTIVE_ID: &str = r#"sh -c 'PATH=/usr/bin:/bin:/usr/sbin:/sbin:$PATH; export PATH; printf "<arcnix-euid %s>" "$(id -u)"'"#;
+/// How long the server has to say it. The person waits for the card meanwhile.
+const EFFECTIVE_ID_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The effective user id of the session's account, before its command's card opens: `null` when the
+/// server did not clearly say one. It runs the same way as the command later does, so the login
+/// shell and the server's own rules count for both.
+pub(super) fn account(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> {
+    let mut said = Vec::new();
+    session
+        .exec_stream_checked(
+            EFFECTIVE_ID,
+            None,
+            EFFECTIVE_ID_TIMEOUT,
+            Some(read.cancel),
+            false,
+            |stream, bytes| {
+                if matches!(stream, CommandStream::Stdout) {
+                    ensure!(said.len() + bytes.len() <= PREAMBLE, "Too much output");
+                    said.extend_from_slice(bytes);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| format!("{error:#}"))?;
+    Ok(json!({"euid": effective_id(&String::from_utf8_lossy(&said))}))
+}
+
+/// The one id in what the server printed: startup files may print around it. Two are none.
+fn effective_id(said: &str) -> Option<u32> {
+    let mut found = said.split("<arcnix-euid ").skip(1);
+    let (id, _) = found.next()?.split_once('>')?;
+    let digits = !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+    (found.next().is_none() && digits).then(|| id.parse().ok())?
+}
 
 fn launcher(name: &str, administrator: bool) -> String {
     let outer = if administrator {
@@ -429,6 +468,28 @@ mod tests {
             all.push(Piece::Text(reports.held));
         }
         all
+    }
+
+    /// Only one whole number is an id. What startup files print around it does not matter, and
+    /// anything else is not known rather than harmless.
+    #[test]
+    fn an_effective_id_is_read_exactly_or_not_at_all() {
+        for (said, id) in [
+            ("<arcnix-euid 0>", Some(0)),
+            ("Welcome!\n<arcnix-euid 1000>\n", Some(1000)),
+            ("<arcnix-euid 4294967295>", Some(u32::MAX)),
+            ("", None),
+            ("0", None),
+            ("<arcnix-euid >", None),
+            ("<arcnix-euid 0", None),
+            ("<arcnix-euid -1>", None),
+            ("<arcnix-euid +0>", None),
+            ("<arcnix-euid 4294967296>", None),
+            ("<arcnix-euid 1000 0>", None),
+            ("<arcnix-euid 1000><arcnix-euid 0>", None),
+        ] {
+            assert_eq!(effective_id(said), id, "{said:?}");
+        }
     }
 
     /// The reports are the same however the connection splits them, and what the command prints

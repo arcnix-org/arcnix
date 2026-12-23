@@ -25,6 +25,10 @@ pub const MAX_PER_MESSAGE: usize = 8;
 /// found again in a transcript.
 pub const HEADER: &str = "[Arcnix attachment, added by the person:";
 
+/// The label of command output that may not be all there is: the command's outcome is unknown, or
+/// not all of it arrived. The model gets it, and it stays on the chip of the sent message.
+pub const MAY_BE_INCOMPLETE: &str = "may be incomplete";
+
 /// Where an attachment came from: the design's Ask Copilot entry points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

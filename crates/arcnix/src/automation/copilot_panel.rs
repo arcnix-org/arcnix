@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use arcnix_core::automation::copilot::attachments::{self, Attachment, Source};
+use arcnix_core::automation::copilot::attachments::{self, Attachment, MAY_BE_INCOMPLETE, Source};
 use arcnix_core::automation::copilot::executor::Card;
 use arcnix_core::automation::copilot::host::{Command, Listed};
 use arcnix_core::automation::copilot::redaction::Redactor;
@@ -688,8 +688,16 @@ pub(crate) fn file_answer(
     })
 }
 
+/// Whether an attachment is command output that may not be all there is.
+fn incomplete(source: Source, label: &str) -> bool {
+    source == Source::CommandOutput && label == MAY_BE_INCOMPLETE
+}
+
 /// An attachment chip's title: where it came from, and what it is.
 pub(crate) fn attachment_title(attachment: &Attachment) -> String {
+    if incomplete(attachment.source, &attachment.label) {
+        return i18n::translate("Command output (may be incomplete)");
+    }
     let source = i18n::translate(attachment.source.name());
     if attachment.label == attachment.source.name() {
         return source;
@@ -1146,13 +1154,16 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
                     *attached = attachments
                         .iter()
                         .map(|sent| {
-                            let source = if sent.cut {
-                                format!("{} (cut)", sent.source.name())
-                            } else {
-                                sent.source.name().to_owned()
+                            let incomplete = incomplete(sent.source, &sent.label);
+                            let name = sent.source.name();
+                            let source = match (incomplete, sent.cut) {
+                                (true, true) => format!("{name} (may be incomplete, cut)"),
+                                (true, false) => format!("{name} (may be incomplete)"),
+                                (false, true) => format!("{name} (cut)"),
+                                (false, false) => name.to_owned(),
                             };
                             // A label that only repeats the source is not said twice.
-                            let label = if sent.label == sent.source.name() {
+                            let label = if incomplete || sent.label == name {
                                 String::new()
                             } else {
                                 sent.label.clone()
@@ -3930,15 +3941,28 @@ pub(crate) mod tests {
         }
 
         fn button(&self, label: &str) -> Option<glory::render::NodeId> {
-            let visible = self.visible();
+            self.buttons(label).first().copied()
+        }
+
+        fn buttons(&self, label: &str) -> Vec<glory::render::NodeId> {
+            let mut visible = self.visible();
             let tree = self.renderer.tree();
-            visible.into_iter().find(|id| {
+            visible.retain(|id| {
                 let node = tree.node(*id).unwrap();
                 let view = node.descriptor.view();
                 matches!(view.props, glory::render::Props::Button(button) if button.label == label)
                     || view.name.as_deref() == Some(label)
                         && matches!(view.props, glory::render::Props::Button(_))
-            })
+            });
+            visible
+        }
+
+        /// Presses the last button with `label`: the newest row's.
+        #[cfg(feature = "copilot-commands")]
+        pub(crate) fn press_last(&self, label: &str) {
+            if let Some(id) = self.buttons(label).last() {
+                let _ = self.renderer.dispatch(*id, Event::Activate);
+            }
         }
 
         /// Whether a button with `label` shows and can be pressed.

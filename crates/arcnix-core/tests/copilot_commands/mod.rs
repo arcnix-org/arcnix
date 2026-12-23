@@ -10,11 +10,12 @@ use std::time::Instant;
 use anyhow::Result;
 use arcnix_core::automation::copilot::canonical::args_digest;
 use arcnix_core::automation::copilot::executor::{
-    Admitted, Approval, Approved, Commands, Context, Executor, Handled, Output, Password,
-    Registration, ResultSink, RunCard, RunEnd, SessionState, ToolClass,
+    Admitted, Approval, Approved, Commands, Context, Executor, Fetch, Handled, Kind, Link, Output,
+    Password, Permit, Registration, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
 };
 use arcnix_core::automation::copilot::journal::Journal;
 use arcnix_core::automation::copilot::server_reads::{Connect, ServerReads, SshOpener};
+use arcnix_core::automation::copilot::servers;
 use arcnix_core::config::model::ServerProfile;
 use arcnix_core::connection::remote::PendingConnection;
 use serde_json::{Value, json};
@@ -69,9 +70,15 @@ pub fn connect(profile: &ServerProfile, password: &str) -> Result<Connected> {
         Arc::clone(&sent),
     ));
     let data = tempfile::tempdir()?;
+    let address = servers::address(profile);
     executor.enable_commands(Commands {
         journal: Arc::new(Mutex::new(Journal::open(data.path(), 1)?)),
-        authority: Box::new(|_| Ok("grant".into())),
+        authority: Box::new(move |_| {
+            Ok(Permit {
+                grant: "grant".into(),
+                address: address.clone(),
+            })
+        }),
     });
     Ok(Connected {
         reads,
@@ -95,8 +102,20 @@ impl Connected {
             "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
         });
         let now = Instant::now();
-        match self.executor.admit(1, &frame, now, now) {
-            Admitted::Done(Handled::AskingRun(card)) => *card,
+        let Admitted::Read(ticket) = self.executor.admit(1, &frame, now, now) else {
+            panic!("the account is read first");
+        };
+        let read = self.reads.fetch(&Fetch {
+            link: Link(0),
+            args: &ticket.args,
+            identity: &ticket.identity,
+            cancel: &ticket.cancel,
+            registration: &ticket.registration,
+            limit: 4096,
+        });
+        let read = read.map_err(|error| Kind::of_read(&error));
+        match self.executor.complete(&ticket, read, Instant::now()) {
+            Handled::AskingRun(card) => *card,
             other => panic!("expected a card, got {other:?}"),
         }
     }
