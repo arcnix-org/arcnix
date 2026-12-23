@@ -5,6 +5,7 @@
 Copilot can now read only the errors of a server's log, and the system logs of macOS and Windows servers, as Investigate can. Each read still asks first and shows the exact redacted lines.
 
 - Tests cover the query for each system, a unit filter that only Linux accepts, the severity filter over SSH against the loopback server, and redaction when entries were left out: Arcnix then doesn't assume that a secret starts or ends within the lines.
+- **Fixed after the owner's review:** calls for 301 to 500 lines were refused. The 200 older entries read for redaction counted towards the readers' limit of 500. They now have a limit of their own, so every call keeps its whole context. Tests cover 300, 301 and 500 lines for the three query builders and over SSH, and a private key that starts in the context. On macOS, the oldest rows are left out when all would exceed the 1 MiB a command may return.
 - Not tested: a real macOS or Windows server.
 
 ## Copilot Spending Limits, M2d (2026-12-23)
