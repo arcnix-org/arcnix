@@ -405,7 +405,11 @@ fn an_approved_edit_is_saved_once_and_only_a_receipt_is_sent() {
     assert_eq!((rig.server.writes(), rig.told().as_str()), (0, "saved"));
     let log = format!("{card:?}");
     for text in [journal, sent, log.replace(REASON, "")] {
-        assert!(!text.contains("marker") && !text.contains("8080"), "{text}");
+        // The line, not just its number: the card's own digests and times can have any digits.
+        assert!(
+            !text.contains("marker") && !text.contains("port = 80"),
+            "{text}"
+        );
     }
 }
 
