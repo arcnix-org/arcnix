@@ -2,7 +2,7 @@
 
 ## Octoscode on a Server, M3a (2026-12-23)
 
-**Automated checks** on macOS ARM64, all passed: 901 core tests, 345 desktop tests in each of six feature sets, the search and the command over real SSH to the Ubuntu 24.04 VM, and the unchanged Copilot suites.
+**Automated checks** on macOS ARM64, all passed: 901 core tests, 352 desktop tests in each of six feature sets, the search and the command over real SSH to the Ubuntu 24.04 VM, and the unchanged Copilot suites.
 
 - **By hand in that VM,** with the published Octoscode 0.3.1 and Octos 2.0.3 and no provider key: the exact command opened Octoscode's first setup screen in a terminal. Without Octos it stopped with a clear error and downloaded nothing.
 - **Found there:** the Octos server Octoscode starts was still running almost seven minutes after the terminal was closed. The dialog says so.
@@ -10,7 +10,9 @@
 - **Found there:** the published Octos 2.0.3 needs glibc 2.38. Ubuntu 22.04, Debian 12 and RHEL 9 are too old, and Arcnix says so instead of downloading it. The x86-64 packages were checked by digest, contents and required symbols, but not run.
 - **Changed after the owner's review:** finding Octoscode only finds paths. A test with programs that note every run shows that the search runs none of them, and that **Check versions** runs each one once, at the path shown and with `--version` only.
 - **Fixed after the owner's review of the installation:** a file that appeared during the download was overwritten, Octos stayed when Octoscode could not be put in place, and the typed line returned 0 whatever the script returned. Tests now cover a file that appears during the download and one that appears right before its own link is made; taking back only what the run itself placed; ending the script while it downloads; a script that exits with 17; and a script file changed after it was read, which is not run. The rollback and the changed file were also checked over SSH in the VM.
-- Not tested: a real macOS server, the dialog in the running app, and Octoscode with a provider key.
+- **Fixed after the owner's acceptance test:** at startup Octoscode put `10;rgb:…11;rgb:…` into its composer when the terminal's answer to its colour question came late. Arcnix now answers as soon as the question arrives (see the Terminal section of development.md). A stand-in that waits 100 ms like Octoscode 0.3.1, with a page that answers after 400 ms, shows that text without the change and only what was typed with it. The published Octoscode 0.3.1 does the same over SSH in the VM (`octoscode_starts_with_an_empty_composer`).
+- **Accepted by the owner** on Ubuntu 24.04 ARM64 over real SSH: installation, version detection, opening only after Enter, working directories, and Copilot beside it. The colour fix came after that test, and the owner has not checked it yet.
+- Not tested: a real macOS server, and Octoscode with a provider key.
 
 ## Copilot Logs on More Servers, M2d (2026-12-23)
 
