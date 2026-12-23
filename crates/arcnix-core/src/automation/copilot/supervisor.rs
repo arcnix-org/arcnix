@@ -695,6 +695,7 @@ mod tests {
             administrator: true,
             timeout_secs: 30,
             work: Some(Work::Edit),
+            privilege: None,
         };
         {
             let journal = supervisor.journal.as_ref().unwrap().as_ref().unwrap();

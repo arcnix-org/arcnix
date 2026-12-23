@@ -46,6 +46,9 @@ pub(crate) struct Panel {
     pub(crate) expanded: HashSet<(Option<String>, usize)>,
     /// The server's conversations while History is open.
     pub(crate) history: Option<Vec<Listed>>,
+    /// History was asked for and nothing took its place since: an answer that comes when this is
+    /// off is dropped.
+    pub(crate) listing: bool,
     /// Whether the activity log is open in place of the conversation (M2d).
     pub(crate) log: bool,
     /// The title being typed while the conversation is renamed.
@@ -198,6 +201,7 @@ impl Panel {
         self.selecting = false;
         self.conversation = None;
         self.history = None;
+        self.listing = false;
         self.log = false;
         self.renaming = None;
         self.resumed = true;
@@ -209,6 +213,7 @@ impl Panel {
         self.revision += 1;
         self.selecting = true;
         self.history = None;
+        self.listing = false;
         self.log = false;
         self.renaming = None;
         self.resumed = true;
@@ -1536,6 +1541,7 @@ impl Ui {
             let panel = panel_mut(s);
             panel.waiting.push(asked);
             panel.history = None;
+            panel.listing = false;
             panel.error.clear();
             !std::mem::replace(&mut panel.open, true)
         });
@@ -1551,10 +1557,8 @@ impl Ui {
             let server = s.selected.clone()?;
             let panel = panel_mut(s);
             panel.log = false;
-            if panel.history.take().is_some() {
-                return None;
-            }
-            Some(server)
+            panel.listing = panel.history.take().is_none();
+            panel.listing.then_some(server)
         });
         if let Some(server) = server {
             self.copilot_command(Command::History { server });
