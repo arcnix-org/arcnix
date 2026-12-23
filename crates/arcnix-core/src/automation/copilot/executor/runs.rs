@@ -34,7 +34,9 @@ use std::time::SystemTime;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::super::edits::{self, Change};
-use super::super::journal::{Finish, Journal, Operation, State as Journaled, Unresolved};
+use super::super::journal::{
+    Finish, Journal, Operation, State as Journaled, Unresolved, Work as Asked,
+};
 use super::*;
 
 /// How long saving a file edit may take once it began.
@@ -802,6 +804,10 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 .unwrap_or_default(),
             administrator,
             timeout_secs,
+            work: Some(match work {
+                Work::Command(_) => Asked::Command,
+                Work::Edit(_) => Asked::Edit,
+            }),
         };
         let Ok(op) = journal.prepared(operation, epoch(wall)) else {
             drop(journal);

@@ -46,6 +46,8 @@ pub(crate) struct Panel {
     pub(crate) expanded: HashSet<(Option<String>, usize)>,
     /// The server's conversations while History is open.
     pub(crate) history: Option<Vec<Listed>>,
+    /// Whether the activity log is open in place of the conversation (M2d).
+    pub(crate) log: bool,
     /// The title being typed while the conversation is renamed.
     pub(crate) renaming: Option<String>,
     /// Whether opening the panel already resumed a conversation, or the person chose one: it
@@ -196,6 +198,7 @@ impl Panel {
         self.selecting = false;
         self.conversation = None;
         self.history = None;
+        self.log = false;
         self.renaming = None;
         self.resumed = true;
         self.error.clear();
@@ -206,6 +209,7 @@ impl Panel {
         self.revision += 1;
         self.selecting = true;
         self.history = None;
+        self.log = false;
         self.renaming = None;
         self.resumed = true;
         self.error.clear();
@@ -236,6 +240,9 @@ pub(crate) struct Shared {
     pub(crate) runs: HashMap<String, super::copilot_runs::Form>,
     /// Why no command can run here, when Arcnix cannot keep its record of them (M2b).
     pub(crate) commands_error: Option<String>,
+    /// What the copilot asked to do, by server identity, from Arcnix's journal (M2d); `None` until
+    /// the copilot's thread read it.
+    pub(crate) log: Option<Arc<arcnix_core::automation::copilot::journal::Log>>,
 }
 
 /// The runtime's download, offered while it is not installed (design: States, "Runtime not
@@ -540,6 +547,11 @@ fn panel(s: &State) -> &Panel {
 
 fn panel_mut(s: &mut State) -> &mut Panel {
     &mut s.copilot_panel
+}
+
+/// Whether the conversation has its place, and not History or the activity log.
+fn shows_conversation(s: &State) -> bool {
+    panel(s).history.is_none() && !panel(s).log
 }
 
 /// The conversation the panel shows, as the worker reports it.
@@ -1538,6 +1550,7 @@ impl Ui {
         let server = self.state.revise(|s| {
             let server = s.selected.clone()?;
             let panel = panel_mut(s);
+            panel.log = false;
             if panel.history.take().is_some() {
                 return None;
             }
@@ -2571,6 +2584,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
     let (returned, restart, sizing, reruns) = (ui.clone(), ui.clone(), ui.clone(), ui.clone());
     let download = ui.clone();
     let (conversation, history, titles) = (ui.clone(), ui.clone(), ui.clone());
+    let log = ui.clone();
     col()
         .class("copilot-panel")
         .name(i18n::bind("Copilot"))
@@ -2597,6 +2611,18 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         .to_owned()
                     }))
                     .on_press(move || history.copilot_history()),
+                super::copilot_log::AVAILABLE.then(|| {
+                    icon_action("Activity log", Icon::List)
+                        .class(state.map(|s| {
+                            if panel(s).log {
+                                "icon-button copilot-history-toggle active"
+                            } else {
+                                "icon-button copilot-history-toggle"
+                            }
+                            .to_owned()
+                        }))
+                        .on_press(move || log.copilot_log())
+                }),
                 icon_action("New conversation", Icon::Plus)
                     .class("icon-button")
                     .on_press(move || new.copilot_new_conversation()),
@@ -2642,7 +2668,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     ))
                 }),
             )),
-            when(state.map(|s| panel(s).history.is_none()), move || {
+            when(state.map(shows_conversation), move || {
                 title_row(titles.clone())
             }),
             when(
@@ -2717,11 +2743,17 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     }
                 }),
             )),
-            when(state.map(|s| panel(s).history.is_some()), {
-                let ui = conversation.clone();
-                move || history_widget(ui.clone())
-            }),
-            when(state.map(|s| panel(s).history.is_none()), move || {
+            fragment((
+                when(state.map(|s| panel(s).history.is_some()), {
+                    let ui = conversation.clone();
+                    move || history_widget(ui.clone())
+                }),
+                when(state.map(|s| panel(s).log), {
+                    let ui = conversation.clone();
+                    move || super::copilot_log::log_widget(ui.clone())
+                }),
+            )),
+            when(state.map(shows_conversation), move || {
                 let conversation = conversation.clone();
                 col().class("copilot-conversation").fill(
                     each(state.map(|s| view(s).map(rows).unwrap_or_default()))

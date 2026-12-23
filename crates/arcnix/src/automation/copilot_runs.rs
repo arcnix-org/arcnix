@@ -13,6 +13,7 @@ use arcnix_core::automation::copilot::executor::{
     Approval, Asks, Doubt, Kind, OUTPUT_TAIL, Output, Password, Privilege, RunCard, Work,
 };
 use arcnix_core::automation::copilot::host::Command;
+use arcnix_core::automation::copilot::journal::Finish;
 use arcnix_core::automation::copilot::worker::{Item, Look, RunShown};
 use zeroize::Zeroizing;
 
@@ -159,6 +160,15 @@ fn duration_text(ms: u64) -> String {
     }
 }
 
+/// How a command ended, as the server reported it (an English template).
+pub(super) fn finish_text(finish: &Finish) -> String {
+    format!(
+        "Exit status {} · {}",
+        finish.exit_code,
+        duration_text(finish.duration_ms)
+    )
+}
+
 /// The line that says what happened, never more certain than what is known (an English source
 /// string or template).
 fn outcome(card: &RunCard, shown: &RunShown) -> Option<String> {
@@ -172,11 +182,7 @@ fn outcome(card: &RunCard, shown: &RunShown) -> Option<String> {
         RunShown::Preparing => "Signing in to the server. Nothing was sent yet.",
         RunShown::Running => "Running on the server. If you stop waiting, it may go on there.",
         RunShown::Finished { finish, .. } => {
-            return Some(format!(
-                "Exit status {} · {}",
-                finish.exit_code,
-                duration_text(finish.duration_ms)
-            ));
+            return Some(finish_text(finish));
         }
         RunShown::Unknown { why, .. } => match why {
             Doubt::Stopped => {

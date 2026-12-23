@@ -1,0 +1,295 @@
+//! The activity log (Octos M2d): what the copilot asked to do on this server in the last days and
+//! how each ended, from Arcnix's own execution journal.
+//!
+//! The journal keeps no command, path, content, output, reason or password, so none can show here.
+//! The log follows the server's identity, needs no connection, and offers nothing to approve, run
+//! or repeat.
+use arcnix_core::automation::copilot::journal::{Logged, State as Journaled, Work};
+use arcnix_core::automation::copilot::servers;
+
+use super::copilot_runs::finish_text;
+use crate::i18n::desktop as i18n;
+use crate::*;
+
+const ABOUT: &str = "What the copilot asked to do on this server in the last 7 days. Arcnix keeps when it asked, when you approved it and how it ended, never the command, file, content or output.";
+const EMPTY: &str = "Nothing in the last 7 days. If this server's address, account or host key changed, what came before is not shown.";
+const NOT_YET: &str = "The activity log shows once the copilot has started.";
+
+/// Whether this build lets the copilot ask for anything the journal records.
+pub(super) const AVAILABLE: bool = super::COPILOT_COMMANDS || super::COPILOT_EDITS;
+
+/// The selected server's operations, newest first; `None` before the copilot's thread reported any
+/// log.
+fn logged(s: &State) -> Option<Vec<Logged>> {
+    let log = s.copilot.log.as_ref()?;
+    let identity = selected_profile(s).and_then(|profile| servers::identity(&s.config, profile));
+    Some(
+        identity
+            .and_then(|identity| log.get(identity.as_str()).cloned())
+            .unwrap_or_default(),
+    )
+}
+
+/// The line in place of a list (an English source string).
+fn placeholder(s: &State) -> Option<&'static str> {
+    match logged(s) {
+        // Why there is no journal is said above it.
+        None if s.copilot.commands_error.is_some() => None,
+        None => Some(NOT_YET),
+        Some(operations) => operations.is_empty().then_some(EMPTY),
+    }
+}
+
+fn title(logged: &Logged) -> String {
+    let work = i18n::translate(match logged.work {
+        Some(Work::Command) => "Command",
+        Some(Work::Edit) => "File edit",
+        None => "Command or file edit",
+    });
+    if logged.administrator {
+        format!("{work} · {}", i18n::translate("As administrator"))
+    } else {
+        work
+    }
+}
+
+fn times(logged: &Logged) -> String {
+    let at = |seconds| crate::shared::formatting::timestamp(Some(seconds));
+    let mut line = i18n::translate(&format!("Asked {}", at(logged.asked)));
+    if let Some(approved) = logged.approved {
+        let approved = i18n::translate(&format!("Approved {}", at(approved)));
+        line.push_str(&format!(" · {approved}"));
+    }
+    if logged.state == Journaled::Checked {
+        let checked = i18n::translate(&format!("Checked {}", at(logged.at)));
+        line.push_str(&format!(" · {checked}"));
+    }
+    line
+}
+
+/// How it ended, never more certain than the journal is (an English source string or template).
+fn outcome(logged: &Logged) -> String {
+    let edit = logged.work == Some(Work::Edit);
+    match logged.state {
+        Journaled::Prepared => "Waiting for your approval.",
+        Journaled::Approved => "Approved. Nothing was sent yet.",
+        Journaled::Dispatching | Journaled::Started => "Sent to the server. No result yet.",
+        Journaled::Finished(finish) => return finish_text(&finish),
+        Journaled::Applied => "Saved.",
+        Journaled::Unchanged => "Not saved. The file was not changed.",
+        Journaled::Cancelled => match (logged.approved.is_some(), edit) {
+            (false, false) => "Not approved. Nothing ran.",
+            (false, true) => "Not approved. Nothing was changed.",
+            (true, false) => "Approved, but never sent. Nothing ran.",
+            (true, true) => "Approved, but never sent. Nothing was changed.",
+        },
+        Journaled::Unknown => {
+            "Outcome unknown. It may have taken effect in full or in part. Check it on the server."
+        }
+        Journaled::Checked => "The outcome was never reported. You marked it as checked.",
+    }
+    .to_owned()
+}
+
+fn row_of(logged: &Logged) -> impl Widget + use<> {
+    let class = if logged.state.unresolved() {
+        "copilot-log-item unknown"
+    } else {
+        "copilot-log-item"
+    };
+    col().class(class).fill((
+        text().class("copilot-log-title").content(title(logged)),
+        text().content(i18n::translate(&outcome(logged))),
+        text()
+            .class("copilot-log-times subtle")
+            .content(times(logged)),
+    ))
+}
+
+impl Ui {
+    pub(super) fn copilot_log(&self) {
+        self.state.revise(|s| {
+            let panel = &mut s.copilot_panel;
+            panel.log = !panel.log;
+            // One list at a time.
+            panel.history = None;
+        });
+    }
+}
+
+pub(super) fn log_widget(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    col()
+        .class("copilot-history copilot-log")
+        .name(i18n::bind("Activity log"))
+        .fill((
+            row().class("copilot-history-header").fill((
+                text()
+                    .class("copilot-history-heading")
+                    .content(i18n::bind("Activity log")),
+                icon_action("Close activity log", Icon::Close)
+                    .class("icon-button")
+                    .on_press(move || ui.copilot_log()),
+            )),
+            text().class("subtle").content(i18n::bind(ABOUT)),
+            when(state.map(|s| placeholder(s).is_some()), move || {
+                text().class("subtle").content(i18n::bind(
+                    state.map(|s| placeholder(s).unwrap_or_default().to_owned()),
+                ))
+            }),
+            each(state.map(|s| logged(s).unwrap_or_default()))
+                // A row is made anew when what it says changes.
+                .key(|logged| format!("{logged:?}"))
+                .children(|item| row_of(&item.value.get())),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use arcnix_core::automation::copilot::journal::{Finish, Log};
+
+    use super::super::copilot_panel::tests::Bench;
+    use super::*;
+
+    fn entry(op: &str, work: Work, state: Journaled) -> Logged {
+        Logged {
+            op: op.into(),
+            work: Some(work),
+            administrator: false,
+            state,
+            asked: 1_800_000_000,
+            approved: Some(1_800_000_005),
+            at: 1_800_000_009,
+        }
+    }
+
+    fn report(bench: &Bench, server: &str, entries: Vec<Logged>) {
+        let log = Log::from([(server.to_owned(), entries)]);
+        bench.ui.state.revise(|s| {
+            super::super::copilot_thread::apply(s, super::super::copilot_thread::Report::Log(log));
+        });
+    }
+
+    fn identity(bench: &Bench) -> String {
+        bench.ui.state.with(|s| {
+            let identity = servers::identity(&s.config, &s.config.servers[0]);
+            identity.unwrap().as_str().to_owned()
+        })
+    }
+
+    /// The log shows this server's operations only, follows each as it goes on, and offers nothing
+    /// but closing it. A server that became another one shows none of them.
+    #[test]
+    fn the_log_shows_the_selected_servers_operations() {
+        let bench = Bench::new();
+        bench.ui.copilot_log();
+        let has = |text: &str| bench.texts().iter().any(|shown| shown == text);
+        assert!(has("Activity log") && has(ABOUT) && has(NOT_YET));
+        report(
+            &bench,
+            "another server",
+            vec![entry("1", Work::Command, Journaled::Unknown)],
+        );
+        assert!(has(EMPTY) && !has("Command"));
+
+        let server = identity(&bench);
+        report(
+            &bench,
+            &server,
+            vec![entry("1", Work::Command, Journaled::Started)],
+        );
+        assert!(!has(EMPTY) && has("Command") && has("Sent to the server. No result yet."));
+        let finish = Finish {
+            exit_code: 3,
+            duration_ms: 1_500,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            complete: true,
+        };
+        let mut edit = entry("2", Work::Edit, Journaled::Applied);
+        edit.administrator = true;
+        let finished = entry("1", Work::Command, Journaled::Finished(finish));
+        report(&bench, &server, vec![edit, finished]);
+        assert!(has("File edit · As administrator") && has("Saved."));
+        assert!(has("Exit status 3 · 1.5 s") && !has("Sent to the server. No result yet."));
+        for button in ["Run", "Save", "Decline", "Run as administrator"] {
+            assert!(!bench.offers(button), "{button}");
+        }
+
+        // Another account is another server to the copilot.
+        bench
+            .ui
+            .state
+            .revise(|s| s.config.servers[0].username = "other".into());
+        assert!(has(EMPTY) && !has("Saved."));
+        bench.press("Close activity log");
+        assert!(!has(ABOUT));
+    }
+
+    /// Opening the log does not hide a card that waits, and one list shows at a time.
+    #[test]
+    fn the_log_takes_the_place_of_the_conversation_only() {
+        let bench = Bench::new();
+        bench
+            .ui
+            .state
+            .revise(|s| s.copilot_panel.history = Some(Vec::new()));
+        bench.ui.copilot_log();
+        bench.ui.state.with(|s| {
+            assert!(s.copilot_panel.log && s.copilot_panel.history.is_none());
+        });
+        bench
+            .ui
+            .state
+            .revise(|s| s.copilot_panel.new_conversation());
+        bench.ui.state.with(|s| assert!(!s.copilot_panel.log));
+        assert_eq!(bench.offers("Activity log"), AVAILABLE);
+    }
+
+    /// What it says is never more certain than the journal, and what was not sent says so.
+    #[test]
+    fn every_state_has_its_own_words() {
+        let mut seen = HashMap::new();
+        for state in [
+            Journaled::Prepared,
+            Journaled::Approved,
+            Journaled::Started,
+            Journaled::Applied,
+            Journaled::Unchanged,
+            Journaled::Cancelled,
+            Journaled::Unknown,
+            Journaled::Checked,
+        ] {
+            for work in [Work::Command, Work::Edit] {
+                for approved in [None, Some(5)] {
+                    let mut logged = entry("1", work, state);
+                    logged.approved = approved;
+                    let said = outcome(&logged);
+                    let chinese = crate::i18n::translate_for(&said, Language::SimplifiedChinese);
+                    assert_ne!(chinese, said, "not translated");
+                    if let Some(earlier) = seen.insert(said.clone(), state) {
+                        assert_eq!(earlier, state, "{said}");
+                    }
+                }
+            }
+        }
+        for text in [
+            ABOUT,
+            EMPTY,
+            NOT_YET,
+            "Activity log",
+            "Close activity log",
+            "Asked 1",
+            "Approved 1",
+            "Checked 1",
+            "Command or file edit",
+        ] {
+            assert_ne!(
+                crate::i18n::translate_for(text, Language::SimplifiedChinese),
+                text
+            );
+        }
+    }
+}
