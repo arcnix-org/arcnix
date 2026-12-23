@@ -22,7 +22,7 @@ use super::connection::Event;
 use super::conversations::{Index, Refused, Standing};
 use super::executor::{self, Card, Decision, Kind, RunCard, ToolClass, ToolHost};
 use super::journal::Journal;
-use super::reader::{ReadDone, RunDone};
+use super::reader::{ReadDone, RunNews};
 use super::redaction::Redactor;
 use super::runtime::{Layout, Snapshot};
 use super::server_tools;
@@ -76,7 +76,13 @@ pub enum Command {
     /// The person approved a command's card, as it was shown to them (M2b). Declining one is
     /// [`Command::Decide`].
     ApproveRun(super::executor::Approval),
-    /// Asks an approved command to stop.
+    /// The person checked what became of earlier commands whose outcome is unknown, by their
+    /// operations. It approves nothing.
+    CheckRuns {
+        server: String,
+        ops: Vec<String>,
+    },
+    /// Stops waiting for an approved command. One that was sent may go on on the server.
     StopRun {
         call_id: String,
     },
@@ -187,6 +193,8 @@ pub enum Refusal {
     Stopped(String),
     /// The recipient, the runtime or the server's identity changed after the message was sent.
     Moved,
+    /// The journal could not record that an earlier command was checked.
+    NotRecorded,
 }
 
 impl Refusal {
@@ -205,6 +213,9 @@ impl Refusal {
             Self::Moved => "Where this message would go changed after you sent it, so it was not \
                             sent. Check the panel and send it again."
                 .into(),
+            Self::NotRecorded => {
+                "Arcnix could not record that you checked it. Nothing changed.".into()
+            }
             Self::Send(SendError::Blocked(blocked)) => blocked.message().into(),
             Self::Send(SendError::Command(error)) => error.to_string(),
             Self::Send(SendError::Call(error)) => error.to_string(),
@@ -306,6 +317,14 @@ pub struct Handover {
 }
 
 impl Handover {
+    /// News of a command approved before the runtime stopped. Its card can no longer be approved.
+    pub fn on_run(&mut self, news: RunNews) {
+        let (session, _) = news.of();
+        if let Some(carried) = self.carried.iter_mut().find(|c| c.session == session) {
+            carried.transcript.on_run(news, false);
+        }
+    }
+
     /// The conversations as they were, while no runtime runs: nothing is registered or running.
     pub fn views(&self) -> Vec<(String, ConversationView)> {
         self.carried
@@ -902,6 +921,13 @@ impl<H: ToolHost> Host<H> {
                 self.worker.approve_run(approval, Instant::now());
                 Ok(Done::Nothing)
             }
+            Command::CheckRuns { ops, .. } => {
+                if self.worker.check_runs(&ops) {
+                    Ok(Done::Nothing)
+                } else {
+                    Err(Refusal::NotRecorded)
+                }
+            }
             Command::StopRun { call_id } => {
                 self.worker.stop_run(&call_id);
                 Ok(Done::Nothing)
@@ -1055,9 +1081,9 @@ impl<H: ToolHost> Host<H> {
         }
     }
 
-    /// An approved command ended, perhaps one an earlier runtime asked for.
-    pub fn on_run_done(&mut self, done: RunDone) -> String {
-        self.worker.on_run_done(done)
+    /// News of an approved command, perhaps one an earlier runtime asked for.
+    pub fn on_run(&mut self, news: RunNews) -> String {
+        self.worker.on_run(news)
     }
 
     /// A conversation as the panel shows it, read-only when it is not the server's current
@@ -2070,7 +2096,7 @@ pub(crate) mod tests {
                 ready();
             }
             let mut output = executor::Output::default();
-            match run.gate.submit() {
+            match run.submit() {
                 Ok(command) => self.executed.lock().unwrap().push(command.into_line()),
                 Err(kind) => return (executor::RunEnd::Refused(kind), output),
             }
@@ -2160,7 +2186,6 @@ pub(crate) mod tests {
         let approval = executor::Approval {
             call_id: card.call_id.clone(),
             digest: card.digest.clone(),
-            checked_earlier: false,
             password: None,
         };
         host.handle(Command::ApproveRun(approval)).unwrap();
@@ -2171,13 +2196,17 @@ pub(crate) mod tests {
         let until = Instant::now() + std::time::Duration::from_secs(10);
         loop {
             for done in host.worker().pool().take_runs() {
-                host.on_run_done(done);
+                host.on_run(done);
             }
             let view = host.view("server-1", session);
             assert!(view.runs.is_empty(), "the card is gone");
             for item in view.items {
                 match item {
-                    Item::Run { shown, .. } if shown != RunShown::Running => return shown,
+                    Item::Run { shown, .. }
+                        if !matches!(shown, RunShown::Preparing | RunShown::Running) =>
+                    {
+                        return shown;
+                    }
                     _ => {}
                 }
             }

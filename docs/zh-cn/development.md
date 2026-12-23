@@ -123,7 +123,7 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
 
 ```bash
 python tools/command_fixture.py --ready artifacts/command-fixture.json
-ARCNIX_TEST_COMMAND_FIXTURE=$PWD/artifacts/command-fixture.json cargo test --locked -p arcnix-core --test copilot_commands_integration -- --ignored --test-threads=1
+ARCNIX_TEST_COMMAND_FIXTURE=$PWD/artifacts/command-fixture.json cargo test --locked -p arcnix-core --test copilot_commands_integration -- --ignored
 ```
 
 ### Windows x64 上的 Copilot 预览

@@ -23,11 +23,11 @@ use super::connection::{CallError, CloseReason, Connection, Event, Inbound};
 use super::conversations::{Cursor, Index, OpenRefused};
 use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
 use super::executor::{
-    self, Admitted, Approval, Approved, Card, Commands, Context, Decision, Executor, Handled, Kind,
-    Output, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
+    self, Admitted, Approval, Approved, Card, Commands, Context, Decision, Doubt, Executor,
+    Handled, Kind, Output, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
 };
 use super::protocol::{SteerDropped, TurnTerminal, user_rows};
-use super::reader::{Pool, ReadDone, RunDone};
+use super::reader::{Pool, ReadDone, RunDone, RunNews};
 use super::runtime::{Layout, Snapshot};
 use super::servers::Identity;
 use super::session::{
@@ -121,22 +121,22 @@ pub enum Item {
         proposal: Box<super::executor::TaskProposal>,
         withdrawn: bool,
     },
-    /// A command the person approved (M2b), and what became of it. Kept only in the live
-    /// transcript; nothing here can run it again.
-    Run {
-        call_id: String,
-        command: String,
-        administrator: bool,
-        shown: RunShown,
-    },
+    /// A command the copilot asked to run (M2b), and what became of it. Kept only in the live
+    /// transcript: a conversation restored from history never offers it. It approves nothing by
+    /// itself: only a card among [`Worker::runs`] can be approved.
+    Run { card: Box<RunCard>, shown: RunShown },
     /// Something the worker tells the person.
     Notice(String),
 }
 
-/// What the panel shows of an approved command. The output stays in Arcnix.
+/// What the panel shows of a command. The output stays in Arcnix.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunShown {
-    /// Approved: it is being sent, or runs.
+    /// Its card waits for the person.
+    Asking,
+    /// Approved: Arcnix connects and signs in. Nothing was sent yet.
+    Preparing,
+    /// It was sent.
     Running,
     /// It was never sent, for this reason.
     NotRun(Kind),
@@ -145,7 +145,12 @@ pub enum RunShown {
         output: Output,
     },
     /// It was sent, and its result is not known. The output is what arrived.
-    Unknown { output: Output },
+    Unknown {
+        why: Doubt,
+        output: Output,
+        /// The person checked what became of it.
+        checked: bool,
+    },
 }
 
 /// The row `session/hydrate` puts in place of the rows it left out of a long transcript.
@@ -194,6 +199,51 @@ impl Transcript {
 
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// The entry of the command `call_id` asked for.
+    fn run_mut(&mut self, call_id: &str) -> Option<(&mut Box<RunCard>, &mut RunShown)> {
+        self.items.iter_mut().rev().find_map(|item| match item {
+            Item::Run { card, shown } if card.call_id == call_id => Some((card, shown)),
+            _ => None,
+        })
+    }
+
+    /// Shows news of an approved command. `asks` is whether its card may still be approved: sudo
+    /// wants a password then, nothing was sent, and the card returned asks again.
+    pub fn on_run(&mut self, news: RunNews, asks: bool) -> Option<RunCard> {
+        let (_, call_id) = news.of();
+        let (card, shown) = self.run_mut(&call_id)?;
+        let RunNews::Ended(RunDone {
+            handled,
+            end,
+            output,
+            ..
+        }) = news
+        else {
+            if *shown == RunShown::Preparing {
+                *shown = RunShown::Running;
+            }
+            return None;
+        };
+        if let Handled::AskingRun(again) = handled
+            && asks
+        {
+            *shown = RunShown::Asking;
+            card.clone_from(&again);
+            return Some(*again);
+        }
+        *shown = match end {
+            RunEnd::Finished(finish) => RunShown::Finished { finish, output },
+            RunEnd::Unknown(why) => RunShown::Unknown {
+                why,
+                output,
+                checked: false,
+            },
+            RunEnd::Refused(kind) => RunShown::NotRun(kind),
+            RunEnd::Password { .. } => RunShown::NotRun(Kind::SudoUnavailable),
+        };
+        None
     }
 
     fn sent(
@@ -1020,10 +1070,10 @@ impl<H: ToolHost> Worker<H> {
     /// The person's answer to a consent card.
     pub fn decide(&mut self, call_id: &str, decision: Decision) -> Handled {
         let card = self.cards.remove(call_id);
-        if decision == Decision::Decline {
-            self.runs.remove(call_id);
-        }
         let handled = self.executor.decide(call_id, decision);
+        if decision == Decision::Decline {
+            self.end_run_card(call_id);
+        }
         if let (Some(card), Handled::Answered(Some(kind))) = (card, &handled)
             && let Some(notice) = turn_notice(*kind)
         {
@@ -1042,44 +1092,48 @@ impl<H: ToolHost> Worker<H> {
             Approved::Run(ticket) => ticket,
             Approved::Done(handled) => {
                 if let Some(card) = card {
-                    self.on_handled(&card.session_id, &card.turn_id, handled);
+                    let (session, turn) = (card.session_id.clone(), card.turn_id.clone());
+                    // Kept until it is known whether it is shown again.
+                    self.runs.insert(call_id.clone(), card);
+                    if !matches!(handled, Handled::AskingRun(_)) {
+                        self.end_run_card(&call_id);
+                    }
+                    self.on_handled(&session, &turn, handled);
                 }
                 return false;
             }
         };
-        if let Some(card) = card {
-            let transcript = self.transcripts.entry(card.session_id).or_default();
-            transcript.items.push(Item::Run {
-                call_id: call_id.clone(),
-                command: card.command,
-                administrator: card.administrator,
-                shown: RunShown::Running,
-            });
-        }
+        self.show_run(ticket.session_id(), &call_id, RunShown::Preparing);
         let (executor, pool) = (Arc::clone(&self.executor), Arc::clone(&self.pool));
         let running = ticket.clone();
         let spawned = std::thread::Builder::new()
             .name("copilot-command".into())
             .spawn(move || {
-                let (handled, end, output) = executor.run(&running);
-                pool.run_ended(RunDone {
-                    session_id: running.session_id.clone(),
-                    call_id: running.call_id.clone(),
+                let (session_id, call_id) = (running.session_id(), running.call_id());
+                let (handled, end, output) = executor.run(&running, &|| {
+                    pool.run_news(RunNews::Sent {
+                        session_id: session_id.to_owned(),
+                        call_id: call_id.to_owned(),
+                    });
+                });
+                pool.run_news(RunNews::Ended(RunDone {
+                    session_id: session_id.to_owned(),
+                    call_id: call_id.to_owned(),
                     handled,
                     end,
                     output,
-                });
+                }));
             });
         if spawned.is_err() {
             let end = RunEnd::Refused(Kind::NotRun);
             let (handled, end) = self.executor.finish_run(&ticket, end, now);
-            self.on_run_done(RunDone {
-                session_id: ticket.session_id.clone(),
+            self.on_run(RunNews::Ended(RunDone {
+                session_id: ticket.session_id().to_owned(),
                 call_id,
                 handled,
                 end,
                 output: Output::default(),
-            });
+            }));
             return false;
         }
         true
@@ -1092,38 +1146,62 @@ impl<H: ToolHost> Worker<H> {
 
     /// Shows what became of an approved command, also one an earlier worker started. Returns its
     /// session.
-    pub fn on_run_done(&mut self, done: RunDone) -> String {
-        let RunDone {
-            session_id,
-            call_id,
-            handled,
-            end,
-            output,
-        } = done;
+    pub fn on_run(&mut self, news: RunNews) -> String {
+        let (session_id, call_id) = news.of();
+        let asks = self.executor.asks_run(&call_id);
         let transcript = self.transcripts.entry(session_id.clone()).or_default();
-        let at = transcript
-            .items
-            .iter()
-            .rposition(|item| matches!(item, Item::Run { call_id: c, .. } if *c == call_id));
-        if let Handled::AskingRun(card) = handled
-            && self.executor.asks_run(&call_id)
-        {
-            // sudo wants a password: nothing was sent, and the card asks again.
-            if let Some(at) = at {
-                transcript.items.remove(at);
-            }
-            self.runs.insert(call_id, *card);
-            return session_id;
+        if let Some(card) = transcript.on_run(news, asks) {
+            self.runs.insert(call_id, card);
         }
-        if let Some(Item::Run { shown, .. }) = at.and_then(|at| transcript.items.get_mut(at)) {
-            *shown = match end {
-                RunEnd::Finished(finish) => RunShown::Finished { finish, output },
-                RunEnd::Unknown => RunShown::Unknown { output },
-                RunEnd::Refused(kind) => RunShown::NotRun(kind),
-                RunEnd::Password { .. } => RunShown::NotRun(Kind::SudoUnavailable),
-            };
-        }
+        // Another card may warn about this one, or no longer need to.
+        self.refresh_run_cards();
         session_id
+    }
+
+    /// The person checked what became of commands whose outcome is unknown. It approves nothing:
+    /// the cards that warned about them are shown again without the warning, each with an approval
+    /// still to give. Returns whether it was recorded.
+    pub fn check_runs(&mut self, ops: &[String]) -> bool {
+        let recorded = self.executor.check_runs(ops);
+        if recorded {
+            let items = self.transcripts.values_mut().flat_map(|t| &mut t.items);
+            for item in items {
+                if let Item::Run {
+                    card,
+                    shown: RunShown::Unknown { checked, .. },
+                } = item
+                    && ops.contains(&card.op)
+                {
+                    *checked = true;
+                }
+            }
+        }
+        self.refresh_run_cards();
+        recorded
+    }
+
+    /// Shows the cards whose earlier attempts changed as they are now.
+    fn refresh_run_cards(&mut self) {
+        for card in self.executor.refresh_runs() {
+            if let Some(shown) = self.runs.get_mut(&card.call_id) {
+                *shown = card;
+            }
+        }
+    }
+
+    fn show_run(&mut self, session_id: &str, call_id: &str, now: RunShown) {
+        let transcript = self.transcripts.entry(session_id.to_owned()).or_default();
+        if let Some((_, shown)) = transcript.run_mut(call_id) {
+            *shown = now;
+        }
+    }
+
+    /// A command's card closed without an approval: the conversation says why.
+    fn end_run_card(&mut self, call_id: &str) {
+        if let Some(card) = self.runs.remove(call_id) {
+            let why = self.executor.run_refusal(call_id);
+            self.show_run(&card.session_id, call_id, RunShown::NotRun(why));
+        }
     }
 
     /// The command cards waiting for the person.
@@ -1220,7 +1298,9 @@ impl<H: ToolHost> Worker<H> {
         self.voided(voided);
         self.pool.close_all();
         self.cards.clear();
-        self.runs.clear();
+        for call_id in self.runs.keys().cloned().collect::<Vec<_>>() {
+            self.end_run_card(&call_id);
+        }
         self.questions.clear();
         // Nothing more is written on the connection: the runtime's approvals end with it.
         self.reruns.clear();
@@ -1231,7 +1311,7 @@ impl<H: ToolHost> Worker<H> {
     fn voided(&mut self, call_ids: Vec<String>) {
         for call_id in call_ids {
             self.cards.remove(&call_id);
-            self.runs.remove(&call_id);
+            self.end_run_card(&call_id);
         }
     }
 
@@ -1302,7 +1382,7 @@ impl<H: ToolHost> Worker<H> {
                 if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
                     self.executor.cancel(call_id);
                     self.cards.remove(call_id);
-                    self.runs.remove(call_id);
+                    self.end_run_card(call_id);
                     self.pool.cut_abandoned(now);
                 }
             }
@@ -1407,6 +1487,14 @@ impl<H: ToolHost> Worker<H> {
                 self.cards.insert(card.call_id.clone(), *card);
             }
             Handled::AskingRun(card) => {
+                let transcript = self.transcripts.entry(card.session_id.clone()).or_default();
+                match transcript.run_mut(&card.call_id) {
+                    Some((_, shown)) => *shown = RunShown::Asking,
+                    None => transcript.items.push(Item::Run {
+                        card: card.clone(),
+                        shown: RunShown::Asking,
+                    }),
+                }
                 self.runs.insert(card.call_id.clone(), *card);
             }
             Handled::Drafted(draft) => {

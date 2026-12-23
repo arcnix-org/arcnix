@@ -40,8 +40,8 @@ use super::redaction::{Ambiguous, Redactor};
 
 mod runs;
 pub use runs::{
-    Approval, Approved, Asks, Authority, Commands, OUTPUT_TAIL, Output, Password, RUN_PREPARE, Run,
-    RunCard, RunEnd, RunGate, RunTicket, Submission,
+    Approval, Approved, Asks, Authority, Commands, Doubt, OUTPUT_TAIL, Output, Password,
+    RUN_PREPARE, Run, RunCard, RunEnd, RunGate, RunTicket, Submission,
 };
 
 /// The window of a call that names none: the registration's `call_timeout_ms`.
@@ -1599,6 +1599,16 @@ impl Record {
 }
 
 impl Binding {
+    /// The server and account the call is bound to.
+    fn identity(&self) -> Identity {
+        Identity {
+            server: self.server.clone(),
+            account: self.account.clone(),
+            ssh_generation: self.ssh_generation,
+            authenticated: self.authenticated.clone(),
+        }
+    }
+
     /// The binding of a call refused before it was bound. It is never revalidated.
     fn refused(generation: u64) -> Self {
         Self {

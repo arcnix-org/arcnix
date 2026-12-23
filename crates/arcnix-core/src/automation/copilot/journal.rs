@@ -9,7 +9,8 @@
 //! - **States.** `prepared` (the call arrived, before its card), `approved`, `dispatching` (the
 //!   command may be sent from here on), `started` (the server confirmed it), then one end:
 //!   `finished`, `cancelled` (never sent) or `unknown` (perhaps sent, and its result is not known).
-//!   Only the transitions in [`State::may_become`] are written.
+//!   Only the person makes an `unknown` one `checked`: they looked at what became of it. Only the
+//!   transitions in [`State::may_become`] are written.
 //! - **Recovery.** Opening the journal ends what an earlier process left: `prepared` and `approved`
 //!   become `cancelled`, `dispatching` and `started` become `unknown`. Nothing is ever run again.
 //! - **Unresolved operations.** [`Journal::unresolved`] finds earlier attempts at the same effect
@@ -23,7 +24,9 @@
 //!
 //! One process owns it: the holder of the copilot's lifecycle lock.
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -55,13 +58,17 @@ pub enum State {
     Finished(Finish),
     Cancelled,
     Unknown,
+    /// The outcome was never reported, and the person checked it.
+    Checked,
 }
 
 impl State {
     /// The transitions a journal holds. Nothing leaves an end, and nothing that may have been sent
     /// becomes `cancelled`.
     fn may_become(self, next: State) -> bool {
-        use State::{Approved, Cancelled, Dispatching, Finished, Prepared, Started, Unknown};
+        use State::{
+            Approved, Cancelled, Checked, Dispatching, Finished, Prepared, Started, Unknown,
+        };
         matches!(
             (self, next),
             (Prepared, Approved | Cancelled)
@@ -69,6 +76,7 @@ impl State {
                 | (Approved, Approved | Dispatching | Cancelled)
                 | (Dispatching, Started | Finished(_) | Unknown)
                 | (Started, Finished(_) | Unknown)
+                | (Unknown, Checked)
         )
     }
 
@@ -82,7 +90,7 @@ impl State {
         match self {
             State::Prepared | State::Approved => Some(State::Cancelled),
             State::Dispatching | State::Started => Some(State::Unknown),
-            State::Finished(_) | State::Cancelled | State::Unknown => None,
+            State::Finished(_) | State::Cancelled | State::Unknown | State::Checked => None,
         }
     }
 }
@@ -113,6 +121,7 @@ enum Record {
     Finished(Finish),
     Cancelled,
     Unknown,
+    Checked,
 }
 
 impl Record {
@@ -125,6 +134,7 @@ impl Record {
             Self::Finished(finish) => State::Finished(*finish),
             Self::Cancelled => State::Cancelled,
             Self::Unknown => State::Unknown,
+            Self::Checked => State::Checked,
         }
     }
 }
@@ -333,6 +343,11 @@ impl Journal {
     /// It may have been sent, and its result is not known.
     pub fn unknown(&mut self, op: &str, now: u64) -> Result<()> {
         self.append(op, Record::Unknown, now)
+    }
+
+    /// The person checked what became of an operation whose outcome is unknown: it no longer warns.
+    pub fn checked(&mut self, op: &str, now: u64) -> Result<()> {
+        self.append(op, Record::Checked, now)
     }
 
     pub fn state(&self, op: &str) -> Option<State> {

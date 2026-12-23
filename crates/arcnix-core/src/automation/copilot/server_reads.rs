@@ -478,33 +478,27 @@ impl<C: Connect> ToolHost for ServerReads<C> {
         impl<C: Connect> RunGate for Current<'_, C> {
             fn submit(&self) -> Result<Submission, Kind> {
                 let Self(reads, run, registration) = self;
-                match reads.opener(run.identity) {
-                    Some((now, _)) if now == *registration => run.gate.submit(),
+                match reads.opener(run.identity()) {
+                    Some((now, _)) if now == *registration => run.submit(),
                     _ => Err(Kind::NotConnected),
                 }
             }
             fn started(&self) {
-                self.1.gate.started();
+                self.1.started();
             }
         }
         let refused = |kind| (RunEnd::Refused(kind), Output::default());
-        let Some((registration, opener)) = self.opener(run.identity) else {
+        let Some((registration, opener)) = self.opener(run.identity()) else {
             return refused(Kind::NotConnected);
         };
-        if run.cancel.load(Ordering::Acquire) {
+        if run.cancelled() {
             return refused(Kind::Cancelled);
         }
         let Ok((mut session, interrupt)) = opener.open() else {
             return refused(Kind::NotConnected);
         };
         let gate = Current(self, run, registration);
-        let ended = opener.run(
-            &mut session,
-            &Run {
-                gate: &gate,
-                ..*run
-            },
-        );
+        let ended = opener.run(&mut session, &run.behind(&gate));
         interrupt();
         ended
     }

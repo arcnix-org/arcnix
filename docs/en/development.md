@@ -123,7 +123,7 @@ The model gets the exit code, the duration and the output sizes. The output stay
 
 ```bash
 python tools/command_fixture.py --ready artifacts/command-fixture.json
-ARCNIX_TEST_COMMAND_FIXTURE=$PWD/artifacts/command-fixture.json cargo test --locked -p arcnix-core --test copilot_commands_integration -- --ignored --test-threads=1
+ARCNIX_TEST_COMMAND_FIXTURE=$PWD/artifacts/command-fixture.json cargo test --locked -p arcnix-core --test copilot_commands_integration -- --ignored
 ```
 
 ### Copilot preview on Windows x64

@@ -71,6 +71,32 @@ pub struct RunDone {
     pub output: Output,
 }
 
+/// What happened to an approved command, for the panel.
+#[derive(Debug)]
+pub enum RunNews {
+    /// It was sent.
+    Sent {
+        session_id: String,
+        call_id: String,
+    },
+    Ended(RunDone),
+}
+impl RunNews {
+    /// Its session and call.
+    pub fn of(&self) -> (String, String) {
+        let (Self::Sent {
+            session_id,
+            call_id,
+        }
+        | Self::Ended(RunDone {
+            session_id,
+            call_id,
+            ..
+        })) = self;
+        (session_id.clone(), call_id.clone())
+    }
+}
+
 /// A lane per identity: server, account, SSH connection generation and the identity it
 /// authenticated.
 type LaneKey = Identity;
@@ -117,8 +143,8 @@ struct Shared<H> {
     threads: AtomicUsize,
     next: AtomicU64,
     ready: Mutex<VecDeque<ReadDone>>,
-    /// Commands that ended. The person approved each, so there are few.
-    runs: Mutex<Vec<RunDone>>,
+    /// News of commands. The person approved each, so there are few.
+    runs: Mutex<Vec<RunNews>>,
     room: Condvar,
     /// Whether a wakeup is on its way: one is enough however many results wait.
     signalled: AtomicBool,
@@ -231,21 +257,21 @@ impl<H: ToolHost> Pool<H> {
         taken
     }
 
-    /// Keeps the end of a command until the copilot's thread takes it, and wakes that thread.
-    pub fn run_ended(&self, done: RunDone) {
+    /// Keeps news of a command until the copilot's thread takes it, and wakes that thread.
+    pub fn run_news(&self, news: RunNews) {
         let mut runs = self
             .shared
             .runs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        runs.push(done);
+        runs.push(news);
         drop(runs);
         self.shared.wake();
     }
 
-    /// The commands that ended since the last call. Called after [`Self::take_ready`], which lets
-    /// the next one wake the thread again.
-    pub fn take_runs(&self) -> Vec<RunDone> {
+    /// The news of commands since the last call, in order. Called after [`Self::take_ready`], which
+    /// lets the next one wake the thread again.
+    pub fn take_runs(&self) -> Vec<RunNews> {
         std::mem::take(
             &mut *self
                 .shared

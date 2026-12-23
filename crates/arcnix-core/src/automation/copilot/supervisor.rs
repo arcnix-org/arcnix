@@ -283,10 +283,14 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
                 host.on_read_done(done);
             }
         }
-        // While no runtime runs, the transcripts wait for the next one: so do these.
-        if let Some(host) = &mut self.host {
-            for done in self.pool.take_runs() {
-                host.on_run_done(done);
+        for news in self.pool.take_runs() {
+            match (&mut self.host, &mut self.handover) {
+                (Some(host), _) => {
+                    host.on_run(news);
+                }
+                // While no runtime runs, the conversations are still shown.
+                (None, Some(handover)) => handover.on_run(news),
+                (None, None) => {}
             }
         }
         taken
@@ -325,8 +329,8 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
                 if let Some(handover) = self.handover.take() {
                     host.adopt(handover);
                 }
-                for done in self.pool.take_runs() {
-                    host.on_run_done(done);
+                for news in self.pool.take_runs() {
+                    host.on_run(news);
                 }
                 self.destination = Some(host.destination(&self.label));
                 self.host = Some(host);

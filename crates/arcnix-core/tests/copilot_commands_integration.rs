@@ -4,24 +4,21 @@
 //! and the model were told. No other host is used.
 //!
 //! Run with ARCNIX_TEST_COMMAND_FIXTURE=<its ready file>
-//! cargo test -p arcnix-core --test copilot_commands_integration -- --ignored --test-threads=1
-use std::collections::{BTreeMap, HashMap};
+//! cargo test -p arcnix-core --test copilot_commands_integration -- --ignored
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use anyhow::{Context as _, Result};
-use arcnix_core::automation::copilot::canonical::args_digest;
-use arcnix_core::automation::copilot::executor::{
-    Admitted, Approval, Approved, Asks, Commands, Context, Executor, Handled, Kind, Output,
-    Password, Registration, ResultSink, RunCard, RunEnd, SessionState, ToolClass,
-};
-use arcnix_core::automation::copilot::journal::Journal;
-use arcnix_core::automation::copilot::server_reads::{Connect, ServerReads, SshOpener};
+use arcnix_core::automation::copilot::executor::{Asks, Doubt, Handled, Kind, RunEnd};
 use arcnix_core::config::model::{AuthMethod, ServerProfile};
-use arcnix_core::connection::remote::PendingConnection;
 use serde_json::{Value, json};
+
+mod copilot_commands;
+use copilot_commands::{Connected, FORGES, code, connect};
 
 const COUNTED: &str = "echo ran >> \"$HOME/count\"";
 
@@ -32,23 +29,29 @@ struct Fixture {
     root: PathBuf,
 }
 
+/// An account of its own at the fixture, whose home is empty: nothing is ever deleted here.
 fn fixture() -> Result<Fixture> {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let account = format!(
+        "arcnix-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
     let ready = std::env::var("ARCNIX_TEST_COMMAND_FIXTURE")
         .context("Start tools/command_fixture.py and set ARCNIX_TEST_COMMAND_FIXTURE")?;
     let ready: Value = serde_json::from_slice(&fs::read(ready)?)?;
     let text = |key: &str| ready[key].as_str().map(str::to_owned).context("ready file");
     let addr: std::net::SocketAddr = text("address")?.parse()?;
     anyhow::ensure!(addr.ip().is_loopback(), "The fixture must be on loopback");
-    let root = PathBuf::from(text("root")?);
-    for entry in fs::read_dir(&root)? {
-        fs::remove_file(entry?.path())?;
-    }
+    let root = PathBuf::from(text("homes")?).join(&account);
+    // Fails if it exists: no home is ever used twice.
+    fs::create_dir(&root)?;
     Ok(Fixture {
         profile: ServerProfile {
             id: "command-fixture".into(),
             host: addr.ip().to_string(),
             port: addr.port(),
-            username: text("username")?,
+            username: account,
             auth: AuthMethod::Password,
             ..Default::default()
         },
@@ -58,67 +61,22 @@ fn fixture() -> Result<Fixture> {
     })
 }
 
-#[derive(Default)]
-struct Sent(Mutex<Vec<Value>>);
-impl ResultSink for Sent {
-    fn write_result(&self, _: u64, params: Value) -> Result<(), String> {
-        self.0.lock().unwrap().push(params);
-        Ok(())
-    }
-}
-
 struct Rig {
     fixture: Fixture,
-    reads: Arc<ServerReads>,
-    executor: Arc<Executor<ServerReads, Sent>>,
-    sent: Arc<Sent>,
-    data: tempfile::TempDir,
-    calls: std::cell::Cell<u32>,
+    connected: Connected,
+}
+
+impl Deref for Rig {
+    type Target = Connected;
+    fn deref(&self) -> &Connected {
+        &self.connected
+    }
 }
 
 fn rig() -> Result<Rig> {
     let fixture = fixture()?;
-    let fingerprint = PendingConnection::open(&fixture.profile)?
-        .fingerprint()
-        .to_owned();
-    let opener = SshOpener::new(&fixture.profile, &fingerprint, &fixture.password, 1);
-    let identity = opener.identity();
-    let reads = Arc::new(ServerReads::default());
-    reads.connected(opener);
-    let session = SessionState {
-        identity,
-        registration: Some(Registration {
-            generation: 1,
-            version: 1,
-        }),
-        tools: BTreeMap::from([("arcnix.server.run".to_owned(), ToolClass::Command)]),
-    };
-    let context = Context {
-        generation: 1,
-        retired: false,
-        revision: 1,
-        recipient: "stub".into(),
-        sessions: HashMap::from([("S".to_owned(), session)]),
-    };
-    let sent = Arc::new(Sent::default());
-    let executor = Arc::new(Executor::new(
-        context,
-        Arc::clone(&reads),
-        Arc::clone(&sent),
-    ));
-    let data = tempfile::tempdir()?;
-    executor.enable_commands(Commands {
-        journal: Arc::new(Mutex::new(Journal::open(data.path(), 1)?)),
-        authority: Box::new(|_| Ok(())),
-    });
-    Ok(Rig {
-        fixture,
-        reads,
-        executor,
-        sent,
-        data,
-        calls: std::cell::Cell::new(0),
-    })
+    let connected = connect(&fixture.profile, &fixture.password)?;
+    Ok(Rig { fixture, connected })
 }
 
 impl Rig {
@@ -138,52 +96,7 @@ impl Rig {
         }
         last
     }
-    fn card(&self, args: Value) -> RunCard {
-        let n = self.calls.get() + 1;
-        self.calls.set(n);
-        let mut args = args;
-        args["reason"] = json!("A test.");
-        let frame = json!({
-            "call_id": format!("call-{n}"), "session_id": "S", "turn_id": "T",
-            "tool_call_id": format!("tc-{n}"), "name": "arcnix.server.run",
-            "args_digest": args_digest(&args), "args": args,
-            "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
-        });
-        let now = Instant::now();
-        match self.executor.admit(1, &frame, now, now) {
-            Admitted::Done(Handled::AskingRun(card)) => *card,
-            other => panic!("expected a card, got {other:?}"),
-        }
-    }
-    fn approve(&self, card: &RunCard, password: Option<&str>) -> (Handled, RunEnd, Output) {
-        let approval = Approval {
-            call_id: card.call_id.clone(),
-            digest: card.digest.clone(),
-            checked_earlier: true,
-            password: password.map(|text| Password::new(text.into())),
-        };
-        match self.executor.approve_run(approval, Instant::now()) {
-            Approved::Run(ticket) => self.executor.run(&ticket),
-            Approved::Done(handled) => panic!("not approved: {handled:?}"),
-        }
-    }
-    fn run(&self, args: Value) -> (Handled, RunEnd, Output) {
-        self.approve(&self.card(args), None)
-    }
-    fn journal(&self) -> String {
-        fs::read_to_string(self.data.path().join("commands.jsonl")).unwrap()
-    }
-    fn last(&self) -> Value {
-        self.sent.0.lock().unwrap().last().cloned().unwrap()
-    }
 }
-fn code(end: &RunEnd) -> Option<i32> {
-    match end {
-        RunEnd::Finished(finish) => Some(finish.exit_code),
-        _ => None,
-    }
-}
-
 /// The command runs as written in the account's shell, without input or a terminal, and its exit
 /// code is the shell's own, also when it leaves something running.
 #[test]
@@ -285,12 +198,9 @@ fn a_connection_lost_around_the_submission_is_told_honestly() -> Result<()> {
         let kind = rig.last()["error"]["kind"].clone();
         let journal = rig.journal();
         // Losing the connection at `ready` races this side reading it: either way it did not run.
-        if sent || end == RunEnd::Unknown {
-            assert_eq!(
-                (&end, &kind),
-                (&RunEnd::Unknown, &json!("outcome_unknown")),
-                "{fault}"
-            );
+        let lost = RunEnd::Unknown(Doubt::NoReport);
+        if sent || end == lost {
+            assert_eq!((&end, &kind), (&lost, &json!("outcome_unknown")), "{fault}");
             assert!(journal.contains("dispatching") && journal.contains("\"unknown\""));
             rig.set("fault", "");
             let card = rig.card(json!({"command": COUNTED}));
@@ -300,6 +210,69 @@ fn a_connection_lost_around_the_submission_is_told_honestly() -> Result<()> {
             assert!(!journal.contains("dispatching"), "{fault}");
         }
         assert_eq!(rig.count(), ran, "{fault}: nothing was sent again");
+    }
+    Ok(())
+}
+
+/// Misleading output is output. The command's real end is told, or that it is not known.
+#[test]
+#[ignore = "requires the loopback command fixture"]
+fn a_command_cannot_report_its_own_end() -> Result<()> {
+    let rig = rig()?;
+    let (_, end, output) = rig.run(json!({"command": format!("{FORGES}{COUNTED}; exit 9")}));
+    assert_eq!((code(&end), rig.count()), (Some(9), 1));
+    let shown = output.text().1;
+    assert_eq!(shown.matches(" finished 0").count(), 2, "{shown}");
+    assert_eq!(rig.last()["data"]["exit_code"], 9);
+
+    // It ends its helper after the false report: no end is known.
+    let (_, end, output) = rig.run(json!({"command": format!("{FORGES}{COUNTED}; kill -9 $PPID")}));
+    assert_eq!((end, rig.count()), (RunEnd::Unknown(Doubt::NoReport), 2));
+    assert!(output.text().1.contains(" finished 0"));
+    assert_eq!(rig.last()["error"]["kind"], "outcome_unknown");
+
+    // The real report never arrives after the false one.
+    rig.set("fault", "no-finished");
+    let (_, end, _) = rig.run(json!({"command": format!("{FORGES}{COUNTED}; true")}));
+    assert_eq!((end, rig.count()), (RunEnd::Unknown(Doubt::NoReport), 3));
+
+    // The helper's own variables, exported by the account, never reach the command.
+    rig.set("fault", "");
+    let shows = r#"echo "${key-none} ${line-none}"; env | grep -E '^(key|line)=' | wc -l"#;
+    let (_, _, output) = rig.run(json!({"command": shows}));
+    let shown = output.text().0;
+    let words: Vec<&str> = shown.split_whitespace().collect();
+    assert_eq!(words, ["none", "none", "0"]);
+    Ok(())
+}
+
+/// The connection is lost around the report of the end, or the server contradicts it.
+#[test]
+#[ignore = "requires the loopback command fixture"]
+fn an_end_is_known_only_when_it_is_proven() -> Result<()> {
+    let lost = RunEnd::Unknown(Doubt::NoReport);
+    for (fault, expected) in [
+        ("cut-finished", Some(lost.clone())),
+        // An exit status without the report proves nothing, nor does libssh2's 0 for a lost one.
+        ("no-finished", Some(lost)),
+        ("false-status", Some(RunEnd::Unknown(Doubt::Conflicting))),
+        // The whole report arrived: the end is known, whatever the connection does after.
+        ("lost-status", None),
+    ] {
+        for exit in [0, 5] {
+            let rig = rig()?;
+            rig.set("fault", fault);
+            let (_, end, _) = rig.run(json!({"command": format!("{COUNTED}; exit {exit}")}));
+            match &expected {
+                Some(expected) => {
+                    assert_eq!(&end, expected, "{fault} {exit}");
+                    assert_eq!(rig.last()["error"]["kind"], "outcome_unknown");
+                    assert!(rig.journal().contains("\"unknown\""));
+                }
+                None => assert_eq!(code(&end), Some(exit), "{fault}"),
+            }
+            assert_eq!(rig.count(), 1, "{fault} {exit}: once");
+        }
     }
     Ok(())
 }
@@ -336,13 +309,14 @@ fn giving_up_on_a_running_command_is_unknown() -> Result<()> {
     let rig = rig()?;
     let slow = format!("{COUNTED}; sleep 3");
     let (_, end, _) = rig.run(json!({"command": slow, "timeout_secs": 1}));
-    assert_eq!(end, RunEnd::Unknown);
+    assert_eq!(end, RunEnd::Unknown(Doubt::TimedOut));
     assert_eq!(rig.count(), 1);
 
     for stop in [true, false] {
-        let card = rig.card(json!({"command": slow}));
+        let card = rig.checked(rig.card(json!({"command": slow})));
         let before = rig.count();
         let (executor, reads) = (Arc::clone(&rig.executor), Arc::clone(&rig.reads));
+        let account = rig.fixture.profile.username.clone();
         let (call_id, counted) = (card.call_id.clone(), rig.fixture.root.join("count"));
         let ending = thread::spawn(move || {
             wait_for(&counted, before + 1);
@@ -350,12 +324,16 @@ fn giving_up_on_a_running_command_is_unknown() -> Result<()> {
                 assert!(executor.stop_run(&call_id));
             } else {
                 reads.disconnected("command-fixture", 1);
-                executor.identity_changed("command-fixture", "arcnix", None);
+                executor.identity_changed("command-fixture", &account, None);
             }
         });
         let (_, end, _) = rig.approve(&card, None);
         ending.join().unwrap();
-        assert_eq!(code(&end), (!stop).then_some(0));
+        if stop {
+            assert_eq!(end, RunEnd::Unknown(Doubt::Stopped));
+        } else {
+            assert_eq!(code(&end), Some(0));
+        }
         assert_eq!(rig.count(), before + 1);
     }
     Ok(())
@@ -413,7 +391,7 @@ fn an_administrators_command_is_sent_only_after_signing_in() -> Result<()> {
     assert_eq!(output.text().0, "read:\n");
 
     // A password the command prints is redacted, and nothing else kept it.
-    let reveals = json!({"command": "cat \"$HOME/../sudo-secret\"", "administrator": true});
+    let reveals = json!({"command": "cat \"$HOME/../../sudo-secret\"", "administrator": true});
     let (_, end, output) = rig.approve(&rig.card(reveals), Some(&secret));
     assert_eq!(
         (code(&end), output.text().0.as_str()),
@@ -448,6 +426,6 @@ fn an_administrators_command_is_sent_only_after_signing_in() -> Result<()> {
     rig.set("sudo-mode", "password");
     rig.set("fault", "lost-finished");
     let (_, end, _) = rig.approve(&rig.card(counted), Some(&secret));
-    assert_eq!((end, rig.count()), (RunEnd::Unknown, 2));
+    assert_eq!((end, rig.count()), (RunEnd::Unknown(Doubt::NoReport), 2));
     Ok(())
 }

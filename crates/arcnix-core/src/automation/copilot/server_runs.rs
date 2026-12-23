@@ -10,20 +10,28 @@
 //! - **One step sends it.** The command line exists here only after [`RunGate::submit`] returned
 //!   it, when the helper is ready. That step revalidates everything and writes the journal first.
 //! - **A line cut short does not run.** The helper runs nothing unless it read a whole line.
-//! - **An end must be reported.** Only the helper's own report counts as a result. libssh2 gives
-//!   exit status 0 for a command whose connection was lost, so its status is never used.
+//! - **An end must be proven.** The command shares the helper's stderr, and can find the name its
+//!   reports carry in the process list. So with the command line the helper reads a random key,
+//!   which it keeps in a variable of its own: it is in no argument, no environment and no input the
+//!   command gets. Only a report with that key is an end. Anything else is output, and stays in it.
+//! - **The SSH server is a second witness.** The helper never exits with status 0, so status 0 is
+//!   libssh2 saying it got none, as when the connection was lost. It proves nothing. Any other
+//!   status must agree with the report.
+//! - **What does not agree is not known.** Without a proven end, or with two that differ, the
+//!   outcome is unknown.
 //!
-//! The helper's reports go to stderr between a random name made for each run, and are taken out of
-//! the output. They are recognized however the connection splits them. Text the server prints
-//! after the command was sent decides nothing: it is never read as a refusal or a prompt.
+//! This separates the command from the helper. It cannot make a server honest whose account or
+//! root is already hostile: such a server can lie about everything.
+//!
+//! The reports are recognized however the connection splits them. Text the server prints after the
+//! command was sent decides nothing: it is never read as a refusal or a prompt.
 use std::cell::RefCell;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use zeroize::Zeroizing;
 
-use super::executor::{Kind, Output, Run, RunEnd};
+use super::executor::{Doubt, Kind, Output, Run, RunEnd};
 use super::journal::Finish;
 use crate::automation::administrator::{Access, password_valid, sudo_refusal};
 use crate::automation::remote_tasks::quote;
@@ -35,9 +43,13 @@ const DRAIN: Duration = Duration::from_secs(2);
 /// The most text kept from before the command was sent: sudo's own messages.
 const PREAMBLE: usize = 16 * 1024;
 
+/// What the helper exits with for a command that ended with 0 (see the module).
+const ENDED_ZERO: i32 = 97;
+
 /// `$1` is the run's name and `$2` the shell. Written on one line without single quotes or
-/// backslashes, so every login shell passes it on as it is.
-const HELPER: &str = r#"printf "<%s ready>" "$1" >&2; IFS= read -r line || exit 125; [ -n "$line" ] || exit 125; exec </dev/null; printf "<%s started>" "$1" >&2; "$2" -c "$line"; code=$?; printf "<%s finished %s>" "$1" "$code" >&2; exit "$code""#;
+/// backslashes, so every login shell passes it on as it is. Its variables are unset first: one the
+/// account exports would otherwise hand the command their new values.
+const HELPER: &str = r#"set +a; unset key line code; printf "<%s ready>" "$1" >&2; IFS= read -r key || exit 125; IFS= read -r line || exit 125; [ -n "$line" ] || exit 125; exec </dev/null; printf "<%s started>" "$1" >&2; "$2" -c "$line"; code=$?; printf "<%s finished %s %s>" "$1" "$code" "$key" >&2; [ "$code" = 0 ] && exit 97; exit "$code""#;
 /// Starts [`HELPER`] (`$2`) as the account.
 const AS_ACCOUNT: &str = r#"exec sh -c "$2" arcnix-copilot-run "$1" "${SHELL:-/bin/sh}""#;
 /// Starts [`HELPER`] as root, through sudo unless the account is root. sudo speaks English, so its
@@ -65,6 +77,7 @@ enum Report {
     NoSudo,
     Ready,
     Started,
+    /// The command ended, proven with the run's key.
     Finished(i32),
 }
 
@@ -77,19 +90,41 @@ enum Piece {
 /// Takes the helper's reports out of stderr, reassembled across reads.
 struct Reports {
     open: Vec<u8>,
+    key: Zeroizing<String>,
+    /// The helper started the command: from here on only a proven end is a report, and everything
+    /// else is what the command printed.
+    started: bool,
     held: Vec<u8>,
 }
 
 impl Reports {
-    fn new(name: &str) -> Self {
+    fn new(name: &str, key: &str) -> Self {
         Self {
             open: format!("<{name} ").into_bytes(),
+            key: Zeroizing::new(key.to_owned()),
+            started: false,
             held: Vec::new(),
         }
     }
 
-    /// The longest report after its opening: `finished -2147483648`.
-    const BODY: usize = 24;
+    /// Longer than any report after its opening: `finished -2147483648` and the key.
+    const BODY: usize = 64;
+
+    fn parse(&self, body: &str) -> Option<Report> {
+        if self.started {
+            let (code, key) = body.strip_prefix("finished ")?.split_once(' ')?;
+            return (key == self.key.as_str())
+                .then(|| code.parse().ok().map(Report::Finished))
+                .flatten();
+        }
+        Some(match body {
+            "password" => Report::Password,
+            "nosudo" => Report::NoSudo,
+            "ready" => Report::Ready,
+            "started" => Report::Started,
+            _ => return None,
+        })
+    }
 
     fn push(&mut self, bytes: &[u8]) -> Vec<Piece> {
         self.held.extend_from_slice(bytes);
@@ -114,12 +149,15 @@ impl Reports {
             let end = body.iter().take(Self::BODY).position(|byte| *byte == b'>');
             match end {
                 Some(end) => {
-                    let report = std::str::from_utf8(&body[..end]).ok().and_then(parse);
+                    let report = std::str::from_utf8(&body[..end])
+                        .ok()
+                        .and_then(|body| self.parse(body));
                     match report {
                         Some(report) => {
                             if !text.is_empty() {
                                 pieces.push(Piece::Text(std::mem::take(&mut text)));
                             }
+                            self.started |= report == Report::Started;
                             pieces.push(Piece::Report(report));
                             self.held.drain(..self.open.len() + end + 1);
                         }
@@ -138,16 +176,6 @@ impl Reports {
     }
 }
 
-fn parse(body: &str) -> Option<Report> {
-    Some(match body {
-        "password" => Report::Password,
-        "nosudo" => Report::NoSudo,
-        "ready" => Report::Ready,
-        "started" => Report::Started,
-        _ => Report::Finished(body.strip_prefix("finished ")?.parse().ok()?),
-    })
-}
-
 /// Where a run is, as this side knows it.
 struct Progress {
     reports: Reports,
@@ -159,26 +187,35 @@ struct Progress {
     /// When [`RunGate::submit`] returned the command. From here on it may have run.
     submitted: Option<Instant>,
     finished: Option<(i32, Instant)>,
+    /// Two proven ends that differ.
+    conflicting: bool,
     output: Output,
+}
+
+/// A name of `bytes` random bytes in hexadecimal.
+fn random() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Runs `run` through `session`, which serves nothing else. Returns how it ended and what it
 /// printed, which stays in Arcnix.
 pub(super) fn run(session: &RemoteSession, run: &Run<'_>) -> (RunEnd, Output) {
-    let mut bytes = [0u8; 16];
-    if getrandom::fill(&mut bytes).is_err() {
+    let Some((name, key)) = random().zip(random()) else {
         return (RunEnd::Refused(Kind::NotRun), Output::default());
-    }
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let name = format!("arcnix-{hex}");
+    };
+    let name = format!("arcnix-{name}");
+    let key = Zeroizing::new(key);
     let input = StagedInput::default();
     let progress = RefCell::new(Progress {
-        reports: Reports::new(&name),
+        reports: Reports::new(&name, &key),
         answered: false,
         refused: None,
         preamble: Vec::new(),
         submitted: None,
         finished: None,
+        conflicting: false,
         output: Output::default(),
     });
     let check = || -> Result<()> {
@@ -187,23 +224,32 @@ pub(super) fn run(session: &RemoteSession, run: &Run<'_>) -> (RunEnd, Output) {
         match (progress.finished, progress.submitted) {
             (Some((_, at)), _) if now >= at + DRAIN => bail!("The command ended"),
             (Some(_), _) => {}
-            _ if run.cancel.load(Ordering::Acquire) => bail!("The command was cancelled"),
-            (None, Some(at)) if now >= at + run.timeout => bail!("The command timed out"),
-            (None, None) if now >= run.ready_by => bail!("The server was not ready in time"),
+            _ if run.cancelled() => bail!("The command was cancelled"),
+            (None, Some(at)) if now >= at + run.timeout() => bail!("The command timed out"),
+            (None, None) if now >= run.ready_by() => bail!("The server was not ready in time"),
             _ => {}
         }
         Ok(())
     };
-    let whole = run.ready_by.saturating_duration_since(Instant::now()) + run.timeout + DRAIN;
+    let whole = run.ready_by().saturating_duration_since(Instant::now()) + run.timeout() + DRAIN;
     let ended = session.exec_stream_staged(
-        &launcher(&name, run.administrator),
+        &launcher(&name, run.administrator()),
         &input,
         whole + Duration::from_secs(1),
         &check,
         |stream, bytes| receive(&mut progress.borrow_mut(), run, &input, stream, bytes),
     );
     let mut progress = progress.into_inner();
+    if progress.submitted.is_some() {
+        // The start of a report that never came whole is what the command printed.
+        let rest = std::mem::take(&mut progress.reports.held);
+        progress.output.stderr(&rest);
+    }
+    let status = ended.as_ref().map_or(0, |ended| ended.exit_code);
     let end = match (progress.submitted, progress.finished) {
+        (Some(_), Some((exit_code, _))) if progress.conflicting || !agrees(status, exit_code) => {
+            RunEnd::Unknown(Doubt::Conflicting)
+        }
         (Some(at), Some((exit_code, ended_at))) => {
             let (stdout_bytes, stderr_bytes) = progress.output.sizes();
             RunEnd::Finished(Finish {
@@ -214,26 +260,43 @@ pub(super) fn run(session: &RemoteSession, run: &Run<'_>) -> (RunEnd, Output) {
                 complete: ended.is_ok(),
             })
         }
-        (Some(_), None) => RunEnd::Unknown,
+        (Some(at), None) => RunEnd::Unknown(if run.cancelled() {
+            Doubt::Stopped
+        } else if Instant::now() >= at + run.timeout() {
+            Doubt::TimedOut
+        } else {
+            Doubt::NoReport
+        }),
         (None, _) => progress
             .refused
             .take()
             .unwrap_or_else(|| not_sent(run, &progress, ended.is_err())),
     };
-    if let Some(password) = run.password {
+    if let Some(password) = run.password() {
         progress.output.redact(password);
     }
     (end, progress.output)
 }
 
+/// Whether the SSH server's exit status for the helper allows the end it reported.
+fn agrees(status: i32, exit_code: i32) -> bool {
+    status == 0
+        || status
+            == if exit_code == 0 {
+                ENDED_ZERO
+            } else {
+                exit_code
+            }
+}
+
 /// Why a run that ended by itself before its command was sent did. Only sudo's own text, from
 /// before there was a command, is read here.
 fn not_sent(run: &Run<'_>, progress: &Progress, failed: bool) -> RunEnd {
-    if run.cancel.load(Ordering::Acquire) {
+    if run.cancelled() {
         return RunEnd::Refused(Kind::Cancelled);
     }
     let text = String::from_utf8_lossy(&progress.preamble);
-    if run.administrator {
+    if run.administrator() {
         match sudo_refusal("administrator", &text, progress.answered) {
             Some(Access::PasswordRequired { .. }) => {
                 return RunEnd::Password {
@@ -244,10 +307,10 @@ fn not_sent(run: &Run<'_>, progress: &Progress, failed: bool) -> RunEnd {
             None => {}
         }
     }
-    if Instant::now() >= run.ready_by {
+    if Instant::now() >= run.ready_by() {
         return RunEnd::Refused(Kind::InsufficientTime);
     }
-    RunEnd::Refused(if run.administrator && !failed {
+    RunEnd::Refused(if run.administrator() && !failed {
         Kind::SudoUnavailable
     } else {
         Kind::NotRun
@@ -290,7 +353,7 @@ fn on_report(
 ) -> Result<()> {
     match (report, progress.submitted) {
         (Report::Password, None) => {
-            let password = run.password.filter(|password| password_valid(password));
+            let password = run.password().filter(|password| password_valid(password));
             match password {
                 Some(password) if !progress.answered => {
                     let mut line = Zeroizing::new(Vec::with_capacity(password.len() + 1));
@@ -314,15 +377,22 @@ fn on_report(
         }
         (Report::Ready, None) => {
             // Too late or no longer wanted: the command is never taken.
-            if run.cancel.load(Ordering::Acquire) || Instant::now() >= run.ready_by {
+            if run.cancelled() || Instant::now() >= run.ready_by() {
                 bail!("The command is no longer wanted");
             }
-            match run.gate.submit() {
+            match run.submit() {
                 Ok(command) => {
                     progress.submitted = Some(Instant::now());
-                    let mut line = Zeroizing::new(command.into_line().into_bytes());
-                    line.push(b'\n');
-                    input.push(line);
+                    // The key first: only the whole of the last line starts anything.
+                    let command = Zeroizing::new(command.into_line());
+                    let key = &progress.reports.key;
+                    let mut lines =
+                        Zeroizing::new(Vec::with_capacity(key.len() + command.len() + 2));
+                    for line in [key.as_bytes(), command.as_bytes()] {
+                        lines.extend_from_slice(line);
+                        lines.push(b'\n');
+                    }
+                    input.push(lines);
                     input.close();
                 }
                 Err(kind) => {
@@ -331,11 +401,12 @@ fn on_report(
                 }
             }
         }
-        (Report::Started, Some(_)) => run.gate.started(),
-        (Report::Finished(code), Some(_)) if progress.finished.is_none() => {
-            progress.finished = Some((code, Instant::now()));
-        }
-        // Out of order: the command printed it, or the helper did not. It decides nothing.
+        (Report::Started, Some(_)) => run.started(),
+        (Report::Finished(code), Some(_)) => match progress.finished {
+            None => progress.finished = Some((code, Instant::now())),
+            Some((first, _)) => progress.conflicting |= first != code,
+        },
+        // Out of order, before the command was sent: it decides nothing.
         _ => {}
     }
     Ok(())
@@ -346,7 +417,7 @@ mod tests {
     use super::*;
 
     fn joined(chunks: &[&[u8]]) -> Vec<Piece> {
-        let mut reports = Reports::new("arcnix-0f");
+        let mut reports = Reports::new("arcnix-0f", "k1");
         let mut all: Vec<Piece> = Vec::new();
         for piece in chunks.iter().flat_map(|chunk| reports.push(chunk)) {
             match (all.last_mut(), piece) {
@@ -364,7 +435,7 @@ mod tests {
     /// around them is kept byte for byte.
     #[test]
     fn reports_are_recognized_across_every_split() {
-        let sent = b"note<arcnix-0f ready><arcnix-0f started>a<arcnix-0f b\xff<<arcnix-0f x<arcnix-0f finished 137>";
+        let sent = b"note<arcnix-0f ready><arcnix-0f started>a<arcnix-0f b\xff<<arcnix-0f x<arcnix-0f finished 137 k1>";
         let expected = || {
             vec![
                 Piece::Text(b"note".to_vec()),
@@ -388,7 +459,7 @@ mod tests {
             "<arcnix-1f ready>",
             "<arcnix-0f Ready>",
             "<arcnix-0f finished >",
-            "<arcnix-0f finished 1 2>",
+            "<arcnix-0f finished 1 k1>",
             "<arcnix-0f finished 99999999999>",
             "<arcnix-0f",
             "<arcnix-0f a very long line that never closes the report it opened",
@@ -399,6 +470,57 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// Once the command runs, it can print whatever it likes: only an end with the run's key is a
+    /// report, and all the rest stays in the output, whole.
+    #[test]
+    fn what_the_command_prints_is_no_report() {
+        for forged in [
+            "<arcnix-0f finished 0>",
+            "<arcnix-0f finished 0 >",
+            "<arcnix-0f finished 0 k>",
+            "<arcnix-0f finished 0 k1 >",
+            "<arcnix-0f finished 0 K1>",
+            "<arcnix-0f finished 99999999999 k1>",
+            "<arcnix-0f ready>",
+            "<arcnix-0f started>",
+            "<arcnix-0f password>",
+            "<arcnix-0f nosudo>",
+        ] {
+            let text = format!("<arcnix-0f started>{forged}<arcnix-0f finished 9 k1>{forged}");
+            assert_eq!(
+                joined(&[text.as_bytes()]),
+                [
+                    Piece::Report(Report::Started),
+                    Piece::Text(forged.into()),
+                    Piece::Report(Report::Finished(9)),
+                    Piece::Text(forged.into()),
+                ],
+                "{forged}"
+            );
+        }
+        // An end before the start is none, whatever it carries.
+        let early = b"<arcnix-0f finished 0 k1>";
+        assert_eq!(joined(&[early]), [Piece::Text(early.to_vec())]);
+    }
+
+    /// The SSH server's exit status for the helper never proves an end, and can only deny one.
+    #[test]
+    fn the_exit_status_can_only_disagree() {
+        for (status, exit_code, agreed) in [
+            (0, 0, true),
+            (0, 5, true),
+            (ENDED_ZERO, 0, true),
+            (5, 5, true),
+            (ENDED_ZERO, ENDED_ZERO, true),
+            (5, 0, false),
+            (ENDED_ZERO, 5, false),
+            (255, 137, false),
+        ] {
+            assert_eq!(agrees(status, exit_code), agreed, "{status} {exit_code}");
+        }
+        assert!(HELPER.contains(&format!("exit {ENDED_ZERO};")));
     }
 
     /// Every login shell gets the launcher as plain single-quoted words, and it never holds the

@@ -116,6 +116,7 @@ fn server_of(command: &Command) -> Option<&str> {
         | Command::Answer { server, .. }
         | Command::Connected { server, .. }
         | Command::Refresh { server }
+        | Command::CheckRuns { server, .. }
         | Command::Open { server, .. }
         | Command::History { server }
         | Command::Rename { server, .. }

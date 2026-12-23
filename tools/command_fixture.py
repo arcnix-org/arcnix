@@ -4,19 +4,25 @@ Install: python -m pip install --target artifacts/python paramiko
 Run: python tools/command_fixture.py --ready artifacts/command-fixture.json
 
 Unlike sftp_fixture.py, it runs what it is asked to in /bin/sh, as the account that started it, in a
-temporary home. So it listens on 127.0.0.1 only, and its password is random and written only to the
+temporary home. Every account name that starts with `arcnix-test-` signs in and gets an empty home
+of its own, so tests share nothing and clean up nothing: the homes go when the fixture stops. So it
+listens on 127.0.0.1 only, and its password is random and written only to the
 ready file, which only that account can read. Never run it on a shared or production server.
 
 A `sudo` of its own comes first in PATH. It never becomes another user: it asks for a password as
 sudo -S does, and runs the rest as the same account.
 
-Files in the ready file's `root` choose what goes wrong. `fault` names one:
+Files in an account's home, `homes`/<account>, choose what goes wrong. `fault` names one:
   split          stderr arrives one byte at a time
   lost-ready     the connection ends when the helper says it is ready
   lost-line      the connection ends once half of the command line arrived
   lost-sent      the connection ends once the whole command line reached the server
   lost-started   the connection ends when the helper says the command started
   lost-finished  the connection ends when the helper says the command finished
+  cut-finished   the connection ends after half of that report arrived
+  lost-status    the connection ends once all of that report arrived, without an exit status
+  false-status   the exit status contradicts that report
+  no-finished    that report is withheld, and the exit status is sent
   never-ready    the helper's reports before the command are withheld
 `sudo-mode` names one: password (the default), free, denied, missing.
 `login-shell` is the path of the account's shell instead of /bin/sh.
@@ -40,7 +46,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "artifacts" / "python"))
 import paramiko
 
-ACCOUNT = "arcnix"
+ACCOUNT = re.compile(r"arcnix-test-[a-z0-9-]{1,64}")
 SUDO = r"""#!/bin/sh
 mode=$(cat "$HOME/sudo-mode" 2>/dev/null || echo password)
 prompt="Password:"
@@ -58,7 +64,7 @@ while [ $tries -lt 3 ]; do
   printf "%s" "$prompt" >&2
   IFS= read -r given || { echo "sudo: no password was provided" >&2; exit 1; }
   echo asked >> "$HOME/sudo-asked"
-  if [ "$given" = "$(cat "$HOME/../sudo-secret")" ]; then
+  if [ "$given" = "$(cat "$HOME/../../sudo-secret")" ]; then
     [ "$mode" = denied ] && { echo "arcnix is not in the sudoers file." >&2; exit 1; }
     exec "$@"
   fi
@@ -78,8 +84,11 @@ class Server(paramiko.ServerInterface):
         return "password"
 
     def check_auth_password(self, username, password):
-        ok = username == ACCOUNT and secrets.compare_digest(password, self.fixture.password)
-        return paramiko.AUTH_SUCCESSFUL if ok else paramiko.AUTH_FAILED
+        if not ACCOUNT.fullmatch(username) or not secrets.compare_digest(password, self.fixture.password):
+            return paramiko.AUTH_FAILED
+        self.home = self.fixture.homes / username
+        self.home.mkdir(exist_ok=True)
+        return paramiko.AUTH_SUCCESSFUL
 
     def check_channel_request(self, kind, chanid):
         allowed = kind == "session"
@@ -87,7 +96,7 @@ class Server(paramiko.ServerInterface):
 
     def check_channel_exec_request(self, channel, command):
         run = threading.Thread(target=self.fixture.run, daemon=True,
-                               args=(channel, command.decode("utf-8", "surrogateescape")))
+                               args=(self.home, channel, command.decode("utf-8", "surrogateescape")))
         run.start()
         return True
 
@@ -95,30 +104,31 @@ class Server(paramiko.ServerInterface):
 class Fixture:
     def __init__(self, base, password):
         self.password = password
-        self.root = base / "home"
+        self.homes = base / "homes"
         self.bin = base / "bin"
-        self.root.mkdir()
+        self.homes.mkdir()
         self.bin.mkdir()
 
-    def setting(self, name):
-        path = self.root / name
-        return path.read_text(encoding="utf-8").strip() if path.exists() else ""
+    def run(self, home, channel, command):
+        def setting(name):
+            path = home / name
+            return path.read_text(encoding="utf-8").strip() if path.exists() else ""
 
-    def run(self, channel, command):
         helper = "arcnix-copilot-run" in command
-        fault = self.setting("fault") if helper else ""
-        missing = helper and self.setting("sudo-mode") == "missing"
+        fault = setting("fault") if helper else ""
+        missing = helper and setting("sudo-mode") == "missing"
         path = "/usr/bin:/bin:/usr/sbin:/sbin"
         if missing:
             # A PATH without any sudo, for `command -v`.
             path = str(self.bin.parent / "nosudo")
-        shell = self.setting("login-shell") or "/bin/sh"
-        env = {"HOME": str(self.root), "PATH": path if missing else f"{self.bin}:{path}",
-               "SHELL": shell, "USER": ACCOUNT, "LANG": "en_US.UTF-8"}
+        shell = setting("login-shell") or "/bin/sh"
+        # `key` and `line` are the names of the helper's own variables, exported as an account could.
+        env = {"HOME": str(home), "key": "exported", "line": "exported", "PATH": path if missing else f"{self.bin}:{path}",
+               "SHELL": shell, "USER": home.name, "LANG": "en_US.UTF-8"}
         if helper:
-            with (self.root / "launched").open("a", encoding="utf-8") as launched:
+            with (home / "launched").open("a", encoding="utf-8") as launched:
                 launched.write(json.dumps(command) + "\n")
-        child = subprocess.Popen([shell, "-c", command], cwd=self.root, env=env,
+        child = subprocess.Popen([shell, "-c", command], cwd=home, env=env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  start_new_session=True)
         lost = threading.Event()
@@ -173,6 +183,19 @@ class Fixture:
                                              ("lost-finished", b" finished ")):
                             if fault == name and report in seen:
                                 lose()
+                        finished = re.search(rb"<arcnix-[0-9a-f]{32} finished [^>]*>", data)
+                        if finished and fault in ("cut-finished", "lost-status", "no-finished"):
+                            start, end = finished.span()
+                            if fault == "cut-finished":
+                                send(data[:(start + end) // 2])
+                            elif fault == "lost-status":
+                                send(data)
+                            if fault == "no-finished":
+                                data = data[:start] + data[end:]
+                            else:
+                                # What was sent arrives before the connection ends.
+                                time.sleep(0.3)
+                                lose()
                     if lost.is_set():
                         continue
                     if reports and fault == "split":
@@ -200,7 +223,8 @@ class Fixture:
             pass
         if not lost.is_set():
             try:
-                channel.send_exit_status(code if code >= 0 else 128 - code)
+                status = code if code >= 0 else 128 - code
+                channel.send_exit_status(3 if fault == "false-status" else status)
                 channel.close()
             except (OSError, EOFError):
                 pass
@@ -230,8 +254,8 @@ def main():
         listener.listen(16)
         args.ready.parent.mkdir(parents=True, exist_ok=True)
         args.ready.unlink(missing_ok=True)
-        ready = dict(address="127.0.0.1:%d" % listener.getsockname()[1], root=str(fixture.root),
-                     username=ACCOUNT, password=fixture.password, sudo_password=sudo_secret)
+        ready = dict(address="127.0.0.1:%d" % listener.getsockname()[1], homes=str(fixture.homes),
+                     password=fixture.password, sudo_password=sudo_secret)
         staged = args.ready.with_suffix(".tmp")
         with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as output:
             json.dump(ready, output)

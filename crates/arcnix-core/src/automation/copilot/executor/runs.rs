@@ -15,7 +15,8 @@
 //!    the command is accounted for.
 //! 4. **An end.** What the server reported is `finished`. A command that was handed out without
 //!    such a report is `outcome_unknown`, whatever the reason. Nothing is ever sent again: another
-//!    attempt is another call with another approval, and its card warns about this one.
+//!    attempt is another call with another approval, and its card warns about this one until the
+//!    person says they checked it ([`Executor::check_runs`]). That approves nothing.
 //!
 //! The model gets a receipt: the exit code, the duration and the sizes. The output goes to the
 //! panel only ([`Output`] cannot be serialized), and there is no way here to send it.
@@ -70,6 +71,8 @@ pub enum Asks {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunCard {
     pub call_id: String,
+    /// The operation's id in the journal.
+    pub op: String,
     pub session_id: String,
     pub turn_id: String,
     /// The exact command line.
@@ -80,7 +83,7 @@ pub struct RunCard {
     pub server: String,
     pub account: String,
     /// Earlier attempts at the same command here whose outcome is not known. While there are any,
-    /// the person must say they checked.
+    /// it cannot be approved: the person checks them first, which is a decision of its own.
     pub unresolved: Vec<Unresolved>,
     pub password: Asks,
     /// When it stops accepting an approval. An estimate (design: Deadlines).
@@ -95,8 +98,6 @@ pub struct Approval {
     pub call_id: String,
     /// The digest of the card as it was shown.
     pub digest: String,
-    /// The person checked what became of the earlier attempts the card listed.
-    pub checked_earlier: bool,
     pub password: Option<Password>,
 }
 
@@ -109,18 +110,26 @@ pub enum Approved {
     Done(Handled),
 }
 
-/// An approved command to run. It does not hold the command: only [`RunGate::submit`] does.
+/// The right to run one approved command once. It names the approval and holds nothing of what
+/// runs: [`Executor::run`] takes the server, the privilege and the timeout from the approved record
+/// itself, and only [`RunGate::submit`] gives the command.
 #[derive(Clone, Debug)]
 pub struct RunTicket {
-    pub call_id: String,
-    pub session_id: String,
-    pub identity: Identity,
-    pub administrator: bool,
-    pub password: Option<Password>,
-    pub timeout: Duration,
+    call_id: String,
+    session_id: String,
+    password: Option<Password>,
     /// The server must be ready to take the command by then.
-    pub ready_by: Instant,
-    pub cancel: Arc<AtomicBool>,
+    ready_by: Instant,
+    /// Made for this approval alone: it is what the record recognizes the ticket by.
+    cancel: Arc<AtomicBool>,
+}
+impl RunTicket {
+    pub fn call_id(&self) -> &str {
+        &self.call_id
+    }
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
 }
 impl PartialEq for RunTicket {
     fn eq(&self, other: &Self) -> bool {
@@ -155,16 +164,53 @@ pub trait RunGate: Sync {
     fn started(&self);
 }
 
-/// A command for [`ToolHost::run`].
+/// A command for [`ToolHost::run`]. Only [`Executor::run`] makes one, from the approved record, and
+/// nobody can change it.
+#[derive(Clone, Copy)]
 pub struct Run<'a> {
-    pub identity: &'a Identity,
-    pub administrator: bool,
-    pub password: Option<&'a str>,
+    identity: &'a Identity,
+    administrator: bool,
+    password: Option<&'a str>,
+    timeout: Duration,
+    ready_by: Instant,
+    cancel: &'a AtomicBool,
+    gate: &'a dyn RunGate,
+}
+impl<'a> Run<'a> {
+    pub fn identity(&self) -> &'a Identity {
+        self.identity
+    }
+    pub fn administrator(&self) -> bool {
+        self.administrator
+    }
+    pub fn password(&self) -> Option<&'a str> {
+        self.password
+    }
     /// How long the command may run once sent.
-    pub timeout: Duration,
-    pub ready_by: Instant,
-    pub cancel: &'a AtomicBool,
-    pub gate: &'a dyn RunGate,
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+    pub fn ready_by(&self) -> Instant {
+        self.ready_by
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+    /// See [`RunGate::submit`].
+    pub fn submit(&self) -> Result<Submission, Kind> {
+        self.gate.submit()
+    }
+    /// See [`RunGate::started`].
+    pub fn started(&self) {
+        self.gate.started();
+    }
+    /// The same command, behind `gate`, which may only refuse more.
+    pub(crate) fn behind<'b>(&self, gate: &'b dyn RunGate) -> Run<'b>
+    where
+        'a: 'b,
+    {
+        Run { gate, ..*self }
+    }
 }
 
 /// How a run ended, as the host saw it.
@@ -176,8 +222,21 @@ pub enum RunEnd {
     Password { rejected: bool },
     /// The server reported its end.
     Finished(Finish),
-    /// It was sent, and no end was reported.
-    Unknown,
+    /// It was sent, and what became of it is not known.
+    Unknown(Doubt),
+}
+
+/// Why the outcome of a command that was sent is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doubt {
+    /// The person, or the runtime, stopped waiting for it.
+    Stopped,
+    /// It did not end within its timeout.
+    TimedOut,
+    /// The connection ended, or the server ended the helper, before an end was reported.
+    NoReport,
+    /// What the server said about its end does not agree.
+    Conflicting,
 }
 
 /// What a command printed, for the panel. It is not serializable, and its text shows in no log.
@@ -357,7 +416,7 @@ fn receipt(finish: &Finish) -> Value {
 fn journaled(state: Journaled) -> Result<Value, Kind> {
     match state {
         Journaled::Finished(finish) => Ok(receipt(&finish)),
-        Journaled::Dispatching | Journaled::Started | Journaled::Unknown => {
+        Journaled::Dispatching | Journaled::Started | Journaled::Unknown | Journaled::Checked => {
             Err(Kind::OutcomeUnknown)
         }
         Journaled::Prepared | Journaled::Approved | Journaled::Cancelled => Err(Kind::Cancelled),
@@ -378,6 +437,48 @@ fn ready_by(received: Instant, call: &Call, timeout: Duration) -> Option<Instant
 }
 
 impl<H: ToolHost, S: ResultSink> Executor<H, S> {
+    /// The person checked what became of earlier commands whose outcome is unknown. It approves
+    /// nothing. Returns whether each is recorded as checked; [`Self::refresh_runs`] then gives the
+    /// cards that warned about them.
+    pub fn check_runs(&self, ops: &[String]) -> bool {
+        let _guard = self.lock();
+        let Some(commands) = self.commands.get() else {
+            return false;
+        };
+        let mut journal = journal(commands);
+        let mut all = true;
+        for op in ops {
+            all &= journal.state(op) == Some(Journaled::Checked)
+                || journal.checked(op, seconds_now()).is_ok();
+        }
+        all
+    }
+
+    /// Looks again for earlier attempts at each command that waits for an approval, and returns the
+    /// cards that changed. An approval of the card as it was no longer counts.
+    pub fn refresh_runs(&self) -> Vec<RunCard> {
+        let mut inner = self.lock();
+        let Some(commands) = self.commands.get() else {
+            return Vec::new();
+        };
+        let journal = journal(commands);
+        let mut changed = Vec::new();
+        for record in inner.records.values_mut() {
+            let asking = record.state == State::Asking;
+            let Some(run) = record.run.as_mut().filter(|_| asking) else {
+                continue;
+            };
+            let earlier = journal.unresolved(&run.effect, &run.op, seconds_now());
+            if run.phase == Phase::Prepared && earlier != run.card.unresolved {
+                run.card.unresolved = earlier;
+                run.card.digest =
+                    approval_digest(&record.call, &record.binding, &run.op, &run.card);
+                changed.push(run.card.clone());
+            }
+        }
+        changed
+    }
+
     /// Lets this executor run approved commands. Without it, every one is refused.
     pub fn enable_commands(&self, commands: Commands) {
         let _ = self.commands.set(commands);
@@ -446,6 +547,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             .expect("the record was just made");
         let mut card = RunCard {
             call_id: call.call_id.clone(),
+            op: op.clone(),
             session_id: call.session_id.clone(),
             turn_id: call.turn_id.clone(),
             command,
@@ -499,9 +601,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let earlier = journal.unresolved(&run.effect, &run.op, seconds_now());
         run.card.unresolved = earlier;
         run.card.digest = approval_digest(&record.call, &record.binding, &run.op, &run.card);
-        if approval.digest != run.card.digest
-            || (!run.card.unresolved.is_empty() && !approval.checked_earlier)
-        {
+        if approval.digest != run.card.digest || !run.card.unresolved.is_empty() {
             return Approved::Done(Handled::AskingRun(Box::new(run.card.clone())));
         }
         if journal
@@ -520,15 +620,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         Approved::Run(Box::new(RunTicket {
             call_id: call_id.to_owned(),
             session_id: record.call.session_id.clone(),
-            identity: Identity {
-                server: record.binding.server.clone(),
-                account: record.binding.account.clone(),
-                ssh_generation: record.binding.ssh_generation,
-                authenticated: record.binding.authenticated.clone(),
-            },
-            administrator: run.card.administrator,
             password: approval.password,
-            timeout: run.card.timeout,
             ready_by,
             cancel: Arc::clone(&run.cancel),
         }))
@@ -563,7 +655,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     Revalidation::Connection => Kind::StaleRegistration,
                     Revalidation::Kind(kind) => kind,
                 })?;
-            (commands.authority)(&ticket.identity)?;
+            (commands.authority)(&record.binding.identity())?;
             let ready = ready_by(record.received, &record.call, run.card.timeout);
             if ready.is_none_or(|ready| now.0 > ready)
                 || suspended((record.received, run.wall), now)
@@ -612,25 +704,51 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         }
     }
 
-    /// Runs an approved command to its end on this thread, and answers its call.
-    pub fn run(&self, ticket: &RunTicket) -> (Handled, RunEnd, Output) {
-        struct Gate<'a, H, S>(&'a Executor<H, S>, &'a RunTicket);
+    /// What the ticket's approval covers, from the record as it is now: the server, the privilege
+    /// and the timeout. `None` unless the record still is what the person approved.
+    fn approved_run(&self, ticket: &RunTicket) -> Option<(Identity, bool, Duration)> {
+        let inner = self.lock();
+        let record = inner.records.get(&ticket.call_id)?;
+        let run = record.run.as_ref()?;
+        let holds = record.state == State::Approved
+            && run.phase == Phase::Approved
+            && Arc::ptr_eq(&run.cancel, &ticket.cancel)
+            && approval_digest(&record.call, &record.binding, &run.op, &run.card)
+                == run.card.digest;
+        holds.then(|| {
+            let card = &run.card;
+            (record.binding.identity(), card.administrator, card.timeout)
+        })
+    }
+
+    /// Runs an approved command to its end on this thread, and answers its call. `sent` is called
+    /// once if the command is sent.
+    pub fn run(&self, ticket: &RunTicket, sent: &(dyn Fn() + Sync)) -> (Handled, RunEnd, Output) {
+        struct Gate<'a, H, S>(&'a Executor<H, S>, &'a RunTicket, &'a (dyn Fn() + Sync));
         impl<H: ToolHost, S: ResultSink> RunGate for Gate<'_, H, S> {
             fn submit(&self) -> Result<Submission, Kind> {
-                self.0.submit(self.1, (Instant::now(), SystemTime::now()))
+                let now = (Instant::now(), SystemTime::now());
+                let command = self.0.submit(self.1, now)?;
+                (self.2)();
+                Ok(command)
             }
             fn started(&self) {
                 self.0.run_started(self.1);
             }
         }
+        let Some((identity, administrator, timeout)) = self.approved_run(ticket) else {
+            let end = RunEnd::Refused(Kind::NotApproved);
+            let (handled, end) = self.finish_run(ticket, end, Instant::now());
+            return (handled, end, Output::default());
+        };
         let run = Run {
-            identity: &ticket.identity,
-            administrator: ticket.administrator,
+            identity: &identity,
+            administrator,
             password: ticket.password.as_ref().map(|password| password.0.as_str()),
-            timeout: ticket.timeout,
+            timeout,
             ready_by: ticket.ready_by,
             cancel: &ticket.cancel,
-            gate: &Gate(self, ticket),
+            gate: &Gate(self, ticket, sent),
         };
         // A host that panicked reported no end: what was sent decides what it means.
         let (end, output) =
@@ -664,8 +782,8 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             Phase::Sent => {
                 run.phase = Phase::Ended;
                 let end = match end {
-                    RunEnd::Finished(finish) => RunEnd::Finished(finish),
-                    _ => RunEnd::Unknown,
+                    RunEnd::Finished(_) | RunEnd::Unknown(_) => end,
+                    _ => RunEnd::Unknown(Doubt::NoReport),
                 };
                 let op = run.op.clone();
                 {
@@ -711,12 +829,22 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 let kind = match end {
                     RunEnd::Refused(kind) => kind,
                     RunEnd::Password { .. } => Kind::SudoUnavailable,
-                    RunEnd::Finished(_) | RunEnd::Unknown => Kind::NotRun,
+                    RunEnd::Finished(_) | RunEnd::Unknown(_) => Kind::NotRun,
                 };
                 let handled = self.answer(inner, call_id, Err(kind));
                 (handled, RunEnd::Refused(kind))
             }
             Phase::Prepared | Phase::Ended => late,
+        }
+    }
+
+    /// Why a command's card closed without an approval, for the panel.
+    pub fn run_refusal(&self, call_id: &str) -> Kind {
+        match self.lock().records.get(call_id).map(|record| &record.state) {
+            Some(State::Answered {
+                kind: Some(kind), ..
+            }) => *kind,
+            _ => Kind::Cancelled,
         }
     }
 

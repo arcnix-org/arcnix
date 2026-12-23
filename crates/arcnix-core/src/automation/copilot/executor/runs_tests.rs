@@ -40,6 +40,8 @@ type Hook = Box<dyn FnOnce() + Send>;
 struct Server {
     does: Mutex<Option<Does>>,
     password: Option<&'static str>,
+    /// What each run said about the server, the privilege and the timeout.
+    asked: Mutex<Vec<(Identity, bool, Duration)>>,
     executed: Mutex<Vec<String>>,
     /// Called when the server is ready, just before the command is taken.
     ready: Mutex<Option<Hook>>,
@@ -69,9 +71,11 @@ impl ToolHost for Server {
     }
     fn run(&self, run: &Run<'_>) -> (RunEnd, Output) {
         let does = self.does.lock().unwrap().unwrap_or(Does::Finishes);
+        let asked = (run.identity().clone(), run.administrator(), run.timeout());
+        self.asked.lock().unwrap().push(asked);
         let mut output = Output::default();
-        if run.administrator && self.password.is_some() && run.password != self.password {
-            let rejected = run.password.is_some();
+        if run.administrator() && self.password.is_some() && run.password() != self.password {
+            let rejected = run.password().is_some();
             return (RunEnd::Password { rejected }, output);
         }
         call(&self.ready);
@@ -87,22 +91,22 @@ impl ToolHost for Server {
             Does::Invents => return (RunEnd::Finished(finish), output),
             _ => {}
         }
-        let command = match run.gate.submit() {
+        let command = match run.submit() {
             Ok(command) => command.into_line(),
             Err(kind) => return (RunEnd::Refused(kind), output),
         };
         if does == Does::AsksTwice {
-            assert_eq!(run.gate.submit().unwrap_err(), Kind::NotApproved);
+            assert_eq!(run.submit().unwrap_err(), Kind::NotApproved);
         }
         call(&self.sent);
         if does == Does::LostSent {
-            return (RunEnd::Unknown, output);
+            return (RunEnd::Unknown(Doubt::NoReport), output);
         }
         self.executed.lock().unwrap().push(command);
-        run.gate.started();
+        run.started();
         output.stdout(OUTPUT.as_bytes());
         match does {
-            Does::LostRan => (RunEnd::Unknown, output),
+            Does::LostRan => (RunEnd::Unknown(Doubt::NoReport), output),
             Does::Denies => (RunEnd::Refused(Kind::NotRun), output),
             Does::Panics => panic!("test: the reader failed"),
             _ => (RunEnd::Finished(finish), output),
@@ -219,7 +223,7 @@ impl Rig {
     }
     /// Approves the card and runs it to its end.
     fn run(&self, card: &RunCard) -> (Handled, RunEnd, Output) {
-        self.executor.run(&ticket(self.approve(card)))
+        self.executor.run(&ticket(self.approve(card)), &|| {})
     }
     fn state(&self, n: u32) -> Option<Journaled> {
         let call = Call::parse(&frame(n)).unwrap();
@@ -260,7 +264,7 @@ fn approval(card: &RunCard) -> Approval {
     Approval {
         call_id: card.call_id.clone(),
         digest: card.digest.clone(),
-        checked_earlier: false,
+
         password: None,
     }
 }
@@ -335,7 +339,7 @@ fn many_approvals_at_once_run_it_once() {
         for _ in 0..8 {
             scope.spawn(|| {
                 if let Approved::Run(ticket) = rig.approve(&card) {
-                    rig.executor.run(&ticket);
+                    rig.executor.run(&ticket, &|| {});
                     runs.fetch_add(1, Ordering::Relaxed);
                 }
             });
@@ -350,8 +354,8 @@ fn one_approval_hands_the_command_out_once() {
     let rig = rig();
     *rig.server.does.lock().unwrap() = Some(Does::AsksTwice);
     let ticket = ticket(rig.approve(&rig.card(1)));
-    rig.executor.run(&ticket);
-    let (handled, ..) = rig.executor.run(&ticket);
+    rig.executor.run(&ticket, &|| {});
+    let (handled, ..) = rig.executor.run(&ticket, &|| {});
     assert_eq!(handled, Handled::Silent(Silent::Late));
     assert_eq!((rig.server.count(), rig.sent.count()), (1, 1));
 }
@@ -734,7 +738,7 @@ fn an_unconfirmed_end_is_unknown_and_never_repeated() {
         let rig = rig();
         *rig.server.does.lock().unwrap() = Some(does);
         let (_, end, _) = rig.run(&rig.card(1));
-        assert_eq!(end, RunEnd::Unknown, "{does:?}");
+        assert_eq!(end, RunEnd::Unknown(Doubt::NoReport), "{does:?}");
         assert_eq!(
             (rig.sent.kind().as_str(), rig.server.count()),
             ("outcome_unknown", ran)
@@ -759,18 +763,146 @@ fn an_unconfirmed_end_is_unknown_and_never_repeated() {
             unchecked,
             Approved::Done(Handled::AskingRun(Box::new(card.clone())))
         );
-        assert_eq!(rig.server.count(), 0, "not without saying it was checked");
-        let mut checked = approval(&card);
-        checked.checked_earlier = true;
-        let ticket = ticket(rig.executor.approve_run(checked, Instant::now()));
-        rig.executor.run(&ticket);
+        assert_eq!(rig.server.count(), 0, "not while it warns");
+
+        // Checking the earlier one approves nothing: the card asks again, as another card.
+        assert!(rig.executor.check_runs(&[card.unresolved[0].op.clone()]));
+        assert_eq!(rig.state(1), Some(Journaled::Checked));
+        let changed = rig.executor.refresh_runs();
+        let [now] = changed.as_slice() else {
+            panic!("the card changed")
+        };
+        assert!(now.unresolved.is_empty() && now.digest != card.digest);
+        assert_eq!(
+            rig.approve(&card),
+            Approved::Done(Handled::AskingRun(Box::new(now.clone()))),
+            "the card with the warning cannot be approved any more"
+        );
+        assert_eq!(
+            (rig.server.count(), rig.state(2)),
+            (0, Some(Journaled::Prepared))
+        );
+        rig.run(now);
         assert_eq!(rig.server.count(), 1);
-        // The earlier one stays unknown: running it again says nothing about it.
-        assert_eq!(rig.card(3).unresolved.len(), 1);
+        // It stays checked, also after a restart, and the first call still has no result.
+        assert_eq!(rig.state_after_a_crash(1), Some(Journaled::Checked));
+        assert!(rig.card(3).unresolved.is_empty());
+        assert_eq!(
+            rig.deliver(&frame(1)),
+            Handled::Replayed(Some(Kind::OutcomeUnknown))
+        );
         // Another command does not warn.
         let other = frame_with(4, json!({"command": "uptime", "reason": REASON}));
         assert!(shown(rig.deliver(&other)).unresolved.is_empty());
     }
+}
+
+/// Only an unknown outcome can be checked: not one that is waiting, running or ended, and none if
+/// the journal cannot keep it.
+#[test]
+fn only_an_unknown_outcome_can_be_checked() {
+    let rig = rig();
+    let card = rig.card(1);
+    let ops = [card.op.clone()];
+    assert!(!rig.executor.check_runs(&ops));
+    let (executor, running) = (Arc::clone(&rig.executor), ops.clone());
+    *rig.server.sent.lock().unwrap() = Some(Box::new(move || {
+        assert!(!executor.check_runs(&running));
+    }));
+    rig.run(&card);
+    assert!(!rig.executor.check_runs(&ops) && finished(rig.state(1)));
+    assert!(!rig.executor.check_runs(&["nothing".to_owned()]));
+
+    *rig.server.does.lock().unwrap() = Some(Does::LostRan);
+    let lost = rig.card(2);
+    rig.run(&lost);
+    rig.journal
+        .lock()
+        .unwrap()
+        .fail_when(|state| (state == Journaled::Checked).then_some(Fault::Sync));
+    assert!(!rig.executor.check_runs(&[lost.op]));
+    assert_eq!(rig.card(3).unresolved.len(), 1, "it still warns");
+}
+
+/// What runs is what the record says was approved: the host gets the server, the privilege and the
+/// timeout from there, and a record that is no longer what was approved runs nothing.
+#[test]
+fn an_approval_runs_with_its_own_parameters_only() {
+    let rig = rig();
+    let args =
+        json!({"command": COMMAND, "reason": REASON, "administrator": true, "timeout_secs": 7});
+    let card = shown(rig.deliver(&frame_with(1, args.clone())));
+    rig.run(&card);
+    let asked = rig.server.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, session().identity);
+    assert_eq!((asked[0].1, asked[0].2), (true, Duration::from_secs(7)));
+
+    type Change = fn(&mut Record);
+    let changes: [(&str, Change); 7] = [
+        ("administrator", |r| run_of(r).card.administrator = false),
+        ("timeout", |r| {
+            run_of(r).card.timeout = Duration::from_secs(120)
+        }),
+        ("command", |r| run_of(r).card.command.push('x')),
+        ("server", |r| r.binding.server = "web-02".into()),
+        ("account", |r| r.binding.account = "root".into()),
+        ("identity", |r| {
+            r.binding.authenticated =
+                Some(super::super::super::servers::Identity::from_digest("id-2"));
+        }),
+        ("connection", |r| r.binding.ssh_generation = Some(2)),
+    ];
+    for (name, change) in changes {
+        // Before the host is asked, and once the server is ready.
+        for late in [false, true] {
+            let rig = self::rig();
+            let card = shown(rig.deliver(&frame_with(1, args.clone())));
+            let ticket = ticket(rig.approve(&card));
+            let executor = Arc::clone(&rig.executor);
+            let alter = move || {
+                change(executor.lock().records.get_mut("call-1").unwrap());
+            };
+            if late {
+                *rig.server.ready.lock().unwrap() = Some(Box::new(alter));
+            } else {
+                alter();
+            }
+            let (_, end, _) = rig.executor.run(&ticket, &|| panic!("{name}: it was sent"));
+            assert!(matches!(end, RunEnd::Refused(_)), "{name} {late}: {end:?}");
+            assert_eq!(rig.server.count(), 0, "{name} {late}");
+            assert_eq!(
+                rig.server.asked.lock().unwrap().len(),
+                usize::from(late),
+                "{name}"
+            );
+        }
+    }
+}
+fn run_of(record: &mut Record) -> &mut RunRecord {
+    record.run.as_mut().unwrap()
+}
+
+/// A ticket is good for the approval it came from only: not for another command waiting for one,
+/// another approved one, or the same card approved again.
+#[test]
+fn a_ticket_runs_no_other_approval() {
+    let rig = rig();
+    let first = ticket(rig.approve(&rig.card(1)));
+    let (waiting, approved) = (rig.card(2), rig.card(3));
+    let approved = ticket(rig.approve(&approved));
+    for other in [&waiting.call_id, &approved.call_id] {
+        let forged = RunTicket {
+            call_id: other.clone(),
+            ..first.clone()
+        };
+        let (handled, end, _) = rig.executor.run(&forged, &|| {});
+        assert_eq!(handled, Handled::Silent(Silent::Late));
+        assert!(matches!(end, RunEnd::Refused(_)));
+    }
+    assert_eq!((rig.server.count(), rig.sent.count()), (0, 0));
+    rig.executor.run(&approved, &|| {});
+    assert_eq!(rig.server.count(), 1, "its own approval still holds, once");
 }
 
 /// A host that never took the command cannot make it look as if it ran.
@@ -807,7 +939,7 @@ fn an_attempt_that_became_unknown_meanwhile_warns_the_open_card() {
     };
     assert_eq!(warned.unresolved.len(), 1);
     assert_ne!(warned.digest, second.digest);
-    rig.executor.run(&approved);
+    rig.executor.run(&approved, &|| {});
     assert_eq!(rig.sent.kind(), "not_approved");
     assert_eq!(rig.server.count(), 1);
 }
@@ -897,7 +1029,7 @@ fn a_cancellation_racing_the_step_is_ordered() {
                 thread::sleep(Duration::from_micros(round * 200));
                 rig.executor.cancel("call-1");
             });
-            rig.executor.run(&ticket);
+            rig.executor.run(&ticket, &|| {});
         });
         match rig.server.count() {
             0 => assert_eq!(rig.state(1), Some(Journaled::Cancelled)),
@@ -968,7 +1100,7 @@ fn a_password_is_asked_before_anything_is_sent() {
         assert!(!format!("{approval:?}").contains(SECRET));
         let ticket = ticket(rig.executor.approve_run(approval, Instant::now()));
         assert!(!format!("{ticket:?}").contains(SECRET));
-        if let (Handled::AskingRun(again), ..) = rig.executor.run(&ticket) {
+        if let (Handled::AskingRun(again), ..) = rig.executor.run(&ticket, &|| {}) {
             assert_eq!(again.digest, card.digest);
             asked.push(again.password);
             assert_eq!((rig.server.count(), rig.sent.count()), (0, 0));
@@ -1000,8 +1132,10 @@ fn the_journal_and_the_answers_hold_no_text() {
         let card = shown(rig.deliver(&frame_with(n, args.clone())));
         let mut approval = approval(&card);
         approval.password = Some(Password::new(SECRET.into()));
-        rig.executor
-            .run(&ticket(rig.executor.approve_run(approval, Instant::now())));
+        rig.executor.run(
+            &ticket(rig.executor.approve_run(approval, Instant::now())),
+            &|| {},
+        );
     }
     assert_eq!(rig.server.count(), 2);
     let journal = std::fs::read_dir(rig.dir.path())

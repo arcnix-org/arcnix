@@ -18,7 +18,7 @@ use std::{fs, thread};
 use anyhow::{Context, Result, ensure};
 use arcnix_core::automation::copilot::connection::{Connection, Event};
 use arcnix_core::automation::copilot::executor::{
-    Approval, Fetch, Identity as Reader, Output, Run, RunCard, RunEnd, ToolHost,
+    Approval, Doubt, Fetch, Identity as Reader, Output, Run, RunCard, RunEnd, ToolHost,
 };
 use arcnix_core::automation::copilot::handshake::{self, Capabilities};
 use arcnix_core::automation::copilot::host::{Command, ConversationView, Done, Refusal};
@@ -929,18 +929,18 @@ impl ToolHost for Runs {
     fn run(&self, run: &Run<'_>) -> (RunEnd, Output) {
         use std::sync::atomic::Ordering;
         let mut output = Output::default();
-        match run.gate.submit() {
+        match run.submit() {
             Ok(command) => self.executed.lock().unwrap().push(command.into_line()),
             Err(kind) => return (RunEnd::Refused(kind), output),
         }
-        run.gate.started();
+        run.started();
         output.stdout(b"marker-output");
         if self.hold.load(Ordering::Acquire) {
             let until = Instant::now() + TIMEOUT;
-            while !run.cancel.load(Ordering::Acquire) && Instant::now() < until {
+            while !run.cancelled() && Instant::now() < until {
                 thread::sleep(Duration::from_millis(10));
             }
-            return (RunEnd::Unknown, output);
+            return (RunEnd::Unknown(Doubt::Stopped), output);
         }
         let finish = Finish {
             exit_code: 4,
@@ -1039,11 +1039,10 @@ fn a_command_runs_only_on_arcnixs_own_approval() -> Result<()> {
     }
     let card = |view: &ConversationView| view.runs.first().cloned();
     let ended = |view: &ConversationView| (!view.running).then_some(());
-    let approve = |copilot: &mut Copilot, card: &RunCard, checked_earlier| {
+    let approve = |copilot: &mut Copilot, card: &RunCard| {
         copilot.handle(Command::ApproveRun(Approval {
             call_id: card.call_id.clone(),
             digest: card.digest.clone(),
-            checked_earlier,
             password: None,
         }))
     };
@@ -1054,7 +1053,7 @@ fn a_command_runs_only_on_arcnixs_own_approval() -> Result<()> {
     let first = until(&mut copilot, &mut events, "the first card", card)?;
     assert_eq!(first.command, "touch marker-command");
     assert_eq!((count(), first.unresolved.len()), (0, 0));
-    ensure!(approve(&mut copilot, &first, false).is_ok());
+    ensure!(approve(&mut copilot, &first).is_ok());
     until(&mut copilot, &mut events, "the first turn's end", ended)?;
     assert_eq!(count(), 1);
     let told = stub.completions().last().context("a receipt")?.text.clone();
@@ -1077,7 +1076,7 @@ fn a_command_runs_only_on_arcnixs_own_approval() -> Result<()> {
     runs.hold.store(true, Ordering::Release);
     say(&mut copilot, Some(session.clone()), "Once more.")?;
     let third = until(&mut copilot, &mut events, "the third card", card)?;
-    ensure!(approve(&mut copilot, &third, false).is_ok());
+    ensure!(approve(&mut copilot, &third).is_ok());
     let deadline = Instant::now() + TIMEOUT;
     while count() < 2 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
@@ -1118,11 +1117,19 @@ fn a_command_runs_only_on_arcnixs_own_approval() -> Result<()> {
     ensure!(copilot.handle(allow).is_ok());
     let fourth = until(&mut copilot, &mut events, "the fourth card", card)?;
     assert_eq!((count(), fourth.unresolved.len()), (2, 1));
-    // Not without saying the earlier outcome was checked.
-    ensure!(approve(&mut copilot, &fourth, false).is_ok());
+    // Not while it warns. Marking the earlier outcome as checked is a step of its own, and runs
+    // nothing either.
+    ensure!(approve(&mut copilot, &fourth).is_ok());
     let fourth = until(&mut copilot, &mut events, "the same card again", card)?;
-    assert_eq!(count(), 2);
-    ensure!(approve(&mut copilot, &fourth, true).is_ok());
+    assert_eq!((count(), fourth.unresolved.len()), (2, 1));
+    let checked = Command::CheckRuns {
+        server: "server-1".into(),
+        ops: vec![fourth.unresolved[0].op.clone()],
+    };
+    ensure!(copilot.handle(checked).is_ok());
+    let fourth = until(&mut copilot, &mut events, "the card without it", card)?;
+    assert_eq!((count(), fourth.unresolved.len()), (2, 0));
+    ensure!(approve(&mut copilot, &fourth).is_ok());
     until(&mut copilot, &mut events, "the fourth turn's end", ended)?;
     assert_eq!(count(), 3);
     let journal = fs::read_to_string(layout.journal().join("commands.jsonl"))?;
