@@ -4,6 +4,7 @@
 //! The journal keeps no command, path, content, output, reason or password, so none can show here.
 //! The log follows the server's identity, needs no connection, and offers nothing to approve, run
 //! or repeat.
+use arcnix_core::automation::copilot::executor::Privilege;
 use arcnix_core::automation::copilot::journal::{Logged, State as Journaled, Work};
 use arcnix_core::automation::copilot::servers;
 
@@ -46,10 +47,21 @@ fn title(logged: &Logged) -> String {
         Some(Work::Edit) => "File edit",
         None => "Command or file edit",
     });
-    if logged.administrator {
-        format!("{work} · {}", i18n::translate("As administrator"))
-    } else {
-        work
+    match role(logged) {
+        Some(role) => format!("{work} · {}", i18n::translate(role)),
+        None => work,
+    }
+}
+
+/// Root, however it comes about, as its card said it (`copilot_runs::privilege_text`). An account
+/// that may be root is never listed as if it were known not to be.
+fn role(logged: &Logged) -> Option<&'static str> {
+    match (logged.privilege, logged.administrator) {
+        (Some(Privilege::Root), _) => Some("As root"),
+        (_, true) => Some("As administrator"),
+        (Some(Privilege::Unknown), false) => Some("Privileges unknown, possibly root"),
+        (None, false) => Some("Privileges not recorded"),
+        (Some(Privilege::Account), false) => None,
     }
 }
 
@@ -111,8 +123,9 @@ impl Ui {
         self.state.revise(|s| {
             let panel = &mut s.copilot_panel;
             panel.log = !panel.log;
-            // One list at a time.
+            // One list at a time, also when History's answer is still on its way.
             panel.history = None;
+            panel.listing = false;
         });
     }
 }
@@ -158,6 +171,7 @@ mod tests {
             op: op.into(),
             work: Some(work),
             administrator: false,
+            privilege: Some(Privilege::Account),
             state,
             asked: 1_800_000_000,
             approved: Some(1_800_000_005),
@@ -228,6 +242,40 @@ mod tests {
         assert!(!has(ABOUT));
     }
 
+    /// The log says who it was as whenever that is or may be root, with a direct root account and
+    /// an unknown one told apart from sudo and from an earlier version's records.
+    #[test]
+    fn root_is_never_left_out() {
+        let bench = Bench::new();
+        bench.ui.copilot_log();
+        let server = identity(&bench);
+        let (root, sudo) = ("As root", "As administrator");
+        let (unknown, unrecorded) = (
+            "Privileges unknown, possibly root",
+            "Privileges not recorded",
+        );
+        for (privilege, administrator, said) in [
+            (Some(Privilege::Account), false, None),
+            (Some(Privilege::Account), true, Some(sudo)),
+            (Some(Privilege::Root), false, Some(root)),
+            (Some(Privilege::Root), true, Some(root)),
+            (Some(Privilege::Unknown), false, Some(unknown)),
+            (Some(Privilege::Unknown), true, Some(sudo)),
+            (None, false, Some(unrecorded)),
+            (None, true, Some(sudo)),
+        ] {
+            let mut logged = entry("1", Work::Command, Journaled::Applied);
+            (logged.privilege, logged.administrator) = (privilege, administrator);
+            report(&bench, &server, vec![logged]);
+            let title = said.map_or("Command".to_owned(), |said| format!("Command · {said}"));
+            assert!(bench.texts().contains(&title), "{title}");
+        }
+        for text in [root, sudo, unknown, unrecorded] {
+            let chinese = crate::i18n::translate_for(text, Language::SimplifiedChinese);
+            assert_ne!(chinese, text, "not translated");
+        }
+    }
+
     /// Opening the log does not hide a card that waits, and one list shows at a time.
     #[test]
     fn the_log_takes_the_place_of_the_conversation_only() {
@@ -246,6 +294,49 @@ mod tests {
             .revise(|s| s.copilot_panel.new_conversation());
         bench.ui.state.with(|s| assert!(!s.copilot_panel.log));
         assert_eq!(bench.offers("Activity log"), AVAILABLE);
+    }
+
+    /// History's answer may come after the person opened the log instead, or closed that again: it
+    /// shows only while History is what they last asked for.
+    #[test]
+    fn a_late_history_never_shows_beside_the_log() {
+        use super::super::copilot_thread::{Report, apply};
+        let bench = Bench::new();
+        let panel = |read: fn(&copilot_panel::Panel) -> (bool, bool)| {
+            bench.ui.state.with(|s| read(&s.copilot_panel))
+        };
+        let shown = || panel(|panel| (panel.history.is_some(), panel.log));
+        let answer = || {
+            bench.ui.state.revise(|s| {
+                let (server, revision) = (s.selected.clone().unwrap(), s.copilot_panel.revision);
+                let listed = Vec::new();
+                apply(
+                    s,
+                    Report::History {
+                        server,
+                        revision,
+                        listed,
+                    },
+                );
+            });
+        };
+        bench.press("History");
+        bench.ui.copilot_log();
+        answer();
+        assert_eq!(shown(), (false, true), "the log stays alone");
+        assert!(bench.texts().iter().any(|text| text == ABOUT));
+        bench.ui.copilot_log();
+        answer();
+        assert_eq!(shown(), (false, false), "closing the log asks for nothing");
+
+        bench.ui.copilot_log();
+        bench.press("History");
+        assert_eq!(shown(), (false, false));
+        answer();
+        assert_eq!(shown(), (true, false));
+        bench.press("History");
+        answer();
+        assert_eq!(shown(), (false, false), "closed History stays closed");
     }
 
     /// What it says is never more certain than the journal, and what was not sent says so.

@@ -434,6 +434,7 @@ fn apply_report(s: &mut State, report: Report) {
         } => {
             if let Some(panel) = server_panel(s, &server)
                 && panel.revision == revision
+                && std::mem::take(&mut panel.listing)
             {
                 panel.history = Some(listed);
             }
@@ -1313,6 +1314,7 @@ mod tests {
         }
         assert_eq!(state.copilot_panel.conversation.as_deref(), Some("chosen"));
         assert!(!state.copilot_panel.selecting);
+        state.copilot_panel.listing = true;
         apply(
             &mut state,
             Report::History {

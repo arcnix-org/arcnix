@@ -4700,6 +4700,8 @@ Arcnix 已停止等待。该命令可能仍在服务器上运行。	Arcnix stopp
 通过 sudo 以管理员（root）身份运行。	Runs as administrator (root) through sudo.
 可能以 root 身份运行：Arcnix 无法检查此账户的权限。	May run as root: Arcnix could not check this account's privileges.
 以 root 身份	As root
+权限未知，可能是 root	Privileges unknown, possibly root
+未记录权限	Privileges not recorded
 此命令已于 {time} 发送，可能仍在运行。请等待其结束或停止等待，然后再重新运行。	This command was already sent at {time} and may still be running. Wait for it to end, or stop waiting for it, before you run it again.
 此命令已于 {time} 发送，结果未知，可能已经执行。请先检查服务器，再重新运行。	This command was already sent at {time}, and its outcome is unknown. It may have run. Check the server before you run it again.
 我已检查	I checked it

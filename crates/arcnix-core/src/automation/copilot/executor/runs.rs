@@ -64,7 +64,8 @@ pub struct Commands {
 pub type Authority = Box<dyn Fn(&Identity) -> Result<String, Kind> + Send + Sync>;
 
 /// Whether the account a command runs as is root, by its effective user id and not its name.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Privilege {
     /// Its effective user id is 0.
     Root,
@@ -808,6 +809,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 Work::Command(_) => Asked::Command,
                 Work::Edit(_) => Asked::Edit,
             }),
+            privilege: Some(privilege),
         };
         let Ok(op) = journal.prepared(operation, epoch(wall)) else {
             drop(journal);
