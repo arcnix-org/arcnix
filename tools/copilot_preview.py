@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 READY = ROOT / "artifacts" / "command-vm.json"
 HOME = ROOT / "artifacts" / "m2b-preview"
 SCOPE = "m2b-preview"
+# The version of the configuration file written here: SCHEMA_VERSION in config/store.rs.
+SCHEMA = 1
 ACCOUNTS = {
     "deploy": "sudo with its password",
     "free": "sudo without a password",
@@ -56,9 +58,10 @@ def configure(path, address):
     """Lists the VM's accounts where they are not listed, at the address it has now."""
     host, port = address.rsplit(":", 1)
     if path.exists():
-        config = json.loads(path.read_text())
+        document = json.loads(path.read_text())
     else:
         config = {"groups": [], "servers": [], "trusted_hosts": [], "local_directory": None}
+        document = {"version": SCHEMA, "config": config}
         config["servers"] = [
             {
                 "id": f"m2b-{name}",
@@ -67,16 +70,16 @@ def configure(path, address):
                 "username": name,
                 "auth": "Password",
                 "private_key": None,
-                "initial_remote_path": "",
+                "initial_remote_path": "/",
             }
             for name in ACCOUNTS
         ]
-    before = json.dumps(config)
-    for server in config["servers"]:
+    before = json.dumps(document)
+    for server in document["config"]["servers"]:
         if server["id"].startswith("m2b-"):
             server.update(host=host, port=int(port))
-    if not path.exists() or json.dumps(config) != before:
-        path.write_text(json.dumps(config, indent=2))
+    if not path.exists() or json.dumps(document) != before:
+        path.write_text(json.dumps(document, indent=2))
 
 
 def main():
