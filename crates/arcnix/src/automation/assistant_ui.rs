@@ -1089,7 +1089,7 @@ fn copilot_disclosures() -> impl Widget {
             "The copilot contacts only the provider chosen here. When it starts, and when a conversation is first opened, it may ask the provider for its model list and server details. Those requests carry your API key and no conversation content.",
         )),
         text().class("subtle").content(i18n::bind(
-            "Your messages are sent when you send them. The copilot looks up processes, services and disks by itself, without real account names or paths. When it needs a folder, file, log or terminal output, Arcnix may read it first and hide the secrets it finds. You then see exactly what would be sent, and none of it goes to the provider unless you allow it. List models and Test connection also contact the provider.",
+            "Your messages are sent when you send them. The copilot looks up processes, services and disks by itself. Arcnix replaces the account names and paths it recognizes there, but the name of a process or service can still contain one. When it needs a folder, file, log or terminal output, Arcnix may read it first and hide the secrets it finds. You then see exactly what would be sent, and none of it goes to the provider unless you allow it. List models and Test connection also contact the provider.",
         )),
         text().class("field-label").content(i18n::bind("What the copilot keeps")),
         text().class("subtle").content(i18n::bind(

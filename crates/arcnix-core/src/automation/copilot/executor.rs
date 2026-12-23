@@ -1110,9 +1110,9 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             return self.answer(&mut inner, call_id, Err(Kind::NotConnected));
         };
         let redactor = Redactor::new(known);
-        // An automatic response names no account or path. This goes first, while the response has
-        // the fields the policy knows (redaction may rename a key that holds a secret); redaction
-        // then covers what the policy kept, and anything it put in.
+        // Accounts and paths in an automatic response become aliases. This goes first, while the
+        // response has the fields the policy knows (redaction may rename a key that holds a
+        // secret); redaction then covers what the policy kept, and anything it put in.
         let result = if inner.records[call_id].binding.class == ToolClass::Metadata {
             let services = inner.services.entry(call.session_id.clone()).or_default();
             match super::names::conceal(args, &call.args, result, services) {

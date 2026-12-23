@@ -2,9 +2,9 @@
 
 ## Copilot Commands and Authorization, M2b (2026-12-22)
 
-**Manual acceptance (Preview 2), by the repository owner.** On commit `af4d734`, with a real DeepSeek model, the pinned Octos 2.1.0 runtime and an Ubuntu VM over SSH. All four scenarios passed: a command suggestion, an approved command, a declined command, and approval before a file's content is sent. The simplified permission model and the choice between suggesting and running worked as intended.
+**Acceptance (Preview 2): automated integration testing at the level of the panel.** On commit `af4d734`, with a real DeepSeek model, the pinned Octos 2.1.0 runtime and an Ubuntu VM over SSH. All four scenarios passed: a command suggestion, an approved command, a declined command, and approval before a file's content is sent. It was not a manual acceptance of the graphical interface, and the repository owner did not perform one. The simplified permission model and the choice between suggesting and running worked as intended.
 
-**Changed after that acceptance**, and covered by automated tests only: account names within service names are hidden from what the copilot gets by itself, the privacy texts say that Arcnix may read and redact before it asks, and the migration notes are complete.
+**Changed after that acceptance**, and covered only by the automated checks below: the account names Arcnix recognizes within service names are hidden from what the copilot gets by itself, the privacy texts say that Arcnix may read and redact before it asks, and the migration notes are complete.
 
 **Automated checks** on macOS ARM64, all passed: 842 core tests, 324 desktop tests in each of the four feature sets, 11 read tests and 9 command tests against loopback SSH servers, 6 tests against the Ubuntu VM with real sshd, sudo and systemd, 5 against the pinned Octos runtime, and the panel end to end. The model in these tests is scripted.
 

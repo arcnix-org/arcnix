@@ -1,7 +1,8 @@
 //! Names and paths in automatic tool responses (design: Data disclosure, Names and paths).
 //!
-//! A metadata response, which Arcnix gives without asking the person, carries no account and no
-//! path:
+//! A metadata response, which Arcnix gives without asking the person, has aliases in its
+//! account and path fields. Names of processes and services may still hold an account that is not
+//! recognized:
 //!
 //! - accounts other than `root` become `user-1`, `user-2` and so on: process owners (by uid; uid 0
 //!   is `root` and stays 0) and the context's SSH account;
