@@ -307,7 +307,8 @@ fn start_thread(
         let tools = super::super::copilot_reads::tool_host();
         let supervisor = Supervisor::new(owner, settings, Keys, starter, tools)
             .with_any_provider()
-            .with_changes(super::super::COPILOT_TASKS);
+            .with_changes(super::super::COPILOT_TASKS)
+            .with_commands(super::super::COPILOT_COMMANDS);
         serve(supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });
@@ -1583,4 +1584,284 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     drop(requests);
     std::fs::remove_dir_all(srv.join(&dir_mark)).unwrap();
     std::fs::remove_dir_all(srv.join("smoke")).unwrap();
+}
+
+/// The panel over the real thread: what a person sees and presses.
+#[cfg(feature = "copilot-commands")]
+struct Live {
+    bench: crate::automation::copilot_panel::tests::Bench,
+    reports: Receiver<Report>,
+}
+#[cfg(feature = "copilot-commands")]
+impl Live {
+    /// Applies the thread's reports until the panel shows `text` as a whole.
+    fn until(&self, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            while let Ok(report) = self.reports.try_recv() {
+                if let Report::Refused { message, .. } = &report {
+                    panic!("refused: {message}");
+                }
+                self.bench.ui.state.revise(|s| apply(s, report));
+            }
+            let shown = self.bench.texts();
+            if shown.iter().any(|line| line == text) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no {text:?} in {shown:#?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn send(&self, command: Command) {
+        let commands = self.bench.ui.state.with(|s| s.copilot.commands.clone());
+        commands.unwrap().send(Input::Command(command, 0)).unwrap();
+    }
+    /// Sends a message as the composer does.
+    fn ask(&self) {
+        self.bench
+            .ui
+            .state
+            .revise(|s| s.copilot_panel.composer = ASK.into());
+        self.bench.press("Send");
+    }
+}
+
+/// M2b from end to end, but for the WebView: the scripted model asks for a command, the panel's own
+/// buttons answer, and an allowed one really runs, once, over SSH in a disposable home. The model
+/// gets the receipt and never the output, until the person attaches it.
+#[cfg(feature = "copilot-commands")]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the loopback command fixture"]
+fn a_command_is_asked_for_approved_and_run_from_the_panel() {
+    use crate::automation::copilot_panel::tests::Bench;
+    let package = std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE").expect("set it");
+    let ready = std::env::var("ARCNIX_TEST_COMMAND_FIXTURE").expect("set it");
+    let ready: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+    let addr: SocketAddr = ready["address"].as_str().unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    let account = format!("arcnix-test-panel-{}", std::process::id());
+    let root = PathBuf::from(ready["homes"].as_str().unwrap()).join(&account);
+    std::fs::create_dir(&root).unwrap();
+    let password = ready["password"].as_str().unwrap();
+    let count =
+        || std::fs::read_to_string(root.join("count")).map_or(0, |text| text.lines().count());
+
+    let provider = Provider::start();
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("config.json");
+    let empty = SavedAs::of(&current(&settings).unwrap());
+    let saved = save_settings(&settings, &empty, |ai| {
+        ai.provider = "custom".into();
+        ai.model = "mock-model".into();
+        ai.endpoint = provider.url.clone();
+    })
+    .unwrap();
+    let saved = SavedAs::of(&saved.settings.ai);
+    save_key(&settings, &Keys, &saved, KEY, Account::Same).unwrap();
+    let profile = ServerProfile {
+        id: SERVER.into(),
+        name: "Command fixture".into(),
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        username: account,
+        auth: AuthMethod::Password,
+        ..Default::default()
+    };
+    let epoch = 92;
+    let (requests, responses) = worker::start();
+    let send = |action| {
+        let serial = epoch;
+        let request = Request {
+            epoch,
+            serial,
+            action,
+        };
+        requests.send(request).unwrap();
+    };
+    send(Action::Probe(profile.clone().into(), None));
+    let Update::Fingerprint(fingerprint) = receive(&responses).update else {
+        panic!("a host key to trust")
+    };
+    save_server(&settings, &profile, &fingerprint, true);
+    send(Action::Authenticate {
+        login: crate::worker::Login::Manual {
+            secret: zeroize::Zeroizing::new(password.into()),
+            remember: false,
+        },
+        fingerprint: fingerprint.clone(),
+    });
+    let connected = receive(&responses).update;
+    assert!(matches!(connected, Update::Connected(..)));
+    let authenticated = servers::authenticated(&profile, &fingerprint);
+    let allow = |allow: bool| {
+        let store = ConfigStore::at(settings.clone());
+        let mut config = store.load().unwrap();
+        servers::allow_commands(&mut config.servers[0], &authenticated, allow);
+        store.save(&config).unwrap();
+        config
+    };
+
+    let base = home.path().join("apps").join("octos");
+    let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
+    let starter = Package {
+        executable: component.executable().to_path_buf(),
+        version: "smoke".into(),
+    };
+    let (inputs, reports, thread) = start_thread(&base, &settings, starter);
+    let live = Live {
+        bench: Bench::new(),
+        reports,
+    };
+    let mut config = allow(true);
+    live.bench.ui.state.revise(|s| {
+        // The panel offers no custom provider: only its own settings name another one.
+        config.settings = s.config.settings.clone();
+        s.config = config;
+        s.selected = Some(SERVER.into());
+        s.epoch = epoch;
+        s.authenticated = Some(authenticated.clone());
+        s.copilot_panel.conversation = None;
+        s.copilot.commands = Some(inputs.clone());
+        s.copilot.phase = Phase::Starting;
+    });
+    let deadline = Instant::now() + WAIT;
+    while live
+        .bench
+        .ui
+        .state
+        .with(|s| s.copilot.destination.is_none())
+    {
+        assert!(Instant::now() < deadline, "the runtime");
+        if let Ok(report) = live.reports.recv_timeout(Duration::from_millis(50)) {
+            live.bench.ui.state.revise(|s| apply(s, report));
+        }
+    }
+    live.send(Command::Connected {
+        server: SERVER.into(),
+        generation: Some(epoch),
+        authenticated: Some(authenticated.clone()),
+    });
+    let counted = "echo ran >> \"$HOME/count\"; ";
+    let queue = |id: &str, command: String, administrator: bool| {
+        let args = json!({
+            "command": command, "reason": format!("Reason {id}."), "administrator": administrator,
+        });
+        provider.queue(id, "arcnix.server.run", args);
+    };
+
+    // Declined: nothing runs, and the model hears so.
+    queue("call_declined", format!("{counted}true"), false);
+    live.ask();
+    live.until("Reason call_declined.");
+    live.until("Run this command?");
+    assert_eq!(count(), 0, "the card runs nothing");
+    live.bench.press("Decline");
+    live.until("You declined it. Nothing ran.");
+
+    // Approved with several presses: it ran once, and its output is here only.
+    let marker = format!("OUTPUT{}", std::process::id());
+    settle(&live);
+    queue(
+        "call_approved",
+        format!("{counted}echo {marker}; echo oops >&2; exit 3"),
+        false,
+    );
+    live.ask();
+    live.until("Reason call_approved.");
+    live.until("Run this command?");
+    for _ in 0..3 {
+        live.bench.press("Run");
+    }
+    live.until("Failed");
+    live.until(&marker);
+    live.until("oops");
+    settle(&live);
+    assert_eq!(count(), 1);
+    let receipt = provider.result("call_approved").expect("a receipt");
+    assert!(receipt.contains("\"exit_code\":3"), "{receipt}");
+
+    // As administrator: sudo wants a password, refuses a wrong one, and takes the right one.
+    std::fs::write(root.join("sudo-mode"), "password").unwrap();
+    queue("call_admin", format!("{counted}echo as-admin"), true);
+    live.ask();
+    live.until("Reason call_admin.");
+    live.until("Runs as administrator (root) through sudo.");
+    live.bench.press("Run as administrator");
+    live.until(&format!("sudo needs the password of {}.", profile.username));
+    assert!(live.bench.types("wrong-password"));
+    live.bench.press("Run as administrator");
+    live.until("sudo did not accept that password. Nothing ran.");
+    assert_eq!(count(), 1, "neither attempt ran it");
+    let secret = ready["sudo_password"].as_str().unwrap();
+    assert!(live.bench.types(secret));
+    live.bench.press("Run as administrator");
+    live.until("as-admin");
+    settle(&live);
+    assert_eq!(count(), 2);
+
+    // The permission taken away while a card waits: the card closes, and nothing revives it.
+    queue("call_revoked", format!("{counted}echo never"), false);
+    live.ask();
+    live.until("Reason call_revoked.");
+    live.until("Run this command?");
+    allow(false);
+    live.until("The connection, the settings or the copilot changed first. Nothing ran.");
+    allow(true);
+    live.bench.press("Run");
+    settle(&live);
+    assert_eq!(count(), 2);
+
+    let received = provider.received();
+    for hidden in [
+        marker.as_str(),
+        "as-admin",
+        "oops\"",
+        secret,
+        "wrong-password",
+        password,
+    ] {
+        let asked = received.matches(hidden).count();
+        // The model wrote the marker and `as-admin` in its own commands, and sees only those.
+        let own = received.matches(&format!("echo {hidden}")).count();
+        assert_eq!(asked, own, "{hidden} was sent");
+    }
+    let journal = walk(home.path())
+        .into_iter()
+        .filter(|path| path.ends_with("commands.jsonl"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<String>();
+    assert!(!journal.is_empty());
+    for hidden in [
+        marker.as_str(),
+        "as-admin",
+        secret,
+        "wrong-password",
+        password,
+    ] {
+        assert!(!journal.contains(hidden), "{hidden} is in the journal");
+    }
+    inputs.send(Input::Quit).unwrap();
+    thread.join().unwrap();
+}
+
+/// Waits until no turn runs in the panel's conversation.
+#[cfg(feature = "copilot-commands")]
+fn settle(live: &Live) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        while let Ok(report) = live.reports.try_recv() {
+            live.bench.ui.state.revise(|s| apply(s, report));
+        }
+        let running = live.bench.ui.state.with(|s| {
+            let session = s.copilot_panel.conversation.as_ref();
+            session
+                .and_then(|session| s.copilot.views.get(session))
+                .is_none_or(|view| view.running)
+        });
+        if !running {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the turn did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

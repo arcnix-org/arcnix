@@ -3968,6 +3968,42 @@ button,
 .copilot-task.expired { border-style: solid; border-color: var(--line); }
 .copilot-task.submitted .copilot-task-badge { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--text); }
 .copilot-task.expired .copilot-task-badge { border-color: var(--copilot-warn-line); color: var(--copilot-warn-text); }
+/* A command the copilot asked to run (M2b): its card, then what became of it, in one place. */
+.copilot-run { display: flex; flex-direction: column; gap: 9px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); }
+.copilot-run.asking { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.copilot-run-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.copilot-run-head > .action-glyph { width: 15px; height: 15px; flex: none; color: var(--muted); }
+.copilot-run.asking .copilot-run-head > .action-glyph { color: var(--accent); }
+.copilot-run-title { flex: 1; min-width: 0; font-weight: 600; }
+.copilot-run-badge { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--muted); font-size: var(--font-small); white-space: nowrap; }
+.copilot-run-badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+.copilot-run.live .copilot-run-badge { color: var(--text); }
+.copilot-run.live .copilot-run-badge::before { width: 10px; height: 10px; box-sizing: border-box; border: 2px solid var(--accent); border-right-color: transparent; background: none; animation: copilot-spin .9s linear infinite; }
+.copilot-run.done .copilot-run-badge::before { background: var(--copilot-ok); }
+.copilot-run.failed .copilot-run-badge { color: var(--danger); }
+.copilot-run.failed .copilot-run-badge::before { background: var(--danger); }
+.copilot-run.unknown .copilot-run-badge { color: var(--copilot-warn); }
+.copilot-run.unknown .copilot-run-badge::before { background: var(--copilot-warn); }
+.copilot-run.unknown:not(.checked) { border-color: var(--copilot-warn-line); }
+.copilot-run-purpose { line-height: 1.55; overflow-wrap: anywhere; }
+.copilot-run-line { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+/* Wrapped, never cut: all of the command is in the box, which scrolls when it is long. */
+.copilot-run-command { display: block; max-height: 220px; overflow: auto; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--input); white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.6 ui-monospace, Menlo, 'Cascadia Code', Consolas, monospace; user-select: text; unicode-bidi: isolate; direction: ltr; }
+.copilot-run-long, .copilot-run-target, .copilot-run-outcome, .copilot-run-cut { color: var(--muted); font-size: var(--font-small); line-height: 1.55; overflow-wrap: anywhere; }
+.copilot-run.unknown:not(.checked) .copilot-run-outcome { color: var(--text); }
+.copilot-run-warning { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--copilot-warn-line); border-radius: 8px; background: var(--copilot-warn-bg); color: var(--copilot-warn-text); font-size: var(--font-small); line-height: 1.55; overflow-wrap: anywhere; }
+.copilot-run-password { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.copilot-run-password > input { width: 100%; min-width: 0; }
+.copilot-run .subtle { font-size: var(--font-small); line-height: 1.55; overflow-wrap: anywhere; }
+.copilot-run-after { display: flex; align-items: flex-start; }
+.copilot-run-output { display: flex; flex-direction: column; gap: 7px; min-width: 0; padding-top: 9px; border-top: 1px solid var(--line); }
+.copilot-run-output-head { display: flex; flex-wrap: wrap; gap: 6px; }
+.copilot-run-stream-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-left: 12px; }
+.copilot-run-stream-head > .copilot-copy { align-self: center; margin: 3px 4px 0; }
+.copilot-run-stream-name { color: var(--muted); font-size: var(--font-small); }
+.copilot-run-cut { padding: 0 12px 4px; }
+.copilot-run-stream > .copilot-code-text { max-height: 260px; unicode-bidi: isolate; }
+@media (prefers-reduced-motion: reduce) { .copilot-run.live .copilot-run-badge::before { animation: none; border-right-color: var(--accent); } }
 /* Administrator work, named in the task dialog and beside the start; used outside the copilot panel too. */
 .copilot-task-admin { --admin-bg: #2f2719; --admin-line: #5d4a2a; --admin-text: #ecd3a6; padding: 7px 10px; border: 1px solid var(--admin-line); border-radius: 8px; background: var(--admin-bg); color: var(--admin-text); font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
 .theme-light .copilot-task-admin { --admin-bg: #fdf5e7; --admin-line: #edd3a6; --admin-text: #6b4300; }

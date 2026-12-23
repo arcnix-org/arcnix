@@ -106,25 +106,63 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
 
 早期的 M2a 预览版有一个单独的级别“修改前询问”，保存为 `ask_before_changes`。现在它按“读取内容前询问”读取，下次保存配置时写为 `ask_before_content`。名称开关和其他级别保持不变。M2a 之前的版本仍无法读取含有 `ask_before_changes` 的文件：请先用当前版本保存一次，例如保存任意服务器或设置。
 
-### Copilot 命令（M2b，开发中）
+### Copilot 命令（M2b 预览）
 
-`copilot-commands` 功能是让 Copilot 请求运行单条命令的构建门槛。所有正式版本都不启用它，`copilot-preview` 和 `copilot-tasks` 也都不会启用它。批准卡片和服务器设置尚未实现，因此目前即使启用该功能，应用中也无法允许或批准命令。
+`copilot-commands` 功能让 Copilot 可以请求在服务器上运行单条命令。所有正式版本都不启用它，`copilot-preview` 和 `copilot-tasks` 也都不会启用它。
 
-`crates/arcnix-core/src/automation/copilot/` 中已实现的部分：
+**权限。**每台服务器在其编辑窗口的 Copilot 标签页中都有单独的开关“允许 Copilot 请求运行命令”。它默认关闭，并需要“读取内容前询问”级别。该权限绑定服务器的地址、账户和主机密钥。降低访问级别会关闭它；关闭它会结束所有正在等待的请求，重新开启也不会恢复这些请求。
 
-- `servers.rs` 的 `may_run_commands`：授权策略。服务器需要单独的授权（针对其确切身份保存为 `copilot_commands`），并处于“读取内容前询问”级别。允许任务提议不会带来此授权。
-- `executor/runs.rs`：批准，以及发送命令的唯一步骤。批准对应命令所绑定全部内容的摘要，只能使用一次。该步骤会重新检查全部内容、读取已保存的配置，并在交出命令前将日志同步到磁盘。
-- `journal.rs`：每条命令的结果，位于 `apps/octos/journal/commands.jsonl`。它保留摘要、状态、时间、退出码和大小 7 天，从不记录命令、输出或密码。
-- `server_runs.rs`：服务器上的固定辅助程序，先完成登录验证，再读取一整行、运行并报告结束。没有报告结束的命令结果未知，绝不会自动重新发送。
+**批准。**请求以卡片形式显示在对话中，包含确切的命令、用途、账户和服务器以及时间限制。如果命令以 root 身份运行（通过 sudo，或账户本身就是 root），卡片会明确说明。“运行”只批准该卡片一次。没有任何自动批准，Copilot 也绝不能批准自己的请求。
 
-模型只会得到退出码、耗时和输出大小。输出保留在 Arcnix 中。
+**管理员。**Arcnix 先尝试无密码 sudo，仅在 sudo 需要时才询问密码。密码只交给服务器上的 sudo，绝不会发送给模型、保存或写入日志。在 sudo 接受密码之前，命令尚未发送。
 
-`tools/command_fixture.py` 是一个回环 SSH 服务器，在临时主目录中用真实 shell 运行命令，使测试能够统计实际运行的次数：
+**结果。**卡片随后显示命令的结果。模型得到退出状态、耗时和输出大小。输出保留在 Arcnix 中，每个流最多保留最后 64 KB。“附加到消息”会把它作为附件加入你的下一条消息：内容经过脱敏，发送前先显示给你，并绑定当前服务商和服务器。
+
+**结果未知。**如果无法证实结果，卡片显示“结果未知”。停止等待、超过时间限制、连接断开或服务器的报告相互矛盾时都会如此。停止只是结束等待，命令可能继续运行。在你点击“我已检查”之前，该服务器上的同一条命令不能再次批准；这一步本身不批准任何内容。未知结果的记录保留 7 天。
+
+#### 工作原理
+
+位于 `crates/arcnix-core/src/automation/copilot/`：
+
+- `servers.rs`：授权策略（`command_grant`）。每次允许命令时，授权都会得到新的 id，卡片只能在提出请求时的那次授权下批准。
+- `executor/runs.rs`：批准，以及发送命令的唯一步骤。凭据只指明对应的批准；服务器、权限和超时都取自已批准的记录，发送前会重新计算其摘要。该步骤还会先读取已保存的配置，并将日志同步到磁盘。
+- `journal.rs`：`apps/octos/journal/commands.jsonl`，包含摘要、状态、时间、退出码和大小，从不包含命令、输出或密码。
+- `server_runs.rs`：服务器上的固定辅助程序。它先完成登录验证，再读取随机密钥和命令。只有带该密钥的结束报告才有效，因此命令无法通过打印来伪造报告。SSH 退出状态与报告矛盾时，结果为未知。
+
+其中的两项决定：
+
+- Octos 请求重复结果未知的命令时，先出现 Octos 自己的询问，然后是 Arcnix 的卡片。这张额外的卡片予以保留：Octos 的询问不批准任何内容。
+- 所有服务器共用一份日志，条目按服务器身份区分，因此一台服务器上的未知结果不会阻止另一台。
+
+报告密钥可以防范命令打印的内容，但不能防范本身怀有恶意的服务器：root 或使用调试器的同一账户可以读取辅助程序的内存。这样的服务器可以对任何结果撒谎。
+
+#### 测试
+
+`tools/command_fixture.py` 是一个回环 SSH 服务器，用真实 shell 运行命令。每个测试账户都有自己的空主目录，因此测试之间不共享、也不删除任何内容。`tools/copilot_command_vm.py` 创建一个带真实 sshd 和 sudo 的一次性 Ubuntu 虚拟机（需要 [Multipass](https://multipass.run)），并且只会操作它自己创建的虚拟机。
 
 ```bash
 python tools/command_fixture.py --ready artifacts/command-fixture.json
 ARCNIX_TEST_COMMAND_FIXTURE=$PWD/artifacts/command-fixture.json cargo test --locked -p arcnix-core --test copilot_commands_integration -- --ignored
+
+python tools/copilot_command_vm.py up --ready artifacts/command-vm.json
+ARCNIX_TEST_COMMAND_VM=$PWD/artifacts/command-vm.json cargo test --locked -p arcnix-core --test copilot_commands_vm -- --ignored
 ```
+
+变异测试应在源代码副本上进行，并使用单独的 Cargo target 目录。在共用的 target 目录中构建变异代码可能留下过期产物，之后的测试就会运行变异后的代码。
+
+#### 试用（M2b Preview 1）
+
+请使用该虚拟机、单独的配置和单独的钥匙串条目。`ARCNIX_KEYCHAIN_SCOPE` 仅在开发构建中有效；不设置时，你保存的 API 密钥也会替换已安装应用的密钥。
+
+```bash
+python tools/copilot_command_vm.py up --ready artifacts/command-vm.json
+mkdir -p artifacts/m2b-preview
+ARCNIX_KEYCHAIN_SCOPE=m2b-preview \
+ARCNIX_OCTOS_PACKAGE=/path/to/octos-2.1.0-1-macos-arm64.zip \
+cargo run --locked -p arcnix --features copilot-preview,copilot-tasks,copilot-commands -- --config artifacts/m2b-preview/config.json
+```
+
+就绪文件包含虚拟机地址和每个账户的随机密码：`deploy`（sudo 需要密码）、`free`（sudo 无需密码）、`denied`（无 sudo）、`noterm`（仅能从终端使用 sudo）和 `root`。完成后，运行 `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` 删除虚拟机，并删除 `artifacts/m2b-preview` 和以 `(m2b-preview)` 结尾的钥匙串条目。
 
 ### Windows x64 上的 Copilot 预览
 

@@ -22,6 +22,7 @@ use arcnix_core::automation::copilot::{
 };
 use serde_json::Value;
 
+use super::copilot_runs::RunView;
 use crate::automation::copilot_desktop::{self, MessageContext};
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::icon_action;
@@ -232,6 +233,10 @@ pub(crate) struct Shared {
     pub(crate) download: RuntimeDownload,
     /// Every task proposal this window saw, and where each is in its life (M2a).
     pub(crate) proposals: crate::copilot_tasks::Registry,
+    /// What the person typed or chose at each command (M2b).
+    pub(crate) runs: HashMap<String, super::copilot_runs::Form>,
+    /// Why no command can run here, when Arcnix cannot keep its record of them (M2b).
+    pub(crate) commands_error: Option<String>,
 }
 
 /// The runtime's download, offered while it is not installed (design: States, "Runtime not
@@ -286,6 +291,8 @@ pub(crate) struct View {
     pub(crate) questions: Vec<Question>,
     /// Requests to repeat a read whose outcome is unknown.
     pub(crate) reruns: Vec<RerunView>,
+    /// The commands waiting for the person's approval (M2b).
+    pub(crate) runs: Vec<arcnix_core::automation::copilot::executor::RunCard>,
     /// Text the runtime did not keep, offered back for the composer.
     pub(crate) drafts: Vec<String>,
     pub(crate) running: bool,
@@ -483,6 +490,9 @@ impl CardView {
         self.content.len()
     }
 }
+
+/// Said before the reason a command journal cannot be used (M2b).
+const NO_COMMANDS: &str = "The copilot cannot run commands: Arcnix cannot keep its record of them.";
 
 /// What the runtime may still hide after Allow (follow-up F3/F4): said on every card.
 const RUNTIME_MASKING: &str = "The copilot runtime may also hide long hexadecimal or base64 runs before the provider gets this.";
@@ -731,6 +741,7 @@ pub(crate) fn attachment_scope(source: Source) -> &'static str {
         Source::Logs => "Every line Logs shows with its current filter.",
         Source::Service => "The selected row of Services.",
         Source::File => "The whole file, as saved on the server.",
+        Source::CommandOutput => "What the command printed, as far as Arcnix kept it.",
     }
 }
 
@@ -1074,6 +1085,8 @@ pub(crate) enum Row {
     Activity(Activity),
     /// A task the copilot proposed (M2a); nothing ran.
     Task(Box<arcnix_core::automation::copilot::executor::TaskProposal>),
+    /// A command the copilot asked to run (M2b), and what became of it.
+    Run(Box<RunView>),
     /// Something the person should read, never folded away: a notice, or why a turn ended early.
     /// `text` is an English source string; `detail` is shown as it came, after it.
     Notice {
@@ -1092,6 +1105,7 @@ impl Row {
             Self::Activity(_) => 2,
             Self::Notice { .. } => 3,
             Self::Task(_) => 4,
+            Self::Run(_) => 5,
         }
     }
 }
@@ -1166,8 +1180,9 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
                 rows.push((index, Row::Answer(item.clone())));
             }
             Item::Task { proposal, .. } => rows.push((index, Row::Task(proposal.clone()))),
-            // Its card is not built yet, and nothing here can approve a command (M2b).
-            Item::Run { .. } => {}
+            Item::Run { card, shown } => {
+                rows.push((index, Row::Run(Box::new(RunView::of(view, card, shown)))));
+            }
             Item::Thinking { .. } | Item::Tool { .. } => {
                 if !matches!(rows.last(), Some((_, Row::Activity(_)))) {
                     rows.push((index, Row::Activity(Activity::default())));
@@ -1270,6 +1285,8 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
             }
             // The reply streaming in shows the progress itself.
             Some((_, Row::Answer(Item::Reply { done: false, .. }))) => {}
+            // So does a command that waits for the person or the server.
+            Some((_, Row::Run(run))) if run.live() => {}
             _ => rows.push((
                 view.items.len(),
                 Row::Activity(Activity {
@@ -1571,7 +1588,7 @@ impl Ui {
         }
     }
 
-    fn copilot_command(&self, command: Command) -> bool {
+    pub(super) fn copilot_command(&self, command: Command) -> bool {
         let (sender, revision) = self
             .state
             .with(|s| (s.copilot.commands.clone(), panel(s).revision));
@@ -1867,6 +1884,12 @@ fn card_widget(ui: Ui, card: CardView) -> impl Widget {
 fn rerun_widget(ui: Ui, rerun: RerunView) -> impl Widget {
     let (run, decline) = (ui.clone(), ui);
     let (run_id, decline_id) = (rerun.approval_id.clone(), rerun.approval_id.clone());
+    // Allowing a command here only lets the copilot ask for it: its own card still decides.
+    let again = if known_tool(&rerun.tool).is_some_and(|tool| tool.0 == copilot_servers::RUN_TOOL) {
+        "Nothing runs yet. Arcnix shows you the command again, to run or decline."
+    } else {
+        "The copilot reads it again. You see what it read before anything is sent."
+    };
     col()
         .class("copilot-card")
         .name(i18n::bind("Run again? The earlier outcome is unknown"))
@@ -1878,9 +1901,7 @@ fn rerun_widget(ui: Ui, rerun: RerunView) -> impl Widget {
                 .class("subtle")
                 .selectable(true)
                 .content(format!("{} · {}", rerun.tool, rerun.args)),
-            text().class("subtle").content(i18n::bind(
-                "The copilot reads it again. You see what it read before anything is sent.",
-            )),
+            text().class("subtle").content(i18n::bind(again.to_owned())),
             row().class("copilot-card-actions").fill((
                 sapid::button()
                     .class("button primary")
@@ -2128,6 +2149,13 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
             }))
             .key(crate::copilot_tasks::Key::of)
             .children(move |item| task_widget(ui.clone(), item.value.get()))
+        }),
+        (kind == 5).then(|| {
+            let run = row.map(|row| match &row.1 {
+                Row::Run(run) => vec![(**run).clone()],
+                _ => Vec::new(),
+            });
+            super::copilot_runs::widget(ui.clone(), run)
         }),
         (kind == 3).then(|| {
             col()
@@ -2619,6 +2647,20 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
             )),
             fragment((
                 when(
+                    state.map(|s| s.copilot.commands_error.is_some()),
+                    move || {
+                        text()
+                            .class("copilot-status subtle")
+                            .content(state.map(|s| {
+                                format!(
+                                    "{} {}",
+                                    i18n::translate(NO_COMMANDS),
+                                    s.copilot.commands_error.as_deref().unwrap_or_default()
+                                )
+                            }))
+                    },
+                ),
+                when(
                     state.map(|s| view(s).and_then(|v| v.read_only).is_some()),
                     move || {
                         text()
@@ -2789,7 +2831,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use serde_json::json;
@@ -2949,6 +2991,7 @@ mod tests {
         cards: Vec::new(),
         questions: Vec::new(),
         reruns: Vec::new(),
+        runs: Vec::new(),
         drafts: Vec::new(),
         running: false,
         registered: false,
@@ -3770,62 +3813,187 @@ mod tests {
         assert_eq!(recipient_text("Custom"), "Custom");
     }
 
+    /// The panel of a connected server, mounted without a window.
+    pub(crate) struct Bench {
+        pub(crate) ui: Ui,
+        renderer: glory::App,
+        _window: WindowApp,
+        _root: tempfile::TempDir,
+    }
+
+    impl Bench {
+        /// The panel shows the conversation `S1` of the server `server-1`.
+        pub(crate) fn new() -> Self {
+            use base64::Engine as _;
+            use glory::render::memory::Memory;
+
+            let root = tempfile::tempdir().unwrap();
+            let store = Rc::new(ConfigStore::at(root.path().join("config.json")));
+            let mut config = AppConfig::default();
+            let fingerprint = format!(
+                "SHA256:{}",
+                base64::engine::general_purpose::STANDARD_NO_PAD.encode([7_u8; 32])
+            );
+            config
+                .trust_host("web.example.net", 22, &fingerprint)
+                .unwrap();
+            config.servers = vec![ServerProfile {
+                id: "server-1".into(),
+                name: "Test".into(),
+                host: "web.example.net".into(),
+                port: 22,
+                username: "arcnix".into(),
+                ..ServerProfile::default()
+            }];
+            config.settings.ai.provider = "deepseek".into();
+            config.settings.ai.model = "deepseek-chat".into();
+            let host_window = WindowApp::new();
+            let renderer = glory::App::new(Memory::new);
+            let scope = renderer.scope().clone();
+            crate::i18n::init(&scope, config.settings.language);
+            let state = scope.cage(State::new(
+                config,
+                root.path().to_string_lossy().into_owned(),
+                String::new(),
+            ));
+            crate::i18n::desktop::init(&scope, state);
+            let (update_controller, _) = updates_ui::start().unwrap();
+            let (batch_events, _) = async_channel::bounded(16);
+            let ui = Ui {
+                #[cfg(windows)]
+                webview_data_root: Rc::new(store.webview_data_root().unwrap()),
+                player: video_player::Player::new(host_window.renderer().clone(), &scope),
+                update_controller,
+                transfer_limiter: Default::default(),
+                batch_controller: Rc::new(std::cell::RefCell::new(None)),
+                batch_events,
+                logger: Rc::new(client_logs::Logger::new(store.path())),
+                state,
+                store,
+                writable: scope.cage(true),
+                scope,
+                shell_focus: renderer.scope().cage(None),
+            };
+            ui.state.revise(|s| {
+                s.selected = Some("server-1".into());
+                s.connected = true;
+                s.copilot_panel.open = true;
+                s.copilot_panel.conversation = Some("S1".into());
+                s.copilot.installed = true;
+                s.copilot.phase = Phase::Running;
+            });
+            ui.state.revise(|s| {
+                let view = View {
+                    registered: true,
+                    ..View::default()
+                };
+                s.copilot.views = Arc::new(HashMap::from([("S1".to_owned(), view)]));
+            });
+            renderer.mount(panel_widget(ui.clone())).unwrap();
+            Self {
+                ui,
+                renderer,
+                _window: host_window,
+                _root: root,
+            }
+        }
+
+        /// The nodes a person can see, in order.
+        fn visible(&self) -> Vec<glory::render::NodeId> {
+            self.renderer.flush().unwrap();
+            let tree = self.renderer.tree();
+            let mut pending: Vec<_> = tree.roots().iter().rev().copied().collect();
+            let mut out = Vec::new();
+            while let Some(id) = pending.pop() {
+                let node = tree.node(id).unwrap();
+                if !node.placed || node.suspended || node.descriptor.view().hidden() {
+                    continue;
+                }
+                out.push(id);
+                pending.extend(node.children.iter().rev().copied());
+            }
+            out
+        }
+
+        pub(crate) fn texts(&self) -> Vec<String> {
+            let visible = self.visible();
+            let tree = self.renderer.tree();
+            visible
+                .into_iter()
+                .filter_map(|id| match tree.node(id).unwrap().descriptor.view().props {
+                    glory::render::Props::Text(t) if !t.content.is_empty() => {
+                        Some(t.content.to_string())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn button(&self, label: &str) -> Option<glory::render::NodeId> {
+            let visible = self.visible();
+            let tree = self.renderer.tree();
+            visible.into_iter().find(|id| {
+                let node = tree.node(*id).unwrap();
+                let view = node.descriptor.view();
+                matches!(view.props, glory::render::Props::Button(button) if button.label == label)
+                    || view.name.as_deref() == Some(label)
+                        && matches!(view.props, glory::render::Props::Button(_))
+            })
+        }
+
+        /// Whether a button with `label` shows and can be pressed.
+        pub(crate) fn offers(&self, label: &str) -> bool {
+            self.button(label)
+                .is_some_and(|id| self.renderer.tree().enabled(id))
+        }
+
+        /// Presses the button, if it shows. One that is disabled takes no press.
+        pub(crate) fn press(&self, label: &str) {
+            if let Some(id) = self.button(label) {
+                let _ = self.renderer.dispatch(id, Event::Activate);
+            }
+        }
+
+        /// Types into the password field, if one shows.
+        pub(crate) fn types(&self, text: &str) -> bool {
+            let field = self.visible().into_iter().find_map(|id| {
+                let tree = self.renderer.tree();
+                match tree.node(id).unwrap().descriptor.view().props {
+                    glory::render::Props::Input(input)
+                        if input.purpose == glory::render::Purpose::Password =>
+                    {
+                        Some((id, input.revision))
+                    }
+                    _ => None,
+                }
+            });
+            let Some((field, revision)) = field else {
+                return false;
+            };
+            let event = Event::ValueChanged {
+                value: text.into(),
+                composing: false,
+                revision,
+            };
+            self.renderer.dispatch(field, event).is_ok()
+        }
+
+        pub(crate) fn html(&self) -> String {
+            self.renderer.flush().unwrap();
+            let key = std::cell::Cell::new(0);
+            glory::html::serialize(&self.renderer.tree(), |_| Some(key.replace(key.get() + 1)))
+                .unwrap()
+        }
+    }
+
     /// The whole panel, mounted on Glory's in-memory renderer, through one turn: what it is doing
     /// while it runs, the consent card in full beside the folded work, the reply streaming into
     /// its row, the folded work opening to its steps, and a failure said in its own row. The
     /// reasoning never shows.
     #[test]
     fn the_panel_streams_folds_its_work_and_keeps_consent_in_view() {
-        use base64::Engine as _;
-        use glory::render::memory::Memory;
-
-        let root = tempfile::tempdir().unwrap();
-        let store = Rc::new(ConfigStore::at(root.path().join("config.json")));
-        let mut config = AppConfig::default();
-        let fingerprint = format!(
-            "SHA256:{}",
-            base64::engine::general_purpose::STANDARD_NO_PAD.encode([7_u8; 32])
-        );
-        config
-            .trust_host("web.example.net", 22, &fingerprint)
-            .unwrap();
-        config.servers = vec![ServerProfile {
-            id: "server-1".into(),
-            name: "Test".into(),
-            host: "web.example.net".into(),
-            port: 22,
-            username: "arcnix".into(),
-            ..ServerProfile::default()
-        }];
-        config.settings.ai.provider = "deepseek".into();
-        config.settings.ai.model = "deepseek-chat".into();
-        let host_window = WindowApp::new();
-        let renderer = glory::App::new(Memory::new);
-        let scope = renderer.scope().clone();
-        crate::i18n::init(&scope, config.settings.language);
-        let state = scope.cage(State::new(
-            config,
-            root.path().to_string_lossy().into_owned(),
-            String::new(),
-        ));
-        crate::i18n::desktop::init(&scope, state);
-        let (update_controller, _) = updates_ui::start().unwrap();
-        let (batch_events, _) = async_channel::bounded(16);
-        let ui = Ui {
-            #[cfg(windows)]
-            webview_data_root: Rc::new(store.webview_data_root().unwrap()),
-            player: video_player::Player::new(host_window.renderer().clone(), &scope),
-            update_controller,
-            transfer_limiter: Default::default(),
-            batch_controller: Rc::new(std::cell::RefCell::new(None)),
-            batch_events,
-            logger: Rc::new(client_logs::Logger::new(store.path())),
-            state,
-            store,
-            writable: scope.cage(true),
-            scope,
-            shell_focus: renderer.scope().cage(None),
-        };
+        let bench = Bench::new();
+        let (ui, state) = (bench.ui.clone(), bench.ui.state);
         let show = |items: Vec<Item>, running: bool, cards: Vec<CardView>| {
             ui.state.revise(|s| {
                 s.copilot.views = Arc::new(HashMap::from([(
@@ -3840,35 +4008,8 @@ mod tests {
                 )]));
             });
         };
-        ui.state.revise(|s| {
-            s.selected = Some("server-1".into());
-            s.connected = true;
-            s.copilot_panel.open = true;
-            s.copilot_panel.conversation = Some("S1".into());
-            s.copilot.installed = true;
-            s.copilot.phase = Phase::Running;
-        });
         show(Vec::new(), false, Vec::new());
-        renderer.mount(panel_widget(ui.clone())).unwrap();
-        let visible = || -> Vec<String> {
-            renderer.flush().unwrap();
-            let tree = renderer.tree();
-            let mut pending: Vec<_> = tree.roots().iter().rev().copied().collect();
-            let mut out = Vec::new();
-            while let Some(id) = pending.pop() {
-                let node = tree.node(id).unwrap();
-                if !node.placed || node.suspended || node.descriptor.view().hidden() {
-                    continue;
-                }
-                if let glory::render::Props::Text(t) = node.descriptor.view().props
-                    && !t.content.is_empty()
-                {
-                    out.push(t.content.to_string());
-                }
-                pending.extend(node.children.iter().rev().copied());
-            }
-            out
-        };
+        let visible = || bench.texts();
         let has = |texts: &[String], text: &str| texts.iter().any(|t| t == text);
 
         // A short header and no repeated context by default. Expanding shows the actual

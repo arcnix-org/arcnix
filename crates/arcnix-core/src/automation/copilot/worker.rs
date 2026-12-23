@@ -186,6 +186,17 @@ pub const PROPOSAL_WITHDRAWN: &str =
     "This proposal is no longer valid here. Ask the copilot again to propose it.";
 
 impl Transcript {
+    /// The runtime these commands were asked on is going: the cards still waiting are closed.
+    fn close_runs(&mut self) {
+        for item in &mut self.items {
+            if let Item::Run { shown, .. } = item
+                && *shown == RunShown::Asking
+            {
+                *shown = RunShown::NotRun(Kind::StaleRegistration);
+            }
+        }
+    }
+
     /// Withdraws each task proposal for good: after a restart, once its session may not continue,
     /// or once its server no longer allows task proposals. Nothing can open it again, even if
     /// what withdrew it is undone.
@@ -792,6 +803,7 @@ impl<H: ToolHost> Worker<H> {
                 let mut transcript = self.transcripts.get(session).cloned().unwrap_or_default();
                 // A proposal is reviewed only on the connection that made it.
                 transcript.withdraw_proposals();
+                transcript.close_runs();
                 let interrupted = self.running.get(session).and_then(|turn| {
                     transcript.items().iter().find_map(|item| match item {
                         Item::User { turn_id, text, .. } if turn_id == turn => Some(text.clone()),

@@ -52,6 +52,7 @@ pub fn apply_labels(target: &mut ServerProfile, from: &ServerProfile) {
     target.environment.clone_from(&from.environment);
     target.tags.clone_from(&from.tags);
     target.copilot.clone_from(&from.copilot);
+    target.copilot_commands.clone_from(&from.copilot_commands);
 }
 pub fn searchable(profile: &ServerProfile, group: &str) -> String {
     format!(
@@ -151,6 +152,12 @@ mod tests {
         };
         servers::set_permission(&mut edited, &identity, off);
         assert!(same_except_labels(&original, &edited));
+        let mut commands = original.clone();
+        servers::allow_commands(&mut commands, &identity, true);
+        assert!(same_except_labels(&original, &commands));
+        let mut stored = original.clone();
+        apply_labels(&mut stored, &commands);
+        assert!(servers::may_run_commands(&stored, &identity, true));
 
         // The save keeps the stored profile and copies the labels and copilot settings onto it.
         let mut stored = original.clone();

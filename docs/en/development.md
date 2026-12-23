@@ -106,25 +106,63 @@ The model is told only that the proposal was shown and that nothing ran. Without
 
 Earlier M2a previews had a separate level, Ask before changes, saved as `ask_before_changes`. It is now read as Ask before reading content, and the next save of the configuration writes `ask_before_content`. The names switch and the other levels are unchanged. Builds from before M2a still can't read a file that contains `ask_before_changes`: save it once with a current build first, for example by saving any server or setting.
 
-### Copilot commands (M2b, in progress)
+### Copilot commands (M2b preview)
 
-The `copilot-commands` feature is the build gate for letting the copilot ask to run one command. It is off in every release, and neither `copilot-preview` nor `copilot-tasks` enables it. The approval card and the server setting are not built yet, so for now even a build with the feature has no way to allow or approve a command in the app.
+The `copilot-commands` feature lets the copilot ask to run one command on a server. It is off in every release, and neither `copilot-preview` nor `copilot-tasks` enables it.
 
-What is in place, in `crates/arcnix-core/src/automation/copilot/`:
+**Permission.** Each server has its own switch, **Let the copilot ask to run commands**, in its editor's Copilot tab. It is off by default and needs **Ask before reading content**. It belongs to the server's address, account and host key. Lowering the access level turns it off, and turning it off closes every request that is waiting. Turning it on again revives none of them.
 
-- `servers.rs`, `may_run_commands`: the policy. A server needs its own grant, saved for its exact identity as `copilot_commands`, and the **Ask before reading content** level. Allowing task proposals gives no grant.
-- `executor/runs.rs`: the approval and the one step that sends a command. The approval names the digest of everything the command is bound to, and works once. The step checks it all again, reads the saved configuration, and syncs the journal before it hands out the command.
-- `journal.rs`: what became of each command, in `apps/octos/journal/commands.jsonl`. It keeps digests, states, times, exit codes and sizes for 7 days, never a command, output or password.
-- `server_runs.rs`: a fixed helper on the server that signs in first, reads one whole line, runs it and reports its end. A command with no reported end has an unknown outcome and is never sent again by itself.
+**Approval.** A request appears as a card in the conversation, with the exact command, its purpose, the account and server, and the time limit. A card says so when the command runs as root, through sudo or because the account is root. **Run** approves that card once. Nothing approves a command automatically, and the copilot can never approve its own request.
 
-The model gets the exit code, the duration and the output sizes. The output stays in Arcnix.
+**Administrator.** Arcnix tries sudo without a password first, and asks for one only if sudo wants it. The password goes to sudo on the server, and is never sent to the model, saved or logged. Until sudo has accepted it, the command has not been sent.
 
-`tools/command_fixture.py` is a loopback SSH server that runs commands in a real shell inside a temporary home, so the tests can count what really ran:
+**Result.** The card then shows what became of the command. The model gets the exit status, duration and output sizes. The output stays in Arcnix, up to the last 64 KB of each stream. **Attach to message** adds it to your next message as an attachment: redacted, shown to you before you send it, and bound to the current provider and server.
+
+**Unknown outcomes.** If no result can be proven, the card says **Outcome unknown**. That happens when you stop waiting, the time limit passes, the connection is lost, or the server's reports contradict each other. Stopping only ends the wait: the command may go on. The same command cannot be approved again on that server until you press **I checked it**, which approves nothing by itself. The record of an unknown outcome is kept for 7 days.
+
+#### How it works
+
+In `crates/arcnix-core/src/automation/copilot/`:
+
+- `servers.rs`: the policy (`command_grant`). Each time the person allows commands, the grant gets a new id, and a card can be approved only under the grant it was asked under.
+- `executor/runs.rs`: the approval and the one step that sends a command. A ticket only names its approval. The server, the privilege and the timeout come from the approved record, whose digest is computed again before anything is sent. The step also reads the saved configuration and syncs the journal first.
+- `journal.rs`: `apps/octos/journal/commands.jsonl`, with digests, states, times, exit codes and sizes. It never holds a command, output or a password.
+- `server_runs.rs`: a fixed helper on the server. It signs in first, then reads a random key and the command. Only an end it reports with that key counts, so a command cannot imitate the report by printing it. An SSH exit status that contradicts the report makes the outcome unknown.
+
+Two decisions behind this:
+
+- When Octos asks to repeat a command whose outcome is unknown, its own question comes first and Arcnix's card second. The extra card stays: Octos's question approves nothing.
+- All servers share one journal. Entries are told apart by the server's identity, so an unknown outcome on one server never blocks another.
+
+The report's key protects against what a command prints. It does not protect against a server that is itself hostile: root, or the same account through a debugger, can read the helper's memory. Such a server can lie about any result.
+
+#### Tests
+
+`tools/command_fixture.py` is a loopback SSH server that runs commands in a real shell. Every test account gets an empty home of its own, so tests share nothing and delete nothing. `tools/copilot_command_vm.py` creates a disposable Ubuntu VM with real sshd and sudo ([Multipass](https://multipass.run) required). It only ever touches the VM it made.
 
 ```bash
 python tools/command_fixture.py --ready artifacts/command-fixture.json
 ARCNIX_TEST_COMMAND_FIXTURE=$PWD/artifacts/command-fixture.json cargo test --locked -p arcnix-core --test copilot_commands_integration -- --ignored
+
+python tools/copilot_command_vm.py up --ready artifacts/command-vm.json
+ARCNIX_TEST_COMMAND_VM=$PWD/artifacts/command-vm.json cargo test --locked -p arcnix-core --test copilot_commands_vm -- --ignored
 ```
+
+Run mutation tests on a copy of the source with a Cargo target directory of its own. A mutated build in the shared target directory can leave stale artifacts, and later tests then run the mutated code.
+
+#### Trying it (M2b Preview 1)
+
+Use the VM, a configuration of its own and keychain entries of its own. `ARCNIX_KEYCHAIN_SCOPE` works in development builds only. Without it, an API key you save also replaces the installed app's.
+
+```bash
+python tools/copilot_command_vm.py up --ready artifacts/command-vm.json
+mkdir -p artifacts/m2b-preview
+ARCNIX_KEYCHAIN_SCOPE=m2b-preview \
+ARCNIX_OCTOS_PACKAGE=/path/to/octos-2.1.0-1-macos-arm64.zip \
+cargo run --locked -p arcnix --features copilot-preview,copilot-tasks,copilot-commands -- --config artifacts/m2b-preview/config.json
+```
+
+The ready file has the VM's address and a random password for each account: `deploy` (sudo with its password), `free` (sudo without one), `denied` (no sudo), `noterm` (sudo only from a terminal) and `root`. When you are done, `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` deletes the VM. Delete `artifacts/m2b-preview` and the keychain entries ending in `(m2b-preview)` too.
 
 ### Copilot preview on Windows x64
 

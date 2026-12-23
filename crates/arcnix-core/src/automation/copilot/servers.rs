@@ -136,13 +136,17 @@ pub fn permission(profile: &ServerProfile, identity: &Identity) -> Permission {
     }
 }
 
-/// Saves `permission` for `profile` at `identity`.
+/// Saves `permission` for `profile` at `identity`. A lower level than commands need takes their
+/// grant away: raising it again does not bring them back.
 pub fn set_permission(profile: &mut ServerProfile, identity: &Identity, permission: Permission) {
     profile.copilot = Some(ServerCopilot {
         identity: identity.clone(),
         level: permission.level,
         send_names: permission.send_names,
     });
+    if permission.level != Level::AskBeforeContent {
+        profile.copilot_commands = None;
+    }
 }
 
 /// Whether a session registered `tools` with names and paths sent automatically: exactly when
@@ -201,6 +205,10 @@ pub const RUN_TOOL: &str = "arcnix.server.run";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandGrant {
     identity: Identity,
+    /// Made anew each time the person allows it: a card asked for under an earlier grant is never
+    /// approved under a later one, however soon it was given back.
+    #[serde(default)]
+    id: String,
 }
 
 /// Whether the copilot may ask to run a command on `profile` at `identity` (M2b): the one policy
@@ -214,18 +222,31 @@ pub struct CommandGrant {
 ///
 /// It lets the copilot ask, and nothing more: each command still needs its own approval.
 pub fn may_run_commands(profile: &ServerProfile, identity: &Identity, commands: bool) -> bool {
-    commands
-        && profile
-            .copilot_commands
-            .as_ref()
-            .is_some_and(|grant| grant.identity == *identity)
-        && permission(profile, identity).level == Level::AskBeforeContent
+    commands && command_grant(profile, identity).is_some()
 }
 
-/// Allows or stops the copilot asking to run commands on `profile` at `identity`.
+/// The id of the grant that lets the copilot ask to run commands on `profile` at `identity`.
+pub fn command_grant<'a>(profile: &'a ServerProfile, identity: &Identity) -> Option<&'a str> {
+    profile
+        .copilot_commands
+        .as_ref()
+        .filter(|grant| grant.identity == *identity)
+        .filter(|_| permission(profile, identity).level == Level::AskBeforeContent)
+        .map(|grant| grant.id.as_str())
+}
+
+/// Allows or stops the copilot asking to run commands on `profile` at `identity`. Allowing it where
+/// it already is changes nothing.
 pub fn allow_commands(profile: &mut ServerProfile, identity: &Identity, allow: bool) {
+    if allow && command_grant(profile, identity).is_some() {
+        return;
+    }
+    let mut id = [0_u8; 16];
+    // Without a random id there is no grant.
+    let allow = allow && getrandom::fill(&mut id).is_ok();
     profile.copilot_commands = allow.then(|| CommandGrant {
         identity: identity.clone(),
+        id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
     });
 }
 
@@ -338,6 +359,14 @@ mod tests {
             !may_run_commands(&profile, &first, false),
             "the build's gate"
         );
+        // Allowed twice it is the same grant; taken away and given back, it is another.
+        let granted = |profile: &ServerProfile| command_grant(profile, &first).unwrap().to_owned();
+        let (mut again, id) = (profile.clone(), granted(&profile));
+        allow_commands(&mut again, &first, true);
+        assert_eq!(granted(&again), id);
+        allow_commands(&mut again, &first, false);
+        allow_commands(&mut again, &first, true);
+        assert_ne!(granted(&again), id);
         let saved = serde_json::to_string(&profile).unwrap();
         let read: ServerProfile = serde_json::from_str(&saved).unwrap();
         assert!(may_run_commands(&read, &first, true));
@@ -347,6 +376,8 @@ mod tests {
             let send_names = true;
             set_permission(&mut lowered, &first, Permission { level, send_names });
             assert!(!may_run_commands(&lowered, &first, true), "{level:?}");
+            set_permission(&mut lowered, &first, Permission::default());
+            assert!(!may_run_commands(&lowered, &first, true), "raised again");
         }
         config
             .trust_host(&profile.host, 22, &fingerprint(43))

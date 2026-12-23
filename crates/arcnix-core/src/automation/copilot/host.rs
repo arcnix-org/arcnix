@@ -380,11 +380,9 @@ fn authority(settings: PathBuf, snapshot: Snapshot) -> executor::Authority {
         let identity = servers::identity(&config, profile)
             .filter(|identity| connected.authenticated.as_ref() == Some(identity))
             .ok_or(Kind::IdentityChanged)?;
-        if servers::may_run_commands(profile, &identity, true) {
-            Ok(())
-        } else {
-            Err(Kind::NotPermitted)
-        }
+        servers::command_grant(profile, &identity)
+            .map(str::to_owned)
+            .ok_or(Kind::NotPermitted)
     })
 }
 
@@ -2322,6 +2320,159 @@ pub(crate) mod tests {
             assert!(runs.executed.lock().unwrap().is_empty(), "{name}");
             assert_eq!(shown(&mut host, &session), RunShown::NotRun(kind), "{name}");
         }
+    }
+
+    fn executed(host: &Host<Runs>) -> Vec<String> {
+        host.worker().pool().host().executed.lock().unwrap().clone()
+    }
+
+    /// Whatever ends a waiting card ends it for good: going back revives nothing, and approving
+    /// what was shown runs nothing.
+    #[test]
+    fn a_closed_card_is_never_revived() {
+        use super::super::worker::RunShown;
+        type Change = fn(&mut Host<Runs>);
+        fn refresh(host: &mut Host<Runs>) {
+            let server = "server-1".to_owned();
+            host.handle(Command::Refresh { server }).unwrap();
+        }
+        fn reconnect(host: &mut Host<Runs>, generation: u64) {
+            let connected = connected(host, "server-1", generation);
+            host.handle(connected).unwrap();
+        }
+        let changes: [(&str, Change, Change); 7] = [
+            (
+                "commands off",
+                |h| save_commands(&h.settings, false),
+                |h| save_commands(&h.settings, true),
+            ),
+            (
+                "level lowered",
+                |h| save_server(&h.settings, 42, Level::MetadataOnly),
+                |h| {
+                    save_server(&h.settings, 42, Level::AskBeforeContent);
+                    save_commands(&h.settings, true);
+                },
+            ),
+            (
+                "another host key",
+                |h| save_server(&h.settings, 43, Level::AskBeforeContent),
+                |h| {
+                    save_server(&h.settings, 42, Level::AskBeforeContent);
+                    save_commands(&h.settings, true);
+                },
+            ),
+            (
+                "another account",
+                |h| save_server_as(&h.settings, 42, Level::AskBeforeContent, "root"),
+                |h| {
+                    save_server(&h.settings, 42, Level::AskBeforeContent);
+                    save_commands(&h.settings, true);
+                },
+            ),
+            ("reconnected", |h| reconnect(h, 2), |h| reconnect(h, 1)),
+            (
+                "disconnected",
+                |h| {
+                    let gone = Command::Connected {
+                        server: "server-1".into(),
+                        generation: None,
+                        authenticated: None,
+                    };
+                    h.handle(gone).unwrap();
+                },
+                |h| reconnect(h, 1),
+            ),
+            (
+                "expired",
+                |h| h.tick(Instant::now() + std::time::Duration::from_secs(300)),
+                |_| {},
+            ),
+        ];
+        for (name, change, back) in changes {
+            let (mut host, _asked, _root, session, card) = with_a_run();
+            change(&mut host);
+            refresh(&mut host);
+            let closed = shown(&mut host, &session);
+            let expired = name == "expired";
+            assert!(
+                matches!(closed, RunShown::NotRun(why) if (why == Kind::Expired) == expired),
+                "{name}: {closed:?}"
+            );
+            back(&mut host);
+            refresh(&mut host);
+            approve(&mut host, &card);
+            assert_eq!(
+                shown(&mut host, &session),
+                closed,
+                "{name}: it stays closed"
+            );
+            assert!(executed(&host).is_empty(), "{name}");
+        }
+    }
+
+    /// Off and on again before anything looked: the approval is of the first permission.
+    #[test]
+    fn commands_off_and_on_again_unnoticed_revive_nothing() {
+        use super::super::worker::RunShown;
+        let (mut host, _asked, _root, session, card) = with_a_run();
+        save_commands(&host.settings, false);
+        save_commands(&host.settings, true);
+        approve(&mut host, &card);
+        assert_eq!(
+            shown(&mut host, &session),
+            RunShown::NotRun(Kind::NotPermitted)
+        );
+        assert!(executed(&host).is_empty());
+    }
+
+    /// The runtime went (a restart, another provider): its cards go with it, and the conversation
+    /// kept from it offers nothing. A command that was already sent is still told.
+    #[test]
+    fn a_retired_runtime_leaves_no_card_to_approve() {
+        use super::super::worker::RunShown;
+        let (host, _asked, _root, session, _card) = with_a_run();
+        let runs = Arc::clone(host.worker().pool().host());
+        let handover = host.retire();
+        let (_, view) = handover
+            .views()
+            .into_iter()
+            .find(|(id, _)| *id == session)
+            .unwrap();
+        assert!(view.runs.is_empty());
+        assert!(view.items.iter().all(|item| !matches!(
+            item,
+            Item::Run {
+                shown: RunShown::Asking | RunShown::Preparing,
+                ..
+            }
+        )));
+        assert!(runs.executed.lock().unwrap().is_empty());
+    }
+
+    /// Two servers: what happens to the other one leaves this one's card, and one approval, sent
+    /// twice, runs once.
+    #[test]
+    fn a_card_belongs_to_its_server_and_runs_once() {
+        let (mut host, asked, _root, session, card) = with_a_run();
+        let other = "server-2".to_owned();
+        let connected = Command::Connected {
+            server: other.clone(),
+            generation: Some(5),
+            authenticated: None,
+        };
+        host.handle(connected).unwrap();
+        host.handle(Command::Refresh { server: other }).unwrap();
+        assert_eq!(
+            host.view("server-1", &session).runs,
+            std::slice::from_ref(&card)
+        );
+        approve(&mut host, &card);
+        approve(&mut host, &card);
+        shown(&mut host, &session);
+        approve(&mut host, &card);
+        assert_eq!(executed(&host), ["uptime"]);
+        assert_eq!(answers(&asked).len(), 1);
     }
 
     /// A proposal on a connected server, then its level lowered and raised again: withdrawn when

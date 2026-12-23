@@ -40,9 +40,11 @@ pub struct Commands {
     pub authority: Authority,
 }
 
-/// Whether a command may still run on the server the identity names, by the configuration as saved
-/// now: called in the step that sends it, so a revocation nobody applied yet counts.
-pub type Authority = Box<dyn Fn(&Identity) -> Result<(), Kind> + Send + Sync>;
+/// The person's grant that lets commands run on the server the identity names, by the configuration
+/// as saved now. It is asked for when a card opens, when it is approved and in the step that sends
+/// the command, and must be the same one each time: a revocation nobody applied yet counts, and so
+/// does one that was taken back since.
+pub type Authority = Box<dyn Fn(&Identity) -> Result<String, Kind> + Send + Sync>;
 
 /// A secret the person typed. It is never shown, logged or saved.
 #[derive(Clone, PartialEq, Eq)]
@@ -319,6 +321,8 @@ pub(super) struct RunRecord {
     effect: String,
     phase: Phase,
     card: RunCard,
+    /// The person's grant its card opened under ([`Authority`]).
+    grant: String,
     /// The wall clock when the call was received: it goes on while the computer sleeps, and
     /// [`Instant`] may not.
     wall: SystemTime,
@@ -329,6 +333,12 @@ impl RunRecord {
     fn unsent(&self) -> bool {
         matches!(self.phase, Phase::Prepared | Phase::Approved)
     }
+}
+
+/// Whether the grant a card opened under still holds.
+fn granted(commands: &Commands, identity: &Identity, grant: &str) -> Result<(), Kind> {
+    let now = (commands.authority)(identity)?;
+    (now == grant).then_some(()).ok_or(Kind::NotPermitted)
 }
 
 fn epoch(wall: SystemTime) -> u64 {
@@ -508,6 +518,10 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         if !identity.connected() {
             return self.answer(inner, &call.call_id, Err(Kind::NotConnected));
         }
+        let grant = match (commands.authority)(identity) {
+            Ok(grant) => grant,
+            Err(kind) => return self.answer(inner, &call.call_id, Err(kind)),
+        };
         let timeout = Duration::from_secs(timeout_secs);
         let received = inner.records[&call.call_id].received;
         let expires =
@@ -568,6 +582,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             effect,
             phase: Phase::Prepared,
             card: card.clone(),
+            grant,
             wall: wall.checked_sub(waited).unwrap_or(wall),
             cancel: Arc::new(AtomicBool::new(false)),
         });
@@ -597,6 +612,9 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         }
         let record = inner.records.get_mut(call_id).expect("it is pending");
         let run = record.run.as_mut().expect("it is a command");
+        if let Err(kind) = granted(commands, &record.binding.identity(), &run.grant) {
+            return Approved::Done(self.answer(inner, call_id, Err(kind)));
+        }
         let mut journal = journal(commands);
         let earlier = journal.unresolved(&run.effect, &run.op, seconds_now());
         run.card.unresolved = earlier;
@@ -655,7 +673,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     Revalidation::Connection => Kind::StaleRegistration,
                     Revalidation::Kind(kind) => kind,
                 })?;
-            (commands.authority)(&record.binding.identity())?;
+            granted(commands, &record.binding.identity(), &run.grant)?;
             let ready = ready_by(record.received, &record.call, run.card.timeout);
             if ready.is_none_or(|ready| now.0 > ready)
                 || suspended((record.received, run.wall), now)

@@ -71,7 +71,7 @@ pub fn connect(profile: &ServerProfile, password: &str) -> Result<Connected> {
     let data = tempfile::tempdir()?;
     executor.enable_commands(Commands {
         journal: Arc::new(Mutex::new(Journal::open(data.path(), 1)?)),
-        authority: Box::new(|_| Ok(())),
+        authority: Box::new(|_| Ok("grant".into())),
     });
     Ok(Connected {
         reads,

@@ -6,7 +6,8 @@
 //! Editing the address or account makes another identity, whose settings start at the defaults.
 //! Saving copilot settings alone keeps the server connected, like its labels.
 use arcnix_core::automation::copilot::servers::{
-    Identity, Level, Permission, identity, permission, set_permission,
+    Identity, Level, Permission, allow_commands, identity, may_run_commands, permission,
+    set_permission,
 };
 
 use crate::*;
@@ -38,6 +39,51 @@ fn change_editor_permission(s: &mut State, change: impl FnOnce(&mut Permission))
     change(&mut now);
     set_permission(&mut s.editor, &identity, now);
     true
+}
+
+/// Whether the edited profile lets the copilot ask to run commands (M2b).
+fn editor_commands(s: &State) -> bool {
+    editor_identity(s).is_some_and(|identity| may_run_commands(&s.editor, &identity, true))
+}
+
+/// Whether it can be allowed: reading content must be, and the host key must be trusted.
+fn commands_available(s: &State) -> bool {
+    editor_permission(s).is_some_and(|now| now.level == Level::AskBeforeContent)
+}
+
+fn change_editor_commands(s: &mut State, allow: bool) -> bool {
+    let Some(identity) = editor_identity(s).filter(|_| commands_available(s)) else {
+        return false;
+    };
+    allow_commands(&mut s.editor, &identity, allow);
+    true
+}
+
+const COMMANDS_NOTE: &str = "Off by default. When on, the copilot can ask to run a command here. You see each command first, and it runs only if you approve it. Turning this off cancels requests that are waiting.";
+const COMMANDS_NEED: &str = "Needs \"Ask before reading content\".";
+
+/// The permission to ask for commands (M2b): off until the person turns it on for this server.
+fn commands_setting(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    col().class("form-stack").fill((
+        sapid::switch()
+            .size(sapid::Size::Small)
+            .label_position(sapid::SwitchLabelPosition::Before)
+            .label(i18n::bind("Let the copilot ask to run commands"))
+            .checked(state.map(editor_commands).with_partial_eq())
+            .enabled(state.map(commands_available))
+            .on_checked_change(move |allow| {
+                state.revise(|s| change_editor_commands(s, allow));
+            }),
+        text().class("subtle").content(i18n::bind(state.map(|s| {
+            if commands_available(s) || editor_identity(s).is_none() {
+                COMMANDS_NOTE
+            } else {
+                COMMANDS_NEED
+            }
+            .to_owned()
+        }))),
+    ))
 }
 
 /// What the copilot may do on the server, as the registered tools say (slice 5 review 3): folder
@@ -128,6 +174,7 @@ pub(crate) fn editor_tab(ui: Ui) -> impl Widget {
             text().class("subtle").content(i18n::bind(
                 "Off by default. While it is off, the copilot sees \"this server\" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first, and Metadata only cannot list folders. Attachments and content you allow are sent as previewed.",
             )),
+            super::COPILOT_COMMANDS.then(|| commands_setting(ui.clone())),
             text().class("subtle").content(i18n::bind(
                 "These settings belong to this server's address, account and host key. Changing any of them starts again from the defaults.",
             )),
@@ -228,6 +275,45 @@ mod tests {
                     level: Level::AskBeforeContent,
                     send_names,
                 })
+            );
+        }
+    }
+
+    /// Commands (M2b) are off until the person allows them, for one identity at one level, and
+    /// lowering the level takes them away for good.
+    #[test]
+    fn commands_are_allowed_for_one_server_and_level() {
+        use arcnix_core::config::model::Language::SimplifiedChinese;
+        let mut state = trusted_state();
+        assert!(!editor_commands(&state) && commands_available(&state));
+        assert!(change_editor_commands(&mut state, true));
+        assert!(editor_commands(&state));
+        // Another account is another identity.
+        state.editor.username = "root".into();
+        assert!(!editor_commands(&state));
+        state.editor.username = "deploy".into();
+        assert!(editor_commands(&state));
+
+        for level in [Level::MetadataOnly, Level::Off] {
+            assert!(change_editor_commands(&mut state, true));
+            assert!(change_editor_permission(&mut state, |p| p.level = level));
+            assert!(!editor_commands(&state) && !commands_available(&state));
+            assert!(!change_editor_commands(&mut state, true), "{level:?}");
+            assert!(change_editor_permission(&mut state, |p| {
+                p.level = Level::AskBeforeContent;
+            }));
+            assert!(!editor_commands(&state), "raising it gives nothing back");
+        }
+        state.editor.host = "db.example.net".into();
+        assert!(!change_editor_commands(&mut state, true), "no trusted key");
+        for text in [
+            "Let the copilot ask to run commands",
+            COMMANDS_NOTE,
+            COMMANDS_NEED,
+        ] {
+            assert_ne!(
+                crate::shared::i18n::translate_for(text, SimplifiedChinese),
+                text
             );
         }
     }

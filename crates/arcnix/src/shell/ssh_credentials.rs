@@ -61,10 +61,25 @@ impl Key {
     }
 }
 
+/// The keychain's service name for `service`. Development builds can keep their entries apart from
+/// the installed app's with `ARCNIX_KEYCHAIN_SCOPE`: entries are shared by every configuration
+/// otherwise. A release ignores it.
+fn scoped(service: &str) -> String {
+    let scope = std::env::var("ARCNIX_KEYCHAIN_SCOPE").unwrap_or_default();
+    scoped_by(service, &scope, cfg!(debug_assertions))
+}
+fn scoped_by(service: &str, scope: &str, development: bool) -> String {
+    if development && !scope.is_empty() {
+        format!("{service} ({scope})")
+    } else {
+        service.to_owned()
+    }
+}
+
 /// A system keychain item: Keychain on macOS, Credential Manager on Windows.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn keychain_entry(service: &str, account: &str) -> keyring::Result<keyring::Entry> {
-    keyring::Entry::new(service, account)
+    keyring::Entry::new(&scoped(service), account)
 }
 
 #[cfg(windows)]
@@ -76,7 +91,7 @@ pub(crate) fn keychain_entry(service: &str, account: &str) -> keyring::Result<ke
     // Keep the item available across logins on this computer only.
     let store = windows_native_keyring_store::Store::new()?;
     store.build(
-        service,
+        &scoped(service),
         account,
         Some(&HashMap::from([("persistence", "Local")])),
     )
@@ -171,6 +186,13 @@ pub fn rejected(error: &anyhow::Error, method: &AuthMethod) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_development_build_keeps_keychain_entries_apart() {
+        assert_eq!(super::scoped_by("Arcnix", "", true), "Arcnix");
+        assert_eq!(super::scoped_by("Arcnix", "m2b", true), "Arcnix (m2b)");
+        assert_eq!(super::scoped_by("Arcnix", "m2b", false), "Arcnix");
+    }
 
     #[test]
     fn staged_credentials_follow_login_identity_and_ignore_metadata() {

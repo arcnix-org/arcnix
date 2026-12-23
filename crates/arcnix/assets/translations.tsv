@@ -4693,3 +4693,53 @@ Copilot 可以查询进程、服务和磁盘，建议命令，并请求列出文
 目标已检查。在你启动任务之前不会运行。	Its target was checked. Nothing runs until you start the task.
 你已启动此任务。任务记录会显示它是否运行以及结果。	You started this task. Its task record shows whether it ran and how it ended.
 此任务将以管理员身份在 {server}（{address}）上运行。	This task will run as administrator on {server} ({address}).
+运行此命令？	Run this command?
+正在准备	Preparing
+结果未知	Outcome unknown
+已拒绝	Declined
+正在登录服务器。尚未发送任何内容。	Signing in to the server. Nothing was sent yet.
+正在服务器上运行。如果停止等待，它可能仍会在那里继续运行。	Running on the server. If you stop waiting, it may go on there.
+退出状态 {code} · {duration}	Exit status {code} · {duration}
+Arcnix 已停止等待。该命令可能仍在服务器上运行。	Arcnix stopped waiting. The command may still be running on the server.
+命令未在 {seconds} 秒内结束，可能仍在服务器上运行。	It did not end within {seconds} s. It may still be running on the server.
+服务器报告结果之前连接已断开。该命令可能已全部或部分执行，也可能仍在运行。	The connection ended before the server reported a result. The command may have run in full or in part, or may still be running.
+服务器报告的结果前后矛盾。命令已运行，但不知道如何结束。	What the server reported about the result does not agree. The command ran, but how it ended is not known.
+你已拒绝。未运行任何内容。	You declined it. Nothing ran.
+命令在发送前已取消。未运行任何内容。	It was cancelled before it was sent. Nothing ran.
+请求已超时。未运行任何内容。	The request ran out of time. Nothing ran.
+此账户无法在该服务器上使用 sudo 执行此操作。未运行任何内容。	This account cannot use sudo for this on the server. Nothing ran.
+Copilot 已不能在此服务器上请求运行命令。未运行任何内容。	The copilot may no longer ask to run commands on this server. Nothing ran.
+连接、设置或 Copilot 已先发生更改。未运行任何内容。	The connection, the settings or the copilot changed first. Nothing ran.
+服务器或 Copilot 设置已更改。未运行任何内容。	The server or copilot settings changed. Nothing ran.
+此服务器的 SSH 连接不能运行命令。未运行任何内容。	This server's SSH connection runs no commands. Nothing ran.
+命令无法发送。未运行任何内容。	It could not be sent. Nothing ran.
+1 行，{count} 个字符。滚动可查看全部内容。	1 line, {count} characters. Scroll to read all of it.
+{lines} 行，{count} 个字符。滚动可查看全部内容。	{lines} lines, {count} characters. Scroll to read all of it.
+时间限制 {seconds} 秒	Time limit {seconds} s
+以 root 身份运行：此账户可以更改服务器上的任何内容。	Runs as root: this account can change anything on the server.
+通过 sudo 以管理员（root）身份运行。	Runs as administrator (root) through sudo.
+此命令已于 {time} 发送，可能仍在运行。请等待其结束或停止等待，然后再重新运行。	This command was already sent at {time} and may still be running. Wait for it to end, or stop waiting for it, before you run it again.
+此命令已于 {time} 发送，结果未知，可能已经执行。请先检查服务器，再重新运行。	This command was already sent at {time}, and its outcome is unknown. It may have run. Check the server before you run it again.
+我已检查	I checked it
+你已将此结果标记为已检查。	You marked this outcome as checked.
+sudo 需要 {account} 的密码。	sudo needs the password of {account}.
+sudo 未接受该密码。未运行任何内容。	sudo did not accept that password. Nothing ran.
+sudo 密码	sudo password
+仅用于此命令一次。不会保存，也绝不会发送给 AI 服务商。	Used once, for this command. It is not saved and never sent to the AI provider.
+停止等待	Stop waiting
+错误输出	Error output
+命令输出	Command output
+显示输出（1 行）	Show output (1 line)
+显示输出（{count} 行）	Show output ({count} lines)
+隐藏输出（1 行）	Hide output (1 line)
+隐藏输出（{count} 行）	Hide output ({count} lines)
+附加到消息	Attach to message
+部分输出可能缺失：并非所有内容都已收到。	Some output may be missing: not all of it arrived.
+输出仅保留在 Arcnix 中。Copilot 只能看到命令如何结束。	The output stays in Arcnix. The copilot only sees how the command ended.
+仅保留最后 {kept} KB。开头的 {count} 字节已省略。	Only the last {kept} KB are kept. The first {count} bytes are left out.
+命令的输出（以 Arcnix 保留的部分为准）。	What the command printed, as far as Arcnix kept it.
+尚未运行。Arcnix 会再次显示该命令，由你决定运行或拒绝。	Nothing runs yet. Arcnix shows you the command again, to run or decline.
+允许 Copilot 请求运行命令	Let the copilot ask to run commands
+默认关闭。开启后，Copilot 可以请求在此服务器上运行命令。每条命令都会先显示给你，只有你批准后才会运行。关闭此选项会取消正在等待的请求。	Off by default. When on, the copilot can ask to run a command here. You see each command first, and it runs only if you approve it. Turning this off cancels requests that are waiting.
+需要“读取内容前询问”。	Needs "Ask before reading content".
+Copilot 无法运行命令：Arcnix 无法保存命令记录。	The copilot cannot run commands: Arcnix cannot keep its record of them.

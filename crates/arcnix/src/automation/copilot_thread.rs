@@ -47,7 +47,7 @@ pub(crate) enum Input {
 }
 
 /// What the thread reports.
-enum Report {
+pub(super) enum Report {
     Installed(bool),
     /// The thread accepts input.
     Ready(Sender<Input>),
@@ -57,6 +57,8 @@ enum Report {
     /// Where messages go now; `None` while no runtime runs.
     Destination(Option<Destination>),
     Views(HashMap<String, View>),
+    /// Why no command can run (M2b), when its journal cannot be used.
+    CommandsError(Option<String>),
     /// Each report a panel's command caused carries the panel's revision when it was sent: one
     /// the person has moved on from since (New conversation, another conversation) is ignored
     /// (from 1244aa5).
@@ -101,6 +103,7 @@ fn view_of(view: ConversationView) -> View {
         cards: view.cards.iter().map(CardView::of).collect(),
         questions: view.questions,
         reruns: view.reruns.iter().map(RerunView::of).collect(),
+        runs: view.runs,
         drafts: view.drafts,
         running: view.running,
         registered: view.registered,
@@ -218,6 +221,7 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
         });
     };
     let mut shown = None;
+    let mut commands_error = None;
     // Only tests move it, with `Input::Advance`.
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut skew = Duration::ZERO;
@@ -230,6 +234,11 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             report(Report::Phase(phase_of(&state.0)));
             report(Report::Destination(state.1.clone()));
             shown = Some(state);
+        }
+        let error = supervisor.commands_error().map(str::to_owned);
+        if commands_error != error {
+            report(Report::CommandsError(error.clone()));
+            commands_error = error;
         }
         // Whatever changed them: an input, or the periodic work after a timeout.
         if let Some(views) = supervisor.views_changed() {
@@ -348,7 +357,7 @@ fn end_selections(s: &mut State) {
     }
 }
 
-fn apply(s: &mut State, report: Report) {
+pub(super) fn apply(s: &mut State, report: Report) {
     // What decides whether a task proposal is still offered: its runtime and conversations.
     let proposals = matches!(
         report,
@@ -404,7 +413,11 @@ fn apply_report(s: &mut State, report: Report) {
             }
             s.copilot.destination = destination;
         }
-        Report::Views(views) => s.copilot.views = Arc::new(views),
+        Report::CommandsError(error) => s.copilot.commands_error = error,
+        Report::Views(views) => {
+            super::copilot_runs::sweep(&mut s.copilot.runs, &views);
+            s.copilot.views = Arc::new(views);
+        }
         Report::History {
             server,
             revision,

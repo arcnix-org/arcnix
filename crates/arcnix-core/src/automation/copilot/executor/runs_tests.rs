@@ -140,7 +140,7 @@ struct Rig {
     server: Arc<Server>,
     sent: Arc<Sent>,
     journal: Arc<Mutex<Journal>>,
-    allowed: Arc<Mutex<Result<(), Kind>>>,
+    allowed: Arc<Mutex<Result<String, Kind>>>,
     dir: Arc<tempfile::TempDir>,
 }
 
@@ -175,11 +175,11 @@ fn rig_on(dir: Arc<tempfile::TempDir>, journal: Arc<Mutex<Journal>>, server: Ser
     };
     let (server, sent) = (Arc::new(server), Arc::new(Sent::default()));
     let executor = Executor::new(context, Arc::clone(&server), Arc::clone(&sent));
-    let allowed = Arc::new(Mutex::new(Ok(())));
+    let allowed = Arc::new(Mutex::new(Ok("grant-1".to_owned())));
     let answer = Arc::clone(&allowed);
     executor.enable_commands(Commands {
         journal: Arc::clone(&journal),
-        authority: Box::new(move |_| *answer.lock().unwrap()),
+        authority: Box::new(move |_| answer.lock().unwrap().clone()),
     });
     Rig {
         executor: Arc::new(executor),
@@ -505,7 +505,7 @@ fn every_part_of_the_command_is_in_the_digest() {
 /// Each change after the approval, up to the moment the server is ready, sends nothing.
 #[test]
 fn a_change_after_the_approval_sends_nothing() {
-    type Change = fn(&Executor<Server, Sent>, &Mutex<Result<(), Kind>>, &Mutex<Journal>);
+    type Change = fn(&Executor<Server, Sent>, &Mutex<Result<String, Kind>>, &Mutex<Journal>);
     fn session_with(executor: &Executor<Server, Sent>, change: impl FnOnce(&mut SessionState)) {
         let mut state = session();
         change(&mut state);
@@ -868,7 +868,11 @@ fn an_approval_runs_with_its_own_parameters_only() {
             } else {
                 alter();
             }
-            let (_, end, _) = rig.executor.run(&ticket, &|| panic!("{name}: it was sent"));
+            let sent = AtomicBool::new(false);
+            let (_, end, _) = rig
+                .executor
+                .run(&ticket, &|| sent.store(true, Ordering::Release));
+            assert!(!sent.load(Ordering::Acquire), "{name} {late}: it was sent");
             assert!(matches!(end, RunEnd::Refused(_)), "{name} {late}: {end:?}");
             assert_eq!(rig.server.count(), 0, "{name} {late}");
             assert_eq!(
@@ -903,6 +907,48 @@ fn a_ticket_runs_no_other_approval() {
     assert_eq!((rig.server.count(), rig.sent.count()), (0, 0));
     rig.executor.run(&approved, &|| {});
     assert_eq!(rig.server.count(), 1, "its own approval still holds, once");
+}
+
+/// The step that sends checks the ticket itself: once another approval took the place of the one it
+/// came from, nothing is sent under it, although the first check still held.
+#[test]
+fn a_replaced_ticket_sends_nothing() {
+    let rig = rig();
+    let ticket = ticket(rig.approve(&rig.card(1)));
+    let executor = Arc::clone(&rig.executor);
+    *rig.server.ready.lock().unwrap() = Some(Box::new(move || {
+        let mut inner = executor.lock();
+        run_of(inner.records.get_mut("call-1").unwrap()).cancel = Arc::default();
+    }));
+    let sent = AtomicBool::new(false);
+    let (_, end, _) = rig
+        .executor
+        .run(&ticket, &|| sent.store(true, Ordering::Release));
+    assert!(matches!(end, RunEnd::Refused(_)), "{end:?}");
+    assert!(!sent.load(Ordering::Acquire) && rig.server.count() == 0);
+}
+
+/// The person took the permission away and gave it back before anything applied that: what was
+/// asked for under the first grant does not run under the second, approved or not.
+#[test]
+fn a_permission_given_back_revives_nothing() {
+    let rig = rig();
+    let (waiting, approved) = (rig.card(1), rig.card(2));
+    let approved = ticket(rig.approve(&approved));
+    *rig.allowed.lock().unwrap() = Ok("grant-2".into());
+    let (_, end, _) = rig.executor.run(&approved, &|| {});
+    assert_eq!(end, RunEnd::Refused(Kind::NotPermitted));
+    assert_eq!(
+        rig.approve(&waiting),
+        Approved::Done(Handled::Answered(Some(Kind::NotPermitted)))
+    );
+    assert_eq!(
+        rig.approve(&waiting),
+        Approved::Done(Handled::Silent(Silent::NotPending))
+    );
+    assert_eq!(rig.server.count(), 0);
+    rig.run(&rig.card(3));
+    assert_eq!(rig.server.count(), 1, "a new card is asked for under it");
 }
 
 /// A host that never took the command cannot make it look as if it ran.

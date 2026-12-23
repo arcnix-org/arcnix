@@ -39,6 +39,9 @@ pub enum Source {
     Service,
     /// A Files entry: the file's content.
     File,
+    /// What a command the copilot asked for printed (M2b). It stays in Arcnix until the person
+    /// attaches it.
+    CommandOutput,
 }
 
 impl Source {
@@ -50,6 +53,7 @@ impl Source {
             Self::Logs => "Logs",
             Self::Service => "Service row",
             Self::File => "File",
+            Self::CommandOutput => "Command output",
         }
     }
 }
