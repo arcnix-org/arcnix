@@ -4745,9 +4745,10 @@ sudo 未接受该密码。未更改任何内容。	sudo did not accept that pass
 仅用于保存此更改一次。不会保存，也绝不会发送给 AI 服务商。	Used once, to save this change. It is not saved and never sent to the AI provider.
 通过 sudo 以管理员（root）身份保存，这可以更改服务器上的任何文件，包括此账户无权更改的文件。	Saves as administrator (root) through sudo, which can change any file on the server, also one this account may not change.
 权限、所有者、所属组、访问控制列表和 SELinux 标签都会保留。如果文件有硬链接，或有 Arcnix 无法保留的其他属性，则不会更改任何内容。	Permissions, owner, group, access control lists and SELinux labels are kept. If the file has hard links or anything else Arcnix cannot keep, nothing is changed.
-权限、所有者和所属组会保留，硬链接和访问控制列表不会保留。	Permissions, owner and group are kept. Hard links and access control lists are not.
 此账户无法在服务器上为此使用 sudo。未更改任何内容。	This account cannot use sudo for this on the server. Nothing was changed.
-以 root 身份保存需要 Linux 服务器，并且 /usr/bin 中有 Python 3。未更改任何内容。	Saving as root needs a Linux server with Python 3 in /usr/bin. Nothing was changed.
+为 Copilot 保存文件需要 Linux 服务器，并且 /usr/bin 中有 Python 3。未更改任何内容。	Arcnix needs a Linux server with Python 3 in /usr/bin to save files for the copilot. Nothing was changed.
+该文件所在的文件系统（例如网络共享）使 Arcnix 无法确保可打开它的人保持不变。未更改任何内容。	The file is on a file system, such as a network share, where Arcnix cannot make sure that who can open it stays the same. Nothing was changed.
+此服务器的 SSH 连接无法运行命令，而保存文件需要运行命令。未更改任何内容。	This server's SSH connection runs no commands, which saving a file needs. Nothing was changed.
 该文件有另一个名称（硬链接），该名称会保留旧内容。未更改任何内容。	The file has another name (a hard link), which would keep the old content. Nothing was changed.
 该文件具有会丢失的特殊权限、属性或标志。未更改任何内容。	The file has special permissions, attributes or flags that would be lost. Nothing was changed.
 未保存	Not saved
@@ -4780,8 +4781,8 @@ Copilot 无法在这里编辑文件。未更改任何内容。	The copilot canno
 文件目前与批准的结果一致。先前的结果仍然未知。	The file currently matches the approved result. The earlier outcome is unknown.
 文件目前具有批准的内容，但其权限、所有者或所属组与编辑前不同。	The file currently has the approved content, but its permissions, owner or group are not what they were before the edit.
 权限不一致	Permissions differ
-新内容已写入文件，但其权限、所有者或所属组与之前不同。Arcnix 不会尝试修复。请在服务器上检查该文件。	The new content is in the file, but its permissions, owner or group are not what they were. Arcnix does not try to repair this. Check the file on the server.
-服务器无法保留文件的权限、所有者或所属组，因此 Arcnix 没有保存。未更改任何内容。	The server could not keep the file's permissions, owner or group, so Arcnix did not save. Nothing was changed.
+新内容已写入文件，但其权限、所有者、所属组或访问控制列表与原来不同。Arcnix 不会尝试修复。请在服务器上检查该文件。	The new content is in the file, but its permissions, owner, group or access control list are not what they were. Arcnix does not try to repair this. Check the file on the server.
+服务器无法保留文件的权限、所有者、所属组或访问控制列表，因此 Arcnix 没有保存。未更改任何内容。	The server could not keep the file's permissions, owner, group or access control list, so Arcnix did not save. Nothing was changed.
 文件目前与编辑前的版本一致。先前的结果仍然未知。	The file currently matches the version before the edit. The earlier outcome is unknown.
 文件已变为其他内容。先前的结果仍然未知。	The file has changed to something else. The earlier outcome is unknown.
 现在无法读取文件。先前的结果仍然未知。	The file could not be read now. The earlier outcome is unknown.

@@ -57,10 +57,12 @@ const AS_ACCOUNT: &str = r#"exec sh -c "$2" arcnix-copilot-run "$1" "${SHELL:-/b
 /// refusals can be told apart; the command gets the server's own language.
 const AS_ADMINISTRATOR: &str = r#"if [ "$(id -u)" = 0 ]; then exec sh -c "$2" arcnix-copilot-run "$1" /bin/sh; fi; command -v sudo >/dev/null 2>&1 || { printf "<%s nosudo>" "$1" >&2; exit 126; }; LC_ALL=C; export LC_ALL; exec sudo -S -p "<$1 password>" -- sh -c "unset LC_ALL; $2" arcnix-copilot-run "$1" /bin/sh"#;
 
-/// Starts the program that saves a file edit as root ([`super::server_edits`]): `$2` is its loader
-/// and `$3` the program. Nothing of the edit is in it. The system's own Python runs it, which reads
-/// nothing of the account's. sudo is asked as for a command.
-const SAVE_AS_ROOT: &str = r#"[ "$(uname -s)" = Linux ] && [ -x /usr/bin/python3 ] || { printf "<%s nopython>" "$1" >&2; exit 126; }; if [ "$(id -u)" = 0 ]; then exec /usr/bin/python3 -I -c "$2" "$1" "$3"; fi; command -v sudo >/dev/null 2>&1 || { printf "<%s nosudo>" "$1" >&2; exit 126; }; LC_ALL=C; export LC_ALL; exec sudo -S -p "<$1 password>" -- /usr/bin/python3 -I -c "$2" "$1" "$3""#;
+/// Starts the program that saves a file edit ([`super::server_edits`]) as the account: `$2` is its
+/// loader and `$3` the program. Nothing of the edit is in it. The system's own Python runs it,
+/// which reads nothing of the account's.
+const SAVE_AS_ACCOUNT: &str = r#"[ "$(uname -s)" = Linux ] && [ -x /usr/bin/python3 ] || { printf "<%s nopython>" "$1" >&2; exit 126; }; exec /usr/bin/python3 -I -c "$2" "$1" "$3""#;
+/// Starts it as root, asking sudo as for a command.
+const SAVE_AS_ADMINISTRATOR: &str = r#"[ "$(uname -s)" = Linux ] && [ -x /usr/bin/python3 ] || { printf "<%s nopython>" "$1" >&2; exit 126; }; if [ "$(id -u)" = 0 ]; then exec /usr/bin/python3 -I -c "$2" "$1" "$3"; fi; command -v sudo >/dev/null 2>&1 || { printf "<%s nosudo>" "$1" >&2; exit 126; }; LC_ALL=C; export LC_ALL; exec sudo -S -p "<$1 password>" -- /usr/bin/python3 -I -c "$2" "$1" "$3""#;
 const LOADER: &str = "import base64,sys;exec(base64.b64decode(sys.argv[2]))";
 
 /// Prints the effective user id a command of this account runs with. The system's own `id` comes
@@ -115,12 +117,17 @@ fn launcher(name: &str, administrator: bool) -> String {
     )
 }
 
-fn save_launcher(name: &str, program: &str) -> String {
+fn save_launcher(name: &str, administrator: bool, program: &str) -> String {
     use base64::Engine as _;
+    let outer = if administrator {
+        SAVE_AS_ADMINISTRATOR
+    } else {
+        SAVE_AS_ACCOUNT
+    };
     let program = base64::engine::general_purpose::STANDARD.encode(program);
     format!(
         "sh -c {} arcnix-copilot-run {} {} {}",
-        quote(SAVE_AS_ROOT),
+        quote(outer),
         quote(name),
         quote(LOADER),
         quote(&program)
@@ -265,16 +272,16 @@ pub(super) fn run(session: &RemoteSession, run: &Run<'_>) -> (RunEnd, Output) {
     exchange(session, run, &launch, &Submission::into_line)
 }
 
-/// Has `program` save the file edit `run` as root. It is started and proves its end as a command's
-/// helper does: [`RunEnd::Finished`] has its own code. `request` makes the one line it reads, once
-/// it is ready.
+/// Has `program` save the file edit `run`, through sudo only for an administrator's. It is started
+/// and proves its end as a command's helper does: [`RunEnd::Finished`] has its own code. `request`
+/// makes the one line it reads, once it is ready.
 pub(super) fn save(
     session: &RemoteSession,
     run: &Run<'_>,
     program: &str,
     request: &dyn Fn(Submission) -> Option<String>,
 ) -> RunEnd {
-    let launch = |name: &str| save_launcher(name, program);
+    let launch = |name: &str| save_launcher(name, run.administrator(), program);
     exchange(session, run, &launch, request).0
 }
 
@@ -650,7 +657,14 @@ mod tests {
     /// command: it is made before there is one.
     #[test]
     fn the_launcher_is_plain_words() {
-        for text in [HELPER, AS_ACCOUNT, AS_ADMINISTRATOR, SAVE_AS_ROOT, LOADER] {
+        for text in [
+            HELPER,
+            AS_ACCOUNT,
+            AS_ADMINISTRATOR,
+            SAVE_AS_ACCOUNT,
+            SAVE_AS_ADMINISTRATOR,
+            LOADER,
+        ] {
             assert!(!text.contains(['\'', '\\', '\n', '!']), "{text}");
         }
         for administrator in [false, true] {
@@ -668,7 +682,7 @@ mod tests {
     fn the_save_launcher_is_plain_words() {
         use base64::Engine as _;
         let program = "print('a')\n# \\ ! é\n".repeat(700);
-        let line = save_launcher("arcnix-0f", &program);
+        let line = save_launcher("arcnix-0f", true, &program);
         let words = shell_words(&line);
         assert_eq!(words.len(), 7);
         assert_eq!(words[4..6], ["arcnix-0f", LOADER]);
@@ -677,42 +691,27 @@ mod tests {
         assert!(line.len() < 30 * 1024, "{}", line.len());
     }
     /// The launcher in a real shell, whose `uname`, `id` and `sudo` are the test's: which of its
-    /// ways it takes, and that the program and the run's name arrive as they are.
+    /// ways it takes, and that the program and the run's name arrive as they are. An account's own
+    /// save never gets to sudo, whoever the account is.
     #[cfg(unix)]
     #[test]
     fn the_save_launcher_starts_the_program_or_says_why_not() {
         use std::os::unix::fs::PermissionsExt;
         let program = "import sys\nprint('it\\'s', sys.argv[1], sys.flags.isolated)\n";
-        let line = save_launcher("arcnix-0f", program);
         let ran = "it's arcnix-0f 1\n";
         let sudo = r#"printf "%s %s %s %s|" "$1" "$2" "$3" "$4"; shift 4; exec "$@""#;
-        for (system, id, sudo, code, out, err) in [
-            (
-                "Other",
-                "0",
-                sudo,
-                126,
-                String::new(),
-                "<arcnix-0f nopython>",
-            ),
-            ("Linux", "0", "exit 9", 0, ran.to_owned(), ""),
-            (
-                "Linux",
-                "1000",
-                sudo,
-                0,
-                format!("-S -p <arcnix-0f password> --|{ran}"),
-                "",
-            ),
-            (
-                "Linux",
-                "1000",
-                "",
-                126,
-                String::new(),
-                "<arcnix-0f nosudo>",
-            ),
+        let through = format!("-S -p <arcnix-0f password> --|{ran}");
+        let (nopython, nosudo) = ("<arcnix-0f nopython>", "<arcnix-0f nosudo>");
+        for (administrator, system, id, sudo, code, out, err) in [
+            (true, "Other", "0", sudo, 126, "", nopython),
+            (true, "Linux", "0", "exit 9", 0, ran, ""),
+            (true, "Linux", "1000", sudo, 0, &through, ""),
+            (true, "Linux", "1000", "", 126, "", nosudo),
+            (false, "Other", "1000", sudo, 126, "", nopython),
+            (false, "Linux", "1000", "exit 9", 0, ran, ""),
+            (false, "Linux", "0", "exit 9", 0, ran, ""),
         ] {
+            let line = save_launcher("arcnix-0f", administrator, program);
             let bin = tempfile::tempdir().unwrap();
             for (name, script) in [
                 ("uname", format!("echo {system}")),
@@ -735,8 +734,8 @@ mod tests {
             let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
             assert_eq!(
                 (done.status.code(), text(&done.stdout), text(&done.stderr)),
-                (Some(code), out, err.to_owned()),
-                "{system} {id}"
+                (Some(code), out.to_owned(), err.to_owned()),
+                "{administrator} {system} {id}"
             );
         }
     }

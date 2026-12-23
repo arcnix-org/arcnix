@@ -184,12 +184,15 @@ impl Connect for SshOpener {
     }
 
     /// The server must run commands at all: a Git-only or SFTP-only account is refused before the
-    /// command exists here. An edit needs file access only.
+    /// command exists here. An edit needs file access too, and looks for both itself.
     fn run(&self, session: &mut RemoteSession, run: &Run<'_>) -> (RunEnd, Output) {
         let refused = |kind| (RunEnd::Refused(kind), Output::default());
         if let Some((path, base)) = run.edits() {
             return if session.sftp_available() {
-                super::server_edits::save(session, run, path, base)
+                (
+                    super::server_edits::save(session, run, path, base),
+                    Output::default(),
+                )
             } else {
                 refused(Kind::NoFiles)
             };

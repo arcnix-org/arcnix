@@ -65,12 +65,12 @@ jobs:
           sudo apt-get install --yes --no-install-recommends \
             build-essential pkg-config perl libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev zsh fish python3-paramiko
       - run: /usr/bin/python3 -m unittest discover -s tools -p test_files_explorer_drop.py
-      - name: Test saving copilot edits as root on real files
+      - name: Test saving copilot edits on real files, as root and as an account
         shell: bash
         run: |
-          sudo /usr/bin/python3 -m unittest discover -s tools -p test_copilot_save_as_root.py 2>&1 | tee "$RUNNER_TEMP/save-as-root.log"
+          sudo /usr/bin/python3 -m unittest discover -s tools -p test_copilot_save_edit.py 2>&1 | tee "$RUNNER_TEMP/save-edit.log"
           # Without root every test is skipped, which is no success here.
-          grep -Fx OK "$RUNNER_TEMP/save-as-root.log"
+          grep -Fx OK "$RUNNER_TEMP/save-edit.log"
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - name: Check SFTP directory listings, editor reader lifetimes and copilot reads on loopback

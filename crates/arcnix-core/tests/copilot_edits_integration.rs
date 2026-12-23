@@ -1,7 +1,7 @@
 //! Approved file edits against the loopback-only tools/sftp_fixture.py server (Octos M2c): the
 //! fixture's test accounts and temporary files only, no other host. Every test compares the file
-//! on the server with what the journal and the model were told. The fixture's faults are for one
-//! save at a time.
+//! on the server with what the journal and the model were told. The fixture stands in for the
+//! program that saves (tools/copilot_edit_fixture.py), and its faults are for one save at a time.
 //! Run with ARCNIX_TEST_SSH_ADDR=127.0.0.1:<port> and ARCNIX_TEST_FIXTURE=<its ready file>
 //! cargo test -p arcnix-core --test copilot_edits_integration -- --ignored --test-threads=1.
 use std::net::SocketAddr;
@@ -61,18 +61,26 @@ fn rig() -> Result<Rig> {
 }
 
 impl Rig {
+    /// A file with permissions of its own, whatever this process gives new ones.
     fn plant(&self, name: &str, content: impl AsRef<[u8]>) -> Result<()> {
-        Ok(fs::write(self.root.join(name), content)?)
+        let path = self.root.join(name);
+        fs::write(&path, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        }
+        Ok(())
     }
     fn file(&self, name: &str) -> Vec<u8> {
         fs::read(self.root.join(name)).unwrap_or_default()
     }
-    /// What the save leaves beside files: nothing, unless the connection was lost.
+    /// What a save would leave beside files.
     fn left_over(&self) -> Vec<PathBuf> {
         let entries = fs::read_dir(&self.root).unwrap().flatten();
         let paths = entries.map(|entry| entry.path());
         paths
-            .filter(|path| path.extension().is_some_and(|e| e == "part"))
+            .filter(|path| path.to_string_lossy().contains("/.arcnix-"))
             .collect()
     }
     /// The version token the model gets with one line of the file.
@@ -117,7 +125,7 @@ impl Rig {
         self.connected.approve(card, None).1
     }
     fn fault(&self, name: &str, fault: &str) -> Result<()> {
-        self.plant(&format!("{name}.replace-fault"), fault)
+        self.plant(&format!("{name}.save-fault"), fault)
     }
     fn told(&self) -> String {
         let last = self.connected.last();
@@ -132,12 +140,11 @@ impl Rig {
             serde_json::from_str::<Value>(line).is_ok_and(|line| line["state"] == state)
         })
     }
-    /// While the fixture holds the upload of the new content, does `meanwhile`.
-    fn save_held(&self, card: &RunCard, meanwhile: impl FnOnce()) -> RunEnd {
-        let gate = self.root.parent().unwrap().join("pause-office-upload");
-        let started = gate.with_extension("started");
-        let _ = fs::remove_file(&started);
-        fs::write(&gate, "").unwrap();
+    /// While the server has the new content ready beside the file, does `meanwhile`.
+    fn save_held(&self, name: &str, card: &RunCard, meanwhile: impl FnOnce()) -> RunEnd {
+        self.fault(name, "hold").unwrap();
+        let gate = self.root.join(format!("{name}.save-fault"));
+        let started = gate.with_extension("held");
         thread::scope(|scope| {
             // Its files are not this thread's to share: only the approval runs beside it.
             let executor = std::sync::Arc::clone(&self.connected.executor);
@@ -159,7 +166,7 @@ impl Rig {
             while !started.exists() && Instant::now() < until {
                 thread::sleep(Duration::from_millis(5));
             }
-            assert!(started.exists(), "the upload began");
+            assert!(started.exists(), "the new file is ready");
             meanwhile();
             let _ = fs::remove_file(&gate);
             let end = saving.join().unwrap();
@@ -280,8 +287,8 @@ fn an_edit_never_leaves_the_path_it_names() -> Result<()> {
     Ok(())
 }
 
-/// Someone else writes or removes the file after the card opened, or while the new content is
-/// uploaded beside it: theirs stays, and nothing is left behind.
+/// Someone else writes or removes the file after the card opened, or while the new content is ready
+/// beside it: theirs stays, and nothing is left behind.
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn a_file_changed_by_someone_else_is_not_overwritten() -> Result<()> {
@@ -304,7 +311,7 @@ fn a_file_changed_by_someone_else_is_not_overwritten() -> Result<()> {
         assert!(kept() && rig.journaled("cancelled"));
 
         let card = rig.planted(&name)?;
-        let end = rig.save_held(&card, act);
+        let end = rig.save_held(&name, &card, act);
         assert_eq!(end, RunEnd::Unchanged(Kind::Conflict), "{change}");
         assert!(kept() && rig.journaled("unchanged"));
         assert_eq!(rig.told(), "conflict");
@@ -313,58 +320,49 @@ fn a_file_changed_by_someone_else_is_not_overwritten() -> Result<()> {
     Ok(())
 }
 
-/// The server refuses to replace the file: it is as it was, and that is known.
+/// What the program on the server refuses is told as what it is: the file is as it was, that is
+/// known, and nothing is tried another way. An account that cannot run the program gets no card,
+/// and its file is not replaced without the checks only that program can make.
 #[test]
 #[ignore = "requires loopback SSH fixture"]
-fn a_refused_replacement_is_not_saved() -> Result<()> {
+fn a_refused_save_changes_nothing_and_says_why() -> Result<()> {
     let rig = rig()?;
-    let card = rig.planted("fixture-replace-denied-edit.conf")?;
-    assert_eq!(rig.save(&card), RunEnd::Unchanged(Kind::NotSaved));
-    assert_eq!(
-        rig.file("fixture-replace-denied-edit.conf"),
-        BEFORE.as_bytes()
-    );
-    assert!(rig.journaled("unchanged"));
-    // An account that runs no commands: this server's SFTP does not replace files.
+    for (code, kind, told) in [
+        (11, Kind::HardLinked, "hard_linked"),
+        (12, Kind::Attributes, "special_attributes"),
+        (13, Kind::NotSaved, "not_saved"),
+        (14, Kind::AccessNotKept, "permissions_not_kept"),
+        (15, Kind::FileSystem, "unsupported_file_system"),
+    ] {
+        let name = format!("edit-refused-{code}.conf");
+        let card = rig.planted(&name)?;
+        rig.fault(&name, &format!("code-{code}"))?;
+        assert_eq!(rig.save(&card), RunEnd::Unchanged(kind));
+        assert_eq!(rig.file(&name), BEFORE.as_bytes(), "{told}");
+        assert_eq!(
+            (rig.told().as_str(), rig.journaled("unchanged")),
+            (told, true)
+        );
+    }
+    let token = rig.token("/edit-refused-13.conf")?;
     for account in ["arcnix-sftp-only", "arcnix-forced-sftp"] {
         let rig = rig_as(account)?;
-        let card = rig.planted("edit-sftp-only.conf")?;
         let started = Instant::now();
-        assert_eq!(
-            rig.save(&card),
-            RunEnd::Unchanged(Kind::NotSaved),
-            "{account}"
-        );
+        rig.ask("/edit-refused-13.conf", &token, &[("80", "8080")]);
+        assert_eq!(rig.told(), "shell_unavailable", "{account}");
         assert!(started.elapsed() < Duration::from_secs(10), "{account}");
-        assert_eq!(rig.file("edit-sftp-only.conf"), BEFORE.as_bytes());
-        assert_eq!(rig.left_over(), Vec::<PathBuf>::new(), "{account}");
+        assert_eq!(rig.file("edit-refused-13.conf"), BEFORE.as_bytes());
     }
+    assert_eq!(rig.left_over(), Vec::<PathBuf>::new());
     Ok(())
 }
 
-/// The file's mode, owner and group are part of what is kept. A server that would not keep them
-/// changes nothing, and one that did not is never told as saved: the person is told what is known,
-/// and nothing is tried again or repaired.
+/// The program says it saved, and the file has another mode, owner or group than before: that is
+/// never told as saved. The person is told what is known, and nothing is tried again or repaired.
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn a_save_that_does_not_keep_the_permissions_is_not_a_success() -> Result<()> {
     let rig = rig()?;
-    // Before the replacement. The server says it set the mode of the new file, and did not.
-    fs::create_dir_all(rig.root.join("fixture-mode-ignored-edits"))?;
-    let name = "fixture-mode-ignored-edits/app.conf";
-    let card = rig.planted(name)?;
-    assert_ne!(card.work.change().unwrap().base().mode, 0o600);
-    assert_eq!(rig.save(&card), RunEnd::Unchanged(Kind::AccessNotKept));
-    assert_eq!(rig.file(name), BEFORE.as_bytes());
-    assert_eq!(
-        (rig.told().as_str(), rig.journaled("unchanged")),
-        ("permissions_not_kept", true)
-    );
-    assert_eq!(
-        fs::read_dir(rig.root.join("fixture-mode-ignored-edits"))?.count(),
-        1
-    );
-    // After it. The content is the approved one each time.
     for fault in ["mode-changed", "owner-changed", "group-changed"] {
         let name = format!("edit-{fault}.conf");
         rig.plant(&name, BEFORE)?;
@@ -391,39 +389,33 @@ fn a_save_that_does_not_keep_the_permissions_is_not_a_success() -> Result<()> {
     Ok(())
 }
 
-/// Stopped or cut off while the new content is uploaded: the file was not touched, for certain.
+/// Stopped or cut off once the change was sent: the program sees that nobody waits and leaves the
+/// file alone, but this side cannot know that, and does not claim it.
 #[test]
 #[ignore = "requires loopback SSH fixture"]
-fn a_save_that_stops_before_the_replacement_changes_nothing() -> Result<()> {
+fn a_save_nobody_waits_for_is_unknown_here_and_not_made_there() -> Result<()> {
     let rig = rig()?;
-    let card = rig.planted("edit-stopped.conf")?;
-    let end = rig.save_held(&card, || {
+    let name = "edit-stopped.conf";
+    let card = rig.planted(name)?;
+    let end = rig.save_held(name, &card, || {
         assert!(rig.connected.executor.stop_run(&card.call_id));
+        // Its connection is closed before the server goes on.
+        thread::sleep(Duration::from_secs(1));
     });
-    assert_eq!(end, RunEnd::Unchanged(Kind::Cancelled));
-    assert_eq!(rig.file("edit-stopped.conf"), BEFORE.as_bytes());
+    assert_eq!(end, RunEnd::Unknown(Doubt::Stopped));
     assert_eq!(
-        (rig.told().as_str(), rig.journaled("unchanged")),
-        ("cancelled", true)
+        (rig.told().as_str(), rig.journaled("unknown")),
+        ("outcome_unknown", true)
     );
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.file(name), BEFORE.as_bytes());
     assert_eq!(rig.left_over(), Vec::<PathBuf>::new());
-
-    let card = rig.planted("edit-dropped.conf")?;
-    let drop = rig.root.parent().unwrap().join("pause-office-upload.drop");
-    let end = rig.save_held(&card, || fs::write(&drop, "").unwrap());
-    fs::remove_file(&drop)?;
-    assert_eq!(end, RunEnd::Unchanged(Kind::NotConnected));
-    assert_eq!(rig.file("edit-dropped.conf"), BEFORE.as_bytes());
-    // With the connection gone, the partial copy cannot be removed. It is nobody's file.
-    for part in rig.left_over() {
-        fs::remove_file(part)?;
-    }
     Ok(())
 }
 
-/// From the request that replaces the file on, only the server's word and the file together settle
-/// it. Without both the outcome is unknown, whether or not the file has the change, and the same
-/// edit warns. Looking at the file says what it is now, and settles nothing.
+/// Once the change was sent, only the program's word and the file together settle it. Without both
+/// the outcome is unknown, whether or not the file has the change, and the same edit warns. Looking
+/// at the file says what it is now, and settles nothing.
 #[test]
 #[ignore = "requires loopback SSH fixture"]
 fn an_unconfirmed_replacement_is_unknown_whatever_the_file_is() -> Result<()> {
@@ -431,7 +423,7 @@ fn an_unconfirmed_replacement_is_unknown_whatever_the_file_is() -> Result<()> {
     for (fault, why, content, found) in [
         ("lost-before", Doubt::NoReport, BEFORE, Found::Base),
         ("lost-after", Doubt::NoReport, AFTER, Found::Result),
-        ("refused-after", Doubt::NoReport, AFTER, Found::Result),
+        ("doubtful", Doubt::NoReport, AFTER, Found::Result),
         ("overwritten", Doubt::Conflicting, "third\n", Found::Other),
     ] {
         let name = format!("edit-{fault}.conf");
@@ -456,9 +448,7 @@ fn an_unconfirmed_replacement_is_unknown_whatever_the_file_is() -> Result<()> {
             assert_eq!(rig.file(&name), AFTER.as_bytes());
         }
     }
-    for part in rig.left_over() {
-        fs::remove_file(part)?;
-    }
+    assert_eq!(rig.left_over(), Vec::<PathBuf>::new());
     // Another server or account under the same name is not looked at.
     let mut other = rig.planted("edit-inspect.conf")?;
     other.account = "root".into();

@@ -82,7 +82,7 @@ impl State {
                 // Approved again: the person entered sudo's password for the same command.
                 | (Approved, Approved | Dispatching | Cancelled)
                 | (Dispatching, Started | Finished(_) | Applied | Unchanged | Unknown)
-                | (Started, Finished(_) | Unknown)
+                | (Started, Finished(_) | Applied | Unchanged | Unknown)
                 | (Unknown, Checked)
         )
     }
@@ -652,6 +652,11 @@ mod tests {
             let mut journal = Journal::open(dir.path(), NOW).unwrap();
             let approved = at(&mut journal, "a", 1);
             assert!(end(&mut journal, &approved, NOW).is_err());
+            // Whether or not the server confirmed that it started.
+            let started = at(&mut journal, "c", 2);
+            journal.started(&started, NOW).unwrap();
+            end(&mut journal, &started, NOW).unwrap();
+            assert_eq!(journal.state(&started), Some(state));
             let op = at(&mut journal, "b", 2);
             end(&mut journal, &op, NOW).unwrap();
             assert!(journal.unknown(&op, NOW).is_err());

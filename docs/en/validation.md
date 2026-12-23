@@ -1,15 +1,18 @@
 # 0.1 Validation Log
 
-## Copilot File Edits, M2c, Permissions and Saving as Administrator (2026-12-23)
+## Copilot File Edits, M2c, Access and Saving as Administrator (2026-12-23)
 
-**Automated checks** on macOS ARM64, all passed unless said otherwise: 882 core tests, 333 desktop tests in each of five feature sets, 8 edit, 11 read and 34 file tests against a loopback SFTP server, 9 command tests, 8 tests against the Ubuntu VM with real sshd and sudo, 6 against the pinned Octos runtime, and the panel end to end for commands and for edits as the account. The 15 tests of `save_as_root.py` ran as root in that VM. The model in these tests is scripted.
+**Automated checks** on macOS ARM64, all passed unless said otherwise: 882 core tests, 333 desktop tests in each of five feature sets, 8 edit, 11 read and 34 file tests against a loopback SFTP server (edits and files also under umask 077), 9 command tests, 9 tests against the Ubuntu VM with real sshd and sudo, 6 against the pinned Octos runtime, and the panel end to end for commands, for edits as the account, and for edits through the VM's real sudo. The 19 tests of `save_edit.py` ran in that VM. The model in these tests is scripted.
 
-- **Fixed: a save that changed the file's permissions was told as saved.** Tests now cover a server that ignores the permissions of the new file, and one where permissions, owner or group differ after the replacement.
+- **Fixed: an ordinary save dropped the access control list**, so an account the list kept out could read the file afterwards. Every save now goes through `save_edit.py`, with the account's own rights unless the card said administrator. In the VM, other accounts really open the file over SSH before and after a save: the same ones can. A copy of the program that ignores the list fails 6 of its tests.
+- **Fixed: a finished save could stay `started` in the journal**, and would have come back as an unknown outcome after a restart. This affected saves as root.
+- **Fixed: the edit tests failed under umask 077.** Their files now get permissions of their own.
+- **Fixed: a save that changed the file's permissions was told as saved.** Tests cover permissions, owner or group that differ after the replacement, and ones that cannot be set before it.
 - **Fixed: text such as `⟨U+200B⟩` looked like a hidden character in the diff.** A test compares all combinations of a set of such texts and characters: no two show the same.
-- **Fixed: the edit tests did not build on Windows.** Only Windows CI can confirm this.
+- **Fixed: the edit tests did not build on Windows.** Windows CI passed on `0a33268`.
 - Through the VM's real sudo: no password, a wrong one and the right one on one card; an access control list and an attribute that stay; a hard link, the immutable flag and set-user-ID permissions that are refused, also for root itself; a conflict; a 1 MiB file; and two accounts sudo refuses. A failed save as the account did not turn into one through sudo.
-- `save_as_root.py` on real files: another writer at the last moment, a folder that was moved, links, a default access control list of the folder, steps that fail or only claim to work, and a file that differs after the replacement.
-- Not tested: a live model, a manual run of the graphical interface, an administrator's save through the whole panel, a connection lost during a save as root on a real server, SELinux, network file systems, and servers other than Ubuntu 24.04. Lost connections are tested with commands, which use the same exchange with the server.
+- `save_edit.py` on real files, as root and as an ordinary account: who can open the file, another owner or group, another writer at the last moment, a folder that was moved, links, a default access control list of the folder, steps that fail or only claim to work, and a file that differs after the replacement.
+- Not tested: a live model, a manual run of the graphical interface, a connection lost during a save on a real server, SELinux, real network file systems (their names are simulated), and servers other than Ubuntu 24.04. Lost connections are tested with commands on the VM, which use the same exchange with the server, and with edits on the loopback server.
 
 ## Copilot File Edits, M2c, First Increment (2026-12-22)
 

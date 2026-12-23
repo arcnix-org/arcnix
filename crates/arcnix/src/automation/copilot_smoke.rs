@@ -2013,6 +2013,108 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     std::fs::remove_file(file).unwrap();
 }
 
+/// M2c's saves on a real server, from the scripted model to the file: the disposable VM of
+/// tools/copilot_command_vm.py, with its sshd and sudo. The account may read root's file and not
+/// change it. Its own save fails and stays failed; the administrator's is another card, asks for
+/// sudo's password there, and saves once. The files keep who can open them.
+#[cfg(feature = "copilot-edits")]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the disposable command VM"]
+fn an_administrators_save_goes_through_the_panel() {
+    use arcnix_core::automation::copilot::server_tools::version_token;
+    use arcnix_core::connection::remote::PendingConnection;
+
+    let ready = std::env::var("ARCNIX_TEST_COMMAND_VM").expect("set it");
+    let ready: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+    let addr: std::net::SocketAddrV4 = ready["address"].as_str().unwrap().parse().unwrap();
+    assert!(addr.ip().is_private(), "only a local VM");
+    let password = |name: &str| ready["accounts"][name].as_str().unwrap().to_owned();
+    let profile = |name: &str| ServerProfile {
+        id: SERVER.into(),
+        name: "Command VM".into(),
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        username: name.into(),
+        auth: AuthMethod::Password,
+        ..Default::default()
+    };
+    let sign_in = |name: &str| {
+        let pending = PendingConnection::open(&profile(name)).unwrap();
+        let fingerprint = pending.fingerprint().to_owned();
+        pending.authenticate(&password(name), &fingerprint).unwrap()
+    };
+    let (root, denied) = (sign_in("root"), sign_in("denied"));
+    let run = |command: String| {
+        let done = root.exec(&command).unwrap();
+        assert_eq!(done.exit_code, 0, "{command}: {}", done.stderr);
+        done.stdout
+    };
+    let dir = format!("/var/tmp/arcnix-panel-{}", std::process::id());
+    let path = format!("{dir}/app.conf");
+    // Open to all by its mode, but for the account "denied".
+    let list = "import os,pwd,struct,sys; e=lambda t,p,i=0xffffffff: struct.pack(\"<HHI\",t,p,i); os.setxattr(sys.argv[1],\"system.posix_acl_access\",struct.pack(\"<I\",2)+e(1,6)+e(2,0,pwd.getpwnam(\"denied\").pw_uid)+e(4,4)+e(16,4)+e(32,4))";
+    run(format!(
+        "mkdir -m 755 {dir} && printf 'port = 80\\n' > {path} && chmod 644 {path} && python3 -c '{list}' {path}"
+    ));
+    let now = || run(format!("stat -c '%U %a' {path}; cat {path}"));
+    let shut_out = || denied.exec(&format!("cat {path}")).unwrap().exit_code != 0;
+    assert_eq!(now(), "root 644\nport = 80\n");
+    assert!(shut_out());
+
+    let desk = desk(&profile("deploy"), &password("deploy"), 94);
+    let (live, provider) = (&desk.live, &desk.provider);
+    let queue = |id: &str, administrator: bool| {
+        let read = root.read_versioned_file(&path, 1024 * 1024, &|| true);
+        let args = json!({
+            "path": path, "version": version_token(&path, &read.unwrap().1).unwrap(),
+            "reason": format!("Reason {id}."), "administrator": administrator,
+            "edits": [{"current": "port = 80\n", "replacement": "port = 8080\n"}],
+        });
+        provider.queue(id, servers::EDIT_TOOL, args);
+    };
+
+    queue("call_account", false);
+    live.ask();
+    live.until("Reason call_account.");
+    live.until("Save this change?");
+    live.bench.press("Save change");
+    live.until("It could not be saved. Nothing was changed.");
+    settle(live);
+    let texts = live.bench.texts();
+    assert!(!texts.iter().any(|text| text.contains("as administrator?")));
+    assert_eq!(now(), "root 644\nport = 80\n");
+
+    queue("call_root", true);
+    live.ask();
+    live.until("Reason call_root.");
+    live.until("Save this change as administrator?");
+    live.until("    1 + port = 8080");
+    live.until(&path);
+    live.bench.press("Save as administrator");
+    live.until("sudo needs the password of deploy.");
+    assert!(live.bench.types("not-the-password"));
+    live.bench.press("Save as administrator");
+    live.until("sudo did not accept that password. Nothing was changed.");
+    assert_eq!(now(), "root 644\nport = 80\n");
+    assert!(live.bench.types(&password("deploy")));
+    for _ in 0..3 {
+        live.bench.press("Save as administrator");
+    }
+    live.until("The file was saved with exactly this change.");
+    settle(live);
+    assert_eq!(now(), "root 644\nport = 8080\n");
+    assert!(shut_out(), "the account the list keeps out is still out");
+    let receipt = provider.result("call_root").expect("a receipt");
+    assert!(receipt.contains("saved"), "{receipt}");
+    let (journal, told) = (desk.journal(), provider.received());
+    assert!(journal.contains("applied") && journal.contains("unchanged"));
+    for private in [password("deploy").as_str(), "not-the-password"] {
+        assert!(!journal.contains(private) && !told.contains(private));
+    }
+    desk.quit();
+    run(format!("rm -r {dir}"));
+}
+
 /// Waits until no turn runs in the panel's conversation.
 #[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
 fn settle(live: &Live) {

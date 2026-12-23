@@ -906,6 +906,13 @@ class Authentication(paramiko.ServerInterface):
             text = command.decode()
             if text.startswith('# arcnix:files:helper\n'):
                 return archive_reply(self, channel, text)
+            import copilot_edit_fixture
+            if words := copilot_edit_fixture.words_of(text):
+                try:
+                    copilot_edit_fixture.reply(self, channel, Files(self, root=self.fixture_root), words)
+                finally:
+                    channel.close()
+                return
             if self.username == "arcnix-windows":
                 from server_apps_fixture import windows_inventory_reply
                 windows_inventory_reply(self, channel, text)
@@ -970,32 +977,8 @@ class Authentication(paramiko.ServerInterface):
                     assert source.is_file() and target.is_file() and not source.is_symlink() and not target.is_symlink()
                     if target.name.startswith("fixture-replace-denied-"):
                         raise PermissionError("Fixture replacement denied")
-                    # A test names one fault for one file: see copilot_edits_integration.rs.
-                    marker = target.with_name(target.name + ".replace-fault")
-                    fault = marker.read_text() if marker.exists() else ""
-                    if fault:
-                        marker.unlink()
-                    if fault == "lost-before":
-                        self.transport.close()
-                        return
-                    if fault == "refused-after":
-                        # The command fails, but not without having replaced the file.
-                        os.replace(source, target)
-                        Files.moved(source, target)
-                        raise PermissionError("Fixture replacement reported as denied")
                     os.replace(source, target)
                     Files.moved(source, target)
-                    if fault == "lost-after":
-                        self.transport.close()
-                        return
-                    if fault == "overwritten":
-                        target.write_text("third\n")
-                    if fault == "mode-changed":
-                        Files.modes[str(target)] = 0o644
-                    if fault in ("owner-changed", "group-changed"):
-                        info = target.stat()
-                        Files.owners[str(target)] = (
-                            info.st_uid + (fault == "owner-changed"), info.st_gid + (fault == "group-changed"))
                     channel.send_exit_status(0)
                 except (OSError, AssertionError, ValueError) as error:
                     channel.sendall_stderr((str(error) + "\n").encode())
@@ -1694,10 +1677,6 @@ class Files(paramiko.SFTPServerInterface):
         cls.modes.pop(str(target), None)
         if mode is not None:
             cls.modes[str(target)] = mode
-        owner = cls.owners.pop(str(source), None)
-        cls.owners.pop(str(target), None)
-        if owner is not None:
-            cls.owners[str(target)] = owner
 
     def __init__(self, server, *args, root, **kwargs):
         super().__init__(server, *args, **kwargs)
@@ -1897,11 +1876,8 @@ class Files(paramiko.SFTPServerInterface):
         try:
             target = self.path(path)
             target.stat()
-            # Says yes and does nothing, as some servers do.
-            if attributes.st_mode is not None and "fixture-mode-ignored-" not in path:
+            if attributes.st_mode is not None:
                 self.modes[str(target)] = attributes.st_mode & 0o7777
-            if attributes.st_uid is not None and attributes.st_gid is not None:
-                self.owners[str(target)] = (attributes.st_uid, attributes.st_gid)
             return paramiko.SFTP_OK
         except OSError as exc:
             return self.error(exc)

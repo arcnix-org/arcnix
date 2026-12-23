@@ -1,12 +1,15 @@
-# Saves one approved file edit as root (Octos M2c; see server_edits.rs). Linux, Python 3.6 or later.
+# Saves one approved file edit (Octos M2c; see server_edits.rs), as the account that signed in or, if
+# the card said so, as root. Linux, Python 3.6 or later. It never gains a right by itself.
 #
-# It gets its request on standard input and only after root was granted, so the change is in no
-# argument, no log and no file before that. It says how it ended with the key the request came with.
+# It gets its request on standard input and only once it runs, for root after sudo agreed, so the
+# change is in no argument, no log and no file before that. It says how it ended with the key the
+# request came with.
 #
 # The file is replaced in one step or not at all, by a new file that was first given everything the
 # old one has and then compared with it. What cannot be carried over for certain is refused before
 # anything is replaced: a file with another hard link, special mode bits, inode flags that a new
-# file here does not get, and any extended attribute but the ones below. From the step that replaces
+# file here does not get, any extended attribute but the ones below, and a file system that may not
+# show who can open a file. From the step that replaces
 # the file on, it says "saved" only for what it read back, and nothing is tried twice or undone.
 import base64
 import contextlib
@@ -30,6 +33,7 @@ HARD_LINKED = 11
 ATTRIBUTES = 12
 NOT_SAVED = 13
 ACCESS_NOT_KEPT = 14
+FILE_SYSTEM = 15
 UNKNOWN = 20
 DIFFERS = 21
 ACCESS_DIFFERS = 22
@@ -44,6 +48,9 @@ KEPT = (ACL, 'security.selinux')
 FLAGS = (0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x4000 | 0x8000
          | 0x100000 | 0x800000 | 0x2000000 | 0x20000000 | 0x40000000)
 IMMUTABLE_OR_APPEND = 0x10 | 0x20
+# File systems that show every rule about who may open a file as its mode, owner and attributes.
+# Network shares and FUSE can have rules of their own that nothing here shows.
+FILE_SYSTEMS = (b'ext2', b'ext3', b'ext4', b'xfs', b'btrfs', b'f2fs', b'bcachefs', b'zfs', b'tmpfs', b'overlay')
 
 
 class Ended(Exception):
@@ -112,13 +119,25 @@ def stamp(info):
             info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def file_system(fd):
+    """The type of the mount the file is on, or None."""
+    try:
+        with open('/proc/self/fdinfo/%d' % fd, 'rb') as lines:
+            mount = next(line.split()[1] for line in lines if line.startswith(b'mnt_id:'))
+        with open('/proc/self/mountinfo', 'rb') as lines:
+            fields = next(fields for fields in map(bytes.split, lines) if fields[0] == mount)
+        return fields[fields.index(b'-') + 1]
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
 def attributes(fd):
+    """All that this user is shown. `trusted.*` is shown to root only, and gives nobody access."""
     try:
         names = os.listxattr(fd)
     except OSError as error:
-        if error.errno in (errno.ENOTSUP, errno.ENOSYS):
-            return {}
-        raise
+        # Having none and not telling are not the same.
+        raise Ended(FILE_SYSTEM) if error.errno in (errno.ENOTSUP, errno.ENOSYS) else error
     return {name: os.getxattr(fd, name) for name in names}
 
 
@@ -137,12 +156,14 @@ def inode_flags(fd):
 def give_everything(output, info, kept):
     """Gives the new file the owner, group, attributes and mode of the old one, and nothing else."""
     os.fchown(output, info.st_uid, info.st_gid)
-    # A folder can give its new files an access control list of its own.
-    for name in attributes(output):
+    # A folder can give its new files an access control list and a label of its own.
+    given = attributes(output)
+    for name in given:
         if name not in kept:
             os.removexattr(output, name)
     for name, value in kept.items():
-        os.setxattr(output, name, value)
+        if given.get(name) != value:
+            os.setxattr(output, name, value)
     os.fchmod(output, stat.S_IMODE(info.st_mode))
 
 
@@ -152,6 +173,8 @@ class Save:
         self.base = request['base']
         self.data = base64.b64decode(request['data'], validate=True)
         self.until = time.monotonic() + request['seconds']
+        # What the card said about root: true, false, or null if nobody could tell.
+        require(request['root'] in (None, os.geteuid() == 0), NOT_SAVED)
         # Whether nobody waits for the result any more.
         self.gone = gone
         # Whether the file may have been replaced. From then on nothing is "not saved".
@@ -176,6 +199,7 @@ class Save:
             with closing(original):
                 info = os.fstat(original)
                 require(stat.S_ISREG(info.st_mode) and self.matches(info, read_whole(original)), CONFLICT)
+                require(file_system(original) in FILE_SYSTEMS, FILE_SYSTEM)
                 require(info.st_nlink == 1, HARD_LINKED)
                 require(not info.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX), ATTRIBUTES)
                 kept, flags = attributes(original), inode_flags(original)
@@ -235,7 +259,7 @@ class Save:
 
 @contextlib.contextmanager
 def staging(parent):
-    """A folder beside the file that only root can enter, gone afterwards."""
+    """A folder beside the file that only this user and root can enter, gone afterwards."""
     name = '.arcnix-' + os.urandom(16).hex()
     os.mkdir(name, 0o700, dir_fd=parent)
     fd = os.open(name, DIRECTORY, dir_fd=parent)
@@ -282,7 +306,7 @@ def main(name):
     if not key.endswith(b'\n') or not line.endswith(b'\n'):
         return 125
     say('started')
-    code = save(json.loads(line.decode()), lambda: bool(client.poll(0))) if os.geteuid() == 0 else NOT_SAVED
+    code = save(json.loads(line.decode()), lambda: bool(client.poll(0)))
     say('finished %d %s' % (code, key.strip().decode()))
     # Never 0: that is also what a lost connection looks like.
     return code or 97

@@ -1,13 +1,14 @@
-"""Starts a development build of Arcnix to try the copilot's commands (Octos M2b) on the disposable VM.
+"""Starts a development build of Arcnix to try the copilot's commands and file edits (Octos M2b, M2c) on
+the disposable VM.
 
 Run: python tools/copilot_preview.py [--binary PATH]
 
 It keeps the VM of tools/copilot_command_vm.py if it answers, and makes or prepares it otherwise. The
 app gets a configuration and keychain entries of its own, so nothing of an installed Arcnix is read or
 changed. The configuration lists the VM's accounts, never their passwords: those are printed here.
-Commands are not allowed on any of them until you turn that on.
+The files to try edits on are put back as they were each time.
 
-Without --binary it builds the app with the features for commands, which no release has.
+Without --binary it builds the app with the features for both, which no release has.
 """
 from __future__ import annotations
 
@@ -35,6 +36,13 @@ ACCOUNTS = {
     "opaque": "does not tell its user id",
 }
 
+FILES = {
+    "own.conf": "deploy's own",
+    "shared.conf": "deploy's own; its access control list keeps denied out",
+    "root.conf": "root's; others can only read it",
+    "linked.conf": "deploy's own, with a hard link, so it is not saved",
+}
+
 
 def answers(address):
     host, port = address.rsplit(":", 1)
@@ -50,7 +58,8 @@ def vm():
     if not ready or set(ready["accounts"]) != set(ACCOUNTS) or not answers(ready["address"]):
         script = ROOT / "tools" / "copilot_command_vm.py"
         subprocess.run([sys.executable, str(script), "up", "--ready", str(READY)], check=True)
-        ready = json.loads(READY.read_text())
+        return json.loads(READY.read_text())
+    subprocess.run([sys.executable, str(ROOT / "tools" / "copilot_command_vm.py"), "samples"], check=True)
     return ready
 
 
@@ -84,7 +93,7 @@ def configure(path, address):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--binary", type=Path, help="an app built before, with the features for commands")
+    parser.add_argument("--binary", type=Path, help="an app built before, with these features")
     args = parser.parse_args()
     HOME.mkdir(parents=True, exist_ok=True)
     ready = vm()
@@ -94,6 +103,9 @@ def main():
     print(f"\nTest accounts at {ready['address']} (disposable VM):\n")
     for name, what in ACCOUNTS.items():
         print(f"  {name:<8} {ready['accounts'][name]:<26} {what}")
+    print("\nFiles to try edits on, in /srv/arcnix-try:\n")
+    for name, what in FILES.items():
+        print(f"  {name:<12} {what}")
     print("\nThis window shows the app's messages. Closing it ends the app.\n", flush=True)
 
     env = dict(os.environ, ARCNIX_KEYCHAIN_SCOPE=SCOPE)
@@ -104,7 +116,7 @@ def main():
     if args.binary:
         command = [str(args.binary.resolve())]
     else:
-        features = "copilot-preview,copilot-tasks,copilot-commands"
+        features = "copilot-preview,copilot-tasks,copilot-commands,copilot-edits"
         command = ["cargo", "run", "--locked", "-p", "arcnix", "--bin", "arcnix", "--features", features, "--"]
     os.chdir(ROOT)
     os.execvpe(command[0], [*command, "--config", str(config)], env)

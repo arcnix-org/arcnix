@@ -56,7 +56,7 @@ struct Server {
     /// What sudo wants, if it wants a password.
     password: Option<String>,
     /// Every save that was tried: whether through sudo, and whether as root in any way.
-    tried: Mutex<Vec<(bool, bool)>>,
+    tried: Mutex<Vec<(bool, Option<bool>)>>,
     /// Called when the server is ready, just before the edit is taken, and just after.
     ready: Mutex<Option<Hook>>,
     sent: Mutex<Option<Hook>>,
@@ -125,7 +125,7 @@ impl ToolHost for Server {
         let does = *self.does.lock().unwrap();
         let (path, base) = run.edits().expect("an edit says what it is for");
         assert_eq!(path, PATH);
-        let tried = (run.administrator(), run.as_root());
+        let tried = (run.administrator(), run.root());
         self.tried.lock().unwrap().push(tried);
         assert!(run.administrator() || run.password().is_none());
         if run.administrator() && self.password.as_deref() != run.password() {
@@ -149,6 +149,7 @@ impl ToolHost for Server {
         if does == Does::AsksTwice {
             assert_eq!(run.submit().unwrap_err(), Kind::NotApproved);
         }
+        run.started();
         call(&self.sent);
         match does {
             Does::RefusesLate(kind) => return ended(RunEnd::Unchanged(kind)),
@@ -305,7 +306,7 @@ impl Rig {
             other => panic!("not approved: {other:?}"),
         }
     }
-    fn tried(&self) -> Vec<(bool, bool)> {
+    fn tried(&self) -> Vec<(bool, Option<bool>)> {
         self.server.tried.lock().unwrap().clone()
     }
     fn state(&self, n: u32) -> Option<Journaled> {
@@ -580,7 +581,7 @@ fn an_administrators_edit_waits_for_sudo() {
     }
     let (_, end) = rig.save_with(&card, Some("marker-password"));
     assert!(matches!(end, RunEnd::Applied { .. }));
-    assert_eq!(rig.tried(), [(true, true); 3]);
+    assert_eq!(rig.tried(), [(true, Some(true)); 3]);
     assert_eq!(
         (rig.server.writes(), rig.server.text().as_str()),
         (1, AFTER)
@@ -603,7 +604,11 @@ fn a_failed_save_never_becomes_an_administrators() {
     assert_eq!((rig.told().as_str(), rig.tried().len()), ("not_saved", 1));
     assert!(matches!(rig.approve(&card), Approved::Done(_)));
     rig.deliver(&frame(1));
-    assert_eq!(rig.tried(), [(false, false)], "nothing was tried again");
+    assert_eq!(
+        rig.tried(),
+        [(false, Some(false))],
+        "nothing was tried again"
+    );
 
     *rig.server.does.lock().unwrap() = Does::Saves;
     let asked = shown(rig.deliver(&administrator(2)));
@@ -620,7 +625,7 @@ fn a_failed_save_never_becomes_an_administrators() {
     ));
     assert_eq!(rig.tried().len(), 1);
     assert!(matches!(rig.save(&asked), RunEnd::Applied { .. }));
-    assert_eq!(rig.tried(), [(false, false), (true, true)]);
+    assert_eq!(rig.tried(), [(false, Some(false)), (true, Some(true))]);
 }
 
 /// A record that became an administrator's after the approval saves nothing.
@@ -661,10 +666,15 @@ fn an_unknown_save_warns_across_privileges() {
     }
 }
 
-/// An account that is root saves as root without asking for an administrator.
+/// An account that is root saves as root without asking for an administrator. The host is told what
+/// the card said, and that nobody could tell.
 #[test]
 fn root_itself_saves_as_root() {
-    for (euid, root) in [(json!(0), true), (json!(1000), false), (Value::Null, false)] {
+    for (euid, root) in [
+        (json!(0), Some(true)),
+        (json!(1000), Some(false)),
+        (Value::Null, None),
+    ] {
         let rig = rig();
         *rig.server.euid.lock().unwrap() = euid;
         rig.save(&rig.card(1));

@@ -392,6 +392,8 @@ fn an_approved_edit_is_saved_through_sudo() -> Result<()> {
     let after = state(&path);
     assert_ne!(after.0, before.0, "replaced in one step");
     assert_eq!(after.1, before.1.replace("port = 80\n", "port = 8080\n"));
+    let journal = deploy.connected.journal();
+    assert!(journal.lines().last().unwrap().contains("applied"));
     let told = format!(
         "{:?}{}",
         deploy.connected.sent.0.lock().unwrap(),
@@ -464,9 +466,75 @@ fn an_approved_edit_is_saved_through_sudo() -> Result<()> {
     Ok(())
 }
 
-/// Approved file edits (Octos M2c) through the real sshd, whose SFTP does not replace files by
-/// itself: the account's own `mv` does. Owner, group and mode stay, a file the account may read but
-/// not replace stays as it was, and neither leaves anything beside it.
+/// An approved edit without an administrator, of a file whose access control list keeps one account
+/// out that its mode would let in. Real accounts open the file over SSH before and after: the same
+/// ones can. What only the program on the server can see and not keep is refused.
+#[test]
+#[ignore = "requires the disposable command VM"]
+fn an_ordinary_save_lets_nobody_new_in() -> Result<()> {
+    let (deploy, root) = (account("deploy")?, account("root")?);
+    let others = [account("denied")?, account("free")?];
+    let dir = format!("{}-access", deploy.count);
+    let path = format!("{dir}/app.conf");
+    shell(
+        &deploy,
+        format!("mkdir -m 755 {dir} && printf '# app\\nport = 80\\n' > {path} && chmod 644 {path}"),
+    );
+    let opens = || {
+        others.each_ref().map(|on| {
+            let read = format!("cat {path} 2>/dev/null || echo refused");
+            shell(on, read)
+        })
+    };
+    let before = "# app\nport = 80\n";
+    assert_eq!(opens(), [before, before], "its mode lets everyone in");
+    // user::rw- user:denied:--- group::r-- mask::r-- other::r--
+    let list = "import os,pwd,struct,sys; e=lambda t,p,i=0xffffffff: struct.pack(\"<HHI\",t,p,i); os.setxattr(sys.argv[1],\"system.posix_acl_access\",struct.pack(\"<I\",2)+e(1,6)+e(2,0,pwd.getpwnam(\"denied\").pw_uid)+e(4,4)+e(16,4)+e(32,4))";
+    shell(&deploy, format!("python3 -c '{list}' {path}"));
+    let state = || {
+        let list =
+            "import os,sys; print(os.getxattr(sys.argv[1],\"system.posix_acl_access\").hex())";
+        shell(
+            &root,
+            format!("stat -c '%U %G %a' {path}; python3 -c '{list}' {path}"),
+        )
+    };
+    let (kept, inode) = (state(), shell(&root, format!("stat -c %i {path}")));
+    assert!(kept.starts_with("deploy deploy 644\n"));
+    assert_eq!(opens(), ["refused\n", before]);
+
+    let card = edit(&deploy, &path, false)?;
+    assert_eq!(
+        (card.privilege, card.administrator),
+        (Privilege::Account, false)
+    );
+    let (_, end, _) = deploy.connected.approve(&card, None);
+    assert!(matches!(end, RunEnd::Applied { .. }), "{end:?}");
+    assert_eq!(opens(), ["refused\n", "# app\nport = 8080\n"]);
+    assert_eq!(state(), kept);
+    assert_ne!(shell(&root, format!("stat -c %i {path}")), inode);
+    let journal = deploy.connected.journal();
+    assert!(journal.lines().last().unwrap().contains("applied"));
+
+    shell(
+        &deploy,
+        format!("printf '# app\\nport = 80\\n' > {path}; ln {path} {dir}/other"),
+    );
+    let card = edit(&deploy, &path, false)?;
+    let (_, end, _) = deploy.connected.approve(&card, None);
+    assert_eq!(end, RunEnd::Unchanged(Kind::HardLinked));
+    assert_eq!(
+        (opens(), state()),
+        (["refused\n".into(), before.into()], kept)
+    );
+    let left = shell(&root, format!("find {dir} -name '.arcnix-*' | wc -l"));
+    assert_eq!(left, "0\n");
+    shell(&root, format!("rm -r {dir}"));
+    Ok(())
+}
+
+/// Approved file edits (Octos M2c) through the real sshd. Owner, group and mode stay, a file the
+/// account may read but not replace stays as it was, and neither leaves anything beside it.
 #[test]
 #[ignore = "requires the disposable command VM"]
 fn an_approved_edit_is_saved_on_a_real_server() -> Result<()> {

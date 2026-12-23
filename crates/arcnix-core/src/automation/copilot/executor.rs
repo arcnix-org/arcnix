@@ -198,12 +198,14 @@ pub enum Kind {
     NotRun,
     /// The account cannot run commands as administrator.
     SudoUnavailable,
-    /// The server has no Python 3 to save a file as root with.
+    /// The server has no Python 3 to save a file with.
     NoHelper,
     /// The file has another hard link, which a save would cut off.
     HardLinked,
-    /// The file has attributes, flags or special permissions that a save as root would lose.
+    /// The file has attributes, flags or special permissions that a save would lose.
     Attributes,
+    /// The file system may not show who can open the file, so a save could change that unseen.
+    FileSystem,
     /// A command was sent, and its result is not known.
     OutcomeUnknown,
     /// The file is not the version the model read, or is no longer there.
@@ -218,11 +220,11 @@ pub enum Kind {
     ChangeTooLarge,
     /// An edit was not saved, and the file is as it was.
     NotSaved,
-    /// An edit was not saved: the file's mode, owner or group would not have been kept.
+    /// An edit was not saved: the file's mode, owner, group or attributes would not have been kept.
     AccessNotKept,
     /// An edit may have been saved: its result is not known.
     SaveUnknown,
-    /// The file has the approved content, and not the mode, owner and group it had.
+    /// The file has the approved content, and not the mode, owner, group and attributes it had.
     AccessDiffers,
     /// A concealed name in the arguments that Arcnix cannot fill in (see [`super::names`]).
     UnknownName,
@@ -254,6 +256,7 @@ impl Kind {
             Self::NoHelper => "python_unavailable",
             Self::HardLinked => "hard_linked",
             Self::Attributes => "special_attributes",
+            Self::FileSystem => "unsupported_file_system",
             Self::OutcomeUnknown | Self::SaveUnknown => "outcome_unknown",
             Self::Conflict => "conflict",
             Self::NoMatch => "no_match",
@@ -312,8 +315,9 @@ impl Kind {
             }
             Self::NoShell => {
                 "This server's SSH connection runs no commands (for example, a Git-only or \
-                 SFTP-only account), so Arcnix cannot read its processes, services, disks or logs. \
-                 Do not call those tools for it again; the file tools may still work."
+                 SFTP-only account), so Arcnix cannot read its processes, services, disks or logs, \
+                 or edit its files. Do not call those tools for it again; the tools that read files \
+                 may still work."
             }
             Self::NoFiles => {
                 "This server's SSH connection offers no file access (SFTP), so Arcnix cannot list \
@@ -324,8 +328,8 @@ impl Kind {
                 "Nothing was done: this account could not become administrator on the server."
             }
             Self::NoHelper => {
-                "The change was not saved: saving as root needs a Linux server with Python 3 in \
-                 /usr/bin. The file is as it was."
+                "The change was not saved: Arcnix needs a Linux server with Python 3 in /usr/bin to \
+                 save files. The file is as it was. Tell the person."
             }
             Self::HardLinked => {
                 "The change was not saved: the file has another name (a hard link), which would \
@@ -334,6 +338,11 @@ impl Kind {
             Self::Attributes => {
                 "The change was not saved: the file has special permissions, attributes or flags \
                  that would be lost. The file is as it was. Tell the person."
+            }
+            Self::FileSystem => {
+                "The change was not saved: the file is on a file system, such as a network share, \
+                 where Arcnix cannot make sure that who can open it stays the same. The file is as \
+                 it was. Tell the person."
             }
             Self::OutcomeUnknown => {
                 "The command was sent, but its result is not known: it may have run, or may still \
@@ -366,13 +375,13 @@ impl Kind {
                  administrator instead unless the person asks for that."
             }
             Self::AccessNotKept => {
-                "The change was not saved: the server could not keep the file's permissions, owner \
-                 or group. The file is as it was. Do not send the same change again: tell the \
+                "The change was not saved: the server could not keep the file's permissions, \
+                 owner, group or access control list. The file is as it was. Do not send the same change again: tell the \
                  person."
             }
             Self::AccessDiffers => {
-                "The file has the approved content, but its permissions, owner or group are not \
-                 what they were. Do not send the change again, and do not try to repair it by \
+                "The file has the approved content, but its permissions, owner, group or access \
+                 control list are not what they were. Do not send the change again, and do not try to repair it by \
                  yourself: tell the person to check the file."
             }
             Self::SaveUnknown => {

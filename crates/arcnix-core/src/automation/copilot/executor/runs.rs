@@ -273,7 +273,7 @@ pub struct Run<'a> {
     identity: &'a Identity,
     edits: Option<&'a Change>,
     administrator: bool,
-    root: bool,
+    root: Option<bool>,
     password: Option<&'a str>,
     timeout: Duration,
     ready_by: Instant,
@@ -292,8 +292,9 @@ impl<'a> Run<'a> {
     pub fn administrator(&self) -> bool {
         self.administrator
     }
-    /// Whether the card said that it runs as root: through sudo, or because the account is root.
-    pub fn as_root(&self) -> bool {
+    /// Whether the card said that it runs as root, through sudo or because the account is root.
+    /// `None` if the card said that nobody could tell.
+    pub fn root(&self) -> Option<bool> {
         self.root
     }
     pub fn password(&self) -> Option<&'a str> {
@@ -1017,7 +1018,12 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             identity: &identity,
             edits: card.work.change().map(Arc::as_ref),
             administrator: card.administrator,
-            root: card.administrator || card.privilege == Privilege::Root,
+            root: match card.privilege {
+                _ if card.administrator => Some(true),
+                Privilege::Root => Some(true),
+                Privilege::Account => Some(false),
+                Privilege::Unknown => None,
+            },
             password: ticket.password.as_ref().map(|password| password.0.as_str()),
             timeout: card.timeout,
             ready_by: ticket.ready_by,
