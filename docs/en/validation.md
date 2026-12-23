@@ -7,6 +7,7 @@
 - With the pinned runtime and a real command over SSH, the log lists a declined command, one that failed, one as administrator, one with an unknown outcome and one whose connection closed, and shows no part of their text, reason, output or password. An edit shows as saved, without its path or content.
 - Records from before this change are read, and the log is the same after a restart.
 - **Fixed before the first commit:** entries asked for within the same second were in random order.
+- **Fixed after the owner's review:** an operation of an account that is root itself was listed as if it had no special rights. The log now says **As root**, and says so when the privileges could not be checked or an earlier version did not record them. A History answer that arrives after the log was opened no longer shows beside it.
 - Not tested: a manual run of the graphical interface and a live model.
 
 ## Copilot File Edits, M2c, Access and Saving as Administrator (2026-12-23)
