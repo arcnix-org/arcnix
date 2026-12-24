@@ -3426,13 +3426,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// Changes the saved profile `server-1` into a WSL distribution's.
+    /// Changes the saved profile `server-1` into a WSL distribution's, as Arcnix saves one: at the
+    /// distribution's own address, whose host key is trusted.
     fn save_wsl(settings: &std::path::Path, name: &str, over_ssh: bool) {
         let store = ConfigStore::at(settings.to_path_buf());
         let mut config = store.load().unwrap();
         let profile = &mut config.servers[0];
         profile.wsl_distribution = Some(name.into());
         profile.wsl_use_ssh = over_ssh;
+        profile.host = crate::connection::wsl::profile_host(name).unwrap();
+        let (host, port) = (profile.host.clone(), profile.port);
+        if config.trusted_fingerprint(&host, port).is_none() {
+            config.trust_host(&host, port, &fingerprint(43)).unwrap();
+        }
         store.save(&config).unwrap();
     }
 
@@ -3549,6 +3555,7 @@ pub(crate) mod tests {
     #[test]
     fn without_the_build_feature_there_are_no_local_places() {
         let (mut host, _, _root) = host();
+        save_wsl(&host.settings, "Ubuntu", true);
         let before = host.target("server-1").unwrap().identity;
         save_wsl(&host.settings, "Ubuntu", false);
         for (server, local) in [

@@ -6,8 +6,9 @@ Behind the `copilot-local` feature, which is off by default and in every release
 
 - Tests cover that this computer, a WSL distribution and a server never share an identity, a conversation, a card or a read, also when the same WSL profile is switched between SSH and direct; that a local conversation has no command, edit or task tools whatever the build allows for servers; and that the check before a command or edit refuses a local place.
 - Leaving the desktop, returning to it and closing it: waiting work ends, a read from before is not sent after, and coming back starts anew. Servers stay connected in the background as before.
+- **Root is refused.** A local place opened as user ID 0 has no identity, whatever the account is called, so Copilot does not work there.
 - **SSH is unchanged.** A server's identity is compared with a digest computed separately, so existing conversations stay valid. The suites pass in all five earlier feature sets, and in two with `copilot-local`.
-- On macOS ARM64: 903 core tests, 339 desktop tests without the feature and 343 with it, the runtime, command, edit and read integration suites, and the panel tests with the real runtime.
+- On macOS ARM64: 905 core tests, 339 desktop tests without the feature and 343 with it, the runtime, command, edit and read integration suites, and the panel tests with the real runtime.
 - Not tested: the panel in the running app on a real desktop. WSL is not part of this step.
 
 ## Copilot Logs on More Servers, M2d (2026-12-23)
