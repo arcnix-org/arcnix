@@ -6,7 +6,6 @@
 //! or repeat.
 use arcnix_core::automation::copilot::executor::Privilege;
 use arcnix_core::automation::copilot::journal::{Logged, State as Journaled, Work};
-use arcnix_core::automation::copilot::servers;
 
 use super::copilot_runs::finish_text;
 use crate::i18n::desktop as i18n;
@@ -23,7 +22,7 @@ pub(super) const AVAILABLE: bool = super::COPILOT_COMMANDS || super::COPILOT_EDI
 /// log.
 fn logged(s: &State) -> Option<Vec<Logged>> {
     let log = s.copilot.log.as_ref()?;
-    let identity = selected_profile(s).and_then(|profile| servers::identity(&s.config, profile));
+    let identity = super::copilot_local::selected(s).map(|target| target.identity);
     Some(
         identity
             .and_then(|identity| log.get(identity.as_str()).cloned())
@@ -188,7 +187,10 @@ mod tests {
 
     fn identity(bench: &Bench) -> String {
         bench.ui.state.with(|s| {
-            let identity = servers::identity(&s.config, &s.config.servers[0]);
+            let identity = arcnix_core::automation::copilot::servers::identity(
+                &s.config,
+                &s.config.servers[0],
+            );
             identity.unwrap().as_str().to_owned()
         })
     }

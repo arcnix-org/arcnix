@@ -4511,6 +4511,9 @@ Copilot 只联系这里选择的服务商。它在启动时以及首次打开对
 关闭 Copilot	Close Copilot
 给 Copilot 发消息	Message the copilot
 询问关于这台服务器的问题	Ask about this server
+询问关于这台电脑的问题	Ask about this computer
+位置	Place
+询问关于此 WSL 发行版的问题	Ask about this WSL distribution
 发送	Send
 补充	Steer
 输入 token	Tokens in
@@ -4548,6 +4551,11 @@ Copilot 暂不支持这个平台。	The copilot is not available on this platfor
 Copilot 已在另一个 Arcnix 窗口中打开。	The copilot is open in another Arcnix window.
 正在启动 Copilot…	Starting the copilot…
 这台服务器未连接。之前的消息仍可查看。	This server is not connected. Earlier messages stay readable.
+Arcnix 暂时无法检查这里的文件，因此不会发送此内容。	Arcnix cannot check files here yet, so it does not send this.
+打开此 WSL 发行版后即可使用 Copilot。	Open this WSL distribution to use the copilot.
+Copilot 暂时无法在这台电脑上使用。	The copilot cannot work on this computer yet.
+打开这台电脑的桌面后即可使用 Copilot。之前的消息仍可查看。	Open this computer's desktop to use the copilot. Earlier messages stay readable.
+打开此 WSL 发行版后即可使用 Copilot。之前的消息仍可查看。	Open this WSL distribution to use the copilot. Earlier messages stay readable.
 正在重新连接 Copilot 的工具…	Reconnecting the copilot's tools…
 这个文件名看起来可能包含机密信息。请先检查内容再决定是否允许。	This file's name suggests it holds secrets. Check the content before allowing.
 这个请求是针对另一台服务器或另一个账号发出的。请拒绝。	This request was made for another server or account. Decline it.
@@ -4581,6 +4589,8 @@ Copilot 请求重复一次服务器读取，但 Arcnix 无法将其与此对话�
 文件夹列表	Folder listing
 终端输出	Terminal output
 正在查看服务器…	Looking at the server…
+正在查看这台电脑…	Looking at this computer…
+正在查看此 WSL 发行版…	Looking at this WSL distribution…
 正在读取进程列表…	Reading the process list…
 正在读取服务…	Reading the services…
 正在检查服务…	Checking a service…
@@ -4601,6 +4611,8 @@ Copilot 运行时还可能在内容发送给服务商之前隐藏较长的十六
 对话标题	Conversation title
 关闭历史	Close History
 还没有与此服务器的对话。	No conversations with this server yet.
+还没有与这台电脑的对话。	No conversations with this computer yet.
+还没有与此 WSL 发行版的对话。	No conversations with this WSL distribution yet.
 此对话的部分较早消息过长，无法再次显示。	Some earlier messages of this conversation are too long to show again.
 无法加载此对话的较早消息。	The earlier messages of this conversation could not be loaded.
 此对话属于该服务器之前的身份，作为只读记录保留。	This conversation belongs to the server's previous identity. It is kept as read-only history.
@@ -4627,10 +4639,13 @@ Copilot 运行时还可能在内容发送给服务商之前隐藏较长的十六
 日志按当前筛选显示的全部行。	Every line Logs shows with its current filter.
 服务列表中选中的行。	The selected row of Services.
 服务器上已保存的整个文件。	The whole file, as saved on the server.
+这台电脑上已保存的整个文件。	The whole file, as saved on this computer.
+此 WSL 发行版上已保存的整个文件。	The whole file, as saved on this WSL distribution.
 就整个文件询问 Copilot	Ask Copilot about the whole file
 就显示的全部日志行询问 Copilot	Ask Copilot about all lines shown
 没有可发送的内容。	There is nothing to send.
 Arcnix 未连接到此服务器，无法对其脱敏。请重新连接后再添加。	Arcnix is not connected to this server, so it cannot redact this. Reconnect and add it again.
+Copilot 只在此工作区打开并显示在前台时可用。请打开它后再添加。	The copilot works here only while this workspace is open in front. Open it and add this again.
 Arcnix 从不发送此文件。	Arcnix never sends this file.
 此文件不是文本。	This file is not text.
 此路径经过链接，Arcnix 不会发送。请对它指向的文件使用“询问 Copilot”。	This path goes through a link, so Arcnix does not send it. Ask Copilot on the file it leads to.

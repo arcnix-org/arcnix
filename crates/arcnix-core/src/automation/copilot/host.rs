@@ -22,6 +22,7 @@ use super::connection::Event;
 use super::conversations::{Index, Refused, Standing};
 use super::executor::{self, Card, Decision, Kind, RunCard, ToolClass, ToolHost};
 use super::journal::Journal;
+use super::locals::{self, Local, Place, Site};
 use super::reader::{ReadDone, RunNews};
 use super::redaction::Redactor;
 use super::runtime::{Layout, Snapshot};
@@ -30,7 +31,7 @@ use super::servers::{self, Identity};
 use super::session::{Blocked, SendError};
 use super::settings::freshness;
 use super::worker::{Bound, Carried, Checks, Item, Question, RerunCard, Sent, Worker};
-use crate::config::model::ServerProfile;
+use crate::config::model::AppConfig;
 use crate::config::store::ConfigStore;
 
 /// What the panel asks for.
@@ -103,6 +104,13 @@ pub enum Command {
         server: String,
         generation: Option<u64>,
         authenticated: Option<Identity>,
+    },
+    /// A local place's workspace opened (M3b): what `server` names is `local`, not a server. Sent
+    /// before its [`Command::Connected`]. Refused in a build that does not let the copilot work
+    /// with local places.
+    Local {
+        server: String,
+        local: Local,
     },
     /// The server's settings may have changed: sessions whose tools no longer match are
     /// unregistered until their next message.
@@ -188,6 +196,8 @@ pub enum Refusal {
     UnknownServer,
     /// The server's host key is not trusted, so it has no identity.
     Untrusted,
+    /// A WSL distribution not opened since Arcnix started, so its identity is not known.
+    NotOpened,
     Config(String),
     Index(String),
     Open(String),
@@ -207,6 +217,7 @@ impl Refusal {
             Self::Untrusted => {
                 "Connect to this server once and trust its host key to use the copilot.".into()
             }
+            Self::NotOpened => NOT_OPENED.into(),
             Self::Config(error) | Self::Index(error) | Self::Open(error) | Self::Stopped(error) => {
                 error.clone()
             }
@@ -238,9 +249,14 @@ pub enum Done {
     Nothing,
 }
 
+/// Why a WSL distribution's conversations cannot be used yet. Arcnix never starts one for this.
+pub const NOT_OPENED: &str = "Open this WSL distribution to use the copilot.";
 /// Why an attachment was skipped.
+pub const NO_LOCAL_FILES: &str = "Arcnix cannot check files here yet, so it does not send this.";
 pub const NOT_CONNECTED: &str =
     "Arcnix is not connected to this server, so it cannot redact this. Reconnect and add it again.";
+/// The same for a local place.
+pub const NOT_IN_FRONT: &str = "The copilot works here only while this workspace is open in front. Open it and add this again.";
 pub const NEVER_SENT: &str = "Arcnix never sends this file.";
 pub const THROUGH_A_LINK: &str = "This path goes through a link, so Arcnix does not send it. Ask Copilot on the file it leads to.";
 pub const PATH_UNCHECKED: &str =
@@ -269,9 +285,11 @@ pub struct ConversationView {
     pub other_provider: Option<String>,
 }
 
-/// The server as the saved configuration has it now.
+/// The server as the saved configuration has it now, or a local place as its workspace found it.
 struct Target {
-    profile: ServerProfile,
+    server: String,
+    account: String,
+    place: Place,
     identity: Identity,
     tools: BTreeMap<String, ToolClass>,
 }
@@ -296,6 +314,9 @@ pub struct Host<H: ToolHost> {
     transports: HashMap<String, Option<executor::Identity>>,
     /// What this build lets the copilot ask for: no session registers the tools of any other.
     gates: servers::Gates,
+    /// The local places opened since Arcnix started (M3b), by the id of their target. `None` in a
+    /// build that does not let the copilot work with them.
+    locals: Option<HashMap<String, Local>>,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -403,7 +424,15 @@ impl<H: ToolHost> Host<H> {
             returned: HashMap::new(),
             transports: HashMap::new(),
             gates: servers::Gates::default(),
+            locals: None,
         }
+    }
+
+    /// Lets the copilot work with this computer and WSL distributions (M3b), each once its
+    /// workspace opened. They register the tools of [`locals::tools`], whatever servers may do.
+    pub fn with_locals(mut self, locals: bool) -> Self {
+        self.locals = locals.then(HashMap::new);
+        self
     }
 
     /// Lets this host register the command tool where a server allows it, and run what the person
@@ -516,10 +545,9 @@ impl<H: ToolHost> Host<H> {
                 config
                     .servers
                     .iter()
-                    .filter_map(|profile| {
-                        let identity = servers::identity(&config, profile)?;
-                        Some((profile.id.clone(), identity))
-                    })
+                    .map(|profile| profile.id.as_str())
+                    .chain(self.locals.iter().flatten().map(|(id, _)| id.as_str()))
+                    .filter_map(|id| Some((id.to_owned(), self.find(&config, id).ok()?.identity)))
                     .collect()
             })
             .unwrap_or_default();
@@ -535,17 +563,41 @@ impl<H: ToolHost> Host<H> {
         let config = ConfigStore::at(self.settings.clone())
             .load()
             .map_err(|error| Refusal::Config(format!("{error:#}")))?;
-        let profile = config
-            .servers
-            .iter()
-            .find(|profile| profile.id == server)
-            .cloned()
-            .ok_or(Refusal::UnknownServer)?;
-        let identity = servers::identity(&config, &profile).ok_or(Refusal::Untrusted)?;
+        self.find(&config, server)
+    }
+
+    /// What `server` names now. A server is known by its saved profile and trusted host key only,
+    /// and a local place by what its workspace found only: neither ever stands in for the other. A
+    /// WSL profile is one or the other by how it is saved to connect now.
+    fn find(&self, config: &AppConfig, server: &str) -> Result<Target, Refusal> {
+        let profile = config.servers.iter().find(|profile| profile.id == server);
+        if let Some(opened) = &self.locals {
+            let distribution = profile.and_then(|profile| profile.direct_wsl());
+            let local = opened.get(server).filter(|local| match &local.site {
+                Site::Computer => profile.is_none(),
+                Site::Wsl(name) => distribution == Some(name),
+            });
+            if let Some(local) = local {
+                let place = local.place();
+                return Ok(Target {
+                    server: server.to_owned(),
+                    account: local.account.clone(),
+                    place,
+                    identity: local.identity(server),
+                    tools: locals::tools(place).unwrap_or_default(),
+                });
+            }
+            if distribution.is_some() {
+                return Err(Refusal::NotOpened);
+            }
+        }
+        let profile = profile.ok_or(Refusal::UnknownServer)?;
         Ok(Target {
+            server: server.to_owned(),
+            account: profile.username.clone(),
+            place: Place::Server,
+            identity: servers::identity(config, profile).ok_or(Refusal::Untrusted)?,
             tools: servers::tools(self.gates),
-            identity,
-            profile,
         })
     }
 
@@ -553,7 +605,7 @@ impl<H: ToolHost> Host<H> {
     /// another host, port, account or host key serves no read until the server connects again.
     fn connection(&self, target: &Target) -> Option<(u64, Identity)> {
         self.ssh
-            .get(&target.profile.id)
+            .get(&target.server)
             .cloned()
             .flatten()
             .filter(|(_, authenticated)| *authenticated == target.identity)
@@ -562,8 +614,8 @@ impl<H: ToolHost> Host<H> {
     fn executor_identity(&self, target: &Target) -> executor::Identity {
         let connection = self.connection(target);
         executor::Identity {
-            server: target.profile.id.clone(),
-            account: target.profile.username.clone(),
+            server: target.server.clone(),
+            account: target.account.clone(),
             ssh_generation: connection.as_ref().map(|(generation, _)| *generation),
             authenticated: connection.map(|(_, authenticated)| authenticated),
         }
@@ -625,7 +677,8 @@ impl<H: ToolHost> Host<H> {
                 let bound = Bound {
                     conversation: session.clone(),
                     server: server.to_owned(),
-                    account: target.profile.username.clone(),
+                    account: target.account.clone(),
+                    place: target.place,
                 };
                 self.worker
                     .show_to_read(&session, bound)
@@ -670,7 +723,7 @@ impl<H: ToolHost> Host<H> {
             .map_err(|refused| Refusal::Send(SendError::Blocked(Blocked::Conversation(refused))))?;
         let binding = Binding {
             identity: target.identity.clone(),
-            account: target.profile.username.clone(),
+            account: target.account.clone(),
             tools: target.tools.clone(),
         };
         if self.bindings.get(session) == Some(&binding)
@@ -684,8 +737,9 @@ impl<H: ToolHost> Host<H> {
         self.bindings.remove(session);
         let bound = Bound {
             conversation: session.to_owned(),
-            server: target.profile.id.clone(),
-            account: target.profile.username.clone(),
+            server: target.server.clone(),
+            account: target.account.clone(),
+            place: target.place,
         };
         let identity = self.executor_identity(target);
         self.worker
@@ -795,11 +849,15 @@ impl<H: ToolHost> Host<H> {
                     .pool()
                     .host()
                     .current_secrets(&self.executor_identity(&target));
+                let not_connected = match target.place {
+                    Place::Server => NOT_CONNECTED,
+                    Place::Computer | Place::Wsl => NOT_IN_FRONT,
+                };
                 let attachment = match secrets {
                     None => Attachment::skipped(
                         source,
                         &label,
-                        NOT_CONNECTED,
+                        not_connected,
                         &Redactor::new([]),
                         target.identity,
                         &recipient,
@@ -808,9 +866,17 @@ impl<H: ToolHost> Host<H> {
                         let redactor = Redactor::new(secrets);
                         // The never-sent list holds for every entry point that names a file
                         // (review 4): Files and the editor alike.
-                        let excluded = matches!(source, Source::File | Source::Editor)
-                            && server_tools::excluded(&label);
+                        let file = matches!(source, Source::File | Source::Editor);
+                        let excluded = file && server_tools::excluded(&label);
                         match content {
+                            _ if file && target.place != Place::Server => Attachment::skipped(
+                                source,
+                                &label,
+                                NO_LOCAL_FILES,
+                                &redactor,
+                                target.identity,
+                                &recipient,
+                            ),
                             _ if excluded => Attachment::skipped(
                                 source,
                                 &label,
@@ -980,6 +1046,20 @@ impl<H: ToolHost> Host<H> {
                 self.retire_transports(&server, target.as_ref().ok());
                 Ok(Done::Nothing)
             }
+            Command::Local { server, local } => {
+                let Some(locals) = &mut self.locals else {
+                    return Err(Refusal::UnknownServer);
+                };
+                if locals.insert(server.clone(), local.clone()) != Some(local) {
+                    // Another distribution or account under the same id: nothing bound to the one
+                    // before may go on, whatever connection was reported.
+                    self.ssh.remove(&server);
+                    for session in self.worker.sessions_of(&server) {
+                        self.refresh_session(&session);
+                    }
+                }
+                Ok(Done::Nothing)
+            }
             Command::Refresh { server } => {
                 for session in self.worker.sessions_of(&server) {
                     self.refresh_session(&session);
@@ -1022,7 +1102,7 @@ impl<H: ToolHost> Host<H> {
         {
             let connection = self.connection(target);
             self.worker
-                .identity_changed(server, &target.profile.username, connection);
+                .identity_changed(server, &target.account, connection);
         }
     }
 
@@ -1157,6 +1237,7 @@ pub(crate) mod tests {
     use super::super::session::tests::{World, faithful, methods, runtime};
     use super::super::testing::Gate;
     use super::*;
+    use crate::config::model::ServerProfile;
 
     struct NoTools;
     impl ToolHost for NoTools {
@@ -3322,5 +3403,232 @@ pub(crate) mod tests {
             pool(&disks, "\"pool\":"),
             pool(&disks, "\"pools\":[{\"path\":")
         );
+    }
+
+    const COMPUTER: &str = "@local-macos";
+
+    fn local(site: Site, unique: &str, account: &str) -> Local {
+        Local::new(site, unique, 501, account).unwrap()
+    }
+
+    fn this_computer(account: &str) -> Local {
+        local(Site::Computer, "machine-1", account)
+    }
+
+    fn ubuntu(unique: &str) -> Local {
+        local(Site::Wsl("Ubuntu".into()), unique, "alice")
+    }
+
+    fn opened(server: &str, local: Local) -> Command {
+        Command::Local {
+            server: server.into(),
+            local,
+        }
+    }
+
+    /// Changes the saved profile `server-1` into a WSL distribution's.
+    fn save_wsl(settings: &std::path::Path, name: &str, over_ssh: bool) {
+        let store = ConfigStore::at(settings.to_path_buf());
+        let mut config = store.load().unwrap();
+        let profile = &mut config.servers[0];
+        profile.wsl_distribution = Some(name.into());
+        profile.wsl_use_ssh = over_ssh;
+        store.save(&config).unwrap();
+    }
+
+    fn started<H: ToolHost>(host: &mut Host<H>, server: &str) -> String {
+        match host.handle(send(host, server, None)) {
+            Ok(Done::Shown(session)) => session,
+            other => panic!("a new conversation with {server}: {other:?}"),
+        }
+    }
+
+    /// M3b: this computer has conversations of its own, listed nowhere else, and a server has
+    /// none of them, whichever id is asked with. A message shown for one is refused for the other.
+    #[test]
+    fn a_local_place_and_a_server_share_no_conversation() {
+        let (host, asked, _root) = host();
+        let mut host = host.with_locals(true);
+        host.handle(opened(COMPUTER, this_computer("alice")))
+            .unwrap();
+        let server = started(&mut host, "server-1");
+        let computer = started(&mut host, COMPUTER);
+        let listed = |host: &Host<NoTools>, of: &str| -> Vec<(String, bool)> {
+            let current = |c: Listed| (c.session, c.read_only.is_none());
+            host.listed(of).into_iter().map(current).collect()
+        };
+        assert_eq!(listed(&host, COMPUTER), [(computer.clone(), true)]);
+        assert!(!listed(&host, "server-1").iter().any(|c| c.0 == computer));
+        for (of, session) in [("server-1", &computer), (COMPUTER, &server)] {
+            assert!(host.handle(send(&host, of, Some(session))).is_err());
+            let open = Command::Open {
+                server: of.into(),
+                session: Some(session.clone()),
+            };
+            assert!(host.handle(open).is_err());
+        }
+        // What the panel showed for the server does not send to this computer.
+        let Command::Send { expected, .. } = send(&host, "server-1", None) else {
+            unreachable!()
+        };
+        let crossed = Command::Send {
+            server: COMPUTER.into(),
+            session: None,
+            text: "hello".into(),
+            expected,
+            context: None,
+            attachments: Vec::new(),
+        };
+        assert_eq!(host.handle(crossed), Err(Refusal::Moved));
+
+        // Each is told its own tools, in its own words.
+        let asked = asked.lock().unwrap();
+        let registered: Vec<&Value> = asked
+            .iter()
+            .filter(|(method, _)| method == "peer/tools/register")
+            .map(|(_, params)| &params["tools"])
+            .collect();
+        assert_eq!(registered.len(), 2);
+        assert!(registered[0].to_string().contains("this server"));
+        assert!(!registered[1].to_string().contains("server\""));
+        assert!(!registered[1].to_string().contains("this server"));
+        assert!(registered[1].to_string().contains("this computer"));
+    }
+
+    /// M3b: whatever a build lets servers do, a local place registers no tool that changes it.
+    #[test]
+    fn a_local_place_registers_no_task_command_or_edit() {
+        let (host, asked, _root) = host();
+        let journal = Journal::open(&host.layout.journal(), 1).unwrap();
+        let journal = Arc::new(Mutex::new(journal));
+        let mut host = host
+            .with_locals(true)
+            .with_changes(true)
+            .with_commands(Arc::clone(&journal))
+            .with_edits(journal);
+        save_wsl(&host.settings, "Ubuntu", false);
+        host.handle(opened(COMPUTER, this_computer("alice")))
+            .unwrap();
+        host.handle(opened("server-1", ubuntu("id-1"))).unwrap();
+        for (server, place) in [(COMPUTER, Place::Computer), ("server-1", Place::Wsl)] {
+            started(&mut host, server);
+            let asked = asked.lock().unwrap();
+            let (_, params) = asked
+                .iter()
+                .rfind(|(method, _)| method == "peer/tools/register")
+                .unwrap();
+            let names: Vec<&str> = params["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect();
+            let expected = locals::tools(place).unwrap();
+            assert_eq!(names, expected.keys().collect::<Vec<_>>());
+            for tool in [servers::TASK_TOOL, servers::RUN_TOOL, servers::EDIT_TOOL] {
+                assert!(!names.contains(&tool), "{tool}");
+            }
+        }
+        // Were a card ever approved, the step that sends a command would refuse it too: it knows
+        // saved servers only.
+        let authority = authority(host.settings.clone(), host.snapshot.clone());
+        for server in [COMPUTER, "server-1"] {
+            let target = host.target(server).unwrap();
+            let identity = executor::Identity {
+                server: server.into(),
+                account: target.account,
+                ssh_generation: Some(1),
+                authenticated: Some(target.identity),
+            };
+            assert_eq!(authority(&identity), Err(Kind::IdentityChanged));
+        }
+    }
+
+    /// M3b: a build without local places has none, whatever it is told, and a saved WSL profile is
+    /// what it always was there.
+    #[test]
+    fn without_the_build_feature_there_are_no_local_places() {
+        let (mut host, _, _root) = host();
+        let before = host.target("server-1").unwrap().identity;
+        save_wsl(&host.settings, "Ubuntu", false);
+        for (server, local) in [
+            (COMPUTER, this_computer("alice")),
+            ("server-1", ubuntu("id-1")),
+        ] {
+            assert_eq!(
+                host.handle(opened(server, local)),
+                Err(Refusal::UnknownServer)
+            );
+        }
+        assert_eq!(host.target(COMPUTER).err(), Some(Refusal::UnknownServer));
+        assert_eq!(host.target("server-1").unwrap().identity, before);
+        assert_eq!(host.destination("").identities.len(), 1);
+    }
+
+    /// M3b: a WSL profile is a server while it connects over SSH, and the distribution itself
+    /// while it is opened directly. Neither has the other's conversations, one not opened yet has
+    /// no identity, and a distribution installed again under the same name is another.
+    #[test]
+    fn a_wsl_profile_is_a_server_or_a_distribution_never_both() {
+        let (host, _, _root) = host();
+        let mut host = host.with_locals(true);
+        save_wsl(&host.settings, "Ubuntu", true);
+        let over_ssh = started(&mut host, "server-1");
+        let server = host.target("server-1").unwrap().identity;
+
+        save_wsl(&host.settings, "Ubuntu", false);
+        assert_eq!(host.target("server-1").err(), Some(Refusal::NotOpened));
+        assert!(host.destination("").identities.is_empty());
+        assert!(
+            host.handle(send(&host, "server-1", Some(&over_ssh)))
+                .is_err()
+        );
+
+        host.handle(opened("server-1", ubuntu("id-1"))).unwrap();
+        let direct = started(&mut host, "server-1");
+        let read_only = |host: &Host<NoTools>, session: &str| {
+            let listed = host.listed("server-1");
+            let found = listed.iter().find(|c| c.session == session).unwrap();
+            found.read_only.is_some()
+        };
+        assert!(read_only(&host, &over_ssh) && !read_only(&host, &direct));
+
+        // Another distribution's workspace says nothing about this profile's.
+        save_wsl(&host.settings, "Debian", false);
+        assert_eq!(host.target("server-1").err(), Some(Refusal::NotOpened));
+        save_wsl(&host.settings, "Ubuntu", false);
+        assert!(!read_only(&host, &direct));
+
+        // Installed again: the same name, another id.
+        host.handle(opened("server-1", ubuntu("id-2"))).unwrap();
+        assert!(read_only(&host, &direct));
+        assert!(!host.view("server-1", &direct).registered);
+
+        // Over SSH again: the server's own conversation, and not the distribution's.
+        save_wsl(&host.settings, "Ubuntu", true);
+        assert_eq!(host.target("server-1").unwrap().identity, server);
+        assert!(!read_only(&host, &over_ssh) && read_only(&host, &direct));
+    }
+
+    /// M3b: another account or machine under the same id ends what the earlier one was connected
+    /// as, before any connection is reported again.
+    #[test]
+    fn a_changed_local_place_keeps_no_connection() {
+        let (host, _, _root) = host();
+        let mut host = host.with_locals(true);
+        let connection = |host: &Host<NoTools>| {
+            let target = host.target(COMPUTER).unwrap();
+            host.connection(&target).map(|(generation, _)| generation)
+        };
+        host.handle(opened(COMPUTER, this_computer("alice")))
+            .unwrap();
+        host.handle(connected(&host, COMPUTER, 3)).unwrap();
+        assert_eq!(connection(&host), Some(3));
+        // Opened again unchanged: nothing ends.
+        host.handle(opened(COMPUTER, this_computer("alice")))
+            .unwrap();
+        assert_eq!(connection(&host), Some(3));
+        host.handle(opened(COMPUTER, this_computer("bob"))).unwrap();
+        assert_eq!(connection(&host), None);
     }
 }

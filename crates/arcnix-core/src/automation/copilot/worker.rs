@@ -27,6 +27,7 @@ use super::executor::{
     self, Admitted, Approval, Approved, Card, Commands, Context, Decision, Doubt, Executor,
     Handled, Kind, Output, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
 };
+use super::locals::Place;
 use super::protocol::{SteerDropped, TurnTerminal, user_rows};
 use super::reader::{Pool, ReadDone, RunDone, RunNews};
 use super::runtime::{Layout, Snapshot};
@@ -614,6 +615,8 @@ pub struct Bound {
     pub conversation: String,
     pub server: String,
     pub account: String,
+    /// What kind of place it is about: how its tools are described.
+    pub place: Place,
 }
 
 /// Why a conversation could not be opened.
@@ -762,8 +765,15 @@ impl<H: ToolHost> Worker<H> {
             return Err(OpenFailed::Retired);
         }
         let opening = index.opening(session_id).map_err(OpenFailed::Refused)?;
-        let opened = session::open(&self.connection, session_id, &opening, &tools, CALL_TIMEOUT)
-            .map_err(OpenFailed::Open)?;
+        let opened = session::open(
+            &self.connection,
+            session_id,
+            &opening,
+            &tools,
+            bound.place,
+            CALL_TIMEOUT,
+        )
+        .map_err(OpenFailed::Open)?;
         index
             .opened(session_id, opened.tool_list_version, opened.cursor)
             .map_err(|error| OpenFailed::Index(error.to_string()))?;
@@ -1821,6 +1831,7 @@ mod tests {
         let permitted = all_tools();
         let ticket = worker.ticket(&a).unwrap();
         let context = Context {
+            place: None,
             system: Some("Linux".into()),
             window: Some("monitor".into()),
             service: Some("syncthing@alice.service".into()),
@@ -1939,6 +1950,7 @@ mod tests {
             .unwrap();
         let ticket = worker.ticket(&a).unwrap();
         let given = Context {
+            place: None,
             system: Some("Linux".into()),
             window: Some("files".into()),
             service: Some("s3cret.service".into()),
@@ -2335,6 +2347,7 @@ mod tests {
             conversation: world.a.clone(),
             server: "server-1".into(),
             account: "deploy".into(),
+            place: Place::Server,
         }
     }
 

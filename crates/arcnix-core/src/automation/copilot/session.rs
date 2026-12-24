@@ -28,6 +28,7 @@ use super::args::{
 use super::connection::{CallError, Connection};
 use super::conversations::{Cursor, Index, Opening, Refused};
 use super::executor::{Registration, ToolClass};
+use super::locals::Place;
 use super::runtime::{Layout, Snapshot};
 use super::servers::Identity;
 use super::settings::freshness;
@@ -51,7 +52,8 @@ pub fn model_name(tool: &str) -> String {
 /// confirmed by Arcnix's own card; drafts `act`; commands and file edits are `destructive` and
 /// confirmed by Arcnix's own card; everything else reads metadata.
 /// `runs` is whether the session can ask to run commands: the command draft says what to use when.
-fn declaration(tool: &str, class: ToolClass, runs: bool) -> Value {
+/// They are written about a server, and say so of `place` instead when it is another.
+fn declaration(tool: &str, class: ToolClass, runs: bool, place: Place) -> Value {
     let (description, input_schema) = schema(tool, runs);
     let mut declaration = json!({
         "name": tool,
@@ -72,6 +74,8 @@ fn declaration(tool: &str, class: ToolClass, runs: bool) -> Value {
         declaration["outward"] = json!(true);
         declaration["confirm"] = json!("app");
     }
+    place.describes(&mut declaration["description"]);
+    place.describes(&mut declaration["input_schema"]);
     declaration
 }
 
@@ -308,14 +312,18 @@ fn schema(tool: &str, runs: bool) -> (&'static str, Value) {
 
 /// `peer/tools/register` for a host session: no `peer`, the permitted tools, exactly the generic
 /// tools, and the limits.
-pub fn register_params(session_id: &str, tools: &BTreeMap<String, ToolClass>) -> Value {
+pub fn register_params(
+    session_id: &str,
+    tools: &BTreeMap<String, ToolClass>,
+    place: Place,
+) -> Value {
     let runs = tools.contains_key(super::servers::RUN_TOOL);
     json!({
         "session_id": session_id,
         "profile_id": PROFILE,
         "tools": tools
             .iter()
-            .map(|(tool, class)| declaration(tool, *class, runs))
+            .map(|(tool, class)| declaration(tool, *class, runs, place))
             .collect::<Vec<_>>(),
         "generic_tools": GENERIC_TOOLS,
         "call_timeout_ms": CALL_TIMEOUT_MS,
@@ -366,7 +374,9 @@ pub fn check_register_answer(
         if !seen.insert(name) {
             return Err(format!("the answer lists {name} twice"));
         }
-        let expected = declaration(name, *class, tools.contains_key(super::servers::RUN_TOOL));
+        // Only the gating is compared, which is the same for every place.
+        let runs = tools.contains_key(super::servers::RUN_TOOL);
+        let expected = declaration(name, *class, runs, Place::Server);
         let gating =
             |value: &Value, key: &str, default: Value| value.get(key).cloned().unwrap_or(default);
         if tool.get("model_name") != Some(&json!(model_name(name)))
@@ -422,13 +432,15 @@ pub struct Opened {
 }
 
 /// Opens `session_id` on `connection` as `opening` says (see [`Index::opening`]) and registers
-/// `tools`. A new session's kernel list is set and read back; an existing one's is checked against
-/// its saved version and never set again, and events replay after its saved cursor.
+/// `tools`, described for `place`. A new session's kernel list is set and read back; an existing
+/// one's is checked against its saved version and never set again, and events replay after its
+/// saved cursor.
 pub fn open(
     connection: &Connection,
     session_id: &str,
     opening: &Opening,
     tools: &BTreeMap<String, ToolClass>,
+    place: Place,
     timeout: Duration,
 ) -> Result<Opened, OpenError> {
     let call = |method: &'static str, params: Value| {
@@ -469,7 +481,10 @@ pub fn open(
         }
     };
     let generation = connection.generation();
-    let answer = call("peer/tools/register", register_params(session_id, tools))?;
+    let answer = call(
+        "peer/tools/register",
+        register_params(session_id, tools, place),
+    )?;
     let version =
         check_register_answer(&answer, session_id, tools).map_err(OpenError::Registration)?;
     Ok(Opened {
@@ -767,7 +782,7 @@ pub(crate) mod tests {
             tasks: true,
             ..Default::default()
         });
-        let params = register_params(SESSION, &tools);
+        let params = register_params(SESSION, &tools, Place::Server);
         let declared = params["tools"].as_array().unwrap();
         assert_eq!(declared.len(), M1_TOOLS.len() + 1);
         let task = declared
@@ -789,7 +804,7 @@ pub(crate) mod tests {
 
     #[test]
     fn declarations_follow_each_tools_class() {
-        let params = register_params(SESSION, &all_tools());
+        let params = register_params(SESSION, &all_tools(), Place::Server);
         let tools = params["tools"].as_array().unwrap();
         assert_eq!(tools.len(), M1_TOOLS.len());
         let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
@@ -833,6 +848,7 @@ pub(crate) mod tests {
                     commands,
                     edits: true,
                 }),
+                Place::Server,
             );
             let tools = params["tools"].as_array().unwrap().clone();
             let tool = tools.into_iter().find(|tool| tool["name"] == name)?;
@@ -868,7 +884,7 @@ pub(crate) mod tests {
     #[test]
     fn a_registration_answer_must_match_what_was_asked() {
         let tools = all_tools();
-        let params = register_params(SESSION, &tools);
+        let params = register_params(SESSION, &tools, Place::Server);
         let good = registered(&params, 2);
         assert_eq!(check_register_answer(&good, SESSION, &tools), Ok(2));
 
@@ -935,7 +951,15 @@ pub(crate) mod tests {
     fn a_new_session_sets_its_kernel_tools_then_registers() {
         let (connection, asked) = runtime(Box::new(faithful));
         let tools = all_tools();
-        let opened = open(&connection, SESSION, &Opening::New, &tools, TIMEOUT).unwrap();
+        let opened = open(
+            &connection,
+            SESSION,
+            &Opening::New,
+            &tools,
+            Place::Server,
+            TIMEOUT,
+        )
+        .unwrap();
         assert_eq!(opened.tool_list_version, 3);
         assert_eq!(
             opened.cursor,
@@ -978,6 +1002,7 @@ pub(crate) mod tests {
             SESSION,
             &existing(3, Some(cursor.clone())),
             &tools,
+            Place::Server,
             TIMEOUT,
         )
         .unwrap();
@@ -993,7 +1018,14 @@ pub(crate) mod tests {
 
         let (connection, asked) = runtime(Box::new(faithful));
         assert!(matches!(
-            open(&connection, SESSION, &existing(2, None), &tools, TIMEOUT),
+            open(
+                &connection,
+                SESSION,
+                &existing(2, None),
+                &tools,
+                Place::Server,
+                TIMEOUT
+            ),
             Err(OpenError::ToolList(_))
         ));
         assert!(
@@ -1015,7 +1047,14 @@ pub(crate) mod tests {
             _ => faithful(method, params),
         }));
         assert!(matches!(
-            open(&connection, SESSION, &Opening::New, &tools, TIMEOUT),
+            open(
+                &connection,
+                SESSION,
+                &Opening::New,
+                &tools,
+                Place::Server,
+                TIMEOUT
+            ),
             Err(OpenError::ToolList(_))
         ));
         assert!(!methods(&asked).iter().any(|m| m == "peer/tools/register"));
@@ -1034,7 +1073,14 @@ pub(crate) mod tests {
             _ => faithful(method, params),
         }));
         assert!(matches!(
-            open(&connection, SESSION, &Opening::New, &fewer, TIMEOUT),
+            open(
+                &connection,
+                SESSION,
+                &Opening::New,
+                &fewer,
+                Place::Server,
+                TIMEOUT
+            ),
             Err(OpenError::Registration(_))
         ));
     }

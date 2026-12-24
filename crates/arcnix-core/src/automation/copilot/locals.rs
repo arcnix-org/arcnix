@@ -1,0 +1,314 @@
+//! The places the copilot works with that Arcnix does not reach over SSH (Octos M3b): this
+//! computer, and a WSL distribution opened directly.
+//!
+//! They have no saved host key, so [`super::servers::identity`] has nothing for them. A [`Local`]
+//! gives them an identity of their own: a digest of the target's id, the machine's or the
+//! distribution's own unique id, and the account. It is made in another domain than a server's
+//! (`arcnix.local-identity.v1`), and says which kind of place it is, so no local identity can ever
+//! equal a server's, nor this computer's a distribution's: conversations, cards and reads, all
+//! bound to an identity, never pass from one to another. A distribution installed again under the
+//! same name has another unique id, and so another identity.
+//!
+//! Local places register their own, shorter list of tools ([`tools`]), whatever else a build lets
+//! servers do: nothing here runs a command, edits a file or proposes a task.
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use super::executor::ToolClass;
+use super::servers::Identity;
+
+/// What kind of place a conversation is about, for words and for its tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// Reached over SSH, whatever it is: also a WSL distribution connected over SSH.
+    #[default]
+    Server,
+    Computer,
+    Wsl,
+}
+
+impl Place {
+    /// What Arcnix calls it in a sentence.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Server => "this server",
+            Self::Computer => "this computer",
+            Self::Wsl => "this WSL distribution",
+        }
+    }
+
+    /// `text`, written about a server, about this place. A server's is returned as it is.
+    pub fn says(self, text: &str) -> String {
+        if self == Self::Server {
+            return text.to_owned();
+        }
+        let name = self.name();
+        let first = format!("T{}", &name[1..]);
+        text.replace("this server", name)
+            .replace("This server", &first)
+            .replace("the server", name)
+            .replace("The server", &first)
+    }
+
+    /// [`Self::says`], for every text of a JSON value but its keys.
+    pub(super) fn describes(self, value: &mut Value) {
+        match value {
+            Value::String(text) if self != Self::Server => *text = self.says(text),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.describes(item)),
+            Value::Object(fields) => fields.values_mut().for_each(|field| self.describes(field)),
+            _ => {}
+        }
+    }
+}
+
+/// Which local place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Site {
+    Computer,
+    /// The distribution by its name.
+    Wsl(String),
+}
+
+/// A local place as Arcnix found it when its workspace opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Local {
+    pub site: Site,
+    /// The machine's or the distribution's own id. Never sent or shown: only its digest is kept.
+    unique: String,
+    uid: u32,
+    pub account: String,
+}
+
+impl Local {
+    /// `None` without an id or an account to tell it from another.
+    pub fn new(site: Site, unique: &str, uid: u32, account: &str) -> Option<Self> {
+        let unique = unique.trim().to_ascii_lowercase();
+        // An id of zeros is what a machine without one reports.
+        let real = unique
+            .chars()
+            .any(|c| c.is_ascii_alphanumeric() && c != '0');
+        (real && !account.is_empty()).then(|| Self {
+            site,
+            unique,
+            uid,
+            account: account.to_owned(),
+        })
+    }
+
+    pub fn place(&self) -> Place {
+        match self.site {
+            Site::Computer => Place::Computer,
+            Site::Wsl(_) => Place::Wsl,
+        }
+    }
+
+    /// Its identity as the target `id`: the desktop's session, or the saved WSL profile.
+    pub fn identity(&self, id: &str) -> Identity {
+        let kind = match self.site {
+            Site::Computer => "computer",
+            Site::Wsl(_) => "wsl",
+        };
+        Identity::of(&json!([
+            "arcnix.local-identity.v1",
+            kind,
+            id,
+            self.unique,
+            self.uid,
+            self.account,
+        ]))
+    }
+
+    /// This computer, as the account Arcnix runs as. Only macOS is supported (owner decision,
+    /// 2026-12-23): elsewhere there is none.
+    #[cfg(target_os = "macos")]
+    pub fn this_computer() -> Option<Self> {
+        let uid = rustix::process::getuid().as_raw();
+        Self::new(Site::Computer, &mac::host_uuid()?, uid, &mac::account(uid)?)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn this_computer() -> Option<Self> {
+        None
+    }
+}
+
+/// The tools a session about a local place registers. `None` for a server, whose tools are
+/// [`super::servers::tools`].
+///
+/// The build features for tasks, commands and edits do not reach here.
+pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
+    use ToolClass::{Draft, Metadata};
+    if place == Place::Server {
+        return None;
+    }
+    Some(BTreeMap::from(
+        [
+            ("arcnix.context.get", Metadata),
+            ("arcnix.command.draft", Draft),
+        ]
+        .map(|(name, class)| (name.to_owned(), class)),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::CStr;
+    use std::os::raw::c_char;
+
+    /// The hardware's id (`IOPlatformUUID`).
+    pub fn host_uuid() -> Option<String> {
+        let mut id = [0u8; 16];
+        let wait = libc::timespec {
+            tv_sec: 5,
+            tv_nsec: 0,
+        };
+        // SAFETY: `id` holds the 16 bytes a `uuid_t` takes, and both pointers outlive the call.
+        let result = unsafe { libc::gethostuuid(id.as_mut_ptr(), &raw const wait) };
+        (result == 0).then(|| id.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// The login name of `uid`, from the system and not from the environment.
+    pub fn account(uid: u32) -> Option<String> {
+        let mut buffer = vec![0 as c_char; 16 * 1024];
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut found = std::ptr::null_mut();
+        // SAFETY: every pointer is to a local that outlives the call, and `buffer.len()` is the
+        // buffer's own length.
+        let result = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        if result != 0 || found.is_null() {
+            return None;
+        }
+        // SAFETY: on success `found` is `entry`, filled in, and its name is a C string in `buffer`.
+        let name = unsafe { CStr::from_ptr((*found).pw_name) };
+        name.to_str().ok().map(str::to_owned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::copilot::servers;
+    use crate::config::model::ServerProfile;
+
+    const MACHINE: &str = "0F1E2D3C-0000-4000-8000-1234567890AB";
+
+    fn computer() -> Local {
+        Local::new(Site::Computer, MACHINE, 501, "alice").unwrap()
+    }
+
+    /// Everything an identity stands for changes it, and only that: the machine or distribution,
+    /// the account, the target and the kind of place.
+    #[test]
+    fn an_identity_is_one_place_and_account() {
+        let base = computer().identity("@local-macos");
+        assert_eq!(base, computer().identity("@local-macos"));
+        assert_eq!(base.as_str().len(), "sha256:".len() + 64);
+        assert!(!base.as_str().contains("alice"));
+        let site = |site, unique, uid, account| {
+            Local::new(site, unique, uid, account)
+                .unwrap()
+                .identity("@local-macos")
+        };
+        let ubuntu = || Site::Wsl("Ubuntu".into());
+        let others = [
+            computer().identity("@local-macos-readonly"),
+            site(
+                Site::Computer,
+                "1f1e2d3c-0000-4000-8000-1234567890ab",
+                501,
+                "alice",
+            ),
+            site(Site::Computer, MACHINE, 502, "alice"),
+            site(Site::Computer, MACHINE, 501, "bob"),
+            // The same ids as another kind of place.
+            site(ubuntu(), MACHINE, 501, "alice"),
+        ];
+        for (index, other) in others.iter().enumerate() {
+            assert_ne!(*other, base, "{index}");
+            assert!(!others[..index].contains(other), "{index}");
+        }
+        // Reinstalled under the same name; and only renamed.
+        let old = site(ubuntu(), "{aaaa}", 1000, "alice");
+        assert_ne!(site(ubuntu(), "{bbbb}", 1000, "alice"), old);
+        assert_eq!(site(Site::Wsl("Work".into()), "{AAAA}", 1000, "alice"), old);
+    }
+
+    /// No saved server can have a local identity, not even one whose fields repeat a local one's.
+    #[test]
+    fn a_server_never_has_a_local_identity() {
+        let profile = ServerProfile {
+            id: "@local-macos".into(),
+            host: MACHINE.into(),
+            port: 501,
+            username: "alice".into(),
+            ..ServerProfile::default()
+        };
+        assert_ne!(
+            servers::authenticated(&profile, "computer"),
+            computer().identity("@local-macos")
+        );
+    }
+
+    #[test]
+    fn a_place_without_an_id_or_account_has_no_identity() {
+        for (unique, account) in [
+            ("", "alice"),
+            (" ", "alice"),
+            ("00000000-0000-0000-0000-000000000000", "alice"),
+            (MACHINE, ""),
+        ] {
+            assert!(Local::new(Site::Computer, unique, 501, account).is_none());
+        }
+    }
+
+    #[test]
+    fn words_about_a_server_become_words_about_the_place() {
+        let text = "Ask about this server. The server's disks. This server is on the server list.";
+        assert_eq!(Place::Server.says(text), text);
+        assert_eq!(
+            Place::Computer.says(text),
+            "Ask about this computer. This computer's disks. This computer is on this computer list."
+        );
+        assert_eq!(
+            Place::Wsl.says("one of this server's terminal tabs"),
+            "one of this WSL distribution's terminal tabs"
+        );
+        let mut value = json!({"the server": ["the server", 1, {"a": "this server"}]});
+        Place::Computer.describes(&mut value);
+        assert_eq!(
+            value,
+            json!({"the server": ["this computer", 1, {"a": "this computer"}]})
+        );
+    }
+
+    /// Nothing changes a local place, in any build.
+    #[test]
+    fn local_places_register_nothing_that_changes_them() {
+        assert_eq!(tools(Place::Server), None);
+        for place in [Place::Computer, Place::Wsl] {
+            let tools = tools(place).unwrap();
+            assert!(tools.values().all(|class| *class != ToolClass::Change));
+            for tool in [servers::RUN_TOOL, servers::EDIT_TOOL, servers::TASK_TOOL] {
+                assert!(!tools.contains_key(tool), "{tool}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn this_computer_is_found_and_stays_itself() {
+        let found = Local::this_computer().unwrap();
+        assert_eq!(found, Local::this_computer().unwrap());
+        assert_eq!(found.place(), Place::Computer);
+        assert!(!found.account.is_empty());
+    }
+}

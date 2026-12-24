@@ -5,6 +5,7 @@
 //! chips, one per field:
 //!
 //! - the server's system and the focused window's kind, in fixed words;
+//! - for a local place (M3b), that it is this computer or a WSL distribution, in fixed words;
 //! - the service selected in that window, if any, with a placeholder for what may name a person in
 //!   it, as in the services list ([`super::names`]).
 //!
@@ -41,6 +42,9 @@ pub const HEADER: &str =
 /// The structured fields of one message's context.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
+    /// What the message is about, in fixed words, when it is not a server (M3b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,6 +67,7 @@ impl Context {
     /// The fields in the order chips show them, each with its label.
     pub fn fields(&self) -> Vec<(&'static str, &str)> {
         [
+            ("Place", &self.place),
             ("System", &self.system),
             ("Window", &self.window),
             ("Service", &self.service),
@@ -79,8 +84,9 @@ impl Context {
         self.fields().is_empty()
     }
 
-    fn slots(&mut self) -> [&mut Option<String>; 6] {
+    fn slots(&mut self) -> [&mut Option<String>; 7] {
         [
+            &mut self.place,
             &mut self.system,
             &mut self.window,
             &mut self.service,
@@ -92,7 +98,7 @@ impl Context {
 
     /// The block as sent: without the server, account and path; with `placeholder` in place of what
     /// may name a person in the service's name ([`super::names`]); only fields that are short
-    /// single-line text; and without a field redaction would change. The three that are left are
+    /// single-line text; and without a field redaction would change. The four that are left are
     /// within [`MAX_BYTES`] however long they are.
     pub fn bounded(
         mut self,
@@ -148,6 +154,7 @@ mod tests {
 
     fn full() -> Context {
         Context {
+            place: None,
             system: Some("Linux".into()),
             window: Some("files".into()),
             service: Some("nginx.service".into()),
@@ -222,6 +229,7 @@ mod tests {
         for longest in ["d", "\""] {
             let longest = Some(longest.repeat(FIELD_MAX_BYTES));
             let context = Context {
+                place: Some("this WSL distribution".into()),
                 system: longest.clone(),
                 window: longest.clone(),
                 service: longest,
@@ -230,7 +238,7 @@ mod tests {
             };
             let sent = context.clone().bounded(&Redactor::new([]), hidden);
             assert!(sent.text().len() <= MAX_BYTES);
-            assert_eq!(sent.fields(), context.fields(), "all three fit");
+            assert_eq!(sent.fields(), context.fields(), "all four fit");
         }
     }
 
