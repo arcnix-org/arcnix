@@ -202,6 +202,12 @@ pub enum Action {
     CopilotFile {
         path: String,
         read: bool,
+        /// Which files a local place never gives (M3b). A server's are always the same.
+        #[cfg_attr(
+            not(target_os = "macos"),
+            allow(dead_code, reason = "used on macOS only")
+        )]
+        guard: Option<Arc<arcnix_core::automation::copilot::local_files::Guard>>,
     },
     Permissions {
         targets: Vec<arcnix_core::files::permissions::Target>,
@@ -2403,7 +2409,7 @@ pub(crate) fn start_with_limiter(
                                     send(Update::FileMetadata(result))
                                 })?;
                             }
-                            Action::CopilotFile { path, read } => {
+                            Action::CopilotFile { path, read, .. } => {
                                 file_completed = true;
                                 use arcnix_core::automation::copilot::server_tools;
                                 let active = || generation.load(Ordering::Acquire) == epoch;

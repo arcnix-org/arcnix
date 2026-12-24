@@ -309,7 +309,8 @@ fn start_thread(
             .with_any_provider()
             .with_changes(super::super::COPILOT_TASKS)
             .with_commands(super::super::COPILOT_COMMANDS)
-            .with_edits(super::super::COPILOT_EDITS);
+            .with_edits(super::super::COPILOT_EDITS)
+            .with_locals(super::super::copilot_local::LOCAL);
         serve(supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });
@@ -516,6 +517,236 @@ fn save_server(path: &Path, profile: &ServerProfile, fingerprint: &str) {
     config.servers.retain(|saved| saved.id != profile.id);
     config.servers.push(profile.clone());
     store.save(&config).unwrap();
+}
+
+/// This Mac through the pinned runtime (M3b): the tools the provider is offered, what goes without
+/// asking, what asks first, what is never read, and that leaving the desktop ends a waiting card.
+#[cfg(all(feature = "copilot-local", target_os = "macos"))]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE"]
+fn this_mac_is_read_through_the_runtime_with_consent() {
+    use arcnix_core::automation::copilot::locals::Local;
+
+    use super::super::copilot_local;
+
+    let package =
+        std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE").expect("set ARCNIX_TEST_OCTOS_PACKAGE");
+    let home = tempfile::tempdir().unwrap();
+    // By its real name: /var is a link.
+    let root = std::fs::canonicalize(home.path()).unwrap();
+    let [allowed, declined, private, left] =
+        ["ALLOWED", "DECLINED", "PRIVATE", "LEFT"].map(|m| format!("SMK{m}{}", std::process::id()));
+    let file = |path: &str, text: &str| -> String {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("note {text}\n")).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let provider = Provider::start();
+    let settings = root.join("arcnix").join("config.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let saved = save_settings(
+        &settings,
+        &SavedAs::of(&current(&settings).unwrap()),
+        |ai| {
+            ai.provider = "custom".into();
+            ai.model = "mock-model".into();
+            ai.endpoint = provider.url.clone();
+        },
+    )
+    .unwrap();
+    let route = SavedAs::of(&saved.settings.ai);
+    save_key(&settings, &Keys, &route, KEY, Account::Same).unwrap();
+
+    let local = Local::this_computer().expect("this Mac");
+    let account = local.account.clone();
+    let mut state = State::new(
+        ConfigStore::at(settings.clone()).load().unwrap(),
+        String::new(),
+        String::new(),
+    );
+    state.selected = Some(SERVER.into());
+    state.local_desktop = Some(crate::local_desktop::Target::Native);
+    state.epoch = 7;
+    state.connected = true;
+    copilot_local::opened(&mut state, Some(local.clone()));
+    let store = ConfigStore::at(settings.clone());
+    let current = Mutex::new(None);
+    let register = |state: &State| {
+        copilot_local::register(&current, state, |s| copilot_local::guard(&store, s));
+    };
+    register(&state);
+
+    let base = root.join("arcnix").join("apps").join("octos");
+    let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
+    let starter = Package {
+        executable: component.executable().to_path_buf(),
+        version: "smoke".into(),
+    };
+    let (inputs, reports, thread) = start_thread(&base, &settings, starter);
+    let mut app = App {
+        inputs,
+        reports,
+        views: HashMap::new(),
+        destination: None,
+        state,
+        terminal: Vec::new(),
+        attachments: Vec::new(),
+    };
+    let up = |generation| Command::Connected {
+        server: SERVER.into(),
+        generation,
+        authenticated: generation.map(|_: u64| local.identity(SERVER)),
+    };
+    let place = Command::Local {
+        server: SERVER.into(),
+        local: local.clone(),
+    };
+    for command in [place, up(Some(7))] {
+        app.inputs.send(Input::Command(command, 0)).unwrap();
+    }
+    app.until("the local place", |app, _| {
+        let known = &app.destination.as_ref()?.identities;
+        known.contains_key(SERVER).then_some(())
+    });
+
+    let mut session = None;
+    let mut calls = 0;
+    let mut ask = |app: &mut App, session: &mut Option<String>, tool: &str, args, decide| {
+        calls += 1;
+        let id = format!("call_mac_{calls}");
+        turn(app, &provider, session, &id, tool, args, decide)
+    };
+    let (_, context) = ask(
+        &mut app,
+        &mut session,
+        "arcnix.context.get",
+        json!({}),
+        None,
+    );
+    assert!(!context.contains(&account), "{context}");
+    let offered: Vec<String> = {
+        let bodies = provider.bodies.lock().unwrap();
+        let tools = bodies.last().unwrap()["tools"].as_array().unwrap().clone();
+        let names = tools.iter().filter_map(|t| t["function"]["name"].as_str());
+        let mut names: Vec<String> = names
+            .map(plain)
+            .filter(|name| name.contains("arcnix"))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        offered
+            .iter()
+            .map(|name| &name[name.find("arcnix").unwrap()..])
+            .collect::<Vec<_>>(),
+        [
+            "arcnixcommanddraft",
+            "arcnixcontextget",
+            "arcnixfileslist",
+            "arcnixfilesread",
+            "arcnixserverdisks",
+            "arcnixserverlogs",
+            "arcnixserverprocesses",
+            "arcnixterminalread",
+        ]
+    );
+    let (_, disks) = ask(
+        &mut app,
+        &mut session,
+        "arcnix.server.disks",
+        json!({}),
+        None,
+    );
+    assert!(
+        disks.contains("partitions") && !disks.contains("/dev/disk"),
+        "{disks}"
+    );
+    // Unlike a server's, the list of what runs here asks first.
+    let (card, processes) = ask(
+        &mut app,
+        &mut session,
+        "arcnix.server.processes",
+        json!({}),
+        Some(true),
+    );
+    assert_eq!(card.unwrap().account, account);
+    // Not printed when it fails: it is this Mac's own list.
+    let told = processes.contains("cpu_percent") && !processes.contains("/Users/");
+    assert!(told, "the process list");
+
+    let read = |path: &str| json!({"path": path});
+    let path = file("docs/a.txt", &allowed);
+    let (_, sent) = ask(
+        &mut app,
+        &mut session,
+        "arcnix.files.read",
+        read(&path),
+        Some(true),
+    );
+    assert!(sent.contains(&allowed), "{sent}");
+    let path = file("docs/b.txt", &declined);
+    ask(
+        &mut app,
+        &mut session,
+        "arcnix.files.read",
+        read(&path),
+        Some(false),
+    );
+    // Credentials and Arcnix's own files are not even shown to the person.
+    std::os::unix::fs::symlink(root.join("arcnix"), root.join("docs/link")).unwrap();
+    file("arcnix/note.txt", &private);
+    for path in [
+        file(".aws/credentials", &private),
+        file("arcnix/note.txt", &private),
+        root.join("ARCNIX/note.txt").to_string_lossy().into_owned(),
+        root.join("docs/link/note.txt")
+            .to_string_lossy()
+            .into_owned(),
+        settings.to_string_lossy().into_owned(),
+    ] {
+        ask(
+            &mut app,
+            &mut session,
+            "arcnix.files.read",
+            read(&path),
+            None,
+        );
+    }
+
+    // The desktop is left while a card waits: the card ends, and nothing of it is sent.
+    let path = file("docs/c.txt", &left);
+    provider.queue("call_mac_left", "arcnix.files.read", read(&path));
+    let shown = session.clone().unwrap();
+    let expected = app.destination.as_ref().unwrap().expected(SERVER);
+    let message = Command::Send {
+        server: SERVER.into(),
+        session: session.clone(),
+        text: ASK.into(),
+        expected,
+        context: None,
+        attachments: Vec::new(),
+    };
+    app.inputs.send(Input::Command(message, 0)).unwrap();
+    app.until("the card", |app, _| {
+        app.views.get(&shown)?.cards.first().cloned()
+    });
+    app.state.connected = false;
+    register(&app.state);
+    app.inputs.send(Input::Command(up(None), 0)).unwrap();
+    app.until("the card's end", |app, _| {
+        app.views.get(&shown)?.cards.is_empty().then_some(())
+    });
+    app.until("the answer", |_, _| provider.result("call_mac_left"));
+
+    let received = provider.received();
+    for mark in [&declined, &private, &left] {
+        assert!(!received.contains(mark.as_str()), "{mark} was sent");
+    }
+    app.inputs.send(Input::Quit).unwrap();
+    while app.reports.recv_timeout(WAIT).is_ok() {}
+    thread.join().unwrap();
 }
 
 /// The UI as it is with the fixture server selected and connected at `epoch`, its terminal tab 1
@@ -2049,7 +2280,8 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     );
     let journal = desk.journal();
     assert!(!journal.is_empty());
-    for private in [hidden.as_str(), "8080", "panel-edit"] {
+    // Not the bare number: the journal's digests can hold those digits by chance.
+    for private in [hidden.as_str(), "port =", "panel-edit"] {
         assert!(!journal.contains(private), "{private} is in the journal");
     }
     desk.quit();

@@ -202,6 +202,25 @@ impl Target {
         Self::run_command(command, args[0], input)
     }
 
+    /// Runs `script`, a fixed read, for as long as `active` says it is wanted. When it is not, or
+    /// takes too long, everything the script started ends with it.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "used on macOS only")
+    )]
+    pub(crate) fn read_script(
+        &self,
+        script: &str,
+        operation: &str,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        let mut command = self.shell()?;
+        command.args(["-c", script, "arcnix", operation]);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        Self::run_command_while(command, operation, &[], Some(active))
+    }
+
     pub fn system_power(&self, action: crate::connection::host::PowerAction) -> Result<()> {
         self.require_write()?;
         ensure!(
@@ -257,7 +276,18 @@ impl Target {
         crate::desktop::device_info::DeviceInfo::parse(&String::from_utf8_lossy(&output))
     }
 
-    fn run_command(mut command: Command, operation: &str, input: &[u8]) -> Result<Vec<u8>> {
+    fn run_command(command: Command, operation: &str, input: &[u8]) -> Result<Vec<u8>> {
+        Self::run_command_while(command, operation, input, None)
+    }
+
+    /// `active` is given for a command that leads a process group of its own: the group ends when
+    /// the command is stopped.
+    fn run_command_while(
+        mut command: Command,
+        operation: &str,
+        input: &[u8],
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<Vec<u8>> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -284,9 +314,23 @@ impl Target {
                 if let Some(status) = child.try_wait()? {
                     break status;
                 }
-                if Instant::now() >= deadline {
+                let wanted = active.is_none_or(|active| active());
+                if !wanted || Instant::now() >= deadline {
+                    // Before the wait: until then the group's number is the child's own.
+                    #[cfg(unix)]
+                    if active.is_some()
+                        && let Some(group) = i32::try_from(child.id())
+                            .ok()
+                            .and_then(rustix::process::Pid::from_raw)
+                    {
+                        let _ = rustix::process::kill_process_group(
+                            group,
+                            rustix::process::Signal::KILL,
+                        );
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
+                    ensure!(wanted, "The read is no longer wanted");
                     anyhow::bail!("Local desktop command timed out");
                 }
                 std::thread::sleep(Duration::from_millis(10));

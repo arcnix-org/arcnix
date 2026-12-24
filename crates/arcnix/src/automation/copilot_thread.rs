@@ -1644,21 +1644,26 @@ mod tests {
         let before = gate.entered();
         gate.hold("server-1");
 
-        // 1. Cancelled while held.
+        // 1. Cancelled while held. The read notices its stop only after its connection was cut: one
+        // that ended by itself first would leave nothing to cut.
+        gate.set_stubborn(true);
         sender.send(read(1)).unwrap();
         until("the read starts", || gate.entered() == before + 1);
         let cancel = json!({"session_id": session, "call_id": "call-1"});
         sender.send(event("peer/tool/cancel", cancel)).unwrap();
-        until("the read stops", || gate.stopped() == 1);
         until("its connection is cut", || gate.closed().len() == 1);
+        gate.set_stubborn(false);
+        until("the read stops", || gate.stopped() == 1);
+        gate.set_stubborn(true);
 
         // 2. Held past its deadline with no input: 12.3 s less 12 s of margins leave 300 ms.
         sender.send(disks(2, 12_300)).unwrap();
         until("the read starts", || gate.entered() == before + 2);
         until("the idle tick answers it", || kind("call-2").is_some());
         assert_eq!(kind("call-2"), Some(json!("timeout")));
-        until("the read stops", || gate.stopped() == 2);
         until("its connection is cut", || gate.closed().len() == 2);
+        gate.set_stubborn(false);
+        until("the read stops", || gate.stopped() == 2);
         assert_eq!(kind("call-1"), None, "a cancelled call is not answered");
 
         // 3. The turn's call limit while the lane is full and held.

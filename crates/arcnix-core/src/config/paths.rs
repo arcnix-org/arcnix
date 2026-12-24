@@ -41,3 +41,13 @@ pub(crate) fn local_data_dir() -> Result<PathBuf> {
 pub fn media_cache_dir() -> Result<PathBuf> {
     Ok(project()?.cache_dir().join("media"))
 }
+
+/// Every folder Arcnix keeps files of its own in, by the paths it uses unless told otherwise.
+pub(crate) fn own_dirs() -> Vec<PathBuf> {
+    let cache = project().map(|project| project.cache_dir().to_owned());
+    [config_dir(), local_data_dir(), cache]
+        .into_iter()
+        .flatten()
+        .chain(std::env::home_dir().map(|home| home.join(".arcnix")))
+        .collect()
+}

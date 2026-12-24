@@ -138,17 +138,30 @@ impl Local {
 ///
 /// The build features for tasks, commands and edits do not reach here.
 pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
-    use ToolClass::{Draft, Metadata};
-    if place == Place::Server {
-        return None;
+    use ToolClass::{Content, Draft, Metadata};
+    let mut tools = vec![
+        ("arcnix.context.get", Metadata),
+        ("arcnix.command.draft", Draft),
+    ];
+    match place {
+        Place::Server => return None,
+        Place::Computer => tools.extend([
+            ("arcnix.server.disks", Metadata),
+            // It shows which apps a person runs (owner decision, 2026-12-23).
+            ("arcnix.server.processes", Content),
+            ("arcnix.files.list", Content),
+            ("arcnix.files.read", Content),
+            ("arcnix.server.logs", Content),
+            ("arcnix.terminal.read", Content),
+        ]),
+        Place::Wsl => {}
     }
-    Some(BTreeMap::from(
-        [
-            ("arcnix.context.get", Metadata),
-            ("arcnix.command.draft", Draft),
-        ]
-        .map(|(name, class)| (name.to_owned(), class)),
-    ))
+    Some(
+        tools
+            .into_iter()
+            .map(|(name, class)| (name.to_owned(), class))
+            .collect(),
+    )
 }
 
 #[cfg(target_os = "macos")]

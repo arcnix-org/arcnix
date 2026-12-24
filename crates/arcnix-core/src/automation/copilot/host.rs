@@ -26,11 +26,11 @@ use super::locals::{self, Local, Place, Site};
 use super::reader::{ReadDone, RunNews};
 use super::redaction::Redactor;
 use super::runtime::{Layout, Snapshot};
-use super::server_tools;
 use super::servers::{self, Identity};
 use super::session::{Blocked, SendError};
 use super::settings::freshness;
 use super::worker::{Bound, Carried, Checks, Item, Question, RerunCard, Sent, Worker};
+use super::{local_files, server_tools};
 use crate::config::model::AppConfig;
 use crate::config::store::ConfigStore;
 
@@ -867,9 +867,14 @@ impl<H: ToolHost> Host<H> {
                         // The never-sent list holds for every entry point that names a file
                         // (review 4): Files and the editor alike.
                         let file = matches!(source, Source::File | Source::Editor);
-                        let excluded = file && server_tools::excluded(&label);
+                        let excluded = file
+                            && match target.place {
+                                Place::Server => server_tools::excluded(&label),
+                                // Arcnix's own folders were checked when the file was read.
+                                Place::Computer | Place::Wsl => local_files::never_read(&label),
+                            };
                         match content {
-                            _ if file && target.place != Place::Server => Attachment::skipped(
+                            _ if file && target.place == Place::Wsl => Attachment::skipped(
                                 source,
                                 &label,
                                 NO_LOCAL_FILES,

@@ -692,6 +692,7 @@ pub(crate) fn file_answer(
     result: Result<Result<Vec<u8>, Unsent>, String>,
 ) -> Option<Asked> {
     use arcnix_core::automation::copilot::host::{NEVER_SENT, PATH_UNCHECKED, THROUGH_A_LINK};
+    let place = copilot_local::place(s);
     let panel = panel_mut(s);
     let at = panel
         .reading
@@ -706,7 +707,7 @@ pub(crate) fn file_answer(
             .ok_or_else(|| "This file is not text.".to_owned()),
         (Ok(Err(Unsent::NeverSent)), _) => Err(NEVER_SENT.to_owned()),
         (Ok(Err(Unsent::Link)), _) => Err(THROUGH_A_LINK.to_owned()),
-        (Err(_), Some(_)) => Err(PATH_UNCHECKED.to_owned()),
+        (Err(_), Some(_)) => Err(place.says(PATH_UNCHECKED)),
         (Err(error), None) => {
             panel.open = true;
             panel.error = format!(
@@ -1014,6 +1015,9 @@ const fn asks(commands: bool, edits: bool) -> &'static str {
         }
     }
 }
+
+/// The same for a local place, where the process list asks too.
+const LOCAL_ASKS: &str = "Arcnix may read a folder, file, log, terminal or the process list here first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It runs no commands and changes no files here.";
 
 /// Arcnix's tools by the name the panel shows, and what it says while one runs.
 const TOOLS: [(&str, &str, &str); 13] = [
@@ -1515,7 +1519,12 @@ impl Ui {
         if !COPILOT_PREVIEW {
             return;
         }
-        if arcnix_core::automation::copilot::server_tools::excluded(path) {
+        let guard = self.copilot_guard();
+        let excluded = match &guard {
+            Some(guard) => guard.never_read(path),
+            None => arcnix_core::automation::copilot::server_tools::excluded(path),
+        };
+        if excluded {
             self.ask_copilot(
                 source,
                 path,
@@ -1527,6 +1536,7 @@ impl Ui {
         let serial = self.send(crate::worker::Action::CopilotFile {
             path: path.to_owned(),
             read: draft.is_none(),
+            guard,
         });
         self.state.revise(|s| {
             panel_mut(s).reading.push(Reading {
@@ -2708,7 +2718,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                             match copilot_local::place(s) {
                                 Place::Server => ASKS,
                                 // Whatever servers may be asked for, nothing runs or changes there.
-                                Place::Computer | Place::Wsl => asks(false, false),
+                                Place::Computer | Place::Wsl => LOCAL_ASKS,
                             }
                             .to_owned()
                         }))),
@@ -4138,7 +4148,7 @@ pub(crate) mod tests {
             assert!(html.contains(wanted), "{wanted}: {html}");
             let shown = bench.texts().join("\n");
             assert!(!shown.to_lowercase().contains("server"), "{shown}");
-            assert!(!shown.contains("runs a command"), "{shown}");
+            assert!(!shown.contains("before it runs a command"), "{shown}");
         };
         says(&bench, "This computer");
         says(&bench, "Looking at this computer");
@@ -4212,6 +4222,7 @@ pub(crate) mod tests {
         ]
         .into_iter()
         .chain(gates.map(|(commands, edits)| asks(commands, edits)))
+        .chain([LOCAL_ASKS])
         .chain(gates.map(|(commands, edits)| no_changes(commands, edits)))
         {
             let zh = crate::shared::i18n::translate_for(text, SimplifiedChinese);

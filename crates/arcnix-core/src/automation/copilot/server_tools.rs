@@ -119,7 +119,7 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
     }
 }
 
-const NEVER_READ: &str = "This path is never read.";
+pub(super) const NEVER_READ: &str = "This path is never read.";
 
 /// An edit's error when its file cannot be edited: not UTF-8 text, or over 1 MiB. Answered as
 /// [`super::executor::Kind::NotText`].

@@ -76,6 +76,19 @@ fn declaration(tool: &str, class: ToolClass, runs: bool, place: Place) -> Value 
     }
     place.describes(&mut declaration["description"]);
     place.describes(&mut declaration["input_schema"]);
+    // What differs there beyond the name of the place.
+    if place != Place::Server && tool == "arcnix.server.processes" {
+        declaration["description"] = json!(
+            "The running processes, after the person allows it. It can show which apps they use."
+        );
+    }
+    if place == Place::Computer
+        && let Some(path) = declaration.pointer_mut("/input_schema/properties/path/description")
+    {
+        *path = json!(
+            "An absolute path, by its real name and exact case: /private/etc, /private/tmp and /private/var, not /etc, /tmp and /var"
+        );
+    }
     declaration
 }
 
