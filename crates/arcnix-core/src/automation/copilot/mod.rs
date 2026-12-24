@@ -26,6 +26,8 @@
 //! - [`settings`]: the provider route, the recipient, and the counters that keep the runtime
 //!   current, with one writer for keys.
 //! - [`servers`]: the server identity digest and the tools every session registers.
+//! - [`locals`]: the same for this computer and WSL distributions opened without SSH (M3b).
+//! - [`local_reads`]: the reads of those, bound to one opening of their workspace.
 //! - [`conversations`]: the conversation index, with each conversation's identity and recipient.
 //! - [`session`]: opening a conversation's session with its tools, and the checkpoint before every
 //!   send.
@@ -47,6 +49,8 @@ pub mod executor;
 pub mod handshake;
 pub mod host;
 pub mod journal;
+pub mod local_reads;
+pub mod locals;
 pub mod names;
 pub mod protocol;
 pub mod reader;

@@ -27,6 +27,7 @@ use super::conversations::Index;
 use super::executor::ToolHost;
 use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
 use super::journal::{Journal, Log};
+use super::locals::Local;
 use super::reader::Pool;
 use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
@@ -144,6 +145,9 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// may run.
     commands: bool,
     edits: bool,
+    /// The local places opened since Arcnix started (M3b), for the hosts a restart makes; `None`
+    /// while the build does not let the copilot work with them.
+    locals: Option<HashMap<String, Local>>,
     /// Shared by commands and edits; `None` while the build allows neither.
     journal: Option<Result<Arc<Mutex<Journal>>, String>>,
     /// The journal's size and the hour the activity log was last given at.
@@ -194,6 +198,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             changes: false,
             commands: false,
             edits: false,
+            locals: None,
             journal: None,
             logged: None,
         }
@@ -255,6 +260,14 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     #[must_use]
     pub fn with_changes(mut self, changes: bool) -> Self {
         self.changes = changes;
+        self
+    }
+
+    /// Lets the copilot work with this computer and WSL distributions (M3b, see
+    /// [`super::locals`]). The desktop sets it only in builds with the `copilot-local` feature.
+    #[must_use]
+    pub fn with_locals(mut self, locals: bool) -> Self {
+        self.locals = locals.then(HashMap::new);
         self
     }
 
@@ -360,6 +373,12 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         match self.launch() {
             Ok(mut host) => {
                 // Connections first: the conversations handed over are opened with them.
+                for (server, local) in self.locals.iter().flatten() {
+                    let _ = host.handle(Command::Local {
+                        server: server.clone(),
+                        local: local.clone(),
+                    });
+                }
                 for (server, (generation, authenticated)) in &self.ssh {
                     let connected = Command::Connected {
                         server: server.clone(),
@@ -426,7 +445,8 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             self.settings.clone(),
             provider,
         )
-        .with_changes(self.changes);
+        .with_changes(self.changes)
+        .with_locals(self.locals.is_some());
         let Some(Ok(journal)) = &self.journal else {
             return Ok(host);
         };
@@ -520,10 +540,25 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             self.ssh
                 .insert(server.clone(), (*generation, authenticated.clone()));
         }
+        if let (Command::Local { server, local }, Some(locals)) = (&command, &mut self.locals)
+            && locals.insert(server.clone(), local.clone()).as_ref() != Some(local)
+        {
+            self.ssh.remove(server);
+        }
         self.check();
         match &mut self.host {
-            None if matches!(command, Command::Connected { .. }) => Ok(Done::Nothing),
-            Some(host) => host.handle(command),
+            None if matches!(command, Command::Connected { .. } | Command::Local { .. }) => {
+                Ok(Done::Nothing)
+            }
+            Some(host) => {
+                let local = matches!(command, Command::Local { .. });
+                let done = host.handle(command);
+                // It has an identity now, which no saved setting says.
+                if local {
+                    self.destination = Some(host.destination(&self.label));
+                }
+                done
+            }
             None => Err(Refusal::Stopped(
                 self.down
                     .as_ref()

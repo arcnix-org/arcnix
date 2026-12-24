@@ -283,6 +283,24 @@ Arcnix 没有为 Copilot 提供花费限额，因为固定版本的运行时（O
 
 `copilot_runtime_integration.rs` 中的 `a_spending_limit_stops_a_turn_without_a_word` 使用真实运行时检查上述行为。如果它在新版本上失败，就值得重新考虑花费限额。Arcnix 需要 Octos 提供：通过 stdio 读取和设置限额及余额，以及达到限额时的事件。
 
+### 在这台电脑上使用 Copilot（M3b，开发中）
+
+`copilot-local` 功能让 Copilot 可以从本地桌面处理运行 Arcnix 的这台电脑。它在所有发布版本中都关闭，其他功能不会启用它，并且需要 `copilot-preview`：
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-local
+```
+
+目前只有 macOS 上的基础部分：独立的对话、消息上下文，以及由你自己运行的建议命令。Copilot 还不会读取这里的文件或日志。直接打开的 WSL 发行版将在后续加入。原生 Windows 和 Linux 桌面暂无计划。
+
+**绝不混用。**这台电脑有自己的身份：由桌面会话、机器唯一 ID、用户 ID 和账号计算出的摘要。它的生成方式与服务器不同，因此两者不可能相同。对话、确认卡片和读取都只属于一个身份。设置为通过 SSH 连接的 WSL 配置是服务器，直接打开的同一配置则不是：两者不会使用对方的对话，也不会退回到对方。
+
+**离开即结束。**只有当这台电脑的桌面在前台时，Copilot 才能处理它。切换到服务器或关闭桌面后，等待中的卡片会结束，尚未发送的结果会被丢弃。返回后重新开始。服务器在切换时仍保持连接，与之前相同。
+
+**更少的工具。**本地对话注册自己的工具列表，与构建为服务器启用的功能无关。其中绝不包含命令、文件编辑或任务提议，而发送命令或编辑前的最后检查只认识已保存的服务器。
+
+`copilot/locals.rs` 生成身份、用语和工具列表，`copilot/local_reads.rs` 是连接中负责读取的一侧，应用中的 `copilot_local.rs` 跟踪哪个位置在前台。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

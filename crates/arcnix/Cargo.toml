@@ -30,6 +30,11 @@ copilot-commands = []
 # Lets the copilot ask to change files (Octos M2c), each change on its own approval. Separate from
 # the gates above. Off in every release until M2c's acceptance criteria pass.
 copilot-edits = []
+# Lets the copilot work on this computer (macOS on Apple silicon) and in WSL distributions opened
+# directly (Octos M3b), read-only so far. It shows nothing without copilot-preview, and the gates for
+# tasks, commands and edits do not reach local places. Off in every release until M3b's acceptance
+# criteria pass.
+copilot-local = []
 
 [dependencies]
 portable-pty.workspace = true

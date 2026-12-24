@@ -283,6 +283,24 @@ What limits a turn today: 24 tool calls, 512 KiB of results and 20 minutes. Each
 
 `a_spending_limit_stops_a_turn_without_a_word` in `copilot_runtime_integration.rs` checks this with the real runtime. If it fails with a new version, spending limits are worth another look. What Arcnix needs from Octos: limits and balances over stdio, and an event when one is reached.
 
+### Copilot on this computer (M3b, in progress)
+
+The `copilot-local` feature lets the copilot work with the computer Arcnix runs on, from its local desktop. It is off in every release, no other feature enables it, and it needs `copilot-preview`:
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-local
+```
+
+So far it brings only the groundwork, on macOS: a conversation of its own, message context, and suggested commands that you run yourself. The copilot reads no files or logs there yet. WSL distributions opened directly come later. Native Windows and Linux desktops are not planned for now.
+
+**Never mixed.** This computer has an identity of its own: a digest of the desktop session, the machine's unique ID, the user ID and the account. It is made differently from a server's, so the two can never be equal. Conversations, consent cards and reads all belong to one identity. A WSL profile set to connect over SSH is a server, and the same profile opened directly is not: neither uses the other's conversations, and neither falls back to the other.
+
+**Ends when you leave.** The copilot works with this computer only while its desktop is in front. When you switch to a server or close the desktop, waiting cards end and results that were not sent yet are dropped. Coming back starts anew. Servers keep their connection when you switch, as before.
+
+**Fewer tools.** A local conversation registers its own list of tools, whatever else the build allows for servers. It never includes commands, file edits or task proposals, and the check just before a command or edit is sent knows only saved servers.
+
+`copilot/locals.rs` makes the identities, words and tool lists, `copilot/local_reads.rs` is the reads' side of the connection, and `copilot_local.rs` in the app follows which place is in front.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.

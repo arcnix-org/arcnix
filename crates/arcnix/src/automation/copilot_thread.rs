@@ -121,6 +121,7 @@ fn server_of(command: &Command) -> Option<&str> {
         Command::Send { server, .. }
         | Command::Answer { server, .. }
         | Command::Connected { server, .. }
+        | Command::Local { server, .. }
         | Command::Refresh { server }
         | Command::CheckRuns { server, .. }
         | Command::Open { server, .. }
@@ -195,7 +196,8 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
     let supervisor = Supervisor::new(owner, settings, Keychain, starter, tools)
         .with_changes(super::COPILOT_TASKS)
         .with_commands(super::COPILOT_COMMANDS)
-        .with_edits(super::COPILOT_EDITS);
+        .with_edits(super::COPILOT_EDITS)
+        .with_locals(super::copilot_local::LOCAL);
     serve(supervisor, &sender, &inputs, &report);
 }
 
@@ -511,13 +513,14 @@ fn connections(s: &State) -> HashMap<String, Connection> {
     let mut connections: HashMap<String, Connection> = s
         .parked
         .values()
-        .filter(|session| session.connected)
+        // A local place is connected only while it is shown.
+        .filter(|session| session.connected && session.copilot_local.is_none())
         .filter_map(|session| {
             let connection = (session.epoch, session.authenticated.clone());
             Some((session.selected.clone()?, connection))
         })
         .collect();
-    if s.connected
+    if super::copilot_local::selected_connected(s)
         && let Some(server) = &s.selected
     {
         connections.insert(server.clone(), (s.epoch, s.authenticated.clone()));
@@ -527,7 +530,7 @@ fn connections(s: &State) -> HashMap<String, Connection> {
 
 /// What changed since the thread last heard, as commands, now recorded as heard. A connection
 /// that ended or was replaced voids its server's cards in the executor.
-fn connection_changes(s: &mut State) -> Vec<Command> {
+pub(super) fn connection_changes(s: &mut State) -> Vec<Command> {
     if s.copilot.commands.is_none() {
         return Vec::new();
     }
@@ -547,16 +550,23 @@ fn connection_changes(s: &mut State) -> Vec<Command> {
     changes.sort();
     changes
         .into_iter()
-        .map(|(server, connection)| {
+        .flat_map(|(server, connection)| {
+            // What a local place is goes before its connection.
+            let local = super::copilot_local::shown(s, &server)
+                .filter(|_| connection.is_some())
+                .map(|local| Command::Local {
+                    server: server.clone(),
+                    local: local.clone(),
+                });
             let (generation, authenticated) = match connection {
                 Some((generation, authenticated)) => (Some(generation), authenticated),
                 None => (None, None),
             };
-            Command::Connected {
+            local.into_iter().chain([Command::Connected {
                 server,
                 generation,
                 authenticated,
-            }
+            }])
         })
         .collect()
 }
@@ -575,6 +585,7 @@ impl Ui {
     /// Tells the copilot's thread which servers are connected, and on which connection, when that
     /// changed.
     pub(crate) fn sync_copilot_connections(&self) {
+        self.sync_copilot_local();
         let (commands, changes) = self
             .state
             .revise(|s| (s.copilot.commands.clone(), connection_changes(s)));

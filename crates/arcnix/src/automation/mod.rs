@@ -1,6 +1,7 @@
 pub(crate) mod assistant_ui;
 pub(crate) mod copilot_desktop;
 pub(crate) mod copilot_edits;
+pub(crate) mod copilot_local;
 pub(crate) mod copilot_log;
 pub(crate) mod copilot_panel;
 pub(crate) mod copilot_reads;
@@ -36,6 +37,11 @@ pub(crate) const COPILOT_COMMANDS: bool = cfg!(feature = "copilot-commands");
 /// does a session register `arcnix.files.edit`. No other gate turns it on. Even in a build with it,
 /// each change needs its own approval.
 pub(crate) const COPILOT_EDITS: bool = cfg!(feature = "copilot-edits");
+
+/// Whether the copilot works on this computer and in WSL distributions opened directly (Octos M3b,
+/// the `copilot-local` feature), and not only on servers over SSH. No other gate turns it on, and
+/// none of them lets it change anything there.
+pub(crate) const COPILOT_LOCAL: bool = cfg!(feature = "copilot-local");
 
 #[cfg(test)]
 mod tests {
@@ -73,6 +79,10 @@ mod tests {
                 !workflow.contains("copilot-edits"),
                 "{name} must not build file edits"
             );
+            assert!(
+                !workflow.contains("copilot-local"),
+                "{name} must not build the copilot for local places"
+            );
         }
         let manifest = include_str!("../../Cargo.toml");
         let features = manifest
@@ -87,7 +97,7 @@ mod tests {
             "the desktop crate has no default features"
         );
         // No gate implies another: removing the preview gate leaves M2a off, M2a leaves M2b off,
-        // and M2b leaves M2c off.
+        // M2b leaves M2c off, and none of them brings local places (M3b).
         let gates: Vec<&str> = features
             .lines()
             .map(str::trim)
@@ -99,7 +109,8 @@ mod tests {
                 "copilot-preview = []",
                 "copilot-tasks = []",
                 "copilot-commands = []",
-                "copilot-edits = []"
+                "copilot-edits = []",
+                "copilot-local = []"
             ]
         );
     }

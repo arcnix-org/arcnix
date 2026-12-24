@@ -24,7 +24,8 @@ use std::sync::{Arc, OnceLock};
 
 use arcnix_core::automation::copilot::args::Args;
 use arcnix_core::automation::copilot::executor::{self, Link, ToolHost};
-use arcnix_core::automation::copilot::server_reads::{ServerReads, SshOpener};
+use arcnix_core::automation::copilot::local_reads::LocalOpener;
+use arcnix_core::automation::copilot::server_reads::{Connect, ServerReads, SshOpener};
 use arcnix_core::config::model::ServerProfile;
 use serde_json::Value;
 
@@ -37,14 +38,31 @@ fn readers() -> &'static Arc<ServerReads> {
     READERS.get_or_init(Arc::default)
 }
 
+/// The reads of local places (M3b), apart from the servers': neither host has the other's openers.
+fn local_readers() -> &'static Arc<ServerReads<LocalOpener>> {
+    static READERS: OnceLock<Arc<ServerReads<LocalOpener>>> = OnceLock::new();
+    READERS.get_or_init(Arc::default)
+}
+
+/// Registers the opener of the local place shown now.
+pub(crate) fn register_local(opener: LocalOpener) -> Registration<LocalOpener> {
+    let readers = Arc::clone(local_readers());
+    let server = opener.identity().server;
+    Registration {
+        number: readers.connected(opener),
+        readers,
+        server,
+    }
+}
+
 /// A server connection's opener, forgotten when this is dropped with the connection.
-pub(crate) struct Registration {
-    readers: Arc<ServerReads>,
+pub(crate) struct Registration<C: Connect = SshOpener> {
+    readers: Arc<ServerReads<C>>,
     server: String,
     number: u64,
 }
 
-impl Drop for Registration {
+impl<C: Connect> Drop for Registration<C> {
     fn drop(&mut self) {
         // Only this one: a later connection's opener stays, even at the same epoch.
         self.readers.forget(&self.server, self.number);
@@ -89,7 +107,10 @@ pub(crate) fn connections() -> Vec<(String, Option<u64>)> {
 /// The copilot's tool host: the server readers if they are on, otherwise one that reads nothing.
 pub(crate) fn tool_host() -> Arc<Reads> {
     Arc::new(if SERVER_READS {
-        Reads::On(Arc::clone(readers()))
+        Reads::On {
+            servers: Arc::clone(readers()),
+            locals: Arc::clone(local_readers()),
+        }
     } else {
         Reads::Off
     })
@@ -98,24 +119,44 @@ pub(crate) fn tool_host() -> Arc<Reads> {
 pub(crate) enum Reads {
     /// Every read fails, and no secret is known.
     Off,
-    On(Arc<ServerReads>),
+    On {
+        servers: Arc<ServerReads>,
+        locals: Arc<ServerReads<LocalOpener>>,
+    },
+}
+
+/// Whether `identity` is the local place registered now. Its identity is no server's (see
+/// `locals`), so whatever this says no is the servers' to answer or refuse.
+fn local(locals: &ServerReads<LocalOpener>, identity: &executor::Identity) -> bool {
+    locals.current_secrets(identity).is_some()
 }
 
 impl ToolHost for Reads {
     fn fetch(&self, read: &executor::Fetch<'_>) -> Result<Value, String> {
         match self {
             Self::Off => Err("Reading servers is not available yet.".into()),
-            Self::On(readers) if matches!(read.args, Args::Context | Args::Terminal { .. }) => {
-                readers.bind(read)?;
+            Self::On { servers, locals } => {
+                let local = local(locals, read.identity);
+                if !matches!(read.args, Args::Context | Args::Terminal { .. }) {
+                    return if local {
+                        locals.fetch(read)
+                    } else {
+                        servers.fetch(read)
+                    };
+                }
+                if local {
+                    locals.bind(read)?;
+                } else {
+                    servers.bind(read)?;
+                }
                 super::copilot_desktop::desktop().ask(read)
             }
-            Self::On(readers) => readers.fetch(read),
         }
     }
     fn terminal_tabs(&self, identity: &executor::Identity) -> Vec<String> {
         match self {
             Self::Off => Vec::new(),
-            Self::On(_) => super::copilot_desktop::desktop().terminal_tabs(identity),
+            Self::On { .. } => super::copilot_desktop::desktop().terminal_tabs(identity),
         }
     }
     fn known_secrets(
@@ -125,18 +166,26 @@ impl ToolHost for Reads {
     ) -> Option<Vec<String>> {
         match self {
             Self::Off => None,
-            Self::On(readers) => readers.known_secrets(identity, registration),
+            Self::On { servers, locals } if local(locals, identity) => {
+                debug_assert!(servers.current_secrets(identity).is_none());
+                locals.known_secrets(identity, registration)
+            }
+            Self::On { servers, .. } => servers.known_secrets(identity, registration),
         }
     }
     fn current_secrets(&self, identity: &executor::Identity) -> Option<Vec<String>> {
         match self {
             Self::Off => None,
-            Self::On(readers) => readers.current_secrets(identity),
+            Self::On { servers, locals } => locals
+                .current_secrets(identity)
+                .or_else(|| servers.current_secrets(identity)),
         }
     }
     fn close(&self, link: Link, identity: &executor::Identity) {
-        if let Self::On(readers) = self {
-            readers.close(link, identity);
+        // A link's number is its own, whichever host it is for.
+        if let Self::On { servers, locals } = self {
+            servers.close(link, identity);
+            locals.close(link, identity);
         }
     }
     fn inspect(
@@ -145,7 +194,8 @@ impl ToolHost for Reads {
     ) -> Result<arcnix_core::files::text_files::Version, executor::Kind> {
         match self {
             Self::Off => Err(executor::Kind::NotConnected),
-            Self::On(readers) => readers.inspect(card),
+            // Nothing changes a local place, so only servers are asked.
+            Self::On { servers, .. } => servers.inspect(card),
         }
     }
     fn run(&self, run: &executor::Run<'_>) -> (executor::RunEnd, executor::Output) {
@@ -154,7 +204,7 @@ impl ToolHost for Reads {
                 executor::RunEnd::Refused(executor::Kind::NotRun),
                 executor::Output::default(),
             ),
-            Self::On(readers) => readers.run(run),
+            Self::On { servers, .. } => servers.run(run),
         }
     }
 }
@@ -226,7 +276,7 @@ mod tests {
     #[test]
     fn the_preview_reads_servers() {
         const { assert!(SERVER_READS, "Copilot Preview reads servers") };
-        assert!(matches!(*tool_host(), Reads::On(_)));
+        assert!(matches!(*tool_host(), Reads::On { .. }));
     }
 
     /// On: a connection's opener lives as long as its registration, and a late end of an older
@@ -253,7 +303,10 @@ mod tests {
     #[test]
     fn desktop_reads_are_bound_to_the_live_registration() {
         let readers = Arc::new(ServerReads::default());
-        let host = Reads::On(Arc::clone(&readers));
+        let host = Reads::On {
+            servers: Arc::clone(&readers),
+            locals: Arc::default(),
+        };
         let identity = SshOpener::new(&profile("a"), "SHA256:x", "s3cret", 1).identity();
         let stopped = AtomicBool::new(true);
         let fetch = |registration| executor::Fetch {
@@ -310,7 +363,10 @@ mod tests {
     #[test]
     fn the_host_gives_the_live_connections_secrets() {
         let readers = Arc::new(ServerReads::default());
-        let host = Reads::On(Arc::clone(&readers));
+        let host = Reads::On {
+            servers: Arc::clone(&readers),
+            locals: Arc::default(),
+        };
         let identity = SshOpener::new(&profile("a"), "SHA256:x", "s3cret", 1).identity();
         assert_eq!(host.current_secrets(&identity), None, "not connected");
         let first = register(true, &readers, &profile("a"), "SHA256:x", "s3cret", 1);
