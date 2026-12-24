@@ -347,7 +347,7 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-lo
 - the list of conversations and the activity log;
 - the runtime with its configuration, and the Arcnix program.
 
-Arcnix notes what it writes itself, so its own changes meanwhile are expected. Any other change stops the copilot. The panel says what changed, and the copilot starts again only when you press **Restart** there. Opening the panel, Ask Copilot, changed settings and restarting Arcnix do not end this stop: it is kept in `safety-stop.json` in the copilot's folder. This notices a change, it does not prevent or undo one, and it has limits:
+Arcnix notes what it writes itself, so its own changes meanwhile are expected. Any other change stops the copilot. The panel says what changed, and the copilot starts again only when you press **Restart** there. Opening the panel, Ask Copilot, changed settings and restarting Arcnix do not end this stop, and neither does deleting all copilot data: it is kept in `safety-stop.json` in the copilot's folder. This notices a change, it does not prevent or undo one, and it has limits:
 
 - A second Arcnix window that saves settings meanwhile counts as another program.
 - Changes to the conversations' texts, which are the runtime's own files, and to the Keychain are not noticed.

@@ -42,6 +42,8 @@ pub(crate) enum Input {
     Open,
     /// The person pressed Restart, next to the reason it carries.
     Restart(String),
+    /// The person confirmed Delete all copilot data: ends the loop, for [`run`] to delete it.
+    DeleteAll,
     /// Ends the loop; in the app it runs until the app exits.
     #[cfg(test)]
     Quit,
@@ -91,6 +93,8 @@ pub(super) enum Report {
         server: String,
         attachment: Attachment,
     },
+    /// Deleting everything ended, after the runtime did.
+    Deleted(Result<(), String>),
     /// A command did nothing. A refused send's text and attachments go back to its panel.
     Refused {
         revision: u64,
@@ -203,18 +207,21 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
         .with_edits(super::COPILOT_EDITS)
         .with_locals(super::copilot_local::LOCAL)
         .with_local_commands(super::copilot_local::commands());
-    serve(supervisor, &sender, &inputs, &report);
+    if serve(supervisor, &sender, &inputs, &report) {
+        report(Report::Deleted(super::copilot_data::delete(base)));
+    }
 }
 
 /// Runs the panel's commands and the runtime's messages one at a time, until the app goes away.
 /// After each, and after each quiet [`IDLE`], it reports what changed: the phase, where messages
-/// go, and the conversations, whatever changed them.
+/// go, and the conversations, whatever changed them. True when it ended for
+/// [`Input::DeleteAll`]: the runtime is stopped and the lifecycle lock is free.
 fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
     mut supervisor: Supervisor<H, S, K>,
     sender: &Sender<Input>,
     inputs: &Receiver<Input>,
     report: &impl Fn(Report),
-) {
+) -> bool {
     let _ = supervisor.start();
     // Reads finish on reader threads and their results stay in the pool; only a wakeup waits
     // here, with everything else.
@@ -345,12 +352,13 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             Ok(Input::Restart(seen)) => {
                 let _ = supervisor.restart(&seen);
             }
+            Ok(Input::DeleteAll) => return true,
             #[cfg(test)]
-            Ok(Input::Quit) => break,
+            Ok(Input::Quit) => return false,
             #[cfg(test)]
             Ok(Input::Advance(by)) => skew += by,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => return false,
         }
         // After every input, and at least once a second under continuous traffic.
         supervisor.tick(Instant::now() + skew);
@@ -379,7 +387,11 @@ pub(super) fn apply(s: &mut State, report: Report) {
     // What decides whether a task proposal is still offered: its runtime and conversations.
     let proposals = matches!(
         report,
-        Report::Views(_) | Report::Destination(_) | Report::Ready(_) | Report::Exited
+        Report::Views(_)
+            | Report::Destination(_)
+            | Report::Ready(_)
+            | Report::Exited
+            | Report::Deleted(_)
     );
     apply_report(s, report);
     if proposals {
@@ -406,6 +418,7 @@ fn apply_report(s: &mut State, report: Report) {
             s.copilot.commands = None;
             end_selections(s);
         }
+        Report::Deleted(result) => super::copilot_data::deleted(s, result),
         Report::Phase(phase) => s.copilot.phase = phase,
         Report::Destination(destination) => {
             if let Some(destination) = &destination {
@@ -633,7 +646,10 @@ impl Ui {
             }
             return;
         }
-        if matches!(phase, Phase::Starting) || !runtime::validated_platform() {
+        if matches!(phase, Phase::Starting)
+            || !runtime::validated_platform()
+            || self.state.with(|s| s.copilot.deleting)
+        {
             return;
         }
         let Ok(root) = self.store.local_data_root() else {

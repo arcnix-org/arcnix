@@ -4495,6 +4495,13 @@ Copilot	Copilot
 Copilot 发送的内容	What the copilot sends
 Copilot 保存的内容	What the copilot keeps
 对话及其标题和摘要，以及你允许发送的结果，都保存在这台电脑上，直到你使用“删除全部 Copilot 数据”。暂不支持删除单个对话。	Conversations, their titles and summaries, and the results you allowed are stored on this computer until you use Delete all copilot data. Deleting a single conversation isn't available.
+删除全部 Copilot 数据	Delete all copilot data
+全部删除	Delete everything
+这会删除这台电脑上所有服务器的全部 Copilot 对话，以及历史和 Copilot 的记录，且无法撤销。正在进行的回复会停止。已下载的运行时、你的设置和 API 密钥会保留。	This deletes every copilot conversation on this computer, for all servers, with their history and the copilot's records. It cannot be undone. A reply under way stops. The downloaded runtime, your settings and your API key stay.
+已删除全部 Copilot 数据。	All copilot data was deleted.
+Copilot 的数据正在使用，可能是另一个 Arcnix 窗口。请关闭该窗口后重试。	The copilot's data is in use, probably by another Arcnix window. Close that window and try again.
+没有全部删除，请重试：{error}	Not everything was deleted. Try again: {error}
+正在删除…	Deleting…
 提问、解释和调查照常工作，Copilot 的发送规则不适用于它们。	Ask, Explain and Investigate keep working as before. The copilot's rules for what is sent don't apply to them.
 服务商列表	Providers
 Copilot 目前支持 DeepSeek、OpenAI、Anthropic 和 Gemini。其他服务商在提问、解释和调查中照常可用。	The copilot works with DeepSeek, OpenAI, Anthropic and Gemini for now. Other providers keep working in Ask, Explain and Investigate.

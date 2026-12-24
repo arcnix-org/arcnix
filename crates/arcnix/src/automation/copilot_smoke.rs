@@ -757,9 +757,26 @@ fn this_mac_is_read_through_the_runtime_with_consent() {
     for mark in [&declined, &private, &left] {
         assert!(!received.contains(mark.as_str()), "{mark} was sent");
     }
-    app.inputs.send(Input::Quit).unwrap();
+
+    // Delete all copilot data: with the runtime running it is refused, and afterwards nothing of
+    // the conversation is left on disk.
+    let kept = || {
+        let found = std::process::Command::new("/usr/bin/grep")
+            .args(["-rlF", &allowed])
+            .arg(&base)
+            .output()
+            .unwrap();
+        !found.stdout.is_empty()
+    };
+    assert!(kept(), "the conversation is on disk");
+    assert!(super::super::copilot_data::delete(&base).is_err());
+    assert!(kept());
+    app.inputs.send(Input::DeleteAll).unwrap();
     while app.reports.recv_timeout(WAIT).is_ok() {}
     thread.join().unwrap();
+    super::super::copilot_data::delete(&base).unwrap();
+    assert!(!kept());
+    assert!(octos::installed(&base).is_some(), "the runtime stays");
 }
 
 /// M3b, step 4, from end to end but for the WebView: the scripted model asks to run commands on

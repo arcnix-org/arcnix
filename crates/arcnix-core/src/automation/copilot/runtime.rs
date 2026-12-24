@@ -784,7 +784,9 @@ impl Owner {
     }
 
     /// Delete all copilot data, with the runtime stopped: everything under `apps/octos/` except
-    /// the installed package and the two locks, and a relocated control socket.
+    /// the installed package, the two locks and [`Layout::safety_stop`], and a relocated control
+    /// socket. A safety stop holds nothing of a conversation, and ends only when the person
+    /// restarts the copilot after reading why.
     pub fn delete_all(&self, runtime_dir: Option<&Path>) -> Result<()> {
         let _stopped = self.stopped()?;
         if let Some(socket) = relocated_socket(&self.layout, runtime_dir) {
@@ -802,6 +804,7 @@ impl Owner {
             if ["runtime", "install.lock", "lifecycle.lock"]
                 .iter()
                 .any(|keep| name == *keep)
+                || entry.path() == self.layout.safety_stop()
             {
                 continue;
             }

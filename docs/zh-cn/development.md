@@ -347,7 +347,7 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-lo
 - 对话列表和活动记录；
 - 运行时及其配置，以及 Arcnix 程序。
 
-Arcnix 会记录自己写入的内容，因此它在此期间的更改属于预期。任何其他更改都会停止 Copilot。面板会说明更改了什么，只有在你按下面板中的**重启**后 Copilot 才会再次运行。打开面板、询问 Copilot、更改设置和重新启动 Arcnix 都不会解除此停止状态：它保存在 Copilot 文件夹的 `safety-stop.json` 中。这只能发现更改，不能阻止或撤销，并且有以下限制：
+Arcnix 会记录自己写入的内容，因此它在此期间的更改属于预期。任何其他更改都会停止 Copilot。面板会说明更改了什么，只有在你按下面板中的**重启**后 Copilot 才会再次运行。打开面板、询问 Copilot、更改设置、重新启动 Arcnix 和删除全部 Copilot 数据都不会解除此停止状态：它保存在 Copilot 文件夹的 `safety-stop.json` 中。这只能发现更改，不能阻止或撤销，并且有以下限制：
 
 - 另一个 Arcnix 窗口在此期间保存设置，会被视为其他程序。
 - 对话内容是运行时自己的文件，对它们以及钥匙串的更改无法发现。

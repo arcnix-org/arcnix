@@ -1,4 +1,5 @@
 pub(crate) mod assistant_ui;
+pub(crate) mod copilot_data;
 pub(crate) mod copilot_desktop;
 pub(crate) mod copilot_edits;
 pub(crate) mod copilot_local;

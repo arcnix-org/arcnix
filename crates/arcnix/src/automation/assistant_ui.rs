@@ -44,9 +44,21 @@ pub(crate) struct Form {
     /// A provider chosen while the copilot is shown, waiting for the person to confirm that new
     /// copilot conversations start.
     provider: Option<String>,
+    /// Delete all copilot data was pressed and waits for the person's answer.
+    pub(super) deletes: bool,
 }
 
 impl Form {
+    /// Shows how a request ended.
+    pub(super) fn say(&mut self, result: std::result::Result<String, String>) {
+        self.status.clear();
+        self.error.clear();
+        match result {
+            Ok(status) => self.status = status,
+            Err(error) => self.error = error,
+        }
+    }
+
     fn dirty(&self) -> bool {
         self.model.is_some() || self.endpoint.is_some() || !self.draft.key().is_empty()
     }
@@ -1026,7 +1038,7 @@ pub(crate) fn panel(ui: Ui) -> impl Widget {
             }),
             settings::feedback(&ui, |s| form(s).status.clone(), "subtle assistant-status"),
             settings::feedback(&ui, |s| form(s).error.clone(), "software-error"),
-            COPILOT_PREVIEW.then(copilot_disclosures),
+            COPILOT_PREVIEW.then(|| copilot_disclosures(&ui)),
         )),
     )
 }
@@ -1078,7 +1090,7 @@ fn same_account_question(ui: &Ui) -> impl Widget + use<> {
 
 /// What the copilot sends, what it keeps, and what it does not cover (design: Settings, Retention
 /// and deletion, Conversations). Delete conversation is not offered (decision 7).
-fn copilot_disclosures() -> impl Widget {
+fn copilot_disclosures(ui: &Ui) -> impl Widget + use<> {
     col().class("preferences-stack assistant-disclosures").fill((
         text().class("field-label").content(i18n::bind("Providers")),
         text().class("subtle").content(i18n::bind(
@@ -1095,6 +1107,7 @@ fn copilot_disclosures() -> impl Widget {
         text().class("subtle").content(i18n::bind(
             "Conversations, their titles and summaries, and the results you allowed are stored on this computer until you use Delete all copilot data. Deleting a single conversation isn't available.",
         )),
+        super::copilot_data::delete_control(ui),
         text().class("subtle").content(i18n::bind(
             "Ask, Explain and Investigate keep working as before. The copilot's rules for what is sent don't apply to them.",
         )),
