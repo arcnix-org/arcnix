@@ -271,6 +271,18 @@ Copilot 标题栏中的**活动记录**列出 Copilot 最近 7 天在所选服�
 
 执行日志现在还会记录操作是命令还是编辑。更早的记录在无法从结果判断时显示**命令或文件编辑**。它还会记录账号是 root、不是 root，还是无法检查；更早的记录会显示未记录权限。`Journal::log` 生成活动记录，`Supervisor::log_changed` 在写入新记录后报告，`copilot_log.rs` 负责显示。
 
+### Copilot 花费限额（不可用）
+
+Arcnix 没有为 Copilot 提供花费限额，因为固定版本的运行时（Octos 2.1.0）无法为 Arcnix 这样的应用可靠地执行限额：
+
+- 它的花费限额属于已登录的配置所有者。通过 Arcnix 使用的 stdio 连接时不提供该功能，读取或设置限额都会被拒绝。
+- 写入配置文件的限额会生效，但达到限额的回合只会一直等待：不发出请求，运行时也不发送任何事件、错误或询问。Arcnix 无法将其与响应缓慢的服务商区分开，无法显示已花费的金额，也无法让你选择继续。
+- 它按需要有人为具体模型输入的价格计算，没有价格时每条消息都会失败。从源代码看，它只能为 OpenAI 格式的请求计价，因此不适用于 Anthropic 和 Gemini。
+
+目前对每个回合的限制：24 次工具调用、512 KiB 结果和 20 分钟。每条回复会显示其 token 用量。请在服务商处设置硬性限额，例如针对 API 密钥设置。
+
+`copilot_runtime_integration.rs` 中的 `a_spending_limit_stops_a_turn_without_a_word` 使用真实运行时检查上述行为。如果它在新版本上失败，就值得重新考虑花费限额。Arcnix 需要 Octos 提供：通过 stdio 读取和设置限额及余额，以及达到限额时的事件。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

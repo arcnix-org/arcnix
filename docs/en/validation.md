@@ -1,5 +1,16 @@
 # 0.1 Validation Log
 
+## Copilot Spending Limits, M2d (2026-12-23)
+
+**Not offered: the pinned runtime cannot keep a limit reliably for Arcnix.** Checked with the real Octos 2.1.0 binary over stdio and a scripted provider on loopback, on macOS ARM64:
+
+- Spending limits are not in its capabilities, also when a client asks for them. `spend/limits/get` and `spend/limits/set` are refused as not supported.
+- With a limit in the profile file that one message exceeds, the message sent no request to the provider. The turn stayed open for 20 seconds without an event about it, an error or a question, and ended only when it was stopped.
+- With a limit and no price for the model, the turn failed before any request.
+- Read in the source at the pinned commit, not run: only OpenAI-style requests can be priced.
+
+A contract test repeats the first two with every run against the pinned runtime.
+
 ## Copilot Activity Log, M2d (2026-12-23)
 
 **Automated checks** on macOS ARM64, all passed: 886 core tests, 336 desktop tests in each of five feature sets, 8 edit and 11 read tests against a loopback SFTP server, 9 command tests, 9 tests against the Ubuntu VM with real sshd and sudo, 6 against the pinned Octos runtime, and the panel end to end for commands, for edits as the account and for edits as administrator. The model in these tests is scripted.
