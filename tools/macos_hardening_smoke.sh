@@ -47,8 +47,15 @@ cp "$executable" "$work/arcnix"
 codesign --remove-signature "$work/arcnix"
 codesign --force --sign - "$work/arcnix" 2>/dev/null
 inject "$work/arcnix" || { echo "The injection check does not work here" >&2; exit 1; }
+# macOS holds programs to their signature only while System Integrity Protection is on, which it is
+# on every Mac unless someone turned it off. Some build machines have it off.
+enforced="other programs are kept out"
 if inject "$executable"; then
-    echo "Another program's library ran inside Arcnix.app" >&2; exit 1
+    protection=$(csrutil status 2>&1 || true)
+    if [[ "$protection" != *"status: disabled"* ]]; then
+        echo "Another program's library ran inside Arcnix.app" >&2; echo "$protection" >&2; exit 1
+    fi
+    enforced="only the signature was checked: this Mac has System Integrity Protection off"
 fi
 
 if [[ ${2:-} == --launch ]]; then
@@ -68,4 +75,4 @@ if [[ ${2:-} == --launch ]]; then
     [[ -e "$marker" && $running == 1 ]] || {
         echo "Arcnix.app did not start" >&2; cat "$work/launch.log" >&2; exit 1; }
 fi
-echo "Hardened runtime: ok"
+echo "Hardened runtime: ok ($enforced)"

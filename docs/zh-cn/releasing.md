@@ -42,7 +42,9 @@ shortcut, Mach-O architecture, bundle signature and executable version with `too
 `Arcnix.app` 使用临时签名并启用强化运行时（hardened runtime），因此同一用户的其他程序无法通过
 `DYLD_INSERT_LIBRARIES` 将代码加载到 Arcnix 中。`packaging/macos/entitlements.plist` 中唯一的权限是
 发送 Apple Events（打开废纸篓需要），macOS 仍会询问用户。`tools/macos_hardening_smoke.sh <Arcnix.app>`
-检查签名、权限，以及这类库确实不会运行；加上 `--launch` 还会用一次性配置启动一次窗口。临时签名不标明
+检查签名、权限，以及这类库确实不会运行；加上 `--launch` 还会用一次性配置启动一次窗口。
+macOS 只在系统完整性保护（SIP）开启时执行此限制；在关闭它的机器（例如某些构建机器）上，
+检查会说明只检查了签名和权限。临时签名不标明
 开发者：Gatekeeper 的处理方式与之前相同，应用也未经公证。
 
 Windows packaging uses Inno Setup. Local packaging requires `ISCC.exe` on `PATH`.

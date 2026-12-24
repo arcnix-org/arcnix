@@ -44,7 +44,9 @@ user cannot load its code into Arcnix with `DYLD_INSERT_LIBRARIES`. Its only ent
 in `packaging/macos/entitlements.plist`, is sending Apple Events, which opening the Trash
 needs; macOS still asks the person. `tools/macos_hardening_smoke.sh <Arcnix.app>` checks
 the signature, the entitlements and that such a library does not run. With `--launch` it
-also starts the window once with a throwaway configuration. An ad hoc signature names no
+also starts the window once with a throwaway configuration. macOS enforces this only while
+System Integrity Protection is on. Where it is off, as on some build machines, the check
+says that only the signature and entitlements were checked. An ad hoc signature names no
 developer: Gatekeeper treats the app as before, and it is not notarized.
 
 Windows packaging uses Inno Setup. Local packaging requires `ISCC.exe` on `PATH`.
