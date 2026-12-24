@@ -4856,3 +4856,7 @@ Copilot 已停止：某条命令在这台电脑上运行期间，此 Arcnix 窗�
 活动记录	the activity log
 Copilot 运行时	the copilot runtime
 Arcnix 程序	the Arcnix program
+Copilot 最近 7 天在这台电脑上请求执行的操作。Arcnix 会保存请求时间、你的批准时间和结束方式，但绝不保存命令、文件、内容或输出。	What the copilot asked to do on this computer in the last 7 days. Arcnix keeps when it asked, when you approved it and how it ended, never the command, file, content or output.
+最近 7 天没有记录。	Nothing in the last 7 days.
+正在运行或即将运行。尚无结果。	Running, or about to. No result yet.
+结果未知。操作可能已全部或部分生效，请在这台电脑上检查。	Outcome unknown. It may have taken effect in full or in part. Check it on this computer.

@@ -308,7 +308,8 @@ mod mac {
     }
 
     /// Stopped or out of time, it is ended with everything in its group, also what ignores being
-    /// asked, and its outcome is unknown. What it had printed is kept.
+    /// asked, and its outcome is unknown. What it had printed is kept. It ran in a session of its
+    /// own, so it could not reach a terminal Arcnix was started from.
     #[test]
     fn a_stopped_command_ends_with_its_group_and_is_unknown() {
         std::thread::scope(|scope| {
@@ -326,10 +327,17 @@ mod mac {
                         asked.timeout = Duration::from_secs(3);
                     }
                     let began = Instant::now();
+                    let session = |pid| unsafe { libc::getsid(pid) };
+                    let mut apart = true;
                     let (end, output) = std::thread::scope(|scope| {
                         scope.spawn(|| {
                             while stops && !up.exists() && began.elapsed() < MINUTE {
                                 std::thread::sleep(Duration::from_millis(10));
+                            }
+                            if stops {
+                                let child = std::fs::read_to_string(&child).unwrap_or_default();
+                                let theirs = child.trim().parse().map_or(-1, session);
+                                apart = theirs != -1 && theirs != session(0);
                             }
                             asked.cancel.store(stops, Ordering::Release);
                         });
@@ -337,6 +345,7 @@ mod mac {
                     });
                     let why = if stops { Doubt::Stopped } else { Doubt::TimedOut };
                     assert_eq!(end, RunEnd::Unknown(why));
+                    assert!(apart, "in Arcnix's own session");
                     assert_eq!(output.text().0, "half\n");
                     assert!(began.elapsed() < Duration::from_secs(40));
                     gone(&child);

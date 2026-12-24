@@ -938,6 +938,17 @@ fn a_command_runs_on_this_mac_from_the_panel() {
     settle(live);
     assert_eq!(ran(), 2);
 
+    // The activity log: how each ended here, and nothing of what it was.
+    live.bench.press("Activity log");
+    for line in [
+        "What the copilot asked to do on this computer in the last 7 days. Arcnix keeps when it asked, when you approved it and how it ended, never the command, file, content or output.",
+        "Not approved. Nothing ran.",
+        "Outcome unknown. It may have taken effect in full or in part. Check it on this computer.",
+    ] {
+        live.until(line);
+    }
+    live.bench.press("Close activity log");
+
     // A command that writes to Arcnix's own settings: the copilot stops, says what changed, and
     // starts again only when the person asks for it.
     live.bench.press("New conversation");

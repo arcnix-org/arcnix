@@ -331,7 +331,7 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-lo
 
 **How it runs.** In `zsh` without startup files, in your home folder, with a small environment that Arcnix makes, and no input. When the command ends, everything still in its process group is ended too. Something that detaches itself into its own session goes on.
 
-**Its end is known or unknown, nothing between.** Arcnix is the parent, so macOS says how the command ended. When you stop it, or its time is up, Arcnix ends the group and the outcome is unknown, because part of it may have taken effect.
+**Its end is known or unknown, nothing between.** Arcnix is the parent, so macOS says how the command ended. When you stop it, or its time is up, Arcnix ends the group and the outcome is unknown, because part of it may have taken effect. The panel's activity log lists how each command here ended, never the command itself.
 
 **Output stays here.** The copilot gets the exit code, the duration and the sizes. You can attach the output to a message. The provider keys used since Arcnix started are taken out of it first, but only as they are written: a command could print one in another form.
 
