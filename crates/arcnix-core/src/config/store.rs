@@ -442,7 +442,8 @@ impl ServerProfile {
         nonempty(&self.id, "服务器标识", 256)?;
         nonempty(&self.name, "服务器名称", 256)?;
         validate_host(&self.host)?;
-        #[cfg(windows)]
+        // Only Windows has these profiles; tests hold theirs to the rule everywhere.
+        #[cfg(any(windows, test))]
         if let Some(name) = &self.wsl_distribution {
             ensure!(
                 self.host == crate::connection::wsl::profile_host(name)?,
