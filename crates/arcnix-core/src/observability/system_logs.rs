@@ -5,6 +5,8 @@ use serde_json::Value;
 use crate::connection::remote::RemoteSession;
 
 pub const MAX_LINES: usize = 500;
+/// The most older entries read in addition to the lines asked for ([`LogQuery::context`]).
+pub const MAX_CONTEXT: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogSource {
@@ -93,7 +95,17 @@ pub struct LogQuery {
     /// Maximum severity number; includes all more urgent levels (0..=priority).
     pub priority: Option<u8>,
     pub period: JournalPeriod,
+    /// The newest entries asked for, at most [`MAX_LINES`].
     pub limit: usize,
+    /// Entries before those, read as well for what surrounds them, at most [`MAX_CONTEXT`]. None
+    /// unless asked for.
+    pub context: usize,
+}
+impl LogQuery {
+    /// How many entries are read: those asked for and their context.
+    pub(super) fn entries(&self) -> usize {
+        self.limit + self.context
+    }
 }
 impl Default for LogQuery {
     fn default() -> Self {
@@ -103,6 +115,7 @@ impl Default for LogQuery {
             priority: None,
             period: JournalPeriod::RecentHour,
             limit: 200,
+            context: 0,
         }
     }
 }
@@ -207,6 +220,7 @@ pub(super) fn validate_query(query: &LogQuery) -> Result<()> {
         (1..=MAX_LINES).contains(&query.limit),
         "日志行数应为 1–{MAX_LINES}"
     );
+    ensure!(query.context <= MAX_CONTEXT, "Too much log context");
     ensure!(
         query.priority.is_none_or(|priority| priority <= 7),
         "日志优先级应为 0–7"
@@ -225,7 +239,7 @@ pub fn read_command(query: &LogQuery) -> Result<String> {
     if let Some(path) = query.source.path() {
         return Ok(format!(
             "# arcnix:logs:read\nLC_ALL=C tail -n {} -- '{path}'",
-            query.limit
+            query.entries()
         ));
     }
     ensure!(
@@ -242,7 +256,7 @@ pub fn read_command(query: &LogQuery) -> Result<String> {
     // messages or mixing non-JSON text into stdout.
     let mut command = format!(
         "# arcnix:logs:read\nLC_ALL=C journalctl --no-pager -n 0 >/dev/null; LC_ALL=C journalctl --no-pager --output=json --output-fields=__REALTIME_TIMESTAMP,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,PRIORITY,MESSAGE -n {}",
-        query.limit
+        query.entries()
     );
     match query.period {
         JournalPeriod::RecentHour => command.push_str(" --since='1 hour ago'"),
@@ -278,7 +292,7 @@ pub fn read(session: &RemoteSession, query: &LogQuery) -> Result<LogSnapshot> {
 }
 
 pub fn parse_snapshot(query: &LogQuery, text: &str) -> Result<LogSnapshot> {
-    ensure!((1..=MAX_LINES).contains(&query.limit), "日志行数超出限制");
+    validate_query(query)?;
     let mut snapshot = LogSnapshot {
         source: query.source,
         entries: Vec::new(),
@@ -286,7 +300,10 @@ pub fn parse_snapshot(query: &LogQuery, text: &str) -> Result<LogSnapshot> {
     };
     // Keep the newest requested lines, including when an older/foreign server returns more.
     let lines: Vec<_> = text.lines().collect();
-    for line in lines.iter().skip(lines.len().saturating_sub(query.limit)) {
+    for line in lines
+        .iter()
+        .skip(lines.len().saturating_sub(query.entries()))
+    {
         if query.source != LogSource::Journal {
             snapshot.entries.push(LogEntry {
                 timestamp: None,
@@ -414,7 +431,12 @@ mod tests {
         assert!(read_command(&query).is_err());
         query.limit = 0;
         assert!(read_command(&query).is_err());
-        query.limit = 200;
+        query.limit = 500;
+        query.context = MAX_CONTEXT;
+        assert!(read_command(&query).unwrap().contains(" -n 700 "));
+        query.context = MAX_CONTEXT + 1;
+        assert!(read_command(&query).is_err());
+        query.context = 0;
         query.priority = Some(8);
         assert!(read_command(&query).is_err());
     }

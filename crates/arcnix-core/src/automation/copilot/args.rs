@@ -114,6 +114,8 @@ pub enum Args {
     Logs {
         unit: Option<String>,
         lines: u64,
+        /// Only entries of the severity error or worse.
+        errors_only: bool,
     },
     Read {
         path: String,
@@ -244,7 +246,7 @@ fn declared(tool: &str) -> Option<&'static [&'static str]> {
         | "arcnix.server.disks" => &[],
         "arcnix.server.service_status" => &["unit"],
         "arcnix.files.list" => &["path"],
-        "arcnix.server.logs" => &["unit", "lines"],
+        "arcnix.server.logs" => &["unit", "lines", "errors_only"],
         "arcnix.files.read" => &["path", "start", "end"],
         "arcnix.terminal.read" => &["tab", "lines"],
         "arcnix.command.draft" => &["command", "reason"],
@@ -277,6 +279,7 @@ pub fn parse(tool: &str, args: &Value) -> Result<Args, Invalid> {
         "arcnix.server.logs" => Args::Logs {
             unit: fields.unit("unit")?,
             lines: fields.count("lines", LOG_LINES_DEFAULT, LOG_LINES_MAX)?,
+            errors_only: fields.boolean("errors_only")?.unwrap_or(false),
         },
         "arcnix.files.read" => {
             let path = required(fields.path("path")?, "path")?;
@@ -711,6 +714,7 @@ mod tests {
         let logs = Args::Logs {
             unit: None,
             lines: 2,
+            errors_only: false,
         };
         let read = json!({"lines": ["k3y 1", "k3y 2", "[redacted] by the server", "k3y 4"]});
         let fitted = json!({
@@ -988,22 +992,37 @@ mod tests {
             logs(json!({})),
             Ok(Args::Logs {
                 unit: None,
-                lines: LOG_LINES_DEFAULT
+                lines: LOG_LINES_DEFAULT,
+                errors_only: false,
             })
         );
         assert_eq!(
             logs(json!({"lines": 1})),
             Ok(Args::Logs {
                 unit: None,
-                lines: 1
+                lines: 1,
+                errors_only: false,
             })
         );
         assert_eq!(
             logs(json!({"lines": LOG_LINES_MAX})),
             Ok(Args::Logs {
                 unit: None,
-                lines: LOG_LINES_MAX
+                lines: LOG_LINES_MAX,
+                errors_only: false,
             })
+        );
+        assert_eq!(
+            logs(json!({"unit": "nginx.service", "errors_only": true})),
+            Ok(Args::Logs {
+                unit: Some("nginx.service".into()),
+                lines: LOG_LINES_DEFAULT,
+                errors_only: true,
+            })
+        );
+        assert_eq!(
+            logs(json!({"errors_only": "yes"})),
+            Err(Invalid::Type("errors_only"))
         );
         assert_eq!(logs(json!({"lines": 0})), Err(Invalid::Range("lines")));
         assert_eq!(
@@ -1287,6 +1306,7 @@ mod tests {
         let logs = Args::Logs {
             unit: None,
             lines: 3,
+            errors_only: false,
         };
         let kept = fit(&logs, lines(5, 2)).unwrap();
         assert_eq!(
@@ -1354,6 +1374,7 @@ mod tests {
             &Args::Logs {
                 unit: None,
                 lines: 500,
+                errors_only: false,
             },
             quotes,
         )
