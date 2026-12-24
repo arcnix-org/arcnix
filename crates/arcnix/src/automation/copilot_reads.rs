@@ -188,6 +188,23 @@ impl ToolHost for Reads {
             locals.close(link, identity);
         }
     }
+    fn asks_again(&self, identity: &executor::Identity) -> bool {
+        match self {
+            Self::Off => false,
+            // What nothing serves any more is asked for too, and then is not there.
+            Self::On { locals, .. } => {
+                locals.asks_again(identity) || self.current_secrets(identity).is_none()
+            }
+        }
+    }
+    fn still_there(&self, identity: &executor::Identity) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On { servers, locals } => {
+                locals.still_there(identity) || servers.still_there(identity)
+            }
+        }
+    }
     fn inspect(
         &self,
         card: &executor::RunCard,
@@ -355,6 +372,39 @@ mod tests {
         drop(first);
         assert_eq!(readers.connections(), [("a".to_owned(), Some(1))], "kept");
         drop(again);
+    }
+
+    /// M3b review: the desktop's host passes on that a distribution is asked for again before an
+    /// allowed card is sent, and its answer. A server and this computer need no question while
+    /// they are connected; what nothing serves any more is refused.
+    #[test]
+    fn a_distribution_is_asked_for_again_through_the_host() {
+        use arcnix_core::automation::copilot::locals::{Local, Site};
+        let locals = Arc::<ServerReads<LocalOpener>>::default();
+        let servers = Arc::new(ServerReads::default());
+        let host = Reads::On {
+            servers: Arc::clone(&servers),
+            locals: Arc::clone(&locals),
+        };
+        let open = |site| {
+            let local = Local::new(site, "{id-1}", 1000, "alice").unwrap();
+            let opener = LocalOpener::new("place", local, 1, Arc::default());
+            let identity = opener.identity();
+            locals.connected(opener);
+            identity
+        };
+        let computer = open(Site::Computer);
+        assert!(!host.asks_again(&computer) && host.still_there(&computer));
+        // No such distribution runs where the tests do.
+        let distribution = open(Site::Wsl("arcnix-test-none".into()));
+        assert!(host.asks_again(&distribution) && !host.still_there(&distribution));
+        assert!(host.asks_again(&computer) && !host.still_there(&computer));
+
+        let server = SshOpener::new(&profile("a"), "SHA256:x", "s3cret", 1).identity();
+        assert!(host.asks_again(&server) && !host.still_there(&server));
+        let registration = register(true, &servers, &profile("a"), "SHA256:x", "s3cret", 1);
+        assert!(!host.asks_again(&server) && host.still_there(&server));
+        drop(registration);
     }
 
     /// R-2 review 3, F1: the desktop's host passes on the secrets of the connection live now, which

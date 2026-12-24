@@ -119,6 +119,8 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
     }
 }
 
+pub(super) const THROUGH_LINK: &str =
+    "The path goes through a link: ask for the path it resolves to.";
 pub(super) const NEVER_READ: &str = "This path is never read.";
 
 /// An edit's error when its file cannot be edited: not UTF-8 text, or over 1 MiB. Answered as
@@ -135,7 +137,7 @@ pub(super) fn plain_path(session: &RemoteSession, path: &str) -> Result<(), Stri
         return Err(NEVER_READ.into());
     }
     if resolved != path {
-        return Err("The path goes through a link: ask for the path it resolves to.".into());
+        return Err(THROUGH_LINK.into());
     }
     Ok(())
 }

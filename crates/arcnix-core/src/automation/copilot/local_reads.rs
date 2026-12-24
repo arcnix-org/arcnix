@@ -80,12 +80,36 @@ impl Connect for LocalOpener {
             Site::Computer => computer::read(&self.guard, read, &active),
             #[cfg(not(target_os = "macos"))]
             Site::Computer => Err(NOT_HERE.into()),
+            #[cfg(windows)]
+            Site::Wsl(ref name) => {
+                // Asked first: a command would start a stopped distribution.
+                if !self.local.runs() {
+                    return Err("This WSL distribution does not run any more.".into());
+                }
+                let target = crate::connection::local_desktop::Target::Wsl(name.clone());
+                super::distribution::read(
+                    &|script, args, input| target.read_script(script, args, input, &active),
+                    self.local.uid(),
+                    &self.guard,
+                    read,
+                )
+            }
+            #[cfg(not(windows))]
             Site::Wsl(_) => Err(NOT_HERE.into()),
         }
     }
 
     fn secrets(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// A distribution can stop, or be installed again, without anyone telling Arcnix.
+    fn asks_again(&self) -> bool {
+        matches!(self.local.site, Site::Wsl(_))
+    }
+
+    fn still_there(&self) -> bool {
+        self.local.runs()
     }
 
     fn alive(&self, session: &mut LocalSession) -> bool {
@@ -114,7 +138,7 @@ mod computer {
         let failed = |error: anyhow::Error| format!("{error:#}");
         let script = |script: &str, operation: &str| -> Result<String, String> {
             let output = Target::Native
-                .read_script(script, operation, active)
+                .read_script(script, &[operation], &[], active)
                 .map_err(failed)?;
             Ok(String::from_utf8_lossy(&output).into_owned())
         };
@@ -266,7 +290,7 @@ mod tests {
                 .parse::<i32>()
                 .ok()
         };
-        let result = Target::Native.read_script(&script, "test", &|| child().is_none());
+        let result = Target::Native.read_script(&script, &["test"], &[], &|| child().is_none());
         assert!(result.is_err());
         let child = rustix::process::Pid::from_raw(child().unwrap()).unwrap();
         while rustix::process::test_kill_process(child).is_ok() {

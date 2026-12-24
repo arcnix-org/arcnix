@@ -92,6 +92,15 @@ pub trait Connect: Send + Sync + 'static {
     fn read(&self, session: &mut Self::Session, read: &Fetch<'_>) -> Result<Value, String>;
     /// Secrets the server's output must never carry to the model: what it authenticated with.
     fn secrets(&self) -> Vec<String>;
+
+    /// See [`ToolHost::asks_again`]. A server needs no question.
+    fn asks_again(&self) -> bool {
+        false
+    }
+    /// See [`ToolHost::still_there`].
+    fn still_there(&self) -> bool {
+        true
+    }
     /// The version now of the file a card's change is for, read through `session`.
     fn inspect(&self, _session: &mut Self::Session, _change: &Change) -> Result<Version, Kind> {
         Err(Kind::NotConnected)
@@ -553,6 +562,21 @@ impl<C: Connect> ToolHost for ServerReads<C> {
         ended
     }
 
+    fn asks_again(&self, identity: &Identity) -> bool {
+        self.opener(identity)
+            .is_some_and(|(_, opener)| opener.asks_again())
+    }
+
+    /// The registration must be the same before and after the question.
+    fn still_there(&self, identity: &Identity) -> bool {
+        self.opener(identity).is_some_and(|(before, opener)| {
+            opener.still_there()
+                && self
+                    .opener(identity)
+                    .is_some_and(|(after, _)| after == before)
+        })
+    }
+
     /// Through the server's connection now, whichever it is, if it is the same account of the same
     /// server identity.
     fn inspect(&self, card: &RunCard) -> Result<Version, Kind> {
@@ -594,6 +618,36 @@ mod tests {
     use super::*;
     use crate::automation::copilot::executor::Args;
 
+    /// A place is still there only if it says so and is the same registration before and after:
+    /// one opened again during the question is another. A server needs no question.
+    #[test]
+    fn a_place_is_still_there_only_as_the_same_registration() {
+        let id = identity("server-1", "deploy", 1);
+        let reads = Arc::new(ServerReads::<Fake>::default());
+        assert!(
+            !reads.asks_again(&id) && !reads.still_there(&id),
+            "not connected"
+        );
+        reads.connected(Fake::new("server-1", "deploy", 1));
+        assert!(!reads.asks_again(&id));
+        for there in [true, false] {
+            let mut place = Fake::new("server-1", "deploy", 1);
+            place.there = Some(Box::new(move || there));
+            reads.connected(place);
+            assert!(reads.asks_again(&id));
+            assert_eq!(reads.still_there(&id), there);
+        }
+        let mut place = Fake::new("server-1", "deploy", 1);
+        let during = Arc::downgrade(&reads);
+        place.there = Some(Box::new(move || {
+            let reads = during.upgrade().unwrap();
+            reads.connected(Fake::new("server-1", "deploy", 1));
+            true
+        }));
+        reads.connected(place);
+        assert!(!reads.still_there(&id), "replaced during the question");
+    }
+
     /// A save or a look that hangs is let go by shutting its connection down, and one that ends in
     /// time keeps its connection.
     #[test]
@@ -625,6 +679,8 @@ mod tests {
         no_shell: Option<Arc<AtomicUsize>>,
         /// Its connection offers no file access: reads that need it say so, counting each.
         no_files: Option<Arc<AtomicUsize>>,
+        /// Asked whether it is still there; if none, it needs no question.
+        there: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     }
 
     impl Fake {
@@ -640,6 +696,7 @@ mod tests {
                 probes: AtomicUsize::new(0),
                 no_shell: None,
                 no_files: None,
+                there: None,
             }
         }
     }
@@ -648,6 +705,12 @@ mod tests {
         type Session = u64;
         fn identity(&self) -> Identity {
             self.identity.clone()
+        }
+        fn asks_again(&self) -> bool {
+            self.there.is_some()
+        }
+        fn still_there(&self) -> bool {
+            self.there.as_ref().is_none_or(|there| there())
         }
         fn open(&self) -> Result<(u64, Interrupt)> {
             // Both taken before it says it entered, so the next open takes the next pair.

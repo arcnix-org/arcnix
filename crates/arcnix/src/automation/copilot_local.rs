@@ -14,11 +14,12 @@
 //!
 //! In a build without the feature no session says it is a local place, and nothing here does
 //! anything.
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Instant;
 
 use arcnix_core::automation::copilot::local_files::Guard;
 use arcnix_core::automation::copilot::local_reads::LocalOpener;
-use arcnix_core::automation::copilot::locals::{Local, Place};
+use arcnix_core::automation::copilot::locals::{Local, Place, Site};
 use arcnix_core::automation::copilot::servers::{self, Identity};
 use arcnix_core::connection::local_desktop::Target as Desktop;
 
@@ -56,6 +57,26 @@ pub(crate) fn this_computer(s: &State) -> Option<Local> {
     (supported && place(s) == Place::Computer)
         .then(Local::this_computer)
         .flatten()
+}
+
+/// The WSL distribution just opened directly, if the copilot runs here.
+#[cfg(windows)]
+pub(crate) fn distribution(name: &str) -> Option<Local> {
+    let supported = LOCAL && arcnix_core::automation::copilot::runtime::validated_platform();
+    supported.then(|| Local::distribution(name)).flatten()
+}
+
+/// The page the selected session shows. A distribution's workspace has two of its own.
+pub(crate) fn page(s: &State) -> WorkspacePage {
+    #[cfg(windows)]
+    if s.local_wsl_selected() {
+        return if s.wsl.terminal_visible() {
+            WorkspacePage::Terminal
+        } else {
+            WorkspacePage::Files(Default::default())
+        };
+    }
+    s.workspace_page
 }
 
 /// The selected session's workspace opened as `local`, or as nothing the copilot can tell from
@@ -179,7 +200,88 @@ pub(super) fn guard(store: &ConfigStore, s: &State) -> Guard {
     if let Some(folder) = folder {
         own.extend(client_logs::files(&s.config.settings.logging, folder));
     }
-    Guard::this_computer(own)
+    match s.copilot_local.as_ref().map(|local| &local.site) {
+        Some(Site::Wsl(name)) => Guard::distribution(name, own),
+        _ => Guard::this_computer(own),
+    }
+}
+
+/// How often a distribution is asked for while the copilot works there.
+const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Which distribution is watched, for which opening of its workspace, and the question under way.
+#[derive(Default)]
+struct Watch {
+    of: Option<(u64, Local)>,
+    asked: Option<Instant>,
+    answer: Option<mpsc::Receiver<bool>>,
+}
+
+impl Watch {
+    /// Whether the distribution shown stopped, or is another one by now. Asks `ask` again when it
+    /// is time; the answer comes with a later step. A question that ended without an answer counts
+    /// as stopped.
+    fn step(
+        &mut self,
+        shown: Option<(u64, Local)>,
+        now: Instant,
+        ask: impl FnOnce(Local) -> mpsc::Receiver<bool>,
+    ) -> bool {
+        if self.of != shown {
+            *self = Self {
+                of: shown,
+                asked: Some(now),
+                answer: None,
+            };
+        }
+        let Some((_, local)) = &self.of else {
+            return false;
+        };
+        match self.answer.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(true)) => self.answer = None,
+            Some(Err(mpsc::TryRecvError::Empty)) => {}
+            Some(Ok(false) | Err(mpsc::TryRecvError::Disconnected)) => return true,
+            None if self.asked.is_none_or(|at| now.duration_since(at) >= EVERY) => {
+                self.asked = Some(now);
+                self.answer = Some(ask(local.clone()));
+            }
+            None => {}
+        }
+        false
+    }
+}
+
+/// Said when a distribution stopped while the copilot worked there.
+const STOPPED: &str = "This WSL distribution stopped, so the copilot's work there ended. Disconnect and open it again.";
+
+/// Ends the copilot's work in a distribution that stopped (owner decision, 2026-12-23): its cards,
+/// its reads and its approvals. Called every second.
+pub(crate) fn tick(ui: &Ui) {
+    static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+    if !LOCAL {
+        return;
+    }
+    let shown = ui.state.with(|s| {
+        front(s)
+            .filter(|(_, _, local)| local.place() == Place::Wsl)
+            .map(|(_, epoch, local)| (epoch, local.clone()))
+    });
+    let stopped = {
+        let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
+        let watch = watch.get_or_insert_default();
+        watch.step(shown, Instant::now(), |local| {
+            let (tell, answer) = mpsc::channel();
+            std::thread::spawn(move || tell.send(local.runs()));
+            answer
+        })
+    };
+    if stopped {
+        ui.state.revise(|s| {
+            opened(s, None);
+            s.notice = i18n::translate(STOPPED);
+        });
+        ui.copilot_session_changed();
+    }
 }
 
 impl Ui {
@@ -254,7 +356,6 @@ mod tests {
         use arcnix_core::automation::copilot::args::Args;
         use arcnix_core::automation::copilot::executor::{self, Fetch, Link, ToolHost};
         use arcnix_core::automation::copilot::host::Command;
-        use arcnix_core::automation::copilot::locals::Site;
 
         use super::super::super::{copilot_desktop, copilot_thread};
         use super::*;
@@ -396,6 +497,38 @@ mod tests {
             show(&mut state, "server-1");
             assert_eq!(place(&state), Place::Server);
             assert_eq!(message(&state, id, &alice().identity(id)), None);
+        }
+
+        /// A distribution is asked for every few seconds while it is shown, one question at a
+        /// time, and its work ends when it stopped or nobody answers. Another opening starts over.
+        #[test]
+        fn a_stopped_distribution_ends_the_work_there() {
+            let ubuntu = || Local::new(Site::Wsl("Ubuntu".into()), "{a}", 1000, "alice").unwrap();
+            let start = Instant::now();
+            let at = |seconds| start + std::time::Duration::from_secs(seconds);
+            let never = |_: Local| -> mpsc::Receiver<bool> { panic!("not asked") };
+            let mut watch = Watch::default();
+            assert!(!watch.step(None, at(100), never), "none is shown");
+
+            let shown = || Some((4, ubuntu()));
+            assert!(!watch.step(shown(), at(100), never), "just opened");
+            assert!(!watch.step(shown(), at(104), never));
+            let (tell, answer) = mpsc::channel();
+            assert!(!watch.step(shown(), at(105), |_| answer));
+            assert!(!watch.step(shown(), at(120), never), "still asking");
+            tell.send(true).unwrap();
+            assert!(!watch.step(shown(), at(121), never), "it runs");
+            let (tell, answer) = mpsc::channel();
+            assert!(!watch.step(shown(), at(122), |_| answer));
+            tell.send(false).unwrap();
+            assert!(watch.step(shown(), at(123), never), "it stopped");
+
+            // The answer about an earlier opening says nothing about this one.
+            assert!(!watch.step(Some((5, ubuntu())), at(123), never));
+            let (tell, answer) = mpsc::channel::<bool>();
+            assert!(!watch.step(Some((5, ubuntu())), at(128), |_| answer));
+            drop(tell);
+            assert!(watch.step(Some((5, ubuntu())), at(129), never), "no answer");
         }
 
         /// Arcnix's own files, wherever this window keeps them, are on the list its reads and Ask

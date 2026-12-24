@@ -270,7 +270,7 @@ fn live<'a>(s: &'a State, server: &str) -> Option<Live<'a>> {
             epoch: s.epoch,
             authenticated: s.authenticated.as_ref(),
             terminal: &s.terminal,
-            page: s.workspace_page,
+            page: copilot_local::page(s),
             platform: s.metrics.remote_platform,
         });
     }

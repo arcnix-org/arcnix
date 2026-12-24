@@ -98,6 +98,49 @@ impl Local {
         })
     }
 
+    /// The WSL distribution `name` as it runs now, as the account its commands run as. Only for one
+    /// that is open: asking starts it.
+    #[cfg(windows)]
+    pub fn distribution(name: &str) -> Option<Self> {
+        use crate::connection::wsl;
+        let unique = wsl::unique_id(name).ok()?;
+        let (uid, account) = wsl::account(name).ok()?;
+        Self::new(Site::Wsl(name.to_owned()), &unique, uid, &account)
+    }
+
+    /// Whether this distribution still runs, and is still the one Arcnix opened. Asking does not
+    /// start it. What Windows does not answer counts as no, and so does every distribution
+    /// elsewhere. This computer is always there.
+    pub fn runs(&self) -> bool {
+        let Site::Wsl(name) = &self.site else {
+            return true;
+        };
+        #[cfg(windows)]
+        let found = {
+            use crate::connection::wsl;
+            wsl::running(name)
+                .unwrap_or(false)
+                .then(|| wsl::unique_id(name).ok())
+                .flatten()
+        };
+        #[cfg(not(windows))]
+        let found: Option<String> = {
+            let _ = name;
+            None
+        };
+        found.is_some_and(|unique| self.is_installation(&unique))
+    }
+
+    /// Whether `unique` is the id this one was opened with.
+    fn is_installation(&self, unique: &str) -> bool {
+        unique.trim().eq_ignore_ascii_case(&self.unique)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn uid(&self) -> u32 {
+        self.uid
+    }
+
     pub fn place(&self) -> Place {
         match self.site {
             Site::Computer => Place::Computer,
@@ -147,7 +190,7 @@ pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
     ];
     match place {
         Place::Server => return None,
-        Place::Computer => tools.extend([
+        Place::Computer | Place::Wsl => tools.extend([
             ("arcnix.server.disks", Metadata),
             // It shows which apps a person runs (owner decision, 2026-12-23).
             ("arcnix.server.processes", Content),
@@ -156,7 +199,6 @@ pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
             ("arcnix.server.logs", Content),
             ("arcnix.terminal.read", Content),
         ]),
-        Place::Wsl => {}
     }
     Some(
         tools
@@ -285,6 +327,18 @@ mod tests {
         }
     }
 
+    /// The id Windows gives an installation tells it from a later one of the same name, however it
+    /// is written. Where there are no distributions, none runs.
+    #[test]
+    fn a_distribution_installed_again_is_not_the_one_that_was_opened() {
+        let opened = Local::new(Site::Wsl("Ubuntu".into()), "{AAAA-1}", 1000, "alice").unwrap();
+        assert!(opened.is_installation(" {aaaa-1}\n"));
+        assert!(!opened.is_installation("{aaaa-2}") && !opened.is_installation(""));
+        assert!(computer().runs());
+        #[cfg(not(windows))]
+        assert!(!opened.runs());
+    }
+
     /// Whatever root is called there. An ordinary account may have any name.
     #[test]
     fn root_has_no_identity_in_a_local_place() {
@@ -320,6 +374,8 @@ mod tests {
     #[test]
     fn local_places_register_nothing_that_changes_them() {
         assert_eq!(tools(Place::Server), None);
+        // A distribution is read as this computer is: the process list asks there too.
+        assert_eq!(tools(Place::Wsl), tools(Place::Computer));
         for place in [Place::Computer, Place::Wsl] {
             let tools = tools(place).unwrap();
             assert!(tools.values().all(|class| *class != ToolClass::Change));

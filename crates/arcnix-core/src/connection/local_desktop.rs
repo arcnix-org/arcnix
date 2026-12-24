@@ -183,7 +183,7 @@ impl Target {
     }
 
     fn run(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
-        self.run_script(include_str!("local_desktop.sh"), args, input)
+        self.run_script(SCRIPT, args, input)
     }
 
     pub fn supports_metrics(&self) -> bool {
@@ -202,8 +202,8 @@ impl Target {
         Self::run_command(command, args[0], input)
     }
 
-    /// Runs `script`, a fixed read, for as long as `active` says it is wanted. When it is not, or
-    /// takes too long, everything the script started ends with it.
+    /// Runs `script`, a fixed read of the operation `args` begin with, for as long as `active` says
+    /// it is wanted. When it is not, or takes too long, everything the script started ends with it.
     #[cfg_attr(
         not(target_os = "macos"),
         allow(dead_code, reason = "used on macOS only")
@@ -211,14 +211,15 @@ impl Target {
     pub(crate) fn read_script(
         &self,
         script: &str,
-        operation: &str,
+        args: &[&str],
+        input: &[u8],
         active: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>> {
         let mut command = self.shell()?;
-        command.args(["-c", script, "arcnix", operation]);
+        command.args(["-c", script, "arcnix"]).args(args);
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        Self::run_command_while(command, operation, &[], Some(active))
+        Self::run_command_while(command, args[0], input, Some(active))
     }
 
     pub fn system_power(&self, action: crate::connection::host::PowerAction) -> Result<()> {
@@ -402,41 +403,7 @@ impl Target {
 
     #[cfg(windows)]
     fn list_wsl(&self, path: &str) -> Result<(String, Vec<FileEntry>)> {
-        let bytes = self.run(&["list", path], &[])?;
-        let mut records = bytes
-            .strip_suffix(&[0])
-            .context("Incomplete directory listing")?
-            .split(|b| *b == 0);
-        let directory =
-            std::str::from_utf8(records.next().context("Missing directory")?)?.to_owned();
-        let mut entries = Vec::new();
-        for record in records {
-            let Ok(record) = std::str::from_utf8(record) else {
-                continue;
-            };
-            let (info, name) = record
-                .split_once('\t')
-                .context("Invalid directory record")?;
-            let m = metadata(info)?;
-            let kind = match info.as_bytes().first() {
-                Some(b'f') => 0o100000,
-                Some(b'd') => 0o040000,
-                Some(b'l') => 0o120000,
-                _ => 0,
-            };
-            entries.push(FileEntry {
-                hidden_attribute: m.hidden_attribute,
-                name: name.into(),
-                path: join(&directory, name),
-                is_dir: m.directory,
-                is_symlink: m.symlink,
-                size: m.size,
-                modified: m.modified,
-                permissions: m.mode.map(|mode| kind | mode),
-            });
-        }
-        entries.sort_by(|a, b| (!a.is_dir, &a.name).cmp(&(!b.is_dir, &b.name)));
-        Ok((directory, entries))
+        parse_listing(&self.run(&["list", path], &[])?)
     }
 
     pub fn file_properties(&self, path: &str) -> Result<Metadata> {
@@ -718,6 +685,48 @@ fn validate_file(path: &str) -> Result<()> {
 }
 pub fn join(directory: &str, name: &str) -> String {
     format!("{}/{}", directory.trim_end_matches('/'), name)
+}
+
+/// The file operations in a Unix environment, by the first argument.
+#[cfg(any(unix, windows))]
+pub(crate) const SCRIPT: &str = include_str!("local_desktop.sh");
+
+/// The folder's own name and its entries, from what [`SCRIPT`]'s `list` prints.
+#[cfg(any(windows, test))]
+pub(crate) fn parse_listing(bytes: &[u8]) -> Result<(String, Vec<FileEntry>)> {
+    let mut records = bytes
+        .strip_suffix(&[0])
+        .context("Incomplete directory listing")?
+        .split(|b| *b == 0);
+    let directory = std::str::from_utf8(records.next().context("Missing directory")?)?.to_owned();
+    let mut entries = Vec::new();
+    for record in records {
+        let Ok(record) = std::str::from_utf8(record) else {
+            continue;
+        };
+        let (info, name) = record
+            .split_once('\t')
+            .context("Invalid directory record")?;
+        let m = metadata(info)?;
+        let kind = match info.as_bytes().first() {
+            Some(b'f') => 0o100000,
+            Some(b'd') => 0o040000,
+            Some(b'l') => 0o120000,
+            _ => 0,
+        };
+        entries.push(FileEntry {
+            hidden_attribute: m.hidden_attribute,
+            name: name.into(),
+            path: join(&directory, name),
+            is_dir: m.directory,
+            is_symlink: m.symlink,
+            size: m.size,
+            modified: m.modified,
+            permissions: m.mode.map(|mode| kind | mode),
+        });
+    }
+    entries.sort_by(|a, b| (!a.is_dir, &a.name).cmp(&(!b.is_dir, &b.name)));
+    Ok((directory, entries))
 }
 
 fn metadata(info: &str) -> Result<Metadata> {

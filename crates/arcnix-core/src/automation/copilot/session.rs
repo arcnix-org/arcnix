@@ -82,12 +82,20 @@ fn declaration(tool: &str, class: ToolClass, runs: bool, place: Place) -> Value 
             "The running processes, after the person allows it. It can show which apps they use."
         );
     }
-    if place == Place::Computer
-        && let Some(path) = declaration.pointer_mut("/input_schema/properties/path/description")
-    {
-        *path = json!(
-            "An absolute path, by its real name and exact case: /private/etc, /private/tmp and /private/var, not /etc, /tmp and /var. Files with hard links are refused"
-        );
+    let path = match place {
+        Place::Server => None,
+        Place::Computer => Some(
+            "An absolute path, by its real name and exact case: /private/etc, /private/tmp and /private/var, not /etc, /tmp and /var. Files with hard links are refused",
+        ),
+        Place::Wsl => Some(
+            "An absolute path, by its real name. Files with hard links, and files on Windows drives, are refused; folders on Windows drives can be listed",
+        ),
+    };
+    if let (Some(text), Some(path)) = (
+        path,
+        declaration.pointer_mut("/input_schema/properties/path/description"),
+    ) {
+        *path = json!(text);
     }
     declaration
 }

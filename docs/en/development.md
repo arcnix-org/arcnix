@@ -291,11 +291,11 @@ The `copilot-local` feature lets the copilot work with the computer Arcnix runs 
 cargo run --locked -p arcnix --features copilot-preview,copilot-local
 ```
 
-On macOS, the copilot reads disks and message context by itself. It asks each time before anything of a folder, file, log, terminal or the process list is sent. The process list asks here, unlike on a server, because it shows which apps you use. Suggested commands are yours to run. WSL distributions opened directly come later. Native Windows and Linux desktops are not planned for now.
+On this Mac, and in a WSL distribution opened directly on Windows, the copilot reads disks and message context by itself. It asks each time before anything of a folder, file, log, terminal or the process list is sent. The process list asks here, unlike on a server, because it shows which apps you use. Suggested commands are yours to run. Native Windows and Linux desktops are not planned for now.
 
 **Never mixed.** This computer has an identity of its own: a digest of the desktop session, the machine's unique ID, the user ID and the account. It is made differently from a server's, so the two can never be equal. Conversations, consent cards and reads all belong to one identity. A WSL profile set to connect over SSH is a server, and the same profile opened directly is not: neither uses the other's conversations, and neither falls back to the other.
 
-**Ends when you leave.** The copilot works with this computer only while its desktop is in front. When you switch to a server or close the desktop, waiting cards end and results that were not sent yet are dropped. Coming back starts anew. Servers keep their connection when you switch, as before.
+**Ends when you leave.** The copilot works with this computer, or a distribution, only while its workspace is in front. When you switch to a server or close the desktop, waiting cards end and results that were not sent yet are dropped. Coming back starts anew. Servers keep their connection when you switch, as before.
 
 **Fewer tools.** A local conversation registers its own list of tools, whatever else the build allows for servers. It never includes commands, file edits or task proposals, and the check just before a command or edit is sent knows only saved servers.
 
@@ -307,7 +307,13 @@ On macOS, the copilot reads disks and message context by itself. It asks each ti
 
 **macOS may ask too.** The first time Arcnix opens something in Documents, Desktop or Downloads, macOS asks whether Arcnix may. That can come before the copilot's own card. Allowing it lets Arcnix read the folder, and still sends nothing.
 
-`copilot/locals.rs` makes the identities, words and tool lists, `copilot/local_reads.rs` is the reads' side of the connection, and `copilot_local.rs` in the app follows which place is in front.
+**WSL: a stopped distribution stays stopped.** Any command in a distribution starts it, so before each read Arcnix asks Windows whether this one runs and is still the same installation. One that was removed and installed again under the same name has another ID, and gets conversations of its own. When you allow a card, Arcnix asks again before it sends anything, and refuses if the distribution stopped, was installed again or Windows does not answer. While a distribution is in front, Arcnix also asks every five seconds; when it has stopped, waiting cards and unsent results end, and you open it again yourself. Between the question and the read is a moment in which the distribution could stop, and the read would then start it.
+
+**WSL: as you, and never as root.** Reads run as the account the workspace opened with, and only with the distribution's own programs. In a distribution that opens as root (user ID 0, whatever the account is called), Copilot does not work, and the panel says why. The script opens a file, asks Linux what the open file is called, and prints it only if that is the path asked for.
+
+**WSL: Windows files.** A distribution sees the Windows drives, so the never-read list also covers Windows' places for credentials, browser profiles and mail, and Arcnix's own Windows folders wherever the drives are mounted. Short names such as `APPDAT~1` are refused, because the path does not tell what they stand for. Folders on Windows drives can be listed, but their files are not read: whether such a file has other names (hard links) cannot be told reliably yet. Files are read only from Linux file systems known to count names. A folder that an administrator of the distribution mounted a second time under another name is not recognized.
+
+`copilot/locals.rs` makes the identities, words and tool lists, `copilot/local_reads.rs` is the reads' side of the connection, `copilot/distribution.rs` reads inside WSL, and `copilot_local.rs` in the app follows which place is in front.
 
 ### Copilot preview on Windows x64
 
