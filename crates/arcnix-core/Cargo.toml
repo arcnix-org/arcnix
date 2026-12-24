@@ -27,6 +27,11 @@ required-features = ["test-support"]
 name = "copilot_provider_matrix"
 required-features = ["test-support"]
 
+# In a disposable WSL distribution on Windows, made by `tools/copilot_wsl_acceptance.py`.
+[[test]]
+name = "copilot_wsl_integration"
+required-features = ["test-support"]
+
 [dependencies]
 trash.workspace = true
 percent-encoding.workspace = true

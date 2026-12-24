@@ -75,3 +75,5 @@ pub mod testing;
 pub mod text_policy;
 pub mod tool_list;
 pub mod worker;
+#[cfg(all(windows, any(test, feature = "test-support")))]
+pub mod wsl_testing;

@@ -66,6 +66,10 @@ struct Provider {
 
 use std::sync::Mutex;
 
+#[cfg(all(feature = "copilot-local", windows))]
+#[path = "copilot_smoke_wsl.rs"]
+mod wsl;
+
 /// A tool's name without separators, as any spelling of it compares.
 fn plain(name: &str) -> String {
     name.chars()
@@ -2136,7 +2140,8 @@ fn the_preview_reads_through_the_runtime_with_consent() {
 #[cfg(any(
     feature = "copilot-commands",
     feature = "copilot-edits",
-    all(feature = "copilot-local-commands", target_os = "macos")
+    all(feature = "copilot-local-commands", target_os = "macos"),
+    all(feature = "copilot-local", windows)
 ))]
 struct Live {
     bench: crate::automation::copilot_panel::tests::Bench,
@@ -2145,7 +2150,8 @@ struct Live {
 #[cfg(any(
     feature = "copilot-commands",
     feature = "copilot-edits",
-    all(feature = "copilot-local-commands", target_os = "macos")
+    all(feature = "copilot-local-commands", target_os = "macos"),
+    all(feature = "copilot-local", windows)
 ))]
 impl Live {
     /// Applies the thread's reports until the panel shows `text` as a whole.
@@ -2229,6 +2235,47 @@ impl Desk {
         self.thread.join().unwrap();
     }
 }
+/// Signs in to `profile` the way the app does, and saves it as trusted. The connection lasts as
+/// long as what is returned with its identity.
+#[cfg(any(
+    feature = "copilot-commands",
+    feature = "copilot-edits",
+    all(feature = "copilot-local", windows)
+))]
+fn sign_in(
+    settings: &Path,
+    profile: &ServerProfile,
+    password: &str,
+    epoch: u64,
+) -> (servers::Identity, Box<dyn std::any::Any>) {
+    let (requests, responses) = worker::start();
+    let send = |action| {
+        let serial = epoch;
+        let request = Request {
+            epoch,
+            serial,
+            action,
+        };
+        requests.send(request).unwrap();
+    };
+    send(Action::Probe(profile.clone().into(), None));
+    let Update::Fingerprint(fingerprint) = receive(&responses).update else {
+        panic!("a host key to trust")
+    };
+    save_server(settings, profile, &fingerprint);
+    send(Action::Authenticate {
+        login: crate::worker::Login::Manual {
+            secret: zeroize::Zeroizing::new(password.into()),
+            remember: false,
+        },
+        fingerprint: fingerprint.clone(),
+    });
+    let connected = receive(&responses).update;
+    assert!(matches!(connected, Update::Connected(..)));
+    let authenticated = servers::authenticated(profile, &fingerprint);
+    (authenticated, Box::new((requests, responses)))
+}
+
 #[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
 fn desk(profile: &ServerProfile, password: &str, epoch: u64) -> Desk {
     let package = std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE").expect("set it");
@@ -2244,31 +2291,7 @@ fn desk(profile: &ServerProfile, password: &str, epoch: u64) -> Desk {
     .unwrap();
     let saved = SavedAs::of(&saved.settings.ai);
     save_key(&settings, &Keys, &saved, KEY, Account::Same).unwrap();
-    let (requests, responses) = worker::start();
-    let send = |action| {
-        let serial = epoch;
-        let request = Request {
-            epoch,
-            serial,
-            action,
-        };
-        requests.send(request).unwrap();
-    };
-    send(Action::Probe(profile.clone().into(), None));
-    let Update::Fingerprint(fingerprint) = receive(&responses).update else {
-        panic!("a host key to trust")
-    };
-    save_server(&settings, profile, &fingerprint);
-    send(Action::Authenticate {
-        login: crate::worker::Login::Manual {
-            secret: zeroize::Zeroizing::new(password.into()),
-            remember: false,
-        },
-        fingerprint: fingerprint.clone(),
-    });
-    let connected = receive(&responses).update;
-    assert!(matches!(connected, Update::Connected(..)));
-    let authenticated = servers::authenticated(profile, &fingerprint);
+    let (authenticated, connection) = sign_in(&settings, profile, password, epoch);
     let base = home.path().join("apps").join("octos");
     let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
     let starter = Package::new(component.executable().to_path_buf(), "smoke")
@@ -2309,7 +2332,7 @@ fn desk(profile: &ServerProfile, password: &str, epoch: u64) -> Desk {
         inputs,
         thread,
         authenticated,
-        _connection: Box::new((requests, responses)),
+        _connection: connection,
     };
     desk.connected(Some(epoch));
     desk
@@ -2611,7 +2634,7 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     }
     live.until("The file was saved with exactly this change.");
     settle(live);
-    assert_eq!(now(), theirs.replace("80", "8080"));
+    assert_eq!(now(), theirs.replace("port = 80\n", "port = 8080\n"));
     let receipt = provider.result("call_saved").expect("a receipt");
     assert!(receipt.contains("saved"), "{receipt}");
     live.bench.press("Activity log");
@@ -2745,7 +2768,8 @@ fn an_administrators_save_goes_through_the_panel() {
 #[cfg(any(
     feature = "copilot-commands",
     feature = "copilot-edits",
-    all(feature = "copilot-local-commands", target_os = "macos")
+    all(feature = "copilot-local-commands", target_os = "macos"),
+    all(feature = "copilot-local", windows)
 ))]
 fn settle(live: &Live) {
     let deadline = Instant::now() + WAIT;

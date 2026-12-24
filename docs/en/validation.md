@@ -34,7 +34,39 @@ Behind `copilot-local`. In a WSL distribution opened directly, Copilot can read 
 - Tests cover Arcnix's Windows folders under several mount points, and that a distribution that stopped, or about which Windows does not answer, ends the work there.
 - The Windows code was type-checked and linted for Windows x64, not run: finding the distribution's ID and account, asking whether it runs, and the Copilot button in the WSL workspace.
 - On macOS ARM64: 923 core tests, 340 desktop tests without the feature and 346 with it, the integration suites, and the panel tests with the real runtime.
-- To check on Windows: that a distribution opening as root is refused with its reason, that allowing a card right after stopping its distribution sends nothing, that a stopped distribution is not started, that a reinstalled one gets new conversations, that stopping one ends a waiting card, and that a stopped read leaves no program running in the distribution.
+
+### Acceptance on Windows
+
+**Prepared, not yet run on Windows.** On Windows x64 with WSL 2, with the Octos package from "Copilot preview on Windows x64" in the [development guide](development.md):
+
+```powershell
+python tools/copilot_wsl_acceptance.py --octos .\octos-2.1.0-1-windows-x64.zip
+```
+
+It installs an Ubuntu distribution of its own, runs the tests, removes it, and leaves a report in `artifacts/wsl`. The provider is on loopback, and every key, password and private file is made up. Your other distributions are not touched. The tests cover:
+
+- ordinary reads, declined reads, and command suggestions that run nothing;
+- protected files, hard links, links, Arcnix's own Windows folder and files on Windows drives;
+- a distribution that opens as root, stops, or is installed again under its name;
+- cards that end when the workspace is left or the distribution stops, and an approval that comes too late;
+- the same distribution opened directly and over SSH: separate identities, tools, conversations and cards;
+- that a stopped read leaves no program running in the distribution.
+
+The tests were rehearsed on macOS with an Ubuntu virtual machine in place of `wsl.exe`. All passed there except the last, which only Windows can answer: Arcnix ends `wsl.exe`, and whether the program inside ends with it is not known yet.
+
+### Copilot in WSL: checks by hand
+
+Add `--manual` to the command. It opens Arcnix with the distribution saved twice, "Direct" and "Over SSH", and a provider that does what you write.
+
+1. In Settings, choose DeepSeek, enter `fake-key` as the key and save. Do not use Test connection: it would contact DeepSeek.
+2. Open "Direct" and its Copilot. `disks` is answered at once. `processes`, `terminal 1` and `read /home/tester/docs/note.txt` each ask first and show what would be sent. Decline one: the model is told, and nothing else is sent.
+3. `suggest` shows a command marked as not run and not waiting for approval.
+4. `read /home/tester/.aws/credentials` and `read /home/tester/docs/hard-link.txt` are refused without a card.
+5. Ask for a read and leave the card open. Connect to "Over SSH" with the password shown, then go back: the card is gone. Each has its own conversation.
+6. Ask for a read, type `stop` in the console, then press Allow. Nothing is sent, the panel says that the distribution stopped, and `running` does not list it.
+7. Type `reinstall`, and open "Direct" again. The earlier conversation is not offered.
+8. Close Arcnix during a reply. `octos.exe` ends too.
+9. Remove the key in Settings before you type `quit`.
 
 ## Copilot on This Computer, M3b, Reading (2026-12-23)
 

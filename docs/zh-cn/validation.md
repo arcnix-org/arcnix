@@ -34,7 +34,39 @@
 - 测试涵盖 Arcnix 的 Windows 文件夹在多种挂载位置下的情况，以及发行版已停止或 Windows 没有回答时会结束其中的工作。
 - Windows 代码只针对 Windows x64 进行了类型检查和 lint，没有运行：查找发行版的 ID 和账号、询问它是否正在运行，以及 WSL 工作区中的 Copilot 按钮。
 - 在 macOS ARM64 上：923 项核心测试，未启用该功能时 340 项、启用后 346 项桌面测试，集成测试，以及使用真实运行时的面板测试。
-- 需要在 Windows 上检查：以 root 打开的发行版会被拒绝并说明原因，停止发行版后立即允许卡片不会发送任何内容，已停止的发行版不会被启动，重新安装的发行版会有新的对话，停止发行版会结束等待中的卡片，以及停止读取后发行版中不会留下仍在运行的程序。
+
+### 在 Windows 上验收
+
+**已准备好，尚未在 Windows 上运行。**在装有 WSL 2 的 Windows x64 上，使用[开发指南](development.md)中“Windows x64 上的 Copilot 预览”所述的 Octos 安装包：
+
+```powershell
+python tools/copilot_wsl_acceptance.py --octos .\octos-2.1.0-1-windows-x64.zip
+```
+
+它会安装一个专用的 Ubuntu 发行版，运行测试，然后将其删除，并在 `artifacts/wsl` 中留下报告。服务商位于回环地址，所有密钥、密码和私密文件都是虚构的。不会改动你的其他发行版。测试涵盖：
+
+- 普通读取、被拒绝的读取，以及不会运行任何内容的命令建议；
+- 受保护的文件、硬链接、链接、Arcnix 自己的 Windows 文件夹，以及 Windows 驱动器上的文件；
+- 以 root 打开、已停止或以同一名称重新安装的发行版；
+- 离开工作区或发行版停止时结束的卡片，以及来得太晚的批准；
+- 同一发行版直接打开和通过 SSH 打开：身份、工具、对话和卡片各自独立；
+- 停止读取后，发行版中不会留下仍在运行的程序。
+
+这些测试在 macOS 上用一台 Ubuntu 虚拟机代替 `wsl.exe` 演练过。除最后一项外全部通过。最后一项只有 Windows 能回答：Arcnix 会结束 `wsl.exe`，但其中的程序是否随之结束尚不清楚。
+
+### 在 WSL 中使用 Copilot：手动检查
+
+在命令后加上 `--manual`。它会打开 Arcnix，其中同一发行版保存了两次：“Direct”（直接打开）和“Over SSH”（通过 SSH），服务商会按你写的内容执行。
+
+1. 在设置中选择 DeepSeek，输入 `fake-key` 作为密钥并保存。不要使用“测试连接”：它会访问 DeepSeek。
+2. 打开“Direct”及其 Copilot。`disks` 会立即得到回答。`processes`、`terminal 1` 和 `read /home/tester/docs/note.txt` 都会先询问，并显示将要发送的内容。拒绝其中一次：模型会得知，且不发送其他内容。
+3. `suggest` 会显示一条命令，并标明未运行，也不在等待批准。
+4. `read /home/tester/.aws/credentials` 和 `read /home/tester/docs/hard-link.txt` 会被拒绝，且不显示卡片。
+5. 请求一次读取并保留卡片。用显示的密码连接“Over SSH”，再返回：卡片已消失。两者各有自己的对话。
+6. 请求一次读取，在控制台中输入 `stop`，然后按“允许”。不会发送任何内容，面板会说明发行版已停止，`running` 也不会列出它。
+7. 输入 `reinstall`，再次打开“Direct”。不会提供之前的对话。
+8. 在回复过程中关闭 Arcnix。`octos.exe` 也会结束。
+9. 输入 `quit` 之前，先在设置中删除密钥。
 
 ## 在这台电脑上使用 Copilot，M3b 读取（2026-12-23）
 
