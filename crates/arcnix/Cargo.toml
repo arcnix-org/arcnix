@@ -35,6 +35,10 @@ copilot-edits = []
 # tasks, commands and edits do not reach local places. Off in every release until M3b's acceptance
 # criteria pass.
 copilot-local = []
+# Keeps the AI provider's key in Arcnix: the copilot runtime reaches the provider through a loopback
+# relay that answers only that runtime's process, instead of finding the key in its environment.
+# macOS only so far; elsewhere it changes nothing. A prototype, off in every release.
+copilot-key-relay = []
 
 [dependencies]
 portable-pty.workspace = true

@@ -188,10 +188,11 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
     };
     let (sender, inputs) = mpsc::channel();
     report(Report::Ready(sender.clone()));
-    let starter = Package {
-        executable: component.executable().to_path_buf(),
-        version: env!("CARGO_PKG_VERSION").into(),
-    };
+    let starter = Package::new(
+        component.executable().to_path_buf(),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_key_relay(super::COPILOT_KEY_RELAY);
     let tools = super::copilot_reads::tool_host();
     let supervisor = Supervisor::new(owner, settings, Keychain, starter, tools)
         .with_changes(super::COPILOT_TASKS)
@@ -1974,10 +1975,7 @@ mod tests {
         let save_server = |username: &str| save_server_as(&path, username);
         save_server("deploy");
 
-        let package = Package {
-            executable: component.executable().to_path_buf(),
-            version: "thread-test".into(),
-        };
+        let package = Package::new(component.executable().to_path_buf(), "thread-test");
         let settings = path.clone();
         let (sender, inputs) = mpsc::channel();
         let (reports, received) = mpsc::channel();

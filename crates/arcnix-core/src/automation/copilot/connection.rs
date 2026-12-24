@@ -217,6 +217,12 @@ impl Connection {
         self.shared.generation
     }
 
+    /// The process this connection started, if it started one.
+    pub fn process(&self) -> Option<u32> {
+        let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        child.as_ref().map(Child::id)
+    }
+
     /// Whether the connection has ended.
     pub fn is_closed(&self) -> bool {
         !self.shared.waiting().open

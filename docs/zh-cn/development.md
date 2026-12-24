@@ -315,6 +315,23 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local
 
 `copilot/locals.rs` 生成身份、用语和工具列表，`copilot/local_reads.rs` 是连接中负责读取的一侧，`copilot/distribution.rs` 负责 WSL 中的读取，应用中的 `copilot_local.rs` 跟踪哪个位置在前台。
 
+### Copilot 的密钥中转（原型）
+
+没有它时，Copilot 运行时会在环境变量中得到你的服务商密钥，而你账号下的任何程序都能读取其他程序的环境变量。当获准的命令可以在这台 Mac 上运行后，这一点会更重要。`copilot-key-relay` 功能将密钥保留在 Arcnix 中。它在所有发布版本中都关闭，目前只适用于 macOS；在其他系统上不会改变任何行为：
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-key-relay
+```
+
+Arcnix 在本机回环地址上打开一个中转。运行时得到的是该地址而不是服务商地址，以及一个随机令牌而不是密钥。中转填入密钥，并将请求发送到打开它时指定的唯一服务商。
+
+- **只回应运行时。**其他程序也能读取令牌，因此仅有令牌并不够。对于每个连接，Arcnix 都会向 macOS 询问另一端是否属于运行时进程；如果不是，则不读取任何内容就关闭。
+- **只访问服务商的地址。**服务商基础 URL 之外的路径、重定向以及 GET 和 POST 以外的方法都会被拒绝。密钥只通过 HTTPS 发送，或只发送到这台电脑。如果错误回答中引用了密钥，会将其删除。
+- **随运行时结束。**每次启动都使用新令牌。停止一轮对话或运行时会切断发往服务商的请求。如果中转无法打开，Copilot 就不会启动，绝不会退回到直接交出密钥。
+- **请求保持不变。**Octos 会根据 URL 对两家服务商区别处理。地址中保留 DeepSeek 的名称，因此其推理设置仍然有效。OpenAI 的模型仍使用 Responses API，中转会删除 Octos 直接访问 OpenAI 时不发送的设置，例如温度。这两点都以固定的版本为准，更换版本时需要重新检查：`every_offered_preset_through_the_key_relay` 会比较请求。
+
+启动 Arcnix 时的代理和证书变量现在作用于中转。它无法阻止能够控制 Arcnix 本身的程序，也无法阻止 macOS 允许读取其钥匙串项目的程序。代码位于 `copilot/relay.rs`。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

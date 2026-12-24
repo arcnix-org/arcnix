@@ -37,6 +37,10 @@ pub(crate) const COPILOT_COMMANDS: bool = cfg!(feature = "copilot-commands");
 /// does a session register `arcnix.files.edit`. No other gate turns it on. Even in a build with it,
 /// each change needs its own approval.
 pub(crate) const COPILOT_EDITS: bool = cfg!(feature = "copilot-edits");
+/// Keeps the provider key in Arcnix instead of the copilot runtime's environment. On macOS only so
+/// far: elsewhere the feature changes nothing.
+pub(crate) const COPILOT_KEY_RELAY: bool =
+    cfg!(feature = "copilot-key-relay") && arcnix_core::automation::copilot::relay::SUPPORTED;
 
 /// Whether the copilot works on this computer and in WSL distributions opened directly (Octos M3b,
 /// the `copilot-local` feature), and not only on servers over SSH. No other gate turns it on, and
@@ -83,6 +87,10 @@ mod tests {
                 !workflow.contains("copilot-local"),
                 "{name} must not build the copilot for local places"
             );
+            assert!(
+                !workflow.contains("copilot-key-relay"),
+                "{name} must not build the key relay"
+            );
         }
         let manifest = include_str!("../../Cargo.toml");
         let features = manifest
@@ -110,7 +118,8 @@ mod tests {
                 "copilot-tasks = []",
                 "copilot-commands = []",
                 "copilot-edits = []",
-                "copilot-local = []"
+                "copilot-local = []",
+                "copilot-key-relay = []"
             ]
         );
     }

@@ -315,6 +315,23 @@ On this Mac, and in a WSL distribution opened directly on Windows, the copilot r
 
 `copilot/locals.rs` makes the identities, words and tool lists, `copilot/local_reads.rs` is the reads' side of the connection, `copilot/distribution.rs` reads inside WSL, and `copilot_local.rs` in the app follows which place is in front.
 
+### Copilot's key relay (prototype)
+
+Without this, the copilot runtime gets your provider key in its environment, and every program of your account can read the environment of another. That matters more once approved commands run on this Mac. The `copilot-key-relay` feature keeps the key in Arcnix. It is off in every release and works on macOS only; elsewhere it changes nothing:
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-key-relay
+```
+
+Arcnix opens a relay on a loopback address. The runtime gets that address in place of the provider's, and a random token in place of the key. The relay puts the key in and sends the request to the one provider it was opened for.
+
+- **Only the runtime is answered.** Other programs can read the token too, so it is not enough. For every connection, Arcnix asks macOS whether the other end belongs to the runtime's process, and closes it unread if not.
+- **Only the provider's address.** Paths outside the provider's base URL, redirects, and methods other than GET and POST are refused. The key goes over HTTPS, or to this computer. If an error answer quotes the key, it is taken out.
+- **It ends with the runtime.** Each start gets a new token. Stopping a turn or the runtime cuts off the request to the provider. If the relay cannot open, the copilot does not start; it never falls back to handing over the key.
+- **Requests stay the same.** Octos treats two providers differently by their URL. DeepSeek's name stays in the address, so its reasoning settings stay on. OpenAI's models still use the Responses API, and the relay removes the settings that Octos leaves out for OpenAI itself, such as the temperature. Both follow the pinned version and have to be looked at again with a new one: `every_offered_preset_through_the_key_relay` compares the requests.
+
+The proxy and certificate variables Arcnix was started with now apply to the relay. Programs that can control Arcnix itself, or that macOS lets read its Keychain items, are not held off by this. The code is in `copilot/relay.rs`.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.

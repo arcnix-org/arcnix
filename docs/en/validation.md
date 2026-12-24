@@ -1,5 +1,16 @@
 # 0.1 Validation Log
 
+## Copilot's Key Relay, Prototype (2026-12-23)
+
+Behind `copilot-key-relay`, macOS only. Checked on macOS ARM64 with the pinned runtime (octos-2.1.0-1), synthetic keys and providers on loopback. **No real provider was contacted.**
+
+- **Credential isolation.** With the relay, the key is not in the runtime's environment as `ps` shows it, nor in any file under the copilot's folder. The same check finds the key in the environment without the relay.
+- **Other local programs.** `curl` with the right address and the token read from the runtime's environment gets an empty reply, and nothing reaches the provider.
+- **Streaming.** The panel's data shows the first part of a reply while the provider still holds back the rest.
+- **Tool calls.** DeepSeek, OpenAI (Responses), Anthropic and Gemini each call a tool, get its result and complete. Except for OpenAI, whose API differs, request settings are identical with and without the relay.
+- **Found by these checks:** on the Responses route with another base URL, Octos adds a temperature, which OpenAI's reasoning models refuse. The relay takes it out.
+- To check with real accounts: each offered provider once, OpenAI with a reasoning model, and a proxy if you use one.
+
 ## Copilot in WSL, M3b, Reading (2026-12-23)
 
 Behind `copilot-local`. In a WSL distribution opened directly, Copilot can read what it can on a Mac, and asks in the same cases. **Nothing here has run on Windows or in WSL yet.**
