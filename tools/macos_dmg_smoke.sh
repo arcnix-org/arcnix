@@ -29,4 +29,5 @@ esac
 [[ -f "$mount_point/LICENSE" && -x "$executable" ]]
 [[ $(lipo -archs "$executable") == "$arch" ]]
 codesign --verify --strict "$app"
+bash "$(dirname "$0")/macos_hardening_smoke.sh" "$app"
 [[ $("$executable" --version) == "arcnix ${tag#v}" ]]

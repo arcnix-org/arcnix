@@ -39,6 +39,14 @@ macOS packaging uses `hdiutil` to create a compressed, read-only disk image.
 Release CI mounts each image on its native architecture and checks the Applications
 shortcut, Mach-O architecture, bundle signature and executable version with `tools/macos_dmg_smoke.sh`.
 
+`Arcnix.app` is signed ad hoc with the hardened runtime, so another program of the same
+user cannot load its code into Arcnix with `DYLD_INSERT_LIBRARIES`. Its only entitlement,
+in `packaging/macos/entitlements.plist`, is sending Apple Events, which opening the Trash
+needs; macOS still asks the person. `tools/macos_hardening_smoke.sh <Arcnix.app>` checks
+the signature, the entitlements and that such a library does not run. With `--launch` it
+also starts the window once with a throwaway configuration. An ad hoc signature names no
+developer: Gatekeeper treats the app as before, and it is not notarized.
+
 Windows packaging uses Inno Setup. Local packaging requires `ISCC.exe` on `PATH`.
 On first install, the wizard offers “Install for me only” (default,
 `%LOCALAPPDATA%\Programs\Arcnix`) and “Install for all users” (requires

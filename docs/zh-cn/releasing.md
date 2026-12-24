@@ -39,6 +39,12 @@ macOS packaging uses `hdiutil` to create a compressed, read-only disk image.
 Release CI mounts each image on its native architecture and checks the Applications
 shortcut, Mach-O architecture, bundle signature and executable version with `tools/macos_dmg_smoke.sh`.
 
+`Arcnix.app` 使用临时签名并启用强化运行时（hardened runtime），因此同一用户的其他程序无法通过
+`DYLD_INSERT_LIBRARIES` 将代码加载到 Arcnix 中。`packaging/macos/entitlements.plist` 中唯一的权限是
+发送 Apple Events（打开废纸篓需要），macOS 仍会询问用户。`tools/macos_hardening_smoke.sh <Arcnix.app>`
+检查签名、权限，以及这类库确实不会运行；加上 `--launch` 还会用一次性配置启动一次窗口。临时签名不标明
+开发者：Gatekeeper 的处理方式与之前相同，应用也未经公证。
+
 Windows packaging uses Inno Setup. Local packaging requires `ISCC.exe` on `PATH`.
 On first install, the wizard offers “Install for me only” (default,
 `%LOCALAPPDATA%\Programs\Arcnix`) and “Install for all users” (requires
