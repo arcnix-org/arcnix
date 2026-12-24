@@ -325,13 +325,15 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-lo
 
 **One approval, one run.** It goes the way of a command on a server: the card shows the exact command, the approval holds for that command, this computer and account, and the journal is written before anything runs. Leaving the desktop ends a waiting card. Nothing is tried again by itself. One command runs at a time, and an approval given while another runs is used up without running anything.
 
-**No sandbox.** A command can do what your account can, with the macOS permissions Arcnix has. It can read, change or delete your files, Arcnix's own data and saved keys, also the files the copilot's reads refuse. The card says so each time.
+**No sandbox.** A command runs as your user account and can do whatever that account can, with the macOS permissions Arcnix has. It can read, change, delete or send your files, Arcnix's own data and saved keys, also the files the copilot's reads refuse. The card says so each time.
 
-**Never as administrator.** The tool has no such option, and a command that names `sudo`, `doas`, `su` or AppleScript's "with administrator privileges" gets no card: the copilot can only suggest it. This reads words, so it misses what a script does inside, for example where your account may use `sudo` without a password. The card therefore tells you to refuse any request for a password or Touch ID. There is no terminal that could ask for one.
+**No administrator commands.** The tool has no such option, and a command that names `sudo`, `doas`, `su` or AppleScript's "with administrator privileges" gets no card: the copilot can only suggest it. This reads words and is no barrier: a script or program the command starts can still become administrator, for example where your account may use `sudo` without a password. The card says so, and tells you to refuse any request for a password or Touch ID. There is no terminal that could ask for one.
 
 **How it runs.** In `zsh` without startup files, in your home folder, with a small environment that Arcnix makes, and no input. When the command ends, everything still in its process group is ended too. Something that detaches itself into its own session goes on.
 
 **Its end is known or unknown, nothing between.** Arcnix is the parent, so macOS says how the command ended. When you stop it, or its time is up, Arcnix ends the group and the outcome is unknown, because part of it may have taken effect. The panel's activity log lists how each command here ended, never the command itself.
+
+**Quitting Arcnix ends the command.** That covers Quit, logging out, closing the window and the exit for an update. Nothing new runs from then on, and the running command's group is asked to end and killed after two seconds. Arcnix waits for that for at most five seconds. The next start shows the outcome as unknown and runs nothing again. If Arcnix crashes, is force-quit or is ended by a signal, such as Ctrl-C under `cargo run`, the command goes on. Its outcome is then unknown too, and what it changed is not noticed.
 
 **Output stays here.** The copilot gets the exit code, the duration and the sizes. You can attach the output to a message. The provider keys used since Arcnix started are taken out of it first, but only as they are written: a command could print one in another form.
 
@@ -343,7 +345,7 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-lo
 - the list of conversations and the activity log;
 - the runtime with its configuration, and the Arcnix program.
 
-Arcnix notes what it writes itself, so its own changes meanwhile are expected. Any other change stops the copilot. The panel says what changed, and the copilot starts again only when you restart it. This notices a change, it does not prevent or undo one, and it has limits:
+Arcnix notes what it writes itself, so its own changes meanwhile are expected. Any other change stops the copilot. The panel says what changed, and the copilot starts again only when you press **Restart** there. Opening the panel, Ask Copilot, changed settings and restarting Arcnix do not end this stop: it is kept in `safety-stop.json` in the copilot's folder. This notices a change, it does not prevent or undo one, and it has limits:
 
 - A second Arcnix window that saves settings meanwhile counts as another program.
 - Changes to the conversations' texts, which are the runtime's own files, and to the Keychain are not noticed.

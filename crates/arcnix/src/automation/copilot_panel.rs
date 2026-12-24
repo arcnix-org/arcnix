@@ -2760,7 +2760,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         sapid::button()
                             .class("button")
                             .label(i18n::bind("Restart"))
-                            .on_press(move || restart.start_copilot())
+                            .on_press(move || restart.restart_copilot())
                     },
                 ),
             )),

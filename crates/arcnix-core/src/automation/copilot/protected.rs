@@ -19,19 +19,24 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use serde::{Deserialize, Serialize};
+
 use super::conversations;
 use super::journal::Journal;
 use super::runtime::Layout;
 use crate::config::store::Own;
 
 /// What of Arcnix changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Data {
     Settings,
     Conversations,
     Activity,
     Runtime,
     Program,
+    /// The record of what changed cannot be read.
+    Unrecorded,
 }
 
 impl Data {
@@ -43,6 +48,7 @@ impl Data {
             Self::Activity => "the activity log",
             Self::Runtime => "the copilot runtime",
             Self::Program => "the Arcnix program",
+            Self::Unrecorded => "some of Arcnix's data",
         }
     }
 }

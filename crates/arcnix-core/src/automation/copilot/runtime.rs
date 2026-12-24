@@ -105,6 +105,10 @@ impl Layout {
     pub fn journal(&self) -> PathBuf {
         self.base.join("journal")
     }
+    /// Why the copilot must not start until the person restarts it (see [`super::local_runs`]).
+    pub fn safety_stop(&self) -> PathBuf {
+        self.base.join("safety-stop.json")
+    }
     pub fn profile_path(&self) -> PathBuf {
         self.state()
             .join("profiles")

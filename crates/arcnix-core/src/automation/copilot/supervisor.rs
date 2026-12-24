@@ -274,6 +274,10 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     #[must_use]
     pub fn with_local_commands(mut self, commands: Option<Arc<LocalCommands>>) -> Self {
         self.local_commands = commands.filter(|_| local_runs::SUPPORTED);
+        // Also when the journal below does not open.
+        if let Some(commands) = &self.local_commands {
+            commands.keep_alarm(self.layout.safety_stop());
+        }
         self = self.with_journal();
         if let (Some(commands), Some(Ok(journal))) = (&self.local_commands, &self.journal) {
             commands.watch(Watch::new(
@@ -566,7 +570,8 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.checked = Some(now);
         if let Some(alarm) = self.alarm() {
             let running = self.host.is_some();
-            if running {
+            if running || self.state() != State::Down(alarm.clone()) {
+                // Also in place of why it was down before: the person has to see it.
                 self.terminate(&alarm);
             }
             return running;
@@ -610,10 +615,20 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         due && self.check_at(now)
     }
 
-    /// Starts again on the person's request, whatever stopped it.
-    pub fn restart(&mut self) -> Result<(), String> {
+    /// Starts again if it is down, because the panel was opened. That acknowledges nothing: an
+    /// alarm stays.
+    pub fn open(&mut self) -> Result<(), String> {
+        if self.host.is_some() {
+            return Ok(());
+        }
+        self.start()
+    }
+
+    /// Starts again on the person's request, whatever stopped it. `seen` is the reason they were
+    /// shown: only an alarm they saw ends.
+    pub fn restart(&mut self, seen: &str) -> Result<(), String> {
         if let Some(commands) = &self.local_commands {
-            commands.acknowledge();
+            commands.acknowledge(seen);
         }
         if self.host.is_some() {
             self.terminate("Restarting the copilot…");
@@ -866,18 +881,56 @@ mod tests {
         let starts = || scripted.attempts.load(Ordering::SeqCst);
         assert_eq!((starts(), supervisor.check()), (1, false));
 
-        commands.raise(super::super::protected::Data::Settings);
+        // Down for another reason by then: what is shown is the alarm.
+        supervisor.terminate("The copilot stopped. Restart it to continue.");
+        commands.raise(vec![super::super::protected::Data::Settings]);
         let alarm = commands.alarm().unwrap();
+        assert!(!supervisor.check());
+        assert_eq!(supervisor.state(), State::Down(alarm.clone()));
+        commands.acknowledge(&alarm);
+        supervisor.open().unwrap();
+        assert_eq!((starts(), supervisor.state()), (2, State::Running));
+        // As it happens: the runtime runs.
+        commands.raise(vec![super::super::protected::Data::Settings]);
         assert!(supervisor.check(), "stopped");
         assert_eq!(supervisor.state(), State::Down(alarm.clone()));
         save_settings_now(&settings, |ai| ai.model = "another".into()).unwrap();
         assert!(!supervisor.check());
         assert_eq!(supervisor.start(), Err(alarm.clone()));
-        assert_eq!((starts(), supervisor.state()), (1, State::Down(alarm)));
+        // The panel is closed and opened again, and Restart pressed for what was shown before.
+        for _ in 0..3 {
+            assert_eq!(supervisor.open(), Err(alarm.clone()));
+        }
+        let before = "The copilot stopped. Restart it to continue.";
+        assert_eq!(supervisor.restart(before), Err(alarm.clone()));
+        supervisor.tick(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(
+            (starts(), supervisor.state()),
+            (2, State::Down(alarm.clone()))
+        );
 
-        supervisor.restart().unwrap();
-        assert_eq!((starts(), supervisor.state()), (2, State::Running));
+        // Arcnix is closed and started again, even if the journal cannot be used then.
+        let again = |supervisor: Supervisor<_, _, _>, commands: &Arc<LocalCommands>| {
+            supervisor.with_local_commands(Some(Arc::clone(commands)))
+        };
+        let later = Arc::new(LocalCommands::default());
+        supervisor.journal = Some(Err("damaged".into()));
+        let mut supervisor = again(supervisor, &later);
+        assert_eq!(later.alarm(), Some(alarm.clone()));
+        assert_eq!(supervisor.open(), Err(alarm.clone()));
+        assert_eq!(starts(), 2);
+
+        supervisor.restart(&alarm).unwrap();
+        assert_eq!((starts(), supervisor.state()), (3, State::Running));
         assert!(!supervisor.check());
+        let later = Arc::new(LocalCommands::default());
+        let supervisor = again(supervisor, &later);
+        assert_eq!(later.alarm(), None, "acknowledged for good");
+        // A record that cannot be read is no reason to go on.
+        std::fs::write(supervisor.layout.safety_stop(), "?").unwrap();
+        let later = Arc::new(LocalCommands::default());
+        again(supervisor, &later);
+        assert!(later.alarm().unwrap().contains("some of Arcnix's data"));
     }
 
     /// Owner decision 10: a preset outside the first release's four never starts the runtime and
@@ -1218,7 +1271,7 @@ mod tests {
     fn a_failed_start_waits_for_a_change_or_restart() {
         let (mut supervisor, scripted, _keys, settings, _root) = running();
         scripted.failing.store(true, Ordering::SeqCst);
-        assert!(supervisor.restart().is_err());
+        assert!(supervisor.restart("").is_err());
         assert_eq!(
             supervisor.state(),
             State::Down("the runtime did not start".into())
@@ -1286,7 +1339,7 @@ mod tests {
         assert!(matches!(supervisor.handle(connected(9)), Ok(Done::Nothing)));
 
         scripted.failing.store(false, Ordering::SeqCst);
-        supervisor.restart().unwrap();
+        supervisor.restart("").unwrap();
         let n = scripted.starts() - 1;
         let (connection, _) = scripted.runtime(n);
         let args = json!({});

@@ -177,8 +177,8 @@ fn here(card: &RunCard) -> bool {
 
 /// What a card for this computer always says. The command has no sandbox, and Arcnix cannot tell
 /// every way there is to become administrator.
-const HERE_WARNING: &str = "Runs on this computer without a sandbox. It can read, change or delete your files, Arcnix's own data and saved keys.";
-const HERE_PASSWORD: &str = "Arcnix does not run it as administrator. If a password or Touch ID is asked for while it runs, refuse.";
+const HERE_WARNING: &str = "Runs as your user account on this computer, without a sandbox. It can do whatever your account and Arcnix's macOS permissions allow: read, change, delete or send your files, Arcnix's own data and saved keys.";
+const HERE_PASSWORD: &str = "Arcnix refuses commands that name sudo or another known way to become administrator. It checks only the command's words, so a script or program it starts could still become administrator, for example where sudo needs no password. If a password or Touch ID is asked for, refuse.";
 
 /// [`outcome`] on this computer (an English source string or template), where it says something
 /// else than on a server.
@@ -1420,6 +1420,7 @@ pub(super) mod tests {
             Data::Activity,
             Data::Runtime,
             Data::Program,
+            Data::Unrecorded,
         ];
         for changed in 1..=all.len() {
             let text = stopped(&all[..changed]);

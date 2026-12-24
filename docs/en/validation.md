@@ -6,11 +6,12 @@ Behind `copilot-local-commands`, macOS only and off in every release. Checked on
 
 - **From the panel, end to end.** A declined command does not run. An approved one runs once, however often Run is pressed, and its output stays in Arcnix. A command that asks for `sudo` gets no card. A stopped one has an unknown outcome. Leaving the desktop ends a waiting card, and coming back does not revive it. The activity log lists how each ended.
 - **The provider key.** A command that reads this runtime's environment does not find it, and a key it prints from a file is taken out of the output.
-- **Arcnix's data.** A command that writes to the settings file stops the copilot, the panel says what changed, and only Restart starts it again. Changes to conversations, the journal, the runtime and the program are noticed in the same way, also when Arcnix wrote the same file meanwhile. Arcnix's own writes raise no alarm.
+- **Arcnix's data.** A command that writes to the settings file stops the copilot, the panel says what changed, and only Restart starts it again. **Found in review, fixed:** opening the panel again also restarted it and cleared the warning. Now neither that, Ask Copilot, a settings change nor restarting Arcnix does. Changes to conversations, the journal, the runtime and the program are noticed in the same way, also when Arcnix wrote the same file meanwhile. Arcnix's own writes raise no alarm.
 - **The command's surroundings.** Tests cover the environment, no terminal, no input, the time limit, a command that ignores being asked to stop, programs left in the background, one that detaches itself, and one command at a time.
+- **Quitting. Found in review, fixed:** a command went on after Arcnix quit. A test now starts a process that exits while its command runs, once with a command that ignores being asked to stop. Its programs are gone afterwards, the journal's next start reads the outcome as unknown, it ran once, and what it changed still stops the copilot.
 - **WSL and servers.** A build with this feature registers no command tool in WSL. Commands on servers go the same way as before, and their suites pass.
-- On macOS ARM64: 947 core tests, 342 desktop tests without the feature and 348 with it, the integration suites and the panel tests.
-- Not tested: macOS's own prompts during a command, an account that may use `sudo` without a password, quitting Arcnix while a command runs, and the panel in the running app.
+- On macOS ARM64: 949 core tests, 343 desktop tests without the feature and 349 with it, the integration suites and the panel tests.
+- Not tested: macOS's own prompts during a command, an account that may use `sudo` without a password, and quitting or using the panel in the running app.
 
 ## Copilot's Key Relay, Prototype (2026-12-23)
 

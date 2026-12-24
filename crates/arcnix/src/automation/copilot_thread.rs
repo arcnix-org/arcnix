@@ -37,8 +37,10 @@ pub(crate) enum Input {
     /// Server reads finished: their results wait in the reader pool, bounded, until taken. One
     /// wakeup stands for however many wait.
     ReadsReady,
-    /// The person asked to start again after a stop or failure.
-    Restart,
+    /// The panel was opened: start again after a failure, unless only the person may end it.
+    Open,
+    /// The person pressed Restart, next to the reason it carries.
+    Restart(String),
     /// Ends the loop; in the app it runs until the app exits.
     #[cfg(test)]
     Quit,
@@ -336,8 +338,11 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             Ok(Input::ReadsReady) => {
                 supervisor.on_reads_ready();
             }
-            Ok(Input::Restart) => {
-                let _ = supervisor.restart();
+            Ok(Input::Open) => {
+                let _ = supervisor.open();
+            }
+            Ok(Input::Restart(seen)) => {
+                let _ = supervisor.restart(&seen);
             }
             #[cfg(test)]
             Ok(Input::Quit) => break,
@@ -599,15 +604,29 @@ impl Ui {
         }
     }
 
-    /// Starts the copilot's thread, or asks it to start the runtime again after a stop. Only the
-    /// preview calls this.
+    /// The person pressed Restart, next to why the copilot stopped. Nothing else calls this: it
+    /// also acknowledges a safety stop.
+    pub(crate) fn restart_copilot(&self) {
+        let (commands, phase) = self
+            .state
+            .with(|s| (s.copilot.commands.clone(), s.copilot.phase.clone()));
+        match (commands, phase) {
+            (Some(commands), Phase::Failed(seen)) => {
+                let _ = commands.send(Input::Restart(seen));
+            }
+            _ => self.start_copilot(),
+        }
+    }
+
+    /// Starts the copilot's thread, or asks it to start the runtime again after a failure, because
+    /// the panel opened. That never ends a safety stop. Only the preview calls this.
     pub(crate) fn start_copilot(&self) {
         let (commands, phase) = self
             .state
             .with(|s| (s.copilot.commands.clone(), s.copilot.phase.clone()));
         if let Some(commands) = commands {
             if matches!(phase, Phase::Failed(_)) {
-                let _ = commands.send(Input::Restart);
+                let _ = commands.send(Input::Open);
             }
             return;
         }
@@ -802,6 +821,51 @@ mod tests {
         fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
             Some(Vec::new())
         }
+    }
+
+    /// A safety stop ends only by its own button, which says what the person was shown. Opening
+    /// the panel, by itself or with Ask Copilot, asks for a start that acknowledges nothing.
+    #[test]
+    fn only_the_restart_button_acknowledges_why_the_copilot_stopped() {
+        use arcnix_core::automation::copilot::attachments::Source;
+        let bench = copilot_panel::tests::Bench::new();
+        let (commands, inputs) = mpsc::channel();
+        let alarm = "The copilot stopped: a reason.";
+        bench.ui.state.revise(|s| {
+            s.copilot.commands = Some(commands);
+            s.copilot.phase = Phase::Failed(alarm.into());
+        });
+        let sent = || {
+            let sent = inputs.try_iter().filter_map(|input| match input {
+                Input::Open => Some(None),
+                Input::Restart(seen) => Some(Some(seen)),
+                _ => None,
+            });
+            sent.collect::<Vec<_>>()
+        };
+        let opened = if crate::COPILOT_PREVIEW { 1 } else { 0 };
+        for _ in 0..2 {
+            bench.ui.toggle_copilot();
+            assert!(sent().is_empty(), "closed");
+            bench.ui.toggle_copilot();
+            assert_eq!(sent(), vec![None; opened]);
+        }
+        bench.ui.toggle_copilot();
+        bench.ui.ask_copilot(Source::Logs, "Log", Ok("line".into()));
+        assert_eq!(sent(), vec![None; opened]);
+        bench.ui.resume_copilot();
+        bench.ui.start_copilot();
+        assert_eq!(sent(), [None]);
+
+        bench.ui.state.revise(|s| s.copilot_panel.open = true);
+        // What the button does; a platform without the copilot shows another reason, and no button.
+        if bench.offers("Restart") {
+            bench.press("Restart");
+        } else {
+            assert!(!runtime::validated_platform() || !crate::COPILOT_PREVIEW);
+            bench.ui.restart_copilot();
+        }
+        assert_eq!(sent(), [Some(alarm.to_owned())]);
     }
 
     #[test]
@@ -1690,7 +1754,7 @@ mod tests {
 
         // 4. Restart with a read that ignores its stop.
         gate.set_stubborn(true);
-        sender.send(Input::Restart).unwrap();
+        sender.send(Input::Restart(String::new())).unwrap();
         until("restarted", || scripted.starts() == 2);
         let stopped = Identity {
             server: "server-1".into(),

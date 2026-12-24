@@ -11,7 +11,8 @@
 //! [`front`] is its session only while it is the one shown, so leaving it for any server or closing
 //! it ends the registration at once. A read still running then has nobody to answer to, its cards
 //! are answered without sending or running anything, and coming back starts a new registration. A
-//! command already running on this computer goes on to its end and is recorded.
+//! command already running on this computer goes on to its end and is recorded, unless Arcnix
+//! quits.
 //!
 //! In a build without the feature no session says it is a local place, and nothing here does
 //! anything.
@@ -176,7 +177,15 @@ pub(crate) fn name(s: &State, server: &str) -> String {
 /// copilot's thread; `None` in a build that runs none.
 pub(super) fn commands() -> Option<Arc<LocalCommands>> {
     static COMMANDS: OnceLock<Arc<LocalCommands>> = OnceLock::new();
-    super::COPILOT_LOCAL_COMMANDS.then(|| Arc::clone(COMMANDS.get_or_init(Arc::default)))
+    super::COPILOT_LOCAL_COMMANDS.then(|| {
+        Arc::clone(COMMANDS.get_or_init(|| {
+            let commands = Arc::<LocalCommands>::default();
+            // Quitting Arcnix, also for an update, ends the command that runs.
+            #[cfg(target_os = "macos")]
+            commands.end_with_this_process();
+            commands
+        }))
+    })
 }
 
 /// The registration of the local place shown, and which one it is for.

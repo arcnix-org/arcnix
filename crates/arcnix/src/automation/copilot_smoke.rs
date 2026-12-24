@@ -861,7 +861,7 @@ fn a_command_runs_on_this_mac_from_the_panel() {
         "{} · This computer · Time limit 30 s",
         local.account
     ));
-    live.until("Runs on this computer without a sandbox. It can read, change or delete your files, Arcnix's own data and saved keys.");
+    live.until("Runs as your user account on this computer, without a sandbox. It can do whatever your account and Arcnix's macOS permissions allow: read, change, delete or send your files, Arcnix's own data and saved keys.");
     assert_eq!(ran(), 0, "the card runs nothing");
     live.bench.press("Decline");
     live.until("You declined it. Nothing ran.");
@@ -968,7 +968,32 @@ fn a_command_runs_on_this_mac_from_the_panel() {
         .unwrap();
     std::thread::sleep(Duration::from_secs(1));
     live.until(alarm);
-    inputs.send(Input::Restart).unwrap();
+    // Closing and opening the panel, or Ask Copilot, starts nothing and hides nothing.
+    let runtimes = || {
+        let listed = std::process::Command::new("/bin/ps")
+            .args(["-x", "-o", "command="])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        let ours =
+            |line: &&str| line.contains(&*base.to_string_lossy()) && line.contains("serve --stdio");
+        listed.lines().filter(ours).count()
+    };
+    assert_eq!(runtimes(), 0, "stopped");
+    for _ in 0..2 {
+        live.bench.ui.toggle_copilot();
+        assert!(!state.with(|s| s.copilot_panel.open));
+        live.bench.ui.toggle_copilot();
+        std::thread::sleep(Duration::from_millis(700));
+        live.until(alarm);
+    }
+    live.bench.ui.toggle_copilot();
+    let logs = arcnix_core::automation::copilot::attachments::Source::Logs;
+    live.bench.ui.ask_copilot(logs, "Log", Ok("a line".into()));
+    std::thread::sleep(Duration::from_millis(700));
+    live.until(alarm);
+    assert_eq!(runtimes(), 0, "still stopped");
+    live.bench.press("Restart");
     let deadline = Instant::now() + WAIT;
     while state.with(|s| s.copilot.phase != Phase::Running) {
         assert!(Instant::now() < deadline, "it starts again");

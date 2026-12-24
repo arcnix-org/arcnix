@@ -4835,8 +4835,8 @@ Copilot 启动后会显示活动记录。	The activity log shows once the copilo
 已批准，但从未发送。未更改任何内容。	Approved, but never sent. Nothing was changed.
 结果未知。操作可能已全部或部分生效，请在服务器上检查。	Outcome unknown. It may have taken effect in full or in part. Check it on the server.
 从未收到结果。你已将其标记为已检查。	The outcome was never reported. You marked it as checked.
-在这台电脑上运行，没有沙盒保护。它可以读取、更改或删除你的文件、Arcnix 自身的数据和已保存的密钥。	Runs on this computer without a sandbox. It can read, change or delete your files, Arcnix's own data and saved keys.
-Arcnix 不会以管理员身份运行它。如果运行期间要求输入密码或使用触控 ID，请拒绝。	Arcnix does not run it as administrator. If a password or Touch ID is asked for while it runs, refuse.
+以你的用户账号在这台电脑上运行，没有沙盒保护。它可以做你的账号和 Arcnix 的 macOS 权限允许的任何事：读取、更改、删除或发送你的文件、Arcnix 自身的数据和已保存的密钥。	Runs as your user account on this computer, without a sandbox. It can do whatever your account and Arcnix's macOS permissions allow: read, change, delete or send your files, Arcnix's own data and saved keys.
+Arcnix 会拒绝写明 sudo 或其他已知提权方式的命令。它只检查命令的文字，因此命令启动的脚本或程序仍可能获得管理员权限，例如在 sudo 无需密码时。如果要求输入密码或使用触控 ID，请拒绝。	Arcnix refuses commands that name sudo or another known way to become administrator. It checks only the command's words, so a script or program it starts could still become administrator, for example where sudo needs no password. If a password or Touch ID is asked for, refuse.
 正在准备。尚未运行任何内容。	Getting ready. Nothing ran yet.
 正在这台电脑上运行。	Running on this computer.
 你已停止它。它可能已部分生效，它启动的程序也可能仍在运行。	You stopped it. It may have taken effect in part, and something it started may still be running.
@@ -4856,6 +4856,7 @@ Copilot 已停止：某条命令在这台电脑上运行期间，此 Arcnix 窗�
 活动记录	the activity log
 Copilot 运行时	the copilot runtime
 Arcnix 程序	the Arcnix program
+Arcnix 的部分数据	some of Arcnix's data
 Copilot 最近 7 天在这台电脑上请求执行的操作。Arcnix 会保存请求时间、你的批准时间和结束方式，但绝不保存命令、文件、内容或输出。	What the copilot asked to do on this computer in the last 7 days. Arcnix keeps when it asked, when you approved it and how it ended, never the command, file, content or output.
 最近 7 天没有记录。	Nothing in the last 7 days.
 正在运行或即将运行。尚无结果。	Running, or about to. No result yet.

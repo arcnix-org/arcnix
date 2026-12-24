@@ -16,14 +16,21 @@
 //! - Every provider key this Arcnix started the copilot with is taken out of the output before
 //!   anyone sees it.
 //! - Afterwards [`protected`] says whether something else changed Arcnix's own data. If so, no
-//!   further command runs, and the supervisor stops the copilot until the person restarts it.
+//!   further command runs, and the supervisor stops the copilot until the person restarts it. That
+//!   is kept in a file, so that closing Arcnix does not end it either.
+//! - When Arcnix quits, nothing new runs, and the command that runs is stopped like one the person
+//!   stops ([`LocalCommands::end_with_this_process`]). The journal then has no end for it, which
+//!   the next start reads as unknown. Nothing runs it again.
 //!
 //! **What does not.** There is no sandbox (owner decision, 2026-12-23): a command can reach
 //! whatever the person's account and Arcnix's own macOS permissions can, saved keys and Arcnix's
 //! data included. The card says so. A program that detaches itself into a session of its own
-//! outlives the command, and a key printed in another form is not recognized.
+//! outlives the command, and a key printed in another form is not recognized. If Arcnix crashes or
+//! is ended by a signal, a command that runs goes on, and what it changes is not noticed.
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
@@ -31,6 +38,7 @@ use zeroize::Zeroizing;
 use super::args::Args;
 use super::executor::{Kind, Output, Run, RunEnd};
 use super::protected::{self, Data, Watch};
+use crate::config::store::replace_document;
 
 /// Whether commands run on this computer at all.
 pub const SUPPORTED: bool = cfg!(target_os = "macos");
@@ -44,11 +52,20 @@ pub const NO_ADMINISTRATOR: &str = "Nothing runs as administrator on this comput
 #[derive(Default)]
 pub struct LocalCommands {
     running: AtomicBool,
+    /// Arcnix quits: nothing new runs, and what runs is stopped. It never goes back.
+    closing: AtomicBool,
     /// Every provider key the copilot was started with since Arcnix started.
     keys: Mutex<Vec<Zeroizing<String>>>,
     watch: Mutex<Option<Arc<Watch>>>,
     changed: Mutex<Vec<Data>>,
+    /// Where `changed` is kept until the person acknowledges it.
+    kept: Mutex<Option<PathBuf>>,
 }
+
+/// How long quitting Arcnix waits for the command it stops: longer than one that ignores being
+/// asked to stop takes to be killed, and its output to be read.
+#[cfg(target_os = "macos")]
+const QUIT: Duration = Duration::from_secs(5);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -58,7 +75,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Running<'a>(&'a AtomicBool);
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -66,6 +83,26 @@ impl LocalCommands {
     /// Runs nothing until it is known what to watch.
     pub fn watch(&self, watch: Watch) {
         *lock(&self.watch) = Some(Arc::new(watch));
+    }
+
+    /// Keeps [`Self::alarm`] at `path`, and raises again what an earlier process left there. What
+    /// cannot be read counts as an alarm.
+    pub fn keep_alarm(&self, path: PathBuf) {
+        let left = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .ok()
+                .filter(|left: &Vec<Data>| !left.is_empty())
+                .unwrap_or_else(|| vec![Data::Unrecorded]),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => vec![Data::Unrecorded],
+        };
+        *lock(&self.kept) = Some(path);
+        let mut changed = lock(&self.changed);
+        for data in left {
+            if !changed.contains(&data) {
+                changed.push(data);
+            }
+        }
     }
 
     /// The copilot starts with `key`: no output shows it from now on.
@@ -82,14 +119,62 @@ impl LocalCommands {
         (!changed.is_empty()).then(|| protected::stopped(&changed))
     }
 
-    #[cfg(all(test, target_os = "macos"))]
-    pub(super) fn raise(&self, data: Data) {
-        lock(&self.changed).push(data);
+    /// Something else changed `data`. If that cannot be kept in the file, it still holds here.
+    pub(super) fn raise(&self, data: Vec<Data>) {
+        if data.is_empty() {
+            return;
+        }
+        let mut changed = lock(&self.changed);
+        changed.extend(data);
+        if let (Some(path), Ok(bytes)) = (&*lock(&self.kept), serde_json::to_vec(&*changed)) {
+            let _ = replace_document(path, &bytes);
+        }
     }
 
-    /// The person saw [`Self::alarm`] and restarts the copilot.
-    pub fn acknowledge(&self) {
-        lock(&self.changed).clear();
+    /// The person was shown `seen` and restarts the copilot. That ends [`Self::alarm`] only if it
+    /// is what they saw: one that came up meanwhile is shown to them first.
+    pub fn acknowledge(&self, seen: &str) {
+        let mut changed = lock(&self.changed);
+        if changed.is_empty() || protected::stopped(&changed) != seen {
+            return;
+        }
+        changed.clear();
+        if let Some(path) = &*lock(&self.kept) {
+            // Left in place, it stops the copilot again after the next start of Arcnix.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Runs nothing new from now on, stops the command that runs, and waits for at most `limit`
+    /// until it and its group ended. Returns whether they did.
+    pub fn shut_down(&self, limit: Duration) -> bool {
+        // A run says that it runs before it looks at this, so none slips through between the two.
+        self.closing.store(true, Ordering::SeqCst);
+        let until = Instant::now() + limit;
+        while self.running.load(Ordering::SeqCst) {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// Has this process call [`Self::shut_down`] whenever it exits by itself: quitting from the
+    /// menu, the Dock or by logging out, closing the window, and the exit for an update all end in
+    /// `exit`. The first commands given are the ones; there is one set for the whole app.
+    #[cfg(target_os = "macos")]
+    pub fn end_with_this_process(self: &Arc<Self>) {
+        static COMMANDS: std::sync::OnceLock<Arc<LocalCommands>> = std::sync::OnceLock::new();
+        extern "C" fn quit() {
+            if let Some(commands) = COMMANDS.get() {
+                commands.shut_down(QUIT);
+            }
+        }
+        if COMMANDS.set(Arc::clone(self)).is_ok() {
+            // SAFETY: `quit` does not unwind, and what it uses lives as long as the process.
+            unsafe { libc::atexit(quit) };
+        }
     }
 
     /// Runs `run` with `execute`, which gets a shell ready, submits and waits.
@@ -106,7 +191,7 @@ impl LocalCommands {
         if run.edits().is_some() || self.alarm().is_some() {
             return refused(Kind::NotRun);
         }
-        if self.running.swap(true, Ordering::AcqRel) {
+        if self.running.swap(true, Ordering::SeqCst) {
             return refused(Kind::Busy);
         }
         let _running = Running(&self.running);
@@ -120,14 +205,14 @@ impl LocalCommands {
         }
         // What did not run changed nothing.
         if !matches!(end, RunEnd::Refused(_)) {
-            lock(&self.changed).extend(watch.changed(&before));
+            self.raise(watch.changed(&before));
         }
         (end, output)
     }
 
     #[cfg(target_os = "macos")]
     pub(super) fn run(&self, run: &Run<'_>, uid: u32) -> (RunEnd, Output) {
-        self.guarded(run, || mac::run(run, uid))
+        self.guarded(run, || mac::run(run, uid, &self.closing))
     }
 }
 
@@ -187,6 +272,7 @@ mod mac {
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use super::super::executor::{Doubt, Kind, Output, Run, RunEnd};
@@ -316,7 +402,8 @@ mod mac {
         unsafe { libc::poll(asked.as_mut_ptr(), 2, STEP.as_millis() as i32) };
     }
 
-    pub(super) fn run(run: &Run<'_>, uid: u32) -> (RunEnd, Output) {
+    /// `closing` is set when Arcnix quits.
+    pub(super) fn run(run: &Run<'_>, uid: u32, closing: &AtomicBool) -> (RunEnd, Output) {
         let mut output = Output::default();
         let refused = |kind| (RunEnd::Refused(kind), Output::default());
         // SAFETY: neither call can fail or touches memory.
@@ -326,7 +413,13 @@ mod mac {
         let Some(mut child) = shell(uid) else {
             return refused(Kind::NotRun);
         };
-        let line = match run.submit() {
+        let closes = || closing.load(Ordering::SeqCst);
+        let submitted = if closes() {
+            Err(Kind::NotRun)
+        } else {
+            run.submit()
+        };
+        let line = match submitted {
             Ok(submission) => submission.into_line(),
             Err(kind) => {
                 // It waits for a line, and has run nothing.
@@ -359,7 +452,7 @@ mod mac {
                 break Instant::now();
             }
             if doubt.is_none() {
-                if run.cancelled() {
+                if run.cancelled() || closes() {
                     doubt = Some(Doubt::Stopped);
                 } else if began.elapsed() >= run.timeout() {
                     doubt = Some(Doubt::TimedOut);

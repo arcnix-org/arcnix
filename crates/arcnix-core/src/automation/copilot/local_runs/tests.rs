@@ -425,7 +425,9 @@ mod mac {
         let alarm = world.commands.alarm().unwrap();
         assert!(alarm.contains("trusted host keys"), "{alarm}");
         assert_eq!(world.run("true").0, RunEnd::Refused(Kind::NotRun));
-        world.commands.acknowledge();
+        world.commands.acknowledge("something else they were shown");
+        assert_eq!(world.commands.alarm(), Some(alarm.clone()));
+        world.commands.acknowledge(&alarm);
         finish(&world.run("true").0);
 
         // Also when it did not end by itself.
@@ -434,5 +436,150 @@ mod mac {
         let (end, _) = attempt(&world.commands, &asked);
         assert_eq!(end, RunEnd::Unknown(Doubt::TimedOut));
         assert!(world.commands.alarm().is_some());
+    }
+
+    /// Arcnix quits: nothing new runs, whether it waits for its turn or is about to be sent.
+    #[test]
+    fn nothing_new_runs_once_arcnix_quits() {
+        let world = world();
+        assert!(world.commands.shut_down(Duration::ZERO), "nothing ran");
+        let asked = Asked::of("true");
+        let (end, _) = attempt(&world.commands, &asked);
+        assert_eq!(end, RunEnd::Refused(Kind::NotRun));
+        assert_eq!(asked.taken.load(Ordering::SeqCst), 0, "never sent");
+    }
+
+    const EXITS: &str = "ARCNIX_TEST_EXITS_WITH_A_COMMAND";
+    const HOST: &str =
+        "automation::copilot::local_runs::tests::mac::a_process_that_exits_while_a_command_runs";
+
+    /// Journals as the executor does, and tells the test once the command was sent.
+    struct Journaling<'a> {
+        journal: &'a Mutex<Journal>,
+        op: String,
+        command: String,
+    }
+    impl RunGate for Journaling<'_> {
+        fn submit(&self) -> Result<Submission, Kind> {
+            self.journal
+                .lock()
+                .unwrap()
+                .dispatching(&self.op, 1)
+                .unwrap();
+            Ok(Submission::of_test(&self.command))
+        }
+        fn started(&self) {
+            self.journal.lock().unwrap().started(&self.op, 1).unwrap();
+        }
+    }
+
+    /// Not a test by itself: the process the next one starts, in place of Arcnix.
+    #[test]
+    #[ignore = "started by quitting_arcnix_ends_the_command_that_runs"]
+    fn a_process_that_exits_while_a_command_runs() {
+        use super::super::super::executor::Privilege;
+        use super::super::super::journal::{Operation, Work};
+        let Some(root) = std::env::var_os(EXITS).map(PathBuf::from) else {
+            return;
+        };
+        let layout = Layout::open(&root.join("octos")).unwrap();
+        let journal = Arc::new(Mutex::new(Journal::open(&layout.journal(), 1).unwrap()));
+        let commands = Arc::new(LocalCommands::default());
+        commands.keep_alarm(layout.safety_stop());
+        let settings = root.join("config.json");
+        commands.watch(Watch::new(settings, layout, Arc::clone(&journal)));
+        commands.end_with_this_process();
+        let op = {
+            let mut journal = journal.lock().unwrap();
+            let operation = Operation {
+                occurrence: "call".into(),
+                effect: "effect".into(),
+                server: "here".into(),
+                administrator: false,
+                timeout_secs: 60,
+                work: Some(Work::Command),
+                privilege: Some(Privilege::Account),
+            };
+            let op = journal.prepared(operation, 1).unwrap();
+            journal.approved(&op, "approval", 1).unwrap();
+            op
+        };
+        let command = std::fs::read_to_string(root.join("command")).unwrap();
+        std::thread::spawn(move || {
+            let reads = ServerReads::<LocalOpener>::default();
+            reads.connected(opener(local(), &commands));
+            let identity = opener(local(), &commands).identity();
+            let gate = Journaling {
+                journal: &journal,
+                op,
+                command,
+            };
+            let cancel = AtomicBool::new(false);
+            reads.run(&Run::of_test(
+                &identity,
+                (false, Some(false)),
+                MINUTE,
+                &cancel,
+                &gate,
+            ));
+        });
+        let began = Instant::now();
+        while !root.join("up").exists() {
+            assert!(began.elapsed() < MINUTE, "the command");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // As the exit for an update does, and AppKit after Quit.
+        std::process::exit(0);
+    }
+
+    /// Quitting Arcnix ends the command that runs with all of its group, also one that ignores
+    /// being asked, and does not wait longer than that takes. The next start finds its outcome
+    /// unknown and what it changed noticed, and nothing ran it again.
+    #[test]
+    fn quitting_arcnix_ends_the_command_that_runs() {
+        use super::super::super::journal::State;
+        let quit = |stubborn: bool| {
+            let root = tempfile::tempdir().unwrap();
+            let path = |name: &str| root.path().join(name);
+            ConfigStore::at(path("config.json"))
+                .save(&AppConfig::default())
+                .unwrap();
+            let ignore = if stubborn { "trap '' TERM; " } else { "" };
+            let line = format!(
+                "{ignore}cd '{}'; echo ran >> count; echo $$ > shell; echo >> config.json; sleep 60 & echo $! > child; touch up; sleep 60; sleep 60",
+                root.path().display()
+            );
+            std::fs::write(path("command"), line).unwrap();
+            let mut arcnix = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", HOST])
+                .env(EXITS, root.path())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let began = Instant::now();
+            while !path("up").exists() {
+                assert!(began.elapsed() < MINUTE, "the command");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let quits = Instant::now();
+            assert!(arcnix.wait().unwrap().success());
+            let took = quits.elapsed();
+            assert!(took < Duration::from_secs(20), "{took:?}");
+            gone(&path("shell"));
+            gone(&path("child"));
+            assert_eq!(std::fs::read_to_string(path("count")).unwrap(), "ran\n");
+
+            let layout = Layout::open(&path("octos")).unwrap();
+            let journal = Journal::open(&layout.journal(), 2).unwrap();
+            let states: Vec<_> = journal.log(2)["here"].iter().map(|l| l.state).collect();
+            assert_eq!(states, [State::Unknown]);
+            let commands = LocalCommands::default();
+            commands.keep_alarm(layout.safety_stop());
+            assert!(commands.alarm().unwrap().contains("trusted host keys"));
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| quit(false));
+            scope.spawn(|| quit(true));
+        });
     }
 }
