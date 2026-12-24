@@ -376,12 +376,17 @@ macOS 和 Windows 的 pgAdmin 窗口运行 pgAdmin 的桌面模式后端。后�
 
 ## 开发与验证
 
+`xtask` 是随工作区编译的开发工具。普通 Cargo 命令仍默认选择应用和核心库，`--workspace` 同时检查 `xtask`。从仓库根目录运行：
+
 ```powershell
-cargo metadata --no-deps --format-version 1
-cargo +nightly-2026-11-04 fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo xtask --help
+cargo xtask check
+cargo xtask ci
 ```
+
+`check` 依次执行 `fmt`、`clippy`、`test` 和 `doc`，任一步失败即停止。可用 `cargo xtask test` 等命令单独重跑。格式检查需先运行 `rustup toolchain install nightly-2026-11-04 --profile minimal --component rustfmt`。用 `cargo xtask build` 构建调试版桌面应用。
+
+`ci` 在 `check` 前运行 `tools`，需要 Python 3.11+ 和 Node.js，Linux 还会检查 Redis、文件助手和 APT 镜像脚本。Linux 上可用 `cargo xtask e2e` 单独运行回环 SFTP 和 Copilot 读取测试，需要 Bash、jq 和安装了 Paramiko 的 `/usr/bin/python3`。涉及特权的系统测试、平台专属测试、工作流和拼写检查仍由各自的 CI 作业运行。打包与发布见[发布指南](releasing.md)。
 
 导航、主题及本地 SSH 端到端验证（使用隔离配置，不访问真实服务器）：
 

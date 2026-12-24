@@ -3032,32 +3032,40 @@ mod tests {
         let results = |asked: &Asked| written(asked, "peer/tool/result");
         gate.hold("server-1");
 
-        // Cancelled while held: told to stop, its connection cut, answered by nobody.
+        // Cancelled while held: told to stop, its connection cut, answered by nobody. Stubborn
+        // reads ignore the stop, so each is still running when it is cut; a read that stopped
+        // first leaves nothing to cut, and the cut would go unseen.
         worker.on_event(&mut world.index, inbound(g, "peer/tool/call", disks(1)));
         until("the read starts", || gate.entered() == 1);
+        gate.set_stubborn(true);
         let cancel = json!({"session_id": a, "call_id": "call-1"});
         worker.on_event(&mut world.index, inbound(g, "peer/tool/cancel", cancel));
-        until("the read stops", || gate.stopped() == 1);
         assert_eq!(gate.closed().len(), 1, "cut at the cancel");
+        gate.set_stubborn(false);
+        until("the read stops", || gate.stopped() == 1);
 
         // Past its deadline while held: answered at once, then told to stop.
         let t0 = Instant::now();
         worker.on_event_at(&mut world.index, inbound(g, "peer/tool/call", disks(2)), t0);
         until("the read starts", || gate.entered() == 2);
+        gate.set_stubborn(true);
         worker.expire_due(t0 + executor::READ_METADATA - Duration::from_millis(1));
         assert!(results(&asked).is_empty(), "still within its deadline");
         worker.expire_due(t0 + executor::READ_METADATA);
         assert_eq!(errors(&asked, 1), [json!("timeout")]);
-        until("the read stops", || gate.stopped() == 2);
         assert_eq!(gate.closed().len(), 2, "cut at its deadline");
+        gate.set_stubborn(false);
+        until("the read stops", || gate.stopped() == 2);
 
         // A content read held past the time the person needs: insufficient_time, no card.
         worker.on_event_at(&mut world.index, inbound(g, "peer/tool/call", read(3)), t0);
         until("the read starts", || gate.entered() == 3);
+        gate.set_stubborn(true);
         worker.expire_due(t0 + executor::READ_CONTENT);
         assert_eq!(errors(&asked, 2)[1], json!("timeout"));
-        until("the read stops", || gate.stopped() == 3);
         assert_eq!(gate.closed().len(), 3);
+        gate.set_stubborn(false);
+        until("the read stops", || gate.stopped() == 3);
         assert_eq!(worker.cards().count(), 0);
 
         // Released in time: its card opens as before.
