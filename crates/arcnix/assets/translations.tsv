@@ -4554,6 +4554,7 @@ Copilot 已在另一个 Arcnix 窗口中打开。	The copilot is open in another
 Arcnix 暂时无法检查这里的文件，因此不会发送此内容。	Arcnix cannot check files here yet, so it does not send this.
 打开此 WSL 发行版后即可使用 Copilot。	Open this WSL distribution to use the copilot.
 Copilot 暂时无法在这台电脑上使用。	The copilot cannot work on this computer yet.
+Copilot 无法在此 WSL 发行版中使用。它必须正在运行，并以普通用户而不是 root 身份打开。	The copilot does not work in this WSL distribution. It has to be running, and to open as an ordinary user, not as root.
 打开这台电脑的桌面后即可使用 Copilot。之前的消息仍可查看。	Open this computer's desktop to use the copilot. Earlier messages stay readable.
 打开此 WSL 发行版后即可使用 Copilot。之前的消息仍可查看。	Open this WSL distribution to use the copilot. Earlier messages stay readable.
 正在重新连接 Copilot 的工具…	Reconnecting the copilot's tools…

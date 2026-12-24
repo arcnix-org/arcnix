@@ -24,8 +24,9 @@ use super::conversations::{Cursor, Index, OpenRefused};
 use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
 use super::edits::Found;
 use super::executor::{
-    self, Admitted, Approval, Approved, Card, Commands, Context, Decision, Doubt, Executor,
-    Handled, Kind, Output, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
+    self, Admitted, Approval, Approved, Card, Commands, Confirmation, Context, Decision, Doubt,
+    Executor, Handled, Kind, Output, ResultSink, RunCard, RunEnd, SessionState, ToolClass,
+    ToolHost,
 };
 use super::locals::Place;
 use super::protocol::{SteerDropped, TurnTerminal, user_rows};
@@ -1110,7 +1111,10 @@ impl<H: ToolHost> Worker<H> {
     /// The person's answer to a consent card.
     pub fn decide(&mut self, call_id: &str, decision: Decision) -> Handled {
         let card = self.cards.remove(call_id);
-        let handled = self.executor.decide(call_id, decision);
+        let mut handled = self.executor.decide(call_id, decision);
+        if let Handled::Confirming(confirmation) = handled {
+            handled = self.confirm(call_id, *confirmation);
+        }
         if decision == Decision::Decline {
             self.end_run_card(call_id);
         }
@@ -1120,6 +1124,28 @@ impl<H: ToolHost> Worker<H> {
             self.limit_reached(&card.session_id, &card.turn_id, notice);
         }
         handled
+    }
+
+    /// Has the place an allowed card was read from asked for again, on a thread of its own, which
+    /// then sends the card's content or refuses it. Without a thread nothing is sent.
+    fn confirm(&self, call_id: &str, confirmation: Confirmation) -> Handled {
+        let (executor, pool) = (Arc::clone(&self.executor), Arc::clone(&self.pool));
+        let call = call_id.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("copilot-confirm".into())
+            .spawn(move || {
+                let handled = executor.confirm(&confirmation);
+                pool.run_news(RunNews::Decided {
+                    session_id: confirmation.session_id,
+                    turn_id: confirmation.turn_id,
+                    call_id: call,
+                    handled,
+                });
+            });
+        match spawned {
+            Ok(_) => Handled::Reading,
+            Err(_) => self.executor.decide(call_id, Decision::Decline),
+        }
     }
 
     /// The person approved a command's card, as they saw it (M2b). It runs on a thread of its own,
@@ -1223,6 +1249,13 @@ impl<H: ToolHost> Worker<H> {
     /// session.
     pub fn on_run(&mut self, news: RunNews) -> String {
         let (session_id, call_id) = news.of();
+        if let RunNews::Decided {
+            turn_id, handled, ..
+        } = news
+        {
+            self.on_handled(&session_id, &turn_id, handled);
+            return session_id;
+        }
         let asks = self.executor.asks_run(&call_id);
         let transcript = self.transcripts.entry(session_id.clone()).or_default();
         if let Some(card) = transcript.on_run(news, asks) {
@@ -3159,6 +3192,52 @@ mod tests {
             "only the two late reads were answered: {sent:?}"
         );
         assert!(sent.iter().all(|result| result["error"].is_object()));
+    }
+
+    /// M3b review: an allowed card whose place is asked for again is answered from a thread of its
+    /// own, once, with the content only if the place is still there.
+    #[test]
+    fn an_allowed_card_waits_for_its_place_to_be_found() {
+        for there in [true, false] {
+            let mut world = World::new();
+            let gate = Arc::new(Gate::default());
+            *gate.there.lock().unwrap() = Some(there);
+            let (mut worker, asked) =
+                opened_with(&mut world, Box::new(faithful), Arc::clone(&gate));
+            let a = world.a.clone();
+            let ticket = worker.ticket(&a).unwrap();
+            let Sent::Turn(turn) = worker
+                .send(&checks(&world, &all_tools()), &ticket, "Why is nginx down?")
+                .unwrap()
+            else {
+                panic!("a new turn")
+            };
+            let args = json!({"path": "/etc/nginx/nginx.conf"});
+            let call = json!({
+                "call_id": "call-1", "session_id": a, "turn_id": turn, "tool_call_id": "tc-1",
+                "name": "arcnix.files.read", "args_digest": args_digest(&args), "args": args,
+                "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
+            });
+            let g = worker.generation();
+            worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
+            worker.finish_reads(Instant::now());
+            assert_eq!(worker.cards().count(), 1);
+
+            assert_eq!(worker.decide("call-1", Decision::Allow), Handled::Reading);
+            assert_eq!(worker.cards().count(), 0, "no second Allow");
+            let mut news = Vec::new();
+            until("the place answers", || {
+                news.extend(worker.pool().take_runs());
+                !news.is_empty()
+            });
+            for news in news {
+                assert_eq!(worker.on_run(news), a);
+            }
+            let results = written(&asked, "peer/tool/result");
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["data"].is_object(), there, "{results:?}");
+            assert_eq!(results[0]["error"].is_object(), !there);
+        }
     }
 
     /// The re-run path (design: Re-run path). The runtime's request to repeat a content read opens

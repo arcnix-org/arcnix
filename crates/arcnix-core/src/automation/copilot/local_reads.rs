@@ -103,6 +103,15 @@ impl Connect for LocalOpener {
         Vec::new()
     }
 
+    /// A distribution can stop, or be installed again, without anyone telling Arcnix.
+    fn asks_again(&self) -> bool {
+        matches!(self.local.site, Site::Wsl(_))
+    }
+
+    fn still_there(&self) -> bool {
+        self.local.runs()
+    }
+
     fn alive(&self, session: &mut LocalSession) -> bool {
         !session.stopped.load(Ordering::Acquire)
     }

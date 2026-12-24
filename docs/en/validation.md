@@ -5,10 +5,11 @@
 Behind `copilot-local`. In a WSL distribution opened directly, Copilot can read what it can on a Mac, and asks in the same cases. **Nothing here has run on Windows or in WSL yet.**
 
 - The scripts were run on a real Linux (Ubuntu in a virtual machine): files by their own name only, odd file names, links, `..`, pipes, folders and oversized files; nothing from the never-read list; and nothing at all as another user than the one the workspace opened with. The same test runs in CI on Linux.
+- **Found in review, fixed:** a distribution that opened as root was accepted; a hard link to an excluded file could be read by its other name; and an allowed card relied on the last periodic check. Root and files with more than one name are now refused, files on Windows drives are not read, and an allowed card is sent only after Windows confirms that the same installation still runs. If anything changes during that question, nothing is sent.
 - Tests cover Arcnix's Windows folders under several mount points, and that a distribution that stopped, or about which Windows does not answer, ends the work there.
 - The Windows code was type-checked and linted for Windows x64, not run: finding the distribution's ID and account, asking whether it runs, and the Copilot button in the WSL workspace.
-- On macOS ARM64: 913 core tests, 339 desktop tests without the feature and 345 with it, the integration suites, and the panel tests with the real runtime.
-- To check on Windows: that a stopped distribution is not started, that a reinstalled one gets new conversations, that stopping one ends a waiting card, and that a stopped read leaves no program running in the distribution.
+- On macOS ARM64: 923 core tests, 340 desktop tests without the feature and 346 with it, the integration suites, and the panel tests with the real runtime.
+- To check on Windows: that a distribution opening as root is refused with its reason, that allowing a card right after stopping its distribution sends nothing, that a stopped distribution is not started, that a reinstalled one gets new conversations, that stopping one ends a waiting card, and that a stopped read leaves no program running in the distribution.
 
 ## Copilot on This Computer, M3b, Reading (2026-12-23)
 

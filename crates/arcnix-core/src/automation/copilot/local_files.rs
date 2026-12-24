@@ -269,14 +269,7 @@ impl Guard {
     }
 
     fn add_windows(&mut self, name: &str, path: &str) {
-        let path = path.replace('\\', "/");
-        // A path given in full, as \\?\C:\ or \\?\UNC\.
-        let path = match path.strip_prefix("//?/") {
-            Some(full) => full
-                .strip_prefix("UNC/")
-                .map_or_else(|| full.to_owned(), |share| format!("//{share}")),
-            None => path,
-        };
+        let path = from_windows(path);
         if let Some(share) = path.strip_prefix("//") {
             let mut share = share.splitn(3, '/');
             let host = share.next().unwrap_or_default().to_ascii_lowercase();

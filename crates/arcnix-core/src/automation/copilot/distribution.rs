@@ -12,6 +12,10 @@
 //! **Files** follow the same never-read list as this computer's ([`super::local_files`]), also in
 //! Windows folders below `/mnt`. The script opens the file, asks the system what the opened file
 //! is called, and prints it only if that is the path asked for.
+//!
+//! **One name only**, as on this computer: a file with hard links is refused. The count is trusted
+//! only on Linux file systems known to keep one, so files on Windows drives are not read at all,
+//! until it is known what those report. Their folders are listed.
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -37,6 +41,10 @@ pub(super) fn read(
     read: &Fetch<'_>,
 ) -> Result<Value, String> {
     let failed = |error: anyhow::Error| format!("{error:#}");
+    // No workspace opens as root for the copilot (see `Local::new`); its reads refuse it too.
+    if uid == 0 {
+        return Err("Arcnix reads nothing here as root.".into());
+    }
     let run = |script: &str, args: &[&str], input: &[u8]| -> Result<Vec<u8>> {
         // Only the system's own programs, not Windows' or the person's. Another account than the
         // one the workspace opened with reads nothing.
@@ -250,6 +258,27 @@ printf 'quoted\n' > "docs/a \$(b) 'c' \"d.txt"; mkfifo docs/pipe; printf %s "$d"
             let error = get(&file(refused)).unwrap_err();
             assert!(!error.contains("PRIVATE"), "{refused}: {error}");
         }
+        // By another of its names, a private file looks like any other.
+        for private in ["own/x", ".aws/credentials"] {
+            text(r#"ln "$1/$2" "$1/docs/other.txt""#, &[&dir, private]);
+            let error = get(&file("docs/other.txt")).unwrap_err();
+            assert!(error.contains("45"), "{private}: {error}");
+            assert!(!error.contains("PRIVATE"));
+            text(r#"rm -- "$1/docs/other.txt""#, &[&dir]);
+        }
+        // A file system not known to count names: its files are refused, whatever they are.
+        let other = Args::Read {
+            path: "/sys/kernel/mm/transparent_hugepage/enabled".into(),
+            start: 1,
+            end: 1,
+        };
+        if text(
+            r#"[ -f "$1" ] && echo yes || echo no"#,
+            &["/sys/kernel/mm/transparent_hugepage/enabled"],
+        ) == "yes"
+        {
+            assert!(get(&other).unwrap_err().contains("46"));
+        }
         assert!(
             fetch(uid, &guard, &file("docs/a.txt"), 13).is_err(),
             "too large"
@@ -291,6 +320,10 @@ printf 'quoted\n' > "docs/a \$(b) 'c' \"d.txt"; mkfifo docs/pipe; printf %s "$d"
             Args::Processes,
         ] {
             assert!(fetch(uid + 1, &guard, &args, 1000).is_err(), "{args:?}");
+        }
+        // Root reads nothing, not even as root.
+        for args in [file("docs/a.txt"), list("/docs"), Args::Disks] {
+            assert!(fetch(0, &guard, &args, 1000).is_err(), "{args:?}");
         }
         text(
             r#"case $1 in /tmp/arcnix-reads-*) rm -rf -- "$1" ;; esac"#,

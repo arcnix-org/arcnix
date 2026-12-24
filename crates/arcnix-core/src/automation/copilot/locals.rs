@@ -109,16 +109,31 @@ impl Local {
     }
 
     /// Whether this distribution still runs, and is still the one Arcnix opened. Asking does not
-    /// start it. What Windows does not answer counts as no.
-    #[cfg(windows)]
+    /// start it. What Windows does not answer counts as no, and so does every distribution
+    /// elsewhere. This computer is always there.
     pub fn runs(&self) -> bool {
-        use crate::connection::wsl;
         let Site::Wsl(name) = &self.site else {
             return true;
         };
-        wsl::running(name).unwrap_or(false)
-            && wsl::unique_id(name)
-                .is_ok_and(|unique| unique.trim().eq_ignore_ascii_case(&self.unique))
+        #[cfg(windows)]
+        let found = {
+            use crate::connection::wsl;
+            wsl::running(name)
+                .unwrap_or(false)
+                .then(|| wsl::unique_id(name).ok())
+                .flatten()
+        };
+        #[cfg(not(windows))]
+        let found: Option<String> = {
+            let _ = name;
+            None
+        };
+        found.is_some_and(|unique| self.is_installation(&unique))
+    }
+
+    /// Whether `unique` is the id this one was opened with.
+    fn is_installation(&self, unique: &str) -> bool {
+        unique.trim().eq_ignore_ascii_case(&self.unique)
     }
 
     #[cfg(windows)]
@@ -310,6 +325,18 @@ mod tests {
         ] {
             assert!(Local::new(Site::Computer, unique, 501, account).is_none());
         }
+    }
+
+    /// The id Windows gives an installation tells it from a later one of the same name, however it
+    /// is written. Where there are no distributions, none runs.
+    #[test]
+    fn a_distribution_installed_again_is_not_the_one_that_was_opened() {
+        let opened = Local::new(Site::Wsl("Ubuntu".into()), "{AAAA-1}", 1000, "alice").unwrap();
+        assert!(opened.is_installation(" {aaaa-1}\n"));
+        assert!(!opened.is_installation("{aaaa-2}") && !opened.is_installation(""));
+        assert!(computer().runs());
+        #[cfg(not(windows))]
+        assert!(!opened.runs());
     }
 
     /// Whatever root is called there. An ordinary account may have any name.

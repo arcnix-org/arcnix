@@ -271,7 +271,7 @@ pub(crate) fn tick(ui: &Ui) {
         let watch = watch.get_or_insert_default();
         watch.step(shown, Instant::now(), |local| {
             let (tell, answer) = mpsc::channel();
-            std::thread::spawn(move || tell.send(runs(&local)));
+            std::thread::spawn(move || tell.send(local.runs()));
             answer
         })
     };
@@ -282,17 +282,6 @@ pub(crate) fn tick(ui: &Ui) {
         });
         ui.copilot_session_changed();
     }
-}
-
-#[cfg(windows)]
-fn runs(local: &Local) -> bool {
-    local.runs()
-}
-
-/// There are distributions on Windows only.
-#[cfg(not(windows))]
-fn runs(_: &Local) -> bool {
-    true
 }
 
 impl Ui {

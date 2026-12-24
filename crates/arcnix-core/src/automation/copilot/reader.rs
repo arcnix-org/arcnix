@@ -72,7 +72,7 @@ pub struct RunDone {
     pub output: Output,
 }
 
-/// What happened to an approved command, for the panel.
+/// What happened to an approved command, or to an allowed card, for the panel.
 #[derive(Debug)]
 pub enum RunNews {
     /// It was sent.
@@ -81,6 +81,14 @@ pub enum RunNews {
         call_id: String,
     },
     Ended(RunDone),
+    /// A card the person allowed was sent or refused, after its place was asked for again (M3b).
+    /// It is no command's.
+    Decided {
+        session_id: String,
+        turn_id: String,
+        call_id: String,
+        handled: Handled,
+    },
     /// What the file of an edit whose outcome is unknown is now (M2c). It ends nothing.
     Found {
         session_id: String,
@@ -100,6 +108,11 @@ impl RunNews {
             call_id,
             ..
         })
+        | Self::Decided {
+            session_id,
+            call_id,
+            ..
+        }
         | Self::Found {
             session_id,
             call_id,

@@ -332,6 +332,8 @@ pub(crate) enum Status {
     Untrusted,
     /// The copilot does not work on this computer.
     NoComputer,
+    /// The distribution is open, but as root, or Arcnix could not tell which one it is.
+    NoDistribution,
     /// A local place whose workspace is not open.
     Closed(Place),
     Elsewhere,
@@ -378,6 +380,7 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         return match inputs.place {
             Place::Server => Status::Untrusted,
             Place::Computer if inputs.connected => Status::NoComputer,
+            Place::Wsl if inputs.connected => Status::NoDistribution,
             // Its identity is known once its workspace opens.
             place => Status::Closed(place),
         };
@@ -412,6 +415,7 @@ impl Status {
                 "Connect to this server once and trust its host key to use the copilot.".into()
             }
             Self::NoComputer => "The copilot cannot work on this computer yet.".into(),
+            Self::NoDistribution => "The copilot does not work in this WSL distribution. It has to be running, and to open as an ordinary user, not as root.".into(),
             Self::Closed(Place::Wsl) => {
                 "Open this WSL distribution to use the copilot. Earlier messages stay readable."
                     .into()
@@ -621,7 +625,9 @@ pub(crate) fn current_status(s: &State) -> Status {
         provider: provider_check(ai),
         trusted: trusted(s),
         phase: &s.copilot.phase,
-        connected: copilot_local::selected_connected(s),
+        // An open distribution without an identity says why it has none.
+        connected: copilot_local::selected_connected(s)
+            || (copilot_local::place(s) == Place::Wsl && s.connection_active()),
         place: copilot_local::place(s),
         view: view(s),
     })
@@ -3021,7 +3027,7 @@ pub(crate) mod tests {
         assert_eq!(status(&ready(&running, Some(&registered))), Status::Ready);
         assert_eq!(status(&ready(&running, None)), Status::Ready);
         type Change = Box<dyn Fn(&mut Inputs)>;
-        let cases: [(&str, Change, Status); 10] = [
+        let cases: [(&str, Change, Status); 12] = [
             (
                 "platform",
                 Box::new(|i| i.validated = false),
@@ -3046,6 +3052,16 @@ pub(crate) mod tests {
                 "untrusted",
                 Box::new(|i| i.trusted = false),
                 Status::Untrusted,
+            ),
+            (
+                "a distribution not opened yet",
+                Box::new(|i| (i.trusted, i.connected, i.place) = (false, false, Place::Wsl)),
+                Status::Closed(Place::Wsl),
+            ),
+            (
+                "a distribution opened as root",
+                Box::new(|i| (i.trusted, i.connected, i.place) = (false, true, Place::Wsl)),
+                Status::NoDistribution,
             ),
             (
                 "elsewhere",

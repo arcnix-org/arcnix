@@ -561,6 +561,9 @@ pub enum Handled {
     Asking(Box<Card>),
     /// The card of a command (M2b) or a file edit (M2c) is open for the person.
     AskingRun(Box<RunCard>),
+    /// The person allowed a card, and nothing was sent yet: [`Executor::confirm`] first asks
+    /// whether the place it was read from is still there.
+    Confirming(Box<Confirmation>),
     /// The result was written: `None` with the data, or the error kind. A written result is not
     /// necessarily acknowledged by the runtime.
     Answered(Option<Kind>),
@@ -573,6 +576,17 @@ pub enum Handled {
     Drafted(Box<CommandDraft>),
     /// A task proposal was answered at once with its receipt; the panel shows it.
     Proposed(Box<TaskProposal>),
+}
+
+/// A card the person allowed whose place must be asked for again. Only [`Executor::decide`] makes
+/// one, and only [`Executor::confirm`] takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confirmation {
+    pub session_id: String,
+    pub turn_id: String,
+    call_id: String,
+    content_digest: String,
+    identity: Identity,
 }
 
 /// A task the model prepared for the person to review in the task dialog (M2a). Nothing runs:
@@ -733,6 +747,16 @@ pub trait ToolHost: Send + Sync + 'static {
     /// tries again. A host that cannot run commands refuses.
     fn run(&self, _run: &Run<'_>) -> (RunEnd, Output) {
         (RunEnd::Refused(Kind::NotRun), Output::default())
+    }
+    /// Whether the place `identity` names must be asked for again ([`Self::still_there`]) before
+    /// the person's Allow sends anything read there: it can end or be replaced without Arcnix being
+    /// told at once. A server tells by its connection.
+    fn asks_again(&self, _identity: &Identity) -> bool {
+        false
+    }
+    /// Whether that place still is what was read, now. It blocks, and must not change the place.
+    fn still_there(&self, _identity: &Identity) -> bool {
+        true
     }
     /// The version of a changed file now, for the person: read through the server's connection as
     /// it is now, which must still be the identity the change was approved for. It blocks.
@@ -1346,14 +1370,56 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let Some(card) = card else {
             return Handled::Silent(Silent::NotPending);
         };
+        let identity = record.binding.identity();
+        if self.host.asks_again(&identity) {
+            // What no longer holds needs no question.
+            if let Err(kind) = inner.revalidate(call_id, now) {
+                return self.settle(&mut inner, call_id, kind);
+            }
+            return Handled::Confirming(Box::new(Confirmation {
+                session_id: card.session_id,
+                turn_id: card.turn_id,
+                call_id: card.call_id,
+                content_digest: card.content_digest,
+                identity,
+            }));
+        }
+        self.release(&mut inner, card, now)
+    }
+
+    /// Asks whether the place the card of `confirmation` was read from is still there, and only
+    /// then sends what the person allowed. It blocks, so it is called on a thread of its own. The
+    /// card must still be open after the question, and everything it is bound to must still hold.
+    pub fn confirm(&self, confirmation: &Confirmation) -> Handled {
+        let there = self.host.still_there(&confirmation.identity);
+        let call_id = &confirmation.call_id;
+        let mut inner = self.lock();
+        let card = inner
+            .records
+            .get(call_id)
+            .filter(|record| record.state == State::Asking)
+            .and_then(|record| record.card.clone())
+            .filter(|card| card.content_digest == confirmation.content_digest);
+        let Some(card) = card else {
+            return Handled::Silent(Silent::NotPending);
+        };
+        if !there {
+            return self.answer(&mut inner, call_id, Err(Kind::NotConnected));
+        }
+        self.release(&mut inner, card, Instant::now())
+    }
+
+    /// Sends an allowed card's content, if everything it is bound to still holds at `now`.
+    fn release(&self, inner: &mut Inner, card: Card, now: Instant) -> Handled {
+        let call_id = &card.call_id;
         if let Err(kind) = inner.revalidate(call_id, now) {
-            return self.settle(&mut inner, call_id, kind);
+            return self.settle(inner, call_id, kind);
         }
         if digest(&card.content) != card.content_digest {
-            return self.answer(&mut inner, call_id, Err(Kind::NotApproved));
+            return self.answer(inner, call_id, Err(Kind::NotApproved));
         }
         let data = serde_json::from_str(&card.content).expect("a snapshot is JSON");
-        self.answer(&mut inner, call_id, Ok(data))
+        self.answer(inner, call_id, Ok(data))
     }
 
     /// `peer/tool/cancel`: stops a call that has not been answered. Returns whether it did.
@@ -1909,6 +1975,11 @@ mod tests {
         hold: Mutex<Option<Pause>>,
         /// Each server's terminal tabs.
         tabs: Mutex<HashMap<String, Vec<String>>>,
+        /// Whether the place asked for again before a card is sent is there, and each question.
+        there: Mutex<Option<bool>>,
+        asked_again: Mutex<Vec<Identity>>,
+        /// Holds the next question until released.
+        hold_question: Mutex<Option<Pause>>,
     }
     impl ToolHost for Host {
         fn fetch(&self, read: &Fetch<'_>) -> Result<Value, String> {
@@ -1944,6 +2015,18 @@ mod tests {
         fn terminal_tabs(&self, identity: &Identity) -> Vec<String> {
             let tabs = self.tabs.lock().unwrap();
             tabs.get(&identity.server).cloned().unwrap_or_default()
+        }
+        fn asks_again(&self, _: &Identity) -> bool {
+            self.there.lock().unwrap().is_some()
+        }
+        fn still_there(&self, identity: &Identity) -> bool {
+            let hold = self.hold_question.lock().unwrap().take();
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            }
+            self.asked_again.lock().unwrap().push(identity.clone());
+            self.there.lock().unwrap().unwrap_or(false)
         }
     }
     impl Host {
@@ -2190,6 +2273,91 @@ mod tests {
         .map(|kind| Some(kind.to_owned()));
         assert_eq!(rig.sink.kinds(), kinds);
         assert!(!rig.sink.body().contains("A-web01"));
+    }
+
+    fn confirming(handled: Handled) -> Confirmation {
+        match handled {
+            Handled::Confirming(confirmation) => *confirmation,
+            other => panic!("expected a question, got {other:?}"),
+        }
+    }
+
+    /// M3b review: a place that can end unnoticed is asked for again once the person allows its
+    /// card. Allow alone sends nothing, and only a place still there gets the content sent.
+    #[test]
+    fn an_allowed_card_is_sent_only_if_its_place_is_still_there() {
+        for there in [true, false] {
+            let rig = rig();
+            *rig.host.there.lock().unwrap() = Some(there);
+            let card = asking(rig.deliver(&read_frame("S")));
+            assert!(rig.host.asked_again.lock().unwrap().is_empty());
+            let confirmation = confirming(rig.executor.decide(&card.call_id, Decision::Allow));
+            assert!(
+                rig.results().is_empty(),
+                "nothing is sent before the answer"
+            );
+
+            let expected = (!there).then_some(Kind::NotConnected);
+            assert_eq!(
+                rig.executor.confirm(&confirmation),
+                Handled::Answered(expected)
+            );
+            let asked = rig.host.asked_again.lock().unwrap().clone();
+            assert_eq!(asked, [rig.executor.session_identity("S").unwrap()]);
+            assert_eq!(rig.results().len(), 1);
+            assert_eq!(rig.sink.body().contains("A-web01"), there);
+            // Answered once: the same question sends nothing more, and neither does another Allow.
+            assert_eq!(
+                rig.executor.confirm(&confirmation),
+                Handled::Silent(Silent::NotPending)
+            );
+            assert_eq!(
+                rig.executor.decide(&card.call_id, Decision::Allow),
+                Handled::Silent(Silent::NotPending)
+            );
+            assert_eq!(rig.results().len(), 1);
+        }
+    }
+
+    /// While the place is asked for, the card can still end: whatever it is bound to must hold
+    /// after the answer too.
+    #[test]
+    fn what_changes_during_the_question_still_ends_the_card() {
+        type Change = fn(&Rig, &Card);
+        let changes: [(&str, Change); 5] = [
+            ("declined", |rig, card| {
+                rig.executor.decide(&card.call_id, Decision::Decline);
+            }),
+            ("cancelled", |rig, card| {
+                assert!(rig.executor.cancel(&card.call_id));
+            }),
+            ("left", |rig, _| {
+                rig.executor.identity_changed("web-01", "deploy", None);
+            }),
+            ("recipient", |rig, _| {
+                rig.executor.settings_changed(1, "provider-b");
+            }),
+            ("runtime", |rig, _| {
+                rig.executor.connection_replaced(G + 1);
+            }),
+        ];
+        for (what, change) in changes {
+            let rig = rig();
+            *rig.host.there.lock().unwrap() = Some(true);
+            let (entered, reached) = mpsc::channel();
+            let (resume, release) = mpsc::channel();
+            *rig.host.hold_question.lock().unwrap() = Some((entered, release));
+            let card = asking(rig.deliver(&read_frame("S")));
+            let confirmation = confirming(rig.executor.decide(&card.call_id, Decision::Allow));
+            let executor = Arc::clone(&rig.executor);
+            let asking = std::thread::spawn(move || executor.confirm(&confirmation));
+            reached.recv_timeout(Duration::from_secs(5)).unwrap();
+            change(&rig, &card);
+            resume.send(()).unwrap();
+            let handled = asking.join().unwrap();
+            assert!(matches!(handled, Handled::Silent(_)), "{what}: {handled:?}");
+            assert!(!rig.sink.body().contains("A-web01"), "{what}");
+        }
     }
 
     // ------------------------------------------------------------ admitted reads (slice 6)
