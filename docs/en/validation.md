@@ -1,5 +1,15 @@
 # 0.1 Validation Log
 
+## Copilot Activity Log, M2d (2026-12-23)
+
+**Automated checks** on macOS ARM64, all passed: 886 core tests, 336 desktop tests in each of five feature sets, 8 edit and 11 read tests against a loopback SFTP server, 9 command tests, 9 tests against the Ubuntu VM with real sshd and sudo, 6 against the pinned Octos runtime, and the panel end to end for commands, for edits as the account and for edits as administrator. The model in these tests is scripted.
+
+- With the pinned runtime and a real command over SSH, the log lists a declined command, one that failed, one as administrator, one with an unknown outcome and one whose connection closed, and shows no part of their text, reason, output or password. An edit shows as saved, without its path or content.
+- Records from before this change are read, and the log is the same after a restart.
+- **Fixed before the first commit:** entries asked for within the same second were in random order.
+- **Fixed after the owner's review:** an operation of an account that is root itself was listed as if it had no special rights. The log now says **As root**, and says so when the privileges could not be checked or an earlier version did not record them. A History answer that arrives after the log was opened no longer shows beside it.
+- Not tested: a manual run of the graphical interface and a live model.
+
 ## Copilot File Edits, M2c, Access and Saving as Administrator (2026-12-23)
 
 **Acceptance: passed.** The repository owner ran all seven local acceptance scenarios, with a scripted model and with a live DeepSeek model, including the version token fix below.

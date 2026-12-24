@@ -19,14 +19,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::connection::{Connection, Event};
 use super::conversations::Index;
 use super::executor::ToolHost;
 use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
-use super::journal::Journal;
+use super::journal::{Journal, Log};
 use super::reader::Pool;
 use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
@@ -146,6 +146,14 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     edits: bool,
     /// Shared by commands and edits; `None` while the build allows neither.
     journal: Option<Result<Arc<Mutex<Journal>>, String>>,
+    /// The journal's size and the hour the activity log was last given at.
+    logged: Option<(u64, u64)>,
+}
+
+fn seconds_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// A digest of the configuration file's bytes, or `None` when it cannot be read.
@@ -187,6 +195,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             commands: false,
             edits: false,
             journal: None,
+            logged: None,
         }
     }
 
@@ -211,10 +220,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     /// Opens the journal, once, if anything this build allows needs it.
     fn with_journal(mut self) -> Self {
         if self.journal.is_none() && (self.commands || self.edits) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs());
-            let opened = Journal::open(&self.layout.journal(), now)
+            let opened = Journal::open(&self.layout.journal(), seconds_now())
                 .map(|journal| Arc::new(Mutex::new(journal)))
                 .map_err(|error| format!("{error:#}"));
             self.journal = Some(opened);
@@ -225,6 +231,23 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     /// Why commands cannot run, and edits cannot be saved, although this build allows them.
     pub fn commands_error(&self) -> Option<&str> {
         self.journal.as_ref()?.as_ref().err().map(String::as_str)
+    }
+
+    /// The activity log (M2d), when it changed since the last call: a record was written, or an
+    /// hour passed, so that what is older than the journal keeps leaves it. It needs no runtime and
+    /// no connection, and nothing in it can be approved or run.
+    pub fn log_changed(&mut self) -> Option<Log> {
+        let Some(Ok(journal)) = &self.journal else {
+            return None;
+        };
+        let journal = journal.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = seconds_now();
+        let current = (journal.size(), now / 3600);
+        if self.logged == Some(current) {
+            return None;
+        }
+        self.logged = Some(current);
+        Some(journal.log(now))
     }
 
     /// Lets the copilot propose tasks (M2a, see [`super::servers::tools`]). The desktop sets it
@@ -636,6 +659,55 @@ mod tests {
         .with_any_provider();
         supervisor.start().unwrap();
         (supervisor, scripted, keys, settings, _root)
+    }
+
+    /// The activity log is given once and then only when a record was written. It needs no running
+    /// copilot, and a build that lets the copilot change nothing has none.
+    #[test]
+    fn the_activity_log_follows_the_journal() {
+        use super::super::journal::{Operation, State as Journaled, Work};
+        let (mut supervisor, ..) = running();
+        assert_eq!(supervisor.log_changed(), None, "no commands, no edits");
+
+        let World {
+            _root,
+            _owner,
+            settings,
+            keys,
+            ..
+        } = World::new();
+        let mut supervisor = Supervisor::new(
+            _owner,
+            settings,
+            Keys(Rc::new(RefCell::new(keys))),
+            Scripted::default(),
+            Arc::new(NoReads),
+        )
+        .with_edits(true);
+        assert!(matches!(supervisor.state(), State::Down(_)));
+        // An hour may pass between two calls: the log is then given again, as it was.
+        assert!(supervisor.log_changed().unwrap().is_empty());
+        assert!(supervisor.log_changed().is_none_or(|log| log.is_empty()));
+        let operation = Operation {
+            occurrence: "call".into(),
+            effect: "effect".into(),
+            server: "server".into(),
+            administrator: true,
+            timeout_secs: 30,
+            work: Some(Work::Edit),
+            privilege: None,
+        };
+        {
+            let journal = supervisor.journal.as_ref().unwrap().as_ref().unwrap();
+            let mut journal = journal.lock().unwrap();
+            journal.prepared(operation, seconds_now()).unwrap();
+        }
+        let log = supervisor.log_changed().expect("a record was written");
+        let logged = &log["server"][0];
+        assert_eq!(
+            (logged.work, logged.administrator, logged.state),
+            (Some(Work::Edit), true, Journaled::Prepared)
+        );
     }
 
     /// Owner decision 10: a preset outside the first release's four never starts the runtime and

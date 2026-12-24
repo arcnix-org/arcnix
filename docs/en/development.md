@@ -260,6 +260,17 @@ sudo /usr/bin/python3 -m unittest discover -s tools -p test_copilot_save_edit.py
 - `root.conf` belongs to root. `deploy` can only change it with a save as administrator.
 - `linked.conf` has a hard link, so it is never saved.
 
+### Copilot activity log (M2d)
+
+**Activity log** in the Copilot header lists what the copilot asked to do on the selected server in the last 7 days: commands and file edits, newest first. Each entry shows when the copilot asked, when you approved it, whether it was as administrator or as root, and how it ended. An account whose privileges Arcnix could not check is listed as possibly root. Builds that allow neither commands nor file edits don't have it.
+
+- **It reads the execution journal and nothing else.** The journal keeps digests, states, times, exit codes, sizes and whether the account is root. It never keeps a command, path, file content, reason, output, conversation text or password, so the log cannot show any, and says so. To see what a command was, open its conversation in **History**.
+- **It is for one server identity**: profile, address, port, account and host key. After any of them changes, earlier entries are not shown.
+- **It changes nothing.** It has no button to approve, run, repeat or mark an entry. An unknown outcome is still settled on the card for the same command or change, where you can see what it is.
+- It needs the copilot to have started in this window, and no connection to the server. Reads, suggested commands and task proposals are not in the journal, so they are not in the log.
+
+The journal now also records whether an operation was a command or an edit. Entries from before that show **Command or file edit** where the outcome doesn't tell. It also records whether the account was root, was not, or could not be checked; earlier entries say that it was not recorded. `Journal::log` makes the log, `Supervisor::log_changed` reports it when a record was written, and `copilot_log.rs` shows it.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.

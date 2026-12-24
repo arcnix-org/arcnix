@@ -18,8 +18,11 @@
 //! - **Unresolved operations.** [`Journal::unresolved`] finds earlier attempts at the same effect
 //!   (server, account, privilege and exact command, or file, version and result) whose outcome is
 //!   not known, whatever conversation they came from. They only warn; they never authorize.
-//! - **Privacy.** It keeps digests, states, times, exit codes and sizes. No command, path, file
+//! - **Privacy.** It keeps digests, states, times, exit codes, sizes, whether it was a command or a
+//!   file edit, and whether the account is root (not which account it is). No command, path, file
 //!   content, reason, output, conversation text or password is ever written.
+//! - **Activity log (M2d).** [`Journal::log`] is what the person sees of it, by server. It reads
+//!   the same records, so it can show nothing the journal does not keep, and it changes nothing.
 //! - **Failing closed.** A record that cannot be written and synced is taken back and the step it
 //!   allows is refused. If it cannot be taken back, or the file is not as this journal left it, the
 //!   journal refuses every later step.
@@ -34,6 +37,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+use super::executor::Privilege;
 
 /// How long an operation is kept, and how long an unknown outcome warns, in seconds: 7 days.
 pub const RETENTION: u64 = 7 * 24 * 60 * 60;
@@ -107,7 +112,15 @@ impl State {
     }
 }
 
-/// What identifies an operation. Every field but the flags and numbers is a digest.
+/// What was asked for. Nothing of what it would do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Work {
+    Command,
+    Edit,
+}
+
+/// What identifies an operation. Every field but the kinds, flags and numbers is a digest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
     /// The call it came from: session, turn, tool call and arguments.
@@ -119,6 +132,13 @@ pub struct Operation {
     pub server: String,
     pub administrator: bool,
     pub timeout_secs: u64,
+    /// Missing in records written before the activity log (M2d).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<Work>,
+    /// What the account is without `administrator`. Missing in earlier records, which is not the
+    /// same as [`Privilege::Unknown`]: there, the server was asked and did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privilege: Option<Privilege>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,7 +191,34 @@ struct Entry {
     state: State,
     /// When it was last changed; for an unresolved one, about when it was sent.
     at: u64,
+    /// Its place among the operations, in the order they were written.
+    order: u64,
+    /// When the copilot asked.
+    asked: u64,
+    /// When the person last approved it.
+    approved: Option<u64>,
 }
+
+/// One operation as the activity log shows it (M2d).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Logged {
+    pub op: String,
+    /// `None` when an earlier version recorded it and its end does not tell.
+    pub work: Option<Work>,
+    pub administrator: bool,
+    /// What the account is without `administrator`; `None` when an earlier version recorded it.
+    pub privilege: Option<Privilege>,
+    pub state: State,
+    /// When the copilot asked. All times are seconds since the epoch.
+    pub asked: u64,
+    /// When the person approved it, if they did.
+    pub approved: Option<u64>,
+    /// When its state was last recorded.
+    pub at: u64,
+}
+
+/// The activity log: each server's operations, by server identity, newest first.
+pub type Log = HashMap<String, Vec<Logged>>;
 
 /// An earlier attempt at the same effect whose outcome is not known.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -411,6 +458,42 @@ impl Journal {
         found
     }
 
+    /// What the journal holds at `now`, for the person: every operation kept, by server identity.
+    pub fn log(&self, now: u64) -> Log {
+        let mut log = Log::new();
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        entries.sort_by_key(|(_, entry)| std::cmp::Reverse(entry.order));
+        for (op, entry) in entries {
+            if now.saturating_sub(entry.at) >= RETENTION {
+                continue;
+            }
+            let work = entry.operation.work.or(match entry.state {
+                State::Finished(_) => Some(Work::Command),
+                State::Applied | State::Unchanged => Some(Work::Edit),
+                _ => None,
+            });
+            let logged = Logged {
+                op: op.clone(),
+                work,
+                administrator: entry.operation.administrator,
+                privilege: entry.operation.privilege,
+                state: entry.state,
+                asked: entry.asked,
+                approved: entry.approved,
+                at: entry.at,
+            };
+            log.entry(entry.operation.server.clone())
+                .or_default()
+                .push(logged);
+        }
+        log
+    }
+
+    /// Grows with every record, so a reader can tell whether [`Self::log`] changed.
+    pub fn size(&self) -> u64 {
+        self.len
+    }
+
     /// Writes one record and syncs it. On an error nothing changed: the record is taken back, or,
     /// when that fails too, the journal refuses everything from then on.
     fn append(&mut self, op: &str, record: Record, now: u64) -> Result<()> {
@@ -506,9 +589,15 @@ fn apply(entries: &mut HashMap<String, Entry>, line: &Line) -> Result<()> {
             operation: operation.clone(),
             state,
             at: line.at,
+            order: entries.values().map(|e| e.order + 1).max().unwrap_or(0),
+            asked: line.at,
+            approved: None,
         };
         entries.insert(line.op.clone(), entry);
     } else if let Some(entry) = entries.get_mut(&line.op) {
+        if state == State::Approved {
+            entry.approved = Some(line.at);
+        }
         entry.state = state;
         entry.at = line.at;
     }
@@ -535,6 +624,8 @@ mod tests {
             server: "sha256:server".into(),
             administrator: false,
             timeout_secs: 30,
+            work: Some(Work::Command),
+            privilege: Some(Privilege::Account),
         }
     }
     fn file(dir: &Path) -> PathBuf {
@@ -687,6 +778,138 @@ mod tests {
         assert!(
             journal.prepared(operation("c", "E"), NOW).is_err(),
             "one operation a call"
+        );
+    }
+
+    /// The activity log: each server has its own operations, newest first, with when they were
+    /// asked for, approved and ended. What is older than the journal keeps is not in it.
+    #[test]
+    fn the_log_has_each_servers_operations_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path(), NOW).unwrap();
+        let empty = journal.size();
+        assert!(journal.log(NOW).is_empty());
+        let finished = journal.prepared(operation("a", "E"), NOW).unwrap();
+        journal.approved(&finished, "A", NOW + 5).unwrap();
+        journal.dispatching(&finished, NOW + 6).unwrap();
+        journal.finished(&finished, DONE, NOW + 7).unwrap();
+        let edit = Operation {
+            work: Some(Work::Edit),
+            administrator: true,
+            ..operation("b", "F")
+        };
+        let declined = journal.prepared(edit, NOW + 10).unwrap();
+        journal.cancelled(&declined, NOW + 11).unwrap();
+        let elsewhere = Operation {
+            server: "sha256:other".into(),
+            privilege: Some(Privilege::Root),
+            ..operation("c", "G")
+        };
+        let other = journal.prepared(elsewhere, NOW + 12).unwrap();
+        assert!(journal.size() > empty);
+
+        let log = journal.log(NOW + 12);
+        let first = Logged {
+            op: finished,
+            work: Some(Work::Command),
+            administrator: false,
+            privilege: Some(Privilege::Account),
+            state: State::Finished(DONE),
+            asked: NOW,
+            approved: Some(NOW + 5),
+            at: NOW + 7,
+        };
+        let second = Logged {
+            op: declined,
+            work: Some(Work::Edit),
+            administrator: true,
+            privilege: Some(Privilege::Account),
+            state: State::Cancelled,
+            asked: NOW + 10,
+            approved: None,
+            at: NOW + 11,
+        };
+        assert_eq!(log["sha256:server"], [second, first]);
+        let ops = |log: &Log, server: &str| log[server].iter().map(|l| l.op.clone()).collect();
+        let others: Vec<String> = ops(&log, "sha256:other");
+        assert_eq!((log.len(), others), (2, vec![other]));
+
+        // Reading it wrote nothing, and a later Arcnix shows the same, with what it had to end.
+        let written = journal.size();
+        drop(journal);
+        let journal = Journal::open(dir.path(), NOW + 20).unwrap();
+        let again = journal.log(NOW + 20);
+        assert_eq!(again["sha256:server"], log["sha256:server"]);
+        assert_eq!(again["sha256:other"][0].privilege, Some(Privilege::Root));
+        assert_eq!(again["sha256:other"][0].state, State::Cancelled);
+        assert!(journal.size() > written, "the cancellation");
+        let expired = journal.log(NOW + 8 + RETENTION);
+        assert_eq!(expired["sha256:server"].len(), 1);
+        assert!(journal.log(NOW + 12 + RETENTION).is_empty());
+    }
+
+    /// Several asked for within one second, or while the clock was set back, stay in order, also
+    /// after the oldest expired and the journal was opened again.
+    #[test]
+    fn the_log_keeps_the_order_they_were_asked_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path(), NOW).unwrap();
+        let old = NOW - RETENTION;
+        let mut asked = Vec::new();
+        for n in 0..12 {
+            let at = if n < 4 { old } else { NOW - n % 3 };
+            let op = journal.prepared(operation(&n.to_string(), "E"), at);
+            asked.push(op.unwrap());
+        }
+        drop(journal);
+        let mut journal = Journal::open(dir.path(), NOW).unwrap();
+        for n in 12..16 {
+            let op = journal.prepared(operation(&n.to_string(), "E"), NOW - 1);
+            asked.push(op.unwrap());
+        }
+        asked.drain(..4);
+        asked.reverse();
+        let log = journal.log(NOW);
+        let shown: Vec<&str> = log["sha256:server"].iter().map(|l| l.op.as_str()).collect();
+        assert_eq!(shown, asked);
+    }
+
+    /// Records from before the activity log do not say what they were. They are read as before, and
+    /// the log says it where the end tells.
+    #[test]
+    fn earlier_records_are_read_and_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(dir.path(), NOW).unwrap();
+        for (call, steps) in [("a", 4), ("b", 2), ("c", 2)] {
+            let op = Operation {
+                work: None,
+                ..operation(call, call)
+            };
+            let op = journal.prepared(op, NOW).unwrap();
+            journal.approved(&op, "A", NOW).unwrap();
+            journal.dispatching(&op, NOW).unwrap();
+            match (call, steps) {
+                (_, 4) => journal.finished(&op, DONE, NOW).unwrap(),
+                ("b", _) => journal.applied(&op, NOW).unwrap(),
+                _ => {}
+            }
+        }
+        drop(journal);
+        let text = fs::read_to_string(file(dir.path())).unwrap();
+        assert!(!text.contains("work"), "as an earlier version wrote it");
+        let journal = Journal::open(dir.path(), NOW).unwrap();
+        let mut works: Vec<_> = journal.log(NOW)["sha256:server"]
+            .iter()
+            .map(|logged| (format!("{:?}", logged.state), logged.work))
+            .collect();
+        works.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            works,
+            [
+                ("Applied".to_owned(), Some(Work::Edit)),
+                (format!("{:?}", State::Finished(DONE)), Some(Work::Command)),
+                ("Unknown".to_owned(), None),
+            ]
         );
     }
 

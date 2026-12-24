@@ -260,6 +260,17 @@ sudo /usr/bin/python3 -m unittest discover -s tools -p test_copilot_save_edit.py
 - `root.conf` 属于 root。`deploy` 只能通过以管理员身份保存来更改它。
 - `linked.conf` 有硬链接，因此绝不会保存。
 
+### Copilot 活动记录（M2d）
+
+Copilot 标题栏中的**活动记录**列出 Copilot 最近 7 天在所选服务器上请求执行的操作：命令和文件编辑，最新的在前。每条记录显示 Copilot 的请求时间、你的批准时间、是否以管理员或 root 身份执行，以及结束方式。如果 Arcnix 无法检查账号的权限，记录会显示可能是 root。既不允许命令也不允许文件编辑的构建没有此功能。
+
+- **它只读取执行日志。**执行日志只保存摘要值、状态、时间、退出码、大小，以及账号是否为 root，绝不保存命令、路径、文件内容、理由、输出、对话文本或密码，因此活动记录无法显示这些内容，界面上也有说明。要查看具体命令，请在**历史**中打开相应对话。
+- **它对应一个服务器身份**：配置、地址、端口、账号和主机密钥。其中任何一项更改后，不再显示之前的记录。
+- **它不会更改任何内容。**没有批准、运行、重复或标记记录的按钮。结果未知的操作仍在相同命令或更改的卡片上处理，在那里可以看到具体内容。
+- Copilot 需要已在此窗口中启动，但不需要连接服务器。读取、建议的命令和任务提议不在执行日志中，因此也不在活动记录中。
+
+执行日志现在还会记录操作是命令还是编辑。更早的记录在无法从结果判断时显示**命令或文件编辑**。它还会记录账号是 root、不是 root，还是无法检查；更早的记录会显示未记录权限。`Journal::log` 生成活动记录，`Supervisor::log_changed` 在写入新记录后报告，`copilot_log.rs` 负责显示。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

@@ -1893,6 +1893,39 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     settle(live);
     assert_eq!(count(), 3);
 
+    // The activity log: how each ended, and nothing of what it was.
+    live.bench.press("Activity log");
+    for line in [
+        "Command · As administrator",
+        "Not approved. Nothing ran.",
+        "Outcome unknown. It may have taken effect in full or in part. Check it on the server.",
+    ] {
+        live.until(line);
+    }
+    let shown = live.bench.texts();
+    let times = |start: &str| shown.iter().filter(|line| line.starts_with(start)).count();
+    let command = shown.iter().filter(|line| *line == "Command").count();
+    assert_eq!((command, times("Command · ")), (4, 1), "{shown:#?}");
+    assert_eq!((times("Not approved."), times("Outcome unknown.")), (2, 1));
+    assert_eq!(
+        (times("Exit status 3 · "), times("Exit status 0 · ")),
+        (1, 1)
+    );
+    for private in [
+        marker.as_str(),
+        "as-admin",
+        "count",
+        "Reason",
+        "oops",
+        secret,
+    ] {
+        assert!(
+            !shown.iter().any(|line| line.contains(private)),
+            "{private}"
+        );
+    }
+    live.bench.press("Close activity log");
+
     let received = provider.received();
     for hidden in [
         marker.as_str(),
@@ -1998,6 +2031,18 @@ fn a_change_is_shown_approved_and_saved_from_the_panel() {
     assert_eq!(now(), theirs.replace("80", "8080"));
     let receipt = provider.result("call_saved").expect("a receipt");
     assert!(receipt.contains("saved"), "{receipt}");
+    live.bench.press("Activity log");
+    live.until("Saved.");
+    let shown = live.bench.texts();
+    // The file fixture cannot say who the account is, and the log does not hide that.
+    let title = "File edit · Privileges unknown, possibly root";
+    assert!(shown.iter().any(|line| line == title), "{shown:#?}");
+    for private in [hidden.as_str(), "8080", "panel-edit", "Reason"] {
+        assert!(
+            !shown.iter().any(|line| line.contains(private)),
+            "{private}"
+        );
+    }
     assert!(
         !provider.received().contains(&hidden),
         "the model never saw that line"

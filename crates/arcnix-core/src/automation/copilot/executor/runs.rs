@@ -34,7 +34,9 @@ use std::time::SystemTime;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::super::edits::{self, Change};
-use super::super::journal::{Finish, Journal, Operation, State as Journaled, Unresolved};
+use super::super::journal::{
+    Finish, Journal, Operation, State as Journaled, Unresolved, Work as Asked,
+};
 use super::*;
 
 /// How long saving a file edit may take once it began.
@@ -62,7 +64,8 @@ pub struct Commands {
 pub type Authority = Box<dyn Fn(&Identity) -> Result<String, Kind> + Send + Sync>;
 
 /// Whether the account a command runs as is root, by its effective user id and not its name.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Privilege {
     /// Its effective user id is 0.
     Root,
@@ -802,6 +805,11 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 .unwrap_or_default(),
             administrator,
             timeout_secs,
+            work: Some(match work {
+                Work::Command(_) => Asked::Command,
+                Work::Edit(_) => Asked::Edit,
+            }),
+            privilege: Some(privilege),
         };
         let Ok(op) = journal.prepared(operation, epoch(wall)) else {
             drop(journal);

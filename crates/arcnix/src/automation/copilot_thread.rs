@@ -16,6 +16,7 @@ use arcnix_core::automation::copilot::executor::ToolHost;
 use arcnix_core::automation::copilot::host::{
     Command, ConversationView, Destination, Done, Listed,
 };
+use arcnix_core::automation::copilot::journal::Log;
 use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
 use arcnix_core::automation::copilot::servers::Identity;
 use arcnix_core::automation::copilot::settings::KeyStore;
@@ -57,6 +58,8 @@ pub(super) enum Report {
     /// Where messages go now; `None` while no runtime runs.
     Destination(Option<Destination>),
     Views(HashMap<String, View>),
+    /// The activity log changed (M2d).
+    Log(Log),
     /// Why no command can run (M2b), when its journal cannot be used.
     CommandsError(Option<String>),
     /// Each report a panel's command caused carries the panel's revision when it was sent: one
@@ -242,6 +245,9 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             report(Report::CommandsError(error.clone()));
             commands_error = error;
         }
+        if let Some(log) = supervisor.log_changed() {
+            report(Report::Log(log));
+        }
         // Whatever changed them: an input, or the periodic work after a timeout.
         if let Some(views) = supervisor.views_changed() {
             report(Report::Views(
@@ -415,6 +421,7 @@ fn apply_report(s: &mut State, report: Report) {
             }
             s.copilot.destination = destination;
         }
+        Report::Log(log) => s.copilot.log = Some(Arc::new(log)),
         Report::CommandsError(error) => s.copilot.commands_error = error,
         Report::Views(views) => {
             super::copilot_runs::sweep(&mut s.copilot.runs, &views);
@@ -427,6 +434,7 @@ fn apply_report(s: &mut State, report: Report) {
         } => {
             if let Some(panel) = server_panel(s, &server)
                 && panel.revision == revision
+                && std::mem::take(&mut panel.listing)
             {
                 panel.history = Some(listed);
             }
@@ -1306,6 +1314,7 @@ mod tests {
         }
         assert_eq!(state.copilot_panel.conversation.as_deref(), Some("chosen"));
         assert!(!state.copilot_panel.selecting);
+        state.copilot_panel.listing = true;
         apply(
             &mut state,
             Report::History {
