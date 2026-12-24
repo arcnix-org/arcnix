@@ -3241,7 +3241,7 @@ mod tests {
             for news in news {
                 assert_eq!(worker.on_run(news), a);
             }
-            let results = written(&asked, "peer/tool/result");
+            let results = arrived(&asked, "peer/tool/result", 1);
             assert_eq!(results.len(), 1);
             assert_eq!(results[0]["data"].is_object(), there, "{results:?}");
             assert_eq!(results[0]["error"].is_object(), !there);
