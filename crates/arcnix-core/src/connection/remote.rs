@@ -12,6 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use sha2::{Digest, Sha256};
 use ssh2::{ErrorCode, MethodType, OpenFlags, OpenType, RenameFlags, Session, Sftp};
+use zeroize::Zeroizing;
 
 use crate::config::model::{
     AuthMethod, CommandOutput, FileEntry, ServerInfo, ServerProfile, TransferDirection, new_id,
@@ -153,6 +154,30 @@ impl crate::files::deletion::FileSystem for DeleteFiles<'_> {
             self.0.unlink(path)?;
         }
         Ok(())
+    }
+}
+
+/// The input of [`RemoteSession::exec_stream_staged`]: parts staged while the command runs.
+#[derive(Default)]
+pub(crate) struct StagedInput {
+    parts: std::cell::RefCell<std::collections::VecDeque<Zeroizing<Vec<u8>>>>,
+    closed: std::cell::Cell<bool>,
+}
+
+impl StagedInput {
+    /// Writes `part` after what was staged before.
+    pub(crate) fn push(&self, part: Zeroizing<Vec<u8>>) {
+        self.parts.borrow_mut().push_back(part);
+    }
+    /// Ends the input once everything staged was written.
+    pub(crate) fn close(&self) {
+        self.closed.set(true);
+    }
+    fn take(&self) -> Option<Zeroizing<Vec<u8>>> {
+        self.parts.borrow_mut().pop_front()
+    }
+    fn is_done(&self) -> bool {
+        self.closed.get() && self.parts.borrow().is_empty()
     }
 }
 
@@ -2831,6 +2856,7 @@ impl RemoteSession {
         self.exec_stream_inner(
             command,
             stdin,
+            None,
             timeout,
             false,
             require_complete_input,
@@ -2853,6 +2879,7 @@ impl RemoteSession {
         self.exec_stream_inner(
             command,
             &[],
+            None,
             idle,
             true,
             false,
@@ -2863,11 +2890,37 @@ impl RemoteSession {
         )
     }
 
+    /// Streams a command whose input is decided while it runs: what `on_output` stages is written
+    /// after what was staged before, and the input stays open until it is closed. `check` runs
+    /// between every step and ends the command locally when it fails.
+    pub(crate) fn exec_stream_staged(
+        &self,
+        command: &str,
+        input: &StagedInput,
+        timeout: Duration,
+        check: &dyn Fn() -> Result<()>,
+        on_output: impl FnMut(CommandStream, &[u8]) -> Result<()>,
+    ) -> Result<CommandOutput> {
+        self.exec_stream_inner(
+            command,
+            &[],
+            Some(input),
+            timeout,
+            false,
+            false,
+            check,
+            // The caller keeps what it needs from the callback.
+            false,
+            on_output,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exec_stream_inner(
         &self,
         command: &str,
         stdin: &[u8],
+        staged: Option<&StagedInput>,
         timeout: Duration,
         idle: bool,
         require_complete_input: bool,
@@ -2892,6 +2945,8 @@ impl RemoteSession {
             stream_retry_checked(deadline, check, || channel.exec(command))
                 .context("Cannot start streaming command")?;
             let mut written = 0;
+            // What is being written now: `stdin`, then each staged part in turn.
+            let mut part: Option<Zeroizing<Vec<u8>>> = None;
             let mut eof_sent = false;
             let mut stdout = OutputTail::default();
             let mut stderr = OutputTail::default();
@@ -2900,6 +2955,13 @@ impl RemoteSession {
                 stream_deadline(deadline)?;
                 check()?;
                 let mut advanced = false;
+                if written == part.as_ref().map_or(stdin.len(), |part| part.len())
+                    && let Some(next) = staged.and_then(StagedInput::take)
+                {
+                    part = Some(next);
+                    written = 0;
+                }
+                let stdin = part.as_ref().map_or(stdin, |part| part.as_slice());
                 // Drain both output streams while uploading. A staging error
                 // or a full SSH output window must not deadlock a large input.
                 if written < stdin.len() && !channel.eof() {
@@ -2925,7 +2987,11 @@ impl RemoteSession {
                         }
                     }
                 }
-                if written == stdin.len() && !eof_sent && !channel.eof() {
+                if written == stdin.len()
+                    && staged.is_none_or(StagedInput::is_done)
+                    && !eof_sent
+                    && !channel.eof()
+                {
                     match channel.send_eof() {
                         Ok(()) => {
                             eof_sent = true;
@@ -2971,7 +3037,7 @@ impl RemoteSession {
                 }
             }
             ensure!(
-                !require_complete_input || written == stdin.len(),
+                !require_complete_input || (part.is_none() && written == stdin.len()),
                 "Task upload stopped before the complete input was sent"
             );
             stream_retry_checked(deadline, check, || channel.wait_close())
@@ -2999,6 +3065,7 @@ impl RemoteSession {
         let result = self.exec_stream_inner(
             command,
             &[],
+            None,
             TIMEOUT,
             false,
             false,

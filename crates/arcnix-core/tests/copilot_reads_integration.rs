@@ -150,6 +150,22 @@ fn an_sftp_only_account_still_lists_and_reads_files() -> Result<()> {
     Ok(())
 }
 
+/// The services come with the server's accounts, which tell what to hide in their names.
+#[test]
+#[ignore = "requires loopback SSH fixture"]
+fn a_services_read_knows_the_servers_accounts() -> Result<()> {
+    let reads = ServerReads::default();
+    let (opener, identity) = opener(1)?;
+    reads.connected(opener);
+    let list = fetch(&reads, 1, &identity, &Args::Services).map_err(anyhow::Error::msg)?;
+    // People's accounts, and the one Arcnix signed in with.
+    assert_eq!(
+        list["accounts"],
+        serde_json::json!(["arcnix", "alice", "arcnix"])
+    );
+    Ok(())
+}
+
 /// Every server tool reads the fixture through one session per link, and its result is what the
 /// executor accepts. The tools that read the desktop are refused without reading.
 #[test]

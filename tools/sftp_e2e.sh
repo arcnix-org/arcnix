@@ -30,4 +30,4 @@ done
 ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
   cargo test --locked -p arcnix-core --test copilot_reads_integration \
   -- --ignored --test-threads=1 --color never --format pretty | tee "$scratch/sftp.log"
-grep -F "test result: ok. 10 passed" "$scratch/sftp.log"
+grep -F "test result: ok. 11 passed" "$scratch/sftp.log"

@@ -4,9 +4,9 @@
 //!
 //! - **Opening.** `session/open` without a `cwd` in the chat work mode; on a new session the
 //!   durable kernel list is set to exactly `ask_user_question` and read back; on every open it is
-//!   read and checked; then `peer/tools/register` declares the tools the server's permission level
-//!   allows. The answer must list exactly that set, each under its model name, with the limits
-//!   Arcnix asked for. Any mismatch refuses the session before a turn can start.
+//!   read and checked; then `peer/tools/register` declares the copilot's tools
+//!   ([`super::servers::tools`]). The answer must list exactly that set, each under its model name,
+//!   with the limits Arcnix asked for. Any mismatch refuses the session before a turn can start.
 //! - **Registration** belongs to the connection that made it. Turns are blocked until this
 //!   connection's registration for the session is confirmed.
 //! - **The checkpoint** runs before every send: the settings on disk are still those the runtime
@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use super::args::{
     COMMAND_MAX_BYTES, FILE_LINES_DEFAULT, FILE_LINES_MAX, LOG_LINES_DEFAULT, LOG_LINES_MAX,
-    PATH_MAX_BYTES, REASON_MAX_BYTES, SCRIPT_MAX_BYTES, TAB_MAX_BYTES, TASK_NAME_MAX_BYTES,
-    TERMINAL_LINES_DEFAULT, TERMINAL_LINES_MAX, UNIT_MAX_BYTES,
+    PATH_MAX_BYTES, REASON_MAX_BYTES, RUN_SECS_DEFAULT, RUN_SECS_MAX, SCRIPT_MAX_BYTES,
+    TAB_MAX_BYTES, TASK_NAME_MAX_BYTES, TERMINAL_LINES_DEFAULT, TERMINAL_LINES_MAX, UNIT_MAX_BYTES,
 };
 use super::connection::{CallError, Connection};
 use super::conversations::{Cursor, Index, Opening, Refused};
@@ -47,15 +47,26 @@ pub fn model_name(tool: &str) -> String {
 }
 
 /// What each M1 tool declares (design: Tools, catalog by phase). Content tools are `outward` and
-/// confirmed by Arcnix's own card; drafts `act`; everything else reads metadata.
-fn declaration(tool: &str, class: ToolClass) -> Value {
-    let (description, input_schema) = schema(tool);
+/// confirmed by Arcnix's own card; drafts `act`; the command is `destructive` and confirmed by
+/// Arcnix's own card; everything else reads metadata.
+/// `runs` is whether the session can ask to run commands: the command draft says what to use when.
+fn declaration(tool: &str, class: ToolClass, runs: bool) -> Value {
+    let (description, input_schema) = schema(tool, runs);
     let mut declaration = json!({
         "name": tool,
         "description": description,
         "input_schema": input_schema,
-        "risk": if class == ToolClass::Draft { "act" } else { "read" },
+        "risk": match class {
+            ToolClass::Draft => "act",
+            ToolClass::Command => "destructive",
+            ToolClass::Metadata | ToolClass::Content => "read",
+        },
     });
+    // Arcnix's own card confirms it. Whatever the runtime asked or skipped, Arcnix runs nothing
+    // without its own approval of exactly this call.
+    if class == ToolClass::Command {
+        declaration["confirm"] = json!("app");
+    }
     if class == ToolClass::Content {
         declaration["outward"] = json!(true);
         declaration["confirm"] = json!("app");
@@ -93,25 +104,28 @@ fn lines(default: u64, max: u64, what: &str, bytes: &str) -> Value {
 }
 
 /// The arguments' types, limits and defaults; [`super::args`] checks every call against the same.
-fn schema(tool: &str) -> (&'static str, Value) {
+fn schema(tool: &str, runs: bool) -> (&'static str, Value) {
     let none = || object(json!({}), &[]);
     match tool {
         "arcnix.context.get" => (
-            "What the person is looking at on this server: its system, the kind of window in focus and its terminal tab ids; while names are sent automatically, also its name, the SSH account and the folder of a Files window in focus.",
+            "What the person is looking at on this server: its system, the kind of window in focus and its terminal tab ids.",
             none(),
         ),
         "arcnix.server.processes" => ("The server's running processes.", none()),
-        "arcnix.server.services" => ("The server's services and their states.", none()),
+        "arcnix.server.services" => (
+            "The server's services and their states. A concealed- part of a name stands for one Arcnix keeps to itself, such as an account. Use the name unchanged in Arcnix's other tools, also in commands and scripts: Arcnix puts the real name in. Do not guess what it stands for.",
+            none(),
+        ),
         "arcnix.server.service_status" => (
             "One service's state, as structured fields.",
             object(
-                json!({"unit": unit("The systemd unit, such as nginx.service")}),
+                json!({"unit": unit("The systemd unit, as listed or as the person named it, such as nginx.service")}),
                 &["unit"],
             ),
         ),
         "arcnix.server.disks" => ("The server's disks, mounts and their usage.", none()),
         "arcnix.files.list" => (
-            "The entries of one folder: name, type, size and time.",
+            "The entries of one folder, after the person allows it: name, type, size and time.",
             object(json!({"path": path()}), &["path"]),
         ),
         "arcnix.server.logs" => (
@@ -169,7 +183,11 @@ fn schema(tool: &str) -> (&'static str, Value) {
             ),
         ),
         "arcnix.command.draft" => (
-            "Suggest one command line for the person to review. Nothing runs; the person decides whether to use it.",
+            if runs {
+                "Show the person one command line as a suggestion, when they ask how to do something or which command to use. It only appears as text to copy: nothing runs, no approval is asked for and nothing is left waiting, so never say that it ran or is waiting for approval. When the person asks you to run or execute a command, do not use this: call arcnix_server_run."
+            } else {
+                "Show the person one command line as a suggestion to copy and run themselves. Nothing runs, no approval is asked for and nothing is left waiting, so never say that it ran or is waiting for approval. You cannot run commands here: when the person asks you to, tell them so."
+            },
             object(
                 json!({
                     "command": text(
@@ -208,6 +226,33 @@ fn schema(tool: &str) -> (&'static str, Value) {
                 &["name", "purpose", "script"],
             ),
         ),
+        "arcnix.server.run" => (
+            "Run one command on this server, once the person approves it. Use it whenever the person asks you to run or execute a command: call it straight away, without suggesting the command or asking for approval in your reply first. The call itself shows the person exactly this command and asks for approval, and only this call does: never say that a command is waiting for approval unless you made it. When the person only asks how to do something, use arcnix_command_draft instead. An approved command runs once, in the SSH account's shell, with no terminal and no input. You get its exit code, duration and output sizes, never its output. Never repeat a command whose outcome is unknown. For several commands or a script, propose a task instead when that tool is available.",
+            object(
+                json!({
+                    "command": text(
+                        COMMAND_MAX_BYTES,
+                        "One command line, shown and run exactly as written: no line breaks, tabs \
+                         or other control characters. It must end by itself and ask nothing. Never \
+                         include passwords or tokens",
+                    ),
+                    "reason": text(REASON_MAX_BYTES, "Why it should run, in one line"),
+                    "administrator": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Whether it must run as an administrator (sudo). The person \
+                                        enters any password in Arcnix",
+                    },
+                    "timeout_secs": {
+                        "type": "integer", "minimum": 1, "maximum": RUN_SECS_MAX,
+                        "default": RUN_SECS_DEFAULT,
+                        "description": "How long it may run. One that takes longer has an unknown \
+                                        outcome",
+                    },
+                }),
+                &["command", "reason"],
+            ),
+        ),
         _ => ("", none()),
     }
 }
@@ -215,12 +260,13 @@ fn schema(tool: &str) -> (&'static str, Value) {
 /// `peer/tools/register` for a host session: no `peer`, the permitted tools, exactly the generic
 /// tools, and the limits.
 pub fn register_params(session_id: &str, tools: &BTreeMap<String, ToolClass>) -> Value {
+    let runs = tools.contains_key(super::servers::RUN_TOOL);
     json!({
         "session_id": session_id,
         "profile_id": PROFILE,
         "tools": tools
             .iter()
-            .map(|(tool, class)| declaration(tool, *class))
+            .map(|(tool, class)| declaration(tool, *class, runs))
             .collect::<Vec<_>>(),
         "generic_tools": GENERIC_TOOLS,
         "call_timeout_ms": CALL_TIMEOUT_MS,
@@ -271,7 +317,7 @@ pub fn check_register_answer(
         if !seen.insert(name) {
             return Err(format!("the answer lists {name} twice"));
         }
-        let expected = declaration(name, *class);
+        let expected = declaration(name, *class, tools.contains_key(super::servers::RUN_TOOL));
         let gating =
             |value: &Value, key: &str, default: Value| value.get(key).cloned().unwrap_or(default);
         if tool.get("model_name") != Some(&json!(model_name(name)))
@@ -643,7 +689,7 @@ pub(crate) mod tests {
     use super::super::conversations::Index;
     use super::super::executor::M1_TOOLS;
     use super::super::runtime::{Layout, Owner};
-    use super::super::servers::{self, Level, Permission};
+    use super::super::servers;
     use super::super::settings::tests::{FakeKeys, config_with, save_key_now};
     use super::super::settings::{Account, read_committed};
     use super::*;
@@ -653,28 +699,22 @@ pub(crate) mod tests {
 
     pub(crate) use super::super::testing::{Answer, Asked, faithful, registered, runtime};
 
-    /// Every tool, with names and paths sent automatically (a server that opted in).
+    /// The tools of a build without task proposals and commands.
     pub(crate) fn all_tools() -> BTreeMap<String, ToolClass> {
-        servers::tools(
-            Permission {
-                level: servers::Level::AskBeforeContent,
-                send_names: true,
-            },
-            false,
-        )
+        servers::tools(false, false)
+    }
+    /// Another, smaller set.
+    pub(crate) fn fewer_tools() -> BTreeMap<String, ToolClass> {
+        let mut tools = all_tools();
+        tools.retain(|_, class| *class != ToolClass::Content);
+        tools
     }
 
-    /// With changes enabled, the default level adds the task proposal, an `act` tool Arcnix answers
-    /// itself: no outward flag and no kernel confirmation, since nothing runs and nothing is sent.
+    /// With changes enabled there is the task proposal too, an `act` tool Arcnix answers itself: no
+    /// outward flag and no kernel confirmation, since nothing runs and nothing is sent.
     #[test]
     fn task_proposals_are_declared_as_act() {
-        let tools = servers::tools(
-            Permission {
-                level: servers::Level::AskBeforeContent,
-                send_names: false,
-            },
-            true,
-        );
+        let tools = servers::tools(true, false);
         let params = register_params(SESSION, &tools);
         let declared = params["tools"].as_array().unwrap();
         assert_eq!(declared.len(), M1_TOOLS.len() + 1);
@@ -724,22 +764,37 @@ pub(crate) mod tests {
         assert_eq!(params["generic_tools"], json!(["ask_user_question"]));
         assert!(params.get("peer").is_none(), "a host session, not a peer");
 
-        // Without names and paths, listing a folder is declared like content.
-        let quiet = servers::tools(
-            Permission {
-                level: Level::AskBeforeContent,
-                send_names: false,
-            },
-            false,
-        );
-        let params = register_params(SESSION, &quiet);
-        let listing = params["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "arcnix.files.list")
-            .unwrap();
-        assert_eq!(listing["confirm"], "app");
+        // Real names and paths are content.
+        assert_eq!(find("arcnix.files.list")["confirm"], "app");
+    }
+
+    /// What the model is told to use when: a request to run something goes to the tool that asks
+    /// for approval, a question goes to the suggestion, and only the first is ever waiting for
+    /// approval. Without the first, the suggestion never sends the model to it.
+    #[test]
+    fn a_suggestion_and_a_request_to_run_are_told_apart() {
+        let described = |commands: bool, name: &str| {
+            let params = register_params(SESSION, &servers::tools(true, commands));
+            let tools = params["tools"].as_array().unwrap().clone();
+            let tool = tools.into_iter().find(|tool| tool["name"] == name)?;
+            let text = tool["description"].as_str().unwrap().to_owned();
+            assert!(text.len() <= 2048, "the runtime's limit");
+            Some(text)
+        };
+        let never = "never say that it ran or is waiting for approval";
+        let run = described(true, servers::RUN_TOOL).unwrap();
+        assert!(run.contains("whenever the person asks you to run or execute a command"));
+        assert!(run.contains("call it straight away"));
+        assert!(run.contains("never say that a command is waiting for approval unless you made"));
+        assert!(run.contains("how to do something, use arcnix_command_draft"));
+        let draft = described(true, "arcnix.command.draft").unwrap();
+        assert!(draft.contains(never) && draft.contains("when they ask how to do something"));
+        assert!(draft.contains("do not use this: call arcnix_server_run"));
+
+        assert_eq!(described(false, servers::RUN_TOOL), None);
+        let alone = described(false, "arcnix.command.draft").unwrap();
+        assert!(alone.contains(never) && alone.contains("You cannot run commands here"));
+        assert!(!alone.contains("arcnix_server_run"));
     }
 
     #[test]
@@ -898,13 +953,7 @@ pub(crate) mod tests {
         assert!(!methods(&asked).iter().any(|m| m == "peer/tools/register"));
 
         // The registration answers with more than was permitted.
-        let lowered = servers::tools(
-            Permission {
-                level: Level::MetadataOnly,
-                send_names: true,
-            },
-            false,
-        );
+        let fewer = fewer_tools();
         let (connection, _) = runtime(Box::new(|method, params| match method {
             "peer/tools/register" => {
                 let mut answer = registered(params, 1);
@@ -917,7 +966,7 @@ pub(crate) mod tests {
             _ => faithful(method, params),
         }));
         assert!(matches!(
-            open(&connection, SESSION, &Opening::New, &lowered, TIMEOUT),
+            open(&connection, SESSION, &Opening::New, &fewer, TIMEOUT),
             Err(OpenError::Registration(_))
         ));
     }
@@ -1041,30 +1090,22 @@ pub(crate) mod tests {
             send(&queued_at_v1, &registrations, &permitted),
             Err(SendError::Blocked(Blocked::Obsolete))
         );
-        // The permission was lowered after the send was queued: A must register again first, and
+        // The tools changed after the send was queued: A must register again first, and
         // the queued send stays refused afterwards.
-        let lowered = servers::tools(
-            Permission {
-                level: Level::MetadataOnly,
-                send_names: true,
-            },
-            false,
-        );
+        let fewer = fewer_tools();
         assert_eq!(
-            send(&current, &registrations, &lowered),
+            send(&current, &registrations, &fewer),
             Err(SendError::Blocked(Blocked::NotRegistered))
         );
-        let mut relowered = Registrations::new(generation);
-        relowered
-            .record(&world.a, version(3), lowered.clone())
-            .unwrap();
+        let mut again = Registrations::new(generation);
+        again.record(&world.a, version(3), fewer.clone()).unwrap();
         assert_eq!(
-            send(&current, &relowered, &lowered),
+            send(&current, &again, &fewer),
             Err(SendError::Blocked(Blocked::Obsolete))
         );
         // A ticket that names the current version with other tools.
         let other_tools = Ticket {
-            tools: lowered.clone(),
+            tools: fewer.clone(),
             ..current.clone()
         };
         assert_eq!(

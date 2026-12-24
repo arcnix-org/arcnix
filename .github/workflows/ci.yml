@@ -69,6 +69,23 @@ jobs:
         shell: bash
         timeout-minutes: 5
         run: cargo xtask e2e
+      - name: Check that approved copilot commands run exactly once on loopback
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          ready="$RUNNER_TEMP/command-ready.json"
+          /usr/bin/python3 tools/command_fixture.py --ready "$ready" &
+          fixture=$!
+          trap 'kill "$fixture" 2>/dev/null || true; wait "$fixture" || true' EXIT
+          for _ in {1..150}; do
+            kill -0 "$fixture"
+            if [[ -s "$ready" ]]; then break; fi
+            sleep 0.1
+          done
+          ARCNIX_TEST_COMMAND_FIXTURE="$ready" \
+            cargo test --locked -p arcnix-core --test copilot_commands_integration \
+            -- --ignored --color never --format pretty | tee "$RUNNER_TEMP/copilot-runs.log"
+          grep -F "test result: ok. 9 passed" "$RUNNER_TEMP/copilot-runs.log"
       - name: Check that a default build's desktop worker registers no copilot reader
         shell: bash
         timeout-minutes: 15

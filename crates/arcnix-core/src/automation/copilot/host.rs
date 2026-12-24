@@ -12,6 +12,7 @@
 //! person did not see (design: Registration lifecycle). Its text goes back to the panel.
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -19,13 +20,15 @@ use serde_json::Value;
 use super::attachments::{Attachment, Source};
 use super::connection::Event;
 use super::conversations::{Index, Refused, Standing};
-use super::executor::{self, Card, Decision, ToolClass, ToolHost};
-use super::reader::ReadDone;
+use super::executor::{self, Card, Decision, Kind, RunCard, ToolClass, ToolHost};
+use super::journal::Journal;
+use super::reader::{ReadDone, RunNews};
 use super::redaction::Redactor;
 use super::runtime::{Layout, Snapshot};
 use super::server_tools;
-use super::servers::{self, Identity, Level};
+use super::servers::{self, Identity};
 use super::session::{Blocked, SendError};
+use super::settings::freshness;
 use super::worker::{Bound, Carried, Checks, Item, Question, RerunCard, Sent, Worker};
 use crate::config::model::ServerProfile;
 use crate::config::store::ConfigStore;
@@ -41,7 +44,7 @@ pub enum Command {
         /// The destination the panel showed when the person sent it.
         expected: Expected,
         /// The context block the panel showed as chips (F1), bounded and redacted again here.
-        context: Option<super::context_block::Context>,
+        context: Option<Box<super::context_block::Context>>,
         /// The attachments the person added, as their chips previewed them. Each must have been
         /// made for this server identity and recipient; they are redacted again when sent.
         attachments: Vec<super::attachments::Attachment>,
@@ -69,6 +72,19 @@ pub enum Command {
         session: String,
         question_id: String,
         answers: Value,
+    },
+    /// The person approved a command's card, as it was shown to them (M2b). Declining one is
+    /// [`Command::Decide`].
+    ApproveRun(super::executor::Approval),
+    /// The person checked what became of earlier commands whose outcome is unknown, by their
+    /// operations. It approves nothing.
+    CheckRuns {
+        server: String,
+        ops: Vec<String>,
+    },
+    /// Stops waiting for an approved command. One that was sent may go on on the server.
+    StopRun {
+        call_id: String,
     },
     /// The person's answer to a re-run card.
     Rerun {
@@ -167,8 +183,6 @@ pub enum Refusal {
     UnknownServer,
     /// The server's host key is not trusted, so it has no identity.
     Untrusted,
-    /// The server's permission level is Off.
-    Off,
     Config(String),
     Index(String),
     Open(String),
@@ -177,6 +191,8 @@ pub enum Refusal {
     Stopped(String),
     /// The recipient, the runtime or the server's identity changed after the message was sent.
     Moved,
+    /// The journal could not record that an earlier command was checked.
+    NotRecorded,
 }
 
 impl Refusal {
@@ -186,15 +202,15 @@ impl Refusal {
             Self::Untrusted => {
                 "Connect to this server once and trust its host key to use the copilot.".into()
             }
-            Self::Off => {
-                "The copilot is off for this server. Turn it on in the server's settings.".into()
-            }
             Self::Config(error) | Self::Index(error) | Self::Open(error) | Self::Stopped(error) => {
                 error.clone()
             }
             Self::Moved => "Where this message would go changed after you sent it, so it was not \
                             sent. Check the panel and send it again."
                 .into(),
+            Self::NotRecorded => {
+                "Arcnix could not record that you checked it. Nothing changed.".into()
+            }
             Self::Send(SendError::Blocked(blocked)) => blocked.message().into(),
             Self::Send(SendError::Command(error)) => error.to_string(),
             Self::Send(SendError::Call(error)) => error.to_string(),
@@ -233,6 +249,8 @@ pub struct ConversationView {
     pub questions: Vec<Question>,
     /// Requests to repeat a read whose outcome is unknown.
     pub reruns: Vec<RerunCard>,
+    /// The commands waiting for the person's approval (M2b).
+    pub runs: Vec<RunCard>,
     pub drafts: Vec<String>,
     pub running: bool,
     /// Whether the session's tools are registered on the current connection.
@@ -274,6 +292,8 @@ pub struct Host<H: ToolHost> {
     /// Whether this build lets the copilot propose tasks (M2a, the desktop's `copilot-tasks`
     /// feature). Without it, no server's sessions register the task proposal.
     changes: bool,
+    /// Whether approved commands may run here (M2b, the desktop's `copilot-commands` feature).
+    commands: bool,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -292,6 +312,14 @@ pub struct Handover {
 }
 
 impl Handover {
+    /// News of a command approved before the runtime stopped. Its card can no longer be approved.
+    pub fn on_run(&mut self, news: RunNews) {
+        let (session, _) = news.of();
+        if let Some(carried) = self.carried.iter_mut().find(|c| c.session == session) {
+            carried.transcript.on_run(news, false);
+        }
+    }
+
     /// The conversations as they were, while no runtime runs: nothing is registered or running.
     pub fn views(&self) -> Vec<(String, ConversationView)> {
         self.carried
@@ -327,6 +355,31 @@ fn now() -> i64 {
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
+/// Reads the saved configuration in the step that sends a command: the settings, the server's
+/// identity, account and address must be what the command was approved for, also when nothing
+/// applied a change yet.
+fn authority(settings: PathBuf, snapshot: Snapshot) -> executor::Authority {
+    Box::new(move |connected| {
+        let current = freshness(&settings).is_ok_and(|now| snapshot.is_current(&now));
+        if !current {
+            return Err(Kind::ConfigChanged);
+        }
+        let config = ConfigStore::at(settings.clone())
+            .load()
+            .map_err(|_| Kind::ConfigChanged)?;
+        let profile = config
+            .servers
+            .iter()
+            .find(|profile| profile.id == connected.server && profile.username == connected.account)
+            .ok_or(Kind::IdentityChanged)?;
+        // The address of the very profile whose identity was just compared.
+        servers::identity(&config, profile)
+            .filter(|identity| connected.authenticated.as_ref() == Some(identity))
+            .map(|_| servers::address(profile))
+            .ok_or(Kind::IdentityChanged)
+    })
+}
+
 impl<H: ToolHost> Host<H> {
     pub fn new(
         worker: Worker<H>,
@@ -348,10 +401,22 @@ impl<H: ToolHost> Host<H> {
             returned: HashMap::new(),
             transports: HashMap::new(),
             changes: false,
+            commands: false,
         }
     }
 
-    /// Lets this host register task proposals where a server's level allows them (M2a).
+    /// Lets this host register the command tool where a server allows it, and run what the person
+    /// approves (M2b). `journal` outlives the host: commands do.
+    pub fn with_commands(mut self, journal: Arc<Mutex<Journal>>) -> Self {
+        self.worker.enable_commands(executor::Commands {
+            journal,
+            authority: authority(self.settings.clone(), self.snapshot.clone()),
+        });
+        self.commands = true;
+        self
+    }
+
+    /// Lets this host register task proposals (M2a).
     pub fn with_changes(mut self, changes: bool) -> Self {
         self.changes = changes;
         self
@@ -420,12 +485,6 @@ impl<H: ToolHost> Host<H> {
         if self.ensure_open(session, &target).is_err() {
             self.bindings.remove(session);
             self.worker.revoke(session);
-            return;
-        }
-        // Its server no longer allows task proposals: the ones it made are withdrawn for good, so
-        // allowing them again later revives none (M2a).
-        if !target.tools.contains_key(servers::TASK_TOOL) {
-            self.worker.withdraw_proposals(session);
         }
     }
 
@@ -471,12 +530,8 @@ impl<H: ToolHost> Host<H> {
             .cloned()
             .ok_or(Refusal::UnknownServer)?;
         let identity = servers::identity(&config, &profile).ok_or(Refusal::Untrusted)?;
-        let permission = servers::permission(&profile, &identity);
-        if permission.level == Level::Off {
-            return Err(Refusal::Off);
-        }
         Ok(Target {
-            tools: servers::tools(permission, self.changes),
+            tools: servers::tools(self.changes, self.commands),
             identity,
             profile,
         })
@@ -690,10 +745,13 @@ impl<H: ToolHost> Host<H> {
                     identity: &target.identity,
                     permitted: &target.tools,
                 };
-                match self
-                    .worker
-                    .send_with(&checks, &ticket, &text, attachments, context)
-                {
+                match self.worker.send_with(
+                    &checks,
+                    &ticket,
+                    &text,
+                    attachments,
+                    context.map(|context| *context),
+                ) {
                     Ok(sent) => {
                         let _ = self.index.touch(&session, now());
                         if matches!(sent, Sent::Turn(_)) {
@@ -831,6 +889,30 @@ impl<H: ToolHost> Host<H> {
                 self.worker.decide(&call_id, decision);
                 Ok(Done::Nothing)
             }
+            Command::ApproveRun(approval) => {
+                // The card's session must still hold, as saved now.
+                let session = self
+                    .worker
+                    .runs()
+                    .find(|card| card.call_id == approval.call_id)
+                    .map(|card| card.session_id.clone());
+                if let Some(session) = session {
+                    self.refresh_session(&session);
+                }
+                self.worker.approve_run(approval, Instant::now());
+                Ok(Done::Nothing)
+            }
+            Command::CheckRuns { ops, .. } => {
+                if self.worker.check_runs(&ops) {
+                    Ok(Done::Nothing)
+                } else {
+                    Err(Refusal::NotRecorded)
+                }
+            }
+            Command::StopRun { call_id } => {
+                self.worker.stop_run(&call_id);
+                Ok(Done::Nothing)
+            }
             Command::Rerun { approval_id, allow } => {
                 if allow {
                     // Allow lets a read through: the card's session must still hold, as saved now.
@@ -907,7 +989,7 @@ impl<H: ToolHost> Host<H> {
 
     /// Closes every reader connection of `server` that reads may no longer use: any but the
     /// one of its saved account at the SSH generation connected now, and only if that connection
-    /// authenticated the identity saved now. When the server is gone, untrusted or Off (`target` is
+    /// authenticated the identity saved now. When the server is gone or untrusted (`target` is
     /// `None`), or disconnected, that is all of them; when its identity or account changed, the
     /// connection of the same generation closes too, since it was authenticated for the old one.
     /// When what reads may use changed, the server's sessions are told, so their open cards and
@@ -980,6 +1062,11 @@ impl<H: ToolHost> Host<H> {
         }
     }
 
+    /// News of an approved command, perhaps one an earlier runtime asked for.
+    pub fn on_run(&mut self, news: RunNews) -> String {
+        self.worker.on_run(news)
+    }
+
     /// A conversation as the panel shows it, read-only when it is not the server's current
     /// identity's or not bound to the runtime's recipient.
     pub fn view(&self, server: &str, session: &str) -> ConversationView {
@@ -1001,6 +1088,12 @@ impl<H: ToolHost> Host<H> {
             cards: self
                 .worker
                 .cards()
+                .filter(|card| card.session_id == session)
+                .cloned()
+                .collect(),
+            runs: self
+                .worker
+                .runs()
                 .filter(|card| card.session_id == session)
                 .cloned()
                 .collect(),
@@ -1045,7 +1138,6 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::super::conversations::OpenRefused;
-    use super::super::servers::{Permission, set_permission};
     use super::super::session::tests::{World, faithful, methods, runtime};
     use super::super::testing::Gate;
     use super::*;
@@ -1071,31 +1163,25 @@ pub(crate) mod tests {
         )
     }
 
-    /// Saves the server with `level` for its identity at host key `key`.
-    pub(crate) fn save_server(settings: &std::path::Path, key: u8, level: Level) {
-        save_server_as(settings, key, level, "deploy");
+    /// Saves the server at host key `key`.
+    pub(crate) fn save_server(settings: &std::path::Path, key: u8) {
+        save_server_as(settings, key, "deploy");
     }
 
-    pub(crate) fn save_server_as(
-        settings: &std::path::Path,
-        key: u8,
-        level: Level,
-        username: &str,
-    ) {
-        save_server_at(settings, key, level, username, ("web-01.example.net", 22));
+    pub(crate) fn save_server_as(settings: &std::path::Path, key: u8, username: &str) {
+        save_server_at(settings, key, username, ("web-01.example.net", 22));
     }
 
     /// Saves the server at `address`, trusting host key `key` there.
     pub(crate) fn save_server_at(
         settings: &std::path::Path,
         key: u8,
-        level: Level,
         username: &str,
         (address, port): (&str, u16),
     ) {
         let store = ConfigStore::at(settings.to_path_buf());
         let mut config = store.load().unwrap();
-        let mut profile = ServerProfile {
+        let profile = ServerProfile {
             id: "server-1".into(),
             name: "Web".into(),
             host: address.into(),
@@ -1107,15 +1193,6 @@ pub(crate) mod tests {
         config
             .trust_host(&profile.host, port, &fingerprint(key))
             .unwrap();
-        let identity = servers::identity(&config, &profile).unwrap();
-        set_permission(
-            &mut profile,
-            &identity,
-            Permission {
-                level,
-                send_names: true,
-            },
-        );
         config.servers.retain(|p| p.id != profile.id);
         config.servers.push(profile);
         store.save(&config).unwrap();
@@ -1123,8 +1200,8 @@ pub(crate) mod tests {
 
     type Asked = super::super::session::tests::Asked;
 
-    fn host(level: Level) -> (Host<NoTools>, Asked, tempfile::TempDir) {
-        host_with(level, NoTools)
+    fn host() -> (Host<NoTools>, Asked, tempfile::TempDir) {
+        host_with(NoTools)
     }
 
     /// The server's SSH connection at `generation`, authenticated as the identity saved now.
@@ -1137,9 +1214,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn host_with<H: ToolHost>(level: Level, tools: H) -> (Host<H>, Asked, tempfile::TempDir) {
+    fn host_with<H: ToolHost>(tools: H) -> (Host<H>, Asked, tempfile::TempDir) {
         let world = World::new();
-        save_server(&world.settings, 42, level);
+        save_server(&world.settings, 42);
         let (connection, asked) = runtime(Box::new(faithful));
         let worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(tools));
         let World {
@@ -1247,7 +1324,7 @@ pub(crate) mod tests {
     /// not rebuilt again. With none saved, nothing is resumed.
     #[test]
     fn opening_the_panel_resumes_the_latest_conversation_after_a_restart() {
-        let (mut host, _, _root) = host(Level::AskBeforeContent);
+        let (mut host, _, _root) = host();
         let Ok(Done::Shown(first)) = host.handle(send_text(&host, None, "First question")) else {
             panic!("a conversation")
         };
@@ -1296,7 +1373,7 @@ pub(crate) mod tests {
         );
         assert_eq!(count(&asked, "session/hydrate"), 2);
 
-        let (mut fresh, _, _root) = super::tests::host(Level::AskBeforeContent);
+        let (mut fresh, _, _root) = super::tests::host();
         assert_eq!(
             fresh.handle(Command::Open {
                 server: "server-1".into(),
@@ -1318,7 +1395,7 @@ pub(crate) mod tests {
     /// is opened without a kernel list or registered tools, and nothing can be sent in it.
     #[test]
     fn history_opens_other_providers_and_identities_read_only() {
-        let (mut host, _, _root) = host(Level::AskBeforeContent);
+        let (mut host, _, _root) = host();
         let Ok(Done::Shown(current)) = host.handle(send_text(&host, None, "Current")) else {
             panic!("a conversation")
         };
@@ -1396,7 +1473,7 @@ pub(crate) mod tests {
     /// then registered and can be sent in. One of an earlier identity is never rebound.
     #[test]
     fn continue_with_this_provider_rebinds_for_the_destination_shown() {
-        let (mut host, asked, _root) = host(Level::AskBeforeContent);
+        let (mut host, asked, _root) = host();
         let identity = host.target("server-1").unwrap().identity;
         let other = host
             .index
@@ -1520,7 +1597,7 @@ pub(crate) mod tests {
     /// none: either way nothing is sent. The transcript shows them under the message.
     #[test]
     fn attachments_are_redacted_rechecked_and_sent_as_previewed() {
-        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Login);
+        let (mut host, asked, _root) = host_with(Login);
         let log = attach(
             &mut host,
             Source::Logs,
@@ -1628,7 +1705,7 @@ pub(crate) mod tests {
     /// message that carries one is not sent at all: it is never sent without it, silently.
     #[test]
     fn without_a_live_connection_attachments_are_skipped_and_never_sent() {
-        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Gone);
+        let (mut host, asked, _root) = host_with(Gone);
         let skipped = attach(
             &mut host,
             Source::TerminalSelection,
@@ -1638,7 +1715,7 @@ pub(crate) mod tests {
         assert_eq!(skipped.skipped.as_deref(), Some(NOT_CONNECTED));
         assert!(skipped.content.is_empty());
 
-        let (mut live, _, _other) = host_with(Level::AskBeforeContent, Login);
+        let (mut live, _, _other) = host_with(Login);
         let made = attach(
             &mut live,
             Source::TerminalSelection,
@@ -1664,7 +1741,7 @@ pub(crate) mod tests {
     /// way. Titles stay in the index: nothing sends them to the runtime.
     #[test]
     fn titles_come_from_the_first_message_redacted_and_can_be_renamed() {
-        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Login);
+        let (mut host, asked, _root) = host_with(Login);
         let first = "Log in with hunter2 and password=Sw0rdfish-91 then check why nginx keeps failing every night";
         let Ok(Done::Shown(session)) = host.handle(send_text(&host, None, first)) else {
             panic!("a conversation")
@@ -1720,7 +1797,7 @@ pub(crate) mod tests {
     /// registering anything. Resuming skips a conversation whose first open was interrupted.
     #[test]
     fn history_restores_local_messages_and_registers_only_current_sessions() {
-        let (mut host, _, _root) = host(Level::AskBeforeContent);
+        let (mut host, _, _root) = host();
         let server = "server-1";
         let open = |session| Command::Open {
             server: server.into(),
@@ -1821,7 +1898,7 @@ pub(crate) mod tests {
     /// From 1244aa5 (Chris Young): a refused steer's draft survives a restart, and is not resent.
     #[test]
     fn refused_steers_survive_a_restart_without_resending() {
-        let (mut first, _, _root) = host(Level::AskBeforeContent);
+        let (mut first, _, _root) = host();
         let Ok(Done::Shown(session)) = first.handle(send(&first, "server-1", None)) else {
             panic!()
         };
@@ -1837,7 +1914,7 @@ pub(crate) mod tests {
                 .drafts
                 .contains(&"keep me".to_string())
         );
-        let (mut second, asked, _other) = host(Level::AskBeforeContent);
+        let (mut second, asked, _other) = host();
         second.adopt(handover);
         assert_eq!(
             second.worker.drafts(&session).next().unwrap().text,
@@ -1848,7 +1925,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_first_message_starts_a_conversation_with_what_the_server_allows() {
-        let (mut host, asked, _root) = host(Level::AskBeforeContent);
+        let (mut host, asked, _root) = host();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
@@ -1875,99 +1952,397 @@ pub(crate) mod tests {
         );
     }
 
-    /// Slice 5 review 3: what a session registers is read from the saved settings when the message
-    /// is handled, never from when it was queued. A lowered level registers the lower tool set
-    /// before the turn; Off sends nothing.
+    /// The server's settings as an earlier version saved them, when each server had copilot
+    /// permissions of its own.
+    fn save_earlier_settings(settings: &std::path::Path, level: &str, names: bool, commands: bool) {
+        let config = ConfigStore::at(settings.to_path_buf()).load().unwrap();
+        let identity = servers::identity(&config, &config.servers[0]).unwrap();
+        let mut document: Value =
+            serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
+        let server = &mut document["config"]["servers"][0];
+        server["copilot"] =
+            serde_json::json!({"identity": identity, "level": level, "send_names": names});
+        if commands {
+            server["copilot_commands"] = serde_json::json!({"identity": identity, "id": "00ff"});
+        }
+        std::fs::write(settings, serde_json::to_vec(&document).unwrap()).unwrap();
+    }
+
+    /// Every server registers the same tools, whatever an earlier version saved for it: only the
+    /// build's gates decide about task proposals (M2a) and commands (M2b), each about its own.
     #[test]
-    fn a_message_registers_only_what_the_server_allows_when_it_is_handled() {
-        let (mut host, asked, _root) = host(Level::AskBeforeContent);
+    fn only_the_builds_gates_decide_what_registers() {
+        let names = |asked: &Asked| -> Vec<String> {
+            let asked = asked.lock().unwrap();
+            let (_, params) = asked
+                .iter()
+                .rfind(|(m, _)| m == "peer/tools/register")
+                .unwrap();
+            let tools = params["tools"].as_array().unwrap();
+            let name = |tool: &Value| tool["name"].as_str().unwrap().to_owned();
+            tools.iter().map(name).collect()
+        };
+        let earlier = [
+            None,
+            Some(("off", false, false)),
+            Some(("metadata_only", true, false)),
+            Some(("ask_before_content", true, true)),
+            Some(("ask_before_changes", false, true)),
+        ];
+        for (changes, commands) in [(false, false), (true, false), (false, true), (true, true)] {
+            for saved in earlier {
+                let (host, asked, _root) = host();
+                let journal = Journal::open(&host.layout.journal(), 1).unwrap();
+                let mut host = host.with_changes(changes);
+                if commands {
+                    host = host.with_commands(Arc::new(Mutex::new(journal)));
+                }
+                if let Some((level, names, granted)) = saved {
+                    save_earlier_settings(&host.settings, level, names, granted);
+                }
+                let Ok(Done::Shown(_)) = host.handle(send(&host, "server-1", None)) else {
+                    panic!("a new conversation")
+                };
+                let expected: Vec<_> = servers::tools(changes, commands).into_keys().collect();
+                assert_eq!(names(&asked), expected, "{saved:?}");
+                let has = |tool: &str| expected.iter().any(|name| name == tool);
+                assert_eq!(
+                    (has(servers::TASK_TOOL), has(servers::RUN_TOOL)),
+                    (changes, commands)
+                );
+            }
+        }
+    }
+
+    /// Runs commands without a server, counting them. `ready` is called just before each is taken.
+    #[derive(Default)]
+    struct Runs {
+        executed: Mutex<Vec<String>>,
+        ready: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl ToolHost for Runs {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            Ok(serde_json::json!({"euid": 1000}))
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn run(&self, run: &executor::Run<'_>) -> (executor::RunEnd, executor::Output) {
+            if let Some(ready) = self.ready.lock().unwrap().take() {
+                ready();
+            }
+            let mut output = executor::Output::default();
+            match run.submit() {
+                Ok(command) => self.executed.lock().unwrap().push(command.into_line()),
+                Err(kind) => return (executor::RunEnd::Refused(kind), output),
+            }
+            output.stdout(b"marker-output");
+            let finish = super::super::journal::Finish {
+                exit_code: 0,
+                duration_ms: 1,
+                stdout_bytes: 13,
+                stderr_bytes: 0,
+                complete: true,
+            };
+            (executor::RunEnd::Finished(finish), output)
+        }
+    }
+
+    fn commands_host() -> (Host<Runs>, Asked, tempfile::TempDir) {
+        let (host, asked, root) = host_with(Runs::default());
+        let journal = Journal::open(&host.layout.journal(), 1).unwrap();
+        let host = host.with_commands(Arc::new(Mutex::new(journal)));
+        (host, asked, root)
+    }
+
+    /// An open command card in a new conversation, which the person was shown.
+    fn with_a_run() -> (Host<Runs>, Asked, tempfile::TempDir, String, RunCard) {
+        let (mut host, asked, root) = commands_host();
+        host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
-        // Lowered while the message waited: the send itself registers the lower set first.
-        save_server(&host.settings.clone(), 42, Level::MetadataOnly);
-        host.handle(send(&host, "server-1", Some(&session)))
-            .unwrap();
-        assert_eq!(registered_tools(&asked), [10, 7]);
-        // Raised, then refreshed: registered again at once with the new tools (review 4).
-        save_server(&host.settings.clone(), 42, Level::AskBeforeContent);
-        host.handle(Command::Refresh {
-            server: "server-1".into(),
-        })
-        .unwrap();
-        assert!(host.view("server-1", &session).registered);
-        assert_eq!(registered_tools(&asked), [10, 7, 10]);
-        host.handle(send(&host, "server-1", Some(&session)))
-            .unwrap();
-        assert_eq!(registered_tools(&asked), [10, 7, 10], "nothing to renew");
-
-        save_server(&host.settings.clone(), 42, Level::Off);
-        let before = asked.lock().unwrap().len();
-        assert_eq!(
-            host.handle(send(&host, "server-1", Some(&session))),
-            Err(Refusal::Off)
-        );
-        assert_eq!(asked.lock().unwrap().len(), before, "nothing written");
+        let args = serde_json::json!({"command": "uptime", "reason": "To see the load."});
+        host.on_event(Event::Inbound(super::super::connection::Inbound {
+            generation: host.worker().generation(),
+            seq: 0,
+            method: "peer/tool/call".into(),
+            params: serde_json::json!({
+                "call_id": "call-1", "session_id": session, "turn_id": "T",
+                "tool_call_id": "tc-1", "name": "arcnix.server.run",
+                "args_digest": super::super::canonical::args_digest(&args), "args": args,
+                "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
+            }),
+            id: None,
+            received: std::time::Instant::now(),
+        }));
+        host.finish_reads();
+        let card = host.view("server-1", &session).runs[0].clone();
+        (host, asked, root, session, card)
+    }
+    fn approve(host: &mut Host<Runs>, card: &RunCard) {
+        let approval = executor::Approval {
+            call_id: card.call_id.clone(),
+            digest: card.digest.clone(),
+            password: None,
+        };
+        host.handle(Command::ApproveRun(approval)).unwrap();
+    }
+    /// What the panel shows of the command once it ended.
+    fn shown(host: &mut Host<Runs>, session: &str) -> super::super::worker::RunShown {
+        use super::super::worker::RunShown;
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            for done in host.worker().pool().take_runs() {
+                host.on_run(done);
+            }
+            let view = host.view("server-1", session);
+            assert!(view.runs.is_empty(), "the card is gone");
+            for item in view.items {
+                match item {
+                    Item::Run { shown, .. }
+                        if !matches!(shown, RunShown::Preparing | RunShown::Running) =>
+                    {
+                        return shown;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < until, "the command did not end");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    fn answers(asked: &Asked) -> Vec<Value> {
+        let asked = asked.lock().unwrap();
+        let results = asked.iter().filter(|(m, _)| m == "peer/tool/result");
+        results.map(|(_, params)| params.clone()).collect()
     }
 
-    /// M2a's gate: the default level registers the task proposal only on a host with changes
-    /// enabled, so a build without the feature never offers it, whatever was saved: also not for a
-    /// configuration an M2a preview saved with `ask_before_changes`. Lowering the level takes the
-    /// tool away before the next turn.
     #[test]
-    fn task_proposals_register_only_with_changes_enabled() {
-        let proposes = |asked: &Asked| -> Vec<bool> {
-            asked
+    fn an_approved_command_shows_its_output_and_sends_a_receipt() {
+        use super::super::worker::RunShown;
+        let (mut host, asked, _root, session, card) = with_a_run();
+        assert!(answers(&asked).is_empty());
+        // Allow for a consent card is no approval of a command.
+        let allow = Command::Decide {
+            call_id: card.call_id.clone(),
+            allow: true,
+        };
+        host.handle(allow).unwrap();
+        assert!(
+            host.worker()
+                .pool()
+                .host()
+                .executed
                 .lock()
                 .unwrap()
-                .iter()
-                .filter(|(m, _)| m == "peer/tools/register")
-                .map(|(_, params)| {
-                    params["tools"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|tool| tool["name"] == "arcnix.task.propose")
-                })
-                .collect()
+                .is_empty()
+        );
+        approve(&mut host, &card);
+        let RunShown::Finished { output, .. } = shown(&mut host, &session) else {
+            panic!("it finished")
         };
-        let legacy = |host: &Host<NoTools>| {
-            let saved = std::fs::read_to_string(&host.settings).unwrap();
-            assert!(saved.contains("ask_before_content"));
-            let legacy = saved.replace("ask_before_content", "ask_before_changes");
-            std::fs::write(&host.settings, legacy).unwrap();
-        };
-        for (changes, saved_by_a_preview) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let (host, asked, _root) = host(Level::AskBeforeContent);
-            let mut host = host.with_changes(changes);
-            if saved_by_a_preview {
-                legacy(&host);
-            }
-            let Ok(Done::Shown(_)) = host.handle(send(&host, "server-1", None)) else {
-                panic!("a new conversation")
-            };
-            assert_eq!(registered_tools(&asked), [10 + usize::from(changes)]);
-            assert_eq!(proposes(&asked), [changes]);
-        }
-
-        let (host, asked, _root) = host(Level::AskBeforeContent);
-        let mut host = host.with_changes(true);
-        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
-            panic!("a new conversation")
-        };
-        save_server(&host.settings.clone(), 42, Level::MetadataOnly);
-        host.handle(send(&host, "server-1", Some(&session)))
-            .unwrap();
-        assert_eq!(proposes(&asked), [true, false]);
+        assert_eq!(output.text().0, "marker-output");
+        assert_eq!(
+            *host.worker().pool().host().executed.lock().unwrap(),
+            ["uptime"]
+        );
+        let answers = answers(&asked);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0]["data"]["exit_code"], 0);
+        assert!(!answers[0].to_string().contains("marker-output"));
     }
 
-    /// A proposal on a connected server, then its level lowered and raised again: withdrawn when
-    /// lowered, and still withdrawn once raised (M2a review).
+    /// A change that was only saved, after the approval and before the server was ready: nothing
+    /// told the host, and the step that sends reads it itself.
     #[test]
-    fn a_lowered_level_withdraws_task_proposals_for_good() {
-        let (host, _asked, _root) = host_with(Level::AskBeforeContent, Reads);
+    fn a_change_only_saved_stops_an_approved_command() {
+        use super::super::worker::RunShown;
+        type Save = fn(&std::path::Path);
+        let changes: [(&str, Save, Kind); 5] = [
+            (
+                "another address",
+                |s| save_server_at(s, 42, "deploy", ("web-02.example.net", 22)),
+                Kind::IdentityChanged,
+            ),
+            (
+                "another host key",
+                |s| {
+                    save_server(s, 43);
+                },
+                Kind::IdentityChanged,
+            ),
+            (
+                "another account",
+                |s| {
+                    save_server_as(s, 42, "root");
+                },
+                Kind::IdentityChanged,
+            ),
+            (
+                "server removed",
+                |s| {
+                    let store = ConfigStore::at(s.to_path_buf());
+                    let mut config = store.load().unwrap();
+                    config.servers.clear();
+                    store.save(&config).unwrap();
+                },
+                Kind::IdentityChanged,
+            ),
+            (
+                "unreadable",
+                |s| std::fs::write(s, "{").unwrap(),
+                Kind::ConfigChanged,
+            ),
+        ];
+        for (name, save, kind) in changes {
+            let (mut host, asked, _root, session, card) = with_a_run();
+            let settings = host.settings.clone();
+            let runs = Arc::clone(host.worker().pool().host());
+            *runs.ready.lock().unwrap() = Some(Box::new(move || save(&settings)));
+            approve(&mut host, &card);
+            // The thread it runs on ends before anything else reads the configuration.
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while answers(&asked).is_empty() && Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(answers(&asked)[0]["error"]["kind"], kind.as_str(), "{name}");
+            assert!(runs.executed.lock().unwrap().is_empty(), "{name}");
+            assert_eq!(shown(&mut host, &session), RunShown::NotRun(kind), "{name}");
+        }
+    }
+
+    fn executed(host: &Host<Runs>) -> Vec<String> {
+        host.worker().pool().host().executed.lock().unwrap().clone()
+    }
+
+    /// Whatever ends a waiting card ends it for good: going back revives nothing, and approving
+    /// what was shown runs nothing.
+    #[test]
+    fn a_closed_card_is_never_revived() {
+        use super::super::worker::RunShown;
+        type Change = fn(&mut Host<Runs>);
+        fn refresh(host: &mut Host<Runs>) {
+            let server = "server-1".to_owned();
+            host.handle(Command::Refresh { server }).unwrap();
+        }
+        fn reconnect(host: &mut Host<Runs>, generation: u64) {
+            let connected = connected(host, "server-1", generation);
+            host.handle(connected).unwrap();
+        }
+        let changes: [(&str, Change, Change); 5] = [
+            (
+                "another host key",
+                |h| save_server(&h.settings, 43),
+                |h| {
+                    save_server(&h.settings, 42);
+                },
+            ),
+            (
+                "another account",
+                |h| save_server_as(&h.settings, 42, "root"),
+                |h| {
+                    save_server(&h.settings, 42);
+                },
+            ),
+            ("reconnected", |h| reconnect(h, 2), |h| reconnect(h, 1)),
+            (
+                "disconnected",
+                |h| {
+                    let gone = Command::Connected {
+                        server: "server-1".into(),
+                        generation: None,
+                        authenticated: None,
+                    };
+                    h.handle(gone).unwrap();
+                },
+                |h| reconnect(h, 1),
+            ),
+            (
+                "expired",
+                |h| h.tick(Instant::now() + std::time::Duration::from_secs(300)),
+                |_| {},
+            ),
+        ];
+        for (name, change, back) in changes {
+            let (mut host, _asked, _root, session, card) = with_a_run();
+            change(&mut host);
+            refresh(&mut host);
+            let closed = shown(&mut host, &session);
+            let expired = name == "expired";
+            assert!(
+                matches!(closed, RunShown::NotRun(why) if (why == Kind::Expired) == expired),
+                "{name}: {closed:?}"
+            );
+            back(&mut host);
+            refresh(&mut host);
+            approve(&mut host, &card);
+            assert_eq!(
+                shown(&mut host, &session),
+                closed,
+                "{name}: it stays closed"
+            );
+            assert!(executed(&host).is_empty(), "{name}");
+        }
+    }
+
+    /// The runtime went (a restart, another provider): its cards go with it, and the conversation
+    /// kept from it offers nothing. A command that was already sent is still told.
+    #[test]
+    fn a_retired_runtime_leaves_no_card_to_approve() {
+        use super::super::worker::RunShown;
+        let (host, _asked, _root, session, _card) = with_a_run();
+        let runs = Arc::clone(host.worker().pool().host());
+        let handover = host.retire();
+        let (_, view) = handover
+            .views()
+            .into_iter()
+            .find(|(id, _)| *id == session)
+            .unwrap();
+        assert!(view.runs.is_empty());
+        assert!(view.items.iter().all(|item| !matches!(
+            item,
+            Item::Run {
+                shown: RunShown::Asking | RunShown::Preparing,
+                ..
+            }
+        )));
+        assert!(runs.executed.lock().unwrap().is_empty());
+    }
+
+    /// Two servers: what happens to the other one leaves this one's card, and one approval, sent
+    /// twice, runs once.
+    #[test]
+    fn a_card_belongs_to_its_server_and_runs_once() {
+        let (mut host, asked, _root, session, card) = with_a_run();
+        let other = "server-2".to_owned();
+        let connected = Command::Connected {
+            server: other.clone(),
+            generation: Some(5),
+            authenticated: None,
+        };
+        host.handle(connected).unwrap();
+        host.handle(Command::Refresh { server: other }).unwrap();
+        assert_eq!(
+            host.view("server-1", &session).runs,
+            std::slice::from_ref(&card)
+        );
+        approve(&mut host, &card);
+        approve(&mut host, &card);
+        shown(&mut host, &session);
+        approve(&mut host, &card);
+        assert_eq!(executed(&host), ["uptime"]);
+        assert_eq!(answers(&asked).len(), 1);
+    }
+
+    /// A proposal on a connected server, then another host key and the first again: withdrawn with
+    /// the change, and still withdrawn once it is changed back (M2a review).
+    #[test]
+    fn a_changed_server_withdraws_task_proposals_for_good() {
+        let (host, _asked, _root) = host_with(Reads);
         let mut host = host.with_changes(true);
         host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
@@ -2009,25 +2384,25 @@ pub(crate) mod tests {
             .unwrap();
         };
         refresh(&mut host);
-        assert_eq!(withdrawn(&host), [false], "an unchanged level keeps it");
+        assert_eq!(withdrawn(&host), [false], "an unchanged server keeps it");
         let settings = host.settings.clone();
-        save_server(&settings, 42, Level::MetadataOnly);
+        save_server(&settings, 7);
         refresh(&mut host);
-        assert_eq!(withdrawn(&host), [true], "lowered, it is withdrawn");
-        save_server(&settings, 42, Level::AskBeforeContent);
+        assert_eq!(withdrawn(&host), [true], "another host key withdraws it");
+        save_server(&settings, 42);
         refresh(&mut host);
-        assert_eq!(withdrawn(&host), [true], "raised again, it stays withdrawn");
+        assert_eq!(withdrawn(&host), [true], "changed back, it stays withdrawn");
     }
 
     /// A conversation of the server's earlier identity is never opened again: it is read-only.
     #[test]
     fn a_conversation_of_another_identity_stays_read_only() {
-        let (mut host, asked, _root) = host(Level::AskBeforeContent);
+        let (mut host, asked, _root) = host();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
         };
-        // Another host key, and other tools: nothing about the old conversation is opened.
-        save_server(&host.settings.clone(), 7, Level::MetadataOnly);
+        // Another host key: nothing about the old conversation is opened.
+        save_server(&host.settings.clone(), 7);
         let before = asked.lock().unwrap().len();
         assert!(matches!(
             host.handle(send(&host, "server-1", Some(&session))),
@@ -2096,7 +2471,7 @@ pub(crate) mod tests {
 
     /// A conversation with a pending consent card, on a connected server.
     fn with_a_card() -> (Host<Reads>, Asked, tempfile::TempDir, String) {
-        let (mut host, asked, root) = host_with(Level::AskBeforeContent, Reads);
+        let (mut host, asked, root) = host_with(Reads);
         host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
@@ -2110,7 +2485,7 @@ pub(crate) mod tests {
 
     /// A host on a gated reader with a conversation on server-1, connected at generation 1.
     fn gated() -> (Host<Gate>, Asked, tempfile::TempDir, String, Arc<Gate>) {
-        let (mut host, asked, root) = host_with(Level::AskBeforeContent, Gate::default());
+        let (mut host, asked, root) = host_with(Gate::default());
         host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
@@ -2184,10 +2559,10 @@ pub(crate) mod tests {
     }
 
     /// Slice 6 review 1, finding 2: a server's reader connection closes when the server may no
-    /// longer be read through it, whatever it became: Off and then disconnected, removed, another
-    /// account, another trusted host key for the same account, or reconnected. A saved change
-    /// closes it on the next refresh, or on the next call if that comes first. It closes once; a
-    /// refresh with nothing changed closes nothing.
+    /// longer be read through it, whatever it became: untrusted and then disconnected, removed,
+    /// another account, another trusted host key for the same account, or reconnected. A saved
+    /// change closes it on the next refresh, or on the next call if that comes first. It closes
+    /// once; a refresh with nothing changed closes nothing.
     #[test]
     fn the_old_transport_closes_whatever_the_server_became() {
         let disconnected = Command::Connected {
@@ -2197,8 +2572,11 @@ pub(crate) mod tests {
         };
         type Change = fn(&mut Host<Gate>);
         let changes: [(&str, Change); 5] = [
-            ("off, then disconnected", |host| {
-                save_server(&host.settings.clone(), 42, Level::Off);
+            ("untrusted, then disconnected", |host| {
+                let store = ConfigStore::at(host.settings.clone());
+                let mut config = store.load().unwrap();
+                config.trusted_hosts.clear();
+                store.save(&config).unwrap();
             }),
             ("removed", |host| {
                 let store = ConfigStore::at(host.settings.clone());
@@ -2207,10 +2585,10 @@ pub(crate) mod tests {
                 store.save(&config).unwrap();
             }),
             ("another account", |host| {
-                save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
+                save_server_as(&host.settings.clone(), 42, "root");
             }),
             ("another host key", |host| {
-                save_server(&host.settings.clone(), 7, Level::AskBeforeContent);
+                save_server(&host.settings.clone(), 7);
             }),
             ("reconnected", |_| {}),
         ];
@@ -2235,7 +2613,7 @@ pub(crate) mod tests {
                     "{change}, by call {by_call}"
                 );
                 assert!(gate.open_links().is_empty(), "{change}");
-                if change == "off, then disconnected" {
+                if change == "untrusted, then disconnected" {
                     host.handle(disconnected.clone()).unwrap();
                 }
                 host.refresh_all();
@@ -2262,7 +2640,7 @@ pub(crate) mod tests {
             host.finish_reads();
             assert_eq!(gate.entered(), 1);
             let settings = host.settings.clone();
-            save_server_at(&settings, key, Level::AskBeforeContent, "deploy", address);
+            save_server_at(&settings, key, "deploy", address);
             host.refresh_all();
             assert_eq!(gate.closed().len(), 1, "{change}: the old link closes");
             let Ok(Done::Shown(new)) = host.handle(send(&host, "server-1", None)) else {
@@ -2335,7 +2713,7 @@ pub(crate) mod tests {
     #[test]
     fn a_read_finishing_after_a_saved_change_sends_nothing_it_read() {
         use super::super::reader::tests::until;
-        let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Gate::default());
+        let (mut host, asked, _root) = host_with(Gate::default());
         host.handle(connected(&host, "server-1", 1)).unwrap();
         let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
             panic!("a new conversation")
@@ -2344,7 +2722,7 @@ pub(crate) mod tests {
         gate.hold("server-1");
         host.on_event(read_call(&host, &session, 1));
         until("the read starts", || gate.entered() == 1);
-        save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
+        save_server_as(&host.settings.clone(), 42, "root");
         gate.release("server-1");
         host.finish_reads();
         assert!(host.view("server-1", &session).cards.is_empty());
@@ -2361,12 +2739,7 @@ pub(crate) mod tests {
     fn an_identity_change_revokes_registration_and_cards() {
         for (name, key, username) in [("host key", 7, "deploy"), ("account", 42, "root")] {
             let (mut host, asked, _root, session) = with_a_card();
-            save_server_as(
-                &host.settings.clone(),
-                key,
-                Level::AskBeforeContent,
-                username,
-            );
+            save_server_as(&host.settings.clone(), key, username);
             host.handle(Command::Refresh {
                 server: "server-1".into(),
             })
@@ -2386,7 +2759,7 @@ pub(crate) mod tests {
     #[test]
     fn run_again_checks_the_saved_binding_first() {
         for changed in [true, false] {
-            let (mut host, asked, _root) = host_with(Level::AskBeforeContent, Reads);
+            let (mut host, asked, _root) = host_with(Reads);
             host.handle(connected(&host, "server-1", 1)).unwrap();
             let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
                 panic!("a new conversation")
@@ -2411,7 +2784,7 @@ pub(crate) mod tests {
             }));
             assert_eq!(host.view("server-1", &session).reruns.len(), 1);
             if changed {
-                save_server(&host.settings.clone(), 7, Level::AskBeforeContent);
+                save_server(&host.settings.clone(), 7);
             }
             let rerun = Command::Rerun {
                 approval_id: "ap-1".into(),
@@ -2444,7 +2817,7 @@ pub(crate) mod tests {
     fn calls_and_allow_check_the_saved_binding_first() {
         // Allow on a card whose server changed host key: nothing of it is sent.
         let (mut host, asked, _root, session) = with_a_card();
-        save_server(&host.settings.clone(), 7, Level::AskBeforeContent);
+        save_server(&host.settings.clone(), 7);
         host.handle(Command::Decide {
             call_id: "call-1".into(),
             allow: true,
@@ -2457,7 +2830,7 @@ pub(crate) mod tests {
 
         // A new call after an account change opens no card, and the earlier card is answered.
         let (mut host, asked, _root, session) = with_a_card();
-        save_server_as(&host.settings.clone(), 42, Level::AskBeforeContent, "root");
+        save_server_as(&host.settings.clone(), 42, "root");
         let call = read_call(&host, &session, 2);
         host.on_event(call);
         host.finish_reads();
@@ -2513,8 +2886,7 @@ pub(crate) mod tests {
         }
         for tool in ["arcnix.server.processes", "arcnix.context.get"] {
             for change in [Change::None, Change::Ended, Change::Replaced] {
-                let (mut host, asked, _root) =
-                    host_with(Level::AskBeforeContent, ServerReads::<Login>::default());
+                let (mut host, asked, _root) = host_with(ServerReads::<Login>::default());
                 host.handle(connected(&host, "server-1", 1)).unwrap();
                 let readers = Arc::clone(host.worker.pool().host());
                 let id = host.executor_identity(&host.target("server-1").unwrap());
@@ -2559,12 +2931,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// The responses as they leave for the runtime, with the server's Send names and paths
-    /// automatically off and on: off, automatic responses carry aliases (stable within one
-    /// response, `root` and `/` kept) and the listing asks like content, its card sent as
-    /// previewed once allowed; on, everything is sent as read.
+    /// The responses as they leave for the runtime: automatic ones carry aliases (stable within one
+    /// response, `root` and `/` kept), and the listing asks like content, its card sent as
+    /// previewed once allowed. An earlier version's saved choice to send names changes nothing.
     #[test]
-    fn automatic_responses_follow_the_names_switch() {
+    fn automatic_responses_hold_no_names() {
         use super::super::server_reads::{Connect, Interrupt, ServerReads};
         struct Server(executor::Identity);
         impl Connect for Server {
@@ -2599,8 +2970,7 @@ pub(crate) mod tests {
                 true
             }
         }
-        // Octos asks for confirmation of what is declared content: the listing, while names are
-        // not sent.
+        // Octos asks for confirmation of what is declared content: the listing.
         let call =
             |host: &Host<ServerReads<Server>>, session: &str, n: u32, tool: &str, asks: bool| {
                 let args = if tool == "arcnix.files.list" {
@@ -2618,18 +2988,11 @@ pub(crate) mod tests {
                 inbound.params["confirm_required"] = asks.into();
                 call
             };
-        for send_names in [false, true] {
-            let (mut host, asked, _root) =
-                host_with(Level::AskBeforeContent, ServerReads::<Server>::default());
-            let store = ConfigStore::at(host.settings.clone());
-            let mut config = store.load().unwrap();
-            let saved = servers::identity(&config, &config.servers[0]).unwrap();
-            let permission = Permission {
-                level: Level::AskBeforeContent,
-                send_names,
-            };
-            set_permission(&mut config.servers[0], &saved, permission);
-            store.save(&config).unwrap();
+        for chosen_earlier in [false, true] {
+            let (mut host, asked, _root) = host_with(ServerReads::<Server>::default());
+            if chosen_earlier {
+                save_earlier_settings(&host.settings, "ask_before_content", true, true);
+            }
             host.handle(connected(&host, "server-1", 1)).unwrap();
             let readers = Arc::clone(host.worker.pool().host());
             let id = host.executor_identity(&host.target("server-1").unwrap());
@@ -2643,7 +3006,7 @@ pub(crate) mod tests {
                 "arcnix.files.list",
             ];
             for (n, tool) in (1..).zip(tools) {
-                let asks = tool == "arcnix.files.list" && !send_names;
+                let asks = tool == "arcnix.files.list";
                 host.on_event(call(&host, &session, n, tool, asks));
                 host.finish_reads();
             }
@@ -2667,50 +3030,41 @@ pub(crate) mod tests {
                     .unwrap_or_else(|| panic!("{call_id} was sent"))
             };
             let (processes, disks) = (arrived("call-1"), arrived("call-2"));
-            if send_names {
-                assert!(processes.contains("1000"), "{processes}");
-                assert!(disks.contains("/home/alice-data") && disks.contains("/dev/sdb1"));
-                assert!(cards.is_empty(), "the listing is automatic");
-                let listing = arrived("call-3");
-                assert!(listing.contains("alice-notes.txt"), "{listing}");
-            } else {
-                assert!(processes.contains("user-1") && !processes.contains("1000"));
-                assert!(processes.contains("systemd") && processes.contains("worker"));
-                assert_eq!(
-                    processes.matches("user-1").count(),
-                    2,
-                    "stable: {processes}"
-                );
-                assert!(
-                    !disks.contains("alice") && !disks.contains("/dev/sd"),
-                    "{disks}"
-                );
-                assert!(disks.contains("path-1") && disks.contains("\"target\":\"/\""));
-                // The listing asks; allowed, it is sent as previewed, names included.
-                assert!(sent("call-3").is_none(), "nothing sent before the decision");
-                assert_eq!(cards.len(), 1);
-                assert!(cards[0].content.contains("alice-notes.txt"));
-                host.handle(Command::Decide {
-                    call_id: "call-3".into(),
-                    allow: true,
+            assert!(processes.contains("user-1") && !processes.contains("1000"));
+            assert!(processes.contains("systemd") && processes.contains("worker"));
+            assert_eq!(
+                processes.matches("user-1").count(),
+                2,
+                "stable: {processes}"
+            );
+            assert!(
+                !disks.contains("alice") && !disks.contains("/dev/sd"),
+                "{disks}"
+            );
+            assert!(disks.contains("path-1") && disks.contains("\"target\":\"/\""));
+            // The listing asks; allowed, it is sent as previewed, names included.
+            assert!(sent("call-3").is_none(), "nothing sent before the decision");
+            assert_eq!(cards.len(), 1);
+            assert!(cards[0].content.contains("alice-notes.txt"));
+            host.handle(Command::Decide {
+                call_id: "call-3".into(),
+                allow: true,
+            })
+            .unwrap();
+            let listing = (0..200)
+                .find_map(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    sent("call-3")
                 })
-                .unwrap();
-                let listing = (0..200)
-                    .find_map(|_| {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        sent("call-3")
-                    })
-                    .expect("sent once allowed");
-                assert!(listing.contains("alice-notes.txt"), "{listing}");
-            }
+                .expect("sent once allowed");
+            assert!(listing.contains("alice-notes.txt"), "{listing}");
         }
     }
 
     /// Review 4, P1: the names policy applies while the response has the fields it knows, before
     /// redaction can rename a key that holds a known secret. For every parent and leaf key of
-    /// the process and disk responses as a known secret, with names off the final reply keeps no
-    /// owner or path; on, it keeps them. Either way no known secret is sent, the aliases' own
-    /// included.
+    /// the process and disk responses as a known secret, the final reply keeps no owner or
+    /// path, and no known secret is sent, the aliases' own included.
     #[test]
     fn the_names_policy_holds_when_a_known_secret_renames_a_key() {
         struct Source(String);
@@ -2743,18 +3097,8 @@ pub(crate) mod tests {
                 })
             }
         }
-        let reply = |send_names: bool, secret: &str, tool: &str| {
-            let (mut host, asked, _root) =
-                host_with(Level::AskBeforeContent, Source(secret.into()));
-            let store = ConfigStore::at(host.settings.clone());
-            let mut config = store.load().unwrap();
-            let saved = servers::identity(&config, &config.servers[0]).unwrap();
-            let permission = Permission {
-                level: Level::AskBeforeContent,
-                send_names,
-            };
-            set_permission(&mut config.servers[0], &saved, permission);
-            store.save(&config).unwrap();
+        let reply = |secret: &str, tool: &str| {
+            let (mut host, asked, _root) = host_with(Source(secret.into()));
             host.handle(connected(&host, "server-1", 1)).unwrap();
             let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
                 panic!("a conversation")
@@ -2800,21 +3144,19 @@ pub(crate) mod tests {
             ("arcnix.server.processes", "user-1"),
         ];
         for (tool, secret) in keys {
-            let hidden = reply(false, secret, tool);
+            let hidden = reply(secret, tool);
             assert!(!hidden.contains("MARK"), "{tool} {secret}: {hidden}");
             assert!(!hidden.contains("4242"), "{tool} {secret}: {hidden}");
             assert!(
                 !hidden.contains(&format!("\"{secret}\"")),
                 "{secret} sent: {hidden}"
             );
-            let shown = reply(true, secret, tool);
-            assert!(shown.contains("MARK"), "{tool} {secret}: {shown}");
         }
         // Without a collision: stable aliases, and root and / kept.
-        let processes = reply(false, "unrelated-s3cret", "arcnix.server.processes");
+        let processes = reply("unrelated-s3cret", "arcnix.server.processes");
         assert!(processes.contains("\"uid\":0") && processes.contains("\"uid\":\"user-1\""));
         assert!(processes.contains("\"program\":\"tool\""), "{processes}");
-        let disks = reply(false, "unrelated-s3cret", "arcnix.server.disks");
+        let disks = reply("unrelated-s3cret", "arcnix.server.disks");
         assert!(disks.contains("\"target\":\"/\"") && disks.contains("\"mounts\":[\"/\""));
         let pool = |text: &str, key: &str| {
             let at = text.find(key).unwrap() + key.len();

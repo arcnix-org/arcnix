@@ -23,8 +23,8 @@
 //!   person allowed that repeat on a re-run card, matched by connection, session, turn, tool call,
 //!   tool and argument digest, and each allowed repeat binds one call. Any other is refused. What
 //!   it reads still opens its own card.
-//! - **Changes void their own work.** A lowered permission, a lost or replaced SSH connection, or
-//!   new settings answer the affected open cards at once. Cards of other servers are untouched.
+//! - **Changes void their own work.** A removed tool, a lost or replaced SSH connection, or new
+//!   settings answer the affected open cards at once. Cards of other servers are untouched.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +36,14 @@ use serde_json::{Map, Value, json};
 pub use super::args::Args;
 use super::args::{self, Unfit};
 use super::canonical::{args_digest, canonical, digest};
+use super::names::{Services, Unresolved};
 use super::redaction::{Ambiguous, Redactor};
+
+mod runs;
+pub use runs::{
+    Approval, Approved, Asks, Authority, Commands, Doubt, OUTPUT_TAIL, Output, Password, Privilege,
+    RUN_DECISION, RUN_PREPARE, Run, RunCard, RunEnd, RunGate, RunTicket, Submission,
+};
 
 /// The window of a call that names none: the registration's `call_timeout_ms`.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_millis(180_000);
@@ -76,9 +83,9 @@ pub const M1_TOOLS: [&str; 10] = [
     "arcnix.command.draft",
 ];
 
-/// Every tool Arcnix answers: M1's, and M2a's task proposal. A session registers those its
-/// server's permission allows (see [`super::servers::tools`]).
-pub const TOOLS: [&str; 11] = [
+/// Every tool Arcnix answers: M1's, M2a's task proposal and M2b's command. A session registers
+/// those of [`super::servers::tools`].
+pub const TOOLS: [&str; 12] = [
     M1_TOOLS[0],
     M1_TOOLS[1],
     M1_TOOLS[2],
@@ -90,6 +97,7 @@ pub const TOOLS: [&str; 11] = [
     M1_TOOLS[8],
     M1_TOOLS[9],
     super::servers::TASK_TOOL,
+    super::servers::RUN_TOOL,
 ];
 
 /// How a permitted tool is gated in a session.
@@ -101,6 +109,8 @@ pub enum ToolClass {
     Content,
     /// A draft card in the panel, or a task proposal; nothing runs.
     Draft,
+    /// A command that runs once the person approved exactly it (M2b).
+    Command,
 }
 
 /// A server identity and the SSH connection it is reached through.
@@ -180,6 +190,14 @@ pub enum Kind {
     NoShell,
     /// The server's SSH connection offers no file access (SFTP): asking again cannot help.
     NoFiles,
+    /// A command did not run.
+    NotRun,
+    /// The account cannot run commands as administrator.
+    SudoUnavailable,
+    /// A command was sent, and its result is not known.
+    OutcomeUnknown,
+    /// A concealed name in the arguments that Arcnix cannot fill in (see [`super::names`]).
+    UnknownName,
 }
 impl Kind {
     pub fn as_str(self) -> &'static str {
@@ -203,6 +221,10 @@ impl Kind {
             Self::AmbiguousRange => "ambiguous_range",
             Self::NoShell => "shell_unavailable",
             Self::NoFiles => "sftp_unavailable",
+            Self::NotRun => "not_run",
+            Self::SudoUnavailable => "sudo_unavailable",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::UnknownName => "unknown_name",
         }
     }
 
@@ -256,6 +278,20 @@ impl Kind {
             Self::NoFiles => {
                 "This server's SSH connection offers no file access (SFTP), so Arcnix cannot list \
                  or read its files. Do not call the file tools for it again."
+            }
+            Self::NotRun => "The command did not run: it was never sent to the server.",
+            Self::SudoUnavailable => {
+                "The command did not run: this account could not become administrator on the server."
+            }
+            Self::OutcomeUnknown => {
+                "The command was sent, but its result is not known: it may have run, or may still \
+                 be running. Do not send it again. Tell the person, and suggest how to check what \
+                 it did."
+            }
+            Self::UnknownName => {
+                "Arcnix cannot fill in a concealed- name in these arguments. List the services \
+                 again and use a name from that list. If that fails too, ask the person for the \
+                 name."
             }
         }
     }
@@ -423,6 +459,8 @@ pub enum Handled {
     Reading,
     /// A card is open for the person.
     Asking(Box<Card>),
+    /// A command's card is open for the person (M2b).
+    AskingRun(Box<RunCard>),
     /// The result was written: `None` with the data, or the error kind. A written result is not
     /// necessarily acknowledged by the runtime.
     Answered(Option<Kind>),
@@ -474,9 +512,24 @@ pub struct CommandDraft {
     pub reason: String,
 }
 
-/// What the model gets for a draft: it was shown, and nothing ran.
-pub fn draft_receipt() -> Value {
-    serde_json::json!({"shown": true, "ran": false})
+/// What the model gets for a draft: it was shown, nothing ran and nothing waits for approval.
+/// `runs` is whether its session registered the tool that asks: a model that was asked to run the
+/// command, and drafted it, is told how to ask.
+pub fn draft_receipt(runs: bool) -> Value {
+    let next = if runs {
+        "If the person asked you to run it, call arcnix_server_run with it now."
+    } else {
+        "You cannot run commands here. If the person asked you to run it, tell them so."
+    };
+    serde_json::json!({
+        "shown": true,
+        "ran": false,
+        "awaiting_approval": false,
+        "note": format!(
+            "This is only a suggestion on screen. Do not say that it ran or is waiting for \
+             approval. {next}"
+        ),
+    })
 }
 
 /// A read admitted by [`Executor::admit`]: what a reader runs, and what binds it. The deadline is
@@ -574,6 +627,12 @@ pub trait ToolHost: Send + Sync + 'static {
     /// trust changed, or the runtime was retired. It must not wait for a read in progress, which
     /// should then fail fast.
     fn close(&self, _link: Link, _identity: &Identity) {}
+    /// Runs one approved command on the server `run` names, on a thread of its own (M2b). The host
+    /// gets the command from [`RunGate::submit`], when the server is ready to take it, sends it at
+    /// most once, and never tries again. A host that cannot run commands refuses.
+    fn run(&self, _run: &Run<'_>) -> (RunEnd, Output) {
+        (RunEnd::Refused(Kind::NotRun), Output::default())
+    }
 }
 
 /// Writes `peer/tool/result` requests. It is called under the executor's lock, so it must only
@@ -599,6 +658,10 @@ struct Binding {
 enum State {
     Reading,
     Asking,
+    /// A command the person approved, which was not sent yet.
+    Approved,
+    /// A command that was sent: it is answered when it ends, and nothing else ends it.
+    Running,
     /// Answered with the data (`None`) or an error kind; `delivered` is false when the write
     /// failed.
     Answered {
@@ -610,6 +673,13 @@ enum State {
     Void,
 }
 
+impl State {
+    /// Whether the call still waits for its answer, and its binding must hold.
+    fn is_open(&self) -> bool {
+        matches!(self, Self::Reading | Self::Asking | Self::Approved)
+    }
+}
+
 struct Record {
     call: Call,
     binding: Binding,
@@ -619,6 +689,8 @@ struct Record {
     /// While it is read: when the read must have finished, what a late read is answered, and
     /// the flag that tells the reader to stop.
     read: Option<Reading>,
+    /// For a command: its operation, card and progress.
+    run: Option<runs::RunRecord>,
 }
 
 struct Reading {
@@ -645,6 +717,8 @@ struct Inner {
     occurrences: HashMap<Occurrence, String>,
     /// Allowed repeats, each binding one call.
     reruns: HashSet<Rerun>,
+    /// What each conversation's copilot was not told in service names (see [`super::names`]).
+    services: HashMap<String, Services>,
     /// Each turn's calls and result bytes so far, by session and turn.
     turns: HashMap<(String, String), Usage>,
 }
@@ -659,6 +733,8 @@ pub struct Executor<H, S> {
     inner: Mutex<Inner>,
     host: Arc<H>,
     sink: Arc<S>,
+    /// Set only where commands may run (M2b).
+    commands: OnceLock<Commands>,
 }
 
 impl<H: ToolHost, S: ResultSink> Executor<H, S> {
@@ -669,10 +745,12 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 records: HashMap::new(),
                 occurrences: HashMap::new(),
                 reruns: HashSet::new(),
+                services: HashMap::new(),
                 turns: HashMap::new(),
             }),
             host,
             sink,
+            commands: OnceLock::new(),
         }
     }
 
@@ -821,15 +899,20 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 match bound {
                     // Without the app's confirmation only after an allowed repeat, once.
                     Ok(binding)
-                        if binding.class == ToolClass::Content
+                        if matches!(binding.class, ToolClass::Content | ToolClass::Command)
                             && !call.confirm_required
                             && !inner.reruns.remove(&rerun) =>
                     {
                         Err(Kind::NotApproved)
                     }
-                    Ok(binding) => args::parse(&call.name, &call.args)
-                        .map(|args| (binding, args))
-                        .map_err(|_| Kind::InvalidArgs),
+                    // Checked, shown and used with the real names in place of the concealed ones.
+                    Ok(binding) => inner
+                        .resolved(&call)
+                        .map_err(|_| Kind::UnknownName)
+                        .and_then(|args| {
+                            args::parse(&call.name, &args).map_err(|_| Kind::InvalidArgs)
+                        })
+                        .map(|args| (binding, args)),
                     Err(kind) => Err(kind),
                 }
             } else {
@@ -856,6 +939,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     state: State::Reading,
                     card: None,
                     read: None,
+                    run: None,
                 },
             );
             match (problem, args) {
@@ -894,8 +978,26 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                         },
                     )
                 }
+                // A command's card says whether the account is root: that is read first.
+                (None, Some(args @ Args::Run { .. })) => {
+                    match self.check_account_by(&inner, &call, &identity, &args, now) {
+                        Ok((deadline, late)) => {
+                            Ok(inner
+                                .start_reading(&call, generation, identity, args, deadline, late))
+                        }
+                        Err(answer) => Err(self.answer(&mut inner, &call.call_id, answer)),
+                    }
+                }
                 // A draft reads nothing: it is answered at once and shown.
                 (None, Some(Args::Draft { command, reason })) => {
+                    let runs =
+                        inner
+                            .context
+                            .sessions
+                            .get(&call.session_id)
+                            .is_some_and(|session| {
+                                session.tools.contains_key(super::servers::RUN_TOOL)
+                            });
                     let draft = CommandDraft {
                         call_id: call.call_id.clone(),
                         session_id: call.session_id.clone(),
@@ -904,7 +1006,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                         reason,
                     };
                     Err(
-                        match self.answer(&mut inner, &call.call_id, Ok(draft_receipt())) {
+                        match self.answer(&mut inner, &call.call_id, Ok(draft_receipt(runs))) {
                             Handled::Answered(None) => Handled::Drafted(Box::new(draft)),
                             other => other,
                         },
@@ -934,27 +1036,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     if deadline <= now {
                         return Err(self.answer(&mut inner, &call.call_id, Err(late)));
                     }
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    let record = inner
-                        .records
-                        .get_mut(&call.call_id)
-                        .expect("the record was just made");
-                    record.read = Some(Reading {
-                        deadline,
-                        late,
-                        cancel: Arc::clone(&cancel),
-                    });
-                    Ok(ReadTicket {
-                        call_id: call.call_id.clone(),
-                        session_id: call.session_id.clone(),
-                        turn_id: call.turn_id.clone(),
-                        generation,
-                        identity,
-                        args,
-                        deadline,
-                        cancel,
-                        registration: Arc::default(),
-                    })
+                    Ok(inner.start_reading(&call, generation, identity, args, deadline, late))
                 }
                 (problem, _) => {
                     let kind = problem.unwrap_or(Kind::InvalidArgs);
@@ -968,7 +1050,8 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     /// the call is still being read on its connection, within its deadline, and its whole binding
     /// still holds: runtime connection, server and account, SSH generation, registration,
     /// recipient, settings revision and permission. A content result becomes its card; a metadata
-    /// result is answered, within the turn's bytes.
+    /// result is answered, within the turn's bytes. What was read for a command is only whether its
+    /// account is root: its card opens with that, and nothing of it is sent.
     pub fn complete(
         &self,
         ticket: &ReadTicket,
@@ -996,10 +1079,16 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             State::Reading => {}
             State::Cancelled => return Handled::Silent(Silent::Cancelled),
             State::Void => return Handled::Silent(Silent::StaleConnection),
-            State::Asking | State::Answered { .. } => return Handled::Silent(Silent::Late),
+            State::Asking | State::Approved | State::Running | State::Answered { .. } => {
+                return Handled::Silent(Silent::Late);
+            }
         }
         let call = record.call.clone();
         let args = &ticket.args;
+        if matches!(args, Args::Run { .. }) {
+            let now = (now + began.elapsed()).max(Instant::now());
+            return self.account_checked(&mut inner, &call, ticket, result, known.is_some(), now);
+        }
         let result = match result {
             Ok(result) => result,
             Err(kind) => {
@@ -1021,17 +1110,15 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             return self.answer(&mut inner, call_id, Err(Kind::NotConnected));
         };
         let redactor = Redactor::new(known);
-        // An automatic response names no account or path while the server's Send names and paths
-        // automatically is off: its registration says so. This goes first, while the response
-        // has the fields the policy knows (redaction may rename a key that holds a secret);
-        // redaction then covers what the policy kept, and anything it put in.
-        let names_sent = inner
-            .context
-            .sessions
-            .get(&call.session_id)
-            .is_some_and(|session| super::servers::names_sent(&session.tools));
-        let result = if inner.records[call_id].binding.class == ToolClass::Metadata && !names_sent {
-            super::names::conceal(args, result)
+        // Accounts and paths in an automatic response become aliases. This goes first, while the
+        // response has the fields the policy knows (redaction may rename a key that holds a
+        // secret); redaction then covers what the policy kept, and anything it put in.
+        let result = if inner.records[call_id].binding.class == ToolClass::Metadata {
+            let services = inner.services.entry(call.session_id.clone()).or_default();
+            match super::names::conceal(args, &call.args, result, services) {
+                Some(result) => result,
+                None => return self.answer(&mut inner, call_id, Err(Kind::Failed)),
+            }
         } else {
             result
         };
@@ -1044,7 +1131,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     return self.answer(&mut inner, call_id, Err(Kind::AmbiguousRange));
                 }
             },
-            ToolClass::Metadata | ToolClass::Draft => redactor.value(&result),
+            ToolClass::Metadata | ToolClass::Draft | ToolClass::Command => redactor.value(&result),
         };
         // Redacted whole, then held to the tool's limits, then said how partial it is: the card
         // previews exactly what the model would get, the report included.
@@ -1056,7 +1143,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     ToolClass::Content => {
                         args::visible_redactions(args, &result, &fitted, redactions)
                     }
-                    ToolClass::Metadata | ToolClass::Draft => redactions,
+                    ToolClass::Metadata | ToolClass::Draft | ToolClass::Command => redactions,
                 };
                 if class != ToolClass::Draft {
                     args::report(&mut fitted, redactions);
@@ -1088,6 +1175,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         if used + snapshot.len() > TURN_MAX_RESULT_BYTES {
             return self.answer(&mut inner, call_id, Err(Kind::LimitReached));
         }
+        let shown_args = inner.resolved(&call);
         let record = inner
             .records
             .get_mut(call_id)
@@ -1096,12 +1184,15 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             let data = serde_json::from_str(&snapshot).expect("a snapshot is JSON");
             return self.answer(&mut inner, call_id, Ok(data));
         }
+        let Ok(shown_args) = shown_args else {
+            return self.answer(&mut inner, call_id, Err(Kind::UnknownName));
+        };
         let card = Card {
             call_id: call.call_id.clone(),
             session_id: call.session_id.clone(),
             turn_id: call.turn_id.clone(),
             tool: call.name.clone(),
-            args: call.args.clone(),
+            args: shown_args,
             server: record.binding.server.clone(),
             account: record.binding.account.clone(),
             recipient: record.binding.recipient.clone(),
@@ -1130,10 +1221,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         else {
             return Handled::Silent(Silent::NotPending);
         };
-        let card = record.card.clone().expect("an asking record has a card");
+        let card = record.card.clone();
         if decision == Decision::Decline {
             return self.answer(&mut inner, call_id, Err(Kind::Declined));
         }
+        // A command has no such card: only [`Self::approve_run`] approves one.
+        let Some(card) = card else {
+            return Handled::Silent(Silent::NotPending);
+        };
         if let Err(kind) = inner.revalidate(call_id, now) {
             return self.settle(&mut inner, call_id, kind);
         }
@@ -1148,9 +1243,17 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     pub fn cancel(&self, call_id: &str) -> bool {
         let mut inner = self.lock();
         match inner.records.get_mut(call_id) {
-            Some(record) if matches!(record.state, State::Reading | State::Asking) => {
+            Some(record) if record.state.is_open() => {
                 record.state = State::Cancelled;
                 record.stop_reading();
+                self.end_unsent(record);
+                true
+            }
+            // Its command was sent: the runtime wants no answer, and the journal still gets its
+            // end. Told to stop, it is unknown unless the server reported its end first.
+            Some(record) if record.state == State::Running => {
+                record.state = State::Cancelled;
+                record.stop_run();
                 true
             }
             _ => false,
@@ -1169,15 +1272,15 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let mut inner = self.lock();
         inner.context.generation = generation;
         inner.context.retired = false;
-        inner.void_where(|record| record.binding.generation != generation)
+        self.void(&mut inner, |record| record.binding.generation != generation)
     }
 
-    /// The current connection is being replaced: nothing more is sent on it. Returns the call ids
-    /// voided.
-    /// A turn ended: its usage is forgotten.
-    pub fn turn_ended(&self, session_id: &str, turn_id: &str) {
+    /// A turn ended: its usage is forgotten, and the commands it asked for that were not sent never
+    /// will be. Returns those calls' ids.
+    pub fn turn_ended(&self, session_id: &str, turn_id: &str) -> Vec<String> {
         let turn = (session_id.to_owned(), turn_id.to_owned());
         self.lock().turns.remove(&turn);
+        self.end_turn_runs(session_id, turn_id)
     }
 
     /// The person allowed a repeat: one call matching it may be read without the app's
@@ -1197,12 +1300,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         self.lock().reruns.remove(rerun);
     }
 
+    /// The current connection is being replaced: nothing more is sent on it. Returns the call ids
+    /// voided.
     pub fn retire(&self) -> Vec<String> {
         let mut inner = self.lock();
         inner.context.retired = true;
         inner.turns.clear();
         inner.reruns.clear();
-        inner.void_where(|_| true)
+        self.void(&mut inner, |_| true)
     }
 
     /// New settings: their revision and recipient. Open cards bound to the old ones are answered.
@@ -1213,6 +1318,13 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             inner.context.recipient = recipient.to_owned();
         }
         self.sweep(Instant::now())
+    }
+
+    /// The placeholder the copilot of `session_id` gets for `text`, a part of a service's name.
+    pub fn conceal_name(&self, session_id: &str, text: &str) -> Option<String> {
+        let mut inner = self.lock();
+        let services = inner.services.entry(session_id.to_owned()).or_default();
+        services.placeholder(text)
     }
 
     /// The server identity `session_id` is registered for, while it is.
@@ -1267,7 +1379,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let open: Vec<String> = inner
             .records
             .iter()
-            .filter(|(_, record)| matches!(record.state, State::Asking | State::Reading))
+            .filter(|(_, record)| record.state.is_open())
             .map(|(call_id, _)| call_id.clone())
             .collect();
         let mut answered = Vec::new();
@@ -1298,6 +1410,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 if let Some(record) = inner.records.get_mut(call_id) {
                     record.state = State::Void;
                     record.stop_reading();
+                    self.end_unsent(record);
                 }
                 Handled::Silent(Silent::StaleConnection)
             }
@@ -1337,11 +1450,30 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         };
         record.card = None;
         record.stop_reading();
+        self.end_unsent(record);
         handled
     }
 
+    /// Ends the open calls `affected` selects without answering them. Returns their ids.
+    fn void(&self, inner: &mut Inner, affected: impl Fn(&Record) -> bool) -> Vec<String> {
+        let mut voided = Vec::new();
+        for (call_id, record) in &mut inner.records {
+            if record.state.is_open() && affected(record) {
+                record.state = State::Void;
+                record.card = None;
+                record.stop_reading();
+                self.end_unsent(record);
+                voided.push(call_id.clone());
+            }
+        }
+        voided
+    }
+
     fn replay(&self, inner: &Inner, generation: u64, call: &Call) -> Handled {
-        let outcome = match inner.records.get(&call.call_id).map(|record| &record.state) {
+        let record = inner.records.get(&call.call_id);
+        let run = record.and_then(|record| self.replay_run(record));
+        let outcome = match record.map(|record| &record.state) {
+            _ if run.is_some() => run.expect("checked"),
             Some(State::Answered {
                 kind: None,
                 delivered: true,
@@ -1404,24 +1536,53 @@ enum Revalidation {
 }
 
 impl Inner {
-    /// Whether a call is still being read or asked.
+    /// The arguments of `call` with the real names in place of the concealed ones its copilot was
+    /// given. The call keeps its own: its digest and its record are of what the copilot wrote.
+    fn resolved(&self, call: &Call) -> Result<Value, Unresolved> {
+        match self.services.get(&call.session_id) {
+            Some(services) => services.resolve(&call.args),
+            None => Services::default().resolve(&call.args),
+        }
+    }
+
+    /// Whether a call still waits for its one answer.
+    /// Lets a call be read until `deadline`, after which it is answered `late`.
+    fn start_reading(
+        &mut self,
+        call: &Call,
+        generation: u64,
+        identity: Identity,
+        args: Args,
+        deadline: Instant,
+        late: Kind,
+    ) -> ReadTicket {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let record = self
+            .records
+            .get_mut(&call.call_id)
+            .expect("the record was just made");
+        record.read = Some(Reading {
+            deadline,
+            late,
+            cancel: Arc::clone(&cancel),
+        });
+        ReadTicket {
+            call_id: call.call_id.clone(),
+            session_id: call.session_id.clone(),
+            turn_id: call.turn_id.clone(),
+            generation,
+            identity,
+            args,
+            deadline,
+            cancel,
+            registration: Arc::default(),
+        }
+    }
+
     fn is_live(&self, call_id: &str) -> bool {
         self.records
             .get(call_id)
-            .is_some_and(|record| matches!(record.state, State::Reading | State::Asking))
-    }
-
-    fn void_where(&mut self, affected: impl Fn(&Record) -> bool) -> Vec<String> {
-        let mut voided = Vec::new();
-        for (call_id, record) in &mut self.records {
-            if matches!(record.state, State::Reading | State::Asking) && affected(record) {
-                record.state = State::Void;
-                record.card = None;
-                record.stop_reading();
-                voided.push(call_id.clone());
-            }
-        }
-        voided
+            .is_some_and(|record| record.state.is_open() || record.state == State::Running)
     }
 
     /// The binding of a new call, or why the call cannot be bound.
@@ -1492,7 +1653,18 @@ impl Inner {
         if session.tools.get(&call.name) != Some(&binding.class) {
             return fail(Kind::NotPermitted);
         }
-        if record.card.as_ref().is_some_and(|card| now > card.expires) {
+        let expires = match record.state {
+            State::Asking => record.run_expires(),
+            // Approved in time: the step that sends it has a deadline of its own.
+            _ => None,
+        };
+        if record
+            .card
+            .as_ref()
+            .map(|card| card.expires)
+            .or(expires)
+            .is_some_and(|expires| now > expires)
+        {
             return fail(Kind::Expired);
         }
         Ok(())
@@ -1509,6 +1681,16 @@ impl Record {
 }
 
 impl Binding {
+    /// The server and account the call is bound to.
+    fn identity(&self) -> Identity {
+        Identity {
+            server: self.server.clone(),
+            account: self.account.clone(),
+            ssh_generation: self.ssh_generation,
+            authenticated: self.authenticated.clone(),
+        }
+    }
+
     /// The binding of a call refused before it was bound. It is never revalidated.
     fn refused(generation: u64) -> Self {
         Self {
@@ -2382,7 +2564,7 @@ mod tests {
             rig.deliver(&forged),
             Handled::Answered(Some(Kind::NotApproved))
         );
-        let unknown = frame("S", "arcnix.server.run", json!({"command": "id"}));
+        let unknown = frame("S", "arcnix.server.reboot", json!({"command": "id"}));
         assert_eq!(
             rig.deliver(&unknown),
             Handled::Answered(Some(Kind::NotApproved))
@@ -2471,7 +2653,7 @@ mod tests {
                 Some("recipient_changed"),
             ),
             change(
-                "permission lowered",
+                "tools removed",
                 |e| with_session(e, |s| s.tools = metadata_only()),
                 Some("not_permitted"),
             ),
@@ -2629,7 +2811,8 @@ mod tests {
         let rig = rig();
         rig.host.data.lock().unwrap().insert(
             "web-01".into(),
-            json!({"services": [{"name": "k3y-backup", "state": "active"}, {"name": "nginx"}],
+            json!({"accounts": [],
+                "services": [{"unit": "k3y-backup", "state": "active"}, {"unit": "nginx"}],
                 "k3y": "label", "note": "s3cr3t-value"}),
         );
         let services = frame("S", "arcnix.server.services", json!({}));
@@ -2915,6 +3098,79 @@ mod tests {
         );
     }
 
+    /// Service names leave without what may name a person, and the names the copilot got work in
+    /// its later calls: the server, the person and the drafts get the real ones. A name of another
+    /// conversation or an earlier run is refused before anything is read.
+    #[test]
+    fn a_concealed_service_name_works_in_later_calls() {
+        const SERVICES: &str = "arcnix.server.services";
+        const STATUS: &str = "arcnix.server.service_status";
+        let rig = rig();
+        with_session(&rig.executor, |state| {
+            state.tools = super::super::servers::tools(true, false);
+        });
+        let answers = |data: Value| rig.host.data.lock().unwrap().insert("web-01".into(), data);
+        let sent = || rig.sink.results().last().unwrap()["data"].clone();
+        answers(json!({"total": 2, "accounts": ["alice"], "services": [
+            {"unit": "syncthing@alice.service", "active": "failed"},
+            {"unit": "nginx.service", "active": "active"},
+        ]}));
+        assert_eq!(
+            rig.deliver(&frame("S", SERVICES, json!({}))),
+            Handled::Answered(None)
+        );
+        let list = sent();
+        assert!(!list.to_string().contains("alice"), "{list}");
+        assert_eq!(list["services"][1]["unit"], "nginx.service");
+        let unit = list["services"][0]["unit"].as_str().unwrap().to_owned();
+
+        answers(json!({"unit": "syncthing@alice.service", "active_state": "failed"}));
+        let status = frame("S", STATUS, json!({"unit": unit}));
+        let Admitted::Read(ticket) = rig
+            .executor
+            .admit(G, &status, Instant::now(), Instant::now())
+        else {
+            panic!("a read")
+        };
+        let real = Args::ServiceStatus {
+            unit: "syncthing@alice.service".into(),
+        };
+        assert_eq!(ticket.args, real, "the server is asked for the real one");
+        assert_eq!(
+            rig.deliver(&frame("S", STATUS, json!({"unit": unit}))),
+            Handled::Answered(None)
+        );
+        assert_eq!(sent()["unit"], json!(unit));
+
+        // The person sees the real name before the logs leave.
+        answers(json!({"lines": ["started"]}));
+        let logs = json!({"unit": unit, "lines": 5});
+        let card = asking(rig.deliver(&frame("S", "arcnix.server.logs", logs)));
+        assert_eq!(card.args["unit"], "syncthing@alice.service");
+
+        let draft = json!({"command": format!("systemctl status {unit}"), "reason": "Look."});
+        let Handled::Drafted(draft) = rig.deliver(&frame("S", "arcnix.command.draft", draft))
+        else {
+            panic!("a draft")
+        };
+        assert_eq!(draft.command, "systemctl status syncthing@alice.service");
+        assert!(!sent().to_string().contains("alice"));
+
+        let reads = rig.host.reads();
+        let stale = json!({"unit": "syncthing@concealed-00000000.service"});
+        assert_eq!(
+            rig.deliver(&frame("S", STATUS, stale)),
+            Handled::Answered(Some(Kind::UnknownName))
+        );
+        // Without the server's accounts the list cannot be told safe.
+        answers(json!({"total": 0, "services": []}));
+        assert_eq!(rig.host.reads(), reads);
+        assert_eq!(
+            rig.deliver(&frame("S", SERVICES, json!({}))),
+            Handled::Answered(Some(Kind::Failed))
+        );
+    }
+
     fn in_turn(turn: &str, mut frame: Value) -> Value {
         frame["turn_id"] = json!(turn);
         frame
@@ -3023,9 +3279,34 @@ mod tests {
         assert_eq!(shown.turn_id, draft["turn_id"].as_str().unwrap());
         assert_eq!(rig.host.reads(), 0);
         assert_eq!(rig.sink.results().len(), 1);
-        assert_eq!(rig.sink.results()[0]["data"], draft_receipt());
+        assert_eq!(rig.sink.results()[0]["data"], draft_receipt(false));
         assert_eq!(rig.deliver(&draft), Handled::Replayed(None));
         assert_eq!(rig.host.reads(), 0);
+    }
+
+    /// The receipt of a draft leaves nothing to misread: nothing ran and nothing waits. Only a
+    /// session that can ask to run commands is told how.
+    #[test]
+    fn a_draft_says_that_nothing_waits_for_approval() {
+        let args = json!({"command": "uptime", "reason": "The load."});
+        for runs in [false, true] {
+            let rig = rig();
+            with_session(&rig.executor, |state| {
+                if runs {
+                    let tool = super::super::servers::RUN_TOOL.to_owned();
+                    state.tools.insert(tool, ToolClass::Command);
+                }
+            });
+            let handled = rig.deliver(&frame("S", "arcnix.command.draft", args.clone()));
+            assert!(matches!(handled, Handled::Drafted(_)), "never a card");
+            let data = rig.sink.results()[0]["data"].clone();
+            assert_eq!(data["ran"], false);
+            assert_eq!(data["awaiting_approval"], false);
+            let note = data["note"].as_str().unwrap();
+            assert!(note.contains("Do not say that it ran or is waiting for approval"));
+            assert_eq!(note.contains("call arcnix_server_run"), runs, "{note}");
+            assert_eq!(note.contains("You cannot run commands here"), !runs);
+        }
     }
 
     fn task_args() -> Value {
@@ -3112,7 +3393,7 @@ mod tests {
             rig.deliver(&propose(task_args())),
             Handled::Answered(Some(Kind::NotConnected))
         );
-        // Lowered again: refused within the same turn.
+        // The tool removed again: refused within the same turn.
         with_session(&rig.executor, |state| {
             state.identity = session("web-01").identity;
             state.tools.remove(super::super::servers::TASK_TOOL);

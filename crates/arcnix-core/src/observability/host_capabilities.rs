@@ -55,6 +55,9 @@ pub trait SystemLogReader {
 pub trait ServiceReader {
     fn list_services(&self) -> Result<Vec<operations::Service>>;
     fn inspect_service(&self, unit: &str) -> Result<String>;
+    /// The names of the people's accounts on this server, as far as it lists them. System accounts
+    /// are left out.
+    fn list_accounts(&self) -> Result<Vec<String>>;
 }
 
 pub trait ServiceChangePlanner {
@@ -184,6 +187,15 @@ impl ServiceReader for RemoteSession {
             HostOs::MacOs => native_services::inspect_darwin(self, unit),
             HostOs::Windows => native_services::inspect_windows(self, unit),
             os => unsupported(os, "Service details"),
+        }
+    }
+
+    fn list_accounts(&self) -> Result<Vec<String>> {
+        match self.host_os()? {
+            HostOs::Linux => native_services::accounts_unix(self, 1000),
+            HostOs::MacOs => native_services::accounts_unix(self, 500),
+            HostOs::Windows => native_services::accounts_windows(self),
+            os => unsupported(os, "Account inventory"),
         }
     }
 }

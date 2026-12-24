@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 
 use arcnix_core::automation::copilot::attachments::{Attachment, Source};
 use arcnix_core::automation::copilot::context_block::HEADER;
-use arcnix_core::automation::copilot::servers::{self, Level, Permission, set_permission};
+use arcnix_core::automation::copilot::servers;
 use arcnix_core::automation::copilot::settings::{
     Account, Expected as SavedAs, current, save_key, save_settings,
 };
@@ -307,7 +307,8 @@ fn start_thread(
         let tools = super::super::copilot_reads::tool_host();
         let supervisor = Supervisor::new(owner, settings, Keys, starter, tools)
             .with_any_provider()
-            .with_changes(super::super::COPILOT_TASKS);
+            .with_changes(super::super::COPILOT_TASKS)
+            .with_commands(super::super::COPILOT_COMMANDS);
         serve(supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });
@@ -344,7 +345,7 @@ fn turn(
                 session: session.clone(),
                 text: ASK.into(),
                 expected,
-                context,
+                context: context.map(Box::new),
                 attachments: std::mem::take(&mut app.attachments),
             },
             0,
@@ -426,7 +427,14 @@ fn as_the_runtime_sends(card: &str) -> String {
     out
 }
 
-/// Path-like values an automatic response carries, which the names policy hides.
+/// An automatic response holds something, and none of the paths [`originals`] finds.
+fn assert_no_paths(tool: &str, result: &str) {
+    let mut paths = HashSet::new();
+    originals(&serde_json::from_str(result).unwrap(), &mut paths);
+    assert!(paths.is_empty(), "{tool} sent {paths:?}: {result}");
+}
+
+/// Path-like values an automatic response must not carry.
 fn originals(value: &Value, into: &mut HashSet<String>) {
     match value {
         Value::Object(map) => {
@@ -492,24 +500,8 @@ fn blocks_in(received: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Saves the fixture server at Ask before content, with names sent as given.
-fn save_server(path: &Path, profile: &ServerProfile, fingerprint: &str, send_names: bool) {
-    save_server_at(
-        path,
-        profile,
-        fingerprint,
-        send_names,
-        Level::AskBeforeContent,
-    );
-}
-
-fn save_server_at(
-    path: &Path,
-    profile: &ServerProfile,
-    fingerprint: &str,
-    send_names: bool,
-    level: Level,
-) {
+/// Saves the fixture server.
+fn save_server(path: &Path, profile: &ServerProfile, fingerprint: &str) {
     let store = ConfigStore::at(path.to_path_buf());
     let mut config = store.load().unwrap();
     if config
@@ -520,12 +512,8 @@ fn save_server_at(
             .trust_host(&profile.host, profile.port, fingerprint)
             .unwrap();
     }
-    let mut profile = profile.clone();
-    let identity = servers::identity(&config, &profile).unwrap();
-    let permission = Permission { level, send_names };
-    set_permission(&mut profile, &identity, permission);
     config.servers.retain(|saved| saved.id != profile.id);
-    config.servers.push(profile);
+    config.servers.push(profile.clone());
     store.save(&config).unwrap();
 }
 
@@ -575,9 +563,9 @@ fn proposed(
     })
 }
 
-/// The real proposal through the window's registry, at the default level: offered, reviewed and
+/// The real proposal through the window's registry: offered, reviewed and
 /// checked on its own server by the task worker, which submits only once told to start. The
-/// fixture records each server task launched. Then a reconnect, or a lower level, expires it for
+/// fixture records each server task launched. Then a reconnect, or another account, expires it for
 /// good, and the copilot's thread withdraws it.
 #[cfg(feature = "copilot-tasks")]
 fn proposal_checks(app: &mut App, session: &str, fixture: &Fixture<'_>) {
@@ -690,25 +678,18 @@ fn proposal_checks(app: &mut App, session: &str, fixture: &Fixture<'_>) {
     assert!(tasks::check_targets(&state, &key, &only, &proposal.script).is_err());
     assert_eq!(tasks::shown(&state, &key), Shown::Expired(tasks::STALE));
 
-    // So does a lower level, in the window and in the copilot's thread; restored, neither revives
-    // it.
+    // So does another account, in the window and in the copilot's thread; changed back, neither
+    // revives it.
     let mut state = live;
-    for level in [Level::MetadataOnly, Level::AskBeforeContent] {
-        save_server_at(
-            fixture.settings,
-            fixture.profile,
-            fixture.fingerprint,
-            true,
-            level,
-        );
+    for username in ["other", "arcnix"] {
+        let mut profile = fixture.profile.clone();
+        profile.username = username.into();
+        save_server(fixture.settings, &profile, fixture.fingerprint);
         state.config = ConfigStore::at(fixture.settings.to_path_buf())
             .load()
             .unwrap();
         tasks::sweep(&mut state);
-        assert_eq!(
-            tasks::shown(&state, &key),
-            Shown::Expired(tasks::NOT_ALLOWED)
-        );
+        assert_eq!(tasks::shown(&state, &key), Shown::Expired(tasks::STALE));
         app.inputs
             .send(Input::Command(
                 Command::Refresh {
@@ -723,19 +704,19 @@ fn proposal_checks(app: &mut App, session: &str, fixture: &Fixture<'_>) {
                 .then_some(())
         });
     }
+    // Messages go to the server as it was saved first, again.
+    app.until("the first account's destination", |app, _| {
+        let identities = &app.destination.as_ref()?.identities;
+        (identities.get(SERVER) == Some(fixture.authenticated)).then_some(())
+    });
 }
 
-/// Slice 6 review 6: the whole read path, names sent and then not.
+/// Slice 6 review 6: the whole read path, on a server an earlier version let send names, and then
+/// in a new conversation once its settings were saved again: the same in both.
 ///
-/// Names on: the context, processes, disks and a listing go automatically, with their names. A
-/// file read declined sends nothing of it; allowed, exactly the card's redacted preview, the login
-/// secret masked. A log read and a terminal read are sent as previewed. A command draft runs
-/// nothing.
-///
-/// Names off (the server's setting changed, a new conversation): the context, processes and disks
-/// carry none of the names or paths seen with names on, and a listing waits for consent; declined,
-/// nothing of it is sent. Then (review 7): services and status; file, terminal and log reads with
-/// new markers, declined then allowed; the listing allowed, as previewed.
+/// The context, processes and disks go automatically and carry no name or path. A listing, a file,
+/// a log and a terminal read wait for consent: declined, nothing of them is sent; allowed, exactly
+/// the card's redacted preview, the login secret masked. A command draft runs nothing.
 #[test]
 #[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the loopback SSH fixture"]
 fn the_preview_reads_through_the_runtime_with_consent() {
@@ -814,7 +795,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     let Update::Fingerprint(fingerprint) = receive(&responses).update else {
         panic!("a host key to trust")
     };
-    save_server(&settings, &profile, &fingerprint, true);
+    save_server(&settings, &profile, &fingerprint);
     send(Action::Authenticate {
         login: crate::worker::Login::Manual {
             secret: zeroize::Zeroizing::new(LOGIN.into()),
@@ -827,6 +808,11 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         Update::Connected(true, ..)
     ));
     let authenticated = servers::authenticated(&profile, &fingerprint);
+    // As an M2a preview saved it, when each server had copilot permissions of its own.
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    saved["config"]["servers"][0]["copilot"] =
+        json!({"identity": authenticated, "level": "ask_before_changes", "send_names": true});
+    std::fs::write(&settings, serde_json::to_vec(&saved).unwrap()).unwrap();
 
     // The copilot's thread, as `run` starts it, with Preview's reader.
     let base = home.path().join("apps").join("octos");
@@ -865,21 +851,19 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         ))
         .unwrap();
 
-    // Names on.
     let mut session = None;
     let calls = std::cell::Cell::new(0);
     let next = |tool: &str| {
         calls.set(calls.get() + 1);
         (format!("call_smoke_{}", calls.get()), tool.to_owned())
     };
-    let mut seen = HashSet::new();
     let automatic = |app: &mut App, session: &mut Option<String>, tool: &str, args: Value| {
         let (id, tool) = next(tool);
         turn(app, &provider, session, &id, &tool, args, None).1
     };
     let context = automatic(&mut app, &mut session, "arcnix.context.get", json!({}));
     assert!(
-        context.contains("Smoke fixture") && context.contains("arcnix"),
+        !context.contains("Smoke fixture") && !context.contains("\"arcnix\""),
         "{context}"
     );
     // R-2 review 3, F1: through the desktop's own host, a context field holding the connection's
@@ -908,8 +892,10 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         })
         .expect("the block the turn carried");
     assert_eq!(carried.window.as_deref(), Some("files"), "{carried:?}");
-    assert!(carried.server.is_some(), "names on: {carried:?}");
-    assert!(carried.path.is_none(), "left out: {carried:?}");
+    assert!(
+        carried.server.is_none() && carried.account.is_none() && carried.path.is_none(),
+        "{carried:?}"
+    );
     let chips = crate::automation::copilot_panel::rows(&app.views[&shown])
         .into_iter()
         .rev()
@@ -1015,19 +1001,20 @@ fn the_preview_reads_through_the_runtime_with_consent() {
 
     for tool in ["arcnix.server.processes", "arcnix.server.disks"] {
         let result = automatic(&mut app, &mut session, tool, json!({}));
-        originals(
-            &serde_json::from_str(&result).unwrap_or_default(),
-            &mut seen,
-        );
+        assert_no_paths(tool, &result);
     }
-    assert!(!seen.is_empty(), "the fixture's responses name paths");
-    let listing = automatic(
+    let (id, tool) = next("arcnix.files.list");
+    let (card, listing) = turn(
         &mut app,
+        &provider,
         &mut session,
-        "arcnix.files.list",
+        &id,
+        &tool,
         json!({"path": "/srv"}),
+        Some(true),
     );
     assert!(listing.contains(&dir_mark), "{listing}");
+    assert_eq!(as_the_runtime_sends(&card.unwrap().content), listing);
 
     let read = json!({"path": "/srv/smoke/app.conf", "start": 1, "end": 20});
     let (id, tool) = next("arcnix.files.read");
@@ -1137,13 +1124,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     ));
     assert!(config_file.exists(), "a draft runs nothing");
 
-    // M2a: the default level is enough for a task proposal, in a build with task proposals only.
-    // A configuration an M2a preview saved with its own level for them is read as the default.
-    let saved = std::fs::read_to_string(&settings).unwrap();
-    assert!(saved.contains("ask_before_content"));
-    let legacy = saved.replace("ask_before_content", "ask_before_changes");
-    std::fs::write(&settings, legacy).unwrap();
-    app.state = ui_state(&settings, epoch, &authenticated);
+    // M2a: a task proposal needs nothing but a build with task proposals.
     let _ = automatic(&mut app, &mut session, "arcnix.context.get", json!({}));
     let offered = plain(&provider.received());
     assert!(offered.contains("arcnixcommanddraft"));
@@ -1195,26 +1176,18 @@ fn the_preview_reads_through_the_runtime_with_consent() {
             "a proposal runs nothing"
         );
     }
-    save_server(&settings, &profile, &fingerprint, true);
+    save_server(&settings, &profile, &fingerprint);
     app.state = ui_state(&settings, epoch, &authenticated);
     assert!(
         !provider.received().contains(LOGIN),
         "the login secret is never sent"
     );
-    // F1: each message carried its context block, names and the folder included.
-    let names_on = provider.received();
-    for field in [
-        HEADER,
-        r#"\"system\":\"Linux\""#,
-        r#"\"window\":\"terminal\""#,
-        r#"\"server\":\"Smoke fixture\""#,
-        r#"\"account\":\"arcnix\""#,
-    ] {
-        assert!(names_on.contains(field), "the block carries {field}");
-    }
+    let first = provider.received();
+    assert!(first.contains(HEADER) && first.contains(r#"\"system\":\"Linux\""#));
 
-    // Names off: the server's setting changes, and a new conversation starts.
-    save_server(&settings, &profile, &fingerprint, false);
+    // The server saved again, without what the earlier version left, and a new conversation.
+    let saved = std::fs::read_to_string(&settings).unwrap();
+    assert!(!saved.contains("send_names") && !saved.contains("copilot_commands"));
     app.state = ui_state(&settings, epoch, &authenticated);
     app.inputs
         .send(Input::Command(
@@ -1233,11 +1206,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     );
     for tool in ["arcnix.server.processes", "arcnix.server.disks"] {
         let result = automatic(&mut app, &mut session, tool, json!({}));
-        let leaked: Vec<_> = seen
-            .iter()
-            .filter(|name| result.contains(name.as_str()))
-            .collect();
-        assert!(leaked.is_empty(), "{tool} sent {leaked:?}: {result}");
+        assert_no_paths(tool, &result);
     }
     let before = provider.received();
     let (id, tool) = next("arcnix.files.list");
@@ -1264,7 +1233,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         "the login secret is never sent"
     );
 
-    // Review 7's extended cases, names still off: the new conversation carries nothing of the
+    // Review 7's extended cases: the new conversation carries nothing of the
     // first; services and a service's status; file, terminal and log reads with new markers,
     // withheld when declined and sent as previewed when allowed; a listing allowed.
     let all_off = provider.received()[offset_for_off..].to_owned();
@@ -1293,7 +1262,7 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     );
     let status: Value = serde_json::from_str(&st).unwrap();
     assert_eq!(status["main_pid"], 123, "{st}");
-    // Different markers from the names-on session.
+    // Different markers from the first conversation.
     let off_file = format!("OFFFILE{run}");
     let off_term = format!("OFFTERM{run}");
     std::fs::write(
@@ -1583,4 +1552,339 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     drop(requests);
     std::fs::remove_dir_all(srv.join(&dir_mark)).unwrap();
     std::fs::remove_dir_all(srv.join("smoke")).unwrap();
+}
+
+/// The panel over the real thread: what a person sees and presses.
+#[cfg(feature = "copilot-commands")]
+struct Live {
+    bench: crate::automation::copilot_panel::tests::Bench,
+    reports: Receiver<Report>,
+}
+#[cfg(feature = "copilot-commands")]
+impl Live {
+    /// Applies the thread's reports until the panel shows `text` as a whole.
+    fn until(&self, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            while let Ok(report) = self.reports.try_recv() {
+                if let Report::Refused { message, .. } = &report {
+                    panic!("refused: {message}");
+                }
+                self.bench.ui.state.revise(|s| apply(s, report));
+            }
+            let shown = self.bench.texts();
+            if shown.iter().any(|line| line == text) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "no {text:?} in {shown:#?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn send(&self, command: Command) {
+        let commands = self.bench.ui.state.with(|s| s.copilot.commands.clone());
+        commands.unwrap().send(Input::Command(command, 0)).unwrap();
+    }
+    /// Sends a message as the composer does.
+    fn ask(&self) {
+        self.bench
+            .ui
+            .state
+            .revise(|s| s.copilot_panel.composer = ASK.into());
+        self.bench.press("Send");
+    }
+}
+
+/// M2b from end to end, but for the WebView: the scripted model asks for a command, the panel's own
+/// buttons answer, and an allowed one really runs, once, over SSH in a disposable home. The model
+/// gets the receipt and never the output, until the person attaches it.
+#[cfg(feature = "copilot-commands")]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the loopback command fixture"]
+fn a_command_is_asked_for_approved_and_run_from_the_panel() {
+    use crate::automation::copilot_panel::tests::Bench;
+    let package = std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE").expect("set it");
+    let ready = std::env::var("ARCNIX_TEST_COMMAND_FIXTURE").expect("set it");
+    let ready: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+    let addr: SocketAddr = ready["address"].as_str().unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    let account = format!("arcnix-test-panel-{}", std::process::id());
+    let root = PathBuf::from(ready["homes"].as_str().unwrap()).join(&account);
+    std::fs::create_dir(&root).unwrap();
+    let password = ready["password"].as_str().unwrap();
+    let count =
+        || std::fs::read_to_string(root.join("count")).map_or(0, |text| text.lines().count());
+
+    let provider = Provider::start();
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("config.json");
+    let empty = SavedAs::of(&current(&settings).unwrap());
+    let saved = save_settings(&settings, &empty, |ai| {
+        ai.provider = "custom".into();
+        ai.model = "mock-model".into();
+        ai.endpoint = provider.url.clone();
+    })
+    .unwrap();
+    let saved = SavedAs::of(&saved.settings.ai);
+    save_key(&settings, &Keys, &saved, KEY, Account::Same).unwrap();
+    let profile = ServerProfile {
+        id: SERVER.into(),
+        name: "Command fixture".into(),
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        username: account,
+        auth: AuthMethod::Password,
+        ..Default::default()
+    };
+    let epoch = 92;
+    let (requests, responses) = worker::start();
+    let send = |action| {
+        let serial = epoch;
+        let request = Request {
+            epoch,
+            serial,
+            action,
+        };
+        requests.send(request).unwrap();
+    };
+    send(Action::Probe(profile.clone().into(), None));
+    let Update::Fingerprint(fingerprint) = receive(&responses).update else {
+        panic!("a host key to trust")
+    };
+    save_server(&settings, &profile, &fingerprint);
+    send(Action::Authenticate {
+        login: crate::worker::Login::Manual {
+            secret: zeroize::Zeroizing::new(password.into()),
+            remember: false,
+        },
+        fingerprint: fingerprint.clone(),
+    });
+    let connected = receive(&responses).update;
+    assert!(matches!(connected, Update::Connected(..)));
+    let authenticated = servers::authenticated(&profile, &fingerprint);
+    let base = home.path().join("apps").join("octos");
+    let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
+    let starter = Package {
+        executable: component.executable().to_path_buf(),
+        version: "smoke".into(),
+    };
+    let (inputs, reports, thread) = start_thread(&base, &settings, starter);
+    let live = Live {
+        bench: Bench::new(),
+        reports,
+    };
+    let mut config = ConfigStore::at(settings.clone()).load().unwrap();
+    live.bench.ui.state.revise(|s| {
+        // The panel offers no custom provider: only its own settings name another one.
+        config.settings = s.config.settings.clone();
+        s.config = config;
+        s.selected = Some(SERVER.into());
+        s.epoch = epoch;
+        s.authenticated = Some(authenticated.clone());
+        s.copilot_panel.conversation = None;
+        s.copilot.commands = Some(inputs.clone());
+        s.copilot.phase = Phase::Starting;
+    });
+    let deadline = Instant::now() + WAIT;
+    while live
+        .bench
+        .ui
+        .state
+        .with(|s| s.copilot.destination.is_none())
+    {
+        assert!(Instant::now() < deadline, "the runtime");
+        if let Ok(report) = live.reports.recv_timeout(Duration::from_millis(50)) {
+            live.bench.ui.state.revise(|s| apply(s, report));
+        }
+    }
+    let connected = |generation: Option<u64>| {
+        live.send(Command::Connected {
+            server: SERVER.into(),
+            generation,
+            authenticated: generation.map(|_| authenticated.clone()),
+        });
+    };
+    connected(Some(epoch));
+    let counted = "echo ran >> \"$HOME/count\"; ";
+    let queue = |id: &str, command: String, administrator: bool| {
+        let args = json!({
+            "command": command, "reason": format!("Reason {id}."), "administrator": administrator,
+        });
+        provider.queue(id, "arcnix.server.run", args);
+    };
+
+    // The model is told which tool asks and which only suggests. A suggestion is shown as one,
+    // whatever the reply says: no card, nothing run, and a receipt that says nothing waits.
+    let args = json!({"command": format!("{counted}true"), "reason": "Reason call_suggested."});
+    provider.queue("call_suggested", "arcnix.command.draft", args);
+    live.ask();
+    live.until("Suggested command: Reason call_suggested.");
+    live.until("Not run, and not waiting for approval.");
+    settle(&live);
+    assert!(
+        !live
+            .bench
+            .texts()
+            .iter()
+            .any(|line| line == "Run this command?")
+    );
+    assert_eq!(count(), 0);
+    let receipt = provider.result("call_suggested").expect("a receipt");
+    assert!(
+        receipt.contains("\"awaiting_approval\":false") && receipt.contains("arcnix_server_run"),
+        "{receipt}"
+    );
+    let told = provider.received();
+    assert!(told.contains("whenever the person asks you to run or execute a command"));
+    assert!(told.contains("do not use this: call arcnix_server_run"));
+
+    // Declined: nothing runs, and the model hears so.
+    queue("call_declined", format!("{counted}true"), false);
+    live.ask();
+    live.until("Reason call_declined.");
+    live.until("Run this command?");
+    assert_eq!(count(), 0, "the card runs nothing");
+    live.bench.press("Decline");
+    live.until("You declined it. Nothing ran.");
+
+    // Approved with several presses: it ran once, and its output is here only.
+    let marker = format!("OUTPUT{}", std::process::id());
+    settle(&live);
+    queue(
+        "call_approved",
+        format!("{counted}echo {marker}; echo oops >&2; exit 3"),
+        false,
+    );
+    live.ask();
+    live.until("Reason call_approved.");
+    live.until("Run this command?");
+    for _ in 0..3 {
+        live.bench.press("Run");
+    }
+    live.until("Failed");
+    live.until(&marker);
+    live.until("oops");
+    settle(&live);
+    assert_eq!(count(), 1);
+    let receipt = provider.result("call_approved").expect("a receipt");
+    assert!(receipt.contains("\"exit_code\":3"), "{receipt}");
+
+    // As administrator: sudo wants a password, refuses a wrong one, and takes the right one.
+    std::fs::write(root.join("sudo-mode"), "password").unwrap();
+    queue("call_admin", format!("{counted}echo as-admin"), true);
+    live.ask();
+    live.until("Reason call_admin.");
+    live.until("Runs as administrator (root) through sudo.");
+    live.bench.press("Run as administrator");
+    live.until(&format!("sudo needs the password of {}.", profile.username));
+    assert!(live.bench.types("wrong-password"));
+    live.bench.press("Run as administrator");
+    live.until("sudo did not accept that password. Nothing ran.");
+    assert_eq!(count(), 1, "neither attempt ran it");
+    let secret = ready["sudo_password"].as_str().unwrap();
+    assert!(live.bench.types(secret));
+    live.bench.press("Run as administrator");
+    live.until("as-admin");
+    settle(&live);
+    assert_eq!(count(), 2);
+
+    // No longer waited for: what arrived may not be all, here and in the message it is attached to,
+    // which the person sends.
+    let note = "[This output may be incomplete: the outcome of the command is unknown.]";
+    queue(
+        "call_stopped",
+        format!("{counted}echo half; sleep 20"),
+        false,
+    );
+    live.ask();
+    live.until("Reason call_stopped.");
+    live.until(&format!(
+        "{} @ Command fixture ({addr}) · Time limit 30 s",
+        profile.username
+    ));
+    live.bench.press("Run");
+    live.until("Running on the server. If you stop waiting, it may go on there.");
+    while count() < 3 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    live.bench.press("Stop waiting");
+    live.until("This output may be incomplete: Arcnix does not know how the command ended.");
+    settle(&live);
+    live.bench.press_last("Attach to message");
+    live.until("Command output (may be incomplete)");
+    assert!(!provider.received().contains(note), "only shown so far");
+    live.ask();
+    let deadline = Instant::now() + WAIT;
+    while !provider.received().contains(note) {
+        assert!(Instant::now() < deadline, "sent with the message");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    settle(&live);
+    assert_eq!(count(), 3);
+
+    // The connection lost while a card waits: the card closes, and nothing revives it.
+    queue("call_closed", format!("{counted}echo never"), false);
+    live.ask();
+    live.until("Reason call_closed.");
+    live.until("Run this command?");
+    connected(None);
+    live.until("The connection, the settings or the copilot changed first. Nothing ran.");
+    connected(Some(epoch));
+    live.bench.press("Run");
+    settle(&live);
+    assert_eq!(count(), 3);
+
+    let received = provider.received();
+    for hidden in [
+        marker.as_str(),
+        "as-admin",
+        "oops\"",
+        secret,
+        "wrong-password",
+        password,
+    ] {
+        let asked = received.matches(hidden).count();
+        // The model wrote the marker and `as-admin` in its own commands, and sees only those.
+        let own = received.matches(&format!("echo {hidden}")).count();
+        assert_eq!(asked, own, "{hidden} was sent");
+    }
+    let journal = walk(home.path())
+        .into_iter()
+        .filter(|path| path.ends_with("commands.jsonl"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect::<String>();
+    assert!(!journal.is_empty());
+    for hidden in [
+        marker.as_str(),
+        "as-admin",
+        secret,
+        "wrong-password",
+        password,
+    ] {
+        assert!(!journal.contains(hidden), "{hidden} is in the journal");
+    }
+    inputs.send(Input::Quit).unwrap();
+    thread.join().unwrap();
+}
+
+/// Waits until no turn runs in the panel's conversation.
+#[cfg(feature = "copilot-commands")]
+fn settle(live: &Live) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        while let Ok(report) = live.reports.try_recv() {
+            live.bench.ui.state.revise(|s| apply(s, report));
+        }
+        let running = live.bench.ui.state.with(|s| {
+            let session = s.copilot_panel.conversation.as_ref();
+            session
+                .and_then(|session| s.copilot.views.get(session))
+                .is_none_or(|view| view.running)
+        });
+        if !running {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the turn did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

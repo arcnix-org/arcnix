@@ -139,6 +139,15 @@ impl ToolHost for Reads {
             readers.close(link, identity);
         }
     }
+    fn run(&self, run: &executor::Run<'_>) -> (executor::RunEnd, executor::Output) {
+        match self {
+            Self::Off => (
+                executor::RunEnd::Refused(executor::Kind::NotRun),
+                executor::Output::default(),
+            ),
+            Self::On(readers) => readers.run(run),
+        }
+    }
 }
 
 #[cfg(test)]

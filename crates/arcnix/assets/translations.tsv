@@ -4503,24 +4503,11 @@ Copilot 暂不支持 {label}。请在设置中选择 DeepSeek、OpenAI、Anthrop
 Copilot 启动时，会在发送任何消息之前使用你的 API 密钥向这个端点读取模型列表和服务器信息。这些请求不包含对话内容。	When the copilot starts, it asks this endpoint for its model list and server details, with your API key, before any message is sent. These requests carry no conversation content.
 测试连接会发送一个简短请求，服务商可能会对此计费。列出模型会使用你的 API 密钥读取服务商的模型列表。	Test connection sends one short request, which the provider may bill. List models reads the provider's model list with your API key.
 Copilot 只联系这里选择的服务商。它在启动时以及首次打开对话时，可能会向服务商读取模型列表和服务器信息。这些请求带有你的 API 密钥，不包含对话内容。	The copilot contacts only the provider chosen here. When it starts, and when a conversation is first opened, it may ask the provider for its model list and server details. Those requests carry your API key and no conversation content.
-你的消息在你发送时才会发出。每台服务器的 Copilot 设置决定 Copilot 可以查看哪些内容；日志、文件和终端输出只有在你允许后才会发送。列出模型和测试连接也会联系服务商。	Your messages are sent when you send them. Each server's copilot setting decides what the copilot may look at; logs, files and terminal output are sent only after you allow them. List models and Test connection also contact the provider.
+你的消息在你发送时才会发出。Copilot 会自行查询进程、服务和磁盘。Arcnix 会替换其中识别出的账号名称和路径，但进程或服务的名称仍可能包含账号名称。需要文件夹、文件、日志或终端输出时，Arcnix 可能会先读取并遮盖其中识别出的机密。随后你会看到将要发送的确切内容，只有你允许后才会发给服务商。列出模型和测试连接也会联系服务商。	Your messages are sent when you send them. The copilot looks up processes, services and disks by itself. Arcnix replaces the account names and paths it recognizes there, but the name of a process or service can still contain one. When it needs a folder, file, log or terminal output, Arcnix may read it first and hide the secrets it finds. You then see exactly what would be sent, and none of it goes to the provider unless you allow it. List models and Test connection also contact the provider.
 切换服务商会开始新的 Copilot 对话。之前的对话保留为只读历史，并标注其服务商。Copilot 启动时，会在发送任何消息之前使用新服务商的 API 密钥读取其模型列表。	Switching the provider starts new copilot conversations. Earlier ones stay as read-only history, marked with their provider. When the copilot starts, it asks the new provider for its model list, with its API key, before any message is sent.
 切换服务商	Switch provider
-Copilot 权限	Copilot access
-仅元数据	Metadata only
-读取内容前询问	Ask before reading content
-Copilot 在这台服务器上没有可用工具。	The copilot has no tools on this server.
-Copilot 可以查看进程、服务、磁盘和文件夹列表，并建议由你运行的命令。它不能读取日志、文件或终端输出。	The copilot can look up processes, services, disks and folder listings, and suggest commands for you to run. It cannot read logs, files or terminal output.
-自动发送名称和路径	Send names and paths automatically
-这些设置属于这台服务器的地址、账号和主机密钥。更改其中任何一项都会恢复默认设置。	These settings belong to this server's address, account and host key. Changing any of them starts again from the defaults.
-请先连接这台服务器一次，让 Arcnix 验证其主机密钥，然后即可选择 Copilot 设置。	Connect to this server once so Arcnix can verify its host key. Then you can choose its copilot settings.
-Copilot 可以查看进程、服务和磁盘，并建议由你运行的命令。它不能列出文件夹，也不能读取日志、文件或终端输出。	The copilot can look up processes, services and disks, and suggest commands for you to run. It cannot list folders or read logs, files or terminal output.
-Copilot 可以查看进程、服务、磁盘和文件夹列表，建议命令，并请求读取日志、文件和终端输出。每一项都会先展示给你，只有在你允许后才会发送。	The copilot can look up processes, services, disks and folder listings, suggest commands, and ask to read logs, files and terminal output. Each one is shown to you first and sent only if you allow it.
-Copilot 可以查看进程、服务和磁盘，建议命令，并请求列出文件夹或读取日志、文件和终端输出。每一项都会先展示给你，只有在你允许后才会发送。	The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output. Each one is shown to you first and sent only if you allow it.
-默认关闭。关闭时，Copilot 看到的是“这台服务器”而不是服务器名称，账号和路径也会以占位符代替。列出文件夹时会先询问，“仅元数据”则不能列出文件夹。你添加的附件和允许发送的内容会按预览发送。	Off by default. While it is off, the copilot sees "this server" instead of its name, and placeholders instead of accounts and paths. Listing a folder then asks first, and Metadata only cannot list folders. Attachments and content you allow are sent as previewed.
 新对话	New conversation
 上下文	Context
-权限与消息上下文	Permissions and message context
 关闭 Copilot	Close Copilot
 给 Copilot 发消息	Message the copilot
 询问关于这台服务器的问题	Ask about this server
@@ -4557,7 +4544,6 @@ Copilot 暂不支持这个平台。	The copilot is not available on this platfor
 此系统暂不提供 Copilot 运行时	The copilot runtime is not available for this system yet
 正在下载 Copilot 运行时… {percent}%	Downloading the copilot runtime… {percent}%
 在设置中选择 AI 服务商后即可使用 Copilot。	Choose an AI provider in Settings to use the copilot.
-这台服务器的 Copilot 已关闭。可在服务器设置中开启。	The copilot is off for this server. Turn it on in the server's settings.
 先连接一次这台服务器并信任其主机密钥，才能使用 Copilot。	Connect to this server once and trust its host key to use the copilot.
 Copilot 已在另一个 Arcnix 窗口中打开。	The copilot is open in another Arcnix window.
 正在启动 Copilot…	Starting the copilot…
@@ -4594,7 +4580,6 @@ Copilot 请求重复一次服务器读取，但 Arcnix 无法将其与此对话�
 磁盘用量	Disk usage
 文件夹列表	Folder listing
 终端输出	Terminal output
-命令草稿	Command draft
 正在查看服务器…	Looking at the server…
 正在读取进程列表…	Reading the process list…
 正在读取服务…	Reading the services…
@@ -4604,7 +4589,6 @@ Copilot 请求重复一次服务器读取，但 Arcnix 无法将其与此对话�
 正在列出文件夹…	Listing a folder…
 正在读取文件…	Reading a file…
 正在读取终端…	Reading the terminal…
-正在起草命令…	Drafting a command…
 使用了 1 个工具	Used 1 tool
 使用了 {count} 个工具	Used {count} tools
 使用了 1 个工具 · {failed} 个失败	Used 1 tool · {failed} failed
@@ -4660,10 +4644,9 @@ Copilot 回复结束后才能发送附件。	Attachments can be sent when the co
 一条消息最多带 8 个附件。	A message carries at most 8 attachments.
 预览附件	Preview attachment
 移除附件	Remove attachment
-Copilot 可以查询进程、服务、磁盘和文件夹列表，建议命令，并请求读取日志、文件和终端输出，每项都会先给你查看。它还可以准备任务，供你在任务对话框中审阅，但不能运行任务：在你亲自启动之前，什么都不会运行。	The copilot can look up processes, services, disks and folder listings, suggest commands, and ask to read logs, files and terminal output, each shown to you first. It can also prepare tasks for you to review in the task dialog. It cannot run them: nothing runs until you start a task yourself.
-Copilot 可以查询进程、服务和磁盘，建议命令，并请求列出文件夹或读取日志、文件和终端输出，每项都会先给你查看。它还可以准备任务，供你在任务对话框中审阅，但不能运行任务：在你亲自启动之前，什么都不会运行。	The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output, each shown to you first. It can also prepare tasks for you to review in the task dialog. It cannot run them: nothing runs until you start a task yourself.
 任务提议	Task proposal
 正在准备任务…	Preparing a task…
+正在请求运行命令…	Asking to run a command…
 未运行	Not run
 已忽略，未运行任何内容。	Dismissed. Nothing ran.
 目标服务器：{server}	Target server: {server}
@@ -4673,7 +4656,6 @@ Copilot 可以查询进程、服务和磁盘，建议命令，并请求列出文
 此版本不提供任务提议。	Task proposals are not available in this build.
 请切换到此服务器以审阅任务。	Show this server to review the task.
 服务器的连接已不同于提议任务时的状态。请重新询问 Copilot。	The server is no longer connected as it was when the task was proposed. Ask the copilot again.
-此服务器已不再允许任务提议。请将其 Copilot 权限改为“读取内容前询问”，然后重新询问。	This server no longer allows task proposals. Change its copilot access to Ask before reading content, then ask again.
 提议的任务只能在提议时的服务器上运行。	A proposed task runs only on the server it was proposed for.
 请先完成或关闭当前任务对话框。	Finish or close the current task dialog first.
 在 {server} 上运行（{address}）	Runs on {server} ({address})
@@ -4692,3 +4674,64 @@ Copilot 可以查询进程、服务和磁盘，建议命令，并请求列出文
 目标已检查。在你启动任务之前不会运行。	Its target was checked. Nothing runs until you start the task.
 你已启动此任务。任务记录会显示它是否运行以及结果。	You started this task. Its task record shows whether it ran and how it ended.
 此任务将以管理员身份在 {server}（{address}）上运行。	This task will run as administrator on {server} ({address}).
+运行此命令？	Run this command?
+正在准备	Preparing
+结果未知	Outcome unknown
+已拒绝	Declined
+正在登录服务器。尚未发送任何内容。	Signing in to the server. Nothing was sent yet.
+正在服务器上运行。如果停止等待，它可能仍会在那里继续运行。	Running on the server. If you stop waiting, it may go on there.
+退出状态 {code} · {duration}	Exit status {code} · {duration}
+Arcnix 已停止等待。该命令可能仍在服务器上运行。	Arcnix stopped waiting. The command may still be running on the server.
+命令未在 {seconds} 秒内结束，可能仍在服务器上运行。	It did not end within {seconds} s. It may still be running on the server.
+服务器报告结果之前连接已断开。该命令可能已全部或部分执行，也可能仍在运行。	The connection ended before the server reported a result. The command may have run in full or in part, or may still be running.
+服务器报告的结果前后矛盾。命令已运行，但不知道如何结束。	What the server reported about the result does not agree. The command ran, but how it ended is not known.
+你已拒绝。未运行任何内容。	You declined it. Nothing ran.
+命令在发送前已取消。未运行任何内容。	It was cancelled before it was sent. Nothing ran.
+请求已超时。未运行任何内容。	The request ran out of time. Nothing ran.
+此账户无法在该服务器上使用 sudo 执行此操作。未运行任何内容。	This account cannot use sudo for this on the server. Nothing ran.
+连接、设置或 Copilot 已先发生更改。未运行任何内容。	The connection, the settings or the copilot changed first. Nothing ran.
+服务器或 Copilot 设置已更改。未运行任何内容。	The server or copilot settings changed. Nothing ran.
+此服务器的 SSH 连接不能运行命令。未运行任何内容。	This server's SSH connection runs no commands. Nothing ran.
+命令无法发送。未运行任何内容。	It could not be sent. Nothing ran.
+1 行，{count} 个字符。滚动可查看全部内容。	1 line, {count} characters. Scroll to read all of it.
+{lines} 行，{count} 个字符。滚动可查看全部内容。	{lines} lines, {count} characters. Scroll to read all of it.
+时间限制 {seconds} 秒	Time limit {seconds} s
+以 root 身份运行：此账户可以更改服务器上的任何内容。	Runs as root: this account can change anything on the server.
+通过 sudo 以管理员（root）身份运行。	Runs as administrator (root) through sudo.
+可能以 root 身份运行：Arcnix 无法检查此账户的权限。	May run as root: Arcnix could not check this account's privileges.
+以 root 身份	As root
+此命令已于 {time} 发送，可能仍在运行。请等待其结束或停止等待，然后再重新运行。	This command was already sent at {time} and may still be running. Wait for it to end, or stop waiting for it, before you run it again.
+此命令已于 {time} 发送，结果未知，可能已经执行。请先检查服务器，再重新运行。	This command was already sent at {time}, and its outcome is unknown. It may have run. Check the server before you run it again.
+我已检查	I checked it
+你已将此结果标记为已检查。	You marked this outcome as checked.
+sudo 需要 {account} 的密码。	sudo needs the password of {account}.
+sudo 未接受该密码。未运行任何内容。	sudo did not accept that password. Nothing ran.
+sudo 密码	sudo password
+仅用于此命令一次。不会保存，也绝不会发送给 AI 服务商。	Used once, for this command. It is not saved and never sent to the AI provider.
+停止等待	Stop waiting
+错误输出	Error output
+命令输出	Command output
+显示输出（1 行）	Show output (1 line)
+显示输出（{count} 行）	Show output ({count} lines)
+隐藏输出（1 行）	Hide output (1 line)
+隐藏输出（{count} 行）	Hide output ({count} lines)
+附加到消息	Attach to message
+部分输出可能缺失：并非所有内容都已收到。	Some output may be missing: not all of it arrived.
+此输出可能不完整：Arcnix 不知道命令如何结束。	This output may be incomplete: Arcnix does not know how the command ended.
+未收到任何输出。该命令仍可能输出过内容。	No output was received. The command may still have printed some.
+命令输出（已截断）	Command output (cut)
+命令输出（可能不完整）	Command output (may be incomplete)
+命令输出（可能不完整，已截断）	Command output (may be incomplete, cut)
+输出仅保留在 Arcnix 中。Copilot 只能看到命令如何结束。	The output stays in Arcnix. The copilot only sees how the command ended.
+仅保留最后 {kept} KB。开头的 {count} 字节已省略。	Only the last {kept} KB are kept. The first {count} bytes are left out.
+命令的输出（以 Arcnix 保留的部分为准）。	What the command printed, as far as Arcnix kept it.
+尚未运行。Arcnix 会再次显示该命令，由你决定运行或拒绝。	Nothing runs yet. Arcnix shows you the command again, to run or decline.
+Copilot 无法运行命令：Arcnix 无法保存命令记录。	The copilot cannot run commands: Arcnix cannot keep its record of them.
+服务商与消息上下文	Provider and message context
+建议的命令	Command suggestion
+正在建议命令…	Suggesting a command…
+未运行，也没有等待批准。	Not run, and not waiting for approval.
+Copilot 无法在这里运行命令。未运行任何内容。	The copilot cannot run commands here. Nothing ran.
+Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。运行命令之前也会询问你。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command.
+Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider.
+内容由 Arcnix 读取并脱敏，尚未发送给服务商。	Read and redacted by Arcnix. Nothing has been sent to the provider yet.

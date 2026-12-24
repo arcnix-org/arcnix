@@ -16,6 +16,8 @@
 //! - [`server_reads`]: the reader's SSH sessions, one per link, opened through an opener bound to
 //!   one authenticated server connection (not yet used: real reads stay off);
 //! - [`server_tools`]: what each server tool reads through such a session, as structured JSON;
+//! - `server_runs`: one approved command on such a session, and [`journal`]: what became of each
+//!   (M2b);
 //! - [`redaction`] and [`canonical`]: what every result passes through before it is sent, and the
 //!   encodings its digests use;
 //! - [`runtime`]: the runtime's private folders, the `_main` profile, the cleared environment, the
@@ -23,7 +25,7 @@
 //! - [`handshake`]: `client_hello` and the checks before any session.
 //! - [`settings`]: the provider route, the recipient, and the counters that keep the runtime
 //!   current, with one writer for keys.
-//! - [`servers`]: the server identity digest and each server's permission level and tools.
+//! - [`servers`]: the server identity digest and the tools every session registers.
 //! - [`conversations`]: the conversation index, with each conversation's identity and recipient.
 //! - [`session`]: opening a conversation's session with its tools, and the checkpoint before every
 //!   send.
@@ -43,12 +45,14 @@ pub mod drafts;
 pub mod executor;
 pub mod handshake;
 pub mod host;
+pub mod journal;
 pub mod names;
 pub mod protocol;
 pub mod reader;
 pub mod redaction;
 pub mod runtime;
 pub mod server_reads;
+mod server_runs;
 pub mod server_tools;
 pub mod servers;
 pub mod session;

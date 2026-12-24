@@ -21,10 +21,12 @@ path = "src/main.rs"
 # M1 acceptance criteria pass on macOS ARM64 (R-2). The copilot's code is built and tested in every
 # build either way.
 copilot-preview = []
-# Lets the copilot propose tasks for the person to review and start (Octos M2a), on servers at the
-# default "Ask before reading content". Separate from copilot-preview, so removing that gate never
-# turns this on. Off in every release until M2a's acceptance criteria pass.
+# Lets the copilot propose tasks for the person to review and start (Octos M2a). Separate from
+# copilot-preview, so removing that gate never turns this on. Off in every release until M2a's acceptance criteria pass.
 copilot-tasks = []
+# Lets the copilot ask to run commands (Octos M2b), each on its own approval. Separate from both
+# gates above. Off in every release until M2b's acceptance criteria pass.
+copilot-commands = []
 
 [dependencies]
 portable-pty.workspace = true

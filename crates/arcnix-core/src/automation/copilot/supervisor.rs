@@ -18,14 +18,15 @@
 //! A runtime that stops by itself is not restarted on its own: the panel offers Restart.
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::connection::{Connection, Event};
 use super::conversations::Index;
 use super::executor::ToolHost;
 use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
+use super::journal::Journal;
 use super::reader::Pool;
 use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
@@ -138,6 +139,10 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     any_provider: bool,
     /// Whether the hosts it starts register task proposals where a server allows them (M2a).
     changes: bool,
+    /// The journal of the commands the copilot ran, while this build runs any (M2b): shared by
+    /// every host, since a command outlives the runtime that asked for it. An error is why none
+    /// may run.
+    commands: Option<Result<Arc<Mutex<Journal>>, String>>,
 }
 
 /// A digest of the configuration file's bytes, or `None` when it cannot be read.
@@ -176,12 +181,34 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             saved: None,
             any_provider: false,
             changes: false,
+            commands: None,
         }
     }
 
-    /// Lets the copilot propose tasks on servers whose level allows them (M2a, see
-    /// [`super::servers::Permission::proposes_tasks`]). The desktop sets it only in builds with the
-    /// `copilot-tasks` feature.
+    /// Lets the copilot ask to run commands, each on its own approval (M2b, see
+    /// [`super::servers::tools`]). The desktop sets it only in builds with the `copilot-commands`
+    /// feature. Opens the journal, which ends what an earlier process left. When
+    /// that fails, no server registers the tool.
+    #[must_use]
+    pub fn with_commands(mut self, commands: bool) -> Self {
+        self.commands = commands.then(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            Journal::open(&self.layout.journal(), now)
+                .map(|journal| Arc::new(Mutex::new(journal)))
+                .map_err(|error| format!("{error:#}"))
+        });
+        self
+    }
+
+    /// Why commands cannot run although this build allows them.
+    pub fn commands_error(&self) -> Option<&str> {
+        self.commands.as_ref()?.as_ref().err().map(String::as_str)
+    }
+
+    /// Lets the copilot propose tasks (M2a, see [`super::servers::tools`]). The desktop sets it
+    /// only in builds with the `copilot-tasks` feature.
     #[must_use]
     pub fn with_changes(mut self, changes: bool) -> Self {
         self.changes = changes;
@@ -255,6 +282,16 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
                 host.on_read_done(done);
             }
         }
+        for news in self.pool.take_runs() {
+            match (&mut self.host, &mut self.handover) {
+                (Some(host), _) => {
+                    host.on_run(news);
+                }
+                // While no runtime runs, the conversations are still shown.
+                (None, Some(handover)) => handover.on_run(news),
+                (None, None) => {}
+            }
+        }
         taken
     }
 
@@ -290,6 +327,9 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
                 }
                 if let Some(handover) = self.handover.take() {
                     host.adopt(handover);
+                }
+                for news in self.pool.take_runs() {
+                    host.on_run(news);
                 }
                 self.destination = Some(host.destination(&self.label));
                 self.host = Some(host);
@@ -335,7 +375,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.label = settings::label(committed.settings());
         self.stop = Some(started.stop);
         self.events = Some(started.events);
-        Ok(Host::new(
+        let host = Host::new(
             worker,
             index,
             snapshot,
@@ -343,7 +383,11 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             self.settings.clone(),
             provider,
         )
-        .with_changes(self.changes))
+        .with_changes(self.changes);
+        Ok(match &self.commands {
+            Some(Ok(journal)) => host.with_commands(Arc::clone(journal)),
+            _ => host,
+        })
     }
 
     /// Terminates the runtime at once, keeping its conversations for the next start.
@@ -491,7 +535,6 @@ mod tests {
     use super::super::executor;
     use super::super::host::Expected;
     use super::super::host::tests::{save_server, save_server_as};
-    use super::super::servers::Level;
     use super::super::session::tests::World;
     use super::super::settings::Account;
     use super::super::settings::tests::{FakeKeys, save_key_now, save_settings_now};
@@ -551,7 +594,7 @@ mod tests {
             keys,
             ..
         } = World::new();
-        save_server(&settings, 42, Level::AskBeforeContent);
+        save_server(&settings, 42);
         let scripted = Scripted::default();
         let keys = Keys(Rc::new(RefCell::new(keys)));
         let mut supervisor = Supervisor::new(
@@ -932,7 +975,7 @@ mod tests {
             panic!("a new conversation")
         };
         assert!(view(&supervisor, &session).registered);
-        save_server_as(&settings, 7, Level::AskBeforeContent, "deploy");
+        save_server_as(&settings, 7, "deploy");
         supervisor.tick(Instant::now() + CHECK_INTERVAL);
         let after = view(&supervisor, &session);
         assert!(!after.registered);
@@ -1051,7 +1094,7 @@ mod tests {
         let (mut supervisor, _scripted, _keys, settings, _root) = running();
         let before = supervisor.destination().unwrap().identities["server-1"].clone();
         let queued = send(&supervisor, None);
-        save_server_as(&settings, 7, Level::AskBeforeContent, "deploy");
+        save_server_as(&settings, 7, "deploy");
         supervisor.tick(Instant::now() + CHECK_INTERVAL);
         let after = supervisor.destination().unwrap().identities["server-1"].clone();
         assert_ne!(before, after);
@@ -1106,7 +1149,7 @@ mod tests {
         let views = supervisor.views_changed().expect("the expiry is reported");
         assert!(views[0].1.cards.is_empty());
 
-        save_server_as(&settings, 42, Level::AskBeforeContent, "root");
+        save_server_as(&settings, 42, "root");
         supervisor.tick(start + Duration::from_secs(183));
         let views = supervisor
             .views_changed()

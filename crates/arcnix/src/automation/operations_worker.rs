@@ -31,7 +31,8 @@ impl Action {
     }
 }
 pub enum Event {
-    Services(HostOs, Vec<Service>),
+    /// The services, and the server's accounts where the copilot needs them (`None`: not read).
+    Services(HostOs, Vec<Service>, Option<Vec<String>>),
     Details(String),
     Review(NativeServicePlan),
     Applied,
@@ -39,7 +40,15 @@ pub enum Event {
 }
 pub fn handle(remote: &RemoteSession, action: Action, mut send: impl FnMut(Event)) -> Result<()> {
     match action {
-        Action::List => send(Event::Services(remote.host_os()?, remote.list_services()?)),
+        Action::List => {
+            let services = remote.list_services()?;
+            // Hides account names in a service's name before the copilot gets it. The list works
+            // without them: the copilot is then not told which service is selected.
+            let accounts = super::COPILOT_PREVIEW
+                .then(|| remote.list_accounts().ok())
+                .flatten();
+            send(Event::Services(remote.host_os()?, services, accounts));
+        }
         Action::Inspect(unit) => send(Event::Details(remote.inspect_service(&unit)?)),
         Action::Review(unit, action) => {
             send(Event::Review(remote.review_native_service(&unit, action)?))
@@ -74,7 +83,7 @@ mod tests {
         let remote = pending.authenticate("arcnix-test", &fingerprint)?;
         let mut listed = false;
         handle(&remote, Action::List, |event| {
-            if let Event::Services(HostOs::Linux, items) = event {
+            if let Event::Services(HostOs::Linux, items, _) = event {
                 listed = items.iter().any(|s| s.unit == "nginx.service");
             }
         })?;

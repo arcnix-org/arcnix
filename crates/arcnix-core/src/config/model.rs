@@ -85,9 +85,6 @@ pub struct ServerProfile {
     pub connection: Option<crate::config::preferences::ConnectionSettings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub port_forwards: Vec<crate::connection::port_forwarding::PortForwardRule>,
-    /// The copilot's permission level and names switch, for the identity they were set for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub copilot: Option<crate::automation::copilot::servers::ServerCopilot>,
 }
 
 impl ServerProfile {
@@ -142,7 +139,6 @@ impl Default for ServerProfile {
             locations: Default::default(),
             connection: None,
             port_forwards: Vec::new(),
-            copilot: None,
         }
     }
 }

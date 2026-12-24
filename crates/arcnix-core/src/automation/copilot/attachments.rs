@@ -10,8 +10,8 @@
 //!   panel drops it when the recipient changes.
 //! - It goes in the turn's input after the person's text and before the context block, as its own
 //!   text item, and is read back from the runtime as a chip under the message.
-//! - Names and paths in an attachment are sent as previewed, whatever the names switch says
-//!   (design: Names and paths).
+//! - Names and paths in an attachment are sent as previewed: the person chose to add it (design:
+//!   Names and paths).
 use serde::{Deserialize, Serialize};
 
 use super::redaction::Redactor;
@@ -24,6 +24,10 @@ pub const MAX_PER_MESSAGE: usize = 8;
 /// The first line of an attachment as sent, so the model knows the person added it, and so it is
 /// found again in a transcript.
 pub const HEADER: &str = "[Arcnix attachment, added by the person:";
+
+/// The label of command output that may not be all there is: the command's outcome is unknown, or
+/// not all of it arrived. The model gets it, and it stays on the chip of the sent message.
+pub const MAY_BE_INCOMPLETE: &str = "may be incomplete";
 
 /// Where an attachment came from: the design's Ask Copilot entry points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +43,9 @@ pub enum Source {
     Service,
     /// A Files entry: the file's content.
     File,
+    /// What a command the copilot asked for printed (M2b). It stays in Arcnix until the person
+    /// attaches it.
+    CommandOutput,
 }
 
 impl Source {
@@ -50,6 +57,7 @@ impl Source {
             Self::Logs => "Logs",
             Self::Service => "Service row",
             Self::File => "File",
+            Self::CommandOutput => "Command output",
         }
     }
 }

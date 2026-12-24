@@ -123,13 +123,6 @@ pub(crate) struct Editor {
     rendered: Option<Arc<str>>,
 }
 
-impl Editor {
-    /// The remote file it edits, and the SSH connection's epoch it was opened in.
-    pub(crate) fn file(&self) -> (&str, u64) {
-        (&self.path, self.epoch)
-    }
-}
-
 pub(crate) fn has_pending_work(tabs: &Tabs, remote: Option<&Editor>) -> bool {
     tabs.documents
         .values()

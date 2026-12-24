@@ -23,11 +23,11 @@ use super::connection::{CallError, CloseReason, Connection, Event, Inbound};
 use super::conversations::{Cursor, Index, OpenRefused};
 use super::drafts::{ConnectionView, Destination, Draft, Ledger, SteerAnswer};
 use super::executor::{
-    self, Admitted, Card, Context, Decision, Executor, Handled, Kind, ResultSink, SessionState,
-    ToolClass, ToolHost,
+    self, Admitted, Approval, Approved, Card, Commands, Context, Decision, Doubt, Executor,
+    Handled, Kind, Output, ResultSink, RunCard, RunEnd, SessionState, ToolClass, ToolHost,
 };
 use super::protocol::{SteerDropped, TurnTerminal, user_rows};
-use super::reader::{Pool, ReadDone};
+use super::reader::{Pool, ReadDone, RunDone, RunNews};
 use super::runtime::{Layout, Snapshot};
 use super::servers::Identity;
 use super::session::{
@@ -121,8 +121,36 @@ pub enum Item {
         proposal: Box<super::executor::TaskProposal>,
         withdrawn: bool,
     },
+    /// A command the copilot asked to run (M2b), and what became of it. Kept only in the live
+    /// transcript: a conversation restored from history never offers it. It approves nothing by
+    /// itself: only a card among [`Worker::runs`] can be approved.
+    Run { card: Box<RunCard>, shown: RunShown },
     /// Something the worker tells the person.
     Notice(String),
+}
+
+/// What the panel shows of a command. The output stays in Arcnix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunShown {
+    /// Its card waits for the person.
+    Asking,
+    /// Approved: Arcnix connects and signs in. Nothing was sent yet.
+    Preparing,
+    /// It was sent.
+    Running,
+    /// It was never sent, for this reason.
+    NotRun(Kind),
+    Finished {
+        finish: super::journal::Finish,
+        output: Output,
+    },
+    /// It was sent, and its result is not known. The output is what arrived.
+    Unknown {
+        why: Doubt,
+        output: Output,
+        /// The person checked what became of it.
+        checked: bool,
+    },
 }
 
 /// The row `session/hydrate` puts in place of the rows it left out of a long transcript.
@@ -158,6 +186,17 @@ pub const PROPOSAL_WITHDRAWN: &str =
     "This proposal is no longer valid here. Ask the copilot again to propose it.";
 
 impl Transcript {
+    /// The runtime these commands were asked on is going: the cards still waiting are closed.
+    fn close_runs(&mut self) {
+        for item in &mut self.items {
+            if let Item::Run { shown, .. } = item
+                && *shown == RunShown::Asking
+            {
+                *shown = RunShown::NotRun(Kind::StaleRegistration);
+            }
+        }
+    }
+
     /// Withdraws each task proposal for good: after a restart, once its session may not continue,
     /// or once its server no longer allows task proposals. Nothing can open it again, even if
     /// what withdrew it is undone.
@@ -171,6 +210,51 @@ impl Transcript {
 
     pub fn items(&self) -> &[Item] {
         &self.items
+    }
+
+    /// The entry of the command `call_id` asked for.
+    fn run_mut(&mut self, call_id: &str) -> Option<(&mut Box<RunCard>, &mut RunShown)> {
+        self.items.iter_mut().rev().find_map(|item| match item {
+            Item::Run { card, shown } if card.call_id == call_id => Some((card, shown)),
+            _ => None,
+        })
+    }
+
+    /// Shows news of an approved command. `asks` is whether its card may still be approved: sudo
+    /// wants a password then, nothing was sent, and the card returned asks again.
+    pub fn on_run(&mut self, news: RunNews, asks: bool) -> Option<RunCard> {
+        let (_, call_id) = news.of();
+        let (card, shown) = self.run_mut(&call_id)?;
+        let RunNews::Ended(RunDone {
+            handled,
+            end,
+            output,
+            ..
+        }) = news
+        else {
+            if *shown == RunShown::Preparing {
+                *shown = RunShown::Running;
+            }
+            return None;
+        };
+        if let Handled::AskingRun(again) = handled
+            && asks
+        {
+            *shown = RunShown::Asking;
+            card.clone_from(&again);
+            return Some(*again);
+        }
+        *shown = match end {
+            RunEnd::Finished(finish) => RunShown::Finished { finish, output },
+            RunEnd::Unknown(why) => RunShown::Unknown {
+                why,
+                output,
+                checked: false,
+            },
+            RunEnd::Refused(kind) => RunShown::NotRun(kind),
+            RunEnd::Password { .. } => RunShown::NotRun(Kind::SudoUnavailable),
+        };
+        None
     }
 
     fn sent(
@@ -542,7 +626,8 @@ pub enum Sent {
 pub struct Worker<H: ToolHost> {
     connection: Arc<Connection>,
     registrations: Registrations,
-    executor: Executor<H, Sink>,
+    /// Shared with the threads approved commands run on.
+    executor: Arc<Executor<H, Sink>>,
     pub(super) ledger: Ledger,
     /// The running turn of each session.
     running: HashMap<String, String>,
@@ -553,6 +638,8 @@ pub struct Worker<H: ToolHost> {
     transcripts: HashMap<String, Transcript>,
     bound: HashMap<String, Bound>,
     cards: BTreeMap<String, Card>,
+    /// The command cards waiting for the person (M2b).
+    runs: BTreeMap<String, RunCard>,
     questions: BTreeMap<String, Question>,
     /// Re-run intents, by approval id.
     reruns: BTreeMap<String, RerunCard>,
@@ -584,7 +671,7 @@ impl<H: ToolHost> Worker<H> {
         let sink = Arc::new(Sink(Arc::clone(&connection)));
         Self {
             registrations: Registrations::new(generation),
-            executor: Executor::new(context, host, sink),
+            executor: Arc::new(Executor::new(context, host, sink)),
             connection,
             ledger: Ledger::default(),
             running: HashMap::new(),
@@ -593,11 +680,17 @@ impl<H: ToolHost> Worker<H> {
             transcripts: HashMap::new(),
             bound: HashMap::new(),
             cards: BTreeMap::new(),
+            runs: BTreeMap::new(),
             questions: BTreeMap::new(),
             reruns: BTreeMap::new(),
             closed: None,
             pool,
         }
+    }
+
+    /// Lets approved commands run (M2b).
+    pub fn enable_commands(&self, commands: Commands) {
+        self.executor.enable_commands(commands);
     }
 
     /// Applies every read result as it arrives, until no read is left. For tests, whose fake reads
@@ -694,13 +787,6 @@ impl<H: ToolHost> Worker<H> {
         self.end_reruns(|card| card.rerun.session_id == session_id);
     }
 
-    /// The session's server no longer allows task proposals: they are withdrawn for good.
-    pub fn withdraw_proposals(&mut self, session_id: &str) {
-        if let Some(transcript) = self.transcripts.get_mut(session_id) {
-            transcript.withdraw_proposals();
-        }
-    }
-
     /// What a restart carries over for a session: its server, its transcript, and the text of a
     /// turn the restart interrupts.
     pub fn carry(&self) -> Vec<Carried> {
@@ -710,6 +796,7 @@ impl<H: ToolHost> Worker<H> {
                 let mut transcript = self.transcripts.get(session).cloned().unwrap_or_default();
                 // A proposal is reviewed only on the connection that made it.
                 transcript.withdraw_proposals();
+                transcript.close_runs();
                 let interrupted = self.running.get(session).and_then(|turn| {
                     transcript.items().iter().find_map(|item| match item {
                         Item::User { turn_id, text, .. } if turn_id == turn => Some(text.clone()),
@@ -860,9 +947,9 @@ impl<H: ToolHost> Worker<H> {
         let context = context
             .zip(secrets)
             .map(|(context, secrets)| {
-                // The names and paths go only where the session's registration sends them.
-                let names = super::servers::names_sent(&ticket.tools);
-                context.bounded(names, &super::redaction::Redactor::new(secrets))
+                context.bounded(&super::redaction::Redactor::new(secrets), |text| {
+                    self.executor.conceal_name(session_id, text)
+                })
             })
             .filter(|context| !context.is_empty());
         let block = context.as_ref().map(super::context_block::Context::text);
@@ -989,12 +1076,142 @@ impl<H: ToolHost> Worker<H> {
     pub fn decide(&mut self, call_id: &str, decision: Decision) -> Handled {
         let card = self.cards.remove(call_id);
         let handled = self.executor.decide(call_id, decision);
+        if decision == Decision::Decline {
+            self.end_run_card(call_id);
+        }
         if let (Some(card), Handled::Answered(Some(kind))) = (card, &handled)
             && let Some(notice) = turn_notice(*kind)
         {
             self.limit_reached(&card.session_id, &card.turn_id, notice);
         }
         handled
+    }
+
+    /// The person approved a command's card, as they saw it (M2b). It runs on a thread of its own,
+    /// which answers the call and journals the end whatever happens to this worker meanwhile.
+    /// Returns whether it was approved; if not, its card may have changed and is shown again.
+    pub fn approve_run(&mut self, approval: Approval, now: Instant) -> bool {
+        let call_id = approval.call_id.clone();
+        let card = self.runs.remove(&call_id);
+        let ticket = match self.executor.approve_run(approval, now) {
+            Approved::Run(ticket) => ticket,
+            Approved::Done(handled) => {
+                if let Some(card) = card {
+                    let (session, turn) = (card.session_id.clone(), card.turn_id.clone());
+                    // Kept until it is known whether it is shown again.
+                    self.runs.insert(call_id.clone(), card);
+                    if !matches!(handled, Handled::AskingRun(_)) {
+                        self.end_run_card(&call_id);
+                    }
+                    self.on_handled(&session, &turn, handled);
+                }
+                return false;
+            }
+        };
+        self.show_run(ticket.session_id(), &call_id, RunShown::Preparing);
+        let (executor, pool) = (Arc::clone(&self.executor), Arc::clone(&self.pool));
+        let running = ticket.clone();
+        let spawned = std::thread::Builder::new()
+            .name("copilot-command".into())
+            .spawn(move || {
+                let (session_id, call_id) = (running.session_id(), running.call_id());
+                let (handled, end, output) = executor.run(&running, &|| {
+                    pool.run_news(RunNews::Sent {
+                        session_id: session_id.to_owned(),
+                        call_id: call_id.to_owned(),
+                    });
+                });
+                pool.run_news(RunNews::Ended(RunDone {
+                    session_id: session_id.to_owned(),
+                    call_id: call_id.to_owned(),
+                    handled,
+                    end,
+                    output,
+                }));
+            });
+        if spawned.is_err() {
+            let end = RunEnd::Refused(Kind::NotRun);
+            let (handled, end) = self.executor.finish_run(&ticket, end, now);
+            self.on_run(RunNews::Ended(RunDone {
+                session_id: ticket.session_id().to_owned(),
+                call_id,
+                handled,
+                end,
+                output: Output::default(),
+            }));
+            return false;
+        }
+        true
+    }
+
+    /// Asks an approved command to stop. One that was sent may go on on the server.
+    pub fn stop_run(&self, call_id: &str) -> bool {
+        self.executor.stop_run(call_id)
+    }
+
+    /// Shows what became of an approved command, also one an earlier worker started. Returns its
+    /// session.
+    pub fn on_run(&mut self, news: RunNews) -> String {
+        let (session_id, call_id) = news.of();
+        let asks = self.executor.asks_run(&call_id);
+        let transcript = self.transcripts.entry(session_id.clone()).or_default();
+        if let Some(card) = transcript.on_run(news, asks) {
+            self.runs.insert(call_id, card);
+        }
+        // Another card may warn about this one, or no longer need to.
+        self.refresh_run_cards();
+        session_id
+    }
+
+    /// The person checked what became of commands whose outcome is unknown. It approves nothing:
+    /// the cards that warned about them are shown again without the warning, each with an approval
+    /// still to give. Returns whether it was recorded.
+    pub fn check_runs(&mut self, ops: &[String]) -> bool {
+        let recorded = self.executor.check_runs(ops);
+        if recorded {
+            let items = self.transcripts.values_mut().flat_map(|t| &mut t.items);
+            for item in items {
+                if let Item::Run {
+                    card,
+                    shown: RunShown::Unknown { checked, .. },
+                } = item
+                    && ops.contains(&card.op)
+                {
+                    *checked = true;
+                }
+            }
+        }
+        self.refresh_run_cards();
+        recorded
+    }
+
+    /// Shows the cards whose earlier attempts changed as they are now.
+    fn refresh_run_cards(&mut self) {
+        for card in self.executor.refresh_runs() {
+            if let Some(shown) = self.runs.get_mut(&card.call_id) {
+                *shown = card;
+            }
+        }
+    }
+
+    fn show_run(&mut self, session_id: &str, call_id: &str, now: RunShown) {
+        let transcript = self.transcripts.entry(session_id.to_owned()).or_default();
+        if let Some((_, shown)) = transcript.run_mut(call_id) {
+            *shown = now;
+        }
+    }
+
+    /// A command's card closed without an approval: the conversation says why.
+    fn end_run_card(&mut self, call_id: &str) {
+        if let Some(card) = self.runs.remove(call_id) {
+            let why = self.executor.run_refusal(call_id);
+            self.show_run(&card.session_id, call_id, RunShown::NotRun(why));
+        }
+    }
+
+    /// The command cards waiting for the person.
+    pub fn runs(&self) -> impl Iterator<Item = &RunCard> {
+        self.runs.values()
     }
 
     /// Notes once per turn that it reached a limit. Of what the server's connection does not
@@ -1086,6 +1303,9 @@ impl<H: ToolHost> Worker<H> {
         self.voided(voided);
         self.pool.close_all();
         self.cards.clear();
+        for call_id in self.runs.keys().cloned().collect::<Vec<_>>() {
+            self.end_run_card(&call_id);
+        }
         self.questions.clear();
         // Nothing more is written on the connection: the runtime's approvals end with it.
         self.reruns.clear();
@@ -1096,6 +1316,7 @@ impl<H: ToolHost> Worker<H> {
     fn voided(&mut self, call_ids: Vec<String>) {
         for call_id in call_ids {
             self.cards.remove(&call_id);
+            self.end_run_card(&call_id);
         }
     }
 
@@ -1166,6 +1387,7 @@ impl<H: ToolHost> Worker<H> {
                 if let Some(call_id) = params.get("call_id").and_then(Value::as_str) {
                     self.executor.cancel(call_id);
                     self.cards.remove(call_id);
+                    self.end_run_card(call_id);
                     self.pool.cut_abandoned(now);
                 }
             }
@@ -1213,7 +1435,8 @@ impl<H: ToolHost> Worker<H> {
         }
         self.questions
             .retain(|_, q| q.session_id != session_id || q.turn_id != terminal.turn_id);
-        self.executor.turn_ended(session_id, &terminal.turn_id);
+        let ended = self.executor.turn_ended(session_id, &terminal.turn_id);
+        self.voided(ended);
         let turn = terminal.turn_id.clone();
         self.end_reruns(|card| card.rerun.session_id == session_id && card.rerun.turn_id == turn);
         let consumed =
@@ -1267,6 +1490,17 @@ impl<H: ToolHost> Worker<H> {
         match handled {
             Handled::Asking(card) => {
                 self.cards.insert(card.call_id.clone(), *card);
+            }
+            Handled::AskingRun(card) => {
+                let transcript = self.transcripts.entry(card.session_id.clone()).or_default();
+                match transcript.run_mut(&card.call_id) {
+                    Some((_, shown)) => *shown = RunShown::Asking,
+                    None => transcript.items.push(Item::Run {
+                        card: card.clone(),
+                        shown: RunShown::Asking,
+                    }),
+                }
+                self.runs.insert(card.call_id.clone(), *card);
             }
             Handled::Drafted(draft) => {
                 let transcript = self.transcripts.entry(draft.session_id).or_default();
@@ -1347,9 +1581,11 @@ impl<H: ToolHost> Worker<H> {
             .get("args")
             .filter(|args| args.is_object())
             .ok_or(UNMATCHED_RERUN)?;
-        let content = self
-            .ticket(session_id)
-            .is_some_and(|ticket| ticket.tools.get(&tool) == Some(&ToolClass::Content));
+        let content = self.ticket(session_id).is_some_and(|ticket| {
+            let class = ticket.tools.get(&tool);
+            // A command allowed to repeat still opens its own card, which warns.
+            matches!(class, Some(ToolClass::Content | ToolClass::Command))
+        });
         let ambiguous = self.reruns.values().any(|card| {
             card.rerun.session_id == session_id && card.rerun.tool_call_id == tool_call_id
         });
@@ -1494,7 +1730,6 @@ mod tests {
     use super::super::canonical::args_digest;
     use super::super::conversations::Opening;
     use super::super::reader::tests::{Gate, until};
-    use super::super::servers::{self, Level, Permission};
     use super::super::session::tests::{
         Answer, Asked, World, all_tools, faithful, methods, runtime,
     };
@@ -1514,7 +1749,7 @@ mod tests {
     }
 
     /// F1: a new turn carries the context block as a second text item after the person's text,
-    /// without names and paths unless the session's registration sends them; the transcript keeps
+    /// without names and paths; the transcript keeps
     /// what was sent, for the chips. A steer carries no block, and the person's text read back
     /// from the runtime is split from the block again.
     #[test]
@@ -1527,11 +1762,12 @@ mod tests {
         let ticket = worker.ticket(&a).unwrap();
         let context = Context {
             system: Some("Linux".into()),
-            window: Some("files".into()),
-            service: None,
+            window: Some("monitor".into()),
+            service: Some("syncthing@alice.service".into()),
             server: Some("web-01".into()),
             account: Some("deploy".into()),
             path: Some("/etc/nginx".into()),
+            accounts: Some(Vec::new()),
         };
         let Sent::Turn(turn) = worker
             .send_with(
@@ -1545,16 +1781,14 @@ mod tests {
         else {
             panic!("a new turn")
         };
-        let names = super::super::servers::names_sent(&ticket.tools);
-        let expected = if names {
-            context.clone()
-        } else {
-            Context {
-                server: None,
-                account: None,
-                path: None,
-                ..context.clone()
-            }
+        // The part of the service's name that may name a person is the placeholder the copilot can
+        // use in its calls.
+        let name = worker.executor.conceal_name(&a, "alice").unwrap();
+        let expected = Context {
+            system: context.system.clone(),
+            window: context.window.clone(),
+            service: Some(format!("syncthing@{name}.service")),
+            ..Context::default()
         };
         let started = written(&asked, "turn/start");
         let input = started[0]["input"].as_array().unwrap();
@@ -1563,10 +1797,8 @@ mod tests {
         let block = input[1]["text"].as_str().unwrap();
         assert!(block.starts_with(HEADER));
         assert_eq!(block, expected.text());
-        if !names {
-            assert!(
-                !block.contains("web-01") && !block.contains("/etc") && !block.contains("deploy")
-            );
+        for name in ["web-01", "/etc", "deploy", "alice"] {
+            assert!(!block.contains(name), "{block}");
         }
         let transcript = worker.transcript(&a).unwrap();
         assert!(transcript.items().contains(&Item::Context {
@@ -1630,34 +1862,20 @@ mod tests {
         }
     }
 
-    /// F1, enforced by the worker itself: with names off in the session's registration, the block
-    /// carries no name, account or path even when the desktop put them in; and a field holding a
-    /// secret of the server's connection is left out, not masked.
+    /// F1, enforced by the worker itself: the block carries no name, account or path even when the
+    /// desktop put them in; and a field holding a secret of the server's connection is left out,
+    /// not masked.
     #[test]
     fn the_worker_bounds_the_block_it_is_given() {
         use super::super::context_block::Context;
-        use super::super::servers::{Level, Permission, tools};
         let mut world = World::new();
         let (connection, asked) = runtime(Box::new(faithful));
         let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(SecretHost));
         let a = world.a.clone();
-        let names_off = tools(
-            Permission {
-                level: Level::AskBeforeContent,
-                send_names: false,
-            },
-            false,
-        );
-        assert!(!super::super::servers::names_sent(&names_off));
+        let tools = all_tools();
         let bound = bound(&world);
         worker
-            .open(
-                &mut world.index,
-                &a,
-                bound,
-                host_identity(),
-                names_off.clone(),
-            )
+            .open(&mut world.index, &a, bound, host_identity(), tools.clone())
             .unwrap();
         let ticket = worker.ticket(&a).unwrap();
         let given = Context {
@@ -1667,10 +1885,11 @@ mod tests {
             server: Some("web-01".into()),
             account: Some("deploy".into()),
             path: Some("/etc/nginx".into()),
+            accounts: Some(Vec::new()),
         };
         worker
             .send_with(
-                &checks(&world, &names_off),
+                &checks(&world, &tools),
                 &ticket,
                 "Hi",
                 Vec::new(),
@@ -1866,10 +2085,8 @@ mod tests {
         super::super::context_block::Context {
             system: Some("Linux".into()),
             window: Some("files".into()),
-            service: None,
-            server: Some("web-01".into()),
-            account: Some("deploy".into()),
-            path: Some("/srv/demo-pa55word-dir".into()),
+            service: Some("demo-pa55word.service".into()),
+            ..Default::default()
         }
     }
 
@@ -1941,13 +2158,11 @@ mod tests {
         else {
             panic!("a new turn")
         };
-        let names = super::super::servers::names_sent(&ticket.tools);
-        assert!(names, "names on, so only the secret takes the path out");
         let started = written(&asked, "turn/start");
         let block = started[0]["input"][1]["text"].as_str().unwrap();
         assert!(!block.contains("pa55word"), "{block}");
         let expected = super::super::context_block::Context {
-            path: None,
+            service: None,
             ..sent_context()
         };
         assert_eq!(block, expected.text());
@@ -2009,7 +2224,7 @@ mod tests {
                 "call_id": format!("call-{n}"), "session_id": a, "turn_id": turn,
                 "tool_call_id": format!("tc-{n}"), "name": name,
                 "args_digest": args_digest(&args), "args": args, "tools_version": 1,
-                "confirm_required": false, "timeout_ms": 180_000,
+                "confirm_required": name == "arcnix.files.list", "timeout_ms": 180_000,
             });
             worker.on_event(&mut world.index, inbound(g, "peer/tool/call", call));
             for _ in 0..200 {
@@ -2510,36 +2725,24 @@ mod tests {
             worker.send(&checks(&world, &all_tools()), &queued, "hello"),
             Err(SendError::Blocked(Blocked::NotRegistered))
         );
-        let lowered = servers::tools(
-            Permission {
-                level: Level::MetadataOnly,
-                send_names: true,
-            },
-            false,
-        );
-        worker.unregister(&a, &host_identity(), &lowered);
+        let fewer = super::super::session::tests::fewer_tools();
+        worker.unregister(&a, &host_identity(), &fewer);
         assert_eq!(
-            worker.send(&checks(&world, &lowered), &queued, "hello"),
+            worker.send(&checks(&world, &fewer), &queued, "hello"),
             Err(SendError::Blocked(Blocked::NotRegistered))
         );
         let bound = bound(&world);
         worker
-            .open(
-                &mut world.index,
-                &a,
-                bound,
-                host_identity(),
-                lowered.clone(),
-            )
+            .open(&mut world.index, &a, bound, host_identity(), fewer.clone())
             .unwrap();
         assert_eq!(
-            worker.send(&checks(&world, &lowered), &queued, "hello"),
+            worker.send(&checks(&world, &fewer), &queued, "hello"),
             Err(SendError::Blocked(Blocked::Obsolete))
         );
         let current = worker.ticket(&a).unwrap();
         assert_eq!(current.registration.version, 2);
         assert!(matches!(
-            worker.send(&checks(&world, &lowered), &current, "hello"),
+            worker.send(&checks(&world, &fewer), &current, "hello"),
             Ok(Sent::Turn(_))
         ));
         assert_eq!(written(&asked, "turn/start").len(), 1);
@@ -2656,7 +2859,7 @@ mod tests {
             }]
         );
         let results = arrived(&asked, "peer/tool/result", 2);
-        assert_eq!(results[0]["data"], executor::draft_receipt());
+        assert_eq!(results[0]["data"], executor::draft_receipt(false));
         assert_eq!(worker.cards().count(), 0);
     }
 
@@ -2669,13 +2872,7 @@ mod tests {
         let (connection, asked) = runtime(Box::new(faithful));
         let mut worker = Worker::new(Arc::new(connection), &world.snapshot, Arc::new(Host));
         let a = world.a.clone();
-        let tools = super::super::servers::tools(
-            super::super::servers::Permission {
-                level: super::super::servers::Level::AskBeforeContent,
-                send_names: false,
-            },
-            true,
-        );
+        let tools = super::super::servers::tools(true, false);
         let binding = bound(&world);
         worker
             .open(&mut world.index, &a, binding, host_identity(), tools)

@@ -47,7 +47,7 @@ pub(crate) enum Input {
 }
 
 /// What the thread reports.
-enum Report {
+pub(super) enum Report {
     Installed(bool),
     /// The thread accepts input.
     Ready(Sender<Input>),
@@ -57,6 +57,8 @@ enum Report {
     /// Where messages go now; `None` while no runtime runs.
     Destination(Option<Destination>),
     Views(HashMap<String, View>),
+    /// Why no command can run (M2b), when its journal cannot be used.
+    CommandsError(Option<String>),
     /// Each report a panel's command caused carries the panel's revision when it was sent: one
     /// the person has moved on from since (New conversation, another conversation) is ignored
     /// (from 1244aa5).
@@ -101,6 +103,7 @@ fn view_of(view: ConversationView) -> View {
         cards: view.cards.iter().map(CardView::of).collect(),
         questions: view.questions,
         reruns: view.reruns.iter().map(RerunView::of).collect(),
+        runs: view.runs,
         drafts: view.drafts,
         running: view.running,
         registered: view.registered,
@@ -116,12 +119,17 @@ fn server_of(command: &Command) -> Option<&str> {
         | Command::Answer { server, .. }
         | Command::Connected { server, .. }
         | Command::Refresh { server }
+        | Command::CheckRuns { server, .. }
         | Command::Open { server, .. }
         | Command::History { server }
         | Command::Rename { server, .. }
         | Command::Continue { server, .. }
         | Command::Attach { server, .. } => Some(server),
-        Command::Stop { .. } | Command::Decide { .. } | Command::Rerun { .. } => None,
+        Command::Stop { .. }
+        | Command::Decide { .. }
+        | Command::ApproveRun(_)
+        | Command::StopRun { .. }
+        | Command::Rerun { .. } => None,
     }
 }
 
@@ -181,7 +189,8 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
     };
     let tools = super::copilot_reads::tool_host();
     let supervisor = Supervisor::new(owner, settings, Keychain, starter, tools)
-        .with_changes(super::COPILOT_TASKS);
+        .with_changes(super::COPILOT_TASKS)
+        .with_commands(super::COPILOT_COMMANDS);
     serve(supervisor, &sender, &inputs, &report);
 }
 
@@ -212,6 +221,7 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
         });
     };
     let mut shown = None;
+    let mut commands_error = None;
     // Only tests move it, with `Input::Advance`.
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut skew = Duration::ZERO;
@@ -224,6 +234,11 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             report(Report::Phase(phase_of(&state.0)));
             report(Report::Destination(state.1.clone()));
             shown = Some(state);
+        }
+        let error = supervisor.commands_error().map(str::to_owned);
+        if commands_error != error {
+            report(Report::CommandsError(error.clone()));
+            commands_error = error;
         }
         // Whatever changed them: an input, or the periodic work after a timeout.
         if let Some(views) = supervisor.views_changed() {
@@ -342,7 +357,7 @@ fn end_selections(s: &mut State) {
     }
 }
 
-fn apply(s: &mut State, report: Report) {
+pub(super) fn apply(s: &mut State, report: Report) {
     // What decides whether a task proposal is still offered: its runtime and conversations.
     let proposals = matches!(
         report,
@@ -398,7 +413,11 @@ fn apply_report(s: &mut State, report: Report) {
             }
             s.copilot.destination = destination;
         }
-        Report::Views(views) => s.copilot.views = Arc::new(views),
+        Report::CommandsError(error) => s.copilot.commands_error = error,
+        Report::Views(views) => {
+            super::copilot_runs::sweep(&mut s.copilot.runs, &views);
+            s.copilot.views = Arc::new(views);
+        }
         Report::History {
             server,
             revision,
@@ -1432,18 +1451,13 @@ mod tests {
         path
     }
 
-    /// Saves server-1 as `username`, trusted with a synthetic host key, at `level`.
-    fn save_server_as(
-        path: &Path,
-        username: &str,
-        level: arcnix_core::automation::copilot::servers::Level,
-    ) {
-        use arcnix_core::automation::copilot::servers::{self, Permission, set_permission};
+    /// Saves server-1 as `username`, trusted with a synthetic host key.
+    fn save_server_as(path: &Path, username: &str) {
         use arcnix_core::config::model::ServerProfile;
         use arcnix_core::config::store::ConfigStore;
         let store = ConfigStore::at(path.to_path_buf());
         let mut config = store.load().unwrap();
-        let mut profile = ServerProfile {
+        let profile = ServerProfile {
             id: "server-1".into(),
             name: "Web".into(),
             host: "web-01.example.net".into(),
@@ -1458,12 +1472,6 @@ mod tests {
                 .trust_host(&profile.host, 22, &format!("SHA256:{key}"))
                 .unwrap();
         }
-        let identity = servers::identity(&config, &profile).unwrap();
-        let permission = Permission {
-            level,
-            send_names: true,
-        };
-        set_permission(&mut profile, &identity, permission);
         config.servers.retain(|p| p.id != profile.id);
         config.servers.push(profile);
         store.save(&config).unwrap();
@@ -1497,14 +1505,13 @@ mod tests {
     fn held_server_reads_never_hold_up_the_thread() {
         use arcnix_core::automation::copilot::connection::Inbound;
         use arcnix_core::automation::copilot::executor::{Identity, TURN_MAX_CALLS};
-        use arcnix_core::automation::copilot::servers::Level;
         use arcnix_core::automation::copilot::testing::{Gate, Scripted, until};
         use serde_json::json;
 
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("apps").join("octos");
         let path = settings_at(root.path(), "http://127.0.0.1:9/v1");
-        save_server_as(&path, "deploy", Level::AskBeforeContent);
+        save_server_as(&path, "deploy");
 
         let scripted = Scripted::default();
         let gate = Arc::new(Gate::default());
@@ -1697,7 +1704,6 @@ mod tests {
     #[test]
     fn held_server_reads_leave_consent_expiry_and_stop_working() {
         use arcnix_core::automation::copilot::connection::Inbound;
-        use arcnix_core::automation::copilot::servers::Level;
         use arcnix_core::automation::copilot::testing::{Gate, Scripted, until};
         use arcnix_core::automation::copilot::worker::{RERUN_TTL, TURN_MAX_DURATION};
         use serde_json::json;
@@ -1705,7 +1711,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("apps").join("octos");
         let path = settings_at(root.path(), "http://127.0.0.1:9/v1");
-        save_server_as(&path, "deploy", Level::AskBeforeContent);
+        save_server_as(&path, "deploy");
         let scripted = Scripted::default();
         let gate = Arc::new(Gate::default());
         let (sender, inputs) = mpsc::channel();
@@ -1919,7 +1925,6 @@ mod tests {
     fn the_thread_binds_messages_and_reports_idle_changes() {
         use std::sync::Mutex;
 
-        use arcnix_core::automation::copilot::servers::Level;
         use arcnix_core::automation::copilot::settings::{Expected, current, save_settings};
         use arcnix_core::automation::copilot::worker::Item;
         use arcnix_core::software::octos;
@@ -1937,7 +1942,7 @@ mod tests {
             .unwrap();
         assert_eq!(octos::installed(&base).as_ref(), Some(&component));
         let path = settings_at(root.path(), &a.url);
-        let save_server = |username: &str| save_server_as(&path, username, Level::MetadataOnly);
+        let save_server = |username: &str| save_server_as(&path, username);
         save_server("deploy");
 
         let package = Package {

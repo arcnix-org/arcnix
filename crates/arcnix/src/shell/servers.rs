@@ -1022,7 +1022,6 @@ fn server_dialog(ui: Ui) -> impl Widget {
         preferences_ui::server_files(ui.clone()),
         preferences_ui::server_connection(ui.clone()),
         server_labels_ui::editor(ui.clone()),
-        COPILOT_PREVIEW.then(|| copilot_servers_ui::editor_tab(ui.clone())),
     ));
     modal(
         ui.clone(),

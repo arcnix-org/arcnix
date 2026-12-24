@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::canonical::canonical;
-use super::executor::{Fetch, Identity, Kind, Link, ReadTicket, ToolHost};
+use super::executor::{Fetch, Handled, Identity, Kind, Link, Output, ReadTicket, RunEnd, ToolHost};
 
 /// Reads a lane holds, the one in progress included (owner decision D2: one running, four
 /// waiting).
@@ -58,6 +58,43 @@ const RECHECK: Duration = Duration::from_millis(50);
 pub struct ReadDone {
     pub ticket: ReadTicket,
     pub result: Result<Value, Kind>,
+}
+
+/// An approved command that ended (M2b). Its call was already answered and its end journaled, on
+/// the thread it ran on; this only tells the panel.
+#[derive(Debug)]
+pub struct RunDone {
+    pub session_id: String,
+    pub call_id: String,
+    pub handled: Handled,
+    pub end: RunEnd,
+    pub output: Output,
+}
+
+/// What happened to an approved command, for the panel.
+#[derive(Debug)]
+pub enum RunNews {
+    /// It was sent.
+    Sent {
+        session_id: String,
+        call_id: String,
+    },
+    Ended(RunDone),
+}
+impl RunNews {
+    /// Its session and call.
+    pub fn of(&self) -> (String, String) {
+        let (Self::Sent {
+            session_id,
+            call_id,
+        }
+        | Self::Ended(RunDone {
+            session_id,
+            call_id,
+            ..
+        })) = self;
+        (session_id.clone(), call_id.clone())
+    }
 }
 
 /// A lane per identity: server, account, SSH connection generation and the identity it
@@ -106,6 +143,8 @@ struct Shared<H> {
     threads: AtomicUsize,
     next: AtomicU64,
     ready: Mutex<VecDeque<ReadDone>>,
+    /// News of commands. The person approved each, so there are few.
+    runs: Mutex<Vec<RunNews>>,
     room: Condvar,
     /// Whether a wakeup is on its way: one is enough however many results wait.
     signalled: AtomicBool,
@@ -170,6 +209,7 @@ impl<H: ToolHost> Pool<H> {
                 threads: AtomicUsize::new(0),
                 next: AtomicU64::new(1),
                 ready: Mutex::new(VecDeque::new()),
+                runs: Mutex::new(Vec::new()),
                 room: Condvar::new(),
                 signalled: AtomicBool::new(false),
                 waker: Mutex::new(None),
@@ -189,7 +229,13 @@ impl<H: ToolHost> Pool<H> {
             .waker
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(waker));
-        if !self.shared.ready().is_empty() {
+        let runs = !self
+            .shared
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if runs || !self.shared.ready().is_empty() {
             self.shared.signalled.store(false, Ordering::Release);
             self.shared.wake();
         }
@@ -209,6 +255,30 @@ impl<H: ToolHost> Pool<H> {
             self.shared.wake();
         }
         taken
+    }
+
+    /// Keeps news of a command until the copilot's thread takes it, and wakes that thread.
+    pub fn run_news(&self, news: RunNews) {
+        let mut runs = self
+            .shared
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        runs.push(news);
+        drop(runs);
+        self.shared.wake();
+    }
+
+    /// The news of commands since the last call, in order. Called after [`Self::take_ready`], which
+    /// lets the next one wake the thread again.
+    pub fn take_runs(&self) -> Vec<RunNews> {
+        std::mem::take(
+            &mut *self
+                .shared
+                .runs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Results waiting to be taken.

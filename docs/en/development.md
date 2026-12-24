@@ -81,6 +81,43 @@ The UI and state logic are written in Rust, and Glory Wry uses the system WebVie
 
 The copilot runs the Octos runtime as a local component. `crates/arcnix-core/src/software/octos.rs` pins the official release [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1) from octos-build: for each published platform, the file, size and SHA-256 from the release's `arcnix-pin.txt`. Only macOS ARM64 is published so far. There, the runtime is downloaded from that release, checked against the pin and installed under `apps/octos` in the local data folder. Other platforms have no package to download yet; debug builds can install a local one, as below. Pin a platform only after its package is published.
 
+### Copilot authorization
+
+No server has copilot settings of its own. On every server whose host key you trust, the copilot has the same tools, and you decide when it asks:
+
+| What | When it happens |
+| --- | --- |
+| Look up processes, services, disks and the kind of window in focus | At once, redacted. It holds no server name, and the fields for accounts (other than `root`) and paths (other than `/`) hold aliases. The names of processes and services are sent. Arcnix hides the account names it recognizes in service names, but not every one, and none in process names |
+| List a folder; read a file, logs or a terminal | Arcnix may read and redact it on your computer at once. Nothing of it is sent to the AI provider unless you allow it, each time, from a card that shows exactly what would be sent |
+| Suggest a command (`arcnix.command.draft`) | At once. It is only text to copy: nothing runs and nothing waits for approval |
+| Propose a task (`arcnix.task.propose`) | At once, as a card. It runs only if you review it and start it |
+| Run a command (`arcnix.server.run`) | Only after you approve exactly that command |
+
+The provider and model in Settings are the only choices to make. The build features below still decide whether task proposals and commands exist at all.
+
+**Read first, then ask.** Asking is about sending, not about reading. To show you exactly what would be sent, Arcnix reads the folder, file, logs or terminal over your own connection first, and redacts the secrets it recognizes. If you decline, what was read is dropped and the model is told only that you declined. For a command, only the account's user id is read before the card opens.
+
+**Account names in service names.** This is a best effort, not a guarantee. A service name can hold an account name, as in `syncthing@alice.service`. What the copilot gets by itself, in a services list, a service's status or the context of a message, has a placeholder there, such as `syncthing@concealed-1f2e3d4c.service`. The service, its state and the rest of the name stay. Hidden are:
+
+- the instance of a template service, whatever it is, except terminals (`getty@tty1`), root's id and Debian's default PostgreSQL cluster (`postgresql@16-main`);
+- any account of the server that is a word of the name, as in `backup-alice.service`. Arcnix reads the list of accounts together with the services, and never sends it.
+
+The copilot can use a placeholder in its other tools, commands and scripts included. Arcnix puts the real name back before it reads, and shows it on the card, so you approve the real command. A placeholder lasts until Arcnix or the copilot restarts; an older one is refused, and the copilot is told to list the services again. If the accounts cannot be read, no services list is sent. `names.rs` holds these rules.
+
+What it misses. An account run together with another word (`alicebackup.service`), or one the server does not list, such as a directory account, is not recognized outside an instance. A service named after a stock account loses that word too: with an account `ubuntu`, `ubuntu-advantage.service` becomes `concealed-…-advantage.service`. The names of processes are sent as they are, whatever they contain. Do not rely on this to keep an account name from the provider.
+
+**Suggest or run.** When you ask the copilot to run something, it should call `arcnix.server.run`, which opens the approval card. When you ask how to do something, it should suggest a command. The tools' descriptions say so, and the answer to a suggestion tells the model that nothing ran, that nothing waits for approval, and which tool to use if you did ask to run it. What a model writes is still up to the model, so the panel says it too: a suggested command is marked **Not run, and not waiting for approval**, and only a card with **Run** is a request.
+
+**Settings from earlier builds.** Earlier previews saved an access level, a names switch and a commands switch for each server (`copilot` and `copilot_commands` in the configuration). They are ignored, whatever they hold, and left out the next time the configuration is saved. They never count as approval.
+
+A server that was set to **Off** or **Metadata only** therefore has the tools above like any other, and nothing announces it. There is no switch to turn the copilot off for one server. What that means in practice:
+
+- Nothing about a server is sent until you send a message in a conversation of that server.
+- From then on, the redacted lookups in the first row happen by themselves. Everything else still asks.
+- An earlier build does not get its choices back once this one has saved the configuration: it starts from its own defaults, which are not **Off**.
+
+These settings only ever existed in previews, so there is no migration step and no notice in the app.
+
 ### Copilot task proposals (M2a preview)
 
 The `copilot-tasks` feature lets the copilot prepare a server task for you to review. It is off in every release and independent of `copilot-preview`, so removing the preview gate never enables it. Build both to try it:
@@ -89,7 +126,7 @@ The `copilot-tasks` feature lets the copilot prepare a server task for you to re
 cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
 ```
 
-Task proposals need no permission of their own. On a trusted server at the default Copilot access, **Ask before reading content**, the copilot can call `arcnix.task.propose`; at **Metadata only** and **Off** it cannot. The proposal appears as a card marked **Not run**. **Review task…** opens the usual script dialog for that server only, with the script editable. The copilot cannot run the task: nothing runs until you check the targets and start the task yourself. Your start authorizes that task once, on that server, and nothing after it. The proposal is checked again at each step: the same server shown, connected as it was when proposed, and still at a level that allows task proposals.
+The copilot can call `arcnix.task.propose` on every trusted server. The proposal appears as a card marked **Not run**. **Review task…** opens the usual script dialog for that server only, with the script editable. The copilot cannot run the task: nothing runs until you check the targets and start the task yourself. Your start authorizes that task once, on that server, and nothing after it. The proposal is checked again at each step: the same server shown, and connected as it was when proposed.
 
 Each card shows the proposal's state:
 
@@ -98,13 +135,65 @@ Each card shows the proposal's state:
 - **Checked**: its target was checked, and the task waits for your start.
 - **Submitted**: you started the task. Starting it consumes the proposal, so it never starts another task. **View task** opens the task record, which shows how it ran.
 - **Dismissed**: you dismissed it.
-- **Expired**: it is no longer valid. This happens after a runtime restart or a provider change, a revoked conversation, a lowered level, or a change to the connection, account or host key. Undoing the change does not revive it.
+- **Expired**: it is no longer valid. This happens after a runtime restart or a provider change, a revoked conversation, or a change to the connection, account or host key. Undoing the change does not revive it.
 
 When a proposed task will run as root, the dialog says so with the server and account, and so does the start button's area. This covers an administrator task, whether or not sudo asks for a password, and a root account.
 
-The model is told only that the proposal was shown and that nothing ran. Without the feature, no level offers task proposals.
+The model is told only that the proposal was shown and that nothing ran. Without the feature, there are no task proposals.
 
-Earlier M2a previews had a separate level, Ask before changes, saved as `ask_before_changes`. It is now read as Ask before reading content, and the next save of the configuration writes `ask_before_content`. The names switch and the other levels are unchanged. Builds from before M2a still can't read a file that contains `ask_before_changes`: save it once with a current build first, for example by saving any server or setting.
+### Copilot commands (M2b preview)
+
+The `copilot-commands` feature lets the copilot ask to run one command on a server. It is off in every release, and neither `copilot-preview` nor `copilot-tasks` enables it.
+
+**Approval.** A request appears as a card in the conversation, with the exact command, its purpose, the account, the server with its full host and SSH port, and the time limit. Before the card opens, Arcnix reads the account's effective user id. The card warns when that is 0, whatever the account is called, and when the command runs through sudo. If the server does not tell the id, the card says that the command may run as root. **Run** approves that card once. Nothing approves a command automatically, and the copilot can never approve its own request.
+
+**Administrator.** Arcnix tries sudo without a password first, and asks for one only if sudo wants it. The password goes to sudo on the server, and is never sent to the model, saved or logged. Until sudo has accepted it, the command has not been sent.
+
+**Result.** The card then shows what became of the command. The model gets the exit status, duration and output sizes. The output stays in Arcnix, up to the last 64 KB of each stream. **Attach to message** adds it to your next message as an attachment: redacted, shown to you before you send it, and bound to the current provider and server.
+
+**Unknown outcomes.** If no result can be proven, the card says **Outcome unknown**. That happens when you stop waiting, the time limit passes, the connection is lost, or the server's reports contradict each other. Stopping only ends the wait: the command may go on. The same command cannot be approved again on that server until you press **I checked it**, which approves nothing by itself. Output shown beside an unknown outcome is marked as possibly incomplete, and an attachment made from it says so too, in its first line and on its chip. The record of an unknown outcome is kept for 7 days.
+
+#### How it works
+
+In `crates/arcnix-core/src/automation/copilot/`:
+
+- `servers.rs`: the server's identity and the tools every session registers. A card is bound to that identity and to the connection it was asked on, so a reconnect, a restart, or a changed address, account, host key or provider closes it for good.
+- `executor/runs.rs`: the approval and the one step that sends a command. A ticket only names its approval. The server, the privilege and the timeout come from the approved record, whose digest is computed again before anything is sent. The digest also covers the address and the account's privilege as the card showed them. The step also reads the saved configuration and syncs the journal first.
+- `journal.rs`: `apps/octos/journal/commands.jsonl`, with digests, states, times, exit codes and sizes. It never holds a command, output or a password.
+- `server_runs.rs`: reads the account's effective user id for the card, within 5 seconds, and runs a fixed helper on the server. It signs in first, then reads a random key and the command. Only an end it reports with that key counts, so a command cannot imitate the report by printing it. An SSH exit status that contradicts the report makes the outcome unknown.
+
+Two decisions behind this:
+
+- When Octos asks to repeat a command whose outcome is unknown, its own question comes first and Arcnix's card second. The extra card stays: Octos's question approves nothing.
+- All servers share one journal. Entries are told apart by the server's identity, so an unknown outcome on one server never blocks another.
+
+The report's key protects against what a command prints. It does not protect against a server that is itself hostile: root, or the same account through a debugger, can read the helper's memory. Such a server can lie about any result, and about the account's user id.
+
+#### Tests
+
+`tools/command_fixture.py` is a loopback SSH server that runs commands in a real shell. Every test account gets an empty home of its own, so tests share nothing and delete nothing. `tools/copilot_command_vm.py` creates a disposable Ubuntu VM with real sshd and sudo ([Multipass](https://multipass.run) required). It only ever touches the VM it made.
+
+```bash
+python tools/command_fixture.py --ready artifacts/command-fixture.json
+ARCNIX_TEST_COMMAND_FIXTURE=$PWD/artifacts/command-fixture.json cargo test --locked -p arcnix-core --test copilot_commands_integration -- --ignored
+
+python tools/copilot_command_vm.py up --ready artifacts/command-vm.json
+ARCNIX_TEST_COMMAND_VM=$PWD/artifacts/command-vm.json cargo test --locked -p arcnix-core --test copilot_commands_vm -- --ignored
+```
+
+Run mutation tests on a copy of the source with a Cargo target directory of its own. A mutated build in the shared target directory can leave stale artifacts, and later tests then run the mutated code.
+
+#### Trying it (M2b Preview 1)
+
+On a Mac with Multipass and Rust:
+
+```bash
+python3 tools/copilot_preview.py
+```
+
+It prepares the VM, prints the password of each account and starts the app with a configuration of its own, which lists those accounts: `deploy` (sudo with its password), `free` (sudo without one), `denied` (no sudo), `noterm` (sudo only from a terminal), `root`, `ops` (user id 0 under another name) and `opaque` (does not tell its user id). It uses a runtime package in `artifacts/` if there is one. Its keychain entries are its own too, through `ARCNIX_KEYCHAIN_SCOPE`, which works in development builds only: without it, an API key you save would replace the installed app's.
+
+When you are done, `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` deletes the VM. Delete `artifacts/m2b-preview` and the keychain entries ending in `(m2b-preview)` too.
 
 ### Copilot preview on Windows x64
 
@@ -115,7 +204,7 @@ $env:ARCNIX_OCTOS_PACKAGE = (Resolve-Path .\octos-2.1.0-1-windows-x64.zip).Path
 cargo run --locked -p arcnix --features copilot-preview
 ```
 
-Choose a provider and model in Settings, connect to a trusted server with Copilot enabled, then open Copilot. The first open installs the runtime under `apps/octos` in the local data folder. Subsequent opens reuse it. Only debug builds accept the local archive override. This preview supports chat. Server reads are still unavailable.
+Choose a provider and model in Settings, connect to a trusted server, then open Copilot. The first open installs the runtime under `apps/octos` in the local data folder. Subsequent opens reuse it. Only debug builds accept the local archive override. This preview supports chat. Server reads are still unavailable.
 
 To verify the package with fake credentials and loopback providers, run these commands after closing the test window.
 

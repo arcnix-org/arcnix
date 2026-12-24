@@ -1,5 +1,16 @@
 # 0.1 Validation Log
 
+## Copilot Commands and Authorization, M2b (2026-12-22)
+
+**Acceptance (Preview 2): automated integration testing at the level of the panel.** On commit `af4d734`, with a real DeepSeek model, the pinned Octos 2.1.0 runtime and an Ubuntu VM over SSH. All four scenarios passed: a command suggestion, an approved command, a declined command, and approval before a file's content is sent. It was not a manual acceptance of the graphical interface, and the repository owner did not perform one. The simplified permission model and the choice between suggesting and running worked as intended.
+
+**Changed after that acceptance**, and covered only by the automated checks below: the account names Arcnix recognizes within service names are hidden from what the copilot gets by itself, the privacy texts say that Arcnix may read and redact before it asks, and the migration notes are complete.
+
+**Automated checks** on macOS ARM64, all passed: 842 core tests, 324 desktop tests in each of the four feature sets, 11 read tests and 9 command tests against loopback SSH servers, 6 tests against the Ubuntu VM with real sshd, sudo and systemd, 5 against the pinned Octos runtime, and the panel end to end. The model in these tests is scripted.
+
+- New tests cover which parts of a service name are hidden, a later call with a placeholder (status, logs, suggestion, approved command), an outdated placeholder, a services list without the server's accounts, and the context of a message. One lists the real systemd services of the Ubuntu VM.
+- Not tested: these last changes with a live model, and the account list of a real Windows server. On macOS only the account command itself was run, on this Mac.
+
 ## 0.2.0 Cross-Platform Release Preparation (2026-11-16)
 
 The first four-platform release build found a target-type ambiguity when comparing `u64` with GLib `ULong` during the Linux ARM64 desktop compile, at the keep-alive time check in `preferences_ui.rs`; the workflow was `43788777579` and the job was `133043437903`. No release had been created yet, and that run was stopped. The conversion is now written explicitly as `u64::from(seconds)`, preserving the original time value and the disabled semantics. Regular Linux CI was also extended to full-workspace Clippy/tests, installing the same GTK/WebKit dependencies as the release workflow first, so that the desktop compile is checked before any subsequent release tag is created.
