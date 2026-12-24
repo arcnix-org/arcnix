@@ -173,16 +173,14 @@ set `publish = false` in their Cargo manifests.
 
 ## Copilot release candidate
 
-For the first release with Copilot. Everything here is checked by hand on a Mac with Apple silicon,
-on the disk image of the candidate. **None of it has been done yet.**
+The candidate is `0.8.0-rc.1`. The manual checks below still need the packaged application.
 
 ### Before the tag
 
 - [ ] The Copilot stack up to #275, #273 and the release preparation are merged into `main` with
       merge commits, and CI passes there, including "Copilot release build (Apple silicon)".
-- [ ] The version is changed in the three places [above](#publish-a-version), and the
-      `未发布` heading in `CHANGELOG.md` becomes the version and date.
-- [ ] `python3 tools/check_release.py vVERSION` passes (Python 3.11 or later).
+- [x] The workspace, internal dependency, lockfile and changelog use `0.8.0-rc.1`.
+- [x] `python3 tools/check_release.py v0.8.0-rc.1` passes (Python 3.11 or later).
 
 A candidate such as `v0.8.0-rc.1` needs that exact version in the manifests, and the final release
 needs another change to `0.8.0`. The tag builds all five platforms and publishes them as a
@@ -192,7 +190,8 @@ version, and has to install it by hand.
 
 ### Upgrade from 0.7.4
 
-Use an account or a Mac with test servers and a test API key.
+Use a separate macOS account or Mac with test servers and a test API key. A release build ignores
+`ARCNIX_KEYCHAIN_SCOPE`. A separate configuration file still uses the same Keychain entries.
 
 - [ ] In 0.7.4, save a server with a password, one with a key passphrase, and a DeepSeek key.
       Check that connecting and Ask work. Keep a copy of the configuration file.
