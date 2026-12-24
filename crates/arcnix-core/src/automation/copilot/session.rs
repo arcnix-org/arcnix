@@ -82,6 +82,16 @@ fn declaration(tool: &str, class: ToolClass, runs: bool, place: Place) -> Value 
             "The running processes, after the person allows it. It can show which apps they use."
         );
     }
+    // Written for a server's SSH account, where sudo is another choice.
+    if place == Place::Computer && tool == super::servers::RUN_TOOL {
+        declaration["description"] = json!(LOCAL_RUN);
+        if let Some(properties) = declaration
+            .pointer_mut("/input_schema/properties")
+            .and_then(Value::as_object_mut)
+        {
+            properties.remove("administrator");
+        }
+    }
     let path = match place {
         Place::Server => None,
         Place::Computer => Some(
@@ -99,6 +109,9 @@ fn declaration(tool: &str, class: ToolClass, runs: bool, place: Place) -> Value 
     }
     declaration
 }
+
+/// What `arcnix.server.run` is on this computer.
+const LOCAL_RUN: &str = "Run one command on this computer, once the person approves it. Use it whenever the person asks you to run or execute a command: call it straight away, without suggesting the command or asking for approval in your reply first. The call itself shows the person exactly this command and asks for approval, and only this call does: never say that a command is waiting for approval unless you made it. When the person only asks how to do something, use arcnix_command_draft instead. An approved command runs once, in zsh without startup files, in the person's home folder, with no terminal and no input. Never as administrator: no sudo, and nothing that asks for a password; suggest such a command with arcnix_command_draft. One command runs at a time, and what it leaves running in the background is ended with it. You get its exit code, duration and output sizes, never its output. Never repeat a command whose outcome is unknown.";
 
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({

@@ -3,16 +3,21 @@
 //! of its workspace, and answered by nothing once that ended.
 //!
 //! An opener is made by the desktop when the workspace opens. It holds no secret: Arcnix signs in
-//! to nothing here. It runs no command and saves no edit, whatever is asked of it: those keep the
-//! refusals [`Connect`] gives by default.
+//! to nothing here. It saves no edit, whatever is asked of it, and runs a command only on this Mac
+//! and only once it was given [`LocalCommands`]: all else keeps the refusals [`Connect`] gives by
+//! default.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use serde_json::Value;
 
+use super::args::Args;
 use super::executor::{Fetch, Identity};
+#[cfg(target_os = "macos")]
+use super::executor::{Kind, Output, Run, RunEnd};
 use super::local_files::Guard;
+use super::local_runs::LocalCommands;
 use super::locals::{Local, Site};
 use super::server_reads::{Connect, Interrupt};
 
@@ -26,6 +31,11 @@ pub struct LocalOpener {
         allow(dead_code, reason = "reads files on macOS only")
     )]
     guard: Arc<Guard>,
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "runs commands on macOS only")
+    )]
+    commands: Option<Arc<LocalCommands>>,
 }
 
 impl LocalOpener {
@@ -37,7 +47,16 @@ impl LocalOpener {
             local,
             generation,
             guard,
+            commands: None,
         }
+    }
+
+    /// Lets it run approved commands, if its place takes any: a distribution never does, and this
+    /// computer only while its desktop is open in Read-write mode.
+    #[must_use]
+    pub fn with_commands(mut self, commands: Option<Arc<LocalCommands>>) -> Self {
+        self.commands = commands.filter(|_| self.local.takes_commands());
+        self
     }
 }
 
@@ -76,6 +95,14 @@ impl Connect for LocalOpener {
             return Err("The read is no longer wanted.".into());
         }
         match self.local.site {
+            // Asked before a command's card: whether it may have one at all.
+            _ if self.commands.is_none() && matches!(read.args, Args::Run { .. }) => {
+                Err(super::local_runs::NO_COMMANDS.into())
+            }
+            #[cfg(target_os = "macos")]
+            Site::Computer if matches!(read.args, Args::Run { .. }) => {
+                super::local_runs::account(read.args, self.local.uid())
+            }
             #[cfg(target_os = "macos")]
             Site::Computer => computer::read(&self.guard, read, &active),
             #[cfg(not(target_os = "macos"))]
@@ -96,6 +123,14 @@ impl Connect for LocalOpener {
             }
             #[cfg(not(windows))]
             Site::Wsl(_) => Err(NOT_HERE.into()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run(&self, _: &mut LocalSession, run: &Run<'_>) -> (RunEnd, Output) {
+        match &self.commands {
+            Some(commands) => commands.run(run, self.local.uid()),
+            None => (RunEnd::Refused(Kind::NotRun), Output::default()),
         }
     }
 

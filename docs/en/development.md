@@ -285,7 +285,7 @@ What limits a turn today: 24 tool calls, 512 KiB of results and 20 minutes. Each
 
 ### Copilot on this computer (M3b, in progress)
 
-The `copilot-local` feature lets the copilot work with the computer Arcnix runs on, from its local desktop. It is off in every release, no other feature enables it, and it needs `copilot-preview`:
+The `copilot-local` feature lets the copilot read from the computer Arcnix runs on, from its local desktop. It is off in every release, no other feature enables it, and it needs `copilot-preview`:
 
 ```sh
 cargo run --locked -p arcnix --features copilot-preview,copilot-local
@@ -297,7 +297,7 @@ On this Mac, and in a WSL distribution opened directly on Windows, the copilot r
 
 **Ends when you leave.** The copilot works with this computer, or a distribution, only while its workspace is in front. When you switch to a server or close the desktop, waiting cards end and results that were not sent yet are dropped. Coming back starts anew. Servers keep their connection when you switch, as before.
 
-**Fewer tools.** A local conversation registers its own list of tools, whatever else the build allows for servers. It never includes commands, file edits or task proposals, and the check just before a command or edit is sent knows only saved servers.
+**Fewer tools.** A local conversation registers its own list of tools, whatever else the build allows for servers. It never includes file edits or task proposals, and commands only on this Mac, in a build with the separate feature below.
 
 **Never read.** Arcnix refuses some files before anything of them is shown or sent, also through **Ask Copilot**: its own folders (settings, conversations, the journal, the runtime, its log), wherever this window keeps them; keychains and password managers; browser profiles; mail and messages; SSH keys; and the usual credential files of cloud, Git, container, package and database tools. The list is in `copilot/local_files.rs`. It is a list of known places and cannot name every secret, so what is read is also redacted and shown to you first.
 
@@ -314,6 +314,46 @@ On this Mac, and in a WSL distribution opened directly on Windows, the copilot r
 **WSL: Windows files.** A distribution sees the Windows drives, so the never-read list also covers Windows' places for credentials, browser profiles and mail, and Arcnix's own Windows folders wherever the drives are mounted. Short names such as `APPDAT~1` are refused, because the path does not tell what they stand for. Folders on Windows drives can be listed, but their files are not read: whether such a file has other names (hard links) cannot be told reliably yet. Files are read only from Linux file systems known to count names. A folder that an administrator of the distribution mounted a second time under another name is not recognized.
 
 `copilot/locals.rs` makes the identities, words and tool lists, `copilot/local_reads.rs` is the reads' side of the connection, `copilot/distribution.rs` reads inside WSL, and `copilot_local.rs` in the app follows which place is in front.
+
+### Approved commands on this Mac (M3b, in progress)
+
+The `copilot-local-commands` feature lets the copilot ask to run a command on the Mac Arcnix runs on. It is off in every release, no other feature enables it, and it does nothing without `copilot-local`. **In WSL no command ever runs**, whatever the build:
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-local-commands
+```
+
+**Only in Read-write mode.** The local desktop's own mode decides. In Read-only mode the copilot keeps its conversations, reads and command suggestions, but the command tool is not registered, and the code that runs commands has nothing to run one with. Changing the mode ends waiting cards, and going back does not revive them.
+
+**One approval, one run.** It goes the way of a command on a server: the card shows the exact command, the approval holds for that command, this computer and account, and the journal is written before anything runs. Leaving the desktop ends a waiting card. Nothing is tried again by itself. One command runs at a time, and an approval given while another runs is used up without running anything.
+
+**No sandbox.** A command runs as your user account and can do whatever that account can, with the macOS permissions Arcnix has. It can read, change, delete or send your files, Arcnix's own data and saved keys, also the files the copilot's reads refuse. The card says so each time.
+
+**No administrator commands.** The tool has no such option, and a command that names `sudo`, `doas`, `su` or AppleScript's "with administrator privileges" gets no card: the copilot can only suggest it. This reads words and is no barrier: a script or program the command starts can still become administrator, for example where your account may use `sudo` without a password. The card says so, and tells you to refuse any request for a password or Touch ID. There is no terminal that could ask for one.
+
+**How it runs.** In `zsh` without startup files, in your home folder, with a small environment that Arcnix makes, and no input. When the command ends, everything still in its process group is ended too. Something that detaches itself into its own session goes on.
+
+**Its end is known or unknown, nothing between.** Arcnix is the parent, so macOS says how the command ended. When you stop it, or its time is up, Arcnix ends the group and the outcome is unknown, because part of it may have taken effect. The panel's activity log lists how each command here ended, never the command itself.
+
+**Quitting Arcnix ends the command.** That covers Quit, logging out, closing the window and the exit for an update. Nothing new runs from then on, and the running command's group is asked to end and killed after two seconds. Arcnix waits for that for at most five seconds. The next start shows the outcome as unknown and runs nothing again. If Arcnix crashes, is force-quit or is ended by a signal, such as Ctrl-C under `cargo run`, the command goes on. Its outcome is then unknown too, and what it changed is not noticed.
+
+**Output stays here.** The copilot gets the exit code, the duration and the sizes. You can attach the output to a message. The provider keys used since Arcnix started are taken out of it first, but only as they are written: a command could print one in another form.
+
+**The key relay is always on in such a build**, because a command could read the key from the runtime's environment.
+
+**Arcnix's own data is compared** before and after each command:
+
+- settings, servers and trusted host keys;
+- the list of conversations and the activity log;
+- the runtime with its configuration, and the Arcnix program.
+
+Arcnix notes what it writes itself, so its own changes meanwhile are expected. Any other change stops the copilot. The panel says what changed, and the copilot starts again only when you press **Restart** there. Opening the panel, Ask Copilot, changed settings and restarting Arcnix do not end this stop: it is kept in `safety-stop.json` in the copilot's folder. This notices a change, it does not prevent or undo one, and it has limits:
+
+- A second Arcnix window that saves settings meanwhile counts as another program.
+- Changes to the conversations' texts, which are the runtime's own files, and to the Keychain are not noticed.
+- Neither is a change made later by something the command left behind.
+
+The code is in `copilot/local_runs.rs` and `copilot/protected.rs`.
 
 ### Copilot's key relay (prototype)
 

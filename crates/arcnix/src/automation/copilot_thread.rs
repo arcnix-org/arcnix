@@ -17,6 +17,7 @@ use arcnix_core::automation::copilot::host::{
     Command, ConversationView, Destination, Done, Listed,
 };
 use arcnix_core::automation::copilot::journal::Log;
+use arcnix_core::automation::copilot::locals::Local;
 use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
 use arcnix_core::automation::copilot::servers::Identity;
 use arcnix_core::automation::copilot::settings::KeyStore;
@@ -37,8 +38,10 @@ pub(crate) enum Input {
     /// Server reads finished: their results wait in the reader pool, bounded, until taken. One
     /// wakeup stands for however many wait.
     ReadsReady,
-    /// The person asked to start again after a stop or failure.
-    Restart,
+    /// The panel was opened: start again after a failure, unless only the person may end it.
+    Open,
+    /// The person pressed Restart, next to the reason it carries.
+    Restart(String),
     /// Ends the loop; in the app it runs until the app exits.
     #[cfg(test)]
     Quit,
@@ -198,7 +201,8 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
         .with_changes(super::COPILOT_TASKS)
         .with_commands(super::COPILOT_COMMANDS)
         .with_edits(super::COPILOT_EDITS)
-        .with_locals(super::copilot_local::LOCAL);
+        .with_locals(super::copilot_local::LOCAL)
+        .with_local_commands(super::copilot_local::commands());
     serve(supervisor, &sender, &inputs, &report);
 }
 
@@ -335,8 +339,11 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             Ok(Input::ReadsReady) => {
                 supervisor.on_reads_ready();
             }
-            Ok(Input::Restart) => {
-                let _ = supervisor.restart();
+            Ok(Input::Open) => {
+                let _ = supervisor.open();
+            }
+            Ok(Input::Restart(seen)) => {
+                let _ = supervisor.restart(&seen);
             }
             #[cfg(test)]
             Ok(Input::Quit) => break,
@@ -506,8 +513,9 @@ fn apply_report(s: &mut State, report: Report) {
 }
 
 /// A server's SSH connection: its generation (the session's epoch, which every connect advances)
-/// and the server identity it authenticated.
-pub(crate) type Connection = (u64, Option<Identity>);
+/// and the server identity it authenticated. For a local place, also what it is now: its desktop's
+/// mode can change.
+pub(crate) type Connection = (u64, Option<Identity>, Option<Local>);
 
 /// Each connected server's SSH connection.
 fn connections(s: &State) -> HashMap<String, Connection> {
@@ -517,14 +525,15 @@ fn connections(s: &State) -> HashMap<String, Connection> {
         // A local place is connected only while it is shown.
         .filter(|session| session.connected && session.copilot_local.is_none())
         .filter_map(|session| {
-            let connection = (session.epoch, session.authenticated.clone());
+            let connection = (session.epoch, session.authenticated.clone(), None);
             Some((session.selected.clone()?, connection))
         })
         .collect();
     if super::copilot_local::selected_connected(s)
         && let Some(server) = &s.selected
     {
-        connections.insert(server.clone(), (s.epoch, s.authenticated.clone()));
+        let local = super::copilot_local::shown(s, server);
+        connections.insert(server.clone(), (s.epoch, s.authenticated.clone(), local));
     }
     connections
 }
@@ -548,21 +557,21 @@ pub(super) fn connection_changes(s: &mut State) -> Vec<Command> {
                 .map(|server| (server.clone(), None)),
         )
         .collect();
-    changes.sort();
+    changes.sort_by(|a, b| a.0.cmp(&b.0));
     changes
         .into_iter()
         .flat_map(|(server, connection)| {
-            // What a local place is goes before its connection.
-            let local = super::copilot_local::shown(s, &server)
-                .filter(|_| connection.is_some())
-                .map(|local| Command::Local {
-                    server: server.clone(),
-                    local: local.clone(),
-                });
-            let (generation, authenticated) = match connection {
-                Some((generation, authenticated)) => (Some(generation), authenticated),
-                None => (None, None),
+            let (generation, authenticated, local) = match connection {
+                Some((generation, authenticated, local)) => {
+                    (Some(generation), authenticated, local)
+                }
+                None => (None, None, None),
             };
+            // What a local place is goes before its connection.
+            let local = local.map(|local| Command::Local {
+                server: server.clone(),
+                local,
+            });
             local.into_iter().chain([Command::Connected {
                 server,
                 generation,
@@ -598,15 +607,29 @@ impl Ui {
         }
     }
 
-    /// Starts the copilot's thread, or asks it to start the runtime again after a stop. Only the
-    /// preview calls this.
+    /// The person pressed Restart, next to why the copilot stopped. Nothing else calls this: it
+    /// also acknowledges a safety stop.
+    pub(crate) fn restart_copilot(&self) {
+        let (commands, phase) = self
+            .state
+            .with(|s| (s.copilot.commands.clone(), s.copilot.phase.clone()));
+        match (commands, phase) {
+            (Some(commands), Phase::Failed(seen)) => {
+                let _ = commands.send(Input::Restart(seen));
+            }
+            _ => self.start_copilot(),
+        }
+    }
+
+    /// Starts the copilot's thread, or asks it to start the runtime again after a failure, because
+    /// the panel opened. That never ends a safety stop. Only the preview calls this.
     pub(crate) fn start_copilot(&self) {
         let (commands, phase) = self
             .state
             .with(|s| (s.copilot.commands.clone(), s.copilot.phase.clone()));
         if let Some(commands) = commands {
             if matches!(phase, Phase::Failed(_)) {
-                let _ = commands.send(Input::Restart);
+                let _ = commands.send(Input::Open);
             }
             return;
         }
@@ -801,6 +824,51 @@ mod tests {
         fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
             Some(Vec::new())
         }
+    }
+
+    /// A safety stop ends only by its own button, which says what the person was shown. Opening
+    /// the panel, by itself or with Ask Copilot, asks for a start that acknowledges nothing.
+    #[test]
+    fn only_the_restart_button_acknowledges_why_the_copilot_stopped() {
+        use arcnix_core::automation::copilot::attachments::Source;
+        let bench = copilot_panel::tests::Bench::new();
+        let (commands, inputs) = mpsc::channel();
+        let alarm = "The copilot stopped: a reason.";
+        bench.ui.state.revise(|s| {
+            s.copilot.commands = Some(commands);
+            s.copilot.phase = Phase::Failed(alarm.into());
+        });
+        let sent = || {
+            let sent = inputs.try_iter().filter_map(|input| match input {
+                Input::Open => Some(None),
+                Input::Restart(seen) => Some(Some(seen)),
+                _ => None,
+            });
+            sent.collect::<Vec<_>>()
+        };
+        let opened = if crate::COPILOT_PREVIEW { 1 } else { 0 };
+        for _ in 0..2 {
+            bench.ui.toggle_copilot();
+            assert!(sent().is_empty(), "closed");
+            bench.ui.toggle_copilot();
+            assert_eq!(sent(), vec![None; opened]);
+        }
+        bench.ui.toggle_copilot();
+        bench.ui.ask_copilot(Source::Logs, "Log", Ok("line".into()));
+        assert_eq!(sent(), vec![None; opened]);
+        bench.ui.resume_copilot();
+        bench.ui.start_copilot();
+        assert_eq!(sent(), [None]);
+
+        bench.ui.state.revise(|s| s.copilot_panel.open = true);
+        // What the button does; a platform without the copilot shows another reason, and no button.
+        if bench.offers("Restart") {
+            bench.press("Restart");
+        } else {
+            assert!(!runtime::validated_platform() || !crate::COPILOT_PREVIEW);
+            bench.ui.restart_copilot();
+        }
+        assert_eq!(sent(), [Some(alarm.to_owned())]);
     }
 
     #[test]
@@ -1689,7 +1757,7 @@ mod tests {
 
         // 4. Restart with a read that ignores its stop.
         gate.set_stubborn(true);
-        sender.send(Input::Restart).unwrap();
+        sender.send(Input::Restart(String::new())).unwrap();
         until("restarted", || scripted.starts() == 2);
         let stopped = Identity {
             server: "server-1".into(),

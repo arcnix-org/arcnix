@@ -10,13 +10,17 @@
 //! same name has another unique id, and so another identity.
 //!
 //! Local places register their own, shorter list of tools ([`tools`]), whatever else a build lets
-//! servers do: nothing here runs a command, edits a file or proposes a task.
+//! servers do: nothing here edits a file or proposes a task. A command runs only on this computer,
+//! in a build for it, while its desktop is open in Read-write mode ([`Local::in_mode`]).
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
 use super::executor::ToolClass;
 use super::servers::Identity;
+
+/// What a card gives as the address of this computer, where a server's has its host and port.
+pub const HERE: &str = "this computer";
 
 /// What kind of place a conversation is about, for words and for its tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -78,6 +82,8 @@ pub struct Local {
     unique: String,
     uid: u32,
     pub account: String,
+    /// See [`Self::in_mode`].
+    read_write: bool,
 }
 
 impl Local {
@@ -95,7 +101,23 @@ impl Local {
             unique,
             uid,
             account: account.to_owned(),
+            read_write: false,
         })
+    }
+
+    /// This place, with its desktop open in Read-write mode or not. Until someone says so, it is
+    /// not. The identity stays the same, but everything that compares places takes one in another
+    /// mode for another place: its registration and its waiting cards end.
+    #[must_use]
+    pub fn in_mode(mut self, read_write: bool) -> Self {
+        self.read_write = read_write;
+        self
+    }
+
+    /// Whether a command may be offered or run here, in a build for it: on this computer, in
+    /// Read-write mode. In a distribution nothing ever runs.
+    pub fn takes_commands(&self) -> bool {
+        self.site == Site::Computer && self.read_write
     }
 
     /// The WSL distribution `name` as it runs now, as the account its commands run as. Only for one
@@ -136,7 +158,7 @@ impl Local {
         unique.trim().eq_ignore_ascii_case(&self.unique)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn uid(&self) -> u32 {
         self.uid
     }
@@ -181,9 +203,11 @@ impl Local {
 /// The tools a session about a local place registers. `None` for a server, whose tools are
 /// [`super::servers::tools`].
 ///
-/// The build features for tasks, commands and edits do not reach here.
-pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
-    use ToolClass::{Content, Draft, Metadata};
+/// The build features for tasks, commands and edits on servers do not reach here. `commands` is
+/// whether this build runs commands on this computer, and it takes them now
+/// ([`Local::takes_commands`]).
+pub fn tools(place: Place, commands: bool) -> Option<BTreeMap<String, ToolClass>> {
+    use ToolClass::{Change, Content, Draft, Metadata};
     let mut tools = vec![
         ("arcnix.context.get", Metadata),
         ("arcnix.command.draft", Draft),
@@ -200,6 +224,9 @@ pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
             ("arcnix.terminal.read", Content),
         ]),
     }
+    if commands && super::local_runs::SUPPORTED && place == Place::Computer {
+        tools.push((super::servers::RUN_TOOL, Change));
+    }
     Some(
         tools
             .into_iter()
@@ -207,6 +234,9 @@ pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
             .collect(),
     )
 }
+
+#[cfg(target_os = "macos")]
+pub(super) use mac::user;
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -227,6 +257,11 @@ mod mac {
 
     /// The login name of `uid`, from the system and not from the environment.
     pub fn account(uid: u32) -> Option<String> {
+        user(uid).map(|(account, _)| account)
+    }
+
+    /// The login name and the home folder of `uid`.
+    pub fn user(uid: u32) -> Option<(String, String)> {
         let mut buffer = vec![0 as c_char; 16 * 1024];
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
         let mut found = std::ptr::null_mut();
@@ -244,9 +279,15 @@ mod mac {
         if result != 0 || found.is_null() {
             return None;
         }
-        // SAFETY: on success `found` is `entry`, filled in, and its name is a C string in `buffer`.
-        let name = unsafe { CStr::from_ptr((*found).pw_name) };
-        name.to_str().ok().map(str::to_owned)
+        // SAFETY: on success `found` is `entry`, filled in, and both are C strings in `buffer`.
+        let (name, home) = unsafe {
+            (
+                CStr::from_ptr((*found).pw_name),
+                CStr::from_ptr((*found).pw_dir),
+            )
+        };
+        let text = |text: &CStr| text.to_str().ok().map(str::to_owned);
+        Some((text(name)?, text(home)?))
     }
 }
 
@@ -297,6 +338,26 @@ mod tests {
         let old = site(ubuntu(), "{aaaa}", 1000, "alice");
         assert_ne!(site(ubuntu(), "{bbbb}", 1000, "alice"), old);
         assert_eq!(site(Site::Wsl("Work".into()), "{AAAA}", 1000, "alice"), old);
+    }
+
+    /// A command is taken on this computer in Read-write mode only, which someone has to say. The
+    /// mode makes it another place to compare, with the same identity.
+    #[test]
+    fn only_read_write_mode_takes_commands() {
+        let run = |local: &Local| {
+            let tools = tools(local.place(), local.takes_commands()).unwrap();
+            tools.contains_key(servers::RUN_TOOL)
+        };
+        let unsaid = computer();
+        let read_write = computer().in_mode(true);
+        assert!(!unsaid.takes_commands() && !run(&unsaid));
+        assert!(read_write.takes_commands());
+        assert_eq!(run(&read_write), super::super::local_runs::SUPPORTED);
+        assert_eq!(read_write.clone().in_mode(false), unsaid);
+        assert_ne!(read_write, unsaid);
+        assert_eq!(read_write.identity("@local"), unsaid.identity("@local"));
+        let ubuntu = Local::new(Site::Wsl("Ubuntu".into()), "id-1", 1000, "alice").unwrap();
+        assert!(!ubuntu.in_mode(true).takes_commands());
     }
 
     /// No saved server can have a local identity, not even one whose fields repeat a local one's.
@@ -370,19 +431,24 @@ mod tests {
         );
     }
 
-    /// Nothing changes a local place, in any build.
+    /// Nothing changes a local place but a command on this Mac, in a build that runs them. In a
+    /// distribution nothing does, in any build.
     #[test]
-    fn local_places_register_nothing_that_changes_them() {
-        assert_eq!(tools(Place::Server), None);
+    fn only_commands_on_this_mac_change_a_local_place() {
+        assert_eq!(tools(Place::Server, true), None);
         // A distribution is read as this computer is: the process list asks there too.
-        assert_eq!(tools(Place::Wsl), tools(Place::Computer));
-        for place in [Place::Computer, Place::Wsl] {
-            let tools = tools(place).unwrap();
-            assert!(tools.values().all(|class| *class != ToolClass::Change));
-            for tool in [servers::RUN_TOOL, servers::EDIT_TOOL, servers::TASK_TOOL] {
-                assert!(!tools.contains_key(tool), "{tool}");
-            }
+        let reads = tools(Place::Computer, false).unwrap();
+        assert!(reads.values().all(|class| *class != ToolClass::Change));
+        for tool in [servers::RUN_TOOL, servers::EDIT_TOOL, servers::TASK_TOOL] {
+            assert!(!reads.contains_key(tool), "{tool}");
         }
+        for commands in [false, true] {
+            assert_eq!(tools(Place::Wsl, commands).as_ref(), Some(&reads));
+        }
+        let mut with_commands = tools(Place::Computer, true).unwrap();
+        let run = with_commands.remove(servers::RUN_TOOL);
+        assert_eq!(run, cfg!(target_os = "macos").then_some(ToolClass::Change));
+        assert_eq!(with_commands, reads);
     }
 
     #[cfg(target_os = "macos")]

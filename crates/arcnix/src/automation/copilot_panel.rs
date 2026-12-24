@@ -2666,11 +2666,8 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         .to_owned()
                     }))
                     .on_press(move || history.copilot_history()),
-                // Nothing the log keeps is ever asked for on a local place.
                 when(
-                    state.map(|s| {
-                        super::copilot_log::AVAILABLE && copilot_local::place(s) == Place::Server
-                    }),
+                    state.map(|s| super::copilot_log::available(copilot_local::place(s))),
                     move || {
                         let log = log.clone();
                         icon_action("Activity log", Icon::List)
@@ -2763,7 +2760,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         sapid::button()
                             .class("button")
                             .label(i18n::bind("Restart"))
-                            .on_press(move || restart.start_copilot())
+                            .on_press(move || restart.restart_copilot())
                     },
                 ),
             )),
