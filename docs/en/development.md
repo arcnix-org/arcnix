@@ -77,6 +77,12 @@ Debug builds can run `python tools/ubuntu_browser_smoke.py --exe target/debug/ar
 
 The UI and state logic are written in Rust, and Glory Wry uses the system WebView as the desktop rendering host; no web server or remote Agent is needed. Glory tracks `main` in `glory-rs/glory` and SSH2 tracks `master` in `glory-rs/ssh2-rs`. Cargo records both commits in `Cargo.lock`. The build uses Sapid and Kartis `0.13.0`. No separate checkouts are needed.
 
+### Copilot in releases
+
+Releases for macOS on Apple silicon are built with `copilot-preview`, `copilot-local` and `copilot-key-relay`, and all other releases without any Copilot feature. `tools/release_targets.py` is the only place that decides this. The release workflow takes the features from there, and the packager asks the finished program for its own (`arcnix --build-features`) and refuses one with others. `tools/test_release_targets.py` fails if a feature that can change something is released, or a new one is not classified.
+
+`bash tools/copilot_release_check.sh` runs what CI runs on Apple silicon: Clippy and the tests with the released features, then the published runtime with simulated providers. It needs a Python 3 with `paramiko`, which `PYTHON` can name. What users read is in [Copilot](copilot.md), and the checks for a release candidate are in [Releases](releasing.md#copilot-release-candidate).
+
 ### Copilot runtime package
 
 The copilot runs the Octos runtime as a local component. `crates/arcnix-core/src/software/octos.rs` pins the official release [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1) from octos-build: for each published platform, the file, size and SHA-256 from the release's `arcnix-pin.txt`. Only macOS ARM64 is published so far. There, the runtime is downloaded from that release, checked against the pin and installed under `apps/octos` in the local data folder. Other platforms have no package to download yet; debug builds can install a local one, as below. Pin a platform only after its package is published.
@@ -283,9 +289,9 @@ What limits a turn today: 24 tool calls, 512 KiB of results and 20 minutes. Each
 
 `a_spending_limit_stops_a_turn_without_a_word` in `copilot_runtime_integration.rs` checks this with the real runtime. If it fails with a new version, spending limits are worth another look. What Arcnix needs from Octos: limits and balances over stdio, and an event when one is reached.
 
-### Copilot on this computer (M3b, in progress)
+### Copilot on this computer (M3b)
 
-The `copilot-local` feature lets the copilot read from the computer Arcnix runs on, from its local desktop. It is off in every release, no other feature enables it, and it needs `copilot-preview`:
+The `copilot-local` feature lets the copilot read from the computer Arcnix runs on, from its local desktop. Releases for macOS on Apple silicon have it. No other feature enables it, and it needs `copilot-preview`:
 
 ```sh
 cargo run --locked -p arcnix --features copilot-preview,copilot-local
@@ -355,9 +361,9 @@ Arcnix notes what it writes itself, so its own changes meanwhile are expected. A
 
 The code is in `copilot/local_runs.rs` and `copilot/protected.rs`.
 
-### Copilot's key relay (prototype)
+### Copilot's key relay
 
-Without this, the copilot runtime gets your provider key in its environment, and every program of your account can read the environment of another. That matters more once approved commands run on this Mac. The `copilot-key-relay` feature keeps the key in Arcnix. It is off in every release and works on macOS only; elsewhere it changes nothing:
+Without this, the copilot runtime gets your provider key in its environment, and every program of your account can read the environment of another. That matters more once approved commands run on this Mac. The `copilot-key-relay` feature keeps the key in Arcnix. Releases for macOS on Apple silicon have it. It works on macOS only; elsewhere it changes nothing:
 
 ```sh
 cargo run --locked -p arcnix --features copilot-preview,copilot-key-relay

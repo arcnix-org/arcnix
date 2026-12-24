@@ -23,6 +23,7 @@ jobs:
       - id: targets
         run: echo "matrix=$(python3 tools/release_targets.py)" >> "$GITHUB_OUTPUT"
       - run: python3 -m unittest discover -s tools -p test_publish_release.py
+      - run: python3 -m unittest discover -s tools -p test_release_targets.py
 
   checks:
     needs: validate
@@ -57,9 +58,9 @@ jobs:
         if: runner.os == 'macOS'
         run: echo 'MACOSX_DEPLOYMENT_TARGET=13.0' >> "$GITHUB_ENV"
       - name: Test native workspace
-        run: cargo test --workspace --locked --target ${{ matrix.target }}
+        run: cargo test --workspace --locked --target ${{ matrix.target }} --features '${{ matrix.features }}'
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p arcnix --bin arcnix
+        run: cargo build --release --locked --target ${{ matrix.target }} -p arcnix --bin arcnix --features '${{ matrix.features }}'
       - name: Prepare Windows installer compiler
         if: runner.os == 'Windows'
         shell: pwsh

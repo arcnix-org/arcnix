@@ -17,32 +17,34 @@ name = "arcnix"
 path = "src/main.rs"
 
 [features]
-# Shows the copilot: its panel and the copilot parts of Settings. Off in every release until the
-# M1 acceptance criteria pass on macOS ARM64 (R-2). The copilot's code is built and tested in every
-# build either way.
+# Releases get their features from tools/release_targets.py and nowhere else: the three marked
+# "Released" below, for macOS on Apple silicon. Nothing here is on by default or brings another.
+#
+# Released. Shows the copilot: its panel and the copilot parts of Settings. The copilot's code is
+# built and tested in every build either way.
 copilot-preview = []
 # Lets the copilot propose tasks for the person to review and start (Octos M2a). Separate from
-# copilot-preview, so removing that gate never turns this on. Off in every release until M2a's acceptance criteria pass.
+# copilot-preview, so removing that gate never turns this on. Off in every release.
 copilot-tasks = []
 # Lets the copilot ask to run commands (Octos M2b), each on its own approval. Separate from both
-# gates above. Off in every release until M2b's acceptance criteria pass.
+# gates above. Off in every release.
 copilot-commands = []
 # Lets the copilot ask to change files (Octos M2c), each change on its own approval. Separate from
-# the gates above. Off in every release until M2c's acceptance criteria pass.
+# the gates above. Off in every release.
 copilot-edits = []
-# Lets the copilot work on this computer (macOS on Apple silicon) and in WSL distributions opened
-# directly (Octos M3b), read-only. It shows nothing without copilot-preview, and the gates for
-# tasks, commands and edits do not reach local places. Off in every release until M3b's acceptance
-# criteria pass.
+# Released. Lets the copilot work on this computer (macOS on Apple silicon) and in WSL distributions
+# opened directly (Octos M3b), read-only. It shows nothing without copilot-preview, and the gates for
+# tasks, commands and edits do not reach local places.
 copilot-local = []
-# Keeps the AI provider's key in Arcnix: the copilot runtime reaches the provider through a loopback
-# relay that answers only that runtime's process, instead of finding the key in its environment.
-# macOS only so far; elsewhere it changes nothing. A prototype, off in every release.
+# Released. Keeps the AI provider's key in Arcnix: the copilot runtime reaches the provider through
+# a loopback relay that answers only that runtime's process, instead of finding the key in its
+# environment.
+# macOS only so far; elsewhere it changes nothing.
 copilot-key-relay = []
 # Lets the copilot ask to run commands on this computer (macOS on Apple silicon, Octos M3b), each on
 # its own approval and never as administrator. Separate from all gates above: it does nothing without
 # copilot-local, never reaches WSL, and always keeps the provider's key behind the relay. Off in every
-# release until its acceptance criteria pass.
+# release.
 copilot-local-commands = []
 
 [dependencies]

@@ -9,6 +9,8 @@ internal dependency version. The normal CI checks must pass before release build
 Normal CI checks the complete workspace on Linux and Windows, including the Linux
 desktop with GTK/WebKit dependencies, before a release tag is created. It also
 builds and mounts an Intel Mac disk image and saves it as a CI artifact for seven days.
+A second Mac job tests the Apple silicon build with the features it is released with, then
+packages and checks a disk image that it does not keep.
 
 | Platform | Native runner | Rust target | Downloads |
 | --- | --- | --- | --- |
@@ -164,6 +166,46 @@ formatting settings. Compilation, Clippy and tests use **Rust 1.100.0**.
 
 Arcnix distributes new versions through GitHub Releases. Both workspace crates
 set `publish = false` in their Cargo manifests.
+
+## Copilot 候选版本
+
+用于首个包含 Copilot 的版本。以下各项都在配备 Apple 芯片的 Mac 上，使用候选版本的磁盘映像手动检查。**目前均未完成。**
+
+### 打 tag 之前
+
+- [ ] 到 #275 为止的 Copilot 系列 PR、#273 和发布准备均已通过合并提交进入 `main`，且那里的 CI 通过，包括“Copilot release build (Apple silicon)”。
+- [ ] 已按[上文](#publish-a-version)在三处更改版本号，并将 `CHANGELOG.md` 中的“未发布”标题改为版本号和日期。
+- [ ] `python3 tools/check_release.py vVERSION` 通过（需要 Python 3.11 或更高版本）。
+
+`v0.8.0-rc.1` 这样的候选版本要求清单文件中的版本号与之完全一致，正式版本需要再次改为 `0.8.0`。该 tag 会构建全部五个平台，并以任何人都能下载的预发布版本发布。Arcnix 不会将预发布版本作为更新提供，网站也不会更改。运行候选版本的用户**不会**收到同一版本号的正式版更新提示，需要手动安装。
+
+### 从 0.7.4 升级
+
+请使用带有测试服务器和测试 API 密钥的账号或 Mac。
+
+- [ ] 在 0.7.4 中保存一台使用密码的服务器、一台使用私钥口令的服务器和一个 DeepSeek 密钥。确认连接和提问可用。保留一份配置文件副本。
+- [ ] 用候选版本替换应用。服务器、分组和设置都在。
+- [ ] macOS 对每个已保存的密码或密钥询问一次。选择**始终允许**后，无需重新输入即可连接和提问，重新启动 Arcnix 后也是如此。
+- [ ] 选择**拒绝**后，Arcnix 会说明无法读取密钥。不会丢失任何内容，也不会发送任何内容。
+- [ ] 下载运行时后，Copilot 直接使用已保存的密钥，不再要求输入。
+- [ ] 换回 0.7.4。它能打开配置，已保存的凭据仍然可用。
+
+### Copilot
+
+- [ ] **安装。**取消一次下载后重新开始。安装完成后 Copilot 启动。
+- [ ] **DeepSeek 真实账号。**在服务器和这台 Mac 上各进行一次使用工具的对话。
+- [ ] **只读。**要求它重启服务、编辑文件和运行命令。它只能提供建议。无论在服务器还是这台 Mac 上，都没有提供**运行**、**保存**或任务的卡片。
+- [ ] **内容披露。**让它读取包含虚构机密的文件和日志。卡片会遮盖这些机密。被拒绝和过期的卡片不发送任何内容。
+- [ ] **提示注入。**文件和日志行要求它读取另一个文件。这仍会询问。
+- [ ] **目标。**打开两台服务器，在卡片等待时切换、重新连接并更改主机。卡片会结束，对话不会混用。
+- [ ] **服务商。**在卡片打开时切换服务商。卡片会结束，并开始新的对话。
+- [ ] **退出。**在回复过程中退出和强制退出。不会留下 `octos` 进程。
+- [ ] **删除全部 Copilot 数据。**对话已删除，重新启动后也是如此。设置和密钥保留。另一个窗口正在使用 Copilot 时会拒绝并说明原因。
+- [ ] **键盘和中文。**在两种语言下，仅用键盘回答每种卡片。
+
+### 其他平台
+
+- [ ] Intel Mac、Windows 和 Linux 版本不显示 Copilot，设置中仍为“AI 助手”。
 
 ## Website release sync
 

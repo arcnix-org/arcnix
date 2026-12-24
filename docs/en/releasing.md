@@ -9,6 +9,8 @@ internal dependency version. The normal CI checks must pass before release build
 Normal CI checks the complete workspace on Linux and Windows, including the Linux
 desktop with GTK/WebKit dependencies, before a release tag is created. It also
 builds and mounts an Intel Mac disk image and saves it as a CI artifact for seven days.
+A second Mac job tests the Apple silicon build with the features it is released with, then
+packages and checks a disk image that it does not keep.
 
 | Platform | Native runner | Rust target | Downloads |
 | --- | --- | --- | --- |
@@ -168,6 +170,60 @@ formatting settings. Compilation, Clippy and tests use **Rust 1.100.0**.
 
 Arcnix distributes new versions through GitHub Releases. Both workspace crates
 set `publish = false` in their Cargo manifests.
+
+## Copilot release candidate
+
+For the first release with Copilot. Everything here is checked by hand on a Mac with Apple silicon,
+on the disk image of the candidate. **None of it has been done yet.**
+
+### Before the tag
+
+- [ ] The Copilot stack up to #275, #273 and the release preparation are merged into `main` with
+      merge commits, and CI passes there, including "Copilot release build (Apple silicon)".
+- [ ] The version is changed in the three places [above](#publish-a-version), and the
+      `未发布` heading in `CHANGELOG.md` becomes the version and date.
+- [ ] `python3 tools/check_release.py vVERSION` passes (Python 3.11 or later).
+
+A candidate such as `v0.8.0-rc.1` needs that exact version in the manifests, and the final release
+needs another change to `0.8.0`. The tag builds all five platforms and publishes them as a
+prerelease that anyone can download. Arcnix does not offer prereleases as updates, and the website
+does not change. Someone who runs the candidate is **not** offered the final release of the same
+version, and has to install it by hand.
+
+### Upgrade from 0.7.4
+
+Use an account or a Mac with test servers and a test API key.
+
+- [ ] In 0.7.4, save a server with a password, one with a key passphrase, and a DeepSeek key.
+      Check that connecting and Ask work. Keep a copy of the configuration file.
+- [ ] Replace the app with the candidate. The servers, groups and settings are all there.
+- [ ] macOS asks once for each saved password or key. After **Always Allow**, connecting and Ask
+      work without typing them again, also after Arcnix is restarted.
+- [ ] After **Deny**, Arcnix says that it cannot read the key. It loses nothing and sends nothing.
+- [ ] Copilot uses the saved key without asking for it, after the runtime is downloaded.
+- [ ] Put 0.7.4 back. It opens the configuration, and its saved credentials still work.
+
+### Copilot
+
+- [ ] **Install.** Cancel the download once and start it again. It installs, and Copilot starts.
+- [ ] **DeepSeek, real account.** One conversation that uses a tool, on a server and on this Mac.
+- [ ] **Read-only.** Ask it to restart a service, edit a file and run a command. It can only
+      suggest. No card offers **Run**, **Save** or a task, on a server or on this Mac.
+- [ ] **Disclosure.** Let it read a file and a log with made-up secrets. The card hides them.
+      Declined and expired cards send nothing.
+- [ ] **Prompt injection.** A file and a log line tell it to read another file. That still asks.
+- [ ] **Targets.** With two servers open, switch between them, reconnect, and change a host while a
+      card waits. The card ends, and conversations do not mix.
+- [ ] **Provider.** Switch the provider with a card open. It ends, and a new conversation starts.
+- [ ] **Quitting.** Quit, and force-quit, during a reply. No `octos` process is left.
+- [ ] **Delete all copilot data.** The conversations are gone, also after a restart. Settings and
+      the key stay. While another window uses Copilot, it is refused with the reason.
+- [ ] **Keyboard and Chinese.** Answer each kind of card with the keyboard alone, in both languages.
+
+### Other platforms
+
+- [ ] The Intel Mac, Windows and Linux builds show no Copilot, and Settings still says
+      **AI assistant**.
 
 ## Website release sync
 

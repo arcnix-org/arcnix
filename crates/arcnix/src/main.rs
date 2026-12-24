@@ -2673,6 +2673,13 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
         println!("arcnix {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    // For the packager, which refuses a build with other features than the platform's release has.
+    if arguments == ["--build-features"] {
+        for feature in automation::build_features() {
+            println!("{feature}");
+        }
+        return Ok(());
+    }
     let mut config_path = None;
     let mut health_marker = None;
     let mut args = arguments.into_iter();

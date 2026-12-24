@@ -1,5 +1,16 @@
 # 0.1 Validation Log
 
+## First Copilot Release, Preparation (2026-12-24)
+
+The read-only copilot in releases for macOS on Apple silicon: `copilot-preview`, `copilot-local` and `copilot-key-relay`. Checked on macOS ARM64 with development builds, simulated providers and the published runtime (octos-2.1.0-1).
+
+- **With the released features.** `tools/copilot_release_check.sh` passes: Clippy, the core and desktop tests, the runtime's download and digest, all four providers through the key relay, and the panel's reads on an SSH server and on this Mac. The runtime is offered no tool for tasks, commands or edits.
+- **The boundary.** Adding a write feature to the release, giving Copilot to another platform, leaving it out on Apple silicon, skipping the packager's check, making it accept extra features, naming a feature in a workflow, building without the matrix's features and adding a feature nobody classified each fail `tools/test_release_targets.py`. The packager accepted and refused real development builds as it should.
+- **Delete all copilot data. Found while preparing, fixed:** Settings described it, but no build had the button. A test holds a conversation on this Mac, sees that it is on disk, that nothing is deleted while the runtime runs, and that nothing of it is left afterwards. A safety stop stays, because only Restart ends it.
+- **Upgrade.** A configuration written by 0.7.4 loads, keeps its counters, and its saved provider and key are used. The keychain entry of a saved SSH password still has the same name.
+- **The full suites.** Every Copilot feature set passes. One file edit test failed once, because the process number in its text held the digits it replaces. It passed three times when repeated, and #276 fixes it.
+- Not tested: a disk image with these features, macOS's Keychain question after an upgrade, a real provider account with these builds, and the checklist in [Releases](releasing.md#copilot-release-candidate).
+
 ## Approved Commands on This Mac, M3b (2026-12-23)
 
 Behind `copilot-local-commands`, macOS only and off in every release. Checked on macOS ARM64 with the pinned runtime (octos-2.1.0-1) and a scripted provider on loopback.

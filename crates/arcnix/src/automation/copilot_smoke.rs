@@ -1730,6 +1730,12 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         super::super::COPILOT_TASKS,
         "the runtime is offered the tool only in a build with task proposals"
     );
+    for (tool, built) in [
+        ("arcnixserverrun", super::super::COPILOT_COMMANDS),
+        ("arcnixfilesedit", super::super::COPILOT_EDITS),
+    ] {
+        assert_eq!(offered.contains(tool), built, "{tool}");
+    }
     #[cfg(feature = "copilot-tasks")]
     {
         let task_mark = format!("SMKTASK{run}");
