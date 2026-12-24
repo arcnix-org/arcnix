@@ -5,11 +5,15 @@
 //! An opener is made by the desktop when the workspace opens. It holds no secret: Arcnix signs in
 //! to nothing here. It runs no command and saves no edit, whatever is asked of it: those keep the
 //! refusals [`Connect`] gives by default.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::Result;
 use serde_json::Value;
 
 use super::executor::{Fetch, Identity};
-use super::locals::Local;
+use super::local_files::Guard;
+use super::locals::{Local, Site};
 use super::server_reads::{Connect, Interrupt};
 
 /// The copilot's way to one local place, for one opening of its workspace.
@@ -17,21 +21,34 @@ pub struct LocalOpener {
     target: String,
     local: Local,
     generation: u64,
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(dead_code, reason = "reads files on macOS only")
+    )]
+    guard: Arc<Guard>,
 }
 
 impl LocalOpener {
-    /// For the workspace of `target`, which found `local` when it opened at `generation`.
-    pub fn new(target: &str, local: Local, generation: u64) -> Self {
+    /// For the workspace of `target`, which found `local` when it opened at `generation`. `guard`
+    /// says which files are never read there.
+    pub fn new(target: &str, local: Local, generation: u64, guard: Arc<Guard>) -> Self {
         Self {
             target: target.to_owned(),
             local,
             generation,
+            guard,
         }
     }
 }
 
+/// One conversation's reads. Nothing stays open between them: only whether they are still wanted.
+#[derive(Default)]
+pub struct LocalSession {
+    stopped: Arc<AtomicBool>,
+}
+
 impl Connect for LocalOpener {
-    type Session = ();
+    type Session = LocalSession;
 
     fn identity(&self) -> Identity {
         Identity {
@@ -42,19 +59,227 @@ impl Connect for LocalOpener {
         }
     }
 
-    fn open(&self) -> Result<((), Interrupt)> {
-        Ok(((), Box::new(|| {})))
+    /// The interrupt ends the read that runs, and every later one of the session.
+    fn open(&self) -> Result<(LocalSession, Interrupt)> {
+        let session = LocalSession::default();
+        let stopped = Arc::clone(&session.stopped);
+        Ok((
+            session,
+            Box::new(move || stopped.store(true, Ordering::Release)),
+        ))
     }
 
-    fn read(&self, (): &mut (), _: &Fetch<'_>) -> Result<Value, String> {
-        Err("This tool does not read a local place.".into())
+    fn read(&self, session: &mut LocalSession, read: &Fetch<'_>) -> Result<Value, String> {
+        let active =
+            || !session.stopped.load(Ordering::Acquire) && !read.cancel.load(Ordering::Acquire);
+        if !active() {
+            return Err("The read is no longer wanted.".into());
+        }
+        match self.local.site {
+            #[cfg(target_os = "macos")]
+            Site::Computer => computer::read(&self.guard, read, &active),
+            #[cfg(not(target_os = "macos"))]
+            Site::Computer => Err(NOT_HERE.into()),
+            Site::Wsl(_) => Err(NOT_HERE.into()),
+        }
     }
 
     fn secrets(&self) -> Vec<String> {
         Vec::new()
     }
 
-    fn alive(&self, (): &mut ()) -> bool {
-        true
+    fn alive(&self, session: &mut LocalSession) -> bool {
+        !session.stopped.load(Ordering::Acquire)
+    }
+}
+
+const NOT_HERE: &str = "This tool does not read this place.";
+
+#[cfg(target_os = "macos")]
+mod computer {
+    use super::super::args::Args;
+    use super::super::server_tools::{self, Unsent};
+    use super::super::{local_files, names};
+    use super::*;
+    use crate::connection::host::HostOs;
+    use crate::connection::local_desktop::Target;
+    use crate::observability::{darwin_host, native_logs, processes};
+
+    /// One tool's read of this Mac, in the form a server's has.
+    pub(super) fn read(
+        guard: &Guard,
+        read: &Fetch<'_>,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Value, String> {
+        let failed = |error: anyhow::Error| format!("{error:#}");
+        let script = |script: &str, operation: &str| -> Result<String, String> {
+            let output = Target::Native
+                .read_script(script, operation, active)
+                .map_err(failed)?;
+            Ok(String::from_utf8_lossy(&output).into_owned())
+        };
+        match read.args {
+            Args::Disks => {
+                let output = script(darwin_host::DISKS, "disks")?;
+                let mut found = darwin_host::parse_disks(&output).map_err(failed)?;
+                // A Mac's folders are on the volumes that share a partition: say which.
+                for partition in found.disks.iter_mut().flat_map(|disk| &mut disk.partitions) {
+                    let targets = partition.volumes.iter().map(|volume| &volume.target);
+                    partition
+                        .mounts
+                        .extend(targets.filter(|target| !target.is_empty()).cloned());
+                }
+                Ok(server_tools::disks(&found))
+            }
+            // Which apps someone runs is their own affair, so this asks first, unlike a server's.
+            // Accounts and folders are left out all the same, as nothing needs them.
+            Args::Processes => {
+                let output = script(darwin_host::PROCESSES, "processes")?;
+                let list = processes::parse_ps(&output, true).map_err(failed)?;
+                let mut services = names::Services::default();
+                names::conceal(
+                    read.args,
+                    &Value::Null,
+                    server_tools::processes(list),
+                    &mut services,
+                )
+                .ok_or_else(|| NOT_HERE.to_owned())
+            }
+            Args::Logs {
+                unit,
+                lines,
+                errors_only,
+            } => {
+                let lines = usize::try_from(*lines).map_err(|_| "Too many lines.".to_owned())?;
+                let query =
+                    server_tools::log_query(HostOs::MacOs, unit.as_deref(), lines, *errors_only)?;
+                let command = native_logs::darwin_command(&query).map_err(failed)?;
+                let output = script(&command, "logs")?;
+                let snapshot = native_logs::parse_darwin(&output, &query).map_err(failed)?;
+                Ok(server_tools::with_log_context(
+                    server_tools::log_lines(&snapshot),
+                    lines,
+                    false,
+                ))
+            }
+            Args::List { path } => {
+                let (listing, complete) = local_files::list(guard, path, read.limit, active)
+                    .map_err(failed)?
+                    .map_err(refused)?;
+                Ok(server_tools::listing(listing, complete))
+            }
+            Args::Read { path, start, end } => {
+                let (bytes, version) = local_files::read(guard, path, read.limit, active)
+                    .map_err(failed)?
+                    .map_err(refused)?;
+                server_tools::file_range(path, &bytes, &version, *start, *end)
+            }
+            _ => Err(NOT_HERE.into()),
+        }
+    }
+
+    fn refused(unsent: Unsent) -> String {
+        match unsent {
+            Unsent::NeverSent => server_tools::NEVER_READ,
+            Unsent::Link => "The path is not the file's own name: ask for the path it leads to.",
+            Unsent::OtherNames => local_files::OTHER_NAMES,
+        }
+        .into()
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    use super::super::args::Args;
+    use super::super::executor::{Link, ToolHost};
+    use super::super::server_reads::ServerReads;
+    use super::*;
+
+    fn opener() -> LocalOpener {
+        let local = Local::new(Site::Computer, "machine-1", 501, "alice").unwrap();
+        LocalOpener::new("@local-macos", local, 1, Arc::default())
+    }
+
+    fn fetch(args: &Args) -> Result<Value, String> {
+        let reads = ServerReads::<LocalOpener>::default();
+        reads.connected(opener());
+        reads.fetch(&Fetch {
+            link: Link(1),
+            args,
+            identity: &opener().identity(),
+            cancel: &AtomicBool::new(false),
+            registration: &OnceLock::new(),
+            limit: 8 * 1024 * 1024,
+        })
+    }
+
+    /// This Mac's own disks and processes, through the host the copilot reads with. No process is
+    /// told with an account or a folder, though this one runs from one.
+    #[test]
+    fn this_macs_disks_and_processes_are_read() {
+        let disks = fetch(&Args::Disks).unwrap();
+        let mounts = disks.to_string();
+        assert!(mounts.contains(r#""/""#), "{mounts}");
+
+        let result = fetch(&Args::Processes).unwrap();
+        let list = result["processes"].as_array().unwrap();
+        assert!(!list.is_empty());
+        for process in list {
+            let program = process["program"].as_str().unwrap();
+            assert!(!program.contains('/'), "{program}");
+            let uid = &process["uid"];
+            assert!(*uid == 0 || uid.as_str().is_some_and(|u| u.starts_with("user-")));
+        }
+    }
+
+    /// This Mac's own log. Only the shape is checked, and nothing of it is printed.
+    #[test]
+    #[ignore = "reads the last hour of this Mac's log, which takes some seconds"]
+    fn this_macs_log_is_read() {
+        for errors_only in [false, true] {
+            let result = fetch(&Args::Logs {
+                unit: None,
+                lines: 5,
+                errors_only,
+            });
+            let lines = result.map(|log| log["lines"].as_array().map(Vec::len));
+            assert_eq!(lines, Ok(Some(5)), "errors only: {errors_only}");
+        }
+    }
+
+    /// A read that is no longer wanted ends with everything it started, long before its time
+    /// limit.
+    #[test]
+    fn a_stopped_read_ends_what_it_started() {
+        use crate::connection::local_desktop::Target;
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("child");
+        let script = format!("sleep 60 & echo $! > '{}'; wait", file.display());
+        let began = Instant::now();
+        let child = || {
+            std::fs::read_to_string(&file)
+                .ok()?
+                .trim()
+                .parse::<i32>()
+                .ok()
+        };
+        let result = Target::Native.read_script(&script, "test", &|| child().is_none());
+        assert!(result.is_err());
+        let child = rustix::process::Pid::from_raw(child().unwrap()).unwrap();
+        while rustix::process::test_kill_process(child).is_ok() {
+            assert!(began.elapsed() < Duration::from_secs(20), "still running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Services, tasks, commands and edits are nothing a local place reads.
+    #[test]
+    fn other_tools_read_nothing() {
+        for args in [Args::Services, Args::Context] {
+            assert_eq!(fetch(&args).unwrap_err(), NOT_HERE);
+        }
     }
 }

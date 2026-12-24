@@ -119,7 +119,7 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
     }
 }
 
-const NEVER_READ: &str = "This path is never read.";
+pub(super) const NEVER_READ: &str = "This path is never read.";
 
 /// An edit's error when its file cannot be edited: not UTF-8 text, or over 1 MiB. Answered as
 /// [`super::executor::Kind::NotText`].
@@ -147,6 +147,9 @@ pub enum Unsent {
     NeverSent,
     /// The path goes through a link.
     Link,
+    /// The file has more than one name (hard links), and another may be on the never-sent list.
+    /// Only a local place's files are held to this.
+    OtherNames,
 }
 
 /// Ask Copilot on a file's path (design: Entry points): checked as every server read checks one

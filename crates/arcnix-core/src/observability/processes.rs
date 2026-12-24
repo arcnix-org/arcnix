@@ -57,7 +57,7 @@ pub fn read(session: &RemoteSession) -> Result<Vec<Process>> {
     parse_ps(&output.stdout, false)
 }
 
-pub(super) fn parse_ps(output: &str, darwin: bool) -> Result<Vec<Process>> {
+pub(crate) fn parse_ps(output: &str, darwin: bool) -> Result<Vec<Process>> {
     let mut rows = output
         .lines()
         .filter(|line| !line.trim().is_empty())

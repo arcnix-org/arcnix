@@ -291,13 +291,21 @@ The `copilot-local` feature lets the copilot work with the computer Arcnix runs 
 cargo run --locked -p arcnix --features copilot-preview,copilot-local
 ```
 
-So far it brings only the groundwork, on macOS: a conversation of its own, message context, and suggested commands that you run yourself. The copilot reads no files or logs there yet. WSL distributions opened directly come later. Native Windows and Linux desktops are not planned for now.
+On macOS, the copilot reads disks and message context by itself. It asks each time before anything of a folder, file, log, terminal or the process list is sent. The process list asks here, unlike on a server, because it shows which apps you use. Suggested commands are yours to run. WSL distributions opened directly come later. Native Windows and Linux desktops are not planned for now.
 
 **Never mixed.** This computer has an identity of its own: a digest of the desktop session, the machine's unique ID, the user ID and the account. It is made differently from a server's, so the two can never be equal. Conversations, consent cards and reads all belong to one identity. A WSL profile set to connect over SSH is a server, and the same profile opened directly is not: neither uses the other's conversations, and neither falls back to the other.
 
 **Ends when you leave.** The copilot works with this computer only while its desktop is in front. When you switch to a server or close the desktop, waiting cards end and results that were not sent yet are dropped. Coming back starts anew. Servers keep their connection when you switch, as before.
 
 **Fewer tools.** A local conversation registers its own list of tools, whatever else the build allows for servers. It never includes commands, file edits or task proposals, and the check just before a command or edit is sent knows only saved servers.
+
+**Never read.** Arcnix refuses some files before anything of them is shown or sent, also through **Ask Copilot**: its own folders (settings, conversations, the journal, the runtime, its log), wherever this window keeps them; keychains and password managers; browser profiles; mail and messages; SSH keys; and the usual credential files of cloud, Git, container, package and database tools. The list is in `copilot/local_files.rs`. It is a list of known places and cannot name every secret, so what is read is also redacted and shown to you first.
+
+**By the file's own name.** macOS opens the same file under many names: any case, `/System/Volumes/Data`, links. Arcnix opens the file, asks macOS what the open file is called, and reads on only if that is the path asked for and not on the list. That is why `/etc/hosts` has to be asked for as `/private/etc/hosts`. A file that is only in iCloud is not downloaded.
+
+**One name only.** A hard link gives a file a second name as real as the first, and the system does not say what the others are. So a file with more than one name is not read or sent, also through **Ask Copilot**, even if all of its names are ordinary ones. Files on servers are not held to this.
+
+**macOS may ask too.** The first time Arcnix opens something in Documents, Desktop or Downloads, macOS asks whether Arcnix may. That can come before the copilot's own card. Allowing it lets Arcnix read the folder, and still sends nothing.
 
 `copilot/locals.rs` makes the identities, words and tool lists, `copilot/local_reads.rs` is the reads' side of the connection, and `copilot_local.rs` in the app follows which place is in front.
 

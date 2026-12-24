@@ -4649,7 +4649,10 @@ Copilot 只在此工作区打开并显示在前台时可用。请打开它后再
 Arcnix 从不发送此文件。	Arcnix never sends this file.
 此文件不是文本。	This file is not text.
 此路径经过链接，Arcnix 不会发送。请对它指向的文件使用“询问 Copilot”。	This path goes through a link, so Arcnix does not send it. Ask Copilot on the file it leads to.
+此文件有多个名称（硬链接），Arcnix 无法判断其他名称是否属于私密文件，因此不会读取或发送。	This file has more than one name (hard links), and Arcnix cannot tell whether another is private, so it does not read or send it.
 Arcnix 无法在服务器上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on the server, so it does not send it.
+Arcnix 无法在这台电脑上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on this computer, so it does not send it.
+Arcnix 无法在此 WSL 发行版上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on this WSL distribution, so it does not send it.
 由于服务商或服务器连接已变更，Arcnix 丢弃了“询问 Copilot”添加的内容。请重新询问 Copilot 来添加。	Arcnix dropped what Ask Copilot added, because the provider or the server connection changed. Ask Copilot again to add it.
 由于无法确定接收方服务商，Arcnix 丢弃了“询问 Copilot”添加的内容。服务商显示后，请重新询问 Copilot。	Arcnix dropped what Ask Copilot added, because it could not tell which provider would receive it. Ask Copilot again now that the provider is shown.
 Arcnix 无法读取该文件：	Arcnix could not read the file:
@@ -4751,6 +4754,7 @@ Copilot 无法运行命令：Arcnix 无法保存命令记录。	The copilot cann
 Copilot 无法在这里运行命令。未运行任何内容。	The copilot cannot run commands here. Nothing ran.
 Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。运行命令之前也会询问你。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command.
 Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider.
+Arcnix 可能会先读取这里的文件夹、文件、日志、终端或进程列表，并遮盖其中识别出的机密。Copilot 随后会先询问，再将内容发给 AI 服务商。它不会在这里运行命令或更改文件。	Arcnix may read a folder, file, log, terminal or the process list here first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It runs no commands and changes no files here.
 内容由 Arcnix 读取并脱敏，尚未发送给服务商。	Read and redacted by Arcnix. Nothing has been sent to the provider yet.
 保存此更改？	Save this change?
 文件编辑	File edit

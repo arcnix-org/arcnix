@@ -14,8 +14,9 @@
 //!
 //! In a build without the feature no session says it is a local place, and nothing here does
 //! anything.
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use arcnix_core::automation::copilot::local_files::Guard;
 use arcnix_core::automation::copilot::local_reads::LocalOpener;
 use arcnix_core::automation::copilot::locals::{Local, Place};
 use arcnix_core::automation::copilot::servers::{self, Identity};
@@ -149,11 +150,11 @@ pub(crate) fn name(s: &State, server: &str) -> String {
 }
 
 /// The registration of the local place shown, and which one it is for.
-type Current = Option<((String, u64, Local), Registration<LocalOpener>)>;
+pub(super) type Current = Option<((String, u64, Local), Registration<LocalOpener>)>;
 
 /// Registers the local place shown now for reads, and forgets the one before it, if they differ.
-/// Nothing the one before read can be sent after this returns.
-fn register(current: &Mutex<Current>, s: &State) {
+/// Nothing the one before read can be sent after this returns. `guard` is asked for a new one.
+pub(super) fn register(current: &Mutex<Current>, s: &State, guard: impl FnOnce(&State) -> Guard) {
     let now = front(s).map(|(id, epoch, local)| (id.to_owned(), epoch, local.clone()));
     let mut current = current.lock().unwrap_or_else(PoisonError::into_inner);
     if current.as_ref().map(|(key, _)| key) == now.as_ref() {
@@ -162,13 +163,35 @@ fn register(current: &Mutex<Current>, s: &State) {
     *current = None;
     *current = now.map(|key| {
         let (id, epoch, local) = &key;
-        let opener = LocalOpener::new(id, local.clone(), *epoch);
+        let opener = LocalOpener::new(id, local.clone(), *epoch, Arc::new(guard(s)));
         let registration = copilot_reads::register_local(opener);
         (key, registration)
     });
 }
 
+/// The files of this computer the copilot never gets: the usual private ones, and Arcnix's own,
+/// wherever this window's configuration, data and log are.
+pub(super) fn guard(store: &ConfigStore, s: &State) -> Guard {
+    let mut own = vec![store.path().to_owned()];
+    let folder = store.path().parent();
+    own.extend(folder.map(std::path::Path::to_owned));
+    own.extend(store.local_data_root().ok());
+    if let Some(folder) = folder {
+        own.extend(client_logs::files(&s.config.settings.logging, folder));
+    }
+    Guard::this_computer(own)
+}
+
 impl Ui {
+    /// The [`guard`] of the selected session, if it is a local place the copilot works with.
+    pub(crate) fn copilot_guard(&self) -> Option<Arc<Guard>> {
+        self.state.with(|s| {
+            s.copilot_local
+                .is_some()
+                .then(|| Arc::new(guard(&self.store, s)))
+        })
+    }
+
     /// Tells the copilot which local place is shown now, if any, as soon as that changed: before
     /// anything else can run in a session just left. Does nothing in a build without them.
     pub(crate) fn sync_copilot_local(&self) {
@@ -177,7 +200,8 @@ impl Ui {
         if !LOCAL || self.state.with(|s| s.background) {
             return;
         }
-        self.state.with(|s| register(&CURRENT, s));
+        self.state
+            .with(|s| register(&CURRENT, s, |s| guard(&self.store, s)));
     }
 
     /// [`Self::sync_copilot_local`], and the copilot's thread, after the session shown changed.
@@ -315,7 +339,7 @@ mod tests {
             let current = Mutex::new(None);
             let host = copilot_reads::tool_host();
             let mut state = opened_desktop(id);
-            register(&current, &state);
+            register(&current, &state, |_| Guard::default());
             let identity = identity(id);
             let served = OnceLock::new();
             let stopped = AtomicBool::new(true);
@@ -330,7 +354,7 @@ mod tests {
             assert!(host.fetch(&read).is_err(), "stopped before the desktop");
             let served = served.get().copied();
             assert_eq!(host.known_secrets(&identity, served), Some(Vec::new()));
-            register(&current, &state);
+            register(&current, &state, |_| Guard::default());
             assert_eq!(
                 host.known_secrets(&identity, served),
                 Some(Vec::new()),
@@ -338,11 +362,11 @@ mod tests {
             );
 
             show(&mut state, "server-1");
-            register(&current, &state);
+            register(&current, &state, |_| Guard::default());
             assert_eq!(host.known_secrets(&identity, served), None);
             assert_eq!(host.current_secrets(&identity), None);
             show(&mut state, id);
-            register(&current, &state);
+            register(&current, &state, |_| Guard::default());
             assert_eq!(host.current_secrets(&identity), Some(Vec::new()));
             assert_eq!(
                 host.known_secrets(&identity, served),
@@ -350,7 +374,7 @@ mod tests {
                 "another opening"
             );
             state.connected = false;
-            register(&current, &state);
+            register(&current, &state, |_| Guard::default());
             assert_eq!(host.current_secrets(&identity), None);
         }
 
@@ -372,6 +396,28 @@ mod tests {
             show(&mut state, "server-1");
             assert_eq!(place(&state), Place::Server);
             assert_eq!(message(&state, id, &alice().identity(id)), None);
+        }
+
+        /// Arcnix's own files, wherever this window keeps them, are on the list its reads and Ask
+        /// Copilot share; the person's other files beside them are not.
+        #[test]
+        fn this_windows_own_files_are_guarded() {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("portable");
+            let store = ConfigStore::at(home.join("config.json"));
+            let mut state = opened_desktop("@guard");
+            state.config.settings.logging.directory = Some(root.path().join("logs"));
+            let guard = guard(&store, &state);
+            let never = |path: &str| guard.never_read(&root.path().join(path).to_string_lossy());
+            for own in [
+                "portable/config.json",
+                "portable/apps/octos/journal",
+                "logs/arcnix.log",
+                "logs/arcnix.log.1",
+            ] {
+                assert!(never(own), "{own}");
+            }
+            assert!(!never("logs/other.log") && !never("notes.txt"));
         }
 
         /// A saved WSL profile opened directly has no identity from its settings, even with a host

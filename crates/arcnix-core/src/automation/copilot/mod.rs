@@ -49,6 +49,7 @@ pub mod executor;
 pub mod handshake;
 pub mod host;
 pub mod journal;
+pub mod local_files;
 pub mod local_reads;
 pub mod locals;
 pub mod names;

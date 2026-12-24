@@ -402,7 +402,7 @@ pub(super) fn parse_network(output: &str) -> Result<network::Snapshot> {
     })
 }
 
-pub(super) const PROCESSES: &str =
+pub(crate) const PROCESSES: &str =
     "LC_ALL=C /bin/ps -A -ww -o pid= -o uid= -o pcpu= -o rss= -o comm=";
 
 pub(super) const PORTS: &str = r#"export LC_ALL=C
