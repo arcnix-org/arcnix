@@ -198,7 +198,8 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
         .with_changes(super::COPILOT_TASKS)
         .with_commands(super::COPILOT_COMMANDS)
         .with_edits(super::COPILOT_EDITS)
-        .with_locals(super::copilot_local::LOCAL);
+        .with_locals(super::copilot_local::LOCAL)
+        .with_local_commands(super::copilot_local::commands());
     serve(supervisor, &sender, &inputs, &report);
 }
 

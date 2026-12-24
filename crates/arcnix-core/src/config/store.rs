@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
@@ -49,6 +49,60 @@ impl Revision {
             None => Self::Missing,
             Some(bytes) => Self::Loaded(Sha256::digest(bytes).into()),
         }
+    }
+}
+
+/// A document's content and permissions, or `None` when it is no plain file that can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    digest: [u8; 32],
+    mode: u32,
+}
+
+impl Seen {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::MetadataExt::mode(&meta);
+        #[cfg(not(unix))]
+        let mode = u32::from(meta.permissions().readonly());
+        let digest = Sha256::digest(fs::read(path).ok()?).into();
+        Some(Self { digest, mode })
+    }
+}
+
+/// What this process last put at each path with [`replace_document`], and how often it did. Held
+/// while a document is put in its place, so whoever holds it sees each write whole or not at all.
+static WRITTEN: Mutex<BTreeMap<PathBuf, (u64, Seen)>> = Mutex::new(BTreeMap::new());
+
+/// A document only [`replace_document`] writes, as it was at one moment, to tell later whether
+/// anything but this process changed it since.
+#[derive(Debug)]
+pub(crate) struct Own {
+    path: PathBuf,
+    writes: u64,
+    seen: Option<Seen>,
+}
+
+impl Own {
+    pub(crate) fn of(path: PathBuf) -> Self {
+        let written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        Self {
+            writes: written.get(&path).map_or(0, |(writes, _)| *writes),
+            seen: Seen::of(&path),
+            path,
+        }
+    }
+
+    /// Whether the document is neither what it was nor, if this process wrote it since, what this
+    /// process put there last.
+    pub(crate) fn changed_by_others(&self) -> bool {
+        let written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let expected = match written.get(&self.path) {
+            Some((writes, seen)) if *writes != self.writes => Some(*seen),
+            _ => self.seen,
+        };
+        Seen::of(&self.path) != expected
     }
 }
 
@@ -349,7 +403,15 @@ pub(crate) fn replace_document(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(b"\n")?;
         file.sync_all().context("刷新配置文件失败")?;
         drop(file);
+        let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read before it takes the document's place: from then on, others may write it.
+        let seen = Seen::of(&temporary);
         fs::rename(&temporary, path).context("替换配置文件失败，原配置已保留")?;
+        if let Some(seen) = seen {
+            let writes = written.get(path).map_or(0, |(writes, _)| *writes);
+            written.insert(path.to_owned(), (writes + 1, seen));
+        }
+        drop(written);
         #[cfg(unix)]
         fs::File::open(parent)?.sync_all()?;
         Ok(())

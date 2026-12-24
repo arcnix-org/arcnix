@@ -10,15 +10,17 @@
 //! copilot. A local place does not (owner decision, 2026-12-23: approvals expire on leaving it):
 //! [`front`] is its session only while it is the one shown, so leaving it for any server or closing
 //! it ends the registration at once. A read still running then has nobody to answer to, its cards
-//! are answered without sending anything, and coming back starts a new registration.
+//! are answered without sending or running anything, and coming back starts a new registration. A
+//! command already running on this computer goes on to its end and is recorded.
 //!
 //! In a build without the feature no session says it is a local place, and nothing here does
 //! anything.
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::Instant;
 
 use arcnix_core::automation::copilot::local_files::Guard;
 use arcnix_core::automation::copilot::local_reads::LocalOpener;
+use arcnix_core::automation::copilot::local_runs::LocalCommands;
 use arcnix_core::automation::copilot::locals::{Local, Place, Site};
 use arcnix_core::automation::copilot::servers::{self, Identity};
 use arcnix_core::connection::local_desktop::Target as Desktop;
@@ -170,6 +172,13 @@ pub(crate) fn name(s: &State, server: &str) -> String {
     }
 }
 
+/// What runs approved commands on this computer, for the opener of its desktop and for the
+/// copilot's thread; `None` in a build that runs none.
+pub(super) fn commands() -> Option<Arc<LocalCommands>> {
+    static COMMANDS: OnceLock<Arc<LocalCommands>> = OnceLock::new();
+    super::COPILOT_LOCAL_COMMANDS.then(|| Arc::clone(COMMANDS.get_or_init(Arc::default)))
+}
+
 /// The registration of the local place shown, and which one it is for.
 pub(super) type Current = Option<((String, u64, Local), Registration<LocalOpener>)>;
 
@@ -184,7 +193,8 @@ pub(super) fn register(current: &Mutex<Current>, s: &State, guard: impl FnOnce(&
     *current = None;
     *current = now.map(|key| {
         let (id, epoch, local) = &key;
-        let opener = LocalOpener::new(id, local.clone(), *epoch, Arc::new(guard(s)));
+        let opener = LocalOpener::new(id, local.clone(), *epoch, Arc::new(guard(s)))
+            .with_commands(commands());
         let registration = copilot_reads::register_local(opener);
         (key, registration)
     });

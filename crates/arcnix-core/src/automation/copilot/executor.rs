@@ -198,6 +198,10 @@ pub enum Kind {
     NotRun,
     /// The account cannot run commands as administrator.
     SudoUnavailable,
+    /// Nothing runs as administrator on this computer.
+    NoAdministrator,
+    /// Another command still runs on this computer, where one runs at a time.
+    Busy,
     /// The server has no Python 3 to save a file with.
     NoHelper,
     /// The file has another hard link, which a save would cut off.
@@ -253,6 +257,8 @@ impl Kind {
             Self::NoFiles => "sftp_unavailable",
             Self::NotRun => "not_run",
             Self::SudoUnavailable => "sudo_unavailable",
+            Self::NoAdministrator => "administrator_unavailable",
+            Self::Busy => "busy",
             Self::NoHelper => "python_unavailable",
             Self::HardLinked => "hard_linked",
             Self::Attributes => "special_attributes",
@@ -277,6 +283,7 @@ impl Kind {
         match error {
             super::server_reads::NO_SHELL => Self::NoShell,
             super::server_reads::NO_FILES => Self::NoFiles,
+            super::local_runs::NO_ADMINISTRATOR => Self::NoAdministrator,
             super::server_tools::NOT_EDITABLE => Self::NotText,
             _ => Self::Failed,
         }
@@ -326,6 +333,15 @@ impl Kind {
             Self::NotRun => "The command did not run: it was never sent to the server.",
             Self::SudoUnavailable => {
                 "Nothing was done: this account could not become administrator on the server."
+            }
+            Self::NoAdministrator => {
+                "The command did not run, and no approval was asked for: Arcnix runs nothing as \
+                 administrator on this computer. Do not look for another way. If it is needed, \
+                 suggest the command with arcnix_command_draft, for the person to run themselves."
+            }
+            Self::Busy => {
+                "The command did not run: another approved command still runs on this computer. \
+                 Wait until it ended. Running this one then needs a new approval."
             }
             Self::NoHelper => {
                 "The change was not saved: Arcnix needs a Linux server with Python 3 in /usr/bin to \

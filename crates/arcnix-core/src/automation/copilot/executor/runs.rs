@@ -235,6 +235,10 @@ impl PartialEq for RunTicket {
 /// The approved work. Made only by the step that sends it, once for each approval.
 pub struct Submission(Work);
 impl Submission {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn of_test(command: &str) -> Self {
+        Self(Work::Command(command.to_owned()))
+    }
     /// The command line, unless a file edit was approved.
     pub fn into_line(mut self) -> Option<String> {
         match &mut self.0 {
@@ -321,6 +325,26 @@ impl<'a> Run<'a> {
     pub fn started(&self) {
         self.gate.started();
     }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn of_test(
+        identity: &'a Identity,
+        (administrator, root): (bool, Option<bool>),
+        timeout: Duration,
+        cancel: &'a AtomicBool,
+        gate: &'a dyn RunGate,
+    ) -> Self {
+        Self {
+            identity,
+            edits: None,
+            administrator,
+            root,
+            password: None,
+            timeout,
+            ready_by: Instant::now() + RUN_PREPARE,
+            cancel,
+            gate,
+        }
+    }
     /// The same command, behind `gate`, which may only refuse more.
     pub(crate) fn behind<'b>(&self, gate: &'b dyn RunGate) -> Run<'b>
     where
@@ -374,6 +398,8 @@ pub struct Output {
 struct Tail {
     kept: Vec<u8>,
     total: u64,
+    /// Whether what is kept begins in the middle of what was printed.
+    cut: bool,
 }
 impl Tail {
     fn push(&mut self, bytes: &[u8]) {
@@ -381,6 +407,7 @@ impl Tail {
         self.kept.extend_from_slice(bytes);
         let excess = self.kept.len().saturating_sub(OUTPUT_TAIL);
         self.kept.drain(..excess);
+        self.cut |= excess > 0;
     }
 }
 impl Output {
@@ -399,7 +426,8 @@ impl Output {
         let text = |tail: &Tail| String::from_utf8_lossy(&tail.kept).into_owned();
         (text(&self.stdout), text(&self.stderr))
     }
-    /// Takes `secret` out of what is kept.
+    /// Takes `secret` out of what is kept, also the end of one whose start was not kept, unless
+    /// that is only a few characters.
     pub fn redact(&mut self, secret: &str) {
         let secret = secret.as_bytes();
         if secret.is_empty() {
@@ -408,6 +436,14 @@ impl Output {
         for tail in [&mut self.stdout, &mut self.stderr] {
             let mut clean = Vec::with_capacity(tail.kept.len());
             let mut rest = tail.kept.as_slice();
+            let ends = (1..secret.len().saturating_sub(3)).map(|from| &secret[from..]);
+            if let Some(end) = ends
+                .into_iter()
+                .find(|end| tail.cut && rest.starts_with(end))
+            {
+                clean.extend_from_slice(b"[redacted]");
+                rest = &rest[end.len()..];
+            }
             while let Some(at) = rest.windows(secret.len()).position(|part| part == secret) {
                 clean.extend_from_slice(&rest[..at]);
                 clean.extend_from_slice(b"[redacted]");
@@ -740,7 +776,9 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 return self.answer(inner, &call.call_id, Err(Kind::NotConnected));
             }
             Ok(read) => Privilege::of(&read),
-            Err(Kind::NoShell) => return self.answer(inner, &call.call_id, Err(Kind::NoShell)),
+            Err(kind @ (Kind::NoShell | Kind::NoAdministrator)) => {
+                return self.answer(inner, &call.call_id, Err(kind));
+            }
             Err(_) => Privilege::Unknown,
         };
         let change = match change.transpose() {

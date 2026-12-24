@@ -14,6 +14,7 @@ use arcnix_core::automation::copilot::executor::{
 };
 use arcnix_core::automation::copilot::host::Command;
 use arcnix_core::automation::copilot::journal::Finish;
+use arcnix_core::automation::copilot::locals::{HERE, Place};
 use arcnix_core::automation::copilot::worker::{Item, Look, RunShown};
 use zeroize::Zeroizing;
 
@@ -169,11 +170,70 @@ pub(super) fn finish_text(finish: &Finish) -> String {
     )
 }
 
+/// Whether it is for this computer and not for a server. Only a server's address has a port.
+fn here(card: &RunCard) -> bool {
+    card.address == HERE
+}
+
+/// What a card for this computer always says. The command has no sandbox, and Arcnix cannot tell
+/// every way there is to become administrator.
+const HERE_WARNING: &str = "Runs on this computer without a sandbox. It can read, change or delete your files, Arcnix's own data and saved keys.";
+const HERE_PASSWORD: &str = "Arcnix does not run it as administrator. If a password or Touch ID is asked for while it runs, refuse.";
+
+/// [`outcome`] on this computer (an English source string or template), where it says something
+/// else than on a server.
+fn outcome_here(card: &RunCard, shown: &RunShown) -> Option<String> {
+    let text = match shown {
+        RunShown::Preparing => "Getting ready. Nothing ran yet.",
+        RunShown::Running => "Running on this computer.",
+        RunShown::Unknown { why, .. } => match why {
+            Doubt::Stopped => {
+                "You stopped it. It may have taken effect in part, and something it started may still be running."
+            }
+            Doubt::TimedOut => {
+                return Some(format!(
+                    "Arcnix stopped it after {} s. It may have taken effect in part, and something it started may still be running.",
+                    card.timeout.as_secs()
+                ));
+            }
+            _ => {
+                "Arcnix lost track of it. It may have run in full or in part, or may still be running."
+            }
+        },
+        RunShown::NotRun(why) => match why {
+            Kind::NotConnected | Kind::StaleRegistration => {
+                "You left this computer's desktop, or the settings or the copilot changed first. Nothing ran."
+            }
+            Kind::IdentityChanged | Kind::ConfigChanged | Kind::RecipientChanged => {
+                "The account or copilot settings changed. Nothing ran."
+            }
+            Kind::NoAdministrator => {
+                "Arcnix runs nothing as administrator on this computer. Nothing ran."
+            }
+            Kind::Busy => {
+                "Another command was still running on this computer, and one runs at a time. Nothing ran. The copilot can ask again."
+            }
+            // The last two are a server's only.
+            Kind::NotRun | Kind::SudoUnavailable | Kind::NoShell => {
+                "It could not be started. Nothing ran."
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(text.to_owned())
+}
+
 /// The line that says what happened, never more certain than what is known (an English source
 /// string or template).
 fn outcome(card: &RunCard, shown: &RunShown) -> Option<String> {
     if card.work.change().is_some() {
         return copilot_edits::outcome(shown).map(str::to_owned);
+    }
+    if here(card)
+        && let Some(text) = outcome_here(card, shown)
+    {
+        return Some(text);
     }
     let text = match shown {
         // Not a command's end: the core never reports it for one.
@@ -448,7 +508,7 @@ fn built(ui: Ui, run: RunView) -> impl Widget {
                 .content(card.reason.clone()),
             fragment((command_box(&card), copilot_edits::change_box(&card, asking))),
             target(&ui, &card, &shown),
-            asking.then(|| privilege_line(&card)).flatten(),
+            asking.then(|| warnings(&card)),
             asking.then(|| earlier(&ui, &card, asks)).flatten(),
             asks.then(|| password(&ui, &card)).flatten(),
             asking.then(|| actions(&ui, &card, asks)),
@@ -498,13 +558,18 @@ fn target(ui: &Ui, card: &RunCard, shown: &RunShown) -> impl Widget + use<> {
     };
     // A command's limit is the copilot's choice. An edit has none to choose.
     let seconds = (asking && card.work.change().is_none()).then_some(card.timeout.as_secs());
+    let here = here(card);
     text()
         .class("copilot-run-target")
         .selectable(true)
         .content(ui.state.map(move |s| {
             let profile = s.config.servers.iter().find(|p| p.id == server);
             let name = profile.map_or(server.as_str(), |p| p.name.as_str());
-            let mut line = format!("{account} @ {name} ({address})");
+            let mut line = if here {
+                format!("{account} · {}", i18n::translate("This computer"))
+            } else {
+                format!("{account} @ {name} ({address})")
+            };
             if let Some(role) = role {
                 line.push_str(&format!(" · {}", i18n::translate(role)));
             }
@@ -534,6 +599,21 @@ fn privilege_text(card: &RunCard) -> Option<&'static str> {
     }
 }
 
+/// What the card warns of before it can be approved: root, and what a command here can reach.
+fn warnings(card: &RunCard) -> impl Widget + use<> {
+    let line = |line: &str| {
+        text()
+            .class("copilot-task-admin")
+            .content(i18n::bind(line.to_owned()))
+    };
+    let here = here(card);
+    fragment((
+        privilege_line(card),
+        here.then(|| line(HERE_WARNING)),
+        here.then(|| line(HERE_PASSWORD)),
+    ))
+}
+
 fn privilege_line(card: &RunCard) -> Option<impl Widget + use<>> {
     let line = privilege_text(card)?;
     Some(
@@ -559,6 +639,11 @@ fn earlier(ui: &Ui, card: &RunCard, asks: bool) -> Option<impl Widget + use<>> {
         format!(
             "This command was already sent at {at}, and its outcome is unknown. It may have run. Check the server before you run it again."
         )
+    };
+    let line = if here(card) {
+        Place::Computer.says(&line)
+    } else {
+        line
     };
     let ops: Vec<String> = card.unresolved.iter().map(|u| u.op.clone()).collect();
     let ui = ui.clone();
@@ -671,7 +756,7 @@ fn after(ui: &Ui, card: &RunCard, shown: &RunShown) -> Option<impl Widget + use<
     let (ui, call_id, op) = (ui.clone(), card.call_id.clone(), card.op.clone());
     let label = match shown {
         RunShown::Preparing => "Cancel",
-        RunShown::Running if card.work.change().is_some() => "Stop",
+        RunShown::Running if card.work.change().is_some() || here(card) => "Stop",
         RunShown::Running => "Stop waiting",
         RunShown::Unknown { checked: false, .. } => "I checked it",
         RunShown::Unknown { checked: true, .. } => "",
@@ -1239,6 +1324,34 @@ pub(super) mod tests {
         assert!(text.ends_with("\n\nstderr:\nbad"));
     }
 
+    /// M3b: on this computer the card says what the command can reach and what to refuse, before
+    /// anything else can be pressed, and no text speaks of a server. A server's card says none of
+    /// it.
+    #[test]
+    fn a_card_for_this_computer_says_what_it_can_reach() {
+        let shown = Shown::new();
+        shown.report(&card("call-1"), RunShown::Asking);
+        assert!(!shown.has(HERE_WARNING) && !shown.has(HERE_PASSWORD));
+
+        let shown = Shown::new();
+        let mut asked = card("call-1");
+        asked.address = HERE.into();
+        asked.privilege = Privilege::Account;
+        shown.report(&asked, RunShown::Asking);
+        assert!(shown.has(HERE_WARNING) && shown.has(HERE_PASSWORD));
+        assert!(shown.has("arcnix · This computer · Time limit 30 s"));
+        assert!(shown.bench.offers("Run") && shown.bench.offers("Decline"));
+        shown.report(&asked, RunShown::Running);
+        assert!(shown.has("Running on this computer."));
+        assert!(!shown.bench.offers("Stop waiting"));
+        shown.bench.press("Stop");
+        assert!(matches!(shown.sent().as_slice(), [Command::StopRun { .. }]));
+        for row in ends() {
+            let line = outcome(&asked, &row).unwrap();
+            assert!(!line.contains("server"), "{line}");
+        }
+    }
+
     #[test]
     fn every_command_text_is_translated() {
         let mut root = card("c");
@@ -1288,6 +1401,55 @@ pub(super) mod tests {
         .to_vec();
         texts.push(Source::CommandOutput.name().into());
         texts.push(super::super::copilot_panel::attachment_scope(Source::CommandOutput).into());
+        texts.extend(
+            [
+                HERE_WARNING,
+                HERE_PASSWORD,
+                "This computer",
+                "Stop",
+                "This command was already sent at 2026-12-22 10:00, and its outcome is unknown. It may have run. Check this computer before you run it again.",
+            ]
+            .map(str::to_owned),
+        );
+        let mut here = card("c");
+        here.address = HERE.into();
+        use arcnix_core::automation::copilot::protected::{Data, stopped};
+        let all = [
+            Data::Settings,
+            Data::Conversations,
+            Data::Activity,
+            Data::Runtime,
+            Data::Program,
+        ];
+        for changed in 1..=all.len() {
+            let text = stopped(&all[..changed]);
+            let translated = translate_for(&text, SimplifiedChinese);
+            assert!(
+                !translated.contains(" the ") && !translated.contains("and also"),
+                "{translated}"
+            );
+            texts.push(text);
+        }
+        for kind in [Kind::NoAdministrator, Kind::Busy] {
+            texts.push(outcome(&here, &RunShown::NotRun(kind)).unwrap());
+        }
+        for shown in &ends() {
+            texts.push(badge(shown, false).unwrap().into());
+            texts.push(outcome(&root, shown).unwrap());
+            texts.push(outcome(&here, shown).unwrap());
+        }
+        for text in texts {
+            let translated = translate_for(&text, SimplifiedChinese);
+            assert_ne!(translated, text, "{text}");
+            assert!(
+                !translated.contains('{') && !translated.contains("line"),
+                "{translated}"
+            );
+        }
+    }
+
+    /// Every row a command can end in, or go through.
+    fn ends() -> Vec<RunShown> {
         let mut shown = vec![
             RunShown::Preparing,
             RunShown::Running,
@@ -1321,17 +1483,6 @@ pub(super) mod tests {
             ]
             .map(RunShown::NotRun),
         );
-        for shown in &shown {
-            texts.push(badge(shown, false).unwrap().into());
-            texts.push(outcome(&root, shown).unwrap());
-        }
-        for text in texts {
-            let translated = translate_for(&text, SimplifiedChinese);
-            assert_ne!(translated, text, "{text}");
-            assert!(
-                !translated.contains('{') && !translated.contains("line"),
-                "{translated}"
-            );
-        }
+        shown
     }
 }

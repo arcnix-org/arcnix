@@ -211,7 +211,7 @@ impl ToolHost for Reads {
     ) -> Result<arcnix_core::files::text_files::Version, executor::Kind> {
         match self {
             Self::Off => Err(executor::Kind::NotConnected),
-            // Nothing changes a local place, so only servers are asked.
+            // No file of a local place is edited, so only servers are asked.
             Self::On { servers, .. } => servers.inspect(card),
         }
     }
@@ -221,7 +221,14 @@ impl ToolHost for Reads {
                 executor::RunEnd::Refused(executor::Kind::NotRun),
                 executor::Output::default(),
             ),
-            Self::On { servers, .. } => servers.run(run),
+            // A place left since is no longer there, and the servers do not know it.
+            Self::On { servers, locals } => {
+                if local(locals, run.identity()) {
+                    locals.run(run)
+                } else {
+                    servers.run(run)
+                }
+            }
         }
     }
 }

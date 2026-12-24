@@ -31,7 +31,7 @@ copilot-commands = []
 # the gates above. Off in every release until M2c's acceptance criteria pass.
 copilot-edits = []
 # Lets the copilot work on this computer (macOS on Apple silicon) and in WSL distributions opened
-# directly (Octos M3b), read-only so far. It shows nothing without copilot-preview, and the gates for
+# directly (Octos M3b), read-only. It shows nothing without copilot-preview, and the gates for
 # tasks, commands and edits do not reach local places. Off in every release until M3b's acceptance
 # criteria pass.
 copilot-local = []
@@ -39,6 +39,11 @@ copilot-local = []
 # relay that answers only that runtime's process, instead of finding the key in its environment.
 # macOS only so far; elsewhere it changes nothing. A prototype, off in every release.
 copilot-key-relay = []
+# Lets the copilot ask to run commands on this computer (macOS on Apple silicon, Octos M3b), each on
+# its own approval and never as administrator. Separate from all gates above: it does nothing without
+# copilot-local, never reaches WSL, and always keeps the provider's key behind the relay. Off in every
+# release until its acceptance criteria pass.
+copilot-local-commands = []
 
 [dependencies]
 portable-pty.workspace = true

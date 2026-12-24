@@ -310,7 +310,8 @@ fn start_thread(
             .with_changes(super::super::COPILOT_TASKS)
             .with_commands(super::super::COPILOT_COMMANDS)
             .with_edits(super::super::COPILOT_EDITS)
-            .with_locals(super::super::copilot_local::LOCAL);
+            .with_locals(super::super::copilot_local::LOCAL)
+            .with_local_commands(super::super::copilot_local::commands());
         serve(supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });
@@ -634,21 +635,25 @@ fn this_mac_is_read_through_the_runtime_with_consent() {
         names.sort();
         names
     };
+    let mut expected = vec![
+        "arcnixcommanddraft",
+        "arcnixcontextget",
+        "arcnixfileslist",
+        "arcnixfilesread",
+        "arcnixserverdisks",
+        "arcnixserverlogs",
+        "arcnixserverprocesses",
+        "arcnixterminalread",
+    ];
+    if super::super::COPILOT_LOCAL_COMMANDS {
+        expected.insert(7, "arcnixserverrun");
+    }
     assert_eq!(
         offered
             .iter()
             .map(|name| &name[name.find("arcnix").unwrap()..])
             .collect::<Vec<_>>(),
-        [
-            "arcnixcommanddraft",
-            "arcnixcontextget",
-            "arcnixfileslist",
-            "arcnixfilesread",
-            "arcnixserverdisks",
-            "arcnixserverlogs",
-            "arcnixserverprocesses",
-            "arcnixterminalread",
-        ]
+        expected
     );
     let (_, disks) = ask(
         &mut app,
@@ -745,6 +750,230 @@ fn this_mac_is_read_through_the_runtime_with_consent() {
     app.inputs.send(Input::Quit).unwrap();
     while app.reports.recv_timeout(WAIT).is_ok() {}
     thread.join().unwrap();
+}
+
+/// M3b, step 4, from end to end but for the WebView: the scripted model asks to run commands on
+/// this Mac through the pinned runtime, and the panel's own buttons answer. The commands really
+/// run, and only touch the test's own folder.
+#[cfg(all(
+    feature = "copilot-local",
+    feature = "copilot-local-commands",
+    target_os = "macos"
+))]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE"]
+fn a_command_runs_on_this_mac_from_the_panel() {
+    use arcnix_core::automation::copilot::locals::Local;
+
+    use super::super::copilot_local;
+
+    let package = std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE").expect("set it");
+    let provider = &Provider::start();
+    let home = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(home.path()).unwrap();
+    let settings = root.join("arcnix").join("config.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let empty = SavedAs::of(&current(&settings).unwrap());
+    let saved = save_settings(&settings, &empty, |ai| {
+        ai.provider = "custom".into();
+        ai.model = "mock-model".into();
+        ai.endpoint = provider.url.clone();
+    })
+    .unwrap();
+    let saved = SavedAs::of(&saved.settings.ai);
+    save_key(&settings, &Keys, &saved, KEY, Account::Same).unwrap();
+    let base = root.join("arcnix").join("apps").join("octos");
+    let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
+    let starter = Package::new(component.executable().to_path_buf(), "smoke")
+        .with_key_relay(super::super::COPILOT_KEY_RELAY);
+    let (inputs, reports, thread) = start_thread(&base, &settings, starter);
+    let live = &Live {
+        bench: crate::automation::copilot_panel::tests::Bench::new(),
+        reports,
+    };
+    let state = live.bench.ui.state;
+    let local = Local::this_computer().expect("this Mac");
+    let mut config = ConfigStore::at(settings.clone()).load().unwrap();
+    state.revise(|s| {
+        config.settings = s.config.settings.clone();
+        s.config = config;
+        s.selected = Some(SERVER.into());
+        s.local_desktop = Some(crate::local_desktop::Target::Native);
+        s.epoch = 7;
+        s.connected = true;
+        copilot_local::opened(s, Some(local.clone()));
+        s.copilot_panel.conversation = None;
+        s.copilot.commands = Some(inputs.clone());
+        s.copilot.phase = Phase::Starting;
+    });
+    let store = ConfigStore::at(settings.clone());
+    let registered = Mutex::new(None);
+    // As the app does it when the desktop is shown or left.
+    let show = |connected: bool| {
+        state.revise(|s| s.connected = connected);
+        state
+            .with(|s| copilot_local::register(&registered, s, |s| copilot_local::guard(&store, s)));
+        live.send(Command::Connected {
+            server: SERVER.into(),
+            generation: connected.then_some(7),
+            authenticated: connected.then(|| local.identity(SERVER)),
+        });
+    };
+    let deadline = Instant::now() + WAIT;
+    while state.with(|s| s.copilot.destination.is_none()) {
+        assert!(Instant::now() < deadline, "the runtime");
+        if let Ok(report) = live.reports.recv_timeout(Duration::from_millis(50)) {
+            state.revise(|s| apply(s, report));
+        }
+    }
+    live.send(Command::Local {
+        server: SERVER.into(),
+        local: local.clone(),
+    });
+    show(true);
+    let known = || {
+        state.with(|s| {
+            let destination = s.copilot.destination.as_ref();
+            destination.is_some_and(|d| d.identities.contains_key(SERVER))
+        })
+    };
+    while !known() {
+        assert!(Instant::now() < deadline, "the local place");
+        if let Ok(report) = live.reports.recv_timeout(Duration::from_millis(50)) {
+            state.revise(|s| apply(s, report));
+        }
+    }
+
+    let count = root.join("count");
+    let ran = || std::fs::read_to_string(&count).map_or(0, |text| text.lines().count());
+    let counted = format!("echo ran >> '{}'; ", count.display());
+    let queue = |id: &str, command: String| {
+        let args = json!({"command": command, "reason": format!("Reason {id}.")});
+        provider.queue(id, "arcnix.server.run", args);
+    };
+
+    // Declined: nothing runs. The card says where it would, and what it could reach.
+    queue("call_declined", format!("{counted}true"));
+    live.ask();
+    live.until("Reason call_declined.");
+    live.until("Run this command?");
+    live.until(&format!(
+        "{} · This computer · Time limit 30 s",
+        local.account
+    ));
+    live.until("Runs on this computer without a sandbox. It can read, change or delete your files, Arcnix's own data and saved keys.");
+    assert_eq!(ran(), 0, "the card runs nothing");
+    live.bench.press("Decline");
+    live.until("You declined it. Nothing ran.");
+    settle(live);
+
+    // Approved with several presses: it ran once, and its output is here only. Neither the
+    // runtime's environment nor the output has the provider key, wherever the command found it.
+    let marker = format!("OUTPUT{}", std::process::id());
+    let kept = root.join("key");
+    std::fs::write(&kept, format!("{KEY}\n")).unwrap();
+    queue(
+        "call_approved",
+        format!(
+            "{counted}echo {marker}; cat '{}'; own=$(ps eww -x -o command= | grep -v grep | grep -F '{1}' | grep -e 'serve --stdio'); echo \"runtimes=$(echo $own | grep -c octos) with-key=$(echo $own | grep -c -F -- $(cat '{0}'))\" >&2; exit 3",
+            kept.display(),
+            base.display()
+        ),
+    );
+    live.ask();
+    live.until("Reason call_approved.");
+    live.until("Run this command?");
+    for _ in 0..3 {
+        live.bench.press("Run");
+    }
+    live.until("Failed");
+    live.until(&format!("{marker}\n[redacted]"));
+    settle(live);
+    assert_eq!(ran(), 1);
+    let receipt = provider.result("call_approved").expect("a receipt");
+    assert!(receipt.contains("\"exit_code\":3"), "{receipt}");
+    let received = provider.received();
+    assert!(!received.contains("[redacted]"), "the output stays here");
+    live.until("runtimes=1 with-key=0");
+
+    // Asked for as administrator: no card, and the model is told to suggest it instead.
+    queue("call_admin", format!("{counted}sudo -n true"));
+    live.ask();
+    let deadline = Instant::now() + WAIT;
+    while provider.result("call_admin").is_none() {
+        assert!(Instant::now() < deadline, "an answer");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    settle(live);
+    let answer = provider.result("call_admin").unwrap();
+    assert!(answer.contains("administrator_unavailable"), "{answer}");
+    assert!(!live.bench.offers("Run"));
+    assert_eq!(ran(), 1);
+
+    // Stopped: everything it started ends, and its outcome is unknown.
+    queue("call_stopped", format!("{counted}echo half; sleep 60"));
+    live.ask();
+    live.until("Reason call_stopped.");
+    live.until("Run this command?");
+    live.bench.press("Run");
+    live.until("Running on this computer.");
+    while ran() < 2 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    live.bench.press("Stop");
+    live.until("Outcome unknown");
+    settle(live);
+    let answer = provider.result("call_stopped").unwrap();
+    assert!(answer.contains("outcome_unknown"), "{answer}");
+
+    // The desktop is left while a card waits: it ends, and coming back revives nothing.
+    queue("call_left", format!("{counted}true"));
+    live.ask();
+    live.until("Reason call_left.");
+    live.until("Run this command?");
+    show(false);
+    live.until("You left this computer's desktop, or the settings or the copilot changed first. Nothing ran.");
+    show(true);
+    live.bench.press("Run");
+    settle(live);
+    assert_eq!(ran(), 2);
+
+    // A command that writes to Arcnix's own settings: the copilot stops, says what changed, and
+    // starts again only when the person asks for it.
+    live.bench.press("New conversation");
+    queue(
+        "call_meddles",
+        format!("{counted}echo >> '{}'", settings.display()),
+    );
+    live.ask();
+    live.until("Reason call_meddles.");
+    live.until("Run this command?");
+    live.bench.press("Run");
+    let alarm = "The copilot stopped: while a command ran on this computer, something other than this Arcnix window changed the settings, servers and trusted host keys. Check that before you restart the copilot.";
+    live.until(alarm);
+    assert_eq!(ran(), 3);
+    inputs
+        .send(Input::Advance(Duration::from_secs(60)))
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    live.until(alarm);
+    inputs.send(Input::Restart).unwrap();
+    let deadline = Instant::now() + WAIT;
+    while state.with(|s| s.copilot.phase != Phase::Running) {
+        assert!(Instant::now() < deadline, "it starts again");
+        if let Ok(report) = live.reports.recv_timeout(Duration::from_millis(50)) {
+            state.revise(|s| apply(s, report));
+        }
+    }
+    assert!(!live.bench.texts().iter().any(|line| line == alarm));
+
+    inputs.send(Input::Quit).unwrap();
+    thread.join().unwrap();
+    // The journal has how each ended, and nothing of what it was.
+    let journal = std::fs::read_to_string(base.join("journal").join("commands.jsonl")).unwrap();
+    for never in [marker.as_str(), "echo", "Reason", KEY] {
+        assert!(!journal.contains(never), "{never}");
+    }
 }
 
 /// The UI as it is with the fixture server selected and connected at `epoch`, its terminal tab 1
@@ -1781,12 +2010,20 @@ fn the_preview_reads_through_the_runtime_with_consent() {
 }
 
 /// The panel over the real thread: what a person sees and presses.
-#[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
+#[cfg(any(
+    feature = "copilot-commands",
+    feature = "copilot-edits",
+    all(feature = "copilot-local-commands", target_os = "macos")
+))]
 struct Live {
     bench: crate::automation::copilot_panel::tests::Bench,
     reports: Receiver<Report>,
 }
-#[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
+#[cfg(any(
+    feature = "copilot-commands",
+    feature = "copilot-edits",
+    all(feature = "copilot-local-commands", target_os = "macos")
+))]
 impl Live {
     /// Applies the thread's reports until the panel shows `text` as a whole.
     fn until(&self, text: &str) {
@@ -2382,7 +2619,11 @@ fn an_administrators_save_goes_through_the_panel() {
 }
 
 /// Waits until no turn runs in the panel's conversation.
-#[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
+#[cfg(any(
+    feature = "copilot-commands",
+    feature = "copilot-edits",
+    all(feature = "copilot-local-commands", target_os = "macos")
+))]
 fn settle(live: &Live) {
     let deadline = Instant::now() + WAIT;
     loop {

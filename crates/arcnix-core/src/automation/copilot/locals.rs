@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use super::executor::ToolClass;
 use super::servers::Identity;
 
+/// What a card gives as the address of this computer, where a server's has its host and port.
+pub const HERE: &str = "this computer";
+
 /// What kind of place a conversation is about, for words and for its tools.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Place {
@@ -136,7 +139,7 @@ impl Local {
         unique.trim().eq_ignore_ascii_case(&self.unique)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn uid(&self) -> u32 {
         self.uid
     }
@@ -181,9 +184,10 @@ impl Local {
 /// The tools a session about a local place registers. `None` for a server, whose tools are
 /// [`super::servers::tools`].
 ///
-/// The build features for tasks, commands and edits do not reach here.
-pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
-    use ToolClass::{Content, Draft, Metadata};
+/// The build features for tasks, commands and edits on servers do not reach here. `commands` is
+/// whether this build runs commands on this computer: in a distribution nothing ever runs.
+pub fn tools(place: Place, commands: bool) -> Option<BTreeMap<String, ToolClass>> {
+    use ToolClass::{Change, Content, Draft, Metadata};
     let mut tools = vec![
         ("arcnix.context.get", Metadata),
         ("arcnix.command.draft", Draft),
@@ -200,6 +204,9 @@ pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
             ("arcnix.terminal.read", Content),
         ]),
     }
+    if commands && super::local_runs::SUPPORTED && place == Place::Computer {
+        tools.push((super::servers::RUN_TOOL, Change));
+    }
     Some(
         tools
             .into_iter()
@@ -207,6 +214,9 @@ pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
             .collect(),
     )
 }
+
+#[cfg(target_os = "macos")]
+pub(super) use mac::user;
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -227,6 +237,11 @@ mod mac {
 
     /// The login name of `uid`, from the system and not from the environment.
     pub fn account(uid: u32) -> Option<String> {
+        user(uid).map(|(account, _)| account)
+    }
+
+    /// The login name and the home folder of `uid`.
+    pub fn user(uid: u32) -> Option<(String, String)> {
         let mut buffer = vec![0 as c_char; 16 * 1024];
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
         let mut found = std::ptr::null_mut();
@@ -244,9 +259,15 @@ mod mac {
         if result != 0 || found.is_null() {
             return None;
         }
-        // SAFETY: on success `found` is `entry`, filled in, and its name is a C string in `buffer`.
-        let name = unsafe { CStr::from_ptr((*found).pw_name) };
-        name.to_str().ok().map(str::to_owned)
+        // SAFETY: on success `found` is `entry`, filled in, and both are C strings in `buffer`.
+        let (name, home) = unsafe {
+            (
+                CStr::from_ptr((*found).pw_name),
+                CStr::from_ptr((*found).pw_dir),
+            )
+        };
+        let text = |text: &CStr| text.to_str().ok().map(str::to_owned);
+        Some((text(name)?, text(home)?))
     }
 }
 
@@ -370,19 +391,24 @@ mod tests {
         );
     }
 
-    /// Nothing changes a local place, in any build.
+    /// Nothing changes a local place but a command on this Mac, in a build that runs them. In a
+    /// distribution nothing does, in any build.
     #[test]
-    fn local_places_register_nothing_that_changes_them() {
-        assert_eq!(tools(Place::Server), None);
+    fn only_commands_on_this_mac_change_a_local_place() {
+        assert_eq!(tools(Place::Server, true), None);
         // A distribution is read as this computer is: the process list asks there too.
-        assert_eq!(tools(Place::Wsl), tools(Place::Computer));
-        for place in [Place::Computer, Place::Wsl] {
-            let tools = tools(place).unwrap();
-            assert!(tools.values().all(|class| *class != ToolClass::Change));
-            for tool in [servers::RUN_TOOL, servers::EDIT_TOOL, servers::TASK_TOOL] {
-                assert!(!tools.contains_key(tool), "{tool}");
-            }
+        let reads = tools(Place::Computer, false).unwrap();
+        assert!(reads.values().all(|class| *class != ToolClass::Change));
+        for tool in [servers::RUN_TOOL, servers::EDIT_TOOL, servers::TASK_TOOL] {
+            assert!(!reads.contains_key(tool), "{tool}");
         }
+        for commands in [false, true] {
+            assert_eq!(tools(Place::Wsl, commands).as_ref(), Some(&reads));
+        }
+        let mut with_commands = tools(Place::Computer, true).unwrap();
+        let run = with_commands.remove(servers::RUN_TOOL);
+        assert_eq!(run, cfg!(target_os = "macos").then_some(ToolClass::Change));
+        assert_eq!(with_commands, reads);
     }
 
     #[cfg(target_os = "macos")]

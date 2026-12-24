@@ -317,6 +317,8 @@ pub struct Host<H: ToolHost> {
     /// The local places opened since Arcnix started (M3b), by the id of their target. `None` in a
     /// build that does not let the copilot work with them.
     locals: Option<HashMap<String, Local>>,
+    /// Whether this build runs approved commands on this computer.
+    local_commands: bool,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -390,11 +392,21 @@ fn authority(settings: PathBuf, snapshot: Snapshot) -> executor::Authority {
         let config = ConfigStore::at(settings.clone())
             .load()
             .map_err(|_| Kind::ConfigChanged)?;
-        let profile = config
-            .servers
-            .iter()
-            .find(|profile| profile.id == connected.server && profile.username == connected.account)
-            .ok_or(Kind::IdentityChanged)?;
+        let mut known = config.servers.iter();
+        let Some(profile) = known.find(|profile| profile.id == connected.server) else {
+            // No saved server. This computer is asked anew what it is: nothing said earlier counts.
+            // A distribution is always a saved profile, so it never gets here.
+            return Local::this_computer()
+                .filter(|local| {
+                    local.account == connected.account
+                        && connected.authenticated == Some(local.identity(&connected.server))
+                })
+                .map(|_| locals::HERE.to_owned())
+                .ok_or(Kind::IdentityChanged);
+        };
+        if profile.username != connected.account {
+            return Err(Kind::IdentityChanged);
+        }
         // The address of the very profile whose identity was just compared.
         servers::identity(&config, profile)
             .filter(|identity| connected.authenticated.as_ref() == Some(identity))
@@ -425,6 +437,7 @@ impl<H: ToolHost> Host<H> {
             transports: HashMap::new(),
             gates: servers::Gates::default(),
             locals: None,
+            local_commands: false,
         }
     }
 
@@ -447,6 +460,13 @@ impl<H: ToolHost> Host<H> {
     pub fn with_edits(mut self, journal: Arc<Mutex<Journal>>) -> Self {
         self.carry_out(journal);
         self.gates.edits = true;
+        self
+    }
+
+    /// As [`Self::with_commands`], for commands on this computer (M3b), whatever servers may do.
+    pub fn with_local_commands(mut self, journal: Arc<Mutex<Journal>>) -> Self {
+        self.carry_out(journal);
+        self.local_commands = true;
         self
     }
 
@@ -584,7 +604,7 @@ impl<H: ToolHost> Host<H> {
                     account: local.account.clone(),
                     place,
                     identity: local.identity(server),
-                    tools: locals::tools(place).unwrap_or_default(),
+                    tools: locals::tools(place, self.local_commands).unwrap_or_default(),
                 });
             }
             if distribution.is_some() {
@@ -3534,7 +3554,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|tool| tool["name"].as_str().unwrap())
                 .collect();
-            let expected = locals::tools(place).unwrap();
+            let expected = locals::tools(place, false).unwrap();
             assert_eq!(names, expected.keys().collect::<Vec<_>>());
             for tool in [servers::TASK_TOOL, servers::RUN_TOOL, servers::EDIT_TOOL] {
                 assert!(!names.contains(&tool), "{tool}");
@@ -3553,6 +3573,86 @@ pub(crate) mod tests {
             };
             assert_eq!(authority(&identity), Err(Kind::IdentityChanged));
         }
+    }
+
+    /// M3b, step 4: a build that runs commands on this computer registers that one tool there, and
+    /// nothing in a distribution or for servers. The step that sends a command takes this very
+    /// computer and account only, asked anew, and gives no address of a server for it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_this_computer_registers_local_commands() {
+        let (host, asked, _root) = host();
+        let journal = Journal::open(&host.layout.journal(), 1).unwrap();
+        let mut host = host
+            .with_locals(true)
+            .with_local_commands(Arc::new(Mutex::new(journal)));
+        assert_eq!(host.gates, servers::Gates::default());
+        save_wsl(&host.settings, "Ubuntu", false);
+        let here = Local::this_computer().unwrap();
+        host.handle(opened(COMPUTER, here.clone())).unwrap();
+        host.handle(opened("server-1", ubuntu("id-1"))).unwrap();
+        for (server, runs) in [(COMPUTER, true), ("server-1", false)] {
+            started(&mut host, server);
+            let asked = asked.lock().unwrap();
+            let mut registered = asked.iter().rev();
+            let (_, params) = registered
+                .find(|(method, _)| method == "peer/tools/register")
+                .unwrap();
+            let tools = params["tools"].as_array().unwrap();
+            let run = tools.iter().find(|tool| tool["name"] == servers::RUN_TOOL);
+            assert_eq!(run.is_some(), runs, "{server}");
+            for tool in [servers::TASK_TOOL, servers::EDIT_TOOL] {
+                assert!(!tools.iter().any(|t| t["name"] == tool), "{tool}");
+            }
+            if let Some(run) = run {
+                assert_eq!(
+                    (&run["risk"], &run["confirm"]),
+                    (&Value::from("destructive"), &Value::from("app"))
+                );
+                let asks = run["input_schema"]["properties"].as_object().unwrap();
+                assert!(asks.contains_key("command") && !asks.contains_key("administrator"));
+                let said = run["description"].as_str().unwrap();
+                assert!(said.contains("Never as administrator") && said.len() <= 2048);
+                assert!(!said.contains("server "), "{said}");
+            }
+        }
+        let authority = authority(host.settings.clone(), host.snapshot.clone());
+        let identity = |server: &str, local: &Local| executor::Identity {
+            server: server.into(),
+            account: local.account.clone(),
+            ssh_generation: Some(1),
+            authenticated: Some(local.identity(server)),
+        };
+        assert_eq!(
+            authority(&identity(COMPUTER, &here)).as_deref(),
+            Ok(locals::HERE)
+        );
+        let mut renamed = identity(COMPUTER, &here);
+        renamed.account = "someone-else".into();
+        let mut elsewhere = identity(COMPUTER, &here);
+        elsewhere.server = "server-2".into();
+        let mut unknown = identity(COMPUTER, &here);
+        unknown.authenticated = None;
+        for other in [
+            identity(COMPUTER, &this_computer("alice")),
+            identity("server-1", &ubuntu("id-1")),
+            // This computer's own identity does not stand in for a saved profile.
+            identity("server-1", &here),
+            renamed,
+            elsewhere,
+            unknown,
+        ] {
+            assert_eq!(authority(&other), Err(Kind::IdentityChanged), "{other:?}");
+        }
+        // Other settings than the runtime was started with.
+        crate::automation::copilot::settings::tests::save_settings_now(&host.settings, |ai| {
+            ai.model = "another".into();
+        })
+        .unwrap();
+        assert_eq!(
+            authority(&identity(COMPUTER, &here)),
+            Err(Kind::ConfigChanged)
+        );
     }
 
     /// M3b: a build without local places has none, whatever it is told, and a saved WSL profile is

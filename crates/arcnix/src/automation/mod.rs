@@ -38,13 +38,22 @@ pub(crate) const COPILOT_COMMANDS: bool = cfg!(feature = "copilot-commands");
 /// each change needs its own approval.
 pub(crate) const COPILOT_EDITS: bool = cfg!(feature = "copilot-edits");
 /// Keeps the provider key in Arcnix instead of the copilot runtime's environment. On macOS only so
-/// far: elsewhere the feature changes nothing.
-pub(crate) const COPILOT_KEY_RELAY: bool =
-    cfg!(feature = "copilot-key-relay") && arcnix_core::automation::copilot::relay::SUPPORTED;
+/// far: elsewhere the feature changes nothing. A build that runs commands on this computer always
+/// does it, whatever it was built with: a command could read the key there.
+pub(crate) const COPILOT_KEY_RELAY: bool = COPILOT_LOCAL_COMMANDS
+    || (cfg!(feature = "copilot-key-relay") && arcnix_core::automation::copilot::relay::SUPPORTED);
+
+/// Whether the copilot may ask to run commands on this computer (Octos M3b, the
+/// `copilot-local-commands` feature): only then does its session register `arcnix.server.run`. No
+/// other gate turns it on, and it does nothing without [`COPILOT_LOCAL`]. On macOS only, never in
+/// WSL. Each command needs its own approval.
+pub(crate) const COPILOT_LOCAL_COMMANDS: bool = cfg!(feature = "copilot-local-commands")
+    && COPILOT_LOCAL
+    && arcnix_core::automation::copilot::local_runs::SUPPORTED;
 
 /// Whether the copilot works on this computer and in WSL distributions opened directly (Octos M3b,
 /// the `copilot-local` feature), and not only on servers over SSH. No other gate turns it on, and
-/// none of them lets it change anything there.
+/// none but [`COPILOT_LOCAL_COMMANDS`] lets it change anything there.
 pub(crate) const COPILOT_LOCAL: bool = cfg!(feature = "copilot-local");
 
 #[cfg(test)]
@@ -88,6 +97,10 @@ mod tests {
                 "{name} must not build the copilot for local places"
             );
             assert!(
+                !workflow.contains("copilot-local-commands"),
+                "{name} must not build commands on this computer"
+            );
+            assert!(
                 !workflow.contains("copilot-key-relay"),
                 "{name} must not build the key relay"
             );
@@ -119,7 +132,8 @@ mod tests {
                 "copilot-commands = []",
                 "copilot-edits = []",
                 "copilot-local = []",
-                "copilot-key-relay = []"
+                "copilot-key-relay = []",
+                "copilot-local-commands = []"
             ]
         );
     }
