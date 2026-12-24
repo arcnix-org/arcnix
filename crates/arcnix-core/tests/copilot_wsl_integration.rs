@@ -13,6 +13,7 @@ use arcnix_core::automation::copilot::local_files::Guard;
 use arcnix_core::automation::copilot::local_reads::LocalOpener;
 use arcnix_core::automation::copilot::locals::{Local, Site};
 use arcnix_core::automation::copilot::server_reads::{Connect, ServerReads};
+use arcnix_core::automation::copilot::wsl_phases::{Phase, original, record_original};
 use arcnix_core::automation::copilot::wsl_testing::{Disposable, until};
 use arcnix_core::connection::wsl;
 use serde_json::Value;
@@ -225,16 +226,19 @@ fn a_stopped_distribution_stays_stopped() {
 }
 
 /// Two runs of one test, with the distribution removed and installed again under its name between
-/// them. The first leaves the id Windows gave it in the file the script names.
+/// them. The script says which run it is: the first records the id Windows gave the distribution,
+/// and the second fails without that record.
 #[test]
 #[ignore = "run tools/copilot_wsl_acceptance.py"]
 fn an_installation_is_told_from_a_later_one() {
     let wsl = Disposable::named();
     let file = std::env::var_os("ARCNIX_TEST_WSL_INSTALLATION").expect("run the script");
+    let phase = std::env::var("ARCNIX_TEST_WSL_PHASE").expect("run the script");
     let now = wsl.local();
-    let Ok(before) = std::fs::read_to_string(&file) else {
-        std::fs::write(&file, wsl::unique_id(&wsl.name).unwrap()).unwrap();
-        return;
+    let id = wsl::unique_id(&wsl.name).unwrap();
+    let before = match Phase::named(&phase).unwrap() {
+        Phase::Original => return record_original(file.as_ref(), &id).unwrap(),
+        Phase::Reinstalled => original(file.as_ref(), &id).unwrap(),
     };
     let (uid, account) = wsl::account(&wsl.name).unwrap();
     let earlier = Local::new(Site::Wsl(wsl.name.clone()), &before, uid, &account).unwrap();

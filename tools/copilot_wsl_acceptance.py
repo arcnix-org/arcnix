@@ -10,7 +10,8 @@ run downloads Ubuntu's WSL image (371 MB) into artifacts/wsl and checks its SHA-
 
 It touches one distribution, `arcnix-acceptance-` and random digits, that it installs itself. It never
 runs `wsl --shutdown`, changes no other distribution and removes its own at the end, also after a
-failure. The provider is a script on this computer's loopback address, and every key, password and
+failure. It removes a distribution only if the id, name and place Windows has registered are the ones
+the run recorded in its folder; otherwise it leaves it, says so and fails. The provider is a script on this computer's loopback address, and every key, password and
 private file is made up. The result is printed and kept in artifacts/wsl/report-*.txt.
 """
 from __future__ import annotations
@@ -20,6 +21,7 @@ import datetime
 import hashlib
 import http.server
 import json
+import ntpath
 import os
 from pathlib import Path
 import platform
@@ -30,11 +32,17 @@ import socket
 import subprocess
 import sys
 import threading
+from typing import NamedTuple
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "artifacts" / "wsl"
 PREFIX = "arcnix-acceptance-"
+NAME = re.compile(re.escape(PREFIX) + "[0-9a-f]{8}")
+# Where Windows registers each user's distributions, one key per installation, named by its id.
+REGISTRY = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
+IDENTITY = re.compile(r"\{[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
+RECORD = "run.json"
 IMAGE = "https://releases.ubuntu.com/24.04/ubuntu-24.04.5-wsl-amd64.wsl"
 IMAGE_SHA256 = "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e"
 ACCOUNT = "tester"
@@ -113,8 +121,101 @@ def wsl(*args, script=None, check=True):
     return text
 
 
-def installed():
-    return wsl("--list", "--quiet", check=False).splitlines()
+class Registered(NamedTuple):
+    """A distribution as Windows has it registered for this user."""
+    id: str
+    name: str | None
+    location: str | None
+
+
+def registered(root=REGISTRY):
+    """Every distribution registered for this user. Raises Stop if that cannot be read completely."""
+    import winreg
+
+    def value(key, name):
+        try:
+            found, kind = winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            return None
+        return found if kind == winreg.REG_SZ else None
+
+    try:
+        try:
+            top = winreg.OpenKey(winreg.HKEY_CURRENT_USER, root)
+        except FileNotFoundError:
+            return []  # Windows' own answer: no distribution was ever registered here.
+        found = []
+        with top:
+            for index in range(winreg.QueryInfoKey(top)[0]):
+                name = winreg.EnumKey(top, index)
+                if IDENTITY.fullmatch(name):
+                    with winreg.OpenKey(top, name) as key:
+                        found.append(Registered(name, value(key, "DistributionName"), value(key, "BasePath")))
+        return found
+    except OSError as problem:
+        raise Stop(f"Cannot read which distributions are registered: {problem}") from problem
+
+
+def same_place(one, other):
+    """Whether two Windows paths are one, however Windows writes them."""
+    plain = lambda path: ntpath.normcase(ntpath.normpath(path.removeprefix("\\\\?\\")))
+    return bool(one and other) and plain(one) == plain(other)
+
+
+def read_record(folder):
+    """What the run that made `folder` wrote there about its distribution."""
+    try:
+        record = json.loads((folder / RECORD).read_text(encoding="utf-8"))
+        name, run, disk, identity = (record[key] for key in ("name", "run", "disk", "id"))
+    except (OSError, ValueError, KeyError, TypeError) as problem:
+        raise Stop(f"{folder} has no readable record of the run that made it") from problem
+    if not (name == folder.name and NAME.fullmatch(name) and isinstance(run, str)
+            and re.fullmatch("[0-9a-f]{32}", run) and same_place(disk, str(folder / "disk"))
+            and (identity is None or isinstance(identity, str) and IDENTITY.fullmatch(identity))):
+        raise Stop(f"The record in {folder} does not describe a distribution made there")
+    return record
+
+
+def owned(record, entries):
+    """The registered distribution `record` describes, or None if nothing of it is registered.
+
+    Raises Stop if something registered has its id, name or place, but not all three."""
+    def same(one, other):
+        return bool(one and other) and one.casefold() == other.casefold()
+
+    related = [entry for entry in entries
+               if same(entry.id, record["id"]) or same(entry.name, record["name"])
+               or same_place(entry.location, record["disk"])]
+    if not related:
+        return None
+    entry = related[0]
+    if (len(related) == 1 and same(entry.id, record["id"]) and entry.name == record["name"]
+            and same_place(entry.location, record["disk"])):
+        return entry
+    seen = "; ".join(f"{e.name} {e.id} in {e.location}" for e in related)
+    raise Stop(f"Not removed: cannot verify that this run made it. Registered: {seen}. "
+               f"Recorded: {record['name']} {record['id']} in {record['disk']}")
+
+
+def unregister(record):
+    """Removes the distribution `record` describes, and makes sure that Windows no longer has it."""
+    if owned(record, registered()) is None:
+        return
+    wsl("--unregister", record["name"])
+    if owned(record, registered()) is not None:
+        raise Stop(f"{record['name']} is still registered")
+
+
+def discard(folder):
+    """Deletes a run's folder, its record last, so that a deletion cut off can be done again."""
+    try:
+        for path in folder.iterdir():
+            if path.name != RECORD:
+                shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+        (folder / RECORD).unlink()
+        folder.rmdir()
+    except OSError as problem:
+        raise Stop(f"The distribution is removed, but not its folder {folder}: {problem}") from problem
 
 
 def digest(path):
@@ -150,21 +251,40 @@ class Distribution:
 
     def __init__(self):
         self.name = PREFIX + secrets.token_hex(4)
-        self.folder = WORK / self.name
+        self.folder = WORK.resolve() / self.name
         self.run = secrets.token_hex(16)
         self.password = secrets.token_urlsafe(18)
         self.port = free_port()
         self.prepared = self.folder / "prepared.tar"
-        self.made = False
+        self.record = {"name": self.name, "run": self.run, "disk": str(self.folder / "disk"), "id": None}
+
+    def write_record(self, identity):
+        self.record["id"] = identity
+        part = self.folder / (RECORD + ".part")
+        part.write_text(json.dumps(self.record, indent=2), encoding="utf-8")
+        part.replace(self.folder / RECORD)
 
     def install(self, source):
-        if self.name in installed():
+        before = registered()
+        if owned(dict(self.record, id=None), before) is not None:
             raise Stop(f"{self.name} exists already")
-        disk = self.folder / "disk"
-        disk.mkdir(parents=True, exist_ok=True)
-        # Before the attempt: one that fails halfway can leave it registered.
-        self.made = True
-        wsl("--import", self.name, str(disk), str(source), "--version", "2")
+        Path(self.record["disk"]).mkdir(parents=True, exist_ok=True)
+        self.write_record(None)
+        try:
+            wsl("--import", self.name, self.record["disk"], str(source), "--version", "2")
+        finally:
+            # Also after a failure, which can leave it registered.
+            self.identify(before)
+        if self.record["id"] is None:
+            raise Stop(f"Windows did not register {self.name}")
+
+    def identify(self, before):
+        """Records the id Windows gave the distribution. It must be new, with this name and place."""
+        known = {entry.id.casefold() for entry in before}
+        new = [entry for entry in registered() if entry.id.casefold() not in known
+               and entry.name == self.name and same_place(entry.location, self.record["disk"])]
+        if len(new) == 1:
+            self.write_record(new[0].id)
 
     def setup(self, default):
         script = SETUP
@@ -190,26 +310,52 @@ class Distribution:
 
     def reinstall(self):
         """Removed and installed again under its name, with the same content."""
-        self.remove(keep=True)
+        unregister(self.checked())
         self.install(self.prepared)
 
-    def remove(self, keep=False):
-        if self.made and self.name in installed():
-            wsl("--unregister", self.name)
-        self.made = False
-        if not keep:
-            shutil.rmtree(self.folder, ignore_errors=True)
+    def checked(self):
+        """The record on disk, which must be this run's own."""
+        record = read_record(self.folder)
+        if record != self.record:
+            raise Stop(f"The record in {self.folder} is not this run's")
+        return record
+
+    def remove(self):
+        if self.folder.exists():
+            unregister(self.checked())
+            discard(self.folder)
+
+
+def removed(distribution):
+    """Removes the distribution at the end of a run. False, with the reason said, if it could not."""
+    try:
+        distribution.remove()
+    except Stop as problem:
+        say(f"CLEANUP FAILED: {problem}")
+        return False
+    say(f"Removed {distribution.name}.")
+    return True
 
 
 def clean():
-    """Distributions with this script's name whose folder is in this checkout's artifacts."""
-    names = [name for name in installed()
-             if re.fullmatch(re.escape(PREFIX) + "[0-9a-f]{8}", name) and (WORK / name).is_dir()]
-    for name in names:
-        say(f"Removing {name}")
-        wsl("--unregister", name)
-        shutil.rmtree(WORK / name, ignore_errors=True)
-    say("Nothing to remove." if not names else "Done.")
+    """Removes what earlier runs in this checkout left, and only what can be verified as theirs."""
+    folders = {path.name: path for path in (WORK.resolve().iterdir() if WORK.is_dir() else [])
+               if NAME.fullmatch(path.name)}
+    names = {entry.name for entry in registered() if entry.name and NAME.fullmatch(entry.name)}
+    left = []
+    for name in sorted(names | set(folders)):
+        try:
+            if name not in folders:
+                raise Stop("It is registered, but no run in this checkout has a record of it")
+            unregister(read_record(folders[name]))
+            discard(folders[name])
+            say(f"Removed {name}.")
+        except Stop as problem:
+            left.append(name)
+            say(f"Left {name} alone: {problem}")
+    if left:
+        raise Stop(f"Not everything was removed: {', '.join(left)}")
+    say("Done." if folders else "Nothing to remove.")
 
 
 def cargo(kind, target, *rest, env=None):
@@ -237,8 +383,8 @@ def tests(distribution, octos):
     )
     results = []
 
-    def run(target, name, label=None):
-        done = cargo("test", target, "--", "--ignored", "--exact", name, "--nocapture", env=env)
+    def run(target, name, label=None, **more):
+        done = cargo("test", target, "--", "--ignored", "--exact", name, "--nocapture", env=dict(env, **more))
         text = done.stdout.decode("utf-8", "replace")
         # A name that matches nothing also succeeds.
         passed = done.returncode == 0 and "test result: ok. 1 passed" in text
@@ -251,13 +397,13 @@ def tests(distribution, octos):
     distribution.setup("root")
     run(CORE, ROOT_TEST)
     distribution.setup(ACCOUNT)
-    run(CORE, INSTALLATION_TEST, "the installation's id is kept")
+    run(CORE, INSTALLATION_TEST, "the installation's id is kept", ARCNIX_TEST_WSL_PHASE="original")
     for name in READ_TESTS:
         run(CORE, name)
     run(PANEL, PANEL_TEST)
     distribution.export()
     distribution.reinstall()
-    run(CORE, INSTALLATION_TEST)
+    run(CORE, INSTALLATION_TEST, ARCNIX_TEST_WSL_PHASE="reinstalled")
     return results
 
 
@@ -458,14 +604,18 @@ def main():
     build([("build", APP)] if args.manual else [("test", CORE), ("test", PANEL)])
     distribution = Distribution()
     say(f"Installing {distribution.name} ...")
+    results = []
     try:
         distribution.install(source)
         if args.manual:
-            return manual(distribution, octos)
-        results = tests(distribution, octos)
+            manual(distribution, octos)
+        else:
+            results = tests(distribution, octos)
     finally:
-        distribution.remove()
-        say(f"Removed {distribution.name}.")
+        gone = removed(distribution)
+    if args.manual:
+        return 0 if gone else 1
+    results.append(("the distribution is removed", gone))
     say(f"\nReport: {report(octos, results)}")
     failed = [name for name, passed in results if not passed]
     say("All passed." if not failed else f"{len(failed)} of {len(results)} failed.")

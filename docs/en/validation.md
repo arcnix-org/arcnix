@@ -43,11 +43,11 @@ Behind `copilot-local`. In a WSL distribution opened directly, Copilot can read 
 python tools/copilot_wsl_acceptance.py --octos .\octos-2.1.0-1-windows-x64.zip
 ```
 
-It installs an Ubuntu distribution of its own, runs the tests, removes it, and leaves a report in `artifacts/wsl`. The provider is on loopback, and every key, password and private file is made up. Your other distributions are not touched. The tests cover:
+It installs an Ubuntu distribution of its own, runs the tests, removes it, and leaves a report in `artifacts/wsl`. The provider is on loopback, and every key, password and private file is made up. Your other distributions are not touched: the script removes one only if the id, name and place Windows has registered are the ones it recorded when it installed it. If it cannot check that, it leaves the distribution, says so and fails. `--clean` removes what a run that was cut off left, by the same rule. The tests cover:
 
 - ordinary reads, declined reads, and command suggestions that run nothing;
 - protected files, hard links, links, Arcnix's own Windows folder and files on Windows drives;
-- a distribution that opens as root, stops, or is installed again under its name;
+- a distribution that opens as root, stops, or is installed again under its name (the second phase fails if the first installation's id is missing or damaged);
 - cards that end when the workspace is left or the distribution stops, and an approval that comes too late;
 - the same distribution opened directly and over SSH: separate identities, tools, conversations and cards;
 - that a stopped read leaves no program running in the distribution.
