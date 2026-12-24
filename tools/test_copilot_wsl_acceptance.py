@@ -20,6 +20,20 @@ TWO = "{1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}"
 OTHER = Registered("{2f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0}", "Ubuntu", r"C:\Users\someone\ubuntu")
 
 
+class LauncherTests(unittest.TestCase):
+    @mock.patch.dict(os.environ, {"SystemRoot": "Windows"})
+    @mock.patch.object(acceptance.subprocess, "run")
+    def test_warnings_are_not_part_of_the_account_name(self, run):
+        run.return_value = types.SimpleNamespace(returncode=0, stdout=b"tester\n", stderr=b"mount warning\n")
+        with contextlib.redirect_stderr(io.StringIO()) as warnings:
+            self.assertEqual(acceptance.wsl("--exec", "id", "-un"), "tester")
+        self.assertEqual(run.call_args.kwargs["stderr"], acceptance.subprocess.PIPE)
+        self.assertIn("mount warning", warnings.getvalue())
+        run.return_value.returncode = 1
+        with self.assertRaisesRegex(Stop, "mount warning"):
+            acceptance.wsl("--exec", "id", "-un")
+
+
 class Windows:
     """Windows' registrations, and wsl.exe's part in them."""
 

@@ -113,11 +113,15 @@ def wsl(*args, script=None, check=True):
     launcher = Path(os.environ["SystemRoot"]) / "System32" / "wsl.exe"
     result = subprocess.run(
         [str(launcher), *args], env=dict(os.environ, WSL_UTF8="1"), creationflags=NO_WINDOW,
-        input=(script or "").encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        input=(script or "").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     text = result.stdout.decode("utf-8", "replace").strip()
+    diagnostic = result.stderr.decode("utf-8", "replace").strip()
     if check and result.returncode:
+        text = "\n".join(filter(None, (text, diagnostic)))
         raise Stop(f"wsl {' '.join(args[:3])} failed ({result.returncode}):\n{text}")
+    if diagnostic:
+        print(diagnostic, file=sys.stderr)
     return text
 
 
