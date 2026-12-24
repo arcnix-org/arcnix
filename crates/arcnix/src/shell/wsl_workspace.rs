@@ -3,8 +3,10 @@ use std::ffi::OsStr;
 use std::fs::File;
 
 use anyhow::{Context, Result, ensure};
+use arcnix_core::automation::copilot::locals::Local;
 use arcnix_core::connection::wsl;
 
+use crate::automation::copilot_local;
 use crate::*;
 
 #[derive(Clone, Default)]
@@ -30,6 +32,8 @@ impl Workspace {
 }
 
 pub(crate) enum Operation {
+    /// The home folder, and what the copilot tells the distribution by (M3b), when it works there.
+    Open,
     List(String),
     Create {
         path: String,
@@ -50,6 +54,7 @@ pub(crate) enum Operation {
 }
 
 pub(crate) enum ResultView {
+    Opened(wsl::Directory, Option<Local>),
     Directory(wsl::Directory),
     Preview(String),
 }
@@ -57,6 +62,13 @@ pub(crate) enum ResultView {
 impl Operation {
     pub fn run(self, distro: &str) -> Result<ResultView> {
         let path = match self {
+            Self::Open => {
+                let home = wsl::files_in(distro, "~")?;
+                return Ok(ResultView::Opened(
+                    home,
+                    copilot_local::distribution(distro),
+                ));
+            }
             Self::List(path) => path,
             Self::Preview { path, name } => {
                 return Ok(ResultView::Preview(wsl::preview(distro, &path, &name)?));
@@ -119,11 +131,12 @@ pub(crate) fn connect(ui: &Ui) {
     ui.state.revise(|s| {
         s.advance_epoch();
         s.wsl = Workspace::default();
+        copilot_local::opened(s, None);
         s.connecting = true;
         s.dialog = None;
         s.notice.clear();
     });
-    submit(ui, Operation::List("~".into()));
+    submit(ui, Operation::Open);
 }
 
 pub(crate) fn receive(ui: &Ui, serial: u64, result: std::result::Result<ResultView, String>) {
@@ -134,7 +147,15 @@ pub(crate) fn receive(ui: &Ui, serial: u64, result: std::result::Result<ResultVi
         s.wsl.pending = None;
         let initial = s.connecting;
         s.connecting = false;
+        let result = result.map(|view| match view {
+            ResultView::Opened(dir, local) => {
+                copilot_local::opened(s, local);
+                ResultView::Directory(dir)
+            }
+            view => view,
+        });
         match result {
+            Ok(ResultView::Opened(..)) => unreachable!("taken above"),
             Ok(ResultView::Directory(dir)) => {
                 s.wsl.location = dir.path.clone();
                 s.wsl.directory = Some(Arc::new(dir));
@@ -392,6 +413,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
     let term = ui.clone();
     let listing = ui.clone();
     let explorer = ui.clone();
+    let copilot = ui.clone();
     col().class("wsl-workspace").fill((
         when(state.map(|s| s.wsl.directory.is_none()), move || {
             let ui = open.clone();
@@ -415,6 +437,7 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
             let disconnect = disconnect.clone();
             let term = term.clone();
             let explorer = explorer.clone();
+            let copilot = copilot.clone();
             col().class("wsl-connected").fill((
                 row().class("wsl-tools").fill((
                     text()
@@ -443,6 +466,8 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
                         }
                     }),
                     btn("断开连接", move || disconnect.disconnect()),
+                    copilot_local::LOCAL
+                        .then(|| crate::automation::copilot_panel::toggle(copilot.clone())),
                 )),
                 when(state.map(|s| !s.wsl.terminal), {
                     let ui = listing.clone();

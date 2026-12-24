@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::executor::Privilege;
 
@@ -251,6 +252,8 @@ pub struct Journal {
     path: PathBuf,
     /// The file's length after the last record. Any other length means someone else wrote it.
     len: u64,
+    /// What the file holds up to there. `None` once a record could not be taken back.
+    content: Option<Sha256>,
     entries: HashMap<String, Entry>,
     broken: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -335,6 +338,7 @@ impl Journal {
         // Written anew beside it, then put in its place: a crash leaves one or the other whole.
         let staged = dir.join(format!("{FILE}.tmp"));
         let mut len = 0;
+        let mut content = Sha256::new();
         {
             let mut options = OpenOptions::new();
             options.write(true).create(true).truncate(true);
@@ -346,6 +350,7 @@ impl Journal {
             for line in lines.iter().filter(|line| entries.contains_key(&line.op)) {
                 let bytes = encode(line)?;
                 file.write_all(&bytes)?;
+                content.update(&bytes);
                 len += bytes.len() as u64;
             }
             file.sync_all()?;
@@ -355,6 +360,7 @@ impl Journal {
         Ok(Self {
             path,
             len,
+            content: Some(content),
             entries,
             broken: false,
             #[cfg(any(test, feature = "test-support"))]
@@ -494,6 +500,18 @@ impl Journal {
         self.len
     }
 
+    /// Whether the file holds exactly what this journal wrote. One that failed to take a record
+    /// back cannot tell, and says so by refusing every later step, not here.
+    pub(super) fn as_left(&self) -> bool {
+        let Some(content) = &self.content else {
+            return true;
+        };
+        let plain = fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_file());
+        plain
+            && fs::read(&self.path)
+                .is_ok_and(|bytes| Sha256::digest(bytes) == content.clone().finalize())
+    }
+
     /// Writes one record and syncs it. On an error nothing changed: the record is taken back, or,
     /// when that fails too, the journal refuses everything from then on.
     fn append(&mut self, op: &str, record: Record, now: u64) -> Result<()> {
@@ -559,10 +577,14 @@ impl Journal {
                     .is_err()
             {
                 self.broken = true;
+                self.content = None;
             }
             return Err(error).context("Cannot write the copilot's journal");
         }
         self.len += bytes.len() as u64;
+        if let Some(content) = &mut self.content {
+            content.update(&bytes);
+        }
         apply(&mut self.entries, &line)
     }
 }

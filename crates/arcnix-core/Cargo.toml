@@ -52,7 +52,7 @@ base64.workspace = true
 flate2.workspace = true
 reqwest = { workspace = true, features = ["blocking", "rustls-tls"] }
 semver.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }
@@ -65,4 +65,4 @@ libc.workspace = true
 openssl-sys.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Wdk_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_Registry", "Wdk_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }

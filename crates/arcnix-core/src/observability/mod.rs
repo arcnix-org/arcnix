@@ -5,7 +5,7 @@ pub mod gpu;
 pub mod host_capabilities;
 pub mod metric_history;
 pub mod metrics;
-mod native_logs;
+pub(crate) mod native_logs;
 mod native_services;
 pub mod network;
 pub mod process_actions;

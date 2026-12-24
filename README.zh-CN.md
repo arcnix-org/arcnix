@@ -27,6 +27,7 @@
 
 - **文件、编辑与媒体** — 双栏 SFTP 传输（支持暂停/续传）、远程压缩解压、代码编辑与 Markdown 实时预览、PDF/图片/Office 查阅以及远程视频播放。
 - **终端与端口转发** — 多标签 SSH 终端，支持快捷命令、历史记录、本地/远程/SOCKS5 端口转发，并可选配 AI 命令辅助与只读故障排查。
+- **Copilot（Apple 芯片 Mac）** — 就服务器或这台 Mac 提问。它是只读的，将文件、日志或终端输出发送给 AI 服务商之前会先询问。[工作方式](docs/zh-cn/copilot.md)。
 - **监控与日志** — 实时查看 CPU、内存、磁盘、网络与进程详情，管理 systemd 服务并检索 `journalctl` 及系统日志。
 - **容器、Web 与安全** — 可视化管理 Docker / Compose、Nginx、Caddy、UFW 防火墙、Fail2ban、Redis、PostgreSQL 与 APT 系统更新。
 - **自动化与备份** — 跨主机执行脚本、管理 cron 与 systemd 定时器、对比多机配置，以及从 restic 快照恢复文件。

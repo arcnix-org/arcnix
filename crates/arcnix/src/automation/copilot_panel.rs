@@ -13,6 +13,7 @@ use std::time::Instant;
 use arcnix_core::automation::copilot::attachments::{self, Attachment, MAY_BE_INCOMPLETE, Source};
 use arcnix_core::automation::copilot::executor::Card;
 use arcnix_core::automation::copilot::host::{Command, Listed};
+use arcnix_core::automation::copilot::locals::Place;
 use arcnix_core::automation::copilot::redaction::Redactor;
 use arcnix_core::automation::copilot::server_tools::Unsent;
 use arcnix_core::automation::copilot::worker::{self, Item, Question, RerunCard};
@@ -21,6 +22,7 @@ use arcnix_core::automation::copilot::{
 };
 use serde_json::Value;
 
+use super::copilot_local;
 use super::copilot_runs::RunView;
 use crate::automation::copilot_desktop::{self, MessageContext};
 use crate::i18n::desktop as i18n;
@@ -248,6 +250,8 @@ pub(crate) struct Shared {
     /// What the copilot asked to do, by server identity, from Arcnix's journal (M2d); `None` until
     /// the copilot's thread read it.
     pub(crate) log: Option<Arc<arcnix_core::automation::copilot::journal::Log>>,
+    /// All of its data is being deleted: nothing starts meanwhile.
+    pub(crate) deleting: bool,
 }
 
 /// The runtime's download, offered while it is not installed (design: States, "Runtime not
@@ -328,6 +332,12 @@ pub(crate) enum Status {
     Unavailable(String),
     /// The server's host key is not trusted, so it has no identity.
     Untrusted,
+    /// The copilot does not work on this computer.
+    NoComputer,
+    /// The distribution is open, but as root, or Arcnix could not tell which one it is.
+    NoDistribution,
+    /// A local place whose workspace is not open.
+    Closed(Place),
     Elsewhere,
     Starting,
     Failed(String),
@@ -345,6 +355,7 @@ pub(crate) struct Inputs<'a> {
     /// `None` without a provider; otherwise whether the copilot can use it.
     pub(crate) provider: Option<Result<(), String>>,
     pub(crate) trusted: bool,
+    pub(crate) place: Place,
     pub(crate) phase: &'a Phase,
     pub(crate) connected: bool,
     /// The shown conversation, if any.
@@ -368,7 +379,13 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         Some(Ok(())) => {}
     }
     if !inputs.trusted {
-        return Status::Untrusted;
+        return match inputs.place {
+            Place::Server => Status::Untrusted,
+            Place::Computer if inputs.connected => Status::NoComputer,
+            Place::Wsl if inputs.connected => Status::NoDistribution,
+            // Its identity is known once its workspace opens.
+            place => Status::Closed(place),
+        };
     }
     match inputs.phase {
         Phase::Elsewhere => return Status::Elsewhere,
@@ -377,7 +394,10 @@ pub(crate) fn status(inputs: &Inputs) -> Status {
         Phase::Running => {}
     }
     if !inputs.connected {
-        return Status::NotConnected;
+        return match inputs.place {
+            Place::Server => Status::NotConnected,
+            place => Status::Closed(place),
+        };
     }
     match inputs.view {
         Some(view) if !view.registered && view.read_only.is_none() => Status::Reconnecting,
@@ -396,9 +416,23 @@ impl Status {
             Self::Untrusted => {
                 "Connect to this server once and trust its host key to use the copilot.".into()
             }
+            Self::NoComputer => "The copilot cannot work on this computer yet.".into(),
+            Self::NoDistribution => "The copilot does not work in this WSL distribution. It has to be running, and to open as an ordinary user, not as root.".into(),
+            Self::Closed(Place::Wsl) => {
+                "Open this WSL distribution to use the copilot. Earlier messages stay readable."
+                    .into()
+            }
+            Self::Closed(_) => {
+                "Open this computer's desktop to use the copilot. Earlier messages stay readable."
+                    .into()
+            }
             Self::Elsewhere => "The copilot is open in another Arcnix window.".into(),
             Self::Starting => "Starting the copilot…".into(),
-            Self::Failed(reason) => reason.clone(),
+            Self::Failed(reason) => match reason.as_str() {
+                arcnix_core::automation::ai::MISSING_KEY => "Enter an API key in Settings → Copilot".into(),
+                arcnix_core::automation::ai::MISSING_MODEL => "Enter a model in Settings → Copilot".into(),
+                _ => reason.clone(),
+            },
             Self::NotConnected => {
                 "This server is not connected. Earlier messages stay readable.".into()
             }
@@ -567,10 +601,10 @@ fn view(s: &State) -> Option<&View> {
         .and_then(|session| s.copilot.views.get(session))
 }
 
-/// Whether Arcnix trusts the selected server's host key, so the copilot has an identity for it.
+/// Whether the copilot has an identity for the selected session: a server whose host key Arcnix
+/// trusts, or a local place its workspace found.
 fn trusted(s: &State) -> bool {
-    selected_profile(s)
-        .is_some_and(|profile| copilot_servers::identity(&s.config, profile).is_some())
+    copilot_local::selected(s).is_some()
 }
 
 /// `None` without a provider; otherwise whether the copilot can use it, and why not (owner
@@ -597,7 +631,10 @@ pub(crate) fn current_status(s: &State) -> Status {
         provider: provider_check(ai),
         trusted: trusted(s),
         phase: &s.copilot.phase,
-        connected: s.connected,
+        // An open distribution without an identity says why it has none.
+        connected: copilot_local::selected_connected(s)
+            || (copilot_local::place(s) == Place::Wsl && s.connection_active()),
+        place: copilot_local::place(s),
         view: view(s),
     })
 }
@@ -667,6 +704,8 @@ pub(crate) fn file_answer(
     result: Result<Result<Vec<u8>, Unsent>, String>,
 ) -> Option<Asked> {
     use arcnix_core::automation::copilot::host::{NEVER_SENT, PATH_UNCHECKED, THROUGH_A_LINK};
+    use arcnix_core::automation::copilot::local_files::OTHER_NAMES;
+    let place = copilot_local::place(s);
     let panel = panel_mut(s);
     let at = panel
         .reading
@@ -681,7 +720,8 @@ pub(crate) fn file_answer(
             .ok_or_else(|| "This file is not text.".to_owned()),
         (Ok(Err(Unsent::NeverSent)), _) => Err(NEVER_SENT.to_owned()),
         (Ok(Err(Unsent::Link)), _) => Err(THROUGH_A_LINK.to_owned()),
-        (Err(_), Some(_)) => Err(PATH_UNCHECKED.to_owned()),
+        (Ok(Err(Unsent::OtherNames)), _) => Err(OTHER_NAMES.to_owned()),
+        (Err(_), Some(_)) => Err(place.says(PATH_UNCHECKED)),
         (Err(error), None) => {
             panel.open = true;
             panel.error = format!(
@@ -717,7 +757,7 @@ pub(crate) fn attachment_title(attachment: &Attachment) -> String {
 }
 
 /// What an attachment chip says of how much is sent: all of it, cut, or nothing, and why.
-pub(crate) fn attachment_note(attachment: &Attachment) -> String {
+pub(crate) fn attachment_note(attachment: &Attachment, place: Place) -> String {
     if let Some(reason) = &attachment.skipped {
         return format!(
             "{} {}",
@@ -739,7 +779,7 @@ pub(crate) fn attachment_note(attachment: &Attachment) -> String {
     };
     let mut note = format!(
         "{} {lines} {sent}",
-        i18n::translate(attachment_scope(attachment.source))
+        i18n::translate(&place.says(attachment_scope(attachment.source)))
     );
     if attachment.redactions > 0 {
         note.push(' ');
@@ -923,7 +963,9 @@ fn attachment_chips(ui: Ui) -> impl Widget {
                         )),
                         text()
                             .class("copilot-attachment-note")
-                            .content(item.value.map(|(_, a)| attachment_note(a))),
+                            .content(item.value.map(move |(_, a)| {
+                                attachment_note(a, state.with(copilot_local::place))
+                            })),
                         when(open, move || {
                             text()
                                 .class("copilot-attachment-preview")
@@ -987,6 +1029,9 @@ const fn asks(commands: bool, edits: bool) -> &'static str {
         }
     }
 }
+
+/// The same for a local place, where the process list asks too.
+const LOCAL_ASKS: &str = "Arcnix may read a folder, file, log, terminal or the process list here first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It runs no commands and changes no files here.";
 
 /// Arcnix's tools by the name the panel shows, and what it says while one runs.
 const TOOLS: [(&str, &str, &str); 13] = [
@@ -1335,8 +1380,12 @@ pub(crate) fn rows(view: &View) -> Vec<(usize, Row)> {
 }
 
 /// A step's line in an opened activity.
-fn step_text(step: &Step) -> String {
-    let label = i18n::translate(&step.label);
+fn step_text(step: &Step, place: Place) -> String {
+    let label = match step.label.as_str() {
+        "Server context" if place != Place::Server => "Context",
+        label => label,
+    };
+    let label = i18n::translate(label);
     match (step.state, step.duration_ms) {
         (StepState::Running, _) => format!("{label} · {}", i18n::translate("running")),
         (StepState::Failed, _) => format!("{label} · {}", i18n::translate("failed")),
@@ -1484,7 +1533,12 @@ impl Ui {
         if !COPILOT_PREVIEW {
             return;
         }
-        if arcnix_core::automation::copilot::server_tools::excluded(path) {
+        let guard = self.copilot_guard();
+        let excluded = match &guard {
+            Some(guard) => guard.never_read(path),
+            None => arcnix_core::automation::copilot::server_tools::excluded(path),
+        };
+        if excluded {
             self.ask_copilot(
                 source,
                 path,
@@ -1496,6 +1550,7 @@ impl Ui {
         let serial = self.send(crate::worker::Action::CopilotFile {
             path: path.to_owned(),
             read: draft.is_none(),
+            guard,
         });
         self.state.revise(|s| {
             panel_mut(s).reading.push(Reading {
@@ -1834,8 +1889,8 @@ fn card_widget(ui: Ui, card: CardView) -> impl Widget {
     let problem = {
         let card = card.clone();
         move |s: &State| {
-            let account = selected_profile(s)
-                .map(|p| p.username.clone())
+            let account = copilot_local::selected(s)
+                .map(|target| target.account)
                 .unwrap_or_default();
             allow_problem(
                 &card,
@@ -1862,12 +1917,7 @@ fn card_widget(ui: Ui, card: CardView) -> impl Widget {
                 let card = card.clone();
                 move |s| {
                     let tool = known_tool(&card.tool).map_or(card.tool.as_str(), |t| t.1);
-                    let server = s
-                        .config
-                        .servers
-                        .iter()
-                        .find(|p| p.id == card.server)
-                        .map_or(card.server.as_str(), |p| p.name.as_str());
+                    let server = copilot_local::name(s, &card.server);
                     format!(
                         "{} · {}@{} · {}",
                         i18n::translate(tool),
@@ -2066,16 +2116,20 @@ fn activity_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
             .expanded
             .contains(&(panel.conversation.clone(), first))
     });
+    let summary = move |row: &(usize, Row)| {
+        let place = state.with(copilot_local::place);
+        place.says(&activity_of(row).summary())
+    };
     col().class("copilot-activity").fill((
         sapid::button()
             .class(row.map(|row| activity_class(&activity_of(row))))
             .pressed(open)
-            .name(i18n::bind(row.map(|row| activity_of(row).summary())))
+            .name(i18n::bind(row.map(summary)))
             .fill((
                 text().class("copilot-activity-mark"),
                 text()
                     .class("copilot-activity-text")
-                    .content(i18n::bind(row.map(|row| activity_of(row).summary()))),
+                    .content(i18n::bind(row.map(summary))),
                 text().class("copilot-activity-chevron"),
             ))
             .on_press(move || toggle_activity(&ui, first)),
@@ -2089,7 +2143,7 @@ fn activity_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
                         .collect::<Vec<_>>()
                 }))
                 .key(|(index, _)| *index)
-                .children(|step| {
+                .children(move |step| {
                     let step = step.value;
                     text()
                         .class(step.map(|(_, step)| {
@@ -2100,7 +2154,9 @@ fn activity_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
                             }
                             .to_owned()
                         }))
-                        .content(step.map(|(_, step)| step_text(step)))
+                        .content(step.map(move |(_, step)| {
+                            step_text(step, state.with(copilot_local::place))
+                        }))
                 }),
                 when(
                     row.map(|row| activity_of(row).tokens.is_some()),
@@ -2501,10 +2557,10 @@ fn history_widget(ui: Ui) -> impl Widget {
         )),
         when(
             state.map(|s| panel(s).history.as_ref().is_some_and(Vec::is_empty)),
-            || {
-                text()
-                    .class("subtle")
-                    .content(i18n::bind("No conversations with this server yet."))
+            move || {
+                text().class("subtle").content(
+                    state.map(|s| copilot_local::said(s, "No conversations with this server yet.")),
+                )
             },
         ),
         each(state.map(|s| panel(s).history.clone().unwrap_or_default()))
@@ -2601,8 +2657,9 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 icons::glyph(Icon::Assistant),
                 text().class("copilot-title").content(i18n::bind("Copilot")),
                 text().class("copilot-target").content(state.map(|s| {
-                    selected_profile(s)
-                        .map(|p| p.name.clone())
+                    s.selected
+                        .as_deref()
+                        .map(|server| copilot_local::name(s, server))
                         .unwrap_or_default()
                 })),
                 icon_action("History", Icon::History)
@@ -2615,18 +2672,22 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         .to_owned()
                     }))
                     .on_press(move || history.copilot_history()),
-                super::copilot_log::AVAILABLE.then(|| {
-                    icon_action("Activity log", Icon::List)
-                        .class(state.map(|s| {
-                            if panel(s).log {
-                                "icon-button copilot-history-toggle active"
-                            } else {
-                                "icon-button copilot-history-toggle"
-                            }
-                            .to_owned()
-                        }))
-                        .on_press(move || log.copilot_log())
-                }),
+                when(
+                    state.map(|s| super::copilot_log::available(copilot_local::place(s))),
+                    move || {
+                        let log = log.clone();
+                        icon_action("Activity log", Icon::List)
+                            .class(state.map(|s| {
+                                if panel(s).log {
+                                    "icon-button copilot-history-toggle active"
+                                } else {
+                                    "icon-button copilot-history-toggle"
+                                }
+                                .to_owned()
+                            }))
+                            .on_press(move || log.copilot_log())
+                    },
+                ),
                 icon_action("New conversation", Icon::Plus)
                     .class("icon-button")
                     .on_press(move || new.copilot_new_conversation()),
@@ -2664,7 +2725,14 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                 )),
                 when(state.map(|s| panel(s).show_context), move || {
                     col().class("copilot-context-details").fill((
-                        text().content(i18n::bind(ASKS)),
+                        text().content(i18n::bind(state.map(|s| {
+                            match copilot_local::place(s) {
+                                Place::Server => ASKS,
+                                // Whatever servers may be asked for, nothing runs or changes there.
+                                Place::Computer | Place::Wsl => LOCAL_ASKS,
+                            }
+                            .to_owned()
+                        }))),
                         text()
                             .class("copilot-destination")
                             .selectable(true)
@@ -2698,7 +2766,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                         sapid::button()
                             .class("button")
                             .label(i18n::bind("Restart"))
-                            .on_press(move || restart.start_copilot())
+                            .on_press(move || restart.restart_copilot())
                     },
                 ),
             )),
@@ -2839,7 +2907,7 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
                     .class("copilot-input")
                     .multiline(true)
                     .name(i18n::bind("Message the copilot"))
-                    .placeholder(i18n::bind("Ask about this server"))
+                    .placeholder(state.map(|s| copilot_local::said(s, "Ask about this server")))
                     .value(state.map(|s| panel(s).composer.clone()))
                     .readonly(state.map(|s| {
                         current_status(s) != Status::Ready
@@ -2945,6 +3013,7 @@ pub(crate) mod tests {
             provider: Some(Ok(())),
             trusted: true,
             phase,
+            place: Place::Server,
             connected: true,
             view,
         }
@@ -2961,7 +3030,7 @@ pub(crate) mod tests {
         assert_eq!(status(&ready(&running, Some(&registered))), Status::Ready);
         assert_eq!(status(&ready(&running, None)), Status::Ready);
         type Change = Box<dyn Fn(&mut Inputs)>;
-        let cases: [(&str, Change, Status); 10] = [
+        let cases: [(&str, Change, Status); 12] = [
             (
                 "platform",
                 Box::new(|i| i.validated = false),
@@ -2986,6 +3055,16 @@ pub(crate) mod tests {
                 "untrusted",
                 Box::new(|i| i.trusted = false),
                 Status::Untrusted,
+            ),
+            (
+                "a distribution not opened yet",
+                Box::new(|i| (i.trusted, i.connected, i.place) = (false, false, Place::Wsl)),
+                Status::Closed(Place::Wsl),
+            ),
+            (
+                "a distribution opened as root",
+                Box::new(|i| (i.trusted, i.connected, i.place) = (false, true, Place::Wsl)),
+                Status::NoDistribution,
             ),
             (
                 "elsewhere",
@@ -3273,21 +3352,21 @@ pub(crate) mod tests {
         let whole = make("login hunter2");
         assert_eq!(attachment_title(&whole), "Logs: journal");
         assert_eq!(
-            attachment_note(&whole),
+            attachment_note(&whole, Place::Server),
             "Every line Logs shows with its current filter. 1 line. 22 B, sent whole. 1 redacted."
         );
         // Review 4: what Logs attaches is every line shown, counted before it is cut.
         let cut = make(&"0123456789abcdef\n".repeat(MAX_BYTES / 17 + 10));
         assert!(
-            attachment_note(&cut).starts_with(
+            attachment_note(&cut, Place::Server).starts_with(
                 "Every line Logs shows with its current filter. 3865 lines. Cut: the first "
             ),
             "{}",
-            attachment_note(&cut)
+            attachment_note(&cut, Place::Server)
         );
         // The editor attaches its whole text, and does not claim a selection.
         let editor = make_from(Source::Editor, "a\nb\nc\n");
-        let note = attachment_note(&editor);
+        let note = attachment_note(&editor, Place::Server);
         assert_eq!(
             note,
             "The whole text in the editor, unsaved edits included, not a selection. 3 lines. 6 B, sent whole."
@@ -3304,7 +3383,7 @@ pub(crate) mod tests {
         assert_eq!(count, "3 行。");
         let skipped = make("   ");
         assert_eq!(
-            attachment_note(&skipped),
+            attachment_note(&skipped, Place::Server),
             "Skipped: There is nothing to send."
         );
     }
@@ -3631,8 +3710,14 @@ pub(crate) mod tests {
         assert_eq!(work.tokens, Some((1200, 80)));
         assert_eq!(work.live, None);
         assert_eq!(work.summary(), "Used 2 tools · 1 failed");
-        assert_eq!(step_text(&work.steps[0]), "Process list · 40 ms");
-        assert_eq!(step_text(&work.steps[1]), "Service status · failed");
+        assert_eq!(
+            step_text(&work.steps[0], Place::Server),
+            "Process list · 40 ms"
+        );
+        assert_eq!(
+            step_text(&work.steps[1], Place::Server),
+            "Service status · failed"
+        );
         assert!(!format!("{rows:?}").contains(REASONING));
         // A tool Arcnix has no label for keeps the runtime's name; one tool is said so.
         let other = super::rows(&View {
@@ -3641,7 +3726,7 @@ pub(crate) mod tests {
         });
         assert_eq!(activity(&other[0]).summary(), "Used 1 tool");
         assert_eq!(
-            step_text(&activity(&other[0]).steps[0]),
+            step_text(&activity(&other[0]).steps[0], Place::Server),
             "web_search · 2.5 s"
         );
     }
@@ -3673,7 +3758,7 @@ pub(crate) mod tests {
         ]);
         assert_eq!(activity(&reading[1]).summary(), "Reading the logs…");
         assert_eq!(
-            step_text(&activity(&reading[1]).steps[1]),
+            step_text(&activity(&reading[1]).steps[1], Place::Server),
             "System logs · running"
         );
 
@@ -3885,6 +3970,11 @@ pub(crate) mod tests {
     impl Bench {
         /// The panel shows the conversation `S1` of the server `server-1`.
         pub(crate) fn new() -> Self {
+            Self::showing(panel_widget)
+        }
+
+        /// The same state, with another widget on screen.
+        pub(crate) fn showing<W: Widget + 'static>(widget: impl FnOnce(Ui) -> W) -> Self {
             use base64::Engine as _;
             use glory::render::memory::Memory;
 
@@ -3950,7 +4040,7 @@ pub(crate) mod tests {
                 };
                 s.copilot.views = Arc::new(HashMap::from([("S1".to_owned(), view)]));
             });
-            renderer.mount(panel_widget(ui.clone())).unwrap();
+            renderer.mount(widget(ui.clone())).unwrap();
             Self {
                 ui,
                 renderer,
@@ -4065,6 +4155,61 @@ pub(crate) mod tests {
         }
     }
 
+    /// On this computer the panel never calls it a server, whatever it shows: History, a tool that
+    /// looks around, and the composer; and it never says that a command may run there.
+    #[cfg(feature = "copilot-local")]
+    #[test]
+    fn this_computers_panel_never_says_server() {
+        use arcnix_core::automation::copilot::locals::{Local, Site};
+        let bench = Bench::new();
+        bench.ui.state.revise(|s| {
+            s.selected = Some("@local-panel".into());
+            s.local_desktop = Some(crate::local_desktop::Target::Native);
+            copilot_local::opened(s, Local::new(Site::Computer, "machine-1", 501, "alice"));
+            let looking = View {
+                registered: true,
+                running: true,
+                items: vec![tool("tc-1", "arcnix.context.get", None, None)],
+                ..View::default()
+            };
+            s.copilot.views = Arc::new(HashMap::from([("S1".to_owned(), looking)]));
+        });
+        let says = |bench: &Bench, wanted: &str| {
+            let html = bench.html();
+            assert!(html.contains(wanted), "{wanted}: {html}");
+            let shown = bench.texts().join("\n");
+            assert!(!shown.to_lowercase().contains("server"), "{shown}");
+            assert!(!shown.contains("before it runs a command"), "{shown}");
+        };
+        says(&bench, "This computer");
+        says(&bench, "Looking at this computer");
+        says(&bench, "Ask about this computer");
+        bench
+            .ui
+            .state
+            .revise(|s| s.copilot_panel.show_context = true);
+        says(&bench, "Copilot then asks before any of it is sent");
+        bench.ui.state.revise(|s| {
+            s.copilot_panel.show_context = false;
+            s.copilot_panel.history = Some(Vec::new());
+        });
+        says(&bench, "No conversations with this computer yet.");
+        // Its desktop closed, and one the copilot cannot tell from another computer.
+        bench.ui.state.revise(|s| {
+            s.copilot_panel.history = None;
+            s.connected = false;
+        });
+        says(
+            &bench,
+            "Open this computer&#39;s desktop to use the copilot.",
+        );
+        bench.ui.state.revise(|s| {
+            s.connected = true;
+            copilot_local::opened(s, None);
+        });
+        says(&bench, "The copilot cannot work on this computer yet.");
+    }
+
     /// A suggested command says that it did not run and waits for nothing, whatever the reply after
     /// it claims, and it offers nothing to approve. The context line says when the copilot asks.
     #[test]
@@ -4108,6 +4253,7 @@ pub(crate) mod tests {
         ]
         .into_iter()
         .chain(gates.map(|(commands, edits)| asks(commands, edits)))
+        .chain([LOCAL_ASKS])
         .chain(gates.map(|(commands, edits)| no_changes(commands, edits)))
         {
             let zh = crate::shared::i18n::translate_for(text, SimplifiedChinese);

@@ -186,6 +186,9 @@ fn serve(stream: TcpStream, kept: &Mutex<Vec<Seen>>) -> Result<()> {
     if seen_path.ends_with("/messages") {
         return anthropic(stream, &body, call.as_deref(), streamed);
     }
+    if seen_path.ends_with("/responses") {
+        return responses(stream, call.as_deref());
+    }
     if seen_path.contains(":generateContent") || seen_path.contains(":streamGenerateContent") {
         return gemini(
             stream,
@@ -307,6 +310,34 @@ fn anthropic(
     )?;
     for (name, data) in events {
         write!(stream, "event: {name}\ndata: {data}\n\n")?;
+    }
+    Ok(())
+}
+
+/// OpenAI Responses: a `function_call` item, then text once the result came back.
+fn responses(mut stream: TcpStream, call: Option<&str>) -> Result<()> {
+    let mut events = match call {
+        Some(name) => vec![
+            json!({"type": "response.output_item.added", "output_index": 0, "item":
+                {"type": "function_call", "id": "fc_matrix", "call_id": "call_matrix", "name": name, "arguments": ""}}),
+            json!({"type": "response.function_call_arguments.delta", "item_id": "fc_matrix", "delta": "{}"}),
+        ],
+        None => vec![json!({"type": "response.output_text.delta", "delta": "Done."})],
+    };
+    events.push(
+        json!({"type": "response.completed", "response": {"id": "resp_matrix", "status": "completed",
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
+    );
+    write!(
+        stream,
+        "HTTP/1.0 200 OK\r\ncontent-type: text/event-stream\r\n\r\n"
+    )?;
+    for data in events {
+        write!(
+            stream,
+            "event: {}\ndata: {data}\n\n",
+            data["type"].as_str().unwrap_or_default()
+        )?;
     }
     Ok(())
 }
@@ -535,7 +566,7 @@ struct Outcome {
     turn: Option<String>,
 }
 
-fn run(preset: &Preset, package: &Path, endpoint: &Endpoint) -> Result<Outcome> {
+fn run(preset: &Preset, package: &Path, endpoint: &Endpoint, relay: bool) -> Result<Outcome> {
     let root = tempfile::tempdir()?;
     let layout = Layout::open(&root.path().join("apps").join("octos"))?;
     let component = octos::install_local(layout.base(), package, || Ok(()))?;
@@ -546,10 +577,8 @@ fn run(preset: &Preset, package: &Path, endpoint: &Endpoint) -> Result<Outcome> 
     save(&path, preset)?;
     let committed = settings::read_committed(&path, &FakeKey(preset.keyed))?;
     let route = format!("{:?}", committed.route());
-    let package = Package {
-        executable: component.executable().to_path_buf(),
-        version: "matrix".into(),
-    };
+    let package =
+        Package::new(component.executable().to_path_buf(), "matrix").with_key_relay(relay);
     let mut supervisor = Supervisor::new(
         owner,
         path.clone(),
@@ -657,9 +686,19 @@ fn run(preset: &Preset, package: &Path, endpoint: &Endpoint) -> Result<Outcome> 
         .map(|s| {
             let tools = s.body["tools"].as_array().map(Vec::len);
             let messages = s.body["messages"].as_array().map(Vec::len);
+            let mut without_text = s.body.clone();
+            for part in [
+                "messages",
+                "contents",
+                "system",
+                "systemInstruction",
+                "input",
+            ] {
+                without_text.as_object_mut().map(|o| o.remove(part));
+            }
             json!({"method": s.method, "path": s.path, "headers": s.headers,
                 "model": s.body.get("model"), "stream": s.body.get("stream"),
-                "tools": tools, "messages": messages,
+                "tools": tools, "messages": messages, "settings": without_text,
                 "body_keys": s.body.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())})
         })
         .collect();
@@ -673,6 +712,7 @@ fn run(preset: &Preset, package: &Path, endpoint: &Endpoint) -> Result<Outcome> 
 #[test]
 #[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE, the pinned Octos package"]
 fn every_preset_through_the_pinned_runtime_to_loopback() -> Result<()> {
+    let _one = ONE_AT_A_TIME.lock().unwrap();
     let package = PathBuf::from(std::env::var("ARCNIX_TEST_OCTOS_PACKAGE")?);
     let mut record = Vec::new();
     for preset in PRESETS {
@@ -684,7 +724,7 @@ fn every_preset_through_the_pinned_runtime_to_loopback() -> Result<()> {
                 format!("{}/v1", endpoint.url),
             )
         };
-        let outcome = run(preset, &package, &endpoint)?;
+        let outcome = run(preset, &package, &endpoint, false)?;
         for request in &outcome.requests {
             let headers: Vec<&str> = request["headers"]
                 .as_array()
@@ -763,5 +803,98 @@ fn every_preset_through_the_pinned_runtime_to_loopback() -> Result<()> {
     if let Ok(out) = std::env::var("ARCNIX_TEST_MATRIX_OUT") {
         fs::write(out, serde_json::to_vec_pretty(&record)?)?;
     }
+    Ok(())
+}
+
+/// The two tests here share the variable that names the endpoint.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// The presets the copilot offers, through the key relay: each calls the tool, gets its result
+/// and completes. The provider gets the synthetic key in its family's header, and the same request
+/// settings as without the relay. OpenAI's own models go to its Responses API, as they do when
+/// Octos talks to OpenAI directly.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE, the pinned Octos package"]
+fn every_offered_preset_through_the_key_relay() -> Result<()> {
+    let _one = ONE_AT_A_TIME.lock().unwrap();
+    let package = PathBuf::from(std::env::var("ARCNIX_TEST_OCTOS_PACKAGE")?);
+    let mut offered: Vec<Preset> = settings::COPILOT_PRESETS
+        .iter()
+        .filter_map(|id| PRESETS.iter().find(|preset| preset.id == *id))
+        .map(|preset| Preset { ..*preset })
+        .collect();
+    // Octos sets DeepSeek's reasoning by the model and by DeepSeek's name in the URL.
+    offered.push(Preset {
+        model: "deepseek-v4",
+        ..*PRESETS
+            .iter()
+            .find(|preset| preset.id == "deepseek")
+            .unwrap()
+    });
+    for preset in &offered {
+        let mut sent = Vec::new();
+        for relay in [false, true] {
+            let endpoint = Endpoint::start()?;
+            let place = if preset.id == "deepseek" {
+                "/api.deepseek.com/v1"
+            } else {
+                "/v1"
+            };
+            // SAFETY of the test: the lock above keeps the other test out.
+            unsafe {
+                std::env::set_var(
+                    "ARCNIX_TEST_PROVIDER_BASE_URL",
+                    format!("{}{place}", endpoint.url),
+                )
+            };
+            let outcome = run(preset, &package, &endpoint, relay)?;
+            let name = format!("{} {} relay={relay}", preset.id, preset.model);
+            assert!(
+                outcome.tool_called && outcome.result_delivered,
+                "{name}: {outcome:?}"
+            );
+            assert_eq!(outcome.turn.as_deref(), Some("completed"), "{name}");
+            let (credential, mut completion) = expected(preset);
+            if relay && preset.id == "openai" {
+                completion = "/responses";
+            }
+            for request in &outcome.requests {
+                let headers = request["headers"].to_string();
+                assert!(headers.contains(credential), "{name}: {request}");
+                assert!(!headers.contains("=other"), "{name}: {request}");
+            }
+            let completions: Vec<Value> = outcome
+                .requests
+                .iter()
+                .filter(|r| r["method"] == "POST" && r["tools"].as_u64().is_some_and(|n| n > 0))
+                .cloned()
+                .collect();
+            for request in &completions {
+                let path = request["path"].as_str().unwrap_or_default();
+                assert!(
+                    path.starts_with(place) && path.contains(completion),
+                    "{name}: {path}"
+                );
+            }
+            println!("{name}: {} requests, {completion}", outcome.requests.len());
+            sent.push(
+                completions
+                    .iter()
+                    .map(|r| r["settings"].clone())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert!(!sent[0].is_empty());
+        if preset.id == "openai" {
+            // A reasoning model refuses a temperature, which Octos leaves out for OpenAI itself.
+            for settings in &sent[1] {
+                assert!(settings.get("temperature").is_none(), "{settings}");
+            }
+        } else {
+            assert_eq!(sent[0], sent[1], "{}", preset.id);
+        }
+    }
+    unsafe { std::env::remove_var("ARCNIX_TEST_PROVIDER_BASE_URL") };
     Ok(())
 }

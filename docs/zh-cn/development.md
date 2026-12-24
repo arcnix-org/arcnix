@@ -77,6 +77,12 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 界面和状态逻辑由 Rust 编写，Glory Wry 使用系统 WebView 作为桌面渲染宿主；无需 Web 服务器或远程 Agent。Glory 来自 `glory-rs/glory` 的 `main` 分支，SSH2 来自 `glory-rs/ssh2-rs` 的 `master` 分支，具体提交由 `Cargo.lock` 锁定。Sapid 和 Kartis 使用 `0.13.0`。无需另外检出这两个仓库。
 
+### 发布版本中的 Copilot
+
+适用于 Apple 芯片的 macOS 发布版本使用 `copilot-preview`、`copilot-local` 和 `copilot-key-relay` 构建，其他发布版本不含任何 Copilot 功能。这只由 `tools/release_targets.py` 决定。发布流程从中读取功能，打包工具会询问构建出的程序包含哪些功能（`arcnix --build-features`），不一致时拒绝打包。如果发布了可以更改内容的功能，或新功能尚未归类，`tools/test_release_targets.py` 会失败。
+
+`bash tools/copilot_release_check.sh` 运行 CI 在 Apple 芯片上执行的检查：使用发布的功能运行 Clippy 和测试，然后用模拟服务商测试已发布的运行时。它需要带有 `paramiko` 的 Python 3，可用 `PYTHON` 指定。面向用户的说明见 [Copilot](copilot.md)，候选版本的检查见[发布说明](releasing.md#copilot-候选版本)。
+
 ### Copilot 运行时包
 
 Copilot 将 Octos 运行时作为本地组件运行。`crates/arcnix-core/src/software/octos.rs` 固定了 octos-build 的正式发布 [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1)：为每个已发布的平台记录发布中 `arcnix-pin.txt` 给出的文件名、大小和 SHA-256。目前只发布了 macOS ARM64。在该平台上，运行时从这个发布下载，按固定值校验后安装到本地数据目录的 `apps/octos` 下。其他平台暂时没有可下载的包；调试构建可以按下文安装本地包。平台的包发布之后才能加入固定。
@@ -316,6 +322,95 @@ Octoscode 是一个带终端界面的独立编程代理。Arcnix 只负责查找
 - **要求。**Octos 需要 glibc 2.38（Ubuntu 24.04、Debian 13），仅缺少 Octoscode 时需要 2.35；另需 600 MB 可用空间、curl 或 wget，以及 xz。对于较旧的系统、musl 和其他处理器，对话框会说明原因。
 - **移除。**结束 `octos` 进程，然后删除上述两个路径。`~/.octos` 还保存着 Octos 的配置文件、会话和服务商密钥。
 
+### 在这台电脑上使用 Copilot（M3b）
+
+`copilot-local` 功能让 Copilot 可以从本地桌面读取运行 Arcnix 的这台电脑。适用于 Apple 芯片的 macOS 发布版本包含它。其他功能不会启用它，并且需要 `copilot-preview`：
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-local
+```
+
+在这台 Mac 上，以及在 Windows 上直接打开的 WSL 发行版中，Copilot 会自行读取磁盘和消息上下文。发送文件夹、文件、日志、终端或进程列表的任何内容之前，它每次都会询问。与服务器不同，这里读取进程列表也会询问，因为它会显示你使用的应用。建议的命令由你自己运行。原生 Windows 和 Linux 桌面暂无计划。
+
+**绝不混用。**这台电脑有自己的身份：由桌面会话、机器唯一 ID、用户 ID 和账号计算出的摘要。它的生成方式与服务器不同，因此两者不可能相同。对话、确认卡片和读取都只属于一个身份。设置为通过 SSH 连接的 WSL 配置是服务器，直接打开的同一配置则不是：两者不会使用对方的对话，也不会退回到对方。
+
+**离开即结束。**只有当这台电脑或发行版的工作区在前台时，Copilot 才能处理它。切换到服务器或关闭桌面后，等待中的卡片会结束，尚未发送的结果会被丢弃。返回后重新开始。服务器在切换时仍保持连接，与之前相同。
+
+**更少的工具。**本地对话注册自己的工具列表，与构建为服务器启用的功能无关。其中绝不包含文件编辑或任务提议；命令只在这台 Mac 上、并且只在启用了下文独立功能的构建中提供。
+
+**绝不读取。**对于某些文件，Arcnix 在显示或发送任何内容之前就会拒绝，通过**询问 Copilot** 时也是如此：它自己的文件夹（设置、对话、执行日志、运行时和应用日志），无论此窗口将其保存在何处；钥匙串和密码管理器；浏览器配置；邮件和信息；SSH 密钥；以及云、Git、容器、软件包和数据库工具的常见凭据文件。列表位于 `copilot/local_files.rs`。它只包含已知位置，无法列出所有机密，因此读取的内容还会脱敏，并先显示给你。
+
+**以文件自身的名称为准。**macOS 可以用多种名称打开同一个文件：不同大小写、`/System/Volumes/Data` 和链接。Arcnix 会先打开文件，向 macOS 询问已打开文件的名称，只有它与请求的路径一致且不在列表中时才继续读取。因此 `/etc/hosts` 需要以 `/private/etc/hosts` 请求。仅存于 iCloud 的文件不会被下载。
+
+**只能有一个名称。**硬链接会为文件提供第二个同样真实的名称，而系统不会说明其他名称是什么。因此，有多个名称的文件不会被读取或发送，通过**询问 Copilot** 时也是如此，即使所有名称都很普通。服务器上的文件不受此限制。
+
+**macOS 也可能询问。**Arcnix 首次打开“文稿”“桌面”或“下载”中的内容时，macOS 会询问是否允许。这可能出现在 Copilot 自己的卡片之前。允许后 Arcnix 可以读取该文件夹，但仍不会发送任何内容。
+
+**WSL：已停止的发行版保持停止。**在发行版中运行任何命令都会启动它，因此每次读取前，Arcnix 都会向 Windows 询问它是否正在运行，以及是否仍是同一次安装。删除后以相同名称重新安装的发行版有不同的 ID，并有自己的对话。你允许某张卡片时，Arcnix 会在发送任何内容之前再次询问；如果发行版已停止、已重新安装或 Windows 没有回答，则会拒绝。发行版在前台时，Arcnix 还会每五秒询问一次；如果它已停止，等待中的卡片和未发送的结果会结束，由你自己重新打开。询问与读取之间有一个短暂的间隙，发行版可能恰好在此时停止，这时读取会启动它。
+
+**WSL：以你的身份运行，绝不使用 root。**读取以打开工作区的账号运行，并且只使用发行版自带的程序。如果发行版以 root 打开（用户 ID 为 0，无论账号叫什么名称），Copilot 不会在其中工作，面板会说明原因。脚本会打开文件，向 Linux 询问已打开文件的名称，只有它与请求的路径一致时才输出内容。
+
+**WSL：Windows 文件。**发行版可以看到 Windows 驱动器，因此绝不读取的列表也包含 Windows 存放凭据、浏览器配置和邮件的位置，以及 Arcnix 自己的 Windows 文件夹，无论驱动器挂载在哪里。`APPDAT~1` 之类的短名称会被拒绝，因为从路径无法判断它代表什么。可以列出 Windows 驱动器上的文件夹，但不会读取其中的文件：目前还无法可靠判断这类文件是否有其他名称（硬链接）。只从已知会统计名称数量的 Linux 文件系统读取文件。如果发行版的管理员将某个文件夹以另一个名称再次挂载，则无法识别。
+
+`copilot/locals.rs` 生成身份、用语和工具列表，`copilot/local_reads.rs` 是连接中负责读取的一侧，`copilot/distribution.rs` 负责 WSL 中的读取，应用中的 `copilot_local.rs` 跟踪哪个位置在前台。
+
+### 在这台 Mac 上运行获准的命令（M3b，开发中）
+
+`copilot-local-commands` 功能让 Copilot 可以请求在运行 Arcnix 的 Mac 上运行命令。它在所有发布版本中都关闭，其他功能不会启用它，没有 `copilot-local` 时也不起作用。**无论如何构建，WSL 中都不会运行任何命令**：
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-local-commands
+```
+
+**仅限读写模式。**由本机桌面自身的模式决定。在只读模式下，Copilot 保留对话、读取和命令建议，但不会注册命令工具，负责运行命令的代码也没有可用于运行的途径。更改模式会结束等待中的卡片，切换回来也不会恢复。
+
+**一次批准，运行一次。**流程与服务器上的命令相同：卡片显示确切的命令，批准只对该命令、这台电脑和该账号有效，运行任何内容之前先写入执行日志。离开桌面会结束等待中的卡片。不会自动重试。一次只运行一条命令；在另一条命令运行期间给出的批准会被用掉，但不会运行任何内容。
+
+**没有沙盒。**命令以你的用户账号运行，可以做该账号能做的任何事，并拥有 Arcnix 已获得的 macOS 权限。它可以读取、更改、删除或发送你的文件、Arcnix 自身的数据和已保存的密钥，包括 Copilot 读取时会拒绝的文件。卡片每次都会说明这一点。
+
+**不提供管理员命令。**该工具没有此选项；命令中出现 `sudo`、`doas`、`su` 或 AppleScript 的 “with administrator privileges” 时不会显示卡片，Copilot 只能将其作为建议。这只检查文字，并不是屏障：命令启动的脚本或程序仍可能获得管理员权限，例如你的账号可以免密码使用 `sudo` 时。卡片会说明这一点，并提示你拒绝任何输入密码或使用触控 ID 的请求。命令没有可以用来询问密码的终端。
+
+**运行方式。**使用不加载启动文件的 `zsh`，在你的个人文件夹中运行，环境变量由 Arcnix 生成且数量很少，没有输入。命令结束时，仍在其进程组中的所有程序也会结束。自行脱离到独立会话的程序会继续运行。
+
+**结果要么已知，要么未知。**Arcnix 是父进程，因此由 macOS 说明命令如何结束。你停止命令或时间用尽时，Arcnix 会结束整个进程组，结果为未知，因为它可能已部分生效。面板的活动记录会列出这里每条命令如何结束，但绝不包含命令本身。
+
+**退出 Arcnix 会结束命令。**这包括选择“退出”、注销、关闭窗口以及为更新而退出。从那时起不会再运行任何新命令；正在运行的命令的进程组会先收到结束请求，两秒后被强制终止。Arcnix 最多为此等待五秒。下次启动时结果显示为未知，并且不会重新运行任何内容。如果 Arcnix 崩溃、被强制退出或被信号终止（例如在 `cargo run` 下按 Ctrl-C），命令会继续运行。其结果同样为未知，而且它所做的更改无法发现。
+
+**输出留在本地。**Copilot 只得到退出码、用时和输出大小。你可以将输出附加到消息中。Arcnix 启动以来使用过的服务商密钥会先被删除，但只能识别其原本的写法：命令可能以其他形式输出密钥。
+
+**这类构建始终启用密钥中转**，因为命令可以从运行时的环境变量中读取密钥。
+
+**每条命令前后都会比较 Arcnix 自身的数据**：
+
+- 设置、服务器和已信任的主机密钥；
+- 对话列表和活动记录；
+- 运行时及其配置，以及 Arcnix 程序。
+
+Arcnix 会记录自己写入的内容，因此它在此期间的更改属于预期。任何其他更改都会停止 Copilot。面板会说明更改了什么，只有在你按下面板中的**重启**后 Copilot 才会再次运行。打开面板、询问 Copilot、更改设置、重新启动 Arcnix 和删除全部 Copilot 数据都不会解除此停止状态：它保存在 Copilot 文件夹的 `safety-stop.json` 中。这只能发现更改，不能阻止或撤销，并且有以下限制：
+
+- 另一个 Arcnix 窗口在此期间保存设置，会被视为其他程序。
+- 对话内容是运行时自己的文件，对它们以及钥匙串的更改无法发现。
+- 命令留下的程序之后所做的更改也无法发现。
+
+代码位于 `copilot/local_runs.rs` 和 `copilot/protected.rs`。
+
+### Copilot 的密钥中转
+
+没有它时，Copilot 运行时会在环境变量中得到你的服务商密钥，而你账号下的任何程序都能读取其他程序的环境变量。当获准的命令可以在这台 Mac 上运行后，这一点会更重要。`copilot-key-relay` 功能将密钥保留在 Arcnix 中。适用于 Apple 芯片的 macOS 发布版本包含它。目前只适用于 macOS；在其他系统上不会改变任何行为：
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-key-relay
+```
+
+Arcnix 在本机回环地址上打开一个中转。运行时得到的是该地址而不是服务商地址，以及一个随机令牌而不是密钥。中转填入密钥，并将请求发送到打开它时指定的唯一服务商。
+
+- **只回应运行时。**其他程序也能读取令牌，因此仅有令牌并不够。对于每个连接，Arcnix 都会向 macOS 询问另一端是否属于运行时进程；如果不是，则不读取任何内容就关闭。
+- **只访问服务商的地址。**服务商基础 URL 之外的路径、重定向以及 GET 和 POST 以外的方法都会被拒绝。密钥只通过 HTTPS 发送，或只发送到这台电脑。如果错误回答中引用了密钥，会将其删除。
+- **随运行时结束。**每次启动都使用新令牌。停止一轮对话或运行时会切断发往服务商的请求。如果中转无法打开，Copilot 就不会启动，绝不会退回到直接交出密钥。
+- **请求保持不变。**Octos 会根据 URL 对两家服务商区别处理。地址中保留 DeepSeek 的名称，因此其推理设置仍然有效。OpenAI 的模型仍使用 Responses API，中转会删除 Octos 直接访问 OpenAI 时不发送的设置，例如温度。这两点都以固定的版本为准，更换版本时需要重新检查：`every_offered_preset_through_the_key_relay` 会比较请求。
+
+启动 Arcnix 时的代理和证书变量现在作用于中转。它无法阻止能够控制 Arcnix 本身的程序，也无法阻止 macOS 允许读取其钥匙串项目的程序。代码位于 `copilot/relay.rs`。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。
@@ -497,12 +592,17 @@ macOS 和 Windows 的 pgAdmin 窗口运行 pgAdmin 的桌面模式后端。后�
 
 ## 开发与验证
 
+`xtask` 是随工作区编译的开发工具。普通 Cargo 命令仍默认选择应用和核心库，`--workspace` 同时检查 `xtask`。从仓库根目录运行：
+
 ```powershell
-cargo metadata --no-deps --format-version 1
-cargo +nightly-2026-11-04 fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo xtask --help
+cargo xtask check
+cargo xtask ci
 ```
+
+`check` 依次执行 `fmt`、`clippy`、`test` 和 `doc`，任一步失败即停止。可用 `cargo xtask test` 等命令单独重跑。格式检查需先运行 `rustup toolchain install nightly-2026-11-04 --profile minimal --component rustfmt`。用 `cargo xtask build` 构建调试版桌面应用。
+
+`ci` 在 `check` 前运行 `tools`，需要 Python 3.11+ 和 Node.js，Linux 还会检查 Redis、文件助手和 APT 镜像脚本。Linux 上可用 `cargo xtask e2e` 单独运行回环 SFTP 和 Copilot 读取测试，需要 Bash、jq 和安装了 Paramiko 的 `/usr/bin/python3`。涉及特权的系统测试、平台专属测试、工作流和拼写检查仍由各自的 CI 作业运行。打包与发布见[发布指南](releasing.md)。
 
 导航、主题及本地 SSH 端到端验证（使用隔离配置，不访问真实服务器）：
 

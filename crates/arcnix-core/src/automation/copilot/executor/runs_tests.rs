@@ -506,13 +506,19 @@ fn a_card_says_what_the_account_is() {
             "{account:?}: a warning does not block"
         );
     }
-    // An account that runs no commands gets no card at all.
-    let rig = rig();
-    let none = super::super::super::server_reads::NO_SHELL;
-    *rig.server.account.lock().unwrap() = Some(Err(none.into()));
-    let refused = Handled::Answered(Some(Kind::NoShell));
-    assert_eq!(rig.deliver(&frame(1)), refused);
-    assert_eq!(rig.state(1), None);
+    // Where no commands run there is no card at all, even if the tool was registered.
+    use super::super::super::local_runs::{NO_ADMINISTRATOR, NO_COMMANDS};
+    for (none, kind) in [
+        (super::super::super::server_reads::NO_SHELL, Kind::NoShell),
+        (NO_ADMINISTRATOR, Kind::NoAdministrator),
+        (NO_COMMANDS, Kind::NotPermitted),
+    ] {
+        let rig = rig();
+        *rig.server.account.lock().unwrap() = Some(Err(none.into()));
+        let refused = Handled::Answered(Some(kind));
+        assert_eq!(rig.deliver(&frame(1)), refused);
+        assert_eq!(rig.state(1), None);
+    }
 }
 
 /// While the account is read there is no card and nothing in the journal, and whatever ends the

@@ -180,6 +180,8 @@ pub struct Gate {
     stopped: AtomicUsize,
     open: Mutex<HashMap<Link, Identity>>,
     closed: Mutex<Vec<(Link, Identity)>>,
+    /// Whether the place a card was read from is still there; if set, it is asked for again.
+    pub there: Mutex<Option<bool>>,
 }
 
 impl Gate {
@@ -254,6 +256,12 @@ impl ToolHost for Gate {
     }
     fn current_secrets(&self, _: &Identity) -> Option<Vec<String>> {
         Some(Vec::new())
+    }
+    fn asks_again(&self, _: &Identity) -> bool {
+        self.there.lock().unwrap().is_some()
+    }
+    fn still_there(&self, _: &Identity) -> bool {
+        self.there.lock().unwrap().unwrap_or(false)
     }
     fn close(&self, link: Link, identity: &Identity) {
         self.open.lock().unwrap().remove(&link);

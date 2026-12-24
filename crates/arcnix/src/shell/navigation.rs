@@ -735,7 +735,8 @@ pub(crate) fn shell(ui: Ui) -> impl Widget {
                         state.map(|s| {
                             COPILOT_PREVIEW
                                 && s.navigation == Page::Servers
-                                && !s.local_wsl_selected()
+                                && (crate::automation::copilot_local::LOCAL
+                                    || !s.local_wsl_selected())
                                 && s.selected.is_some()
                                 && s.copilot_panel.open
                         }),

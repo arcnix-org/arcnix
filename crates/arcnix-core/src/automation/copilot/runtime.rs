@@ -26,6 +26,7 @@ use time::format_description::well_known::Rfc3339;
 
 use super::connection::{Connection, Event};
 use super::handshake::{self, Capabilities};
+use super::relay::Relay;
 use super::settings::{Committed, Freshness};
 use crate::config::store::replace_document;
 
@@ -76,6 +77,45 @@ impl Layout {
         let base = fs::canonicalize(base).context("Cannot resolve the copilot data folder")?;
         Ok(Self { base })
     }
+    /// A deletion never creates a folder or follows a link through apps or octos.
+    /// Resolve the configuration's data root separately (macOS aliases /var and /tmp).
+    pub fn for_deletion(base: &Path) -> Result<Option<Self>> {
+        if !base.ends_with("apps/octos") {
+            bail!("Unexpected copilot data folder");
+        }
+        let root = base
+            .ancestors()
+            .nth(2)
+            .context("Missing application data folder")?;
+        let mut expected = match fs::canonicalize(if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        }) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        for name in ["apps", "octos"] {
+            expected.push(name);
+            let meta = match fs::symlink_metadata(&expected) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if !meta.is_dir() || fs::canonicalize(&expected)? != expected {
+                bail!("Refusing to delete through a redirected copilot data folder");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != rustix::process::getuid().as_raw() {
+                    bail!("The copilot data folder belongs to another account");
+                }
+            }
+        }
+        Ok(Some(Self { base: expected }))
+    }
     pub fn base(&self) -> &Path {
         &self.base
     }
@@ -103,6 +143,10 @@ impl Layout {
     /// What became of the commands the copilot asked to run (see [`super::journal`]).
     pub fn journal(&self) -> PathBuf {
         self.base.join("journal")
+    }
+    /// Why the copilot must not start until the person restarts it (see [`super::local_runs`]).
+    pub fn safety_stop(&self) -> PathBuf {
+        self.base.join("safety-stop.json")
     }
     pub fn profile_path(&self) -> PathBuf {
         self.state()
@@ -217,6 +261,8 @@ pub struct Snapshot {
     key_generation: u64,
     recipient: String,
     route: Route,
+    /// The route the profile names: `route`, or the key relay in its place.
+    written: Route,
 }
 impl Snapshot {
     pub fn route(&self) -> &Route {
@@ -282,7 +328,7 @@ impl Snapshot {
         }
         let written: Value = serde_json::from_slice(&fs::read(layout.profile_path())?)
             .context("The copilot profile does not parse")?;
-        let intended = profile(&self.route, "", "");
+        let intended = profile(&self.written, "", "");
         if written["config"]["llm"] != intended["config"]["llm"] {
             bail!("The copilot profile names another route than the one configured");
         }
@@ -404,6 +450,20 @@ pub fn child_env(
     if let Some(key) = key {
         env.push((KEY_VAR.into(), key.into()));
     }
+    env
+}
+
+/// [`child_env`] for a runtime that reaches its provider through `relay`. The person's proxy and
+/// certificates are for the way out, which the relay takes; the way to the relay is direct.
+fn relayed_env(
+    layout: &Layout,
+    runtime_dir: Option<&Path>,
+    relay: &Relay,
+) -> Vec<(String, OsString)> {
+    let mut env = child_env(layout, runtime_dir, Some(relay.token()));
+    let direct = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE"];
+    env.retain(|(name, _)| !direct.contains(&name.as_str()));
+    env.push(("NO_PROXY".into(), "127.0.0.1".into()));
     env
 }
 
@@ -574,8 +634,18 @@ impl Owner {
     /// Configure, with the runtime stopped: writes `config.json`, `_main.json` and `AGENTS.md`,
     /// validates the result, and records the launch snapshot (design: Profile lifecycle, 2–7).
     pub fn configure(&self, committed: &Committed) -> Result<Snapshot> {
+        self.configure_through(committed, None)
+    }
+
+    /// Configure, with the runtime's requests going through `relay` if there is one. Everything
+    /// that is compared with the settings still is what the settings say.
+    pub fn configure_through(
+        &self,
+        committed: &Committed,
+        relay: Option<&Relay>,
+    ) -> Result<Snapshot> {
         let _stopped = self.stopped()?;
-        let route = committed.route();
+        let route = relay.map_or(committed.route(), Relay::route);
         let layout = &self.layout;
         layout.create()?;
         replace_document(&layout.config_path(), CONFIG_JSON.as_bytes())?;
@@ -603,7 +673,8 @@ impl Owner {
             settings_revision: read.revision,
             key_generation: read.key_generation,
             recipient: committed.recipient().to_owned(),
-            route: route.clone(),
+            route: committed.route().clone(),
+            written: route.clone(),
         })
     }
 
@@ -619,8 +690,23 @@ impl Owner {
         committed: &Committed,
         runtime_dir: Option<&Path>,
     ) -> Result<Runtime, StartError> {
+        self.start_through(binary, snapshot, committed, runtime_dir, None)
+    }
+
+    /// Start, with the relay that `snapshot` was configured through. The runtime then gets the
+    /// relay's token as its key, and the relay ends with it.
+    pub fn start_through(
+        &self,
+        binary: &Path,
+        snapshot: &Snapshot,
+        committed: &Committed,
+        runtime_dir: Option<&Path>,
+        relay: Option<Relay>,
+    ) -> Result<Runtime, StartError> {
         let mut running = self.stopped()?;
-        if !snapshot.configured_from(committed) {
+        if !snapshot.configured_from(committed)
+            || relay.as_ref().map_or(&snapshot.route, Relay::route) != &snapshot.written
+        {
             return Err(StartError::Stale);
         }
         let now = committed.current()?;
@@ -636,15 +722,23 @@ impl Owner {
             return Err(StartError::MissingKey);
         }
         snapshot.check(&self.layout)?;
-        let env = child_env(&self.layout, runtime_dir, key.filter(|_| route.keyed));
+        let key = key.filter(|_| route.keyed);
+        let env = match &relay {
+            None => child_env(&self.layout, runtime_dir, key),
+            Some(relay) => relayed_env(&self.layout, runtime_dir, relay),
+        };
         let (connection, events) = Connection::spawn(&mut command(binary, &self.layout, &env))?;
         *running = true;
+        if let (Some(relay), Some(process)) = (&relay, connection.process()) {
+            relay.serve(process);
+        }
         let log = connection
             .take_stderr()
             .map(|stderr| log_stderr(stderr, self.layout.log_path()));
         Ok(Runtime {
             connection: Arc::new(connection),
             events,
+            relay,
             log,
             lease: Arc::clone(&self.lease),
             reaped: false,
@@ -660,9 +754,10 @@ impl Owner {
         committed: &Committed,
         runtime_dir: Option<&Path>,
         version: &str,
+        relay: Option<Relay>,
     ) -> Result<(Runtime, Capabilities), StartError> {
-        let runtime = self.start(binary, snapshot, committed, runtime_dir)?;
-        let route = &snapshot.route;
+        let runtime = self.start_through(binary, snapshot, committed, runtime_dir, relay)?;
+        let route = &snapshot.written;
         match handshake::handshake(&runtime.connection, version, route, HANDSHAKE_TIMEOUT) {
             Ok(capabilities) => Ok((runtime, capabilities)),
             Err(error) => Err(runtime.abandon(error.into())),
@@ -727,10 +822,51 @@ impl Owner {
         crate::software::octos::remove_superseded(&self.layout.base)
     }
 
-    /// Delete all copilot data, with the runtime stopped: everything under `apps/octos/` except
-    /// the installed package and the two locks, and a relocated control socket.
+    /// Check the entire top level before deleting anything. Only the runtime's own
+    /// data is removable. A safety stop ends only when the person restarts the copilot.
     pub fn delete_all(&self, runtime_dir: Option<&Path>) -> Result<()> {
         let _stopped = self.stopped()?;
+        if Layout::for_deletion(self.layout.base())?.as_ref() != Some(&self.layout) {
+            bail!("The copilot data folder changed");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = self.lease._lock.metadata()?;
+            let current = fs::symlink_metadata(self.layout.base.join("lifecycle.lock"))?;
+            if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+                bail!("The copilot data folder is no longer the one locked");
+            }
+        }
+        let mut remove = Vec::new();
+        for entry in fs::read_dir(self.layout.base())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let kind = entry.file_type()?;
+            match name.to_str() {
+                Some("runtime") if kind.is_dir() => continue,
+                Some("install.lock" | "lifecycle.lock" | "safety-stop.json" | ".DS_Store")
+                    if kind.is_file() =>
+                {
+                    continue;
+                }
+                Some(
+                    "state" | "config" | "instance" | "home" | "workspace" | "logs" | "journal"
+                    | "backup" | ".backup-staging",
+                ) if kind.is_dir() => {}
+                Some(super::conversations::FILE) if kind.is_file() => {}
+                // An interrupted atomic save of the conversation index or safety stop.
+                Some(name)
+                    if kind.is_file()
+                        && name.starts_with(".arcnix-config-")
+                        && name.ends_with(".tmp") => {}
+                _ => bail!(
+                    "Unexpected entry in the copilot data folder: {}",
+                    entry.path().display()
+                ),
+            }
+            remove.push(entry.path());
+        }
         if let Some(socket) = relocated_socket(&self.layout, runtime_dir) {
             match fs::remove_file(&socket) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -740,22 +876,8 @@ impl Owner {
                 _ => {}
             }
         }
-        for entry in fs::read_dir(&self.layout.base)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if ["runtime", "install.lock", "lifecycle.lock"]
-                .iter()
-                .any(|keep| name == *keep)
-            {
-                continue;
-            }
-            let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            }
-            .with_context(|| format!("Cannot remove {}", path.display()))?;
+        for path in remove {
+            remove_if_present(&path)?;
         }
         Ok(())
     }
@@ -811,11 +933,20 @@ fn is_socket(kind: &fs::FileType) -> bool {
 /// the runtime folder. Anything else the pointer names is left alone.
 fn relocated_socket(layout: &Layout, runtime_dir: Option<&Path>) -> Option<PathBuf> {
     let runtime_dir = fs::canonicalize(runtime_dir?).ok()?;
+    if !fs::symlink_metadata(layout.socket_pointer())
+        .ok()?
+        .is_file()
+    {
+        return None;
+    }
     let named = PathBuf::from(fs::read_to_string(layout.socket_pointer()).ok()?.trim());
     let name = named.file_name()?.to_str()?;
     let parent = fs::canonicalize(named.parent()?).ok()?;
-    (parent == runtime_dir && name.starts_with(RELOCATED_PREFIX) && name.ends_with(".sock"))
-        .then(|| parent.join(name))
+    if parent != runtime_dir || !name.starts_with(RELOCATED_PREFIX) || !name.ends_with(".sock") {
+        return None;
+    }
+    let path = parent.join(name);
+    is_socket(&fs::symlink_metadata(&path).ok()?.file_type()).then_some(path)
 }
 
 /// Configure's check of what it wrote (design: Profile lifecycle, step 5). A temporary file left by
@@ -856,6 +987,8 @@ pub struct Runtime {
     /// Shared with the worker's result writer.
     pub connection: Arc<Connection>,
     pub events: Receiver<Event>,
+    /// What this runtime reaches the provider through, unless it holds the key itself.
+    relay: Option<Relay>,
     /// Copies stderr to the log, and returns this child's last 2 KiB.
     log: Option<JoinHandle<Vec<u8>>>,
     lease: Arc<Lease>,
@@ -864,6 +997,7 @@ pub struct Runtime {
 impl Runtime {
     /// Closes the runtime's input and waits for it, killing it after `grace`.
     pub fn stop(mut self, grace: Duration) -> io::Result<Stopped> {
+        self.relay = None;
         let by_itself = self.connection.stop(grace)?;
         self.reaped();
         let tail = self
@@ -899,6 +1033,7 @@ impl Drop for Runtime {
     /// Kills a child that was not stopped. If it cannot be reaped, the lock is kept for the rest
     /// of this process, since the child may still use the folders.
     fn drop(&mut self) {
+        self.relay = None;
         if self.reaped {
             return;
         }
@@ -1332,7 +1467,36 @@ mod tests {
         let snapshot = owner.configure(&newer).unwrap();
         assert!(matches!(refused(&snapshot, &older), StartError::Stale));
 
+        // Configured with a key relay, it never starts without that one, and so never gets the key.
+        #[cfg(target_os = "macos")]
+        {
+            let open = || Relay::open(newer.route(), newer.key().unwrap()).unwrap();
+            let relay = open();
+            let through = owner.configure_through(&newer, Some(&relay)).unwrap();
+            assert_eq!(through.route(), newer.route());
+            assert!(matches!(refused(&through, &newer), StartError::Stale));
+            let error = owner
+                .start_through(would_start, &through, &newer, None, Some(open()))
+                .map(drop)
+                .unwrap_err();
+            assert!(matches!(error, StartError::Stale) && !owner.is_running());
+            let env = relayed_env(owner.layout(), None, &relay);
+            let key = env.iter().find(|(name, _)| name == KEY_VAR).unwrap();
+            assert_eq!(key.1, relay.token());
+            assert!(!format!("{env:?}").contains(newer.key().unwrap()));
+            for (name, set) in [("NO_PROXY", 1), ("HTTPS_PROXY", 0), ("SSL_CERT_FILE", 0)] {
+                assert_eq!(env.iter().filter(|(n, _)| n == name).count(), set, "{name}");
+            }
+            let snapshot = owner.configure(&newer).unwrap();
+            let error = owner
+                .start_through(would_start, &snapshot, &newer, None, Some(relay))
+                .map(drop)
+                .unwrap_err();
+            assert!(matches!(error, StartError::Stale) && !owner.is_running());
+        }
+
         // The configured files changed on disk.
+        let snapshot = owner.configure(&newer).unwrap();
         let layout = owner.layout().clone();
         for path in [
             layout.config_path(),
@@ -1348,6 +1512,10 @@ mod tests {
         // A snapshot whose digests match cannot name a route its files do not hold.
         let mut forged = snapshot.clone();
         forged.route.model = "forged-model".into();
+        assert!(matches!(refused(&forged, &newer), StartError::Stale));
+        let mut forged = snapshot.clone();
+        forged.written.model = "forged-model".into();
+        assert!(matches!(refused(&forged, &newer), StartError::Stale));
         let error = forged.check(&layout).unwrap_err();
         assert!(error.to_string().contains("another route"), "{error}");
 
@@ -1429,7 +1597,7 @@ mod tests {
         .unwrap();
         let binary = stand_in(&layout, "echo silent start failure >&2; exit 1\n");
         let silent = owner
-            .launch(binary, &snapshot, &committed, None, "test")
+            .launch(binary, &snapshot, &committed, None, "test", None)
             .unwrap_err();
         assert!(matches!(silent, StartError::Failed(_)), "{silent}");
         assert!(silent.to_string().contains("silent start failure"));
@@ -1437,7 +1605,7 @@ mod tests {
 
         let binary = stand_in(&layout, &format!("echo {LOCKED_MARKER} >&2; exit 1\n"));
         let held = owner
-            .launch(binary, &snapshot, &committed, None, "test")
+            .launch(binary, &snapshot, &committed, None, "test", None)
             .unwrap_err();
         assert!(matches!(held, StartError::Locked), "{held}");
         // The persistent log keeps every run.
@@ -1465,12 +1633,17 @@ mod tests {
         fs::create_dir_all(layout.runtime().join("2.1.0")).unwrap();
         fs::write(layout.base().join("install.lock"), "").unwrap();
         fs::write(layout.base().join("conversations.json"), "{}").unwrap();
-        let runtime_dir = root.path().join("run");
+        let short = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_dir = short.path().join("run");
         private_dir(&runtime_dir).unwrap();
         let socket = runtime_dir.join(".octos-goal-control-0123.sock");
         let other = runtime_dir.join("unrelated.sock");
         fs::write(&socket, "").unwrap();
-        fs::write(&other, "").unwrap();
+        fs::write(layout.socket_pointer(), socket.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(relocated_socket(&layout, Some(&runtime_dir)), None);
+        fs::remove_file(&socket).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        drop(std::os::unix::net::UnixListener::bind(&other).unwrap());
         fs::write(layout.socket_pointer(), other.to_string_lossy().as_bytes()).unwrap();
         assert_eq!(
             relocated_socket(&layout, Some(&runtime_dir)),
