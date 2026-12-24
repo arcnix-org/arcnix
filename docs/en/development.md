@@ -303,6 +303,8 @@ On macOS, the copilot reads disks and message context by itself. It asks each ti
 
 **By the file's own name.** macOS opens the same file under many names: any case, `/System/Volumes/Data`, links. Arcnix opens the file, asks macOS what the open file is called, and reads on only if that is the path asked for and not on the list. That is why `/etc/hosts` has to be asked for as `/private/etc/hosts`. A file that is only in iCloud is not downloaded.
 
+**One name only.** A hard link gives a file a second name as real as the first, and the system does not say what the others are. So a file with more than one name is not read or sent, also through **Ask Copilot**, even if all of its names are ordinary ones. Files on servers are not held to this.
+
 **macOS may ask too.** The first time Arcnix opens something in Documents, Desktop or Downloads, macOS asks whether Arcnix may. That can come before the copilot's own card. Allowing it lets Arcnix read the folder, and still sends nothing.
 
 `copilot/locals.rs` makes the identities, words and tool lists, `copilot/local_reads.rs` is the reads' side of the connection, and `copilot_local.rs` in the app follows which place is in front.

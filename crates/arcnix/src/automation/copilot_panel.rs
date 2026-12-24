@@ -692,6 +692,7 @@ pub(crate) fn file_answer(
     result: Result<Result<Vec<u8>, Unsent>, String>,
 ) -> Option<Asked> {
     use arcnix_core::automation::copilot::host::{NEVER_SENT, PATH_UNCHECKED, THROUGH_A_LINK};
+    use arcnix_core::automation::copilot::local_files::OTHER_NAMES;
     let place = copilot_local::place(s);
     let panel = panel_mut(s);
     let at = panel
@@ -707,6 +708,7 @@ pub(crate) fn file_answer(
             .ok_or_else(|| "This file is not text.".to_owned()),
         (Ok(Err(Unsent::NeverSent)), _) => Err(NEVER_SENT.to_owned()),
         (Ok(Err(Unsent::Link)), _) => Err(THROUGH_A_LINK.to_owned()),
+        (Ok(Err(Unsent::OtherNames)), _) => Err(OTHER_NAMES.to_owned()),
         (Err(_), Some(_)) => Err(place.says(PATH_UNCHECKED)),
         (Err(error), None) => {
             panel.open = true;

@@ -303,6 +303,8 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local
 
 **以文件自身的名称为准。**macOS 可以用多种名称打开同一个文件：不同大小写、`/System/Volumes/Data` 和链接。Arcnix 会先打开文件，向 macOS 询问已打开文件的名称，只有它与请求的路径一致且不在列表中时才继续读取。因此 `/etc/hosts` 需要以 `/private/etc/hosts` 请求。仅存于 iCloud 的文件不会被下载。
 
+**只能有一个名称。**硬链接会为文件提供第二个同样真实的名称，而系统不会说明其他名称是什么。因此，有多个名称的文件不会被读取或发送，通过**询问 Copilot** 时也是如此，即使所有名称都很普通。服务器上的文件不受此限制。
+
 **macOS 也可能询问。**Arcnix 首次打开“文稿”“桌面”或“下载”中的内容时，macOS 会询问是否允许。这可能出现在 Copilot 自己的卡片之前。允许后 Arcnix 可以读取该文件夹，但仍不会发送任何内容。
 
 `copilot/locals.rs` 生成身份、用语和工具列表，`copilot/local_reads.rs` 是连接中负责读取的一侧，应用中的 `copilot_local.rs` 跟踪哪个位置在前台。

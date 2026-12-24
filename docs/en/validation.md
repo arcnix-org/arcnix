@@ -6,9 +6,10 @@ Behind `copilot-local`. On the Mac that Arcnix runs on, Copilot can now read dis
 
 - With the real runtime and a scripted provider on loopback: exactly the eight read and draft tools are offered; a declined file is never sent; credentials and Arcnix's own files get no card, also under another case or through a link; and leaving the desktop ends a waiting card without sending anything.
 - **Found while building it:** on macOS, resolving a path keeps the case it was asked in and the second name of the data volume, so `~/library/keychains` would have passed a check of the resolved path. Arcnix now checks the name macOS gives the opened file. Tests cover case, links, `..`, the data volume and a Unicode letter the file system treats as K.
+- **Found in review:** a hard link to an excluded file could be read by its other name. Files with more than one name are now refused, for reads and Ask Copilot, also when the link is made during the read.
 - A stopped read ends the programs it started. Pipes, folders, oversized and changed files are refused.
 - This Mac's real disks, process list and system log were read by the tests.
-- On macOS ARM64: 912 core tests, 339 desktop tests without the feature and 344 with it, the integration suites, and the panel tests with the real runtime.
+- On macOS ARM64: 917 core tests, 339 desktop tests without the feature and 344 with it, the integration suites, and the panel tests with the real runtime.
 - Two existing tests failed now and then, about once in 100 runs, and no longer do: one looked for digits that a digest can contain, the other expected a connection to be cut when nothing was left to cut. The app was not at fault.
 - Not tested: macOS's own prompts for Documents, Desktop and Downloads, iCloud files that are not downloaded, and the panel in the running app.
 

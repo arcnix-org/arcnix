@@ -4649,6 +4649,7 @@ Copilot 只在此工作区打开并显示在前台时可用。请打开它后再
 Arcnix 从不发送此文件。	Arcnix never sends this file.
 此文件不是文本。	This file is not text.
 此路径经过链接，Arcnix 不会发送。请对它指向的文件使用“询问 Copilot”。	This path goes through a link, so Arcnix does not send it. Ask Copilot on the file it leads to.
+此文件有多个名称（硬链接），Arcnix 无法判断其他名称是否属于私密文件，因此不会读取或发送。	This file has more than one name (hard links), and Arcnix cannot tell whether another is private, so it does not read or send it.
 Arcnix 无法在服务器上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on the server, so it does not send it.
 Arcnix 无法在这台电脑上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on this computer, so it does not send it.
 Arcnix 无法在此 WSL 发行版上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on this WSL distribution, so it does not send it.

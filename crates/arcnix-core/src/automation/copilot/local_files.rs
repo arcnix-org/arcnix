@@ -14,6 +14,10 @@
 //! of these. So the file is opened first, without following a link in its last part, and the
 //! system is asked what the opened file is called (`mac::opened`). Only a file whose real name
 //! is the path asked for, and is not on the list, is read, and it is read from that same open file.
+//!
+//! **One name only.** A hard link gives a file a second name that is as real as its first, and the
+//! system does not tell the others. So a file with more than one is not read: another could be on
+//! the list. It must still have one after the read.
 use std::path::Path;
 
 use super::server_tools;
@@ -139,7 +143,12 @@ const PRIVATE_ROOTS: &[&str] = &[
 /// `path` in the form paths are compared in: its parts in lower case, without the second place
 /// macOS mounts its data volume at, and without the dots and spaces at a part's end, which Windows
 /// ignores.
+///
+/// Every path of a Unix place starts with a slash, and a backslash in one is a character like any
+/// other. What starts otherwise is a Windows path.
 fn parts(path: &str) -> Vec<String> {
+    let windows = (!path.starts_with('/')).then(|| from_windows(path));
+    let path = windows.as_deref().unwrap_or(path);
     let parts: Vec<String> = path
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
@@ -158,6 +167,19 @@ fn parts(path: &str) -> Vec<String> {
             rest.to_vec()
         }
         _ => parts,
+    }
+}
+
+/// A Windows path with slashes, without the prefix of one given in full: `\\?\C:\` or
+/// `\\?\UNC\`.
+fn from_windows(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    match path.strip_prefix("//?/") {
+        Some(full) => match full.strip_prefix("UNC/") {
+            Some(share) => format!("//{share}"),
+            None => full.to_owned(),
+        },
+        None => path,
     }
 }
 
@@ -192,6 +214,9 @@ pub fn never_read(path: &str) -> bool {
             .iter()
             .any(|extension| last.ends_with(extension))
 }
+
+/// Why a file with hard links is not read.
+pub const OTHER_NAMES: &str = "This file has more than one name (hard links), and Arcnix cannot tell whether another is private, so it does not read or send it.";
 
 /// The never-read list of one local place: the one every place has, and where this Arcnix keeps
 /// its own files.
@@ -299,9 +324,16 @@ mod mac {
             Err(Unsent::NeverSent)
         } else if real != path && real != path.trim_end_matches('/') {
             Err(Unsent::Link)
+        } else if !folder && other_names(&file.metadata()?) {
+            Err(Unsent::OtherNames)
         } else {
             Ok(file)
         })
+    }
+
+    /// Whether a file has hard links. A folder's count is that of its subfolders.
+    fn other_names(metadata: &Metadata) -> bool {
+        !metadata.is_dir() && metadata.nlink() > 1
     }
 
     /// Whether Ask Copilot may send the file at `path`, without reading it.
@@ -369,8 +401,12 @@ mod mac {
                 m.ctime_nsec(),
             )
         };
+        // A link made meanwhile changes the time of the last status change too.
         if state(&before) != state(&after) || after.len() != bytes.len() as u64 {
             bail!("The file changed while it was read.");
+        }
+        if other_names(&after) {
+            return Ok(Err(Unsent::OtherNames));
         }
         let version = version(&after, &bytes);
         Ok(Ok((bytes, version)))
@@ -515,6 +551,36 @@ mod tests {
         }
     }
 
+    /// A Windows path is matched as one, however it is written. A backslash in a Unix path is part
+    /// of a name.
+    #[test]
+    fn windows_paths_are_matched_as_windows_reads_them() {
+        let guard = Guard::new([r"D:\Tools\Portable", r"\\?\E:\Logs\arcnix.log"]);
+        for path in [
+            r"D:\Tools\Portable\config.json",
+            r"d:\tools\PORTABLE",
+            r"D:\Tools\Portable. \config.json",
+            r"\\?\D:\Tools\Portable\config.json",
+            r"D:/Tools\Portable/some/file",
+            r"E:\logs\ARCNIX.log",
+            r"C:\Users\Alice\AppData\Roaming\Arcnix\config.json",
+            r"C:\Users\Alice\.ssh\id_ed25519",
+            r"C:\Users\Alice\APPDAT~1\x",
+            r"\\server\home\alice\.aws\credentials",
+        ] {
+            assert!(guard.never_read(path), "{path}");
+        }
+        for path in [
+            r"D:\Tools\Portable 2\x",
+            r"C:\Tools\Portable\x",
+            r"C:\Users\Alice\Documents\a.txt",
+            r"/home/alice/D:\Tools\Portable",
+            r"/home/alice/a\.aws\b",
+        ] {
+            assert!(!guard.never_read(path), "{path}");
+        }
+    }
+
     #[cfg(target_os = "macos")]
     mod mac {
         use std::fs;
@@ -604,6 +670,55 @@ mod tests {
                 };
                 assert_eq!(refused.unwrap_err(), expected, "{folder}");
             }
+        }
+
+        /// A hard link is as real a name as the first, so neither its own name nor the list gives
+        /// it away: a file with two is refused by both, for reads and for Ask Copilot, and read
+        /// again once it has one.
+        #[test]
+        fn a_private_file_is_not_read_by_another_of_its_names() {
+            let (_root, real, guard) = place();
+            for private in ["own/journal", "Library/Keychains/note"] {
+                let other = format!("{real}/docs/other.txt");
+                fs::hard_link(format!("{real}/{private}"), &other).unwrap();
+                assert!(!guard.never_read(&other), "an ordinary name");
+                let refused = read(&guard, &other, 100, ON).unwrap();
+                assert_eq!(refused.unwrap_err(), Unsent::OtherNames, "{private}");
+                assert_eq!(
+                    attachment_file(&guard, &other, 100, ON).unwrap(),
+                    Err(Unsent::OtherNames)
+                );
+                assert_eq!(
+                    attachment_path(&guard, &other).unwrap(),
+                    Err(Unsent::OtherNames)
+                );
+                fs::remove_file(&other).unwrap();
+            }
+            // Also between two ordinary names, as which others there are is not known.
+            let notes = format!("{real}/docs/notes.txt");
+            let second = format!("{real}/docs/second.txt");
+            fs::hard_link(&notes, &second).unwrap();
+            for path in [&notes, &second] {
+                let refused = read(&guard, path, 100, ON).unwrap();
+                assert_eq!(refused.unwrap_err(), Unsent::OtherNames, "{path}");
+            }
+            fs::remove_file(&second).unwrap();
+            assert!(read(&guard, &notes, 100, ON).unwrap().is_ok());
+        }
+
+        /// A second name given to the file while it is read stops the read too.
+        #[test]
+        fn a_file_linked_while_it_is_read_is_refused() {
+            let (_root, real, guard) = place();
+            let path = format!("{real}/docs/notes.txt");
+            let second = format!("{real}/docs/second.txt");
+            let link = || {
+                let _ = fs::hard_link(&path, &second);
+                true
+            };
+            let refused = read(&guard, &path, 100, &link);
+            assert!(!matches!(refused, Ok(Ok(_))));
+            assert!(fs::exists(&second).unwrap(), "linked during the read");
         }
 
         /// What is not an ordinary file, is too large or no longer wanted is not read, and a pipe
