@@ -38,17 +38,19 @@
 
 ## 在 WSL 中使用 Copilot，M3b 读取（2026-12-23）
 
-由 `copilot-local` 控制。在直接打开的 WSL 发行版中，Copilot 可以读取与 Mac 上相同的内容，并在相同情况下询问。**这里的内容尚未在 Windows 或 WSL 中运行过。**
+由 `copilot-local` 控制。在直接打开的 WSL 发行版中，Copilot 可以读取与 Mac 上相同的内容，并在相同情况下询问。
 
 - 脚本在真实的 Linux（虚拟机中的 Ubuntu）上运行过：只以文件自身的名称读取，并检查了特殊文件名、链接、`..`、管道、文件夹和过大的文件；不读取列表中的任何内容；以打开工作区之外的其他用户运行时不读取任何内容。同一测试也在 CI 的 Linux 上运行。
 - **审查时发现并已修复：**以 root 打开的发行版会被接受；指向被排除文件的硬链接可以通过另一个名称读取；允许卡片时依赖的是上一次定期检查。现在会拒绝 root 和有多个名称的文件，不读取 Windows 驱动器上的文件，并且只有在 Windows 确认同一次安装仍在运行后才会发送已允许的卡片。如果询问期间有任何变化，则不发送任何内容。
 - 测试涵盖 Arcnix 的 Windows 文件夹在多种挂载位置下的情况，以及发行版已停止或 Windows 没有回答时会结束其中的工作。
-- Windows 代码只针对 Windows x64 进行了类型检查和 lint，没有运行：查找发行版的 ID 和账号、询问它是否正在运行，以及 WSL 工作区中的 Copilot 按钮。
+- 最初在 Windows x64 上仅做了类型检查和 lint：查找发行版的 ID 和账号、询问它是否正在运行，以及 WSL 工作区中的 Copilot 按钮。
 - 在 macOS ARM64 上：923 项核心测试，未启用该功能时 340 项、启用后 346 项桌面测试，集成测试，以及使用真实运行时的面板测试。
 
 ### 在 Windows 上验收
 
-**已准备好，尚未在 Windows 上运行。**在装有 WSL 2 的 Windows x64 上，使用[开发指南](development.md)中“Windows x64 上的 Copilot 预览”所述的 Octos 安装包：
+**2026-12-24** 在 Windows x64（构建 26300）、WSL 2.7.11、Ubuntu 24.04.5 和 Octos 2.1.0-1 上，7 项自动验收和清理检查全部通过。脚本单独处理启动警告，避免混入账号名。重装时保留发行版名称，改用第二个磁盘目录。下方手动界面检查尚未执行。
+
+在装有 WSL 2 的 Windows x64 上，使用[开发指南](development.md)中“Windows x64 上的 Copilot 预览”所述的 Octos 安装包：
 
 ```powershell
 python tools/copilot_wsl_acceptance.py --octos .\octos-2.1.0-1-windows-x64.zip
