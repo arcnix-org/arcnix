@@ -322,7 +322,7 @@ fn start_thread(
             .with_edits(super::super::COPILOT_EDITS)
             .with_locals(super::super::copilot_local::LOCAL)
             .with_local_commands(super::super::copilot_local::commands());
-        serve(supervisor, &loop_inputs, &received, &|report| {
+        serve(&base, supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });
     });
@@ -772,9 +772,18 @@ fn this_mac_is_read_through_the_runtime_with_consent() {
     assert!(super::super::copilot_data::delete(&base).is_err());
     assert!(kept());
     app.inputs.send(Input::DeleteAll).unwrap();
-    while app.reports.recv_timeout(WAIT).is_ok() {}
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let report = app
+            .reports
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("the deletion result");
+        if let Report::Deleted(result) = report {
+            result.expect("the copilot thread deletes the data");
+            break;
+        }
+    }
     thread.join().unwrap();
-    super::super::copilot_data::delete(&base).unwrap();
     assert!(!kept());
     assert!(octos::installed(&base).is_some(), "the runtime stays");
 }

@@ -207,21 +207,19 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
         .with_edits(super::COPILOT_EDITS)
         .with_locals(super::copilot_local::LOCAL)
         .with_local_commands(super::copilot_local::commands());
-    if serve(supervisor, &sender, &inputs, &report) {
-        report(Report::Deleted(super::copilot_data::delete(base)));
-    }
+    serve(base, supervisor, &sender, &inputs, &report);
 }
 
 /// Runs the panel's commands and the runtime's messages one at a time, until the app goes away.
 /// After each, and after each quiet [`IDLE`], it reports what changed: the phase, where messages
-/// go, and the conversations, whatever changed them. True when it ended for
-/// [`Input::DeleteAll`]: the runtime is stopped and the lifecycle lock is free.
+/// go, and the conversations, whatever changed them.
 fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
+    base: &Path,
     mut supervisor: Supervisor<H, S, K>,
     sender: &Sender<Input>,
     inputs: &Receiver<Input>,
     report: &impl Fn(Report),
-) -> bool {
+) {
     let _ = supervisor.start();
     // Reads finish on reader threads and their results stay in the pool; only a wakeup waits
     // here, with everything else.
@@ -352,13 +350,18 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             Ok(Input::Restart(seen)) => {
                 let _ = supervisor.restart(&seen);
             }
-            Ok(Input::DeleteAll) => return true,
+            Ok(Input::DeleteAll) => {
+                // Stop the runtime and release its lifecycle lock before deleting.
+                drop(supervisor);
+                report(Report::Deleted(super::copilot_data::delete(base)));
+                return;
+            }
             #[cfg(test)]
-            Ok(Input::Quit) => return false,
+            Ok(Input::Quit) => return,
             #[cfg(test)]
             Ok(Input::Advance(by)) => skew += by,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Disconnected) => return,
         }
         // After every input, and at least once a second under continuous traffic.
         supervisor.tick(Instant::now() + skew);
@@ -1637,7 +1640,7 @@ mod tests {
             let owner = Owner::acquire(&layout).unwrap().unwrap();
             let supervisor =
                 Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
-            serve(supervisor, &loop_sender, &inputs, &|report| {
+            serve(&base, supervisor, &loop_sender, &inputs, &|report| {
                 let _ = reports.send(report);
             });
         });
@@ -1841,7 +1844,7 @@ mod tests {
             let owner = Owner::acquire(&layout).unwrap().unwrap();
             let supervisor =
                 Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
-            serve(supervisor, &loop_sender, &inputs, &|report| {
+            serve(&base, supervisor, &loop_sender, &inputs, &|report| {
                 let _ = reports.send(report);
             });
         });
@@ -2073,7 +2076,7 @@ mod tests {
             let tools = Arc::new(NoServerReads);
             let supervisor =
                 Supervisor::new(owner, settings, Keys, package, tools).with_any_provider();
-            serve(supervisor, &loop_sender, &inputs, &|report| {
+            serve(&base, supervisor, &loop_sender, &inputs, &|report| {
                 let first_views = matches!(report, Report::Views(_));
                 let _ = reports.send(report);
                 if first_views && let Some(held) = held.lock().unwrap().take() {

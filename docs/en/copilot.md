@@ -45,4 +45,4 @@ Your API key is in the macOS keychain. The runtime never gets it: Arcnix adds it
 
 macOS may ask whether Arcnix may use your saved passwords and keys, because Arcnix is not signed with an Apple developer certificate and each version looks like a new program. **Always Allow** should keep it from asking again for that version.
 
-To remove Copilot's data by hand, quit Arcnix and delete `apps/octos` in its local data folder.
+If deletion stops because a folder is linked or contains an unexpected item, quit Arcnix and check the location of `apps/octos` and its contents before trying again. Keep unrelated files outside that folder.

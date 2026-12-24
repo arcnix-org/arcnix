@@ -20,10 +20,11 @@ const ASK: &str = "This deletes every copilot conversation on this computer, for
 /// which ends only through Restart. Nothing is deleted while a runtime or another window uses it.
 pub(super) fn delete(base: &Path) -> Result<(), String> {
     let run = || {
-        if !base.try_exists().context("Cannot read the copilot data")? {
+        let Some(layout) =
+            Layout::for_deletion(base).context("Cannot verify the copilot data folder")?
+        else {
             return Ok(());
-        }
-        let layout = Layout::open(base)?;
+        };
         let Some(owner) = Owner::acquire(&layout)? else {
             bail!(
                 "The copilot's data is in use, probably by another Arcnix window. Close that window and try again."
@@ -190,7 +191,7 @@ mod tests {
     #[test]
     fn everything_but_the_runtime_is_deleted() {
         let folder = tempfile::tempdir().unwrap();
-        let base = folder.path().join("octos");
+        let base = folder.path().join("apps/octos");
         delete(&base).unwrap();
         assert!(!base.exists(), "nothing to delete makes nothing");
         used(&base);
@@ -201,14 +202,51 @@ mod tests {
     #[test]
     fn nothing_is_deleted_while_it_is_in_use() {
         let folder = tempfile::tempdir().unwrap();
-        let layout = used(folder.path());
-        let before = left(folder.path());
+        let base = folder.path().join("apps/octos");
+        let layout = used(&base);
+        let before = left(&base);
         let owner = Owner::acquire(&layout).unwrap().unwrap();
-        assert!(delete(folder.path()).unwrap_err().contains("in use"));
-        assert_eq!(left(folder.path()), before);
+        assert!(delete(&base).unwrap_err().contains("in use"));
+        assert_eq!(left(&base), before);
         drop(owner);
-        delete(folder.path()).unwrap();
-        assert_eq!(left(folder.path()), ["runtime"]);
+        delete(&base).unwrap();
+        assert_eq!(left(&base), ["runtime"]);
+    }
+
+    #[test]
+    fn unexpected_folders_and_entries_are_left_intact() {
+        let folder = tempfile::tempdir().unwrap();
+        used(folder.path());
+        assert!(delete(folder.path()).is_err());
+        assert!(folder.path().join("conversations.json").exists());
+        let base = folder.path().join("apps/octos");
+        used(&base);
+        std::fs::write(base.join("personal.txt"), "keep").unwrap();
+        let before = left(&base);
+        assert!(delete(&base).is_err());
+        assert_eq!(left(&base), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_never_follows_redirected_data_folders() {
+        use std::os::unix::fs::symlink;
+        for part in ["apps", "apps/octos", "apps/octos/state"] {
+            let folder = tempfile::tempdir().unwrap();
+            let outside = folder.path().join("other/apps/octos");
+            used(&outside);
+            let link = folder.path().join(part);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let target = if part == "apps" {
+                outside.parent().unwrap()
+            } else {
+                &outside
+            };
+            symlink(target, &link).unwrap();
+            assert!(delete(&folder.path().join("apps/octos")).is_err(), "{part}");
+            assert!(outside.join("conversations.json").exists());
+            assert!(!outside.join("lifecycle.lock").exists());
+        }
     }
 
     /// Only Restart ends a safety stop. A build without commands on this Mac never shows one, so
@@ -216,10 +254,11 @@ mod tests {
     #[test]
     fn a_safety_stop_outlives_the_data() {
         let folder = tempfile::tempdir().unwrap();
-        let layout = used(folder.path());
+        let base = folder.path().join("apps/octos");
+        let layout = used(&base);
         std::fs::write(layout.safety_stop(), "[]").unwrap();
-        delete(folder.path()).unwrap();
-        assert_eq!(left(folder.path()), ["runtime", "safety-stop.json"]);
+        delete(&base).unwrap();
+        assert_eq!(left(&base), ["runtime", "safety-stop.json"]);
         assert_eq!(std::fs::read(layout.safety_stop()).unwrap(), b"[]");
     }
 
