@@ -441,12 +441,17 @@ The pgAdmin windows on macOS and Windows run pgAdmin's desktop-mode backend. The
 
 ## Development and verification
 
+The workspace builds `xtask` on demand. Ordinary Cargo commands still default to the application and core library. Use `--workspace` to include the task runner. From the repository root, run one of the following commands.
+
 ```powershell
-cargo metadata --no-deps --format-version 1
-cargo +nightly-2026-11-04 fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo xtask --help
+cargo xtask check
+cargo xtask ci
 ```
+
+`check` runs `fmt`, `clippy`, `test` and `doc` in order and stops on failure. Rerun any step individually, for example with `cargo xtask test`. Install the formatter with `rustup toolchain install nightly-2026-11-04 --profile minimal --component rustfmt`. Use `cargo xtask build` for a debug desktop build.
+
+`ci` runs `tools` before `check` and requires Python 3.11+ and Node.js. Linux also checks Redis, file helpers and APT mirror scripts. Run the Linux loopback SFTP and Copilot read tests separately with `cargo xtask e2e` using Bash, jq and Paramiko for `/usr/bin/python3`. Privileged integration tests, platform-specific checks, workflow lint and spelling checks run in their own CI steps. See the [release guide](releasing.md) for packaging.
 
 Navigation, theme, and local SSH end-to-end verification (uses an isolated configuration and does not access real servers):
 
