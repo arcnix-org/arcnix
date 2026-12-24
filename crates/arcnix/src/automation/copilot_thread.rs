@@ -17,6 +17,7 @@ use arcnix_core::automation::copilot::host::{
     Command, ConversationView, Destination, Done, Listed,
 };
 use arcnix_core::automation::copilot::journal::Log;
+use arcnix_core::automation::copilot::locals::Local;
 use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
 use arcnix_core::automation::copilot::servers::Identity;
 use arcnix_core::automation::copilot::settings::KeyStore;
@@ -512,8 +513,9 @@ fn apply_report(s: &mut State, report: Report) {
 }
 
 /// A server's SSH connection: its generation (the session's epoch, which every connect advances)
-/// and the server identity it authenticated.
-pub(crate) type Connection = (u64, Option<Identity>);
+/// and the server identity it authenticated. For a local place, also what it is now: its desktop's
+/// mode can change.
+pub(crate) type Connection = (u64, Option<Identity>, Option<Local>);
 
 /// Each connected server's SSH connection.
 fn connections(s: &State) -> HashMap<String, Connection> {
@@ -523,14 +525,15 @@ fn connections(s: &State) -> HashMap<String, Connection> {
         // A local place is connected only while it is shown.
         .filter(|session| session.connected && session.copilot_local.is_none())
         .filter_map(|session| {
-            let connection = (session.epoch, session.authenticated.clone());
+            let connection = (session.epoch, session.authenticated.clone(), None);
             Some((session.selected.clone()?, connection))
         })
         .collect();
     if super::copilot_local::selected_connected(s)
         && let Some(server) = &s.selected
     {
-        connections.insert(server.clone(), (s.epoch, s.authenticated.clone()));
+        let local = super::copilot_local::shown(s, server);
+        connections.insert(server.clone(), (s.epoch, s.authenticated.clone(), local));
     }
     connections
 }
@@ -554,21 +557,21 @@ pub(super) fn connection_changes(s: &mut State) -> Vec<Command> {
                 .map(|server| (server.clone(), None)),
         )
         .collect();
-    changes.sort();
+    changes.sort_by(|a, b| a.0.cmp(&b.0));
     changes
         .into_iter()
         .flat_map(|(server, connection)| {
-            // What a local place is goes before its connection.
-            let local = super::copilot_local::shown(s, &server)
-                .filter(|_| connection.is_some())
-                .map(|local| Command::Local {
-                    server: server.clone(),
-                    local: local.clone(),
-                });
-            let (generation, authenticated) = match connection {
-                Some((generation, authenticated)) => (Some(generation), authenticated),
-                None => (None, None),
+            let (generation, authenticated, local) = match connection {
+                Some((generation, authenticated, local)) => {
+                    (Some(generation), authenticated, local)
+                }
+                None => (None, None, None),
             };
+            // What a local place is goes before its connection.
+            let local = local.map(|local| Command::Local {
+                server: server.clone(),
+                local,
+            });
             local.into_iter().chain([Command::Connected {
                 server,
                 generation,

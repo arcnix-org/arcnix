@@ -284,6 +284,7 @@ impl Kind {
             super::server_reads::NO_SHELL => Self::NoShell,
             super::server_reads::NO_FILES => Self::NoFiles,
             super::local_runs::NO_ADMINISTRATOR => Self::NoAdministrator,
+            super::local_runs::NO_COMMANDS => Self::NotPermitted,
             super::server_tools::NOT_EDITABLE => Self::NotText,
             _ => Self::Failed,
         }

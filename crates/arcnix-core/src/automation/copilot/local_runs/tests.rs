@@ -144,7 +144,8 @@ mod mac {
     }
 
     fn local() -> Local {
-        Local::this_computer().expect("an ordinary account on this Mac")
+        let here = Local::this_computer().expect("an ordinary account on this Mac");
+        here.in_mode(true)
     }
     fn opener(local: Local, commands: &Arc<LocalCommands>) -> LocalOpener {
         LocalOpener::new("@local-macos", local, 1, Arc::default())
@@ -278,9 +279,16 @@ mod mac {
         }
         let wsl = Local::new(Site::Wsl("Ubuntu".into()), "id-1", 1000, "alice").unwrap();
         let without = LocalOpener::new("@local-macos", local(), 1, Arc::default());
-        for opener in [opener(wsl, &world.commands), without] {
+        let read_only = opener(local().in_mode(false), &world.commands);
+        for opener in [
+            opener(wsl.in_mode(true), &world.commands),
+            without,
+            read_only,
+        ] {
             let (read, ran) = ask(opener, "ls", false);
-            assert!(read.is_err() && !ran);
+            // Without a card.
+            assert_eq!(Kind::of_read(&read.unwrap_err()), Kind::NotPermitted);
+            assert!(!ran);
         }
     }
 

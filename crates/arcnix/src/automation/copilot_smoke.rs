@@ -133,8 +133,18 @@ impl Provider {
                     queued.lock().unwrap().pop_front()
                 }
                 .and_then(|(id, want, args)| {
+                    // With a `!`, one it was offered earlier will do, as in a model's memory.
+                    let earlier = kept.lock().unwrap();
+                    let earlier = earlier.iter().filter(|_| want.starts_with('!'));
+                    let earlier = earlier.flat_map(|body| body["tools"].as_array());
                     let name = tools
                         .iter()
+                        .copied()
+                        .chain(
+                            earlier
+                                .flatten()
+                                .filter_map(|tool| tool["function"]["name"].as_str()),
+                        )
                         .find(|name| plain(name).ends_with(&plain(&want)))?;
                     Some(
                         json!({"role": "assistant", "tool_calls": [{"index": 0, "id": id,
@@ -559,7 +569,7 @@ fn this_mac_is_read_through_the_runtime_with_consent() {
     let route = SavedAs::of(&saved.settings.ai);
     save_key(&settings, &Keys, &route, KEY, Account::Same).unwrap();
 
-    let local = Local::this_computer().expect("this Mac");
+    let local = Local::this_computer().expect("this Mac").in_mode(true);
     let account = local.account.clone();
     let mut state = State::new(
         ConfigStore::at(settings.clone()).load().unwrap(),
@@ -792,7 +802,7 @@ fn a_command_runs_on_this_mac_from_the_panel() {
         reports,
     };
     let state = live.bench.ui.state;
-    let local = Local::this_computer().expect("this Mac");
+    let local = Local::this_computer().expect("this Mac").in_mode(true);
     let mut config = ConfigStore::at(settings.clone()).load().unwrap();
     state.revise(|s| {
         config.settings = s.config.settings.clone();
@@ -938,6 +948,83 @@ fn a_command_runs_on_this_mac_from_the_panel() {
     settle(live);
     assert_eq!(ran(), 2);
 
+    // The desktop's Read-only mode, first while a card waits: the card ends, the conversation goes
+    // on with reads and suggestions, and neither offers a command. Read-write brings back the tool
+    // and not the card.
+    let mode = |read_write: bool| {
+        use crate::local_desktop::Target;
+        let commands = state.revise(|s| {
+            s.local_desktop = Some(if read_write {
+                Target::Native
+            } else {
+                Target::ReadOnlyHost
+            });
+            s.parked.clear();
+            super::connection_changes(s)
+        });
+        state
+            .with(|s| copilot_local::register(&registered, s, |s| copilot_local::guard(&store, s)));
+        assert!(matches!(commands.first(), Some(Command::Local { .. })));
+        commands.into_iter().for_each(|command| live.send(command));
+    };
+    let offered = || {
+        let bodies = provider.bodies.lock().unwrap();
+        let with_tools = bodies
+            .iter()
+            .rev()
+            .find_map(|body| body["tools"].as_array());
+        let tools = with_tools.expect("a request with tools");
+        let mut names = tools.iter().filter_map(|t| t["function"]["name"].as_str());
+        names.any(|name| plain(name).contains("arcnixserverrun"))
+    };
+    let answered = |id: &str| {
+        let deadline = Instant::now() + WAIT;
+        while provider.result(id).is_none() {
+            assert!(Instant::now() < deadline, "an answer to {id}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        settle(live);
+        provider.result(id).unwrap()
+    };
+    mode(true);
+    queue("call_mode", format!("{counted}true"));
+    live.ask();
+    live.until("Reason call_mode.");
+    live.until("Run this command?");
+    assert!(offered());
+    let conversation = state.with(|s| s.copilot_panel.conversation.clone());
+    mode(false);
+    answered("call_mode");
+    live.until("You left this computer's desktop, or the settings or the copilot changed first. Nothing ran.");
+    assert!(!live.bench.offers("Run"));
+    let args = json!({"command": format!("{counted}true"), "reason": "From memory."});
+    provider.queue("call_read_only", "!arcnix.server.run", args);
+    live.ask();
+    let refused = answered("call_read_only");
+    assert!(!refused.contains("exit_code"), "{refused}");
+    assert!(!offered() && !live.bench.offers("Run"));
+    provider.queue("call_ro_disks", "arcnix.server.disks", json!({}));
+    live.ask();
+    assert!(answered("call_ro_disks").contains("partitions"));
+    let draft = json!({"command": "uptime", "reason": "To see the load."});
+    provider.queue("call_ro_draft", "arcnix.command.draft", draft);
+    live.ask();
+    answered("call_ro_draft");
+    live.until("Not run, and not waiting for approval.");
+    let same = state.with(|s| s.copilot_panel.conversation == conversation);
+    assert!(same, "the conversation goes on");
+    mode(true);
+    settle(live);
+    assert!(!live.bench.offers("Run"));
+    assert_eq!(ran(), 2, "nothing ran in Read-only mode");
+    queue("call_read_write", format!("{counted}true"));
+    live.ask();
+    live.until("Reason call_read_write.");
+    live.until("Run this command?");
+    live.bench.press("Run");
+    assert!(answered("call_read_write").contains("exit_code"));
+    assert_eq!(ran(), 3);
+
     // The activity log: how each ended here, and nothing of what it was.
     live.bench.press("Activity log");
     for line in [
@@ -962,7 +1049,7 @@ fn a_command_runs_on_this_mac_from_the_panel() {
     live.bench.press("Run");
     let alarm = "The copilot stopped: while a command ran on this computer, something other than this Arcnix window changed the settings, servers and trusted host keys. Check that before you restart the copilot.";
     live.until(alarm);
-    assert_eq!(ran(), 3);
+    assert_eq!(ran(), 4);
     inputs
         .send(Input::Advance(Duration::from_secs(60)))
         .unwrap();

@@ -323,6 +323,8 @@ The `copilot-local-commands` feature lets the copilot ask to run a command on th
 cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-local-commands
 ```
 
+**Only in Read-write mode.** The local desktop's own mode decides. In Read-only mode the copilot keeps its conversations, reads and command suggestions, but the command tool is not registered, and the code that runs commands has nothing to run one with. Changing the mode ends waiting cards, and going back does not revive them.
+
 **One approval, one run.** It goes the way of a command on a server: the card shows the exact command, the approval holds for that command, this computer and account, and the journal is written before anything runs. Leaving the desktop ends a waiting card. Nothing is tried again by itself. One command runs at a time, and an approval given while another runs is used up without running anything.
 
 **No sandbox.** A command runs as your user account and can do whatever that account can, with the macOS permissions Arcnix has. It can read, change, delete or send your files, Arcnix's own data and saved keys, also the files the copilot's reads refuse. The card says so each time.

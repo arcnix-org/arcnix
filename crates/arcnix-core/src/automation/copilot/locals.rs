@@ -10,7 +10,8 @@
 //! same name has another unique id, and so another identity.
 //!
 //! Local places register their own, shorter list of tools ([`tools`]), whatever else a build lets
-//! servers do: nothing here runs a command, edits a file or proposes a task.
+//! servers do: nothing here edits a file or proposes a task. A command runs only on this computer,
+//! in a build for it, while its desktop is open in Read-write mode ([`Local::in_mode`]).
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
@@ -81,6 +82,8 @@ pub struct Local {
     unique: String,
     uid: u32,
     pub account: String,
+    /// See [`Self::in_mode`].
+    read_write: bool,
 }
 
 impl Local {
@@ -98,7 +101,23 @@ impl Local {
             unique,
             uid,
             account: account.to_owned(),
+            read_write: false,
         })
+    }
+
+    /// This place, with its desktop open in Read-write mode or not. Until someone says so, it is
+    /// not. The identity stays the same, but everything that compares places takes one in another
+    /// mode for another place: its registration and its waiting cards end.
+    #[must_use]
+    pub fn in_mode(mut self, read_write: bool) -> Self {
+        self.read_write = read_write;
+        self
+    }
+
+    /// Whether a command may be offered or run here, in a build for it: on this computer, in
+    /// Read-write mode. In a distribution nothing ever runs.
+    pub fn takes_commands(&self) -> bool {
+        self.site == Site::Computer && self.read_write
     }
 
     /// The WSL distribution `name` as it runs now, as the account its commands run as. Only for one
@@ -185,7 +204,8 @@ impl Local {
 /// [`super::servers::tools`].
 ///
 /// The build features for tasks, commands and edits on servers do not reach here. `commands` is
-/// whether this build runs commands on this computer: in a distribution nothing ever runs.
+/// whether this build runs commands on this computer, and it takes them now
+/// ([`Local::takes_commands`]).
 pub fn tools(place: Place, commands: bool) -> Option<BTreeMap<String, ToolClass>> {
     use ToolClass::{Change, Content, Draft, Metadata};
     let mut tools = vec![
@@ -318,6 +338,26 @@ mod tests {
         let old = site(ubuntu(), "{aaaa}", 1000, "alice");
         assert_ne!(site(ubuntu(), "{bbbb}", 1000, "alice"), old);
         assert_eq!(site(Site::Wsl("Work".into()), "{AAAA}", 1000, "alice"), old);
+    }
+
+    /// A command is taken on this computer in Read-write mode only, which someone has to say. The
+    /// mode makes it another place to compare, with the same identity.
+    #[test]
+    fn only_read_write_mode_takes_commands() {
+        let run = |local: &Local| {
+            let tools = tools(local.place(), local.takes_commands()).unwrap();
+            tools.contains_key(servers::RUN_TOOL)
+        };
+        let unsaid = computer();
+        let read_write = computer().in_mode(true);
+        assert!(!unsaid.takes_commands() && !run(&unsaid));
+        assert!(read_write.takes_commands());
+        assert_eq!(run(&read_write), super::super::local_runs::SUPPORTED);
+        assert_eq!(read_write.clone().in_mode(false), unsaid);
+        assert_ne!(read_write, unsaid);
+        assert_eq!(read_write.identity("@local"), unsaid.identity("@local"));
+        let ubuntu = Local::new(Site::Wsl("Ubuntu".into()), "id-1", 1000, "alice").unwrap();
+        assert!(!ubuntu.in_mode(true).takes_commands());
     }
 
     /// No saved server can have a local identity, not even one whose fields repeat a local one's.

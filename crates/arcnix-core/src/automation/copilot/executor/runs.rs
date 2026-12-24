@@ -776,7 +776,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 return self.answer(inner, &call.call_id, Err(Kind::NotConnected));
             }
             Ok(read) => Privilege::of(&read),
-            Err(kind @ (Kind::NoShell | Kind::NoAdministrator)) => {
+            Err(kind @ (Kind::NoShell | Kind::NoAdministrator | Kind::NotPermitted)) => {
                 return self.answer(inner, &call.call_id, Err(kind));
             }
             Err(_) => Privilege::Unknown,

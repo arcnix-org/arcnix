@@ -14,6 +14,10 @@
 //! command already running on this computer goes on to its end and is recorded, unless Arcnix
 //! quits.
 //!
+//! **The desktop's mode holds here too.** In Read-only mode nothing runs a command: the place is
+//! registered without the tool, and its opener cannot run one. The mode is read from the session
+//! each time, and a change of it ends the registration and the waiting cards like leaving does.
+//!
 //! In a build without the feature no session says it is a local place, and nothing here does
 //! anything.
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
@@ -103,14 +107,16 @@ pub(crate) fn selected_connected(s: &State) -> bool {
     }
 }
 
-/// The local place shown now: its target, its epoch and what it is.
-fn front(s: &State) -> Option<(&str, u64, &Local)> {
-    let local = s.copilot_local.as_ref()?;
+/// The local place shown now: its target, its epoch, and what it is, in the mode its desktop is
+/// open in now.
+fn front(s: &State) -> Option<(&str, u64, Local)> {
+    let read_write = s.local_desktop == Some(Desktop::Native);
+    let local = s.copilot_local.clone()?.in_mode(read_write);
     selected_connected(s).then_some((s.selected.as_deref()?, s.epoch, local))
 }
 
 /// The local place `server` names, if it is the one shown now.
-pub(crate) fn shown<'a>(s: &'a State, server: &str) -> Option<&'a Local> {
+pub(crate) fn shown(s: &State, server: &str) -> Option<Local> {
     front(s)
         .filter(|(id, ..)| *id == server)
         .map(|(.., local)| local)
@@ -194,7 +200,7 @@ pub(super) type Current = Option<((String, u64, Local), Registration<LocalOpener
 /// Registers the local place shown now for reads, and forgets the one before it, if they differ.
 /// Nothing the one before read can be sent after this returns. `guard` is asked for a new one.
 pub(super) fn register(current: &Mutex<Current>, s: &State, guard: impl FnOnce(&State) -> Guard) {
-    let now = front(s).map(|(id, epoch, local)| (id.to_owned(), epoch, local.clone()));
+    let now = front(s).map(|(id, epoch, local)| (id.to_owned(), epoch, local));
     let mut current = current.lock().unwrap_or_else(PoisonError::into_inner);
     if current.as_ref().map(|(key, _)| key) == now.as_ref() {
         return;
@@ -283,7 +289,7 @@ pub(crate) fn tick(ui: &Ui) {
     let shown = ui.state.with(|s| {
         front(s)
             .filter(|(_, _, local)| local.place() == Place::Wsl)
-            .map(|(_, epoch, local)| (epoch, local.clone()))
+            .map(|(_, epoch, local)| (epoch, local))
     });
     let stopped = {
         let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
@@ -418,7 +424,7 @@ mod tests {
             let up = [
                 Command::Local {
                     server: id.into(),
-                    local: alice(),
+                    local: alice().in_mode(true),
                 },
                 Command::Connected {
                     server: id.into(),
@@ -496,6 +502,60 @@ mod tests {
             state.connected = false;
             register(&current, &state, |_| Guard::default());
             assert_eq!(host.current_secrets(&identity), None);
+        }
+
+        /// The desktop's own mode says whether commands may run, each time anew. Read-only mode is
+        /// reported and registered as such, and a change of it ends what was registered before,
+        /// also in the same session and on the same connection.
+        #[test]
+        fn the_desktops_mode_decides_about_commands() {
+            let id = "@mode";
+            let mut state = opened_desktop(id);
+            state.parked.clear();
+            let changes = |state: &mut State| copilot_thread::connection_changes(state);
+            let told = |read_write: bool| {
+                [
+                    Command::Local {
+                        server: id.into(),
+                        local: alice().in_mode(read_write),
+                    },
+                    Command::Connected {
+                        server: id.into(),
+                        generation: Some(4),
+                        authenticated: Some(alice().identity(id)),
+                    },
+                ]
+            };
+            let current = Mutex::new(None);
+            // Whether the place is registered to take commands, and its registration ended the
+            // one before.
+            let registered = |state: &State| {
+                let before = {
+                    let current: &Current = &current.lock().unwrap();
+                    current.as_ref().map(|((.., local), _)| local.clone())
+                };
+                register(&current, state, |_| Guard::default());
+                let current: &Current = &current.lock().unwrap();
+                let ((.., local), _) = current.as_ref().unwrap();
+                (local.takes_commands(), before.as_ref() != Some(local))
+            };
+            assert_eq!(changes(&mut state), told(true));
+            assert_eq!(registered(&state), (true, true));
+            assert_eq!(registered(&state), (true, false), "nothing changed");
+            for read_write in [false, true, false] {
+                state.local_desktop = Some(if read_write {
+                    Desktop::Native
+                } else {
+                    Desktop::ReadOnlyHost
+                });
+                assert_eq!(changes(&mut state), told(read_write));
+                assert!(changes(&mut state).is_empty(), "told once");
+                assert_eq!(registered(&state), (read_write, true));
+            }
+            // Conversations and reads go on: it is connected, as the same place.
+            assert_eq!(place(&state), Place::Computer);
+            assert!(copilot_desktop::held(&state, &identity(id)));
+            assert!(shown(&state, id).is_some_and(|local| !local.takes_commands()));
         }
 
         /// The context says which place it is and nothing that names it, and the panel's words

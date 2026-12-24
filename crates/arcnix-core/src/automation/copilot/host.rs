@@ -604,7 +604,8 @@ impl<H: ToolHost> Host<H> {
                     account: local.account.clone(),
                     place,
                     identity: local.identity(server),
-                    tools: locals::tools(place, self.local_commands).unwrap_or_default(),
+                    tools: locals::tools(place, self.local_commands && local.takes_commands())
+                        .unwrap_or_default(),
                 });
             }
             if distribution.is_some() {
@@ -3588,7 +3589,7 @@ pub(crate) mod tests {
             .with_local_commands(Arc::new(Mutex::new(journal)));
         assert_eq!(host.gates, servers::Gates::default());
         save_wsl(&host.settings, "Ubuntu", false);
-        let here = Local::this_computer().unwrap();
+        let here = Local::this_computer().unwrap().in_mode(true);
         host.handle(opened(COMPUTER, here.clone())).unwrap();
         host.handle(opened("server-1", ubuntu("id-1"))).unwrap();
         for (server, runs) in [(COMPUTER, true), ("server-1", false)] {
@@ -3653,6 +3654,104 @@ pub(crate) mod tests {
             authority(&identity(COMPUTER, &here)),
             Err(Kind::ConfigChanged)
         );
+    }
+
+    /// The local desktop in Read-only mode: the conversation goes on with its reads and
+    /// suggestions, and nothing offers or runs a command. A card from Read-write mode ends with the
+    /// mode, and coming back does not bring it back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_only_mode_offers_and_runs_no_command() {
+        let (host, asked, _root) = host_with(Runs::default());
+        let journal = Journal::open(&host.layout.journal(), 1).unwrap();
+        let mut host = host
+            .with_locals(true)
+            .with_local_commands(Arc::new(Mutex::new(journal)));
+        let here = Local::this_computer().unwrap();
+        // As the desktop reports a place shown in this mode.
+        let show = |host: &mut Host<Runs>, read_write: bool| {
+            host.handle(opened(COMPUTER, here.clone().in_mode(read_write)))
+                .unwrap();
+            host.handle(connected(host, COMPUTER, 4)).unwrap();
+        };
+        let registered = |asked: &Asked| -> Vec<String> {
+            let asked = asked.lock().unwrap();
+            let mut calls = asked.iter().rev();
+            let (_, params) = calls.find(|(m, _)| m == "peer/tools/register").unwrap();
+            let tools = params["tools"].as_array().unwrap().iter();
+            tools
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let mut calls = 0;
+        let mut call = |host: &mut Host<Runs>, session: &str| {
+            calls += 1;
+            let args = serde_json::json!({"command": format!("true {calls}"), "reason": "Why."});
+            host.on_event(Event::Inbound(super::super::connection::Inbound {
+                generation: host.worker().generation(),
+                seq: 0,
+                method: "peer/tool/call".into(),
+                params: serde_json::json!({
+                    "call_id": format!("call-{calls}"), "session_id": session, "turn_id": "T",
+                    "tool_call_id": format!("tc-{calls}"), "name": servers::RUN_TOOL,
+                    "args_digest": super::super::canonical::args_digest(&args), "args": args,
+                    "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
+                }),
+                id: None,
+                received: Instant::now(),
+            }));
+            host.finish_reads();
+        };
+        let cards = |host: &Host<Runs>, session: &str| host.view(COMPUTER, session).runs.clone();
+        let executed =
+            |host: &Host<Runs>| host.worker().pool().host().executed.lock().unwrap().len();
+        let run = servers::RUN_TOOL.to_owned();
+
+        show(&mut host, true);
+        let session = started(&mut host, COMPUTER);
+        assert!(registered(&asked).contains(&run));
+        call(&mut host, &session);
+        let [card] = &cards(&host, &session)[..] else {
+            panic!("a card in Read-write mode: {:?}", answers(&asked))
+        };
+
+        // Read-only: the card is gone, and its approval, however late, runs nothing.
+        show(&mut host, false);
+        assert!(cards(&host, &session).is_empty());
+        assert_eq!(answers(&asked).len(), 1, "the card was answered");
+        approve(&mut host, card);
+        let reads = locals::tools(Place::Computer, false).unwrap();
+        assert_eq!(registered(&asked), reads.into_keys().collect::<Vec<_>>());
+        assert!(host.view(COMPUTER, &session).registered, "it goes on");
+        host.handle(send(&host, COMPUTER, Some(&session))).unwrap();
+        // The runtime asks for the tool all the same.
+        call(&mut host, &session);
+        assert!(cards(&host, &session).is_empty());
+        let refused = answers(&asked).pop().unwrap().to_string();
+        assert!(refused.contains("not_permitted"), "{refused}");
+        // Straight to what is new there: a conversation started in Read-only mode.
+        let other = started(&mut host, COMPUTER);
+        assert!(!registered(&asked).contains(&run));
+        call(&mut host, &other);
+        assert!(cards(&host, &other).is_empty());
+
+        // Read-write again: the old approval is still void, and a new request asks anew.
+        show(&mut host, true);
+        assert!(cards(&host, &session).is_empty());
+        approve(&mut host, card);
+        assert!(host.worker().pool().take_runs().is_empty());
+        assert_eq!(executed(&host), 0);
+        call(&mut host, &session);
+        let [card] = &cards(&host, &session)[..] else {
+            panic!("a new card: {:?}", answers(&asked).pop())
+        };
+        approve(&mut host, card);
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while executed(&host) == 0 {
+            assert!(Instant::now() < until, "it runs");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(executed(&host), 1);
     }
 
     /// M3b: a build without local places has none, whatever it is told, and a saved WSL profile is

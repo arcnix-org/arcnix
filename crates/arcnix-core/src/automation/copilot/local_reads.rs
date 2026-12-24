@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use serde_json::Value;
 
-#[cfg(target_os = "macos")]
 use super::args::Args;
 use super::executor::{Fetch, Identity};
 #[cfg(target_os = "macos")]
@@ -52,11 +51,11 @@ impl LocalOpener {
         }
     }
 
-    /// Lets it run approved commands, if it is for this computer: one for a distribution never
-    /// does.
+    /// Lets it run approved commands, if its place takes any: a distribution never does, and this
+    /// computer only while its desktop is open in Read-write mode.
     #[must_use]
     pub fn with_commands(mut self, commands: Option<Arc<LocalCommands>>) -> Self {
-        self.commands = commands.filter(|_| self.local.site == Site::Computer);
+        self.commands = commands.filter(|_| self.local.takes_commands());
         self
     }
 }
@@ -97,8 +96,11 @@ impl Connect for LocalOpener {
         }
         match self.local.site {
             // Asked before a command's card: whether it may have one at all.
+            _ if self.commands.is_none() && matches!(read.args, Args::Run { .. }) => {
+                Err(super::local_runs::NO_COMMANDS.into())
+            }
             #[cfg(target_os = "macos")]
-            Site::Computer if self.commands.is_some() && matches!(read.args, Args::Run { .. }) => {
+            Site::Computer if matches!(read.args, Args::Run { .. }) => {
                 super::local_runs::account(read.args, self.local.uid())
             }
             #[cfg(target_os = "macos")]

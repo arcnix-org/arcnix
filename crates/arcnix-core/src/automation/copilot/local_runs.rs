@@ -11,6 +11,8 @@
 //! - When it ended, was stopped or ran out of time, everything still in its process group is ended.
 //!   Stopped or out of time, its outcome is unknown.
 //! - One command runs at a time.
+//! - None is offered or runs while the desktop is open in Read-only mode: it is not registered, and
+//!   the opener has nothing to run it with ([`super::locals::Local::takes_commands`]).
 //! - Nothing runs as administrator: [`asks_administrator`] refuses the ways a command line asks for
 //!   it by name, before its card. That is no proof, so the card says what to refuse.
 //! - Every provider key this Arcnix started the copilot with is taken out of the output before
@@ -19,8 +21,8 @@
 //!   further command runs, and the supervisor stops the copilot until the person restarts it. That
 //!   is kept in a file, so that closing Arcnix does not end it either.
 //! - When Arcnix quits, nothing new runs, and the command that runs is stopped like one the person
-//!   stops ([`LocalCommands::end_with_this_process`]). The journal then has no end for it, which
-//!   the next start reads as unknown. Nothing runs it again.
+//!   stops (`LocalCommands::end_with_this_process`). The journal then has no end for it, which the
+//!   next start reads as unknown. Nothing runs it again.
 //!
 //! **What does not.** There is no sandbox (owner decision, 2026-12-23): a command can reach
 //! whatever the person's account and Arcnix's own macOS permissions can, saved keys and Arcnix's
@@ -46,6 +48,10 @@ pub const SUPPORTED: bool = cfg!(target_os = "macos");
 /// A read's error when a command asks to become administrator, answered as
 /// [`Kind::NoAdministrator`].
 pub const NO_ADMINISTRATOR: &str = "Nothing runs as administrator on this computer.";
+
+/// A read's error when a command asks to run where none does, answered as
+/// [`Kind::NotPermitted`].
+pub const NO_COMMANDS: &str = "No command runs here.";
 
 /// What running commands on this computer needs. One for the whole app: it is shared by the opener
 /// of the desktop shown and the supervisor, which outlives none of the commands.

@@ -323,6 +323,8 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local
 cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-local-commands
 ```
 
+**仅限读写模式。**由本机桌面自身的模式决定。在只读模式下，Copilot 保留对话、读取和命令建议，但不会注册命令工具，负责运行命令的代码也没有可用于运行的途径。更改模式会结束等待中的卡片，切换回来也不会恢复。
+
 **一次批准，运行一次。**流程与服务器上的命令相同：卡片显示确切的命令，批准只对该命令、这台电脑和该账号有效，运行任何内容之前先写入执行日志。离开桌面会结束等待中的卡片。不会自动重试。一次只运行一条命令；在另一条命令运行期间给出的批准会被用掉，但不会运行任何内容。
 
 **没有沙盒。**命令以你的用户账号运行，可以做该账号能做的任何事，并拥有 Arcnix 已获得的 macOS 权限。它可以读取、更改、删除或发送你的文件、Arcnix 自身的数据和已保存的密钥，包括 Copilot 读取时会拒绝的文件。卡片每次都会说明这一点。
