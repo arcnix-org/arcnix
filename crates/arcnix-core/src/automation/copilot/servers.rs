@@ -35,6 +35,11 @@ impl Identity {
         &self.0
     }
 
+    /// The identity `fields` stand for. The first names the kind of identity and its version.
+    pub(super) fn of(fields: &serde_json::Value) -> Self {
+        Self(digest(&canonical(fields)))
+    }
+
     /// An identity from its digest text, for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_digest(digest: &str) -> Self {
@@ -61,7 +66,7 @@ pub fn authenticated(profile: &ServerProfile, fingerprint: &str) -> Identity {
         profile.username,
         fingerprint,
     ]);
-    Identity(digest(&canonical(&fields)))
+    Identity::of(&fields)
 }
 
 /// The host and SSH port of `profile` as the person approves them: whole, and the port always said.
@@ -318,5 +323,22 @@ mod tests {
             store.save(&loaded).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), clean, "{copilot}");
         }
+    }
+
+    /// The identity of a saved server is what earlier versions kept with its conversations: a
+    /// change here would make every one of them read-only.
+    #[test]
+    fn a_servers_identity_is_the_one_earlier_versions_kept() {
+        let profile = ServerProfile {
+            id: "server-1".into(),
+            host: "Web-01.example.net".into(),
+            port: 2222,
+            username: "deploy".into(),
+            ..ServerProfile::default()
+        };
+        assert_eq!(
+            authenticated(&profile, "SHA256:key").as_str(),
+            "sha256:e8c584b639665e93b994d9ba4a25f9e1e2e7bde4ec86f47e0fc5f85b20e83dc2"
+        );
     }
 }

@@ -24,12 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
-      - run: python3 -m py_compile tools/check_release.py tools/package_release.py
-      - run: python3 -m unittest discover -s tools -p test_publish_release.py
-      - run: python3 tools/redis_e2e_verify.py --helper-only
-      - run: python3 tools/file_helper_check.py
-      - run: python3 -B tools/apt_mirror_test.py
-      - run: node --test tools/monaco/requests.test.js
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.100.0
+      - run: cargo xtask tools
 
   format:
     name: Rustfmt
@@ -40,7 +38,7 @@ jobs:
         with:
           toolchain: nightly-2026-11-04
           components: rustfmt
-      - run: cargo +nightly-2026-11-04 fmt --all -- --check
+      - run: cargo +nightly-2026-11-04 xtask fmt
 
   typos:
     name: Typos
@@ -71,40 +69,12 @@ jobs:
           sudo /usr/bin/python3 -m unittest discover -s tools -p test_copilot_save_edit.py 2>&1 | tee "$RUNNER_TEMP/save-edit.log"
           # Without root every test is skipped, which is no success here.
           grep -Fx OK "$RUNNER_TEMP/save-edit.log"
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo xtask clippy
+      - run: cargo xtask test
       - name: Check SFTP directory listings, editor reader lifetimes and copilot reads on loopback
         shell: bash
         timeout-minutes: 5
-        run: |
-          ready="$RUNNER_TEMP/sftp-ready.json"
-          /usr/bin/python3 tools/sftp_fixture.py --ready "$ready" &
-          fixture=$!
-          trap 'kill "$fixture" 2>/dev/null || true; wait "$fixture" || true' EXIT
-          for _ in {1..150}; do
-            kill -0 "$fixture"
-            if jq -e '.address' "$ready" >/dev/null 2>&1; then break; fi
-            sleep 0.1
-          done
-          address=$(jq -er '.address' "$ready")
-          for scenario in \
-            non_utf8_names_allow_partial_browsing_but_require_complete_tree_listings \
-            file_capabilities_seek_page_and_cancel_without_replacing_the_destination; do
-            ARCNIX_TEST_SSH_ADDR="$address" cargo test --locked -p arcnix-core --test sftp_integration \
-              -- --ignored --exact "$scenario" --color never --format pretty | tee "$RUNNER_TEMP/sftp.log"
-            # libtest also exits successfully when the exact filter matches no tests.
-            grep -Fx "test $scenario ... ok" "$RUNNER_TEMP/sftp.log"
-          done
-          # The copilot's server reader, through its own sessions to the same fixture.
-          ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
-            cargo test --locked -p arcnix-core --test copilot_reads_integration \
-            -- --ignored --test-threads=1 --color never --format pretty | tee "$RUNNER_TEMP/copilot-reads.log"
-          grep -F "test result: ok. 11 passed" "$RUNNER_TEMP/copilot-reads.log"
-          # Approved file edits, with the fixture's faults while a file is replaced.
-          ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
-            cargo test --locked -p arcnix-core --test copilot_edits_integration \
-            -- --ignored --test-threads=1 --color never --format pretty | tee "$RUNNER_TEMP/copilot-changes.log"
-          grep -F "test result: ok. 8 passed" "$RUNNER_TEMP/copilot-changes.log"
+        run: cargo xtask e2e
       - name: Check that approved copilot commands run exactly once on loopback
         shell: bash
         timeout-minutes: 5
@@ -137,7 +107,7 @@ jobs:
           done
           address=$(jq -er '.address' "$ready")
           # A default build authenticates, registers nothing for the copilot and reads nothing.
-          # No workflow builds the preview (R-2), so its reads through this test run locally.
+          # The Apple silicon job below tests the build with the copilot.
           ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
             cargo test --locked -p arcnix --bin arcnix \
             worker_bridge_authenticates_browses_and_rejects_wrong_server \
@@ -283,7 +253,7 @@ jobs:
           cargo test --locked -p arcnix-core --test caddy_integration -- --ignored --color never --format pretty 2>&1 | tee "$RUNNER_TEMP/caddy.log"
           python3 tools/check_integration_log.py "$RUNNER_TEMP/caddy.log" \
             reads_validates_publishes_and_rolls_back_caddy
-      - run: cargo doc -p arcnix-core --no-deps --locked
+      - run: cargo xtask doc
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -304,19 +274,16 @@ jobs:
       - uses: ./.github/actions/cargo-cache
         with:
           target: x86_64-apple-darwin
-      - run: cargo test --workspace --locked --target "$TARGET"
+      - run: cargo xtask test --target "$TARGET"
       - name: Test desktop sync with native macOS utilities
         env:
           ARCNIX_SYNC_FIXTURE: ${{ runner.temp }}/macos-sync-fixture.json
         run: |
           cargo test --locked -p arcnix-core --target "$TARGET" export_macos_sync_fixture --lib -- --ignored
           python3 tools/macos_sync_smoke.py "$ARCNIX_SYNC_FIXTURE"
-      - run: cargo build --release --locked --target "$TARGET" -p arcnix --bin arcnix
-      - name: Package and verify the Intel disk image
-        run: |
-          tag=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "arcnix") | "v" + .version')
-          python3 tools/package_release.py --target "$TARGET" --tag "$tag"
-          bash tools/macos_dmg_smoke.sh "dist/arcnix-$tag-macos-amd64.dmg" "$tag"
+      - run: cargo xtask package --target "$TARGET"
+      - name: Verify the Intel disk image
+        run: cargo xtask smoke --target "$TARGET"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arcnix-macos-amd64
@@ -324,6 +291,39 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  copilot:
+    name: Copilot release build (Apple silicon)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+      # Use the action's toolchain as installed. Directory overrides otherwise
+      # try to add rustfmt again on the ARM runner. Formatting has its own job.
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+          components: clippy
+      - uses: ./.github/actions/cargo-cache
+        with:
+          target: aarch64-apple-darwin
+      - name: Install the SSH fixture's library
+        run: |
+          python3 -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/pip" install --only-binary=:all: paramiko==5.1.0
+      - name: Check the released features and test them with the published runtime
+        run: PYTHON="$RUNNER_TEMP/python/bin/python" bash tools/copilot_release_check.sh
+      # A release packages its own build. This one is checked and thrown away: it is no preview.
+      - name: Package and verify the Apple silicon disk image
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          cargo xtask package
+          cargo xtask smoke
 
   windows:
     name: Desktop (Windows, Rust 1.100)
@@ -340,12 +340,12 @@ jobs:
       - run: python -m pip install --only-binary=psutil,pillow,reportlab psutil==7.2.2 reportlab==4.4.10 pillow==12.1.1
       - run: python -m unittest discover -s tools -p test_editor_metrics.py
       - run: python -m unittest discover -s tools -p test_pdf_reader_metrics.py
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo xtask clippy
+      - run: cargo xtask test
       - name: Start the GUI from a read-only Program Files directory
         shell: pwsh
         run: |
-          cargo build --locked -p arcnix --bin arcnix
+          cargo xtask build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $targetDir = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).target_directory
           python tools/windows_webview_startup.py (Join-Path $targetDir 'debug/arcnix.exe') --stage-under $env:ProgramFiles

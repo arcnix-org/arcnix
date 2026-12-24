@@ -4329,6 +4329,8 @@ Arcnix 停止时 API 密钥正在更改。请在设置中重新输入。	The API
 请输入不超过 128 个字符的模型名称	Enter a model name of up to 128 characters
 请输入不超过 512 个字符的接口地址	Enter an endpoint of up to 512 characters
 请在设置中选择 AI 服务商	Choose an AI provider in Settings
+请在“设置 → Copilot”中输入模型	Enter a model in Settings → Copilot
+请在“设置 → Copilot”中输入 API 密钥	Enter an API key in Settings → Copilot
 请在“设置 → AI 助手”中输入模型	Enter a model in Settings → AI assistant
 请在“设置 → AI 助手”中输入 API 密钥	Enter an API key in Settings → AI assistant
 模型名称只能包含字母、数字和 - . _ : @ /	The model name may contain letters, digits and - . _ : @ /
@@ -4495,6 +4497,13 @@ Copilot	Copilot
 Copilot 发送的内容	What the copilot sends
 Copilot 保存的内容	What the copilot keeps
 对话及其标题和摘要，以及你允许发送的结果，都保存在这台电脑上，直到你使用“删除全部 Copilot 数据”。暂不支持删除单个对话。	Conversations, their titles and summaries, and the results you allowed are stored on this computer until you use Delete all copilot data. Deleting a single conversation isn't available.
+删除全部 Copilot 数据	Delete all copilot data
+全部删除	Delete everything
+这会删除这台电脑上所有服务器的全部 Copilot 对话，以及历史和 Copilot 的记录，且无法撤销。正在进行的回复会停止。已下载的运行时、你的设置和 API 密钥会保留。	This deletes every copilot conversation on this computer, for all servers, with their history and the copilot's records. It cannot be undone. A reply under way stops. The downloaded runtime, your settings and your API key stay.
+已删除全部 Copilot 数据。	All copilot data was deleted.
+Copilot 的数据正在使用，可能是另一个 Arcnix 窗口。请关闭该窗口后重试。	The copilot's data is in use, probably by another Arcnix window. Close that window and try again.
+没有全部删除，请重试：{error}	Not everything was deleted. Try again: {error}
+正在删除…	Deleting…
 提问、解释和调查照常工作，Copilot 的发送规则不适用于它们。	Ask, Explain and Investigate keep working as before. The copilot's rules for what is sent don't apply to them.
 服务商列表	Providers
 Copilot 目前支持 DeepSeek、OpenAI、Anthropic 和 Gemini。其他服务商在提问、解释和调查中照常可用。	The copilot works with DeepSeek, OpenAI, Anthropic and Gemini for now. Other providers keep working in Ask, Explain and Investigate.
@@ -4511,6 +4520,9 @@ Copilot 只联系这里选择的服务商。它在启动时以及首次打开对
 关闭 Copilot	Close Copilot
 给 Copilot 发消息	Message the copilot
 询问关于这台服务器的问题	Ask about this server
+询问关于这台电脑的问题	Ask about this computer
+位置	Place
+询问关于此 WSL 发行版的问题	Ask about this WSL distribution
 发送	Send
 补充	Steer
 输入 token	Tokens in
@@ -4548,6 +4560,12 @@ Copilot 暂不支持这个平台。	The copilot is not available on this platfor
 Copilot 已在另一个 Arcnix 窗口中打开。	The copilot is open in another Arcnix window.
 正在启动 Copilot…	Starting the copilot…
 这台服务器未连接。之前的消息仍可查看。	This server is not connected. Earlier messages stay readable.
+Arcnix 暂时无法检查这里的文件，因此不会发送此内容。	Arcnix cannot check files here yet, so it does not send this.
+打开此 WSL 发行版后即可使用 Copilot。	Open this WSL distribution to use the copilot.
+Copilot 暂时无法在这台电脑上使用。	The copilot cannot work on this computer yet.
+Copilot 无法在此 WSL 发行版中使用。它必须正在运行，并以普通用户而不是 root 身份打开。	The copilot does not work in this WSL distribution. It has to be running, and to open as an ordinary user, not as root.
+打开这台电脑的桌面后即可使用 Copilot。之前的消息仍可查看。	Open this computer's desktop to use the copilot. Earlier messages stay readable.
+打开此 WSL 发行版后即可使用 Copilot。之前的消息仍可查看。	Open this WSL distribution to use the copilot. Earlier messages stay readable.
 正在重新连接 Copilot 的工具…	Reconnecting the copilot's tools…
 这个文件名看起来可能包含机密信息。请先检查内容再决定是否允许。	This file's name suggests it holds secrets. Check the content before allowing.
 这个请求是针对另一台服务器或另一个账号发出的。请拒绝。	This request was made for another server or account. Decline it.
@@ -4581,6 +4599,8 @@ Copilot 请求重复一次服务器读取，但 Arcnix 无法将其与此对话�
 文件夹列表	Folder listing
 终端输出	Terminal output
 正在查看服务器…	Looking at the server…
+正在查看这台电脑…	Looking at this computer…
+正在查看此 WSL 发行版…	Looking at this WSL distribution…
 正在读取进程列表…	Reading the process list…
 正在读取服务…	Reading the services…
 正在检查服务…	Checking a service…
@@ -4601,6 +4621,8 @@ Copilot 运行时还可能在内容发送给服务商之前隐藏较长的十六
 对话标题	Conversation title
 关闭历史	Close History
 还没有与此服务器的对话。	No conversations with this server yet.
+还没有与这台电脑的对话。	No conversations with this computer yet.
+还没有与此 WSL 发行版的对话。	No conversations with this WSL distribution yet.
 此对话的部分较早消息过长，无法再次显示。	Some earlier messages of this conversation are too long to show again.
 无法加载此对话的较早消息。	The earlier messages of this conversation could not be loaded.
 此对话属于该服务器之前的身份，作为只读记录保留。	This conversation belongs to the server's previous identity. It is kept as read-only history.
@@ -4627,14 +4649,21 @@ Copilot 运行时还可能在内容发送给服务商之前隐藏较长的十六
 日志按当前筛选显示的全部行。	Every line Logs shows with its current filter.
 服务列表中选中的行。	The selected row of Services.
 服务器上已保存的整个文件。	The whole file, as saved on the server.
+这台电脑上已保存的整个文件。	The whole file, as saved on this computer.
+此 WSL 发行版上已保存的整个文件。	The whole file, as saved on this WSL distribution.
 就整个文件询问 Copilot	Ask Copilot about the whole file
 就显示的全部日志行询问 Copilot	Ask Copilot about all lines shown
 没有可发送的内容。	There is nothing to send.
 Arcnix 未连接到此服务器，无法对其脱敏。请重新连接后再添加。	Arcnix is not connected to this server, so it cannot redact this. Reconnect and add it again.
+Copilot 只在此工作区打开并显示在前台时可用。请打开它后再添加。	The copilot works here only while this workspace is open in front. Open it and add this again.
+此 WSL 发行版已停止，因此 Copilot 在其中的工作已结束。请断开连接后重新打开。	This WSL distribution stopped, so the copilot's work there ended. Disconnect and open it again.
 Arcnix 从不发送此文件。	Arcnix never sends this file.
 此文件不是文本。	This file is not text.
 此路径经过链接，Arcnix 不会发送。请对它指向的文件使用“询问 Copilot”。	This path goes through a link, so Arcnix does not send it. Ask Copilot on the file it leads to.
+此文件有多个名称（硬链接），Arcnix 无法判断其他名称是否属于私密文件，因此不会读取或发送。	This file has more than one name (hard links), and Arcnix cannot tell whether another is private, so it does not read or send it.
 Arcnix 无法在服务器上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on the server, so it does not send it.
+Arcnix 无法在这台电脑上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on this computer, so it does not send it.
+Arcnix 无法在此 WSL 发行版上检查此文件的路径，因此不会发送。	Arcnix could not check this file's path on this WSL distribution, so it does not send it.
 由于服务商或服务器连接已变更，Arcnix 丢弃了“询问 Copilot”添加的内容。请重新询问 Copilot 来添加。	Arcnix dropped what Ask Copilot added, because the provider or the server connection changed. Ask Copilot again to add it.
 由于无法确定接收方服务商，Arcnix 丢弃了“询问 Copilot”添加的内容。服务商显示后，请重新询问 Copilot。	Arcnix dropped what Ask Copilot added, because it could not tell which provider would receive it. Ask Copilot again now that the provider is shown.
 Arcnix 无法读取该文件：	Arcnix could not read the file:
@@ -4736,6 +4765,7 @@ Copilot 无法运行命令：Arcnix 无法保存命令记录。	The copilot cann
 Copilot 无法在这里运行命令。未运行任何内容。	The copilot cannot run commands here. Nothing ran.
 Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。运行命令之前也会询问你。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command.
 Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider.
+Arcnix 可能会先读取这里的文件夹、文件、日志、终端或进程列表，并遮盖其中识别出的机密。Copilot 随后会先询问，再将内容发给 AI 服务商。它不会在这里运行命令或更改文件。	Arcnix may read a folder, file, log, terminal or the process list here first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It runs no commands and changes no files here.
 内容由 Arcnix 读取并脱敏，尚未发送给服务商。	Read and redacted by Arcnix. Nothing has been sent to the provider yet.
 保存此更改？	Save this change?
 文件编辑	File edit
@@ -4814,6 +4844,32 @@ Copilot 启动后会显示活动记录。	The activity log shows once the copilo
 已批准，但从未发送。未更改任何内容。	Approved, but never sent. Nothing was changed.
 结果未知。操作可能已全部或部分生效，请在服务器上检查。	Outcome unknown. It may have taken effect in full or in part. Check it on the server.
 从未收到结果。你已将其标记为已检查。	The outcome was never reported. You marked it as checked.
+以你的用户账号在这台电脑上运行，没有沙盒保护。它可以做你的账号和 Arcnix 的 macOS 权限允许的任何事：读取、更改、删除或发送你的文件、Arcnix 自身的数据和已保存的密钥。	Runs as your user account on this computer, without a sandbox. It can do whatever your account and Arcnix's macOS permissions allow: read, change, delete or send your files, Arcnix's own data and saved keys.
+Arcnix 会拒绝写明 sudo 或其他已知提权方式的命令。它只检查命令的文字，因此命令启动的脚本或程序仍可能获得管理员权限，例如在 sudo 无需密码时。如果要求输入密码或使用触控 ID，请拒绝。	Arcnix refuses commands that name sudo or another known way to become administrator. It checks only the command's words, so a script or program it starts could still become administrator, for example where sudo needs no password. If a password or Touch ID is asked for, refuse.
+正在准备。尚未运行任何内容。	Getting ready. Nothing ran yet.
+正在这台电脑上运行。	Running on this computer.
+你已停止它。它可能已部分生效，它启动的程序也可能仍在运行。	You stopped it. It may have taken effect in part, and something it started may still be running.
+Arcnix 在 {seconds} 秒后停止了它。它可能已部分生效，它启动的程序也可能仍在运行。	Arcnix stopped it after {seconds} s. It may have taken effect in part, and something it started may still be running.
+Arcnix 无法继续跟踪它。它可能已全部或部分运行，也可能仍在运行。	Arcnix lost track of it. It may have run in full or in part, or may still be running.
+你离开了这台电脑的桌面，或者设置或 Copilot 先发生了变化。未运行任何内容。	You left this computer's desktop, or the settings or the copilot changed first. Nothing ran.
+账户或 Copilot 设置已更改。未运行任何内容。	The account or copilot settings changed. Nothing ran.
+Arcnix 不会在这台电脑上以管理员身份运行任何内容。未运行任何内容。	Arcnix runs nothing as administrator on this computer. Nothing ran.
+这台电脑上仍有另一条命令在运行，一次只能运行一条。未运行任何内容。Copilot 可以再次询问。	Another command was still running on this computer, and one runs at a time. Nothing ran. The copilot can ask again.
+无法启动它。未运行任何内容。	It could not be started. Nothing ran.
+此命令已于 {time} 发送，结果未知，可能已经执行。请先检查这台电脑，再重新运行。	This command was already sent at {time}, and its outcome is unknown. It may have run. Check this computer before you run it again.
+Copilot 已停止：某条命令在这台电脑上运行期间，此 Arcnix 窗口以外的程序更改了{message}。请先检查，再重新启动 Copilot。	The copilot stopped: while a command ran on this computer, something other than this Arcnix window changed {message}. Check that before you restart the copilot.
+{label}、{message}以及{warning}	{label} and also {message} and also {warning}
+{label}以及{message}	{label} and also {message}
+设置、服务器和已信任的主机密钥	the settings, servers and trusted host keys
+对话列表	the list of conversations
+活动记录	the activity log
+Copilot 运行时	the copilot runtime
+Arcnix 程序	the Arcnix program
+Arcnix 的部分数据	some of Arcnix's data
+Copilot 最近 7 天在这台电脑上请求执行的操作。Arcnix 会保存请求时间、你的批准时间和结束方式，但绝不保存命令、文件、内容或输出。	What the copilot asked to do on this computer in the last 7 days. Arcnix keeps when it asked, when you approved it and how it ended, never the command, file, content or output.
+最近 7 天没有记录。	Nothing in the last 7 days.
+正在运行或即将运行。尚无结果。	Running, or about to. No result yet.
+结果未知。操作可能已全部或部分生效，请在这台电脑上检查。	Outcome unknown. It may have taken effect in full or in part. Check it on this computer.
 Octoscode 是在此服务器上运行的独立代理，拥有你当前登录账号的全部权限。	Octoscode is a separate agent that runs on this server, with all the rights of the account you are signed in with.
 Octoscode 是在此服务器上运行的独立代理。此账号是 root，因此它可以更改这里的任何内容。	Octoscode is a separate agent that runs on this server. This account is root, so it can change anything here.
 Octoscode 是在此服务器上运行的独立代理，拥有你当前登录账号的全部权限。Arcnix 无法检查该账号是否为 root。	Octoscode is a separate agent that runs on this server, with all the rights of the account you are signed in with. Arcnix could not check whether that is root.

@@ -72,6 +72,16 @@ fn log_directory<'a>(settings: &'a LogSettings, fallback: &'a Path) -> &'a Path 
     settings.directory.as_deref().unwrap_or(fallback)
 }
 
+/// Every file the log may be in with these settings.
+pub(crate) fn files(settings: &LogSettings, fallback: &Path) -> Vec<PathBuf> {
+    let directory = log_directory(settings, fallback);
+    let older = (1..=settings.retained_files).map(|index| format!("{LOG_FILE}.{index}"));
+    std::iter::once(LOG_FILE.to_owned())
+        .chain(older)
+        .map(|name| directory.join(name))
+        .collect()
+}
+
 /// A missing log is normal before the first record is written.
 pub(crate) fn open_existing(path: &Path) -> Result<bool> {
     let path = std::path::absolute(path)?;

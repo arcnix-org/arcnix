@@ -273,6 +273,24 @@ mod tests {
         assert!(Key::new(&renamed, "fingerprint") == key);
     }
 
+    /// The keychain entry's name for a server saved with 0.7.4. Another one would lose every saved
+    /// password in an upgrade.
+    #[test]
+    fn credentials_saved_by_0_7_4_are_found() {
+        let profile = ServerProfile {
+            id: "server-1".into(),
+            host: "server.example.net".into(),
+            port: 2222,
+            username: "deploy".into(),
+            auth: AuthMethod::Password,
+            ..Default::default()
+        };
+        assert_eq!(
+            Key::new(&profile, "SHA256:example").0,
+            "aa32e4cc5b1ebd36bce2283a4cc64d8277866a3ac8aaa7365987f897997f3d5d"
+        );
+    }
+
     #[test]
     fn only_authentication_rejections_invalidate_the_credential() {
         use ssh2::Error;

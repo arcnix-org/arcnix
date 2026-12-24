@@ -119,7 +119,9 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
     }
 }
 
-const NEVER_READ: &str = "This path is never read.";
+pub(super) const THROUGH_LINK: &str =
+    "The path goes through a link: ask for the path it resolves to.";
+pub(super) const NEVER_READ: &str = "This path is never read.";
 
 /// An edit's error when its file cannot be edited: not UTF-8 text, or over 1 MiB. Answered as
 /// [`super::executor::Kind::NotText`].
@@ -135,7 +137,7 @@ pub(super) fn plain_path(session: &RemoteSession, path: &str) -> Result<(), Stri
         return Err(NEVER_READ.into());
     }
     if resolved != path {
-        return Err("The path goes through a link: ask for the path it resolves to.".into());
+        return Err(THROUGH_LINK.into());
     }
     Ok(())
 }
@@ -147,6 +149,9 @@ pub enum Unsent {
     NeverSent,
     /// The path goes through a link.
     Link,
+    /// The file has more than one name (hard links), and another may be on the never-sent list.
+    /// Only a local place's files are held to this.
+    OtherNames,
 }
 
 /// Ask Copilot on a file's path (design: Entry points): checked as every server read checks one

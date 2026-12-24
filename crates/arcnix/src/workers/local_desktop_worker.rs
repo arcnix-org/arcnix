@@ -130,6 +130,25 @@ impl Session {
         let target = &self.target;
         let file_result = |r: anyhow::Result<_>| r.map_err(|error| FileFailure::from_error(&error));
         std::ops::ControlFlow::Break(match action {
+            #[cfg(target_os = "macos")]
+            Action::CopilotFile {
+                path,
+                read,
+                guard: Some(guard),
+            } => {
+                use arcnix_core::automation::copilot::local_files;
+                Update::CopilotFile(message(if read {
+                    local_files::attachment_file(
+                        &guard,
+                        &path,
+                        super::worker::COPILOT_FILE_LIMIT,
+                        active,
+                    )
+                } else {
+                    local_files::attachment_path(&guard, &path)
+                        .map(|checked| checked.map(|()| Vec::new()))
+                }))
+            }
             Action::AttachCodePage {
                 path,
                 snapshot,

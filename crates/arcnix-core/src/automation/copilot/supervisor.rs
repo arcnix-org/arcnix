@@ -27,7 +27,11 @@ use super::conversations::Index;
 use super::executor::ToolHost;
 use super::host::{Command, ConversationView, Destination, Done, Handover, Host, Refusal};
 use super::journal::{Journal, Log};
+use super::local_runs::{self, LocalCommands};
+use super::locals::Local;
+use super::protected::Watch;
 use super::reader::Pool;
+use super::relay::Relay;
 use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
 use super::settings::{self, Committed, Freshness, KeyStore, freshness, read_committed};
@@ -39,6 +43,11 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Starts a runtime for a configured snapshot. The app runs the pinned package; tests run a
 /// scripted one.
 pub trait Starter {
+    /// Configure, before every start.
+    fn configure(&mut self, owner: &Owner, committed: &Committed) -> Result<Snapshot, String> {
+        owner.configure(committed).map_err(text)
+    }
+
     fn start(
         &mut self,
         owner: &Owner,
@@ -56,12 +65,45 @@ pub struct Started {
 
 /// Starts the installed package's runtime.
 pub struct Package {
-    pub executable: PathBuf,
+    executable: PathBuf,
     /// The app's version, told to the runtime in the handshake.
-    pub version: String,
+    version: String,
+    key_relay: bool,
+    /// The relay the runtime was just configured with, until it starts.
+    relay: Option<Relay>,
+}
+
+impl Package {
+    pub fn new(executable: impl Into<PathBuf>, version: impl Into<String>) -> Self {
+        Self {
+            executable: executable.into(),
+            version: version.into(),
+            key_relay: false,
+            relay: None,
+        }
+    }
+
+    /// Keeps the provider key in Arcnix (see [`super::relay`]). The runtime then never starts with
+    /// the key itself: where the relay cannot open, it does not start.
+    pub fn with_key_relay(mut self, key_relay: bool) -> Self {
+        self.key_relay = key_relay;
+        self
+    }
 }
 
 impl Starter for Package {
+    fn configure(&mut self, owner: &Owner, committed: &Committed) -> Result<Snapshot, String> {
+        self.relay = match committed.key() {
+            Some(key) if self.key_relay && committed.route().keyed => {
+                Some(Relay::open(committed.route(), key).map_err(text)?)
+            }
+            _ => None,
+        };
+        owner
+            .configure_through(committed, self.relay.as_ref())
+            .map_err(text)
+    }
+
     fn start(
         &mut self,
         owner: &Owner,
@@ -80,6 +122,7 @@ impl Starter for Package {
                 committed,
                 directory.as_deref(),
                 &self.version,
+                self.relay.take(),
             )
             .map_err(|error| error.to_string())?;
         let events = std::mem::replace(&mut runtime.events, mpsc::channel().1);
@@ -144,6 +187,11 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// may run.
     commands: bool,
     edits: bool,
+    /// The local places opened since Arcnix started (M3b), for the hosts a restart makes; `None`
+    /// while the build does not let the copilot work with them.
+    locals: Option<HashMap<String, Local>>,
+    /// What runs approved commands on this computer (M3b), while this build does.
+    local_commands: Option<Arc<LocalCommands>>,
     /// Shared by commands and edits; `None` while the build allows neither.
     journal: Option<Result<Arc<Mutex<Journal>>, String>>,
     /// The journal's size and the hour the activity log was last given at.
@@ -194,6 +242,8 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             changes: false,
             commands: false,
             edits: false,
+            locals: None,
+            local_commands: None,
             journal: None,
             logged: None,
         }
@@ -217,9 +267,32 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.with_journal()
     }
 
+    /// Lets the copilot ask to run commands on this computer, each on its own approval (M3b, see
+    /// [`super::local_runs`]). `commands` is what the desktop's opener runs them with. The desktop
+    /// gives it only in builds with the `copilot-local-commands` feature. Without a journal, or
+    /// on a system it does not support, this computer registers no such tool.
+    #[must_use]
+    pub fn with_local_commands(mut self, commands: Option<Arc<LocalCommands>>) -> Self {
+        self.local_commands = commands.filter(|_| local_runs::SUPPORTED);
+        // Also when the journal below does not open.
+        if let Some(commands) = &self.local_commands {
+            commands.keep_alarm(self.layout.safety_stop());
+        }
+        self = self.with_journal();
+        if let (Some(commands), Some(Ok(journal))) = (&self.local_commands, &self.journal) {
+            commands.watch(Watch::new(
+                self.settings.clone(),
+                self.layout.clone(),
+                Arc::clone(journal),
+            ));
+        }
+        self
+    }
+
     /// Opens the journal, once, if anything this build allows needs it.
     fn with_journal(mut self) -> Self {
-        if self.journal.is_none() && (self.commands || self.edits) {
+        let needed = self.commands || self.edits || self.local_commands.is_some();
+        if self.journal.is_none() && needed {
             let opened = Journal::open(&self.layout.journal(), seconds_now())
                 .map(|journal| Arc::new(Mutex::new(journal)))
                 .map_err(|error| format!("{error:#}"));
@@ -255,6 +328,14 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     #[must_use]
     pub fn with_changes(mut self, changes: bool) -> Self {
         self.changes = changes;
+        self
+    }
+
+    /// Lets the copilot work with this computer and WSL distributions (M3b, see
+    /// [`super::locals`]). The desktop sets it only in builds with the `copilot-local` feature.
+    #[must_use]
+    pub fn with_locals(mut self, locals: bool) -> Self {
+        self.locals = locals.then(HashMap::new);
         self
     }
 
@@ -360,6 +441,12 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         match self.launch() {
             Ok(mut host) => {
                 // Connections first: the conversations handed over are opened with them.
+                for (server, local) in self.locals.iter().flatten() {
+                    let _ = host.handle(Command::Local {
+                        server: server.clone(),
+                        local: local.clone(),
+                    });
+                }
                 for (server, (generation, authenticated)) in &self.ssh {
                     let connected = Command::Connected {
                         server: server.clone(),
@@ -387,6 +474,9 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     }
 
     fn launch(&mut self) -> Result<Host<H>, String> {
+        if let Some(alarm) = self.alarm() {
+            return Err(alarm);
+        }
         let committed = read_committed(&self.settings, &self.keys).map_err(text)?;
         // Owner decision 10: only the presets of the first release start the copilot. The key
         // read above is never delivered for another one, and nothing switches provider.
@@ -396,7 +486,11 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         if committed.freshness().key_update_pending {
             return Err(Blocked::KeyPending.message().into());
         }
-        let snapshot = self.owner.configure(&committed).map_err(text)?;
+        // Before anything the copilot asks for could print it.
+        if let (Some(commands), Some(key)) = (&self.local_commands, committed.key()) {
+            commands.keep_out(key);
+        }
+        let snapshot = self.starter.configure(&self.owner, &committed)?;
         let started = self.starter.start(&self.owner, &snapshot, &committed)?;
         let worker = Worker::with_pool(
             Arc::clone(&started.connection),
@@ -426,7 +520,8 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             self.settings.clone(),
             provider,
         )
-        .with_changes(self.changes);
+        .with_changes(self.changes)
+        .with_locals(self.locals.is_some());
         let Some(Ok(journal)) = &self.journal else {
             return Ok(host);
         };
@@ -435,8 +530,13 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         } else {
             host
         };
-        Ok(if self.edits {
+        let host = if self.edits {
             host.with_edits(Arc::clone(journal))
+        } else {
+            host
+        };
+        Ok(if self.local_commands.is_some() {
+            host.with_local_commands(Arc::clone(journal))
         } else {
             host
         })
@@ -460,8 +560,22 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         self.check_at(Instant::now())
     }
 
+    /// Why the copilot must not run: something else changed Arcnix's data while a command ran on
+    /// this computer. Only [`Self::restart`] ends it.
+    fn alarm(&self) -> Option<String> {
+        self.local_commands.as_ref()?.alarm()
+    }
+
     fn check_at(&mut self, now: Instant) -> bool {
         self.checked = Some(now);
+        if let Some(alarm) = self.alarm() {
+            let running = self.host.is_some();
+            if running || self.state() != State::Down(alarm.clone()) {
+                // Also in place of why it was down before: the person has to see it.
+                self.terminate(&alarm);
+            }
+            return running;
+        }
         let Some(host) = &self.host else {
             // Down: start again once the settings changed since the last attempt.
             let now = freshness(&self.settings).ok();
@@ -501,8 +615,21 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         due && self.check_at(now)
     }
 
-    /// Starts again on the person's request, whatever stopped it.
-    pub fn restart(&mut self) -> Result<(), String> {
+    /// Starts again if it is down, because the panel was opened. That acknowledges nothing: an
+    /// alarm stays.
+    pub fn open(&mut self) -> Result<(), String> {
+        if self.host.is_some() {
+            return Ok(());
+        }
+        self.start()
+    }
+
+    /// Starts again on the person's request, whatever stopped it. `seen` is the reason they were
+    /// shown: only an alarm they saw ends.
+    pub fn restart(&mut self, seen: &str) -> Result<(), String> {
+        if let Some(commands) = &self.local_commands {
+            commands.acknowledge(seen);
+        }
         if self.host.is_some() {
             self.terminate("Restarting the copilot…");
         }
@@ -520,10 +647,25 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             self.ssh
                 .insert(server.clone(), (*generation, authenticated.clone()));
         }
+        if let (Command::Local { server, local }, Some(locals)) = (&command, &mut self.locals)
+            && locals.insert(server.clone(), local.clone()).as_ref() != Some(local)
+        {
+            self.ssh.remove(server);
+        }
         self.check();
         match &mut self.host {
-            None if matches!(command, Command::Connected { .. }) => Ok(Done::Nothing),
-            Some(host) => host.handle(command),
+            None if matches!(command, Command::Connected { .. } | Command::Local { .. }) => {
+                Ok(Done::Nothing)
+            }
+            Some(host) => {
+                let local = matches!(command, Command::Local { .. });
+                let done = host.handle(command);
+                // It has an identity now, which no saved setting says.
+                if local {
+                    self.destination = Some(host.destination(&self.label));
+                }
+                done
+            }
             None => Err(Refusal::Stopped(
                 self.down
                     .as_ref()
@@ -708,6 +850,87 @@ mod tests {
             (logged.work, logged.administrator, logged.state),
             (Some(Work::Edit), true, Journaled::Prepared)
         );
+    }
+
+    /// M3b, step 4: something other than Arcnix changed its data while a command ran here. The
+    /// runtime is stopped at the next step, whatever that is, and nothing starts it again, neither
+    /// a settings change nor time, until the person restarts it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_alarm_stops_the_copilot_until_the_person_restarts_it() {
+        let World {
+            _root,
+            _owner,
+            settings,
+            keys,
+            ..
+        } = World::new();
+        let scripted = Scripted::default();
+        let commands = Arc::new(LocalCommands::default());
+        let mut supervisor = Supervisor::new(
+            _owner,
+            settings.clone(),
+            Keys(Rc::new(RefCell::new(keys))),
+            scripted.clone(),
+            Arc::new(NoReads),
+        )
+        .with_any_provider()
+        .with_local_commands(Some(Arc::clone(&commands)));
+        assert_eq!(supervisor.commands_error(), None);
+        supervisor.start().unwrap();
+        let starts = || scripted.attempts.load(Ordering::SeqCst);
+        assert_eq!((starts(), supervisor.check()), (1, false));
+
+        // Down for another reason by then: what is shown is the alarm.
+        supervisor.terminate("The copilot stopped. Restart it to continue.");
+        commands.raise(vec![super::super::protected::Data::Settings]);
+        let alarm = commands.alarm().unwrap();
+        assert!(!supervisor.check());
+        assert_eq!(supervisor.state(), State::Down(alarm.clone()));
+        commands.acknowledge(&alarm);
+        supervisor.open().unwrap();
+        assert_eq!((starts(), supervisor.state()), (2, State::Running));
+        // As it happens: the runtime runs.
+        commands.raise(vec![super::super::protected::Data::Settings]);
+        assert!(supervisor.check(), "stopped");
+        assert_eq!(supervisor.state(), State::Down(alarm.clone()));
+        save_settings_now(&settings, |ai| ai.model = "another".into()).unwrap();
+        assert!(!supervisor.check());
+        assert_eq!(supervisor.start(), Err(alarm.clone()));
+        // The panel is closed and opened again, and Restart pressed for what was shown before.
+        for _ in 0..3 {
+            assert_eq!(supervisor.open(), Err(alarm.clone()));
+        }
+        let before = "The copilot stopped. Restart it to continue.";
+        assert_eq!(supervisor.restart(before), Err(alarm.clone()));
+        supervisor.tick(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(
+            (starts(), supervisor.state()),
+            (2, State::Down(alarm.clone()))
+        );
+
+        // Arcnix is closed and started again, even if the journal cannot be used then.
+        let again = |supervisor: Supervisor<_, _, _>, commands: &Arc<LocalCommands>| {
+            supervisor.with_local_commands(Some(Arc::clone(commands)))
+        };
+        let later = Arc::new(LocalCommands::default());
+        supervisor.journal = Some(Err("damaged".into()));
+        let mut supervisor = again(supervisor, &later);
+        assert_eq!(later.alarm(), Some(alarm.clone()));
+        assert_eq!(supervisor.open(), Err(alarm.clone()));
+        assert_eq!(starts(), 2);
+
+        supervisor.restart(&alarm).unwrap();
+        assert_eq!((starts(), supervisor.state()), (3, State::Running));
+        assert!(!supervisor.check());
+        let later = Arc::new(LocalCommands::default());
+        let supervisor = again(supervisor, &later);
+        assert_eq!(later.alarm(), None, "acknowledged for good");
+        // A record that cannot be read is no reason to go on.
+        std::fs::write(supervisor.layout.safety_stop(), "?").unwrap();
+        let later = Arc::new(LocalCommands::default());
+        again(supervisor, &later);
+        assert!(later.alarm().unwrap().contains("some of Arcnix's data"));
     }
 
     /// Owner decision 10: a preset outside the first release's four never starts the runtime and
@@ -1048,7 +1271,7 @@ mod tests {
     fn a_failed_start_waits_for_a_change_or_restart() {
         let (mut supervisor, scripted, _keys, settings, _root) = running();
         scripted.failing.store(true, Ordering::SeqCst);
-        assert!(supervisor.restart().is_err());
+        assert!(supervisor.restart("").is_err());
         assert_eq!(
             supervisor.state(),
             State::Down("the runtime did not start".into())
@@ -1116,7 +1339,7 @@ mod tests {
         assert!(matches!(supervisor.handle(connected(9)), Ok(Done::Nothing)));
 
         scripted.failing.store(false, Ordering::SeqCst);
-        supervisor.restart().unwrap();
+        supervisor.restart("").unwrap();
         let n = scripted.starts() - 1;
         let (connection, _) = scripted.runtime(n);
         let args = json!({});
