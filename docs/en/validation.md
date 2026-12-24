@@ -8,7 +8,8 @@
 - **Found there:** the Octos server Octoscode starts was still running almost seven minutes after the terminal was closed. The dialog says so.
 - **Changed after the owner's review:** finding Octoscode only finds paths. A test with programs that note every run shows that the search runs none of them, and that **Check versions** runs each one once, at the path shown and with `--version` only.
 - **Fixed after the owner's acceptance test:** at startup Octoscode put `10;rgb:…11;rgb:…` into its composer when the terminal's answer to its colour question came late. Arcnix now answers as soon as the question arrives (see the Terminal section of development.md). A stand-in that waits 100 ms like Octoscode 0.3.1, with a page that answers after 400 ms, shows that text without the change and only what was typed with it.
-- Not tested: a real macOS server, the dialog in the running app, and Octoscode with a provider key.
+- **Accepted by the owner** on Ubuntu 24.04 ARM64 over real SSH with Octoscode 0.3.1: version detection, opening only after Enter, working directories, Copilot beside it, and the colour fix. The text no longer appears, typing is preserved, and the first setup screen starts cleanly.
+- Not tested: a real macOS server, and Octoscode with a provider key.
 
 ## Copilot Logs on More Servers, M2d (2026-12-23)
 
