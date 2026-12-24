@@ -43,6 +43,8 @@ pub mod canonical;
 pub mod connection;
 pub mod context_block;
 pub mod conversations;
+#[cfg(any(windows, test))]
+mod distribution;
 pub mod drafts;
 pub mod edits;
 pub mod executor;

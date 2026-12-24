@@ -198,6 +198,9 @@ pub fn never_read(path: &str) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Guard {
     own: Vec<Vec<String>>,
+    /// Folders on Windows drives, by the drive's letter and the folders on it. A distribution sees
+    /// the drives in a folder of its own choice, `/mnt` unless told otherwise.
+    drives: Vec<Vec<String>>,
 }
 
 impl Guard {
@@ -230,9 +233,52 @@ impl Guard {
         Self::new(all)
     }
 
+    /// The WSL distribution `name`'s. `own` are Windows paths: on a drive, or in the distribution.
+    pub fn distribution<P: AsRef<Path>>(name: &str, own: impl IntoIterator<Item = P>) -> Self {
+        let mut guard = Self::default();
+        let given = own.into_iter().map(|path| path.as_ref().to_owned());
+        for path in given.chain(crate::config::paths::own_dirs()) {
+            guard.add_windows(name, &path.to_string_lossy());
+        }
+        guard
+    }
+
+    fn add_windows(&mut self, name: &str, path: &str) {
+        let path = path.replace('\\', "/");
+        // A path given in full, as \\?\C:\ or \\?\UNC\.
+        let path = match path.strip_prefix("//?/") {
+            Some(full) => full
+                .strip_prefix("UNC/")
+                .map_or_else(|| full.to_owned(), |share| format!("//{share}")),
+            None => path,
+        };
+        if let Some(share) = path.strip_prefix("//") {
+            let mut share = share.splitn(3, '/');
+            let host = share.next().unwrap_or_default().to_ascii_lowercase();
+            let of_wsl = matches!(host.as_str(), "wsl.localhost" | "wsl$");
+            let this = share
+                .next()
+                .is_some_and(|found| found.eq_ignore_ascii_case(name));
+            if of_wsl && this {
+                self.add(share.next().unwrap_or_default());
+            }
+            return;
+        }
+        if let Some((drive, rest)) = path.split_once(":/")
+            && drive.len() == 1
+        {
+            let found = parts(&format!("{drive}/{rest}"));
+            if found.len() > 1 && !self.drives.contains(&found) {
+                self.drives.push(found);
+            }
+        }
+    }
+
     pub fn never_read(&self, path: &str) -> bool {
         let parts = parts(path);
-        never_read(path) || self.own.iter().any(|own| parts.starts_with(own))
+        never_read(path)
+            || self.own.iter().any(|own| parts.starts_with(own))
+            || (0..parts.len()).any(|at| self.drives.iter().any(|own| parts[at..].starts_with(own)))
     }
 }
 
@@ -512,6 +558,36 @@ mod tests {
         for own in crate::config::paths::own_dirs() {
             let inside = own.join("some/file");
             assert!(guard.never_read(&inside.to_string_lossy()), "{own:?}");
+        }
+    }
+
+    /// In a distribution, Arcnix's own Windows folders are found wherever the drives are mounted.
+    #[test]
+    fn arcnixs_windows_folders_are_guarded_inside_a_distribution() {
+        let own = [
+            r"D:\Tools\Portable",
+            r"\\?\E:\Logs\arcnix.log",
+            r"\\wsl.localhost\Ubuntu\home\alice\portable",
+            r"\\wsl$\Debian\srv\portable",
+        ];
+        let guard = Guard::distribution("Ubuntu", own);
+        for path in [
+            "/mnt/d/Tools/Portable/config.json",
+            "/mnt/d/tools/PORTABLE",
+            "/d/Tools/Portable/x",
+            "/media/win/d/Tools/Portable/x",
+            "/mnt/e/Logs/arcnix.log",
+            "/home/alice/portable/config.json",
+        ] {
+            assert!(guard.never_read(path), "{path}");
+        }
+        for path in [
+            "/mnt/d/Tools/Other",
+            "/mnt/c/Tools/Portable",
+            "/home/alice/tools/portable",
+            "/srv/portable/x",
+        ] {
+            assert!(!guard.never_read(path), "{path}");
         }
     }
 

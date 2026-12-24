@@ -13,7 +13,7 @@ pub struct Process {
     pub program: String,
 }
 
-const COMMAND: &str = "# arcnix:processes:read\nexport LC_ALL=C\nexec ps -e -o pid= -o uid= -o pcpu= -o rss= -o comm=";
+pub(crate) const COMMAND: &str = "# arcnix:processes:read\nexport LC_ALL=C\nexec ps -e -o pid= -o uid= -o pcpu= -o rss= -o comm=";
 
 fn parse_row(line: &str, darwin: bool) -> Result<Process> {
     let mut fields = line.split_ascii_whitespace();

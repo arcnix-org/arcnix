@@ -96,6 +96,34 @@ impl Local {
         })
     }
 
+    /// The WSL distribution `name` as it runs now, as the account its commands run as. Only for one
+    /// that is open: asking starts it.
+    #[cfg(windows)]
+    pub fn distribution(name: &str) -> Option<Self> {
+        use crate::connection::wsl;
+        let unique = wsl::unique_id(name).ok()?;
+        let (uid, account) = wsl::account(name).ok()?;
+        Self::new(Site::Wsl(name.to_owned()), &unique, uid, &account)
+    }
+
+    /// Whether this distribution still runs, and is still the one Arcnix opened. Asking does not
+    /// start it. What Windows does not answer counts as no.
+    #[cfg(windows)]
+    pub fn runs(&self) -> bool {
+        use crate::connection::wsl;
+        let Site::Wsl(name) = &self.site else {
+            return true;
+        };
+        wsl::running(name).unwrap_or(false)
+            && wsl::unique_id(name)
+                .is_ok_and(|unique| unique.trim().eq_ignore_ascii_case(&self.unique))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn uid(&self) -> u32 {
+        self.uid
+    }
+
     pub fn place(&self) -> Place {
         match self.site {
             Site::Computer => Place::Computer,
@@ -145,7 +173,7 @@ pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
     ];
     match place {
         Place::Server => return None,
-        Place::Computer => tools.extend([
+        Place::Computer | Place::Wsl => tools.extend([
             ("arcnix.server.disks", Metadata),
             // It shows which apps a person runs (owner decision, 2026-12-23).
             ("arcnix.server.processes", Content),
@@ -154,7 +182,6 @@ pub fn tools(place: Place) -> Option<BTreeMap<String, ToolClass>> {
             ("arcnix.server.logs", Content),
             ("arcnix.terminal.read", Content),
         ]),
-        Place::Wsl => {}
     }
     Some(
         tools
@@ -307,6 +334,8 @@ mod tests {
     #[test]
     fn local_places_register_nothing_that_changes_them() {
         assert_eq!(tools(Place::Server), None);
+        // A distribution is read as this computer is: the process list asks there too.
+        assert_eq!(tools(Place::Wsl), tools(Place::Computer));
         for place in [Place::Computer, Place::Wsl] {
             let tools = tools(place).unwrap();
             assert!(tools.values().all(|class| *class != ToolClass::Change));

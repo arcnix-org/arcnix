@@ -4646,6 +4646,7 @@ Copilot 运行时还可能在内容发送给服务商之前隐藏较长的十六
 没有可发送的内容。	There is nothing to send.
 Arcnix 未连接到此服务器，无法对其脱敏。请重新连接后再添加。	Arcnix is not connected to this server, so it cannot redact this. Reconnect and add it again.
 Copilot 只在此工作区打开并显示在前台时可用。请打开它后再添加。	The copilot works here only while this workspace is open in front. Open it and add this again.
+此 WSL 发行版已停止，因此 Copilot 在其中的工作已结束。请断开连接后重新打开。	This WSL distribution stopped, so the copilot's work there ended. Disconnect and open it again.
 Arcnix 从不发送此文件。	Arcnix never sends this file.
 此文件不是文本。	This file is not text.
 此路径经过链接，Arcnix 不会发送。请对它指向的文件使用“询问 Copilot”。	This path goes through a link, so Arcnix does not send it. Ask Copilot on the file it leads to.

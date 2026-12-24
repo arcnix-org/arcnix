@@ -12,6 +12,7 @@ pub(crate) fn tick(ui: &Ui) {
     {
         ui.log("后台任务已停止");
     }
+    crate::automation::copilot_local::tick(ui);
 }
 
 fn keepalive_seconds(config: &AppConfig, server: Option<&str>) -> u32 {
