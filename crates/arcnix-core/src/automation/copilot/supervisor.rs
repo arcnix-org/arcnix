@@ -29,6 +29,7 @@ use super::host::{Command, ConversationView, Destination, Done, Handover, Host, 
 use super::journal::{Journal, Log};
 use super::locals::Local;
 use super::reader::Pool;
+use super::relay::Relay;
 use super::runtime::{Layout, Owner, Snapshot};
 use super::session::Blocked;
 use super::settings::{self, Committed, Freshness, KeyStore, freshness, read_committed};
@@ -40,6 +41,11 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Starts a runtime for a configured snapshot. The app runs the pinned package; tests run a
 /// scripted one.
 pub trait Starter {
+    /// Configure, before every start.
+    fn configure(&mut self, owner: &Owner, committed: &Committed) -> Result<Snapshot, String> {
+        owner.configure(committed).map_err(text)
+    }
+
     fn start(
         &mut self,
         owner: &Owner,
@@ -57,12 +63,45 @@ pub struct Started {
 
 /// Starts the installed package's runtime.
 pub struct Package {
-    pub executable: PathBuf,
+    executable: PathBuf,
     /// The app's version, told to the runtime in the handshake.
-    pub version: String,
+    version: String,
+    key_relay: bool,
+    /// The relay the runtime was just configured with, until it starts.
+    relay: Option<Relay>,
+}
+
+impl Package {
+    pub fn new(executable: impl Into<PathBuf>, version: impl Into<String>) -> Self {
+        Self {
+            executable: executable.into(),
+            version: version.into(),
+            key_relay: false,
+            relay: None,
+        }
+    }
+
+    /// Keeps the provider key in Arcnix (see [`super::relay`]). The runtime then never starts with
+    /// the key itself: where the relay cannot open, it does not start.
+    pub fn with_key_relay(mut self, key_relay: bool) -> Self {
+        self.key_relay = key_relay;
+        self
+    }
 }
 
 impl Starter for Package {
+    fn configure(&mut self, owner: &Owner, committed: &Committed) -> Result<Snapshot, String> {
+        self.relay = match committed.key() {
+            Some(key) if self.key_relay && committed.route().keyed => {
+                Some(Relay::open(committed.route(), key).map_err(text)?)
+            }
+            _ => None,
+        };
+        owner
+            .configure_through(committed, self.relay.as_ref())
+            .map_err(text)
+    }
+
     fn start(
         &mut self,
         owner: &Owner,
@@ -81,6 +120,7 @@ impl Starter for Package {
                 committed,
                 directory.as_deref(),
                 &self.version,
+                self.relay.take(),
             )
             .map_err(|error| error.to_string())?;
         let events = std::mem::replace(&mut runtime.events, mpsc::channel().1);
@@ -415,7 +455,7 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
         if committed.freshness().key_update_pending {
             return Err(Blocked::KeyPending.message().into());
         }
-        let snapshot = self.owner.configure(&committed).map_err(text)?;
+        let snapshot = self.starter.configure(&self.owner, &committed)?;
         let started = self.starter.start(&self.owner, &snapshot, &committed)?;
         let worker = Worker::with_pool(
             Arc::clone(&started.connection),

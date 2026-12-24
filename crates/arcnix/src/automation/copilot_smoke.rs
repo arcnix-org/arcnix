@@ -579,10 +579,8 @@ fn this_mac_is_read_through_the_runtime_with_consent() {
 
     let base = root.join("arcnix").join("apps").join("octos");
     let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
-    let starter = Package {
-        executable: component.executable().to_path_buf(),
-        version: "smoke".into(),
-    };
+    let starter = Package::new(component.executable().to_path_buf(), "smoke")
+        .with_key_relay(super::super::COPILOT_KEY_RELAY);
     let (inputs, reports, thread) = start_thread(&base, &settings, starter);
     let mut app = App {
         inputs,
@@ -1049,10 +1047,8 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     // The copilot's thread, as `run` starts it, with Preview's reader.
     let base = home.path().join("apps").join("octos");
     let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
-    let starter = Package {
-        executable: component.executable().to_path_buf(),
-        version: "smoke".into(),
-    };
+    let starter = Package::new(component.executable().to_path_buf(), "smoke")
+        .with_key_relay(super::super::COPILOT_KEY_RELAY);
     let (inputs, taken, thread) = start_thread(&base, &settings, starter);
     let mut app = App {
         inputs,
@@ -1645,10 +1641,8 @@ fn the_preview_reads_through_the_runtime_with_consent() {
     };
     app.inputs.send(Input::Quit).unwrap();
     thread.join().unwrap();
-    let starter = Package {
-        executable: component.executable().to_path_buf(),
-        version: "smoke".into(),
-    };
+    let starter = Package::new(component.executable().to_path_buf(), "smoke")
+        .with_key_relay(super::super::COPILOT_KEY_RELAY);
     let (inputs, taken, thread) = start_thread(&base, &settings, starter);
     app.inputs = inputs;
     app.reports = taken;
@@ -1917,10 +1911,8 @@ fn desk(profile: &ServerProfile, password: &str, epoch: u64) -> Desk {
     let authenticated = servers::authenticated(profile, &fingerprint);
     let base = home.path().join("apps").join("octos");
     let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
-    let starter = Package {
-        executable: component.executable().to_path_buf(),
-        version: "smoke".into(),
-    };
+    let starter = Package::new(component.executable().to_path_buf(), "smoke")
+        .with_key_relay(super::super::COPILOT_KEY_RELAY);
     let (inputs, reports, thread) = start_thread(&base, &settings, starter);
     let live = Live {
         bench: crate::automation::copilot_panel::tests::Bench::new(),

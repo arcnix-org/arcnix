@@ -58,6 +58,7 @@ pub mod names;
 pub mod protocol;
 pub mod reader;
 pub mod redaction;
+pub mod relay;
 pub mod runtime;
 mod server_edits;
 pub mod server_reads;

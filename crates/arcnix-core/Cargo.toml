@@ -52,7 +52,7 @@ base64.workspace = true
 flate2.workspace = true
 reqwest = { workspace = true, features = ["blocking", "rustls-tls"] }
 semver.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { workspace = true, features = ["fs", "process"] }

@@ -61,6 +61,9 @@ struct Stub {
     requests: Arc<Mutex<Vec<Request>>>,
     /// The tool call each message from the person is answered with: a model name and arguments.
     call: Arc<Mutex<Option<(String, Value)>>>,
+    /// While a test holds this, a streamed reply stops after its first part.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    gate: Arc<Mutex<()>>,
 }
 impl Stub {
     fn start() -> Result<Self> {
@@ -70,12 +73,15 @@ impl Stub {
         let recorded = Arc::clone(&requests);
         let call = Arc::new(Mutex::new(None));
         let calls = Arc::clone(&call);
+        let gate = Arc::new(Mutex::new(()));
+        let held = Arc::clone(&gate);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (recorded, calls) = (Arc::clone(&recorded), Arc::clone(&calls));
+                let held = Arc::clone(&held);
                 thread::spawn(move || {
                     let call = calls.lock().unwrap().clone();
-                    let _ = serve(stream, &recorded, call);
+                    let _ = serve(stream, &recorded, call, &held);
                 });
             }
         });
@@ -83,6 +89,7 @@ impl Stub {
             base_url,
             requests,
             call,
+            gate,
         })
     }
     fn requests(&self) -> Vec<Request> {
@@ -114,6 +121,7 @@ fn serve(
     stream: TcpStream,
     recorded: &Mutex<Vec<Request>>,
     call: Option<(String, Value)>,
+    gate: &Mutex<()>,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
@@ -167,7 +175,7 @@ fn serve(
             .as_array()
             .and_then(|messages| messages.last())
             .is_some_and(|last| last["role"] == "user");
-        return answer_streamed(stream, call.filter(|_| asked));
+        return answer_streamed(stream, call.filter(|_| asked), gate);
     }
     let (status, body) = match (method.as_str(), path.as_str()) {
         _ if !framed => ("400 Bad Request", json!({"error": {"message": "framing"}})),
@@ -194,7 +202,11 @@ fn serve(
 }
 
 /// One short streamed reply, as an OpenAI-compatible server sends it.
-fn answer_streamed(mut stream: TcpStream, call: Option<(String, Value)>) -> Result<()> {
+fn answer_streamed(
+    mut stream: TcpStream,
+    call: Option<(String, Value)>,
+    gate: &Mutex<()>,
+) -> Result<()> {
     let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
         json!({"id": "stub", "object": "chat.completion.chunk", "model": "mock-model",
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
@@ -215,6 +227,7 @@ fn answer_streamed(mut stream: TcpStream, call: Option<(String, Value)>) -> Resu
     };
     for event in [chunk(delta, json!(null)), chunk(json!({}), finish)] {
         write!(stream, "data: {event}\n\n")?;
+        drop(gate.lock());
     }
     write!(stream, "data: [DONE]\n\n")?;
     Ok(())
@@ -585,6 +598,7 @@ fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
             &committed,
             runtime_dir.as_deref(),
             "contract",
+            None,
         )
         .map(drop)
         .expect_err("a changed profile is refused");
@@ -613,6 +627,7 @@ fn a_profile_the_runtime_cannot_load_is_a_start_failure() -> Result<()> {
         &committed,
         runtime_dir.as_deref(),
         "contract",
+        None,
     )?;
     assert!(again.stop(Duration::from_secs(10))?.by_itself);
     owner.delete_all(runtime_dir.as_deref())?;
@@ -734,10 +749,7 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
     settings_for(&a, root.path())?;
     let path = root.path().join("settings").join("config.json");
     save_server(&path)?;
-    let package = Package {
-        executable: executable.clone(),
-        version: "contract".into(),
-    };
+    let package = Package::new(executable.clone(), "contract");
     let mut supervisor = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads))
         .with_any_provider();
     supervisor.start().map_err(anyhow::Error::msg)?;
@@ -810,10 +822,7 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
 
     // A cold start has only the saved index and the runtime's local transcript.
     let owner = Owner::acquire(&layout)?.context("the copilot is free again")?;
-    let package = Package {
-        executable: executable.clone(),
-        version: "contract".into(),
-    };
+    let package = Package::new(executable.clone(), "contract");
     let mut cold = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads))
         .with_any_provider();
     cold.start().map_err(anyhow::Error::msg)?;
@@ -879,10 +888,7 @@ fn a_queued_first_message_reaches_only_the_recipient_it_was_sent_for() -> Result
         ai.endpoint = a.base_url.clone();
     })?;
     let owner = Owner::acquire(&layout)?.context("the copilot is free a third time")?;
-    let package = Package {
-        executable,
-        version: "contract".into(),
-    };
+    let package = Package::new(executable, "contract");
     let mut other =
         Supervisor::new(owner, path, FakeKey, package, Arc::new(NoReads)).with_any_provider();
     other.start().map_err(anyhow::Error::msg)?;
@@ -1030,10 +1036,7 @@ fn a_command_runs_only_on_arcnixs_own_approval() -> Result<()> {
     let identity = servers::identity(&config, &config.servers[0]).context("trusted")?;
 
     let runs = Arc::new(Runs::default());
-    let package = Package {
-        executable,
-        version: "contract".into(),
-    };
+    let package = Package::new(executable, "contract");
     let mut copilot = Supervisor::new(owner, path, FakeKey, package, Arc::clone(&runs))
         .with_any_provider()
         .with_commands(true);
@@ -1214,10 +1217,7 @@ fn an_edit_is_saved_only_on_arcnixs_own_approval() -> Result<()> {
     save_server(&settings)?;
     let config = ConfigStore::at(settings.clone()).load()?;
     let identity = servers::identity(&config, &config.servers[0]).context("trusted")?;
-    let package = Package {
-        executable,
-        version: "contract".into(),
-    };
+    let package = Package::new(executable, "contract");
     let mut copilot = Supervisor::new(owner, settings, FakeKey, package, Arc::clone(&file))
         .with_any_provider()
         .with_edits(true);
@@ -1356,5 +1356,127 @@ fn a_spending_limit_stops_a_turn_without_a_word() -> Result<()> {
     assert!(stub.completions().is_empty());
     runtime.stop(Duration::from_secs(10))?;
     owner.delete_all(runtime_dir.as_deref())?;
+    Ok(())
+}
+
+/// The key relay with the pinned runtime: the key is in none of the runtime's files, nor in the
+/// environment any program of this account can read. A program that takes the token from there
+/// gets nothing, and a reply is shown while the provider is still sending it.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_BINARY, the pinned Octos runtime"]
+fn the_provider_key_stays_in_arcnix() -> Result<()> {
+    use std::process::Command as Program;
+    let output = |program: &mut Program| -> Result<String> {
+        Ok(String::from_utf8_lossy(&program.output()?.stdout).into_owned())
+    };
+    let stub = Stub::start()?;
+    let root = tempfile::tempdir()?;
+    let layout = Layout::open(&root.path().join("apps").join("octos"))?;
+    let executable = binary(&layout)?;
+    settings_for(&stub, root.path())?;
+    let path = root.path().join("settings").join("config.json");
+    save_server(&path)?;
+    let config = ConfigStore::at(path.clone()).load()?;
+    let identity = servers::identity(&config, &config.servers[0]).context("trusted")?;
+    // Without the relay first: the checks below have to be able to find the key.
+    for relay in [false, true] {
+        let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
+        let package = Package::new(executable.clone(), "contract").with_key_relay(relay);
+        let mut copilot = Supervisor::new(owner, path.clone(), FakeKey, package, Arc::new(NoReads))
+            .with_any_provider();
+        copilot.start().map_err(anyhow::Error::msg)?;
+        let mut events: Events = Vec::new();
+        pump(&mut copilot, &mut events);
+        let _ = copilot.handle(Command::Connected {
+            server: "server-1".into(),
+            generation: Some(1),
+            authenticated: Some(identity.clone()),
+        });
+        let before = stub.completions().len();
+        let gate = stub.gate.lock().unwrap();
+        say(&mut copilot, None, "Say ok.")?;
+        until(&mut copilot, &mut events, "a part of the reply", |view| {
+            view.items
+                .iter()
+                .any(|item| matches!(item, Item::Reply { text, done: false, .. } if text == "ok"))
+                .then_some(())
+        })?;
+        drop(gate);
+        until(&mut copilot, &mut events, "the end", |view| {
+            view.items
+                .iter()
+                .any(|item| matches!(item, Item::Ended { outcome, .. } if outcome == "completed"))
+                .then_some(())
+        })?;
+        let sent = stub.settle();
+        assert!(stub.completions().len() > before);
+        assert!(
+            sent.iter().all(|request| request.key == "fake-a"),
+            "{sent:?}"
+        );
+
+        // What any other program of this account sees.
+        let home = root.path().to_string_lossy().into_owned();
+        let running = output(Program::new("/bin/ps").args(["-axo", "pid=,command="]))?;
+        let process = running
+            .lines()
+            .find(|line| line.contains(&home) && line.contains("serve"))
+            .and_then(|line| line.split_whitespace().next())
+            .context("the runtime's process")?
+            .to_owned();
+        let seen = output(Program::new("/bin/ps").args(["eww", "-o", "command=", "-p", &process]))?;
+        let token = seen
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("ARCNIX_PROVIDER_KEY="))
+            .context("the runtime's environment is readable")?
+            .to_owned();
+        assert_eq!(seen.contains(FAKE_KEY), !relay);
+        assert_eq!(token == FAKE_KEY, !relay);
+        for file in files(layout.base())? {
+            if file.starts_with("runtime") {
+                continue;
+            }
+            // The control socket cannot be read.
+            if let Ok(bytes) = fs::read(layout.base().join(&file)) {
+                for secret in [FAKE_KEY, token.as_str()] {
+                    let holds = bytes.windows(secret.len()).any(|w| w == secret.as_bytes());
+                    assert!(!holds, "{} holds a secret", file.display());
+                }
+            }
+        }
+        if !relay {
+            continue;
+        }
+        let profile: Value = serde_json::from_slice(&fs::read(layout.profile_path())?)?;
+        let base = profile["config"]["llm"]["primary"]["route"]["base_url"]
+            .as_str()
+            .context("the relay's address")?
+            .to_owned();
+        assert_ne!(base, stub.base_url);
+        let ask = || {
+            Program::new("/usr/bin/curl")
+                .args(["--silent", "--max-time", "5", "--header"])
+                .arg(format!("Authorization: Bearer {token}"))
+                .arg(format!("{base}/models"))
+                .output()
+        };
+        let requests = stub.requests().len();
+        let stolen = ask()?;
+        // 52: an empty reply. 56: the connection was reset.
+        assert!(matches!(stolen.status.code(), Some(52 | 56)), "{stolen:?}");
+        assert!(stolen.stdout.is_empty());
+        assert_eq!(
+            stub.requests().len(),
+            requests,
+            "nothing reached the provider"
+        );
+        drop(copilot);
+        assert_eq!(
+            ask()?.status.code(),
+            Some(7),
+            "the relay ended with the runtime"
+        );
+    }
     Ok(())
 }
