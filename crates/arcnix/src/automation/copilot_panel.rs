@@ -428,7 +428,11 @@ impl Status {
             }
             Self::Elsewhere => "The copilot is open in another Arcnix window.".into(),
             Self::Starting => "Starting the copilot…".into(),
-            Self::Failed(reason) => reason.clone(),
+            Self::Failed(reason) => match reason.as_str() {
+                arcnix_core::automation::ai::MISSING_KEY => "Enter an API key in Settings → Copilot".into(),
+                arcnix_core::automation::ai::MISSING_MODEL => "Enter a model in Settings → Copilot".into(),
+                _ => reason.clone(),
+            },
             Self::NotConnected => {
                 "This server is not connected. Earlier messages stay readable.".into()
             }

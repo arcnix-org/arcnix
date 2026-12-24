@@ -398,6 +398,27 @@ impl State {
         if self.config.settings.ai == ai {
             return;
         }
+        // A missing key can leave the runtime down, with the old transcript still in
+        // its handover. Deselect it now, even if no new destination ever arrives.
+        let previous = &self.config.settings.ai;
+        if previous.provider != ai.provider
+            || copilot_settings::recipient_of(previous, true)
+                != copilot_settings::recipient_of(&ai, true)
+        {
+            for panel in std::iter::once(&mut self.copilot_panel).chain(
+                self.parked
+                    .values_mut()
+                    .map(|session| &mut session.copilot_panel),
+            ) {
+                if panel.conversation.is_some()
+                    || panel.selecting
+                    || panel.history.is_some()
+                    || panel.listing
+                {
+                    panel.new_conversation();
+                }
+            }
+        }
         let mut config = self.config.clone();
         config.settings.ai = ai;
         let _ = store.adopt(&config);
@@ -1743,6 +1764,57 @@ mod tests {
         assert!(keys.changes().is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(a.ai().endpoint, "https://two.example.net/v1");
+    }
+
+    #[test]
+    fn switching_to_a_provider_without_a_key_deselects_old_conversations() {
+        use super::super::copilot_thread::{Report, apply};
+        use crate::automation::copilot_panel::tests::Bench;
+
+        let bench = Bench::new();
+        let ui = &bench.ui;
+        ui.state.revise(|s| {
+            s.copilot_panel.composer = "unsent".into();
+            let mut parked = ServerSession::new(String::new());
+            parked.copilot_panel.select();
+            s.parked.insert(Some("other".into()), parked);
+            let mut same = s.config.settings.ai.clone();
+            same.model = "deepseek-flash".into();
+            s.adopt_ai_settings(&ui.store, same);
+            assert_eq!(s.copilot_panel.conversation.as_deref(), Some("S1"));
+            let mut ai = s.config.settings.ai.clone();
+            copilot_settings::switch_provider(&mut ai, "openai");
+            let missing = ai.connection("").err().unwrap().to_string();
+            s.adopt_ai_settings(&ui.store, ai);
+            apply(s, Report::Destination(None));
+            apply(s, Report::Phase(copilot_panel::Phase::Failed(missing)));
+            // A late response must not put an old selection back, even on an inactive tab.
+            for (server, revision) in [("server-1", 0), ("other", 1)] {
+                apply(
+                    s,
+                    Report::Shown {
+                        server: server.into(),
+                        revision,
+                        session: "S1".into(),
+                    },
+                );
+            }
+            let parked = &s.parked[&Some("other".into())].copilot_panel;
+            for panel in [&s.copilot_panel, parked] {
+                assert!(panel.conversation.is_none() && !panel.selecting && panel.resumed);
+            }
+            assert_eq!(s.copilot_panel.composer, "unsent");
+            assert!(s.copilot.views.contains_key("S1"));
+        });
+        if arcnix_core::automation::copilot::runtime::validated_platform() {
+            let texts = bench.texts();
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Enter an API key in Settings → Copilot"),
+                "{texts:?}"
+            );
+        }
     }
 
     /// Changing providers, and turning the assistant off and on, keeps the counters moving

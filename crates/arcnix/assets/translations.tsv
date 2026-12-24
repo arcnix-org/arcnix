@@ -4329,6 +4329,8 @@ Arcnix 停止时 API 密钥正在更改。请在设置中重新输入。	The API
 请输入不超过 128 个字符的模型名称	Enter a model name of up to 128 characters
 请输入不超过 512 个字符的接口地址	Enter an endpoint of up to 512 characters
 请在设置中选择 AI 服务商	Choose an AI provider in Settings
+请在“设置 → Copilot”中输入模型	Enter a model in Settings → Copilot
+请在“设置 → Copilot”中输入 API 密钥	Enter an API key in Settings → Copilot
 请在“设置 → AI 助手”中输入模型	Enter a model in Settings → AI assistant
 请在“设置 → AI 助手”中输入 API 密钥	Enter an API key in Settings → AI assistant
 模型名称只能包含字母、数字和 - . _ : @ /	The model name may contain letters, digits and - . _ : @ /
