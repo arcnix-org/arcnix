@@ -147,16 +147,24 @@ The example requires first updating the manifests to `0.2.0`. Existing release
 tags retain their original workflow and are not moved by CI configuration changes.
 No release is triggered by editing these workflows.
 
-Before pushing a tag, validate its version locally:
+## Local release verification
 
 ```sh
-python tools/check_release.py v0.2.0
+cargo xtask release-check
+cargo xtask matrix
+cargo xtask package
 ```
+
+`release-check` checks the workspace version or an explicit candidate such as `cargo xtask release-check v0.2.0` and runs packaging and simulated publication tests. `matrix` emits the CI matrix as JSON. `package` builds a native release and packages it in `dist/`. Optional `--target` and `--tag` must match the host and workspace version. Windows requires ISCC.exe on PATH. Set `MACOSX_DEPLOYMENT_TARGET=13.0` for macOS release builds.
+
+`cargo xtask smoke` checks the Linux archive for an executable, license and READMEs or mounts and verifies the macOS image. **On Windows it installs and uninstalls both user and machine copies.** Run it only in a clean elevated test environment with PowerShell 7 and no existing Arcnix installation.
+
+Collect all six packages from the five platforms in `dist/` and check out their source commit before running `cargo xtask dist`. This writes `dist/release-manifest.json` and `dist/SHA256SUMS`. The manifest records HEAD and cannot infer the source commit from the packages. None of these commands uploads or publishes files.
 
 Rustfmt uses **nightly-2026-11-04** to honor the project's existing unstable
 formatting settings. Compilation, Clippy and tests use **Rust 1.100.0**.
 
-Arcnix distributes new versions through GitHub Releases. Both workspace crates
+Arcnix distributes new versions through GitHub Releases. All workspace crates
 set `publish = false` in their Cargo manifests.
 
 ## Website release sync
@@ -180,5 +188,5 @@ The website also checks for new stable releases on a daily schedule.
 - After a `v*` tag matching the workspace version is pushed, the release workflow runs native tests, builds, and packaging on five platforms. Normal CI builds and verifies the DMG on an Intel Mac, and test artifacts are kept for seven days.
 - macOS provides separate `.dmg` files for Apple Silicon and Intel Macs; after opening one, drag `Arcnix.app` to "Applications". Windows provides a `-setup.exe` installer and a portable ZIP, and Linux provides tar.gz for x64 and ARM64. After everything passes, the GitHub Release assets and `SHA256SUMS` are published.
 - macOS is currently only ad-hoc signed and not notarized; Linux packages depend on the system GTK 3, WebKitGTK 4.1, and glibc 2.39+. Native file selection and clipboard are currently still implemented only on Windows.
-- New versions are distributed through GitHub Releases, and both workspace crates have Cargo publishing disabled.
+- New versions are distributed through GitHub Releases, and all workspace crates have Cargo publishing disabled.
 - Existing tags are not moved; this configuration update does not trigger a release. For a new version, first update the version and lock file, then push a new tag after normal CI passes.
