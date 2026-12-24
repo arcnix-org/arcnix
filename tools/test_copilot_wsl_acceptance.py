@@ -168,6 +168,22 @@ class Cleanup(unittest.TestCase):
         self.assertIsInstance(result, Stop)
         self.assertEqual(said, "")
 
+    def test_a_missing_run_folder_requires_proof_that_the_registration_is_gone(self):
+        distribution = self.made()
+        distribution.folder.rename(acceptance.WORK / "moved")
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.windows.unreadable = unreadable
+                result, said = self.said(acceptance.removed, distribution)
+                self.assertIs(result, False)
+                self.assertIn("CLEANUP FAILED", said)
+                self.assertNotIn("Removed", said)
+                self.assertEqual(self.windows.unregistered(), [])
+        self.windows.unreadable = False
+        self.windows.entries = [OTHER]
+        self.assertIs(self.said(acceptance.removed, distribution)[0], True)
+        self.assertEqual(self.windows.unregistered(), [])
+
     def test_one_that_windows_keeps_is_not_reported_as_removed(self):
         distribution = self.made()
         self.windows.keeps = True

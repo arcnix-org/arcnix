@@ -321,9 +321,14 @@ class Distribution:
         return record
 
     def remove(self):
-        if self.folder.exists():
-            unregister(self.checked())
-            discard(self.folder)
+        if not self.folder.exists():
+            # A missing run folder is not proof that Windows dropped the registration.
+            # Without the on-disk record we may check for it, but never unregister it.
+            if owned(self.record, registered()) is not None:
+                raise Stop(f"{self.name} is still registered but its run folder is missing")
+            return
+        unregister(self.checked())
+        discard(self.folder)
 
 
 def removed(distribution):
