@@ -250,6 +250,8 @@ pub(crate) struct Shared {
     /// What the copilot asked to do, by server identity, from Arcnix's journal (M2d); `None` until
     /// the copilot's thread read it.
     pub(crate) log: Option<Arc<arcnix_core::automation::copilot::journal::Log>>,
+    /// All of its data is being deleted: nothing starts meanwhile.
+    pub(crate) deleting: bool,
 }
 
 /// The runtime's download, offered while it is not installed (design: States, "Runtime not
@@ -426,7 +428,11 @@ impl Status {
             }
             Self::Elsewhere => "The copilot is open in another Arcnix window.".into(),
             Self::Starting => "Starting the copilot…".into(),
-            Self::Failed(reason) => reason.clone(),
+            Self::Failed(reason) => match reason.as_str() {
+                arcnix_core::automation::ai::MISSING_KEY => "Enter an API key in Settings → Copilot".into(),
+                arcnix_core::automation::ai::MISSING_MODEL => "Enter a model in Settings → Copilot".into(),
+                _ => reason.clone(),
+            },
             Self::NotConnected => {
                 "This server is not connected. Earlier messages stay readable.".into()
             }
@@ -3964,6 +3970,11 @@ pub(crate) mod tests {
     impl Bench {
         /// The panel shows the conversation `S1` of the server `server-1`.
         pub(crate) fn new() -> Self {
+            Self::showing(panel_widget)
+        }
+
+        /// The same state, with another widget on screen.
+        pub(crate) fn showing<W: Widget + 'static>(widget: impl FnOnce(Ui) -> W) -> Self {
             use base64::Engine as _;
             use glory::render::memory::Memory;
 
@@ -4029,13 +4040,18 @@ pub(crate) mod tests {
                 };
                 s.copilot.views = Arc::new(HashMap::from([("S1".to_owned(), view)]));
             });
-            renderer.mount(panel_widget(ui.clone())).unwrap();
+            renderer.mount(widget(ui.clone())).unwrap();
             Self {
                 ui,
                 renderer,
                 _window: host_window,
                 _root: root,
             }
+        }
+
+        /// Shows a dialog or another widget beside the panel.
+        pub(crate) fn mount(&self, widget: impl Widget + 'static) {
+            self.renderer.mount(widget).unwrap();
         }
 
         /// The nodes a person can see, in order.

@@ -77,6 +77,45 @@ impl Layout {
         let base = fs::canonicalize(base).context("Cannot resolve the copilot data folder")?;
         Ok(Self { base })
     }
+    /// A deletion never creates a folder or follows a link through apps or octos.
+    /// Resolve the configuration's data root separately (macOS aliases /var and /tmp).
+    pub fn for_deletion(base: &Path) -> Result<Option<Self>> {
+        if !base.ends_with("apps/octos") {
+            bail!("Unexpected copilot data folder");
+        }
+        let root = base
+            .ancestors()
+            .nth(2)
+            .context("Missing application data folder")?;
+        let mut expected = match fs::canonicalize(if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        }) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        for name in ["apps", "octos"] {
+            expected.push(name);
+            let meta = match fs::symlink_metadata(&expected) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if !meta.is_dir() || fs::canonicalize(&expected)? != expected {
+                bail!("Refusing to delete through a redirected copilot data folder");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != rustix::process::getuid().as_raw() {
+                    bail!("The copilot data folder belongs to another account");
+                }
+            }
+        }
+        Ok(Some(Self { base: expected }))
+    }
     pub fn base(&self) -> &Path {
         &self.base
     }
@@ -783,10 +822,51 @@ impl Owner {
         crate::software::octos::remove_superseded(&self.layout.base)
     }
 
-    /// Delete all copilot data, with the runtime stopped: everything under `apps/octos/` except
-    /// the installed package and the two locks, and a relocated control socket.
+    /// Check the entire top level before deleting anything. Only the runtime's own
+    /// data is removable. A safety stop ends only when the person restarts the copilot.
     pub fn delete_all(&self, runtime_dir: Option<&Path>) -> Result<()> {
         let _stopped = self.stopped()?;
+        if Layout::for_deletion(self.layout.base())?.as_ref() != Some(&self.layout) {
+            bail!("The copilot data folder changed");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = self.lease._lock.metadata()?;
+            let current = fs::symlink_metadata(self.layout.base.join("lifecycle.lock"))?;
+            if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+                bail!("The copilot data folder is no longer the one locked");
+            }
+        }
+        let mut remove = Vec::new();
+        for entry in fs::read_dir(self.layout.base())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let kind = entry.file_type()?;
+            match name.to_str() {
+                Some("runtime") if kind.is_dir() => continue,
+                Some("install.lock" | "lifecycle.lock" | "safety-stop.json" | ".DS_Store")
+                    if kind.is_file() =>
+                {
+                    continue;
+                }
+                Some(
+                    "state" | "config" | "instance" | "home" | "workspace" | "logs" | "journal"
+                    | "backup" | ".backup-staging",
+                ) if kind.is_dir() => {}
+                Some(super::conversations::FILE) if kind.is_file() => {}
+                // An interrupted atomic save of the conversation index or safety stop.
+                Some(name)
+                    if kind.is_file()
+                        && name.starts_with(".arcnix-config-")
+                        && name.ends_with(".tmp") => {}
+                _ => bail!(
+                    "Unexpected entry in the copilot data folder: {}",
+                    entry.path().display()
+                ),
+            }
+            remove.push(entry.path());
+        }
         if let Some(socket) = relocated_socket(&self.layout, runtime_dir) {
             match fs::remove_file(&socket) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -796,22 +876,8 @@ impl Owner {
                 _ => {}
             }
         }
-        for entry in fs::read_dir(&self.layout.base)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if ["runtime", "install.lock", "lifecycle.lock"]
-                .iter()
-                .any(|keep| name == *keep)
-            {
-                continue;
-            }
-            let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            }
-            .with_context(|| format!("Cannot remove {}", path.display()))?;
+        for path in remove {
+            remove_if_present(&path)?;
         }
         Ok(())
     }
@@ -867,11 +933,20 @@ fn is_socket(kind: &fs::FileType) -> bool {
 /// the runtime folder. Anything else the pointer names is left alone.
 fn relocated_socket(layout: &Layout, runtime_dir: Option<&Path>) -> Option<PathBuf> {
     let runtime_dir = fs::canonicalize(runtime_dir?).ok()?;
+    if !fs::symlink_metadata(layout.socket_pointer())
+        .ok()?
+        .is_file()
+    {
+        return None;
+    }
     let named = PathBuf::from(fs::read_to_string(layout.socket_pointer()).ok()?.trim());
     let name = named.file_name()?.to_str()?;
     let parent = fs::canonicalize(named.parent()?).ok()?;
-    (parent == runtime_dir && name.starts_with(RELOCATED_PREFIX) && name.ends_with(".sock"))
-        .then(|| parent.join(name))
+    if parent != runtime_dir || !name.starts_with(RELOCATED_PREFIX) || !name.ends_with(".sock") {
+        return None;
+    }
+    let path = parent.join(name);
+    is_socket(&fs::symlink_metadata(&path).ok()?.file_type()).then_some(path)
 }
 
 /// Configure's check of what it wrote (design: Profile lifecycle, step 5). A temporary file left by
@@ -1558,12 +1633,17 @@ mod tests {
         fs::create_dir_all(layout.runtime().join("2.1.0")).unwrap();
         fs::write(layout.base().join("install.lock"), "").unwrap();
         fs::write(layout.base().join("conversations.json"), "{}").unwrap();
-        let runtime_dir = root.path().join("run");
+        let short = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime_dir = short.path().join("run");
         private_dir(&runtime_dir).unwrap();
         let socket = runtime_dir.join(".octos-goal-control-0123.sock");
         let other = runtime_dir.join("unrelated.sock");
         fs::write(&socket, "").unwrap();
-        fs::write(&other, "").unwrap();
+        fs::write(layout.socket_pointer(), socket.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(relocated_socket(&layout, Some(&runtime_dir)), None);
+        fs::remove_file(&socket).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        drop(std::os::unix::net::UnixListener::bind(&other).unwrap());
         fs::write(layout.socket_pointer(), other.to_string_lossy().as_bytes()).unwrap();
         assert_eq!(
             relocated_socket(&layout, Some(&runtime_dir)),

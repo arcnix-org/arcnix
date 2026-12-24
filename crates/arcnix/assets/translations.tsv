@@ -4329,6 +4329,8 @@ Arcnix 停止时 API 密钥正在更改。请在设置中重新输入。	The API
 请输入不超过 128 个字符的模型名称	Enter a model name of up to 128 characters
 请输入不超过 512 个字符的接口地址	Enter an endpoint of up to 512 characters
 请在设置中选择 AI 服务商	Choose an AI provider in Settings
+请在“设置 → Copilot”中输入模型	Enter a model in Settings → Copilot
+请在“设置 → Copilot”中输入 API 密钥	Enter an API key in Settings → Copilot
 请在“设置 → AI 助手”中输入模型	Enter a model in Settings → AI assistant
 请在“设置 → AI 助手”中输入 API 密钥	Enter an API key in Settings → AI assistant
 模型名称只能包含字母、数字和 - . _ : @ /	The model name may contain letters, digits and - . _ : @ /
@@ -4495,6 +4497,13 @@ Copilot	Copilot
 Copilot 发送的内容	What the copilot sends
 Copilot 保存的内容	What the copilot keeps
 对话及其标题和摘要，以及你允许发送的结果，都保存在这台电脑上，直到你使用“删除全部 Copilot 数据”。暂不支持删除单个对话。	Conversations, their titles and summaries, and the results you allowed are stored on this computer until you use Delete all copilot data. Deleting a single conversation isn't available.
+删除全部 Copilot 数据	Delete all copilot data
+全部删除	Delete everything
+这会删除这台电脑上所有服务器的全部 Copilot 对话，以及历史和 Copilot 的记录，且无法撤销。正在进行的回复会停止。已下载的运行时、你的设置和 API 密钥会保留。	This deletes every copilot conversation on this computer, for all servers, with their history and the copilot's records. It cannot be undone. A reply under way stops. The downloaded runtime, your settings and your API key stay.
+已删除全部 Copilot 数据。	All copilot data was deleted.
+Copilot 的数据正在使用，可能是另一个 Arcnix 窗口。请关闭该窗口后重试。	The copilot's data is in use, probably by another Arcnix window. Close that window and try again.
+没有全部删除，请重试：{error}	Not everything was deleted. Try again: {error}
+正在删除…	Deleting…
 提问、解释和调查照常工作，Copilot 的发送规则不适用于它们。	Ask, Explain and Investigate keep working as before. The copilot's rules for what is sent don't apply to them.
 服务商列表	Providers
 Copilot 目前支持 DeepSeek、OpenAI、Anthropic 和 Gemini。其他服务商在提问、解释和调查中照常可用。	The copilot works with DeepSeek, OpenAI, Anthropic and Gemini for now. Other providers keep working in Ask, Explain and Investigate.
@@ -4861,3 +4870,28 @@ Copilot 最近 7 天在这台电脑上请求执行的操作。Arcnix 会保存�
 最近 7 天没有记录。	Nothing in the last 7 days.
 正在运行或即将运行。尚无结果。	Running, or about to. No result yet.
 结果未知。操作可能已全部或部分生效，请在这台电脑上检查。	Outcome unknown. It may have taken effect in full or in part. Check it on this computer.
+Octoscode 是在此服务器上运行的独立代理，拥有你当前登录账号的全部权限。	Octoscode is a separate agent that runs on this server, with all the rights of the account you are signed in with.
+Octoscode 是在此服务器上运行的独立代理。此账号是 root，因此它可以更改这里的任何内容。	Octoscode is a separate agent that runs on this server. This account is root, so it can change anything here.
+Octoscode 是在此服务器上运行的独立代理，拥有你当前登录账号的全部权限。Arcnix 无法检查该账号是否为 root。	Octoscode is a separate agent that runs on this server, with all the rights of the account you are signed in with. Arcnix could not check whether that is root.
+Arcnix 不监管它。Copilot 的批准、脱敏和活动记录均不适用。Octoscode 遵循自己的权限模式，你可以在其中用 /permissions 更改。在 Full Access 模式下，它执行操作前不会询问。	Arcnix does not supervise it. Copilot's approvals, redaction and activity log do not apply. Octoscode follows its own permission mode, which you change there with /permissions. In Full Access it does not ask before it acts.
+它使用自己的 AI 服务商密钥，由你在 Octoscode 中输入，并保存在此服务器上。Arcnix 绝不会发送保存在此计算机上的密钥。	It uses its own AI provider key, which you enter in Octoscode and which is kept on this server. Arcnix never sends the key saved on this computer.
+Octoscode 会在此服务器的后台启动一个 Octos 服务器。关闭终端后它可能会继续运行，直到你结束 octos 进程。	Octoscode starts an Octos server in the background here. It can keep running after you close the terminal, until you end the octos process.
+正在此服务器上查找 Octoscode…	Looking for Octoscode on this server…
+未找到此账号可用的 Octoscode。Arcnix 查找了该账号登录 shell 的程序路径以及常用安装文件夹。	Octoscode was not found for this account. Arcnix looked where the account's login shell finds programs, and in the usual install folders.
+未找到 Octoscode 所需的 Octos 服务器。Octoscode 通常会在启动时自动下载；Arcnix 关闭了自动下载，因此除非其设置指定了其他服务器，否则它会报错并停止。	The Octos server that Octoscode needs was not found. Octoscode would normally download it when it starts; Arcnix turns that off, so it will stop with an error unless its settings name another server.
+找到的 Octos 服务器版本过旧，Octoscode 无法使用。请先在服务器上更新它。	The Octos server found is too old for Octoscode. Update it on the server first.
+Arcnix 会将此命令输入新的终端标签页。在其中按 Enter 键即可启动 Octoscode。	Arcnix types this command into a new terminal tab. Press Enter there to start Octoscode.
+重新查找	Look again
+起始文件夹（留空则使用主文件夹）	Folder to start in (empty for the home folder)
+请输入以 / 开头的完整文件夹路径	Enter the folder's full path, starting with /
+Octoscode 响应无效	Invalid Octoscode response
+Arcnix 可以在此账号的主文件夹中为其安装缺少的程序。它们是发布者在 GitHub 上发布的固定版本，并会与脚本中的 SHA-256 摘要核对。此服务器最多下载 110 MB。	Arcnix can install the missing programs for this account, in its home folder. They are fixed versions from the publisher's releases on GitHub, checked against the SHA-256 digests in the script. This server downloads up to 110 MB.
+该脚本不需要管理员权限，不启动服务，不更改 shell 配置文件，也不替换任何内容。它不会设置 AI 服务商密钥。	The script needs no administrator access, starts no service, changes no shell profile and replaces nothing. It does not set up an AI provider key.
+请先阅读脚本。Arcnix 会将其保存为主文件夹中的私有文件，并在新的终端标签页中输入一行命令。该命令会先检查文件是否仍为此脚本，然后运行它。在其中按 Enter 键进行安装，然后重新打开此对话框。	Read the script first. Arcnix saves it as a private file in the home folder and types a line into a new terminal tab. The line checks that the file is still this script, then runs it. Press Enter there to install, then open this dialog again.
+Arcnix 没有适用于此系统的 Octoscode 安装方式。请按照发布者的说明在服务器上安装。	Arcnix has no Octoscode installation for this system. Install it on the server as its publisher describes.
+Arcnix 无法在此安装缺少的程序：已发布的软件包需要更新的系统，例如 Ubuntu 24.04 或 Debian 13。	Arcnix cannot install the missing programs here: the published packages need a newer system, such as Ubuntu 24.04 or Debian 13.
+查看安装脚本	Review installation
+放入终端	Put in terminal
+正在检查版本…	Checking the versions…
+Arcnix 尚未运行这些程序。“检查版本”会将它们各运行一次，且只使用 --version。	Arcnix has not run these programs. Check versions runs each of them once, with --version only.
+检查版本	Check versions

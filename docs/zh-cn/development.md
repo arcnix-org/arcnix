@@ -77,6 +77,12 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 界面和状态逻辑由 Rust 编写，Glory Wry 使用系统 WebView 作为桌面渲染宿主；无需 Web 服务器或远程 Agent。Glory 来自 `glory-rs/glory` 的 `main` 分支，SSH2 来自 `glory-rs/ssh2-rs` 的 `master` 分支，具体提交由 `Cargo.lock` 锁定。Sapid 和 Kartis 使用 `0.13.0`。无需另外检出这两个仓库。
 
+### 发布版本中的 Copilot
+
+适用于 Apple 芯片的 macOS 发布版本使用 `copilot-preview`、`copilot-local` 和 `copilot-key-relay` 构建，其他发布版本不含任何 Copilot 功能。这只由 `tools/release_targets.py` 决定。发布流程从中读取功能，打包工具会询问构建出的程序包含哪些功能（`arcnix --build-features`），不一致时拒绝打包。如果发布了可以更改内容的功能，或新功能尚未归类，`tools/test_release_targets.py` 会失败。
+
+`bash tools/copilot_release_check.sh` 运行 CI 在 Apple 芯片上执行的检查：使用发布的功能运行 Clippy 和测试，然后用模拟服务商测试已发布的运行时。它需要带有 `paramiko` 的 Python 3，可用 `PYTHON` 指定。面向用户的说明见 [Copilot](copilot.md)，候选版本的检查见[发布说明](releasing.md#copilot-候选版本)。
+
 ### Copilot 运行时包
 
 Copilot 将 Octos 运行时作为本地组件运行。`crates/arcnix-core/src/software/octos.rs` 固定了 octos-build 的正式发布 [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1)：为每个已发布的平台记录发布中 `arcnix-pin.txt` 给出的文件名、大小和 SHA-256。目前只发布了 macOS ARM64。在该平台上，运行时从这个发布下载，按固定值校验后安装到本地数据目录的 `apps/octos` 下。其他平台暂时没有可下载的包；调试构建可以按下文安装本地包。平台的包发布之后才能加入固定。
@@ -283,9 +289,42 @@ Arcnix 没有为 Copilot 提供花费限额，因为固定版本的运行时（O
 
 `copilot_runtime_integration.rs` 中的 `a_spending_limit_stops_a_turn_without_a_word` 使用真实运行时检查上述行为。如果它在新版本上失败，就值得重新考虑花费限额。Arcnix 需要 Octos 提供：通过 stdio 读取和设置限额及余额，以及达到限额时的事件。
 
-### 在这台电脑上使用 Copilot（M3b，开发中）
+### 在服务器上使用 Octoscode（M3a）
 
-`copilot-local` 功能让 Copilot 可以从本地桌面读取运行 Arcnix 的这台电脑。它在所有发布版本中都关闭，其他功能不会启用它，并且需要 `copilot-preview`：
+`octoscode` 功能会在已连接的 Linux 或 macOS 服务器的终端中添加 **Octoscode** 按钮。所有发布版本均关闭此功能。它不属于 Copilot：任何 Copilot 功能都不会启用它，它也不会启用任何 Copilot 功能。
+
+Octoscode 是一个带终端界面的独立编程代理。Arcnix 只负责查找并打开它：
+
+| | Copilot | 服务器上的 Octoscode |
+| --- | --- | --- |
+| 运行位置 | 此计算机 | 服务器，使用当前登录的账号 |
+| 执行操作前询问 | 由 Arcnix 对每条命令和每次编辑询问 | 由 Octoscode 按自己的 `/permissions` 询问；Full Access 不询问 |
+| 脱敏、活动记录 | 有 | 无 |
+| 服务商密钥 | 此计算机的凭据存储 | 在 Octoscode 中输入，保存在服务器上 |
+| 关闭后 | 随 Arcnix 停止 | 其 Octos 服务器继续在后台运行 |
+
+- **查找。**查找功能（`software/octoscode.rs`）先通过账号的登录 shell 查找 `octoscode` 和 `octos`，再查看常用安装文件夹。它只查找路径：不运行找到的任何程序，也不更改任何内容。
+- **检查版本。**对话框中的**检查版本**会对所显示的确切路径各运行一次 `--version`。这不会自动发生，打开 Octoscode 也不需要它。只有检查之后才能知道 Octos 是否过旧。
+- **打开。**对话框显示账号、是否为 root、版本和路径、可选的文件夹以及确切的命令。**在终端中打开**会将该命令输入新标签页，只有用户自己按 Enter 键才会执行。
+- **不下载。**Octoscode 找不到 Octos 服务器时会下载并运行一个。该命令设置了 `OCTOSCODE_NO_AUTO_INSTALL=1`，因此它会报错并停止。对话框会在打开前说明这一点。
+- **不发送凭据。**Arcnix 只发送这条命令：不发送密钥、服务商设置或此计算机的环境变量。
+- **后台服务器。**Octos 2.0.3 以 `octos serve --shared` 运行，监听 127.0.0.1，并在终端关闭后继续运行。结束 `octos` 进程即可停止它。
+
+#### 安装
+
+在使用 x86-64 或 ARM64 处理器的 Linux 服务器上，如果缺少 Octoscode 或 Octos，对话框会提供**查看安装脚本**（`software/octoscode_install.rs`）。
+
+- **固定的软件包。**Octoscode 0.3.1 和 Octos 2.0.3，来自发布者的 GitHub 发布版本，脚本中包含其 SHA-256 摘要。升级版本时，请同时更改常量和摘要，并检查各自所需的 glibc 版本。
+- **先阅读。**对话框显示完整的脚本。**放入终端**会将完全相同的文本保存为主文件夹中的私有文件，并在新标签页中输入一行命令。该命令只读取一次文件，将其 SHA-256 摘要与所显示的脚本核对，然后运行核对过的内容。它会删除该文件，并以脚本自身的退出状态结束。如果文件被更改，则不会运行，并保留以供检查。只有用户自己按 Enter 键才会执行。如果始终没有按，`~/.arcnix-octoscode.*` 文件会保留在那里。
+- **仅用于一个账号。**程序安装到 `~/.local/bin/octoscode` 和 `~/.octos/bin`。脚本不使用 sudo，不启动服务，不更改 shell 配置文件，不设置服务商密钥，也不替换任何内容。它不使用服务器任务，因为服务器任务通过 sudo 启动。
+- **要么全部完成，要么什么都不留。**所有内容都先在临时文件夹中下载、检查和试运行，然后才放到最终位置。如果其中一个程序无法就位，本次运行已放置的内容会被撤回。只有仍是本次运行所创建的文件才会被删除；只有由本次运行创建且为空的文件夹才会被删除。如果在最后这一刻遇到 `kill -9` 或断电，仍可能留下一部分。
+- **不覆盖任何内容。**文件以硬链接的方式就位；如果目标位置已有内容，即使是刚刚出现的，系统也会拒绝创建。因此 `~/.octos` 和 `~/.local` 必须与主文件夹位于同一文件系统，否则安装会失败且不更改任何内容。
+- **要求。**Octos 需要 glibc 2.38（Ubuntu 24.04、Debian 13），仅缺少 Octoscode 时需要 2.35；另需 600 MB 可用空间、curl 或 wget，以及 xz。对于较旧的系统、musl 和其他处理器，对话框会说明原因。
+- **移除。**结束 `octos` 进程，然后删除上述两个路径。`~/.octos` 还保存着 Octos 的配置文件、会话和服务商密钥。
+
+### 在这台电脑上使用 Copilot（M3b）
+
+`copilot-local` 功能让 Copilot 可以从本地桌面读取运行 Arcnix 的这台电脑。适用于 Apple 芯片的 macOS 发布版本包含它。其他功能不会启用它，并且需要 `copilot-preview`：
 
 ```sh
 cargo run --locked -p arcnix --features copilot-preview,copilot-local
@@ -347,7 +386,7 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-lo
 - 对话列表和活动记录；
 - 运行时及其配置，以及 Arcnix 程序。
 
-Arcnix 会记录自己写入的内容，因此它在此期间的更改属于预期。任何其他更改都会停止 Copilot。面板会说明更改了什么，只有在你按下面板中的**重启**后 Copilot 才会再次运行。打开面板、询问 Copilot、更改设置和重新启动 Arcnix 都不会解除此停止状态：它保存在 Copilot 文件夹的 `safety-stop.json` 中。这只能发现更改，不能阻止或撤销，并且有以下限制：
+Arcnix 会记录自己写入的内容，因此它在此期间的更改属于预期。任何其他更改都会停止 Copilot。面板会说明更改了什么，只有在你按下面板中的**重启**后 Copilot 才会再次运行。打开面板、询问 Copilot、更改设置、重新启动 Arcnix 和删除全部 Copilot 数据都不会解除此停止状态：它保存在 Copilot 文件夹的 `safety-stop.json` 中。这只能发现更改，不能阻止或撤销，并且有以下限制：
 
 - 另一个 Arcnix 窗口在此期间保存设置，会被视为其他程序。
 - 对话内容是运行时自己的文件，对它们以及钥匙串的更改无法发现。
@@ -355,9 +394,9 @@ Arcnix 会记录自己写入的内容，因此它在此期间的更改属于预�
 
 代码位于 `copilot/local_runs.rs` 和 `copilot/protected.rs`。
 
-### Copilot 的密钥中转（原型）
+### Copilot 的密钥中转
 
-没有它时，Copilot 运行时会在环境变量中得到你的服务商密钥，而你账号下的任何程序都能读取其他程序的环境变量。当获准的命令可以在这台 Mac 上运行后，这一点会更重要。`copilot-key-relay` 功能将密钥保留在 Arcnix 中。它在所有发布版本中都关闭，目前只适用于 macOS；在其他系统上不会改变任何行为：
+没有它时，Copilot 运行时会在环境变量中得到你的服务商密钥，而你账号下的任何程序都能读取其他程序的环境变量。当获准的命令可以在这台 Mac 上运行后，这一点会更重要。`copilot-key-relay` 功能将密钥保留在 Arcnix 中。适用于 Apple 芯片的 macOS 发布版本包含它。目前只适用于 macOS；在其他系统上不会改变任何行为：
 
 ```sh
 cargo run --locked -p arcnix --features copilot-preview,copilot-key-relay
@@ -480,7 +519,7 @@ Terminal 标签栏右侧的“＋”直接新建标签。终端区域右键打�
 
 Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Shift+C 复制，Ctrl+Shift+V 粘贴。清空仅清除当前显示；关闭终端不影响文件管理与全局 SSH 连接，断开服务器会同时关闭终端并清理显示。
 
-终端通过内置 SSH 库申请 `xterm-256color` PTY，复用当前连接的认证信息与已核对的主机指纹建立独立传输连接，因此不会被文件上传下载阻塞。认证信息仅保留在当前连接的进程内存中，断开后清理，不写入配置；终端输入输出不写入应用操作日志。远程 OSC 52 剪贴板写入及链接激活已禁用。
+终端通过内置 SSH 库申请 `xterm-256color` PTY，复用当前连接的认证信息与已核对的主机指纹建立独立传输连接，因此不会被文件上传下载阻塞。认证信息仅保留在当前连接的进程内存中，断开后清理，不写入配置；终端输入输出不写入应用操作日志。远程 OSC 52 剪贴板写入及链接激活已禁用。程序询问文字或背景颜色（OSC 10 和 11）时，由会话自己的线程（`terminal_colors.rs`）回答，而不是由 xterm.js 回答：经过页面的回答可能在程序停止等待之后才到达（Octoscode 0.3.1 只等待 100 毫秒），程序会把它当作键盘输入。已回答的询问会从输出中移除，因此只有一个回答。其他询问仍由 xterm.js 回答；一旦程序自行设置了其中任一颜色，两种颜色的询问也都由它回答。输入从不被过滤。如果连接本身比程序的等待时间更慢，回答仍会迟到，任何终端都是如此。
 
 终端的命令面板（`terminal_commands.rs`）与右键菜单使用同一个暂存粘贴输入命令。「在终端中运行」会设置粘贴的 `submit` 标志，`terminal.js` 在粘贴文本之后排入回车，因此 shell 先收到命令再收到回车。已保存命令与「脚本」中一样是 `sh -c` 脚本，因此以 `sh -c '…'` 的形式输入，不会关闭或改变交互式 shell。管理员命令会加 `sudo`，SSH 账号为 root 或 Windows 上的 Git Bash 标签页除外。多行脚本或包含 `!`（csh 在引号内也会展开它）或 `\`（fish 单引号内的转义字符）的脚本以 `sh -c 's=<base64>; c=$(… | base64 -d) && … ; eval "$c"'` 的形式输入（脚本会先 unset `s` 和 `c`，解码失败时以状态 1 退出），因此在 bash、zsh、fish、csh 和 tcsh 中都是同样解析的一行，其中的命令仍从终端读取输入；macOS 13 之前的版本改用 `base64 -D`。输入形式超过 4000 字节的命令需在「脚本」中运行，因为没有行编辑器的 shell（如 dash）每行最多读取 4095 字节。cmd、PowerShell、Nushell、Elvish 和 xonsh 标签页中不提供快捷命令，Git Bash 标签页中提供。多行历史命令只能运行，因为在不支持括号粘贴的 shell 中输入它会运行前面的行。历史由 `arcnix-core::shell_history` 按需读取：SSH 上登录 shell 只运行 `exec /bin/sh -s`，由它从标准输入读取脚本，因此 fish 和 csh 账号同样可用；Windows 服务器会提示不支持，读取失败会显示为错误而不是空历史。脚本按写入时间从新到旧（`ls -tL`）输出 `~/.bash_history`、`~/.zsh_history`、`~/.zhistory`、`~/.histfile` 和 fish 的 `fish_history` 各自最后 256 KiB，每个文件前有一行带随机部分的标记（20 秒限时，输出最多约 1.3 MiB）。本机桌面读取相同的文件以及 PSReadLine 的 `ConsoleHost_history.txt`。从中间开始读取的文件会丢弃第一行不完整的内容。会解析 bash 的 `#<秒数>` 行、zsh 扩展历史前缀、续行、zsh 的 metafied 字节，以及 fish 的 `\n`/`\\` 转义。结果按文件从新到旧排列，去重并去掉含控制字符或超过 8 KiB 的条目，最多 1000 条，只保存在当前会话的终端状态中。
 
@@ -553,12 +592,17 @@ macOS 和 Windows 的 pgAdmin 窗口运行 pgAdmin 的桌面模式后端。后�
 
 ## 开发与验证
 
+`xtask` 是随工作区编译的开发工具。普通 Cargo 命令仍默认选择应用和核心库，`--workspace` 同时检查 `xtask`。从仓库根目录运行：
+
 ```powershell
-cargo metadata --no-deps --format-version 1
-cargo +nightly-2026-11-04 fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo xtask --help
+cargo xtask check
+cargo xtask ci
 ```
+
+`check` 依次执行 `fmt`、`clippy`、`test` 和 `doc`，任一步失败即停止。可用 `cargo xtask test` 等命令单独重跑。格式检查需先运行 `rustup toolchain install nightly-2026-11-04 --profile minimal --component rustfmt`。用 `cargo xtask build` 构建调试版桌面应用。
+
+`ci` 在 `check` 前运行 `tools`，需要 Python 3.11+ 和 Node.js，Linux 还会检查 Redis、文件助手和 APT 镜像脚本。Linux 上可用 `cargo xtask e2e` 单独运行回环 SFTP 和 Copilot 读取测试，需要 Bash、jq 和安装了 Paramiko 的 `/usr/bin/python3`。涉及特权的系统测试、平台专属测试、工作流和拼写检查仍由各自的 CI 作业运行。打包与发布见[发布指南](releasing.md)。
 
 导航、主题及本地 SSH 端到端验证（使用隔离配置，不访问真实服务器）：
 

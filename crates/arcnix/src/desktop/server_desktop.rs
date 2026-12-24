@@ -522,6 +522,7 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
                     | Dialog::PortForwardRule
                     | Dialog::PortForwardDelete
                     | Dialog::TerminalRename { .. }
+                    | Dialog::Octoscode
                     | Dialog::TerminatePortProcess
                     | Dialog::ProcessDetails
                     | Dialog::CustomizeFolder { .. }

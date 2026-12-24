@@ -16,6 +16,9 @@ const ANTHROPIC_VERSION: &str = "2026-10-21";
 const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const MODEL_LIMIT: usize = 128;
 const ENDPOINT_LIMIT: usize = 512;
+/// The default settings page name. The Copilot panel uses its own page name.
+pub const MISSING_MODEL: &str = "Enter a model in Settings → AI assistant";
+pub const MISSING_KEY: &str = "Enter an API key in Settings → AI assistant";
 /// Selected text sent to Explain at most.
 pub const EXPLAIN_LIMIT: usize = 16 * 1024;
 /// A request typed for command generation at most.
@@ -320,10 +323,7 @@ impl AiSettings {
     /// A complete connection, or why the assistant can't be used yet.
     pub fn connection<'a>(&'a self, key: &'a str) -> Result<Connection<'a>> {
         let connection = self.model_list_connection(key)?;
-        ensure!(
-            !connection.model.is_empty(),
-            "Enter a model in Settings → AI assistant"
-        );
+        ensure!(!connection.model.is_empty(), MISSING_MODEL);
         check_model(connection.preset.protocol, connection.model)?;
         Ok(connection)
     }
@@ -334,10 +334,7 @@ impl AiSettings {
         let preset = self.preset().context("Choose an AI provider in Settings")?;
         let endpoint = self.endpoint();
         check_endpoint(endpoint, !key.is_empty())?;
-        ensure!(
-            preset.key_optional || !key.is_empty(),
-            "Enter an API key in Settings → AI assistant"
-        );
+        ensure!(preset.key_optional || !key.is_empty(), MISSING_KEY);
         Ok(Connection {
             preset,
             endpoint,

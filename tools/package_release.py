@@ -35,6 +35,8 @@ def macos_bundle(binary, directory, version):
             "CFBundleVersion": version.split("-")[0],
             "CFBundleIconFile": "arcnix.icns",
             "LSMinimumSystemVersion": "13.0",
+            "NSAppleEventsUsageDescription":
+                "A command you run in Arcnix's terminal, or opening the Trash, controls another app.",
             "NSHighResolutionCapable": True,
             "NSPrincipalClass": "NSApplication",
         }, stream)
@@ -57,8 +59,21 @@ def macos_bundle(binary, directory, version):
         check=True,
     )
     # The iconset is a build intermediate, outside the application bundle.
-    subprocess.run(["codesign", "--force", "--sign", "-", str(bundle)], check=True)
+    # The hardened runtime keeps other programs of the same user from running their code inside
+    # Arcnix, where they could use what the Keychain allows Arcnix. No entitlement weakens it.
+    subprocess.run([
+        "codesign", "--force", "--sign", "-", "--options", "runtime",
+        "--entitlements", str(ROOT / "packaging/macos/entitlements.plist"), str(bundle),
+    ], check=True)
     return bundle
+
+
+def check_features(binary, row):
+    """The binary itself says what it was built with, so a wrong build is never packaged."""
+    found = subprocess.run([str(binary), "--build-features"], check=True, stdout=subprocess.PIPE, text=True)
+    if found.stdout.split() != sorted(row.features):
+        raise SystemExit(f"{row.platform} releases are built with {sorted(row.features)}, "
+                         f"not with {found.stdout.split()}")
 
 
 def archive_permissions(info):
@@ -95,6 +110,7 @@ def windows_installer(staging, output, installer, version):
 
 def package(binary, target, tag, output, version):
     row = BY_TRIPLE[target]
+    check_features(binary, row)
     platform = row.platform
     stem = f"arcnix-{tag}-{platform}"
     output.mkdir(parents=True, exist_ok=True)

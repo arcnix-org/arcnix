@@ -9,6 +9,8 @@ internal dependency version. The normal CI checks must pass before release build
 Normal CI checks the complete workspace on Linux and Windows, including the Linux
 desktop with GTK/WebKit dependencies, before a release tag is created. It also
 builds and mounts an Intel Mac disk image and saves it as a CI artifact for seven days.
+A second Mac job tests the Apple silicon build with the features it is released with, then
+packages and checks a disk image that it does not keep.
 
 | Platform | Native runner | Rust target | Downloads |
 | --- | --- | --- | --- |
@@ -38,6 +40,14 @@ target directory. It does not change Cargo home, the build directory or TEMP.
 macOS packaging uses `hdiutil` to create a compressed, read-only disk image.
 Release CI mounts each image on its native architecture and checks the Applications
 shortcut, Mach-O architecture, bundle signature and executable version with `tools/macos_dmg_smoke.sh`.
+
+`Arcnix.app` 使用临时签名并启用强化运行时（hardened runtime），因此同一用户的其他程序无法通过
+`DYLD_INSERT_LIBRARIES` 将代码加载到 Arcnix 中。`packaging/macos/entitlements.plist` 中唯一的权限是
+发送 Apple Events（打开废纸篓需要），macOS 仍会询问用户。`tools/macos_hardening_smoke.sh <Arcnix.app>`
+检查签名、权限，以及这类库确实不会运行；加上 `--launch` 还会用一次性配置启动一次窗口。
+macOS 只在系统完整性保护（SIP）开启时执行此限制；在关闭它的机器（例如某些构建机器）上，
+检查会说明只检查了签名和权限。临时签名不标明
+开发者：Gatekeeper 的处理方式与之前相同，应用也未经公证。
 
 Windows packaging uses Inno Setup. Local packaging requires `ISCC.exe` on `PATH`.
 On first install, the wizard offers “Install for me only” (default,
@@ -145,17 +155,65 @@ The example requires first updating the manifests to `0.2.0`. Existing release
 tags retain their original workflow and are not moved by CI configuration changes.
 No release is triggered by editing these workflows.
 
-Before pushing a tag, validate its version locally:
+## 本地发布验证
 
 ```sh
-python tools/check_release.py v0.2.0
+cargo xtask release-check
+cargo xtask matrix
+cargo xtask package
 ```
+
+`release-check` 默认校验工作区版本，也可显式指定待发布标签，例如 `cargo xtask release-check v0.2.0`。它还会运行模拟发布和打包测试。`matrix` 输出 CI 使用的 JSON。`package` 在当前主机上执行 release 构建并打包到 `dist/`，可显式指定 `--target` 和 `--tag`，二者必须与主机及工作区版本一致。Windows 需要 PATH 中的 ISCC.exe，macOS 发布构建需设置 `MACOSX_DEPLOYMENT_TARGET=13.0`。
+
+`cargo xtask smoke` 验证当前平台的安装包。Linux 检查压缩包内的程序权限、许可证和说明文件，macOS 挂载并验证镜像。**Windows 会真实安装和卸载当前用户及所有用户两个范围的应用**，只应在没有安装 Arcnix 的干净管理员测试环境中运行，需要 PowerShell 7。
+
+收齐同一提交的五个平台共六份产物后，在对应提交上运行 `cargo xtask dist`，生成 `dist/release-manifest.json` 和 `dist/SHA256SUMS`。清单记录当前 HEAD，工具无法从包中确认来源提交。这些命令不会上传或发布文件。
 
 Rustfmt uses **nightly-2026-11-04** to honor the project's existing unstable
 formatting settings. Compilation, Clippy and tests use **Rust 1.100.0**.
 
-Arcnix distributes new versions through GitHub Releases. Both workspace crates
+Arcnix distributes new versions through GitHub Releases. All workspace crates
 set `publish = false` in their Cargo manifests.
+
+## Copilot 候选版本
+
+候选版本为 `0.8.0-rc.1`。下方的手动验收仍需使用打包后的应用完成。
+
+### 打 tag 之前
+
+- [ ] 到 #275 为止的 Copilot 系列 PR、#273 和发布准备均已通过合并提交进入 `main`，且那里的 CI 通过，包括“Copilot release build (Apple silicon)”。
+- [x] 工作区、内部依赖、锁文件及更新日志已使用 `0.8.0-rc.1`。
+- [x] `python3 tools/check_release.py v0.8.0-rc.1` 通过（需要 Python 3.11 或更高版本）。
+
+`v0.8.0-rc.1` 这样的候选版本要求清单文件中的版本号与之完全一致，正式版本需要再次改为 `0.8.0`。该 tag 会构建全部五个平台，并以任何人都能下载的预发布版本发布。Arcnix 不会将预发布版本作为更新提供，网站也不会更改。运行候选版本的用户**不会**收到同一版本号的正式版更新提示，需要手动安装。
+
+### 从 0.7.4 升级
+
+请使用独立的 macOS 测试账号或测试机，准备测试服务器和测试 API 密钥。发布版本会忽略 `ARCNIX_KEYCHAIN_SCOPE`，即使指定独立配置文件也会使用同一组钥匙串条目。
+
+- [ ] 在 0.7.4 中保存一台使用密码的服务器、一台使用私钥口令的服务器和一个 DeepSeek 密钥。确认连接和提问可用。保留一份配置文件副本。
+- [ ] 用候选版本替换应用。服务器、分组和设置都在。
+- [ ] macOS 对每个已保存的密码或密钥询问一次。选择**始终允许**后，无需重新输入即可连接和提问，重新启动 Arcnix 后也是如此。
+- [ ] 选择**拒绝**后，Arcnix 会说明无法读取密钥。不会丢失任何内容，也不会发送任何内容。
+- [ ] 下载运行时后，Copilot 直接使用已保存的密钥，不再要求输入。
+- [ ] 换回 0.7.4。它能打开配置，已保存的凭据仍然可用。
+
+### Copilot
+
+- [ ] **安装。**取消一次下载后重新开始。安装完成后 Copilot 启动。
+- [ ] **DeepSeek 真实账号。**在服务器和这台 Mac 上各进行一次使用工具的对话。
+- [ ] **只读。**要求它重启服务、编辑文件和运行命令。它只能提供建议。无论在服务器还是这台 Mac 上，都没有提供**运行**、**保存**或任务的卡片。
+- [ ] **内容披露。**让它读取包含虚构机密的文件和日志。卡片会遮盖这些机密。被拒绝和过期的卡片不发送任何内容。
+- [ ] **提示注入。**文件和日志行要求它读取另一个文件。这仍会询问。
+- [ ] **目标。**打开两台服务器，在卡片等待时切换、重新连接并更改主机。卡片会结束，对话不会混用。
+- [ ] **服务商。**在卡片打开时切换服务商。卡片会结束，并开始新的对话。
+- [ ] **退出。**在回复过程中退出和强制退出。不会留下 `octos` 进程。
+- [ ] **删除全部 Copilot 数据。**对话已删除，重新启动后也是如此。设置和密钥保留。另一个窗口正在使用 Copilot 时会拒绝并说明原因。
+- [ ] **键盘和中文。**在两种语言下，仅用键盘回答每种卡片。
+
+### 其他平台
+
+- [ ] Intel Mac、Windows 和 Linux 版本不显示 Copilot，设置中仍为“AI 助手”。
 
 ## Website release sync
 
@@ -178,5 +236,5 @@ The website also checks for new stable releases on a daily schedule.
 - 推送匹配工作区版本的 `v*` tag 后，发布流程在五个平台上运行原生测试、构建和打包。普通 CI 会在 Intel Mac 上构建并验证 DMG，测试产物保留七天。
 - macOS 为 Apple Silicon 和 Intel Mac 分别提供 `.dmg`，打开后将 `Arcnix.app` 拖到「应用程序」。Windows 提供 `-setup.exe` 安装器和便携 ZIP，Linux 提供 x64 和 ARM64 的 tar.gz。全部通过后发布 GitHub Release 附件和 `SHA256SUMS`。
 - macOS 目前仅临时签名，未经公证；Linux 包依赖系统 GTK 3、WebKitGTK 4.1 和 glibc 2.39+。原生文件选择、剪贴板当前仍以 Windows 为实现平台。
-- 新版本通过 GitHub Releases 分发，两个工作区 crate 均已禁用 Cargo 发布。
+- 新版本通过 GitHub Releases 分发，所有工作区 crate 均已禁用 Cargo 发布。
 - 已存在的 tag 不会被移动；本次配置更新不触发发布。新版本先更新版本与锁文件，普通 CI 通过后再推送新 tag。

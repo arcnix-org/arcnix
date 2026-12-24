@@ -62,10 +62,12 @@ impl SessionMut<'_> {
         *self.disks = Default::default();
         *self.compose = Default::default();
         *self.install = Default::default();
+        *self.octoscode = Default::default();
         if matches!(
             self.dialog,
             Some(
                 Dialog::ProcessDetails
+                    | Dialog::Octoscode
                     | Dialog::TerminatePortProcess
                     | Dialog::PortForwardRule
                     | Dialog::PortForwardDelete
