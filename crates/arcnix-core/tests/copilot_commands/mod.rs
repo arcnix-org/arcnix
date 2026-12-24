@@ -54,7 +54,10 @@ pub fn connect(profile: &ServerProfile, password: &str) -> Result<Connected> {
             generation: 1,
             version: 1,
         }),
-        tools: BTreeMap::from([("arcnix.server.run".to_owned(), ToolClass::Command)]),
+        tools: BTreeMap::from(
+            [servers::RUN_TOOL, servers::EDIT_TOOL]
+                .map(|tool| (tool.to_owned(), ToolClass::Change)),
+        ),
     };
     let context = Context {
         generation: 1,
@@ -86,13 +89,20 @@ pub fn connect(profile: &ServerProfile, password: &str) -> Result<Connected> {
 
 impl Connected {
     pub fn card(&self, args: Value) -> RunCard {
+        match self.ask(servers::RUN_TOOL, args) {
+            Handled::AskingRun(card) => *card,
+            other => panic!("expected a card, got {other:?}"),
+        }
+    }
+    /// Delivers a new call of `tool`, reading what its card needs.
+    pub fn ask(&self, tool: &str, args: Value) -> Handled {
         let n = self.calls.get() + 1;
         self.calls.set(n);
         let mut args = args;
         args["reason"] = json!("A test.");
         let frame = json!({
-            "call_id": format!("call-{n}"), "session_id": "S", "turn_id": "T",
-            "tool_call_id": format!("tc-{n}"), "name": "arcnix.server.run",
+            "call_id": format!("call-{n}"), "session_id": "S", "turn_id": format!("T-{n}"),
+            "tool_call_id": format!("tc-{n}"), "name": tool,
             "args_digest": args_digest(&args), "args": args,
             "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
         });
@@ -106,13 +116,10 @@ impl Connected {
             identity: &ticket.identity,
             cancel: &ticket.cancel,
             registration: &ticket.registration,
-            limit: 4096,
+            limit: 4 * 1024 * 1024,
         });
         let read = read.map_err(|error| Kind::of_read(&error));
-        match self.executor.complete(&ticket, read, Instant::now()) {
-            Handled::AskingRun(card) => *card,
-            other => panic!("expected a card, got {other:?}"),
-        }
+        self.executor.complete(&ticket, read, Instant::now())
     }
     /// The card once the person checked the earlier outcomes it warns about.
     pub fn checked(&self, card: RunCard) -> RunCard {

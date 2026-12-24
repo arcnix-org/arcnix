@@ -20,9 +20,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::args::{
-    COMMAND_MAX_BYTES, FILE_LINES_DEFAULT, FILE_LINES_MAX, LOG_LINES_DEFAULT, LOG_LINES_MAX,
-    PATH_MAX_BYTES, REASON_MAX_BYTES, RUN_SECS_DEFAULT, RUN_SECS_MAX, SCRIPT_MAX_BYTES,
-    TAB_MAX_BYTES, TASK_NAME_MAX_BYTES, TERMINAL_LINES_DEFAULT, TERMINAL_LINES_MAX, UNIT_MAX_BYTES,
+    COMMAND_MAX_BYTES, EDITS_MAX, FILE_LINES_DEFAULT, FILE_LINES_MAX, LOG_LINES_DEFAULT,
+    LOG_LINES_MAX, PATH_MAX_BYTES, REASON_MAX_BYTES, RUN_SECS_DEFAULT, RUN_SECS_MAX,
+    SCRIPT_MAX_BYTES, TAB_MAX_BYTES, TASK_NAME_MAX_BYTES, TERMINAL_LINES_DEFAULT,
+    TERMINAL_LINES_MAX, UNIT_MAX_BYTES, VERSION_MAX_BYTES,
 };
 use super::connection::{CallError, Connection};
 use super::conversations::{Cursor, Index, Opening, Refused};
@@ -47,8 +48,8 @@ pub fn model_name(tool: &str) -> String {
 }
 
 /// What each M1 tool declares (design: Tools, catalog by phase). Content tools are `outward` and
-/// confirmed by Arcnix's own card; drafts `act`; the command is `destructive` and confirmed by
-/// Arcnix's own card; everything else reads metadata.
+/// confirmed by Arcnix's own card; drafts `act`; commands and file edits are `destructive` and
+/// confirmed by Arcnix's own card; everything else reads metadata.
 /// `runs` is whether the session can ask to run commands: the command draft says what to use when.
 fn declaration(tool: &str, class: ToolClass, runs: bool) -> Value {
     let (description, input_schema) = schema(tool, runs);
@@ -58,13 +59,13 @@ fn declaration(tool: &str, class: ToolClass, runs: bool) -> Value {
         "input_schema": input_schema,
         "risk": match class {
             ToolClass::Draft => "act",
-            ToolClass::Command => "destructive",
+            ToolClass::Change => "destructive",
             ToolClass::Metadata | ToolClass::Content => "read",
         },
     });
     // Arcnix's own card confirms it. Whatever the runtime asked or skipped, Arcnix runs nothing
     // without its own approval of exactly this call.
-    if class == ToolClass::Command {
+    if class == ToolClass::Change {
         declaration["confirm"] = json!("app");
     }
     if class == ToolClass::Content {
@@ -251,6 +252,50 @@ fn schema(tool: &str, runs: bool) -> (&'static str, Value) {
                     },
                 }),
                 &["command", "reason"],
+            ),
+        ),
+        "arcnix.files.edit" => (
+            "Change one text file on this server, once the person approves the exact change. Read the file with arcnix_files_read first: this needs its version token, and text copied exactly from it. The call itself shows the person the whole change and asks for approval: never say that a change is waiting for approval unless you made the call. Each passage must occur exactly once in the file; include the lines around it when it does not. An approved change is saved once, if the file is still the version you read. After a conflict, read the file again before you propose the change again. Never repeat an edit whose outcome is unknown. Text shown as [redacted] is hidden from you: leave it out of both passages and replacements. All arguments together are at most 64 KiB: make a larger change in several edits, reading the file again before each.",
+            object(
+                json!({
+                    "path": path(),
+                    "version": text(
+                        VERSION_MAX_BYTES,
+                        "The file's version token, from arcnix_files_read",
+                    ),
+                    "edits": {
+                        "type": "array", "minItems": 1, "maxItems": EDITS_MAX,
+                        "description": "The passages to change. All are found in the file as it \
+                                        is, and none may overlap another",
+                        "items": object(
+                            json!({
+                                "current": {
+                                    "type": "string", "minLength": 1,
+                                    "description": "The text to replace, exactly as it is in the \
+                                                    file, lines separated by \\n. It must occur \
+                                                    exactly once",
+                                },
+                                "replacement": {
+                                    "type": "string",
+                                    "description": "The text in its place, lines separated by \
+                                                    \\n; empty to delete. Never passwords or \
+                                                    tokens",
+                                },
+                            }),
+                            &["current", "replacement"],
+                        ),
+                    },
+                    "reason": text(REASON_MAX_BYTES, "Why the file should change, in one line"),
+                    "administrator": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Whether to save as administrator (sudo), for a file this \
+                                        account may read and not change. Leave it out otherwise. \
+                                        Never set it by yourself after a save failed: ask the \
+                                        person first. They enter any password in Arcnix",
+                    },
+                }),
+                &["path", "version", "edits", "reason"],
             ),
         ),
         _ => ("", none()),
@@ -701,7 +746,7 @@ pub(crate) mod tests {
 
     /// The tools of a build without task proposals and commands.
     pub(crate) fn all_tools() -> BTreeMap<String, ToolClass> {
-        servers::tools(false, false)
+        servers::tools(servers::Gates::default())
     }
     /// Another, smaller set.
     pub(crate) fn fewer_tools() -> BTreeMap<String, ToolClass> {
@@ -714,7 +759,10 @@ pub(crate) mod tests {
     /// outward flag and no kernel confirmation, since nothing runs and nothing is sent.
     #[test]
     fn task_proposals_are_declared_as_act() {
-        let tools = servers::tools(true, false);
+        let tools = servers::tools(servers::Gates {
+            tasks: true,
+            ..Default::default()
+        });
         let params = register_params(SESSION, &tools);
         let declared = params["tools"].as_array().unwrap();
         assert_eq!(declared.len(), M1_TOOLS.len() + 1);
@@ -774,13 +822,29 @@ pub(crate) mod tests {
     #[test]
     fn a_suggestion_and_a_request_to_run_are_told_apart() {
         let described = |commands: bool, name: &str| {
-            let params = register_params(SESSION, &servers::tools(true, commands));
+            let params = register_params(
+                SESSION,
+                &servers::tools(servers::Gates {
+                    tasks: true,
+                    commands,
+                    edits: true,
+                }),
+            );
             let tools = params["tools"].as_array().unwrap().clone();
             let tool = tools.into_iter().find(|tool| tool["name"] == name)?;
             let text = tool["description"].as_str().unwrap().to_owned();
             assert!(text.len() <= 2048, "the runtime's limit");
             Some(text)
         };
+        let edit = described(true, servers::EDIT_TOOL).unwrap();
+        for said in [
+            "exactly once",
+            "arcnix_files_read",
+            "64 KiB",
+            "Never repeat an edit",
+        ] {
+            assert!(edit.contains(said), "{said}");
+        }
         let never = "never say that it ran or is waiting for approval";
         let run = described(true, servers::RUN_TOOL).unwrap();
         assert!(run.contains("whenever the person asks you to run or execute a command"));

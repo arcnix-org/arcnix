@@ -31,3 +31,8 @@ ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
   cargo test --locked -p arcnix-core --test copilot_reads_integration \
   -- --ignored --test-threads=1 --color never --format pretty | tee "$scratch/sftp.log"
 grep -F "test result: ok. 11 passed" "$scratch/sftp.log"
+# Approved file edits, with the fixture's faults while a file is replaced.
+ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
+  cargo test --locked -p arcnix-core --test copilot_edits_integration \
+  -- --ignored --test-threads=1 --color never --format pretty | tee "$scratch/sftp.log"
+grep -F "test result: ok. 8 passed" "$scratch/sftp.log"

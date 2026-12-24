@@ -1,5 +1,6 @@
 //! A command the copilot asked to run (Octos M2b), as the panel shows it: its card, then what
-//! became of it, in one place of the conversation.
+//! became of it, in one place of the conversation. A file edit (M2c) has the same row and the same
+//! approval; what only it shows is in `copilot_edits.rs`.
 //!
 //! The card shows exactly what the approval covers, and approving sends the digest of the card
 //! shown. Whether that still holds is decided in the core, which runs one approval at most once
@@ -9,12 +10,13 @@ use std::collections::HashMap;
 
 use arcnix_core::automation::copilot::attachments::{MAY_BE_INCOMPLETE, Source};
 use arcnix_core::automation::copilot::executor::{
-    Approval, Asks, Doubt, Kind, OUTPUT_TAIL, Output, Password, Privilege, RunCard,
+    Approval, Asks, Doubt, Kind, OUTPUT_TAIL, Output, Password, Privilege, RunCard, Work,
 };
 use arcnix_core::automation::copilot::host::Command;
-use arcnix_core::automation::copilot::worker::{Item, RunShown};
+use arcnix_core::automation::copilot::worker::{Item, Look, RunShown};
 use zeroize::Zeroizing;
 
+use super::copilot_edits;
 use super::copilot_panel::View;
 use crate::i18n::desktop as i18n;
 use crate::*;
@@ -66,7 +68,7 @@ impl RunView {
     }
 
     /// What a built row holds: anything else builds it again.
-    fn key(&self) -> (String, String, bool, u8) {
+    fn key(&self) -> (String, String, bool, u8, Look) {
         let stage = match (&self.shown, self.card.password) {
             (RunShown::Asking, Asks::NotYet) => 0,
             (RunShown::Asking, Asks::Needed) => 1,
@@ -77,9 +79,20 @@ impl RunView {
             (RunShown::Finished { .. }, _) => 6,
             (RunShown::Unknown { checked: false, .. }, _) => 7,
             (RunShown::Unknown { checked: true, .. }, _) => 8,
+            (RunShown::Saved, _) => 9,
+        };
+        let look = match self.shown {
+            RunShown::Unknown { look, .. } => look,
+            _ => Look::NotYet,
         };
         let card = &self.card;
-        (card.call_id.clone(), card.digest.clone(), self.asks, stage)
+        (
+            card.call_id.clone(),
+            card.digest.clone(),
+            self.asks,
+            stage,
+            look,
+        )
     }
 }
 
@@ -100,18 +113,26 @@ pub(crate) fn sweep(forms: &mut HashMap<String, Form>, views: &HashMap<String, V
     });
 }
 
-/// The badge: where the command is in its life. The card that asks has none.
-fn badge(shown: &RunShown) -> Option<&'static str> {
+/// The badge: where the command, or the edit, is in its life. The card that asks has none.
+fn badge(shown: &RunShown, edit: bool) -> Option<&'static str> {
     Some(match shown {
         RunShown::Asking => return None,
         RunShown::Preparing => "Preparing",
+        RunShown::Running if edit => "Saving…",
         RunShown::Running => "Running",
+        RunShown::Saved => "Saved",
         RunShown::Finished { finish, .. } if finish.exit_code == 0 => "Completed",
         RunShown::Finished { .. } => "Failed",
+        // Of an edit only: what became of it is known, and it is not what was approved.
+        RunShown::Unknown {
+            why: Doubt::AccessDiffers,
+            ..
+        } => "Permissions differ",
         RunShown::Unknown { .. } => "Outcome unknown",
         RunShown::NotRun(Kind::Declined) => "Declined",
         RunShown::NotRun(Kind::Cancelled) => "Cancelled",
         RunShown::NotRun(Kind::Expired | Kind::InsufficientTime) => "Expired",
+        RunShown::NotRun(_) if edit => "Not saved",
         RunShown::NotRun(_) => "Not run",
     })
 }
@@ -120,6 +141,7 @@ fn class(shown: &RunShown) -> &'static str {
     match shown {
         RunShown::Asking => "copilot-run asking",
         RunShown::Preparing | RunShown::Running => "copilot-run live",
+        RunShown::Saved => "copilot-run done",
         RunShown::Finished { finish, .. } if finish.exit_code == 0 => "copilot-run done",
         RunShown::Finished { .. } => "copilot-run failed",
         RunShown::Unknown { checked: false, .. } => "copilot-run unknown",
@@ -140,7 +162,12 @@ fn duration_text(ms: u64) -> String {
 /// The line that says what happened, never more certain than what is known (an English source
 /// string or template).
 fn outcome(card: &RunCard, shown: &RunShown) -> Option<String> {
+    if card.work.change().is_some() {
+        return copilot_edits::outcome(shown).map(str::to_owned);
+    }
     let text = match shown {
+        // Not a command's end: the core never reports it for one.
+        RunShown::Saved => return None,
         RunShown::Asking => return None,
         RunShown::Preparing => "Signing in to the server. Nothing was sent yet.",
         RunShown::Running => "Running on the server. If you stop waiting, it may go on there.",
@@ -164,6 +191,8 @@ fn outcome(card: &RunCard, shown: &RunShown) -> Option<String> {
             Doubt::NoReport => {
                 "The connection ended before the server reported a result. The command may have run in full or in part, or may still be running."
             }
+            // An edit's only.
+            Doubt::AccessDiffers => return None,
             Doubt::Conflicting => {
                 "What the server reported about the result does not agree. The command ran, but how it ended is not known."
             }
@@ -380,10 +409,15 @@ pub(crate) fn widget(ui: Ui, run: Bond<Vec<RunView>>) -> impl Widget {
 
 fn built(ui: Ui, run: RunView) -> impl Widget {
     let RunView { card, shown, asks } = run;
-    let title = if shown == RunShown::Asking {
-        "Run this command?"
-    } else {
-        "Command"
+    let edit = card.work.change().cloned();
+    let (icon, title) = match (edit.is_some(), shown == RunShown::Asking) {
+        (false, true) => (Icon::Terminal, "Run this command?"),
+        (false, false) => (Icon::Terminal, "Command"),
+        (true, asking) => (Icon::Edit, copilot_edits::title(&card, asking)),
+    };
+    let looked = match shown {
+        RunShown::Unknown { look, .. } if edit.is_some() => Some(look),
+        _ => None,
     };
     let asking = shown == RunShown::Asking;
     let text_of = outcome(&card, &shown);
@@ -392,11 +426,11 @@ fn built(ui: Ui, run: RunView) -> impl Widget {
         .name(i18n::bind(title.to_owned()))
         .fill((
             row().class("copilot-run-head").fill((
-                icons::glyph(Icon::Terminal),
+                icons::glyph(icon),
                 text()
                     .class("copilot-run-title")
                     .content(i18n::bind(title.to_owned())),
-                badge(&shown).map(|badge| {
+                badge(&shown, edit.is_some()).map(|badge| {
                     text()
                         .class("copilot-run-badge")
                         .content(i18n::bind(badge.to_owned()))
@@ -406,7 +440,7 @@ fn built(ui: Ui, run: RunView) -> impl Widget {
                 .class("copilot-run-purpose")
                 .selectable(true)
                 .content(card.reason.clone()),
-            command_box(&card),
+            fragment((command_box(&card), copilot_edits::change_box(&card, asking))),
             target(&ui, &card, &shown),
             asking.then(|| privilege_line(&card)).flatten(),
             asking.then(|| earlier(&ui, &card, asks)).flatten(),
@@ -417,22 +451,29 @@ fn built(ui: Ui, run: RunView) -> impl Widget {
                     .class("copilot-run-outcome")
                     .content(i18n::bind(line))
             }),
+            looked.map(|look| copilot_edits::look_box(&ui, &card, look)),
             after(&ui, &card, &shown),
             Coverage::of(&shown)
+                .filter(|_| edit.is_none())
                 .map(|(coverage, output)| either_output(&ui, &card, output, coverage)),
         ))
 }
 
 /// The exact command. A long one scrolls in its box, and says how long it is.
-fn command_box(card: &RunCard) -> impl Widget + use<> {
-    col().class("copilot-run-line").fill((
-        text()
-            .class("copilot-run-command")
-            .selectable(true)
-            .content(card.command.clone()),
-        long_text(&card.command)
-            .map(|size| text().class("copilot-run-long").content(i18n::bind(size))),
-    ))
+fn command_box(card: &RunCard) -> Option<impl Widget + use<>> {
+    let Work::Command(command) = &card.work else {
+        return None;
+    };
+    Some(
+        col().class("copilot-run-line").fill((
+            text()
+                .class("copilot-run-command")
+                .selectable(true)
+                .content(command.clone()),
+            long_text(command)
+                .map(|size| text().class("copilot-run-long").content(i18n::bind(size))),
+        )),
+    )
 }
 
 /// Where it runs: the account, the server's name, and the host and SSH port the approval is for,
@@ -449,7 +490,8 @@ fn target(ui: &Ui, card: &RunCard, shown: &RunShown) -> impl Widget + use<> {
         (_, _, true) => Some("As administrator"),
         _ => None,
     };
-    let seconds = asking.then_some(card.timeout.as_secs());
+    // A command's limit is the copilot's choice. An edit has none to choose.
+    let seconds = (asking && card.work.change().is_none()).then_some(card.timeout.as_secs());
     text()
         .class("copilot-run-target")
         .selectable(true)
@@ -471,6 +513,9 @@ fn target(ui: &Ui, card: &RunCard, shown: &RunShown) -> impl Widget + use<> {
 /// Root, however it comes about: because the account's effective user id is 0, whatever its name,
 /// or through sudo. When the server did not say, the card does not take the account for harmless.
 fn privilege_text(card: &RunCard) -> Option<&'static str> {
+    if card.work.change().is_some() {
+        return copilot_edits::privilege_text(card);
+    }
     match (card.privilege, card.administrator) {
         (Privilege::Root, _) => {
             Some("Runs as root: this account can change anything on the server.")
@@ -498,7 +543,9 @@ fn earlier(ui: &Ui, card: &RunCard, asks: bool) -> Option<impl Widget + use<>> {
     let last = card.unresolved.iter().max_by_key(|earlier| earlier.at)?;
     let running = card.unresolved.iter().any(|earlier| earlier.running);
     let at = crate::formatting::timestamp(Some(last.at));
-    let line = if running {
+    let line = if card.work.change().is_some() {
+        copilot_edits::earlier_text(&at, running)
+    } else if running {
         format!(
             "This command was already sent at {at} and may still be running. Wait for it to end, or stop waiting for it, before you run it again."
         )
@@ -525,6 +572,9 @@ fn password(ui: &Ui, card: &RunCard) -> Option<impl Widget + use<>> {
     let line = match card.password {
         Asks::NotYet => return None,
         Asks::Needed => format!("sudo needs the password of {}.", card.account),
+        Asks::Rejected if card.work.is_edit() => {
+            "sudo did not accept that password. Nothing was changed.".to_owned()
+        }
         Asks::Rejected => "sudo did not accept that password. Nothing ran.".to_owned(),
     };
     let class = if card.password == Asks::Rejected {
@@ -554,14 +604,17 @@ fn password(ui: &Ui, card: &RunCard) -> Option<impl Widget + use<>> {
                         });
                     }
                 }),
-            text().class("subtle").content(i18n::bind(
-                "Used once, for this command. It is not saved and never sent to the AI provider.",
-            )),
+            text().class("subtle").content(i18n::bind(if card.work.is_edit() {
+                "Used once, to save this change. It is not saved and never sent to the AI provider."
+            } else {
+                "Used once, for this command. It is not saved and never sent to the AI provider."
+            })),
         )),
     )
 }
 
-/// Run and Decline. Nothing here takes the focus, and no key but a press on Run runs it.
+/// Run, or Save change, and Decline. Nothing here takes the focus, and only a press on the first
+/// approves.
 fn actions(ui: &Ui, card: &RunCard, asks: bool) -> impl Widget + use<> {
     let state = ui.state;
     let (id, wants) = (card.call_id.clone(), card.password != Asks::NotYet);
@@ -587,7 +640,9 @@ fn actions(ui: &Ui, card: &RunCard, asks: bool) -> impl Widget + use<> {
         sapid::button()
             .class("button primary copilot-run-approve")
             .label(i18n::bind(
-                if card.administrator {
+                if card.work.is_edit() {
+                    copilot_edits::save_label(card)
+                } else if card.administrator {
                     "Run as administrator"
                 } else {
                     "Run"
@@ -610,6 +665,7 @@ fn after(ui: &Ui, card: &RunCard, shown: &RunShown) -> Option<impl Widget + use<
     let (ui, call_id, op) = (ui.clone(), card.call_id.clone(), card.op.clone());
     let label = match shown {
         RunShown::Preparing => "Cancel",
+        RunShown::Running if card.work.change().is_some() => "Stop",
         RunShown::Running => "Stop waiting",
         RunShown::Unknown { checked: false, .. } => "I checked it",
         RunShown::Unknown { checked: true, .. } => "",
@@ -738,7 +794,7 @@ fn stream_box(stream: Stream) -> impl Widget {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -750,18 +806,19 @@ mod tests {
     use super::*;
     use crate::shared::i18n::translate_for;
 
-    fn card(call_id: &str) -> RunCard {
+    pub(crate) fn card(call_id: &str) -> RunCard {
         RunCard {
             call_id: call_id.into(),
             op: format!("op-{call_id}"),
             session_id: "S1".into(),
             turn_id: "T1".into(),
-            command: "systemctl restart worker && echo 'done'".into(),
+            work: Work::Command("systemctl restart worker && echo 'done'".into()),
             reason: "Restart the worker after its settings changed.".into(),
             administrator: false,
             timeout: Duration::from_secs(30),
             server: "server-1".into(),
             account: "arcnix".into(),
+            authenticated: None,
             address: "web.example.net:22".into(),
             privilege: Privilege::Account,
             unresolved: Vec::new(),
@@ -793,12 +850,12 @@ mod tests {
     }
 
     /// The panel over one conversation, and what it sends to the copilot's thread.
-    struct Shown {
-        bench: Bench,
+    pub(crate) struct Shown {
+        pub(crate) bench: Bench,
         sent: mpsc::Receiver<Input>,
     }
     impl Shown {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let bench = Bench::new();
             let (commands, sent) = mpsc::channel();
             bench
@@ -808,7 +865,7 @@ mod tests {
             Self { bench, sent }
         }
         /// The thread reports one command; its card can be approved while it asks.
-        fn report(&self, card: &RunCard, shown: RunShown) {
+        pub(crate) fn report(&self, card: &RunCard, shown: RunShown) {
             let runs = if shown == RunShown::Asking {
                 vec![card.clone()]
             } else {
@@ -833,7 +890,7 @@ mod tests {
                 .state
                 .revise(|s| apply(s, Report::Views(views)));
         }
-        fn sent(&self) -> Vec<Command> {
+        pub(crate) fn sent(&self) -> Vec<Command> {
             self.sent
                 .try_iter()
                 .map(|input| match input {
@@ -842,10 +899,10 @@ mod tests {
                 })
                 .collect()
         }
-        fn has(&self, text: &str) -> bool {
+        pub(crate) fn has(&self, text: &str) -> bool {
             self.bench.texts().iter().any(|shown| shown == text)
         }
-        fn says(&self, part: &str) -> bool {
+        pub(crate) fn says(&self, part: &str) -> bool {
             self.bench.texts().iter().any(|shown| shown.contains(part))
         }
     }
@@ -856,10 +913,11 @@ mod tests {
     fn a_card_shows_everything_and_approves_once() {
         let shown = Shown::new();
         let mut asked = card("call-1");
-        asked.command = format!("echo start\n{}\necho end", "x".repeat(5000));
+        let command = format!("echo start\n{}\necho end", "x".repeat(5000));
+        asked.work = Work::Command(command.clone());
         asked.administrator = true;
         shown.report(&asked, RunShown::Asking);
-        assert!(shown.has("Run this command?") && shown.has(&asked.command));
+        assert!(shown.has("Run this command?") && shown.has(&command));
         assert!(shown.has(&asked.reason));
         assert!(shown.has("Runs as administrator (root) through sudo."));
         assert!(shown.says("3 lines, 5020 characters. Scroll to read all of it."));
@@ -1042,6 +1100,7 @@ mod tests {
             let unknown = |checked| RunShown::Unknown {
                 why,
                 output: Output::default(),
+                look: Look::NotYet,
                 checked,
             };
             shown.report(&asked, unknown(false));
@@ -1134,6 +1193,7 @@ mod tests {
                 let unknown = |output| RunShown::Unknown {
                     why,
                     output,
+                    look: Look::NotYet,
                     checked,
                 };
                 let shown = Shown::new();
@@ -1237,6 +1297,7 @@ mod tests {
             shown.push(RunShown::Unknown {
                 why,
                 output: Output::default(),
+                look: Look::NotYet,
                 checked: false,
             });
         }
@@ -1255,7 +1316,7 @@ mod tests {
             .map(RunShown::NotRun),
         );
         for shown in &shown {
-            texts.push(badge(shown).unwrap().into());
+            texts.push(badge(shown, false).unwrap().into());
             texts.push(outcome(&root, shown).unwrap());
         }
         for text in texts {

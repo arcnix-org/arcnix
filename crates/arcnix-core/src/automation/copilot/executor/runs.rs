@@ -1,4 +1,9 @@
-//! Approved commands (Octos M2b; design: Approvals, Revalidation, Commands).
+//! Approved commands and file edits (Octos M2b and M2c; design: Approvals, Revalidation, Commands,
+//! File edits).
+//!
+//! Both go the same way, told here for a command. For an edit, [`Work::Edit`], "sent" means that
+//! Arcnix may have begun to write: its card opens only on the exact change made from the real file
+//! ([`super::super::edits`]), and it ends as saved, as not changed, or as unknown.
 //!
 //! A command goes one way, each step under the executor's lock:
 //!
@@ -20,16 +25,20 @@
 //!    attempt is another call with another approval, and its card warns about this one until the
 //!    person says they checked it ([`Executor::check_runs`]). That approves nothing.
 //!
-//! The model gets a receipt: the exit code, the duration and the sizes. The output goes to the
+//! The model gets a receipt: the exit code, the duration and the sizes, or that the change was
+//! saved. The output goes to the
 //! panel only ([`Output`] cannot be serialized), and there is no way here to send it.
 use std::sync::MutexGuard;
 use std::time::SystemTime;
 
 use zeroize::{Zeroize, Zeroizing};
 
+use super::super::edits::{self, Change};
 use super::super::journal::{Finish, Journal, Operation, State as Journaled, Unresolved};
 use super::*;
 
+/// How long saving a file edit may take once it began.
+pub const SAVE_TIME: Duration = Duration::from_secs(30);
 /// Kept, besides the command's own timeout, to connect and sign in before it is sent.
 pub const RUN_PREPARE: Duration = Duration::from_secs(15);
 /// The least time the person has for a card once its account was checked. The call itself must
@@ -104,7 +113,48 @@ pub enum Asks {
     Rejected,
 }
 
-/// What the person approves: one command, on one server, once.
+/// What an approval is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Work {
+    /// The exact command line (M2b).
+    Command(String),
+    /// The exact change to one file (M2c).
+    Edit(Arc<Change>),
+}
+impl Work {
+    pub fn is_edit(&self) -> bool {
+        matches!(self, Self::Edit(_))
+    }
+    pub fn change(&self) -> Option<&Arc<Change>> {
+        match self {
+            Self::Command(_) => None,
+            Self::Edit(change) => Some(change),
+        }
+    }
+    /// What an approval binds of it.
+    fn bound(&self) -> Value {
+        match self {
+            Self::Command(command) => json!({"command": command}),
+            Self::Edit(change) => json!({"edit": change.digest()}),
+        }
+    }
+}
+
+/// How work that was not done is answered when no more is known.
+fn undone(edit: bool) -> Kind {
+    if edit { Kind::NotSaved } else { Kind::NotRun }
+}
+
+/// How work whose outcome is not known is answered.
+fn doubtful(edit: bool) -> Kind {
+    if edit {
+        Kind::SaveUnknown
+    } else {
+        Kind::OutcomeUnknown
+    }
+}
+
+/// What the person approves: one command, or one change to a file, on one server, once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunCard {
     pub call_id: String,
@@ -112,8 +162,7 @@ pub struct RunCard {
     pub op: String,
     pub session_id: String,
     pub turn_id: String,
-    /// The exact command line.
-    pub command: String,
+    pub work: Work,
     pub reason: String,
     pub administrator: bool,
     pub timeout: Duration,
@@ -121,9 +170,11 @@ pub struct RunCard {
     pub account: String,
     /// The host and SSH port of the server identity it is approved for ([`Authority`]).
     pub address: String,
+    /// That server identity.
+    pub authenticated: Option<super::super::servers::Identity>,
     /// What the account is without `administrator`, which is root in any case.
     pub privilege: Privilege,
-    /// Earlier attempts at the same command here whose outcome is not known. While there are any,
+    /// Earlier attempts at the same work here whose outcome is not known. While there are any,
     /// it cannot be approved: the person checks them first, which is a decision of its own.
     pub unresolved: Vec<Unresolved>,
     pub password: Asks,
@@ -178,16 +229,26 @@ impl PartialEq for RunTicket {
     }
 }
 
-/// The approved command line. Made only by the step that sends it, once for each approval.
-pub struct Submission(String);
+/// The approved work. Made only by the step that sends it, once for each approval.
+pub struct Submission(Work);
 impl Submission {
-    pub fn into_line(mut self) -> String {
-        std::mem::take(&mut self.0)
+    /// The command line, unless a file edit was approved.
+    pub fn into_line(mut self) -> Option<String> {
+        match &mut self.0 {
+            Work::Command(command) => Some(std::mem::take(command)),
+            Work::Edit(_) => None,
+        }
+    }
+    /// The change to save, unless a command was approved.
+    pub fn into_change(self) -> Option<Arc<Change>> {
+        self.0.change().cloned()
     }
 }
 impl Drop for Submission {
     fn drop(&mut self) {
-        self.0.zeroize();
+        if let Work::Command(command) = &mut self.0 {
+            command.zeroize();
+        }
     }
 }
 impl fmt::Debug for Submission {
@@ -210,7 +271,9 @@ pub trait RunGate: Sync {
 #[derive(Clone, Copy)]
 pub struct Run<'a> {
     identity: &'a Identity,
+    edits: Option<&'a Change>,
     administrator: bool,
+    root: Option<bool>,
     password: Option<&'a str>,
     timeout: Duration,
     ready_by: Instant,
@@ -221,13 +284,23 @@ impl<'a> Run<'a> {
     pub fn identity(&self) -> &'a Identity {
         self.identity
     }
+    /// For a file edit, the file and the version it must still be. A host may look at it before it
+    /// asks for the change with [`Self::submit`].
+    pub fn edits(&self) -> Option<(&'a str, &'a Version)> {
+        self.edits.map(|change| (change.path(), change.base()))
+    }
     pub fn administrator(&self) -> bool {
         self.administrator
+    }
+    /// Whether the card said that it runs as root, through sudo or because the account is root.
+    /// `None` if the card said that nobody could tell.
+    pub fn root(&self) -> Option<bool> {
+        self.root
     }
     pub fn password(&self) -> Option<&'a str> {
         self.password
     }
-    /// How long the command may run once sent.
+    /// How long the command may run, or the save may take, once sent.
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -263,6 +336,10 @@ pub enum RunEnd {
     Password { rejected: bool },
     /// The server reported its end.
     Finished(Finish),
+    /// The file has the approved change.
+    Applied { duration: Duration },
+    /// The edit was handed out, and ended for certain before the file was replaced.
+    Unchanged(Kind),
     /// It was sent, and what became of it is not known.
     Unknown(Doubt),
 }
@@ -276,8 +353,12 @@ pub enum Doubt {
     TimedOut,
     /// The connection ended, or the server ended the helper, before an end was reported.
     NoReport,
-    /// What the server said about its end does not agree.
+    /// What the server said about its end does not agree. For an edit: the server replaced the
+    /// file, which was something else right after.
     Conflicting,
+    /// An edit's file has the approved content, and not the mode, owner and group it had. It is no
+    /// success, and the person checks it like any other end that is not one.
+    AccessDiffers,
 }
 
 /// What a command printed, for the panel. It is not serializable, and its text shows in no log.
@@ -397,20 +478,27 @@ fn suspended(from: (Instant, SystemTime), to: (Instant, SystemTime)) -> bool {
     passed > counted + TRANSPORT_ALLOWANCE
 }
 
-/// What a command would do: the same for every attempt at it on this server, account and privilege.
-fn effect(identity: &Identity, administrator: bool, command: &str) -> String {
+/// What the work would do: the same for every attempt at it on this server and account, and for a
+/// command with the same privilege.
+fn effect(identity: &Identity, administrator: bool, work: &Work) -> String {
     let server = identity
         .authenticated
         .as_ref()
         .map(|server| server.as_str());
     let privilege = if administrator { "root" } else { "account" };
+    let (operation, privilege, exactly) = match work {
+        Work::Command(command) => ("command", privilege, json!(command)),
+        // The same file gets the same content, whoever saves it: an attempt as the account warns
+        // about one as root, and the other way around.
+        Work::Edit(change) => ("edit", "any", change.effect()),
+    };
     digest(&canonical(&json!([
         "arcnix.effect.v1",
         server,
         identity.account,
         privilege,
-        "command",
-        command
+        operation,
+        exactly
     ])))
 }
 
@@ -433,7 +521,7 @@ fn approval_digest(call: &Call, binding: &Binding, op: &str, card: &RunCard) -> 
         "op": op,
         "tool": call.name,
         "call": [call.call_id, call.session_id, call.turn_id, call.tool_call_id, call.args_digest],
-        "command": card.command,
+        "work": card.work.bound(),
         "administrator": card.administrator,
         "timeout_secs": card.timeout.as_secs(),
         "server": binding.server,
@@ -463,15 +551,46 @@ fn receipt(finish: &Finish) -> Value {
     })
 }
 
+/// What the model gets for a saved edit: nothing of the file.
+fn saved_receipt() -> Value {
+    json!({
+        "status": "saved",
+        "note": "The file has exactly the change the person approved. Its version changed: read \
+                 it again before another edit.",
+    })
+}
+
 /// What a call already in the journal is answered.
-fn journaled(state: Journaled) -> Result<Value, Kind> {
+fn journaled(state: Journaled, edit: bool) -> Result<Value, Kind> {
     match state {
         Journaled::Finished(finish) => Ok(receipt(&finish)),
+        Journaled::Applied => Ok(saved_receipt()),
+        Journaled::Unchanged => Err(Kind::NotSaved),
         Journaled::Dispatching | Journaled::Started | Journaled::Unknown | Journaled::Checked => {
-            Err(Kind::OutcomeUnknown)
+            Err(doubtful(edit))
         }
         Journaled::Prepared | Journaled::Approved | Journaled::Cancelled => Err(Kind::Cancelled),
     }
+}
+
+/// The change an edit's call asks for, made from what was just read for it. `None` for a command.
+/// It takes a while for a long file, so it is made before the executor's lock is taken.
+pub(super) fn change(args: &Args, read: &Result<Value, Kind>) -> Option<Result<Change, Kind>> {
+    let Args::Edit {
+        path,
+        version,
+        edits,
+        ..
+    } = args
+    else {
+        return None;
+    };
+    Some(read.as_ref().map_err(|kind| *kind).and_then(|read| {
+        let text = read["text"].as_str().ok_or(Kind::Failed)?.to_owned();
+        let now: Version =
+            serde_json::from_value(read["version"].clone()).map_err(|_| Kind::Failed)?;
+        edits::plan(path, version, edits, text, &now)
+    }))
 }
 
 fn journal(commands: &Commands) -> MutexGuard<'_, Journal> {
@@ -558,7 +677,10 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             .ok_or(Err(Kind::InsufficientTime))?;
         // The same call before a restart: it is answered with what became of it.
         if let Some(state) = journal(commands).occurrence(&occurrence_digest(call)) {
-            return Err(journaled(state));
+            return Err(journaled(
+                state,
+                call.name == super::super::servers::EDIT_TOOL,
+            ));
         }
         Ok((commands, address, expires))
     }
@@ -573,11 +695,13 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         args: &Args,
         now: Instant,
     ) -> Result<(Instant, Kind), Result<Value, Kind>> {
-        let Args::Run { timeout_secs, .. } = args else {
-            return Err(Err(Kind::InvalidArgs));
+        let timeout_secs = match args {
+            Args::Run { timeout_secs, .. } => *timeout_secs,
+            Args::Edit { .. } => SAVE_TIME.as_secs(),
+            _ => return Err(Err(Kind::InvalidArgs)),
         };
         let time = (now, MIN_DECISION);
-        let (.., expires) = self.may_ask(inner, call, identity, *timeout_secs, time)?;
+        let (.., expires) = self.may_ask(inner, call, identity, timeout_secs, time)?;
         let limit = inner.records[&call.call_id].received + READ_METADATA;
         let floor = expires.checked_sub(RUN_DECISION).unwrap_or(now);
         Ok(if floor <= limit {
@@ -588,13 +712,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     }
 
     /// The account of a command was read, or could not be: its card opens either way, and says
-    /// which. Nothing opens for a connection that ended or runs no commands at all.
+    /// which. Nothing opens for a connection that ended or runs no commands at all. For an edit,
+    /// `change` is what it would do to the file as just read; without one, no card opens.
     pub(super) fn account_checked(
         &self,
         inner: &mut Inner,
         call: &Call,
         ticket: &ReadTicket,
-        read: Result<Value, Kind>,
+        (read, change): (Result<Value, Kind>, Option<Result<Change, Kind>>),
         registered: bool,
         now: Instant,
     ) -> Handled {
@@ -615,27 +740,45 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             Err(Kind::NoShell) => return self.answer(inner, &call.call_id, Err(Kind::NoShell)),
             Err(_) => Privilege::Unknown,
         };
-        self.prepare_run(inner, call, ticket, privilege, now)
+        let change = match change.transpose() {
+            Ok(change) => change,
+            Err(kind) => return self.answer(inner, &call.call_id, Err(kind)),
+        };
+        self.prepare_run(inner, call, ticket, (privilege, change), now)
     }
 
-    /// Journals a command and opens its card.
+    /// Journals the work and opens its card.
     fn prepare_run(
         &self,
         inner: &mut Inner,
         call: &Call,
         ticket: &ReadTicket,
-        privilege: Privilege,
+        (privilege, change): (Privilege, Option<Change>),
         now: Instant,
     ) -> Handled {
         let identity = &ticket.identity;
-        let Args::Run {
-            command,
-            reason,
-            administrator,
-            timeout_secs,
-        } = ticket.args.clone()
-        else {
-            return self.answer(inner, &call.call_id, Err(Kind::InvalidArgs));
+        let (work, reason, administrator, timeout_secs) = match (ticket.args.clone(), change) {
+            (
+                Args::Run {
+                    command,
+                    reason,
+                    administrator,
+                    timeout_secs,
+                },
+                None,
+            ) => (Work::Command(command), reason, administrator, timeout_secs),
+            (
+                Args::Edit {
+                    reason,
+                    administrator,
+                    ..
+                },
+                Some(change),
+            ) => {
+                let work = Work::Edit(Arc::new(change));
+                (work, reason, administrator, SAVE_TIME.as_secs())
+            }
+            _ => return self.answer(inner, &call.call_id, Err(Kind::InvalidArgs)),
         };
         let time = (now, RUN_DECISION);
         let (commands, address, expires) =
@@ -645,7 +788,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             };
         let received = inner.records[&call.call_id].received;
         let timeout = Duration::from_secs(timeout_secs);
-        let effect = effect(identity, administrator, &command);
+        let effect = effect(identity, administrator, &work);
         let occurrence = occurrence_digest(call);
         let mut journal = journal(commands);
         let wall = SystemTime::now();
@@ -662,7 +805,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         };
         let Ok(op) = journal.prepared(operation, epoch(wall)) else {
             drop(journal);
-            return self.answer(inner, &call.call_id, Err(Kind::NotRun));
+            return self.answer(inner, &call.call_id, Err(undone(work.is_edit())));
         };
         let unresolved = journal.unresolved(&effect, &op, epoch(wall));
         drop(journal);
@@ -675,13 +818,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             op: op.clone(),
             session_id: call.session_id.clone(),
             turn_id: call.turn_id.clone(),
-            command,
+            work,
             reason,
             administrator,
             timeout,
             server: record.binding.server.clone(),
             account: record.binding.account.clone(),
             address,
+            authenticated: record.binding.authenticated.clone(),
             privilege,
             unresolved,
             password: Asks::NotYet,
@@ -739,7 +883,8 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             .is_err()
         {
             drop(journal);
-            return Approved::Done(self.answer(inner, call_id, Err(Kind::NotRun)));
+            let kind = undone(run.card.work.is_edit());
+            return Approved::Done(self.answer(inner, call_id, Err(kind)));
         }
         run.phase = Phase::Approved;
         run.cancel = Arc::new(AtomicBool::new(false));
@@ -804,7 +949,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             }
             journal
                 .dispatching(&run.op, seconds_now())
-                .map_err(|_| Kind::NotRun)
+                .map_err(|_| undone(run.card.work.is_edit()))
         })();
         if let Err(kind) = checked {
             // Used up: the host's end answers it, and nothing may ask for this command again.
@@ -818,7 +963,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         record.state = State::Running;
         let run = record.run.as_mut().expect("it was checked");
         run.phase = Phase::Sent;
-        Ok(Submission(run.card.command.clone()))
+        Ok(Submission(run.card.work.clone()))
     }
 
     fn run_started(&self, ticket: &RunTicket) {
@@ -834,9 +979,10 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         }
     }
 
-    /// What the ticket's approval covers, from the record as it is now: the server, the privilege
-    /// and the timeout. `None` unless the record still is what the person approved.
-    fn approved_run(&self, ticket: &RunTicket) -> Option<(Identity, bool, Duration)> {
+    /// What the ticket's approval covers, from the record as it is now: the server, and the card
+    /// with the work, the privilege and the timeout. `None` unless the record still is what the
+    /// person approved.
+    fn approved_run(&self, ticket: &RunTicket) -> Option<(Identity, RunCard)> {
         let inner = self.lock();
         let record = inner.records.get(&ticket.call_id)?;
         let run = record.run.as_ref()?;
@@ -845,10 +991,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             && Arc::ptr_eq(&run.cancel, &ticket.cancel)
             && approval_digest(&record.call, &record.binding, &run.op, &run.card)
                 == run.card.digest;
-        holds.then(|| {
-            let card = &run.card;
-            (record.binding.identity(), card.administrator, card.timeout)
-        })
+        holds.then(|| (record.binding.identity(), run.card.clone()))
     }
 
     /// Runs an approved command to its end on this thread, and answers its call. `sent` is called
@@ -866,16 +1009,23 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 self.0.run_started(self.1);
             }
         }
-        let Some((identity, administrator, timeout)) = self.approved_run(ticket) else {
+        let Some((identity, card)) = self.approved_run(ticket) else {
             let end = RunEnd::Refused(Kind::NotApproved);
             let (handled, end) = self.finish_run(ticket, end, Instant::now());
             return (handled, end, Output::default());
         };
         let run = Run {
             identity: &identity,
-            administrator,
+            edits: card.work.change().map(Arc::as_ref),
+            administrator: card.administrator,
+            root: match card.privilege {
+                _ if card.administrator => Some(true),
+                Privilege::Root => Some(true),
+                Privilege::Account => Some(false),
+                Privilege::Unknown => None,
+            },
             password: ticket.password.as_ref().map(|password| password.0.as_str()),
-            timeout,
+            timeout: card.timeout,
             ready_by: ticket.ready_by,
             cancel: &ticket.cancel,
             gate: &Gate(self, ticket, sent),
@@ -890,7 +1040,8 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
 
     /// The end of a run. Whether the command was sent is this executor's own knowledge, never the
     /// host's: one that was sent is `finished` only with the server's report and otherwise unknown,
-    /// and one that was not sent was not run, whatever the host says. Returns the end that holds.
+    /// and one that was not sent was not run, whatever the host says. An edit that was handed out
+    /// is saved or not changed only when the host says which. Returns the end that holds.
     pub fn finish_run(&self, ticket: &RunTicket, end: RunEnd, now: Instant) -> (Handled, RunEnd) {
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -908,11 +1059,14 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         else {
             return late;
         };
+        let edit = run.card.work.is_edit();
         match run.phase {
             Phase::Sent => {
                 run.phase = Phase::Ended;
                 let end = match end {
-                    RunEnd::Finished(_) | RunEnd::Unknown(_) => end,
+                    RunEnd::Finished(_) if !edit => end,
+                    RunEnd::Applied { .. } | RunEnd::Unchanged(_) if edit => end,
+                    RunEnd::Unknown(_) => end,
                     _ => RunEnd::Unknown(Doubt::NoReport),
                 };
                 let op = run.op.clone();
@@ -922,12 +1076,17 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     let mut journal = journal(commands);
                     let _ = match end {
                         RunEnd::Finished(finish) => journal.finished(&op, finish, seconds_now()),
+                        RunEnd::Applied { .. } => journal.applied(&op, seconds_now()),
+                        RunEnd::Unchanged(_) => journal.unchanged(&op, seconds_now()),
                         _ => journal.unknown(&op, seconds_now()),
                     };
                 }
                 let outcome = match &end {
                     RunEnd::Finished(finish) => Ok(receipt(finish)),
-                    _ => Err(Kind::OutcomeUnknown),
+                    RunEnd::Applied { .. } => Ok(saved_receipt()),
+                    RunEnd::Unchanged(kind) => Err(*kind),
+                    RunEnd::Unknown(Doubt::AccessDiffers) if edit => Err(Kind::AccessDiffers),
+                    _ => Err(doubtful(edit)),
                 };
                 let handled = match state {
                     State::Running => self.answer_run(inner, call_id, outcome),
@@ -938,6 +1097,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             }
             Phase::Approved => {
                 if let RunEnd::Password { rejected } = end
+                    && run.card.administrator
                     && state == State::Approved
                     && now <= run.card.expires
                 {
@@ -957,9 +1117,11 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     return (Handled::AskingRun(Box::new(card)), end);
                 }
                 let kind = match end {
+                    // A host that gave up says no more than that nothing ran.
+                    RunEnd::Refused(Kind::NotRun) => undone(edit),
                     RunEnd::Refused(kind) => kind,
-                    RunEnd::Password { .. } => Kind::SudoUnavailable,
-                    RunEnd::Finished(_) | RunEnd::Unknown(_) => Kind::NotRun,
+                    RunEnd::Password { .. } if run.card.administrator => Kind::SudoUnavailable,
+                    _ => undone(edit),
                 };
                 let handled = self.answer(inner, call_id, Err(kind));
                 (handled, RunEnd::Refused(kind))
@@ -1038,15 +1200,24 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
             .commands
             .get()
             .and_then(|commands| journal(commands).state(&run.op));
+        let edit = run.card.work.is_edit();
         Some(match (state, &record.state) {
             (
-                None | Some(Journaled::Cancelled),
+                None | Some(Journaled::Cancelled | Journaled::Unchanged),
                 State::Answered {
                     kind: Some(kind), ..
                 },
             ) => Err(*kind),
-            (Some(state), _) => journaled(state),
-            (None, _) => Err(Kind::NotRun),
+            // The journal knows it as unknown. This process knows more.
+            (
+                Some(Journaled::Unknown | Journaled::Checked),
+                State::Answered {
+                    kind: Some(Kind::AccessDiffers),
+                    ..
+                },
+            ) => Err(Kind::AccessDiffers),
+            (Some(state), _) => journaled(state, edit),
+            (None, _) => Err(undone(edit)),
         })
     }
 
@@ -1090,3 +1261,7 @@ impl Record {
 #[cfg(test)]
 #[path = "runs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "edits_tests.rs"]
+mod edits_tests;

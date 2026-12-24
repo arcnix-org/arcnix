@@ -308,7 +308,8 @@ fn start_thread(
         let supervisor = Supervisor::new(owner, settings, Keys, starter, tools)
             .with_any_provider()
             .with_changes(super::super::COPILOT_TASKS)
-            .with_commands(super::super::COPILOT_COMMANDS);
+            .with_commands(super::super::COPILOT_COMMANDS)
+            .with_edits(super::super::COPILOT_EDITS);
         serve(supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });
@@ -404,8 +405,8 @@ fn turn(
 }
 
 /// What the model receives of an allowed card: its content exactly, except that the pinned
-/// runtime masks long hexadecimal runs (here, a file's version token) as `[hex-redacted]` before
-/// the provider sees them. It may only take away: any other difference fails.
+/// runtime masks runs of 64 or more hexadecimal digits as `[hex-redacted]` before the provider sees
+/// them. It may only take away: any other difference fails.
 fn as_the_runtime_sends(card: &str) -> String {
     let mut out = String::new();
     let mut run = String::new();
@@ -414,7 +415,7 @@ fn as_the_runtime_sends(card: &str) -> String {
             run.push(c);
             continue;
         }
-        if run.len() >= 32 {
+        if run.len() >= 64 {
             out.push_str("[hex-redacted]");
         } else {
             out.push_str(&run);
@@ -1060,10 +1061,10 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         as_the_runtime_sends(&card.content),
         "exactly the preview"
     );
-    assert!(
-        allowed.contains("[hex-redacted]") && card.content.contains("\"version\":\"v1."),
-        "the runtime masks the version token: {allowed}"
-    );
+    // An edit has to name the version it read, so the runtime must leave that whole.
+    let version = |text: &str| serde_json::from_str::<Value>(text).unwrap()["version"].clone();
+    assert!(version(&allowed).is_string() && version(&allowed) == version(&card.content));
+    assert!(!allowed.contains("[hex-redacted]"), "{allowed}");
     assert!(card.content.contains(&file_mark) && card.redactions > 0);
     // F2: the report reaches the provider as previewed, counting the redactions the card shows.
     assert!(
@@ -1555,12 +1556,12 @@ fn the_preview_reads_through_the_runtime_with_consent() {
 }
 
 /// The panel over the real thread: what a person sees and presses.
-#[cfg(feature = "copilot-commands")]
+#[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
 struct Live {
     bench: crate::automation::copilot_panel::tests::Bench,
     reports: Receiver<Report>,
 }
-#[cfg(feature = "copilot-commands")]
+#[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
 impl Live {
     /// Applies the thread's reports until the panel shows `text` as a whole.
     fn until(&self, text: &str) {
@@ -1594,26 +1595,58 @@ impl Live {
     }
 }
 
-/// M2b from end to end, but for the WebView: the scripted model asks for a command, the panel's own
-/// buttons answer, and an allowed one really runs, once, over SSH in a disposable home. The model
-/// gets the receipt and never the output, until the person attaches it.
-#[cfg(feature = "copilot-commands")]
-#[test]
-#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the loopback command fixture"]
-fn a_command_is_asked_for_approved_and_run_from_the_panel() {
-    use crate::automation::copilot_panel::tests::Bench;
+/// The panel over the real thread and runtime, signed in to one server the way the app does it.
+#[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
+struct Desk {
+    live: Live,
+    provider: Provider,
+    home: tempfile::TempDir,
+    inputs: std::sync::mpsc::Sender<Input>,
+    thread: std::thread::JoinHandle<()>,
+    authenticated: servers::Identity,
+    /// The connection lasts as long as both ends.
+    _connection: Box<dyn std::any::Any>,
+}
+#[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
+impl Desk {
+    fn connected(&self, generation: Option<u64>) {
+        self.live.send(Command::Connected {
+            server: SERVER.into(),
+            generation,
+            authenticated: generation.map(|_| self.authenticated.clone()),
+        });
+    }
+    /// Has the model read the first line of `path`, which the person allows, and returns the
+    /// version token out of the result the provider received: what a real model has to name in an
+    /// edit. Nothing here makes one, because the runtime may change what it passes on.
+    #[cfg(feature = "copilot-edits")]
+    fn token_read(&self, id: &str, path: &str) -> String {
+        let args = json!({"path": path, "start": 1, "end": 1});
+        self.provider.queue(id, "arcnix.files.read", args);
+        self.live.ask();
+        self.live.until("Send this to the AI provider?");
+        self.live.bench.press("Allow");
+        settle(&self.live);
+        let result = self.provider.result(id).expect("the file's first line");
+        let result: Value = serde_json::from_str(&result).unwrap();
+        result["version"].as_str().expect("a token").to_owned()
+    }
+    /// All that is in the journal of commands and edits.
+    fn journal(&self) -> String {
+        walk(self.home.path())
+            .into_iter()
+            .filter(|path| path.ends_with("commands.jsonl"))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect()
+    }
+    fn quit(self) {
+        self.inputs.send(Input::Quit).unwrap();
+        self.thread.join().unwrap();
+    }
+}
+#[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
+fn desk(profile: &ServerProfile, password: &str, epoch: u64) -> Desk {
     let package = std::env::var_os("ARCNIX_TEST_OCTOS_PACKAGE").expect("set it");
-    let ready = std::env::var("ARCNIX_TEST_COMMAND_FIXTURE").expect("set it");
-    let ready: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
-    let addr: SocketAddr = ready["address"].as_str().unwrap().parse().unwrap();
-    assert!(addr.ip().is_loopback());
-    let account = format!("arcnix-test-panel-{}", std::process::id());
-    let root = PathBuf::from(ready["homes"].as_str().unwrap()).join(&account);
-    std::fs::create_dir(&root).unwrap();
-    let password = ready["password"].as_str().unwrap();
-    let count =
-        || std::fs::read_to_string(root.join("count")).map_or(0, |text| text.lines().count());
-
     let provider = Provider::start();
     let home = tempfile::tempdir().unwrap();
     let settings = home.path().join("config.json");
@@ -1626,16 +1659,6 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     .unwrap();
     let saved = SavedAs::of(&saved.settings.ai);
     save_key(&settings, &Keys, &saved, KEY, Account::Same).unwrap();
-    let profile = ServerProfile {
-        id: SERVER.into(),
-        name: "Command fixture".into(),
-        host: addr.ip().to_string(),
-        port: addr.port(),
-        username: account,
-        auth: AuthMethod::Password,
-        ..Default::default()
-    };
-    let epoch = 92;
     let (requests, responses) = worker::start();
     let send = |action| {
         let serial = epoch;
@@ -1650,7 +1673,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     let Update::Fingerprint(fingerprint) = receive(&responses).update else {
         panic!("a host key to trust")
     };
-    save_server(&settings, &profile, &fingerprint);
+    save_server(&settings, profile, &fingerprint);
     send(Action::Authenticate {
         login: crate::worker::Login::Manual {
             secret: zeroize::Zeroizing::new(password.into()),
@@ -1660,7 +1683,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     });
     let connected = receive(&responses).update;
     assert!(matches!(connected, Update::Connected(..)));
-    let authenticated = servers::authenticated(&profile, &fingerprint);
+    let authenticated = servers::authenticated(profile, &fingerprint);
     let base = home.path().join("apps").join("octos");
     let component = octos::install_local(&base, Path::new(&package), || Ok(())).unwrap();
     let starter = Package {
@@ -1669,7 +1692,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     };
     let (inputs, reports, thread) = start_thread(&base, &settings, starter);
     let live = Live {
-        bench: Bench::new(),
+        bench: crate::automation::copilot_panel::tests::Bench::new(),
         reports,
     };
     let mut config = ConfigStore::at(settings.clone()).load().unwrap();
@@ -1696,14 +1719,50 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
             live.bench.ui.state.revise(|s| apply(s, report));
         }
     }
-    let connected = |generation: Option<u64>| {
-        live.send(Command::Connected {
-            server: SERVER.into(),
-            generation,
-            authenticated: generation.map(|_| authenticated.clone()),
-        });
+    let desk = Desk {
+        live,
+        provider,
+        home,
+        inputs,
+        thread,
+        authenticated,
+        _connection: Box::new((requests, responses)),
     };
-    connected(Some(epoch));
+    desk.connected(Some(epoch));
+    desk
+}
+
+/// M2b from end to end, but for the WebView: the scripted model asks for a command, the panel's own
+/// buttons answer, and an allowed one really runs, once, over SSH in a disposable home. The model
+/// gets the receipt and never the output, until the person attaches it.
+#[cfg(feature = "copilot-commands")]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the loopback command fixture"]
+fn a_command_is_asked_for_approved_and_run_from_the_panel() {
+    let ready = std::env::var("ARCNIX_TEST_COMMAND_FIXTURE").expect("set it");
+    let ready: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+    let addr: SocketAddr = ready["address"].as_str().unwrap().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    let account = format!("arcnix-test-panel-{}", std::process::id());
+    let root = PathBuf::from(ready["homes"].as_str().unwrap()).join(&account);
+    std::fs::create_dir(&root).unwrap();
+    let password = ready["password"].as_str().unwrap();
+    let count =
+        || std::fs::read_to_string(root.join("count")).map_or(0, |text| text.lines().count());
+
+    let profile = ServerProfile {
+        id: SERVER.into(),
+        name: "Command fixture".into(),
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        username: account,
+        auth: AuthMethod::Password,
+        ..Default::default()
+    };
+    let epoch = 92;
+    let desk = desk(&profile, password, epoch);
+    let (live, provider) = (&desk.live, &desk.provider);
+    let connected = |generation: Option<u64>| desk.connected(generation);
     let counted = "echo ran >> \"$HOME/count\"; ";
     let queue = |id: &str, command: String, administrator: bool| {
         let args = json!({
@@ -1719,7 +1778,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     live.ask();
     live.until("Suggested command: Reason call_suggested.");
     live.until("Not run, and not waiting for approval.");
-    settle(&live);
+    settle(live);
     assert!(
         !live
             .bench
@@ -1748,7 +1807,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
 
     // Approved with several presses: it ran once, and its output is here only.
     let marker = format!("OUTPUT{}", std::process::id());
-    settle(&live);
+    settle(live);
     queue(
         "call_approved",
         format!("{counted}echo {marker}; echo oops >&2; exit 3"),
@@ -1763,7 +1822,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     live.until("Failed");
     live.until(&marker);
     live.until("oops");
-    settle(&live);
+    settle(live);
     assert_eq!(count(), 1);
     let receipt = provider.result("call_approved").expect("a receipt");
     assert!(receipt.contains("\"exit_code\":3"), "{receipt}");
@@ -1784,7 +1843,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     assert!(live.bench.types(secret));
     live.bench.press("Run as administrator");
     live.until("as-admin");
-    settle(&live);
+    settle(live);
     assert_eq!(count(), 2);
 
     // No longer waited for: what arrived may not be all, here and in the message it is attached to,
@@ -1809,7 +1868,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     std::thread::sleep(Duration::from_millis(500));
     live.bench.press("Stop waiting");
     live.until("This output may be incomplete: Arcnix does not know how the command ended.");
-    settle(&live);
+    settle(live);
     live.bench.press_last("Attach to message");
     live.until("Command output (may be incomplete)");
     assert!(!provider.received().contains(note), "only shown so far");
@@ -1819,7 +1878,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
         assert!(Instant::now() < deadline, "sent with the message");
         std::thread::sleep(Duration::from_millis(20));
     }
-    settle(&live);
+    settle(live);
     assert_eq!(count(), 3);
 
     // The connection lost while a card waits: the card closes, and nothing revives it.
@@ -1831,7 +1890,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     live.until("The connection, the settings or the copilot changed first. Nothing ran.");
     connected(Some(epoch));
     live.bench.press("Run");
-    settle(&live);
+    settle(live);
     assert_eq!(count(), 3);
 
     let received = provider.received();
@@ -1848,11 +1907,7 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
         let own = received.matches(&format!("echo {hidden}")).count();
         assert_eq!(asked, own, "{hidden} was sent");
     }
-    let journal = walk(home.path())
-        .into_iter()
-        .filter(|path| path.ends_with("commands.jsonl"))
-        .map(|path| std::fs::read_to_string(path).unwrap())
-        .collect::<String>();
+    let journal = desk.journal();
     assert!(!journal.is_empty());
     for hidden in [
         marker.as_str(),
@@ -1863,12 +1918,202 @@ fn a_command_is_asked_for_approved_and_run_from_the_panel() {
     ] {
         assert!(!journal.contains(hidden), "{hidden} is in the journal");
     }
-    inputs.send(Input::Quit).unwrap();
-    thread.join().unwrap();
+    desk.quit();
+}
+
+/// M2c from end to end, but for the WebView: the scripted model reads a file of the loopback SFTP
+/// fixture through the pinned runtime and proposes changes to it with the version token it was
+/// given, unchanged. Only the panel's own button saves one, once. The model gets a receipt and none
+/// of the lines it had not read.
+#[cfg(feature = "copilot-edits")]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the loopback SSH fixture"]
+fn a_change_is_shown_approved_and_saved_from_the_panel() {
+    let addr = std::env::var("ARCNIX_TEST_SSH_ADDR").expect("set it");
+    let addr: SocketAddr = addr.parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    let ready = std::env::var("ARCNIX_TEST_FIXTURE").expect("set it");
+    let ready: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+    let file = PathBuf::from(ready["root"].as_str().unwrap()).join("panel-edit.conf");
+    let hidden = format!("HIDDEN{}", std::process::id());
+    let before = format!("port = 80\n# {hidden}\n");
+    std::fs::write(&file, &before).unwrap();
+    let profile = ServerProfile {
+        id: SERVER.into(),
+        name: "File fixture".into(),
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        username: "arcnix".into(),
+        auth: AuthMethod::Password,
+        ..Default::default()
+    };
+    let desk = desk(&profile, "arcnix-test", 93);
+    let (live, provider) = (&desk.live, &desk.provider);
+    let queue = |id: &str| {
+        let token = desk.token_read(&format!("{id}_read"), "/panel-edit.conf");
+        let args = json!({
+            "path": "/panel-edit.conf", "version": token, "reason": format!("Reason {id}."),
+            "edits": [{"current": "port = 80\n", "replacement": "port = 8080\n"}],
+        });
+        provider.queue(id, servers::EDIT_TOOL, args);
+    };
+    let now = || std::fs::read_to_string(&file).unwrap();
+
+    queue("call_declined");
+    live.ask();
+    live.until("Reason call_declined.");
+    live.until("Save this change?");
+    live.until("    1 - port = 80");
+    live.until("    1 + port = 8080");
+    live.until(&format!("    2   # {hidden}"));
+    assert_eq!(now(), before, "the card changes nothing");
+    live.bench.press("Decline");
+    live.until("You declined it. Nothing was changed.");
+    settle(live);
+    assert_eq!(now(), before);
+
+    // Someone else changes the file while the card is open: theirs stays.
+    queue("call_conflict");
+    live.ask();
+    live.until("Reason call_conflict.");
+    live.until("Save this change?");
+    let theirs = format!("{before}# theirs\n");
+    std::fs::write(&file, &theirs).unwrap();
+    live.bench.press("Save change");
+    live.until("The file is no longer the version shown here, or is gone. Arcnix changed nothing.");
+    settle(live);
+    assert_eq!(now(), theirs);
+    let refusal = provider.result("call_conflict").expect("an answer");
+    assert!(refusal.contains("not the version you read"), "{refusal}");
+
+    queue("call_saved");
+    live.ask();
+    live.until("Reason call_saved.");
+    live.until("Save this change?");
+    for _ in 0..3 {
+        live.bench.press("Save change");
+    }
+    live.until("The file was saved with exactly this change.");
+    settle(live);
+    assert_eq!(now(), theirs.replace("80", "8080"));
+    let receipt = provider.result("call_saved").expect("a receipt");
+    assert!(receipt.contains("saved"), "{receipt}");
+    assert!(
+        !provider.received().contains(&hidden),
+        "the model never saw that line"
+    );
+    let journal = desk.journal();
+    assert!(!journal.is_empty());
+    for private in [hidden.as_str(), "8080", "panel-edit"] {
+        assert!(!journal.contains(private), "{private} is in the journal");
+    }
+    desk.quit();
+    std::fs::remove_file(file).unwrap();
+}
+
+/// M2c's saves on a real server, from the scripted model to the file: the disposable VM of
+/// tools/copilot_command_vm.py, with its sshd and sudo. The account may read root's file and not
+/// change it. Its own save fails and stays failed; the administrator's is another card, asks for
+/// sudo's password there, and saves once. The files keep who can open them.
+#[cfg(feature = "copilot-edits")]
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_PACKAGE and the disposable command VM"]
+fn an_administrators_save_goes_through_the_panel() {
+    use arcnix_core::connection::remote::PendingConnection;
+
+    let ready = std::env::var("ARCNIX_TEST_COMMAND_VM").expect("set it");
+    let ready: Value = serde_json::from_slice(&std::fs::read(ready).unwrap()).unwrap();
+    let addr: std::net::SocketAddrV4 = ready["address"].as_str().unwrap().parse().unwrap();
+    assert!(addr.ip().is_private(), "only a local VM");
+    let password = |name: &str| ready["accounts"][name].as_str().unwrap().to_owned();
+    let profile = |name: &str| ServerProfile {
+        id: SERVER.into(),
+        name: "Command VM".into(),
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        username: name.into(),
+        auth: AuthMethod::Password,
+        ..Default::default()
+    };
+    let sign_in = |name: &str| {
+        let pending = PendingConnection::open(&profile(name)).unwrap();
+        let fingerprint = pending.fingerprint().to_owned();
+        pending.authenticate(&password(name), &fingerprint).unwrap()
+    };
+    let (root, denied) = (sign_in("root"), sign_in("denied"));
+    let run = |command: String| {
+        let done = root.exec(&command).unwrap();
+        assert_eq!(done.exit_code, 0, "{command}: {}", done.stderr);
+        done.stdout
+    };
+    let dir = format!("/var/tmp/arcnix-panel-{}", std::process::id());
+    let path = format!("{dir}/app.conf");
+    // Open to all by its mode, but for the account "denied".
+    let list = "import os,pwd,struct,sys; e=lambda t,p,i=0xffffffff: struct.pack(\"<HHI\",t,p,i); os.setxattr(sys.argv[1],\"system.posix_acl_access\",struct.pack(\"<I\",2)+e(1,6)+e(2,0,pwd.getpwnam(\"denied\").pw_uid)+e(4,4)+e(16,4)+e(32,4))";
+    run(format!(
+        "mkdir -m 755 {dir} && printf 'port = 80\\n' > {path} && chmod 644 {path} && python3 -c '{list}' {path}"
+    ));
+    let now = || run(format!("stat -c '%U %a' {path}; cat {path}"));
+    let shut_out = || denied.exec(&format!("cat {path}")).unwrap().exit_code != 0;
+    assert_eq!(now(), "root 644\nport = 80\n");
+    assert!(shut_out());
+
+    let desk = desk(&profile("deploy"), &password("deploy"), 94);
+    let (live, provider) = (&desk.live, &desk.provider);
+    let queue = |id: &str, administrator: bool| {
+        let token = desk.token_read(&format!("{id}_read"), &path);
+        let args = json!({
+            "path": path, "version": token,
+            "reason": format!("Reason {id}."), "administrator": administrator,
+            "edits": [{"current": "port = 80\n", "replacement": "port = 8080\n"}],
+        });
+        provider.queue(id, servers::EDIT_TOOL, args);
+    };
+
+    queue("call_account", false);
+    live.ask();
+    live.until("Reason call_account.");
+    live.until("Save this change?");
+    live.bench.press("Save change");
+    live.until("It could not be saved. Nothing was changed.");
+    settle(live);
+    let texts = live.bench.texts();
+    assert!(!texts.iter().any(|text| text.contains("as administrator?")));
+    assert_eq!(now(), "root 644\nport = 80\n");
+
+    queue("call_root", true);
+    live.ask();
+    live.until("Reason call_root.");
+    live.until("Save this change as administrator?");
+    live.until("    1 + port = 8080");
+    live.until(&path);
+    live.bench.press("Save as administrator");
+    live.until("sudo needs the password of deploy.");
+    assert!(live.bench.types("not-the-password"));
+    live.bench.press("Save as administrator");
+    live.until("sudo did not accept that password. Nothing was changed.");
+    assert_eq!(now(), "root 644\nport = 80\n");
+    assert!(live.bench.types(&password("deploy")));
+    for _ in 0..3 {
+        live.bench.press("Save as administrator");
+    }
+    live.until("The file was saved with exactly this change.");
+    settle(live);
+    assert_eq!(now(), "root 644\nport = 8080\n");
+    assert!(shut_out(), "the account the list keeps out is still out");
+    let receipt = provider.result("call_root").expect("a receipt");
+    assert!(receipt.contains("saved"), "{receipt}");
+    let (journal, told) = (desk.journal(), provider.received());
+    assert!(journal.contains("applied") && journal.contains("unchanged"));
+    for private in [password("deploy").as_str(), "not-the-password"] {
+        assert!(!journal.contains(private) && !told.contains(private));
+    }
+    desk.quit();
+    run(format!("rm -r {dir}"));
 }
 
 /// Waits until no turn runs in the panel's conversation.
-#[cfg(feature = "copilot-commands")]
+#[cfg(any(feature = "copilot-commands", feature = "copilot-edits"))]
 fn settle(live: &Live) {
     let deadline = Instant::now() + WAIT;
     loop {

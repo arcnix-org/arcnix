@@ -907,6 +907,13 @@ class Authentication(paramiko.ServerInterface):
             text = command.decode()
             if text.startswith('# arcnix:files:helper\n'):
                 return archive_reply(self, channel, text)
+            import copilot_edit_fixture
+            if words := copilot_edit_fixture.words_of(text):
+                try:
+                    copilot_edit_fixture.reply(self, channel, Files(self, root=self.fixture_root), words)
+                finally:
+                    channel.close()
+                return
             if self.username == "arcnix-windows":
                 from server_apps_fixture import windows_inventory_reply
                 windows_inventory_reply(self, channel, text)
@@ -1650,6 +1657,8 @@ class DelayedHandle(paramiko.SFTPHandle):
 class Files(paramiko.SFTPServerInterface):
     # Windows cannot represent Linux mode bits; retain them for protocol tests.
     modes = {}
+    # Owners and groups the tests pretend a file has.
+    owners = {}
     aliases = {}
 
     @classmethod
@@ -1659,6 +1668,8 @@ class Files(paramiko.SFTPServerInterface):
             attributes.st_mode = stat.S_IFLNK | 0o777
         if str(path) in cls.modes:
             attributes.st_mode = (attributes.st_mode & ~0o7777) | cls.modes[str(path)]
+        if str(path) in cls.owners:
+            attributes.st_uid, attributes.st_gid = cls.owners[str(path)]
         return attributes
 
     @classmethod

@@ -100,15 +100,7 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
             ))
         }
         Args::Read { path, start, end } => {
-            let resolved = session.resolve_path(path).map_err(failed)?;
-            if excluded(path) || excluded(&resolved) {
-                return Err(NEVER_READ.into());
-            }
-            if resolved != *path {
-                return Err(
-                    "The path goes through a link: ask for the path it resolves to.".into(),
-                );
-            }
+            plain_path(session, path)?;
             let active = || !read.cancel.load(std::sync::atomic::Ordering::Acquire);
             let (bytes, version) = session
                 .read_versioned_file(path, read.limit, &active)
@@ -118,12 +110,32 @@ pub fn read(session: &RemoteSession, read: &Fetch<'_>) -> Result<Value, String> 
         Args::Context | Args::Terminal { .. } | Args::Draft { .. } | Args::Task { .. } => {
             Err("This tool does not read the server.".into())
         }
+        Args::Edit { path, .. } => super::server_edits::content(session, path, read),
         // Only who it would run as: the command itself never comes this way.
         Args::Run { .. } => super::server_runs::account(session, read),
     }
 }
 
 const NEVER_READ: &str = "This path is never read.";
+
+/// An edit's error when its file cannot be edited: not UTF-8 text, or over 1 MiB. Answered as
+/// [`super::executor::Kind::NotText`].
+pub const NOT_EDITABLE: &str = "The file is not text that can be edited.";
+
+/// Refuses a file's path that is never read, or that goes through a link: what is read or changed
+/// is the file the path names.
+pub(super) fn plain_path(session: &RemoteSession, path: &str) -> Result<(), String> {
+    let resolved = session
+        .resolve_path(path)
+        .map_err(|error| format!("{error:#}"))?;
+    if excluded(path) || excluded(&resolved) {
+        return Err(NEVER_READ.into());
+    }
+    if resolved != path {
+        return Err("The path goes through a link: ask for the path it resolves to.".into());
+    }
+    Ok(())
+}
 
 /// Why Ask Copilot sends nothing of a file (design: Entry points; the never-sent list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +293,10 @@ fn token_key() -> Result<&'static [u8; 32], String> {
 }
 
 /// The token of `path` at `version`: keyed, so it names the state without revealing it.
+///
+/// Its form is part of the contract with the runtime, which masks runs of 64 or more hexadecimal
+/// digits in what the model gets. The whole digest is in two groups of 32, so the model can hand it
+/// back. The dots are compared like the rest: only the exact token names the version.
 pub fn version_token(path: &str, version: &Version) -> Result<String, String> {
     let encoded = serde_json::to_vec(version).map_err(|error| error.to_string())?;
     let mut hash = Sha256::new();
@@ -290,7 +306,8 @@ pub fn version_token(path: &str, version: &Version) -> Result<String, String> {
     hash.update(&encoded);
     let digest = hash.finalize();
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!("v1.{hex}"))
+    let (first, second) = hex.split_at(32);
+    Ok(format!("v2.{first}.{second}"))
 }
 
 /// Lines of context on each side of a content range, at most (design: How consent works, step 3).
@@ -735,8 +752,17 @@ mod tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        assert_ne!(token, format!("v1.{unkeyed}"));
-        assert!(!token.contains(&"01".repeat(32)), "not the content's hash");
+        // The whole digest, in groups the runtime does not mask.
+        let groups: Vec<&str> = token.split('.').collect();
+        assert_eq!(groups[0], "v2");
+        assert_eq!(
+            groups[1..].iter().map(|g| g.len()).collect::<Vec<_>>(),
+            [32, 32]
+        );
+        let digest = groups[1..].concat();
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(digest, unkeyed);
+        assert_ne!(digest, "01".repeat(32), "not the content's hash");
     }
 
     /// A file range carries the whole lines around it as context, up to 200 lines or 16 KiB a

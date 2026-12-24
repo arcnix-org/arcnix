@@ -1,5 +1,6 @@
-//! The execution journal: what became of each command the copilot asked to run (design: Execution
-//! contract, Journal; M2b).
+//! The execution journal: what became of each command the copilot asked to run and each file edit
+//! it asked to save (design: Execution contract, Journal; M2b, M2c). Below, a command stands for
+//! both.
 //!
 //! An append-only file of JSON lines under the copilot's data. Each record is written and synced
 //! before the step it allows: `dispatching` is on the disk before a command can be sent, so a crash
@@ -9,15 +10,16 @@
 //! - **States.** `prepared` (the call arrived, before its card), `approved`, `dispatching` (the
 //!   command may be sent from here on), `started` (the server confirmed it), then one end:
 //!   `finished`, `cancelled` (never sent) or `unknown` (perhaps sent, and its result is not known).
-//!   Only the person makes an `unknown` one `checked`: they looked at what became of it. Only the
-//!   transitions in `State::may_become` are written.
+//!   A file edit ends as `applied`, or as `unchanged` when it was stopped before the file was
+//!   replaced, in place of `finished`. Only the person makes an `unknown` one `checked`: they
+//!   looked at what became of it. Only the transitions in `State::may_become` are written.
 //! - **Recovery.** Opening the journal ends what an earlier process left: `prepared` and `approved`
 //!   become `cancelled`, `dispatching` and `started` become `unknown`. Nothing is ever run again.
 //! - **Unresolved operations.** [`Journal::unresolved`] finds earlier attempts at the same effect
-//!   (server, account, privilege and exact command) whose outcome is not known, whatever
-//!   conversation they came from. They only warn; they never authorize.
-//! - **Privacy.** It keeps digests, states, times, exit codes and sizes. No command, reason,
-//!   output, conversation text or password is ever written.
+//!   (server, account, privilege and exact command, or file, version and result) whose outcome is
+//!   not known, whatever conversation they came from. They only warn; they never authorize.
+//! - **Privacy.** It keeps digests, states, times, exit codes and sizes. No command, path, file
+//!   content, reason, output, conversation text or password is ever written.
 //! - **Failing closed.** A record that cannot be written and synced is taken back and the step it
 //!   allows is refused. If it cannot be taken back, or the file is not as this journal left it, the
 //!   journal refuses every later step.
@@ -56,6 +58,10 @@ pub enum State {
     Dispatching,
     Started,
     Finished(Finish),
+    /// The file has the approved change.
+    Applied,
+    /// The edit was stopped, or refused by the server, before the file was replaced.
+    Unchanged,
     Cancelled,
     Unknown,
     /// The outcome was never reported, and the person checked it.
@@ -67,15 +73,16 @@ impl State {
     /// becomes `cancelled`.
     fn may_become(self, next: State) -> bool {
         use State::{
-            Approved, Cancelled, Checked, Dispatching, Finished, Prepared, Started, Unknown,
+            Applied, Approved, Cancelled, Checked, Dispatching, Finished, Prepared, Started,
+            Unchanged, Unknown,
         };
         matches!(
             (self, next),
             (Prepared, Approved | Cancelled)
                 // Approved again: the person entered sudo's password for the same command.
                 | (Approved, Approved | Dispatching | Cancelled)
-                | (Dispatching, Started | Finished(_) | Unknown)
-                | (Started, Finished(_) | Unknown)
+                | (Dispatching, Started | Finished(_) | Applied | Unchanged | Unknown)
+                | (Started, Finished(_) | Applied | Unchanged | Unknown)
                 | (Unknown, Checked)
         )
     }
@@ -90,7 +97,12 @@ impl State {
         match self {
             State::Prepared | State::Approved => Some(State::Cancelled),
             State::Dispatching | State::Started => Some(State::Unknown),
-            State::Finished(_) | State::Cancelled | State::Unknown | State::Checked => None,
+            State::Finished(_)
+            | State::Applied
+            | State::Unchanged
+            | State::Cancelled
+            | State::Unknown
+            | State::Checked => None,
         }
     }
 }
@@ -100,7 +112,8 @@ impl State {
 pub struct Operation {
     /// The call it came from: session, turn, tool call and arguments.
     pub occurrence: String,
-    /// What it would do: server identity, account, privilege and exact command.
+    /// What it would do: server identity, account, privilege and the exact command, or the file,
+    /// the version it was made for and the result.
     pub effect: String,
     /// The server identity.
     pub server: String,
@@ -119,6 +132,8 @@ enum Record {
     Dispatching,
     Started,
     Finished(Finish),
+    Applied,
+    Unchanged,
     Cancelled,
     Unknown,
     Checked,
@@ -132,6 +147,8 @@ impl Record {
             Self::Dispatching => State::Dispatching,
             Self::Started => State::Started,
             Self::Finished(finish) => State::Finished(*finish),
+            Self::Applied => State::Applied,
+            Self::Unchanged => State::Unchanged,
             Self::Cancelled => State::Cancelled,
             Self::Unknown => State::Unknown,
             Self::Checked => State::Checked,
@@ -333,6 +350,16 @@ impl Journal {
 
     pub fn finished(&mut self, op: &str, finish: Finish, now: u64) -> Result<()> {
         self.append(op, Record::Finished(finish), now)
+    }
+
+    /// The file has the change.
+    pub fn applied(&mut self, op: &str, now: u64) -> Result<()> {
+        self.append(op, Record::Applied, now)
+    }
+
+    /// The file was not replaced, and will not be.
+    pub fn unchanged(&mut self, op: &str, now: u64) -> Result<()> {
+        self.append(op, Record::Unchanged, now)
     }
 
     /// It was never sent, and never will be.
@@ -608,6 +635,37 @@ mod tests {
                 _ => State::Cancelled,
             };
             assert_eq!(state, Some(expected), "{fault:?}");
+        }
+    }
+
+    /// A file edit's two certain ends stay what they are, warn about nothing, and are reached only
+    /// from the step that let it be written.
+    #[test]
+    fn an_edits_certain_ends_are_kept() {
+        type End = fn(&mut Journal, &str, u64) -> Result<()>;
+        let ends: [(End, State); 2] = [
+            (Journal::applied, State::Applied),
+            (Journal::unchanged, State::Unchanged),
+        ];
+        for (end, state) in ends {
+            let dir = tempfile::tempdir().unwrap();
+            let mut journal = Journal::open(dir.path(), NOW).unwrap();
+            let approved = at(&mut journal, "a", 1);
+            assert!(end(&mut journal, &approved, NOW).is_err());
+            // Whether or not the server confirmed that it started.
+            let started = at(&mut journal, "c", 2);
+            journal.started(&started, NOW).unwrap();
+            end(&mut journal, &started, NOW).unwrap();
+            assert_eq!(journal.state(&started), Some(state));
+            let op = at(&mut journal, "b", 2);
+            end(&mut journal, &op, NOW).unwrap();
+            assert!(journal.unknown(&op, NOW).is_err());
+            assert!(journal.checked(&op, NOW).is_err());
+            assert!(journal.dispatching(&op, NOW).is_err());
+            drop(journal);
+            let journal = Journal::open(dir.path(), NOW).unwrap();
+            assert_eq!(journal.state(&op), Some(state));
+            assert!(journal.unresolved("E", "", NOW).is_empty());
         }
     }
 

@@ -1,6 +1,7 @@
 """A disposable Ubuntu VM with real sshd and sudo, for the copilot's command tests and for trying them.
 
 Run: python tools/copilot_command_vm.py up --ready artifacts/command-vm.json
+     python tools/copilot_command_vm.py samples
      python tools/copilot_command_vm.py down --ready artifacts/command-vm.json
 
 Needs Multipass (https://multipass.run). It uses one VM of a fixed name, and only one it made itself:
@@ -15,6 +16,13 @@ as root. It holds nothing but these accounts:
   root      signs in directly
   ops       has user id 0 under a name that does not say so
   opaque    an ordinary account on which the server does not tell its user id
+
+`up` and `samples` put the files to try edits on in /srv/arcnix-try as they were:
+
+  own.conf      deploy's own
+  shared.conf   deploy's own, open to all by its mode, but its access control list keeps "denied" out
+  root.conf     root's, which others can only read
+  linked.conf   deploy's own, with a hard link beside it
 """
 from __future__ import annotations
 
@@ -63,6 +71,26 @@ sshd -t
 systemctl restart ssh
 """
 
+SAMPLES = r"""set -eu
+[ "$(id -u)" = 0 ]
+umask 022
+mkdir -p /srv/arcnix-try
+cd /srv/arcnix-try
+rm -rf ./* ./.arcnix-*
+for name in own shared root linked; do
+  printf '# %s\nport = 80\nname = example\n' "$name" > "$name.conf"
+done
+ln linked.conf linked-too.conf
+chown -h deploy:deploy . own.conf shared.conf linked.conf
+python3 - <<'S'
+import os, pwd, struct
+entry = lambda tag, rights, who=0xffffffff: struct.pack("<HHI", tag, rights, who)
+denied = pwd.getpwnam("denied").pw_uid
+os.setxattr("shared.conf", "system.posix_acl_access", struct.pack("<I", 2)
+            + entry(1, 6) + entry(2, 0, denied) + entry(4, 4) + entry(16, 4) + entry(32, 4))
+S
+"""
+
 
 def multipass(*args, **kwargs):
     return subprocess.run(["multipass", *args], text=True, **kwargs)
@@ -76,6 +104,12 @@ def ours():
     return multipass("exec", NAME, "--", "test", "-e", MARK).returncode == 0
 
 
+def samples():
+    if not exists() or not ours():
+        sys.exit(f"There is no VM {NAME} of this script. Run it with `up` first.")
+    multipass("exec", NAME, "--", "sudo", "bash", "-c", SAMPLES, stdin=subprocess.DEVNULL, check=True)
+
+
 def up(ready):
     if not exists():
         multipass("launch", "24.04", "--name", NAME, "--cpus", "2", "--memory", "1G", "--disk", "5G", check=True)
@@ -86,6 +120,7 @@ def up(ready):
     # Through standard input: no password is in an argument.
     lines = "".join(f"{name}:{password}\n" for name, password in passwords.items())
     multipass("exec", NAME, "--", "sudo", "bash", "-c", SETUP, input=lines, check=True)
+    samples()
     info = json.loads(multipass("info", NAME, "--format", "json", check=True, stdout=subprocess.PIPE).stdout)
     address = info["info"][NAME]["ipv4"][0]
     ready.parent.mkdir(parents=True, exist_ok=True)
@@ -107,10 +142,13 @@ def down(ready):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=("up", "down"))
+    parser.add_argument("action", choices=("up", "samples", "down"))
     parser.add_argument("--ready", type=Path, default=Path("artifacts/command-vm.json"))
     args = parser.parse_args()
-    (up if args.action == "up" else down)(args.ready.resolve())
+    if args.action == "samples":
+        samples()
+    else:
+        (up if args.action == "up" else down)(args.ready.resolve())
 
 
 if __name__ == "__main__":

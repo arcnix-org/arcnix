@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::canonical::canonical;
+use super::edits::Found;
 use super::executor::{Fetch, Handled, Identity, Kind, Link, Output, ReadTicket, RunEnd, ToolHost};
 
 /// Reads a lane holds, the one in progress included (owner decision D2: one running, four
@@ -80,6 +81,12 @@ pub enum RunNews {
         call_id: String,
     },
     Ended(RunDone),
+    /// What the file of an edit whose outcome is unknown is now (M2c). It ends nothing.
+    Found {
+        session_id: String,
+        call_id: String,
+        found: Found,
+    },
 }
 impl RunNews {
     /// Its session and call.
@@ -92,7 +99,12 @@ impl RunNews {
             session_id,
             call_id,
             ..
-        })) = self;
+        })
+        | Self::Found {
+            session_id,
+            call_id,
+            ..
+        }) = self;
         (session_id.clone(), call_id.clone())
     }
 }

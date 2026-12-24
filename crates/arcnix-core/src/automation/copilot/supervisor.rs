@@ -142,7 +142,10 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// The journal of the commands the copilot ran, while this build runs any (M2b): shared by
     /// every host, since a command outlives the runtime that asked for it. An error is why none
     /// may run.
-    commands: Option<Result<Arc<Mutex<Journal>>, String>>,
+    commands: bool,
+    edits: bool,
+    /// Shared by commands and edits; `None` while the build allows neither.
+    journal: Option<Result<Arc<Mutex<Journal>>, String>>,
 }
 
 /// A digest of the configuration file's bytes, or `None` when it cannot be read.
@@ -181,7 +184,9 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             saved: None,
             any_provider: false,
             changes: false,
-            commands: None,
+            commands: false,
+            edits: false,
+            journal: None,
         }
     }
 
@@ -191,20 +196,35 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     /// that fails, no server registers the tool.
     #[must_use]
     pub fn with_commands(mut self, commands: bool) -> Self {
-        self.commands = commands.then(|| {
+        self.commands = commands;
+        self.with_journal()
+    }
+
+    /// Lets the copilot ask to edit files, each change on its own approval (M2c). As
+    /// [`Self::with_commands`], for the desktop's `copilot-edits` feature.
+    #[must_use]
+    pub fn with_edits(mut self, edits: bool) -> Self {
+        self.edits = edits;
+        self.with_journal()
+    }
+
+    /// Opens the journal, once, if anything this build allows needs it.
+    fn with_journal(mut self) -> Self {
+        if self.journal.is_none() && (self.commands || self.edits) {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs());
-            Journal::open(&self.layout.journal(), now)
+            let opened = Journal::open(&self.layout.journal(), now)
                 .map(|journal| Arc::new(Mutex::new(journal)))
-                .map_err(|error| format!("{error:#}"))
-        });
+                .map_err(|error| format!("{error:#}"));
+            self.journal = Some(opened);
+        }
         self
     }
 
-    /// Why commands cannot run although this build allows them.
+    /// Why commands cannot run, and edits cannot be saved, although this build allows them.
     pub fn commands_error(&self) -> Option<&str> {
-        self.commands.as_ref()?.as_ref().err().map(String::as_str)
+        self.journal.as_ref()?.as_ref().err().map(String::as_str)
     }
 
     /// Lets the copilot propose tasks (M2a, see [`super::servers::tools`]). The desktop sets it
@@ -384,9 +404,18 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             provider,
         )
         .with_changes(self.changes);
-        Ok(match &self.commands {
-            Some(Ok(journal)) => host.with_commands(Arc::clone(journal)),
-            _ => host,
+        let Some(Ok(journal)) = &self.journal else {
+            return Ok(host);
+        };
+        let host = if self.commands {
+            host.with_commands(Arc::clone(journal))
+        } else {
+            host
+        };
+        Ok(if self.edits {
+            host.with_edits(Arc::clone(journal))
+        } else {
+            host
         })
     }
 

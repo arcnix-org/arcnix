@@ -38,11 +38,13 @@ use super::args::{self, Unfit};
 use super::canonical::{args_digest, canonical, digest};
 use super::names::{Services, Unresolved};
 use super::redaction::{Ambiguous, Redactor};
+use crate::files::text_files::Version;
 
 mod runs;
 pub use runs::{
     Approval, Approved, Asks, Authority, Commands, Doubt, OUTPUT_TAIL, Output, Password, Privilege,
-    RUN_DECISION, RUN_PREPARE, Run, RunCard, RunEnd, RunGate, RunTicket, Submission,
+    RUN_DECISION, RUN_PREPARE, Run, RunCard, RunEnd, RunGate, RunTicket, SAVE_TIME, Submission,
+    Work,
 };
 
 /// The window of a call that names none: the registration's `call_timeout_ms`.
@@ -83,9 +85,9 @@ pub const M1_TOOLS: [&str; 10] = [
     "arcnix.command.draft",
 ];
 
-/// Every tool Arcnix answers: M1's, M2a's task proposal and M2b's command. A session registers
-/// those of [`super::servers::tools`].
-pub const TOOLS: [&str; 12] = [
+/// Every tool Arcnix answers: M1's, M2a's task proposal, M2b's command and M2c's file edit. A
+/// session registers those of [`super::servers::tools`].
+pub const TOOLS: [&str; 13] = [
     M1_TOOLS[0],
     M1_TOOLS[1],
     M1_TOOLS[2],
@@ -98,6 +100,7 @@ pub const TOOLS: [&str; 12] = [
     M1_TOOLS[9],
     super::servers::TASK_TOOL,
     super::servers::RUN_TOOL,
+    super::servers::EDIT_TOOL,
 ];
 
 /// How a permitted tool is gated in a session.
@@ -109,8 +112,9 @@ pub enum ToolClass {
     Content,
     /// A draft card in the panel, or a task proposal; nothing runs.
     Draft,
-    /// A command that runs once the person approved exactly it (M2b).
-    Command,
+    /// A change to the server, made once the person approved exactly it: a command (M2b) or a file
+    /// edit (M2c).
+    Change,
 }
 
 /// A server identity and the SSH connection it is reached through.
@@ -194,8 +198,34 @@ pub enum Kind {
     NotRun,
     /// The account cannot run commands as administrator.
     SudoUnavailable,
+    /// The server has no Python 3 to save a file with.
+    NoHelper,
+    /// The file has another hard link, which a save would cut off.
+    HardLinked,
+    /// The file has attributes, flags or special permissions that a save would lose.
+    Attributes,
+    /// The file system may not show who can open the file, so a save could change that unseen.
+    FileSystem,
     /// A command was sent, and its result is not known.
     OutcomeUnknown,
+    /// The file is not the version the model read, or is no longer there.
+    Conflict,
+    /// A passage of an edit is not in the file exactly once, or two of them overlap.
+    NoMatch,
+    /// A replacement would write the mark that stands for text Arcnix hid.
+    RedactedText,
+    /// The file is not text that can be edited.
+    NotText,
+    /// The change is too large to show whole, or makes the file too long.
+    ChangeTooLarge,
+    /// An edit was not saved, and the file is as it was.
+    NotSaved,
+    /// An edit was not saved: the file's mode, owner, group or attributes would not have been kept.
+    AccessNotKept,
+    /// An edit may have been saved: its result is not known.
+    SaveUnknown,
+    /// The file has the approved content, and not the mode, owner, group and attributes it had.
+    AccessDiffers,
     /// A concealed name in the arguments that Arcnix cannot fill in (see [`super::names`]).
     UnknownName,
 }
@@ -223,7 +253,19 @@ impl Kind {
             Self::NoFiles => "sftp_unavailable",
             Self::NotRun => "not_run",
             Self::SudoUnavailable => "sudo_unavailable",
-            Self::OutcomeUnknown => "outcome_unknown",
+            Self::NoHelper => "python_unavailable",
+            Self::HardLinked => "hard_linked",
+            Self::Attributes => "special_attributes",
+            Self::FileSystem => "unsupported_file_system",
+            Self::OutcomeUnknown | Self::SaveUnknown => "outcome_unknown",
+            Self::Conflict => "conflict",
+            Self::NoMatch => "no_match",
+            Self::RedactedText => "redacted_text",
+            Self::NotText => "not_text",
+            Self::ChangeTooLarge => "too_large",
+            Self::NotSaved => "not_saved",
+            Self::AccessNotKept => "permissions_not_kept",
+            Self::AccessDiffers => "saved_with_other_permissions",
             Self::UnknownName => "unknown_name",
         }
     }
@@ -235,6 +277,7 @@ impl Kind {
         match error {
             super::server_reads::NO_SHELL => Self::NoShell,
             super::server_reads::NO_FILES => Self::NoFiles,
+            super::server_tools::NOT_EDITABLE => Self::NotText,
             _ => Self::Failed,
         }
     }
@@ -272,8 +315,9 @@ impl Kind {
             }
             Self::NoShell => {
                 "This server's SSH connection runs no commands (for example, a Git-only or \
-                 SFTP-only account), so Arcnix cannot read its processes, services, disks or logs. \
-                 Do not call those tools for it again; the file tools may still work."
+                 SFTP-only account), so Arcnix cannot read its processes, services, disks or logs, \
+                 or edit its files. Do not call those tools for it again; the tools that read files \
+                 may still work."
             }
             Self::NoFiles => {
                 "This server's SSH connection offers no file access (SFTP), so Arcnix cannot list \
@@ -281,12 +325,68 @@ impl Kind {
             }
             Self::NotRun => "The command did not run: it was never sent to the server.",
             Self::SudoUnavailable => {
-                "The command did not run: this account could not become administrator on the server."
+                "Nothing was done: this account could not become administrator on the server."
+            }
+            Self::NoHelper => {
+                "The change was not saved: Arcnix needs a Linux server with Python 3 in /usr/bin to \
+                 save files. The file is as it was. Tell the person."
+            }
+            Self::HardLinked => {
+                "The change was not saved: the file has another name (a hard link), which would \
+                 keep the old content. The file is as it was. Tell the person."
+            }
+            Self::Attributes => {
+                "The change was not saved: the file has special permissions, attributes or flags \
+                 that would be lost. The file is as it was. Tell the person."
+            }
+            Self::FileSystem => {
+                "The change was not saved: the file is on a file system, such as a network share, \
+                 where Arcnix cannot make sure that who can open it stays the same. The file is as \
+                 it was. Tell the person."
             }
             Self::OutcomeUnknown => {
                 "The command was sent, but its result is not known: it may have run, or may still \
                  be running. Do not send it again. Tell the person, and suggest how to check what \
                  it did."
+            }
+            Self::Conflict => {
+                "The file is not the version you read: it changed, or is gone. Nothing was changed. \
+                 Read it again before you propose the change again."
+            }
+            Self::NoMatch => {
+                "Nothing was changed: a passage is not in the file exactly once, or two passages \
+                 overlap. Read those lines again, and copy each passage exactly, with enough of \
+                 the lines around it."
+            }
+            Self::RedactedText => {
+                "Nothing was changed: a replacement has a [redacted] mark, which stands for text \
+                 Arcnix hid from you. Leave those lines out of the edit."
+            }
+            Self::NotText => {
+                "This file cannot be edited: only UTF-8 text of at most 1 MiB with one kind of line \
+                 ending can."
+            }
+            Self::ChangeTooLarge => {
+                "Nothing was changed: the change is too large for the person to review at once, or \
+                 the file would be over 1 MiB. Make a smaller change."
+            }
+            Self::NotSaved => {
+                "The change was not saved: the file is as it was. Do not ask to save it as \
+                 administrator instead unless the person asks for that."
+            }
+            Self::AccessNotKept => {
+                "The change was not saved: the server could not keep the file's permissions, \
+                 owner, group or access control list. The file is as it was. Do not send the same change again: tell the \
+                 person."
+            }
+            Self::AccessDiffers => {
+                "The file has the approved content, but its permissions, owner, group or access \
+                 control list are not what they were. Do not send the change again, and do not try to repair it by \
+                 yourself: tell the person to check the file."
+            }
+            Self::SaveUnknown => {
+                "The change may have been saved: its result is not known. Do not send it again. \
+                 Tell the person to check the file."
             }
             Self::UnknownName => {
                 "Arcnix cannot fill in a concealed- name in these arguments. List the services \
@@ -459,7 +559,7 @@ pub enum Handled {
     Reading,
     /// A card is open for the person.
     Asking(Box<Card>),
-    /// A command's card is open for the person (M2b).
+    /// The card of a command (M2b) or a file edit (M2c) is open for the person.
     AskingRun(Box<RunCard>),
     /// The result was written: `None` with the data, or the error kind. A written result is not
     /// necessarily acknowledged by the runtime.
@@ -627,11 +727,17 @@ pub trait ToolHost: Send + Sync + 'static {
     /// trust changed, or the runtime was retired. It must not wait for a read in progress, which
     /// should then fail fast.
     fn close(&self, _link: Link, _identity: &Identity) {}
-    /// Runs one approved command on the server `run` names, on a thread of its own (M2b). The host
-    /// gets the command from [`RunGate::submit`], when the server is ready to take it, sends it at
-    /// most once, and never tries again. A host that cannot run commands refuses.
+    /// Runs one approved command, or saves one approved file edit ([`Run::edits`]), on the server
+    /// `run` names, on a thread of its own (M2b, M2c). The host gets the command from
+    /// [`RunGate::submit`], when the server is ready to take it, sends it at most once, and never
+    /// tries again. A host that cannot run commands refuses.
     fn run(&self, _run: &Run<'_>) -> (RunEnd, Output) {
         (RunEnd::Refused(Kind::NotRun), Output::default())
+    }
+    /// The version of a changed file now, for the person: read through the server's connection as
+    /// it is now, which must still be the identity the change was approved for. It blocks.
+    fn inspect(&self, _card: &RunCard) -> Result<Version, Kind> {
+        Err(Kind::NotConnected)
     }
 }
 
@@ -899,7 +1005,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                 match bound {
                     // Without the app's confirmation only after an allowed repeat, once.
                     Ok(binding)
-                        if matches!(binding.class, ToolClass::Content | ToolClass::Command)
+                        if matches!(binding.class, ToolClass::Content | ToolClass::Change)
                             && !call.confirm_required
                             && !inner.reruns.remove(&rerun) =>
                     {
@@ -979,7 +1085,8 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     )
                 }
                 // A command's card says whether the account is root: that is read first.
-                (None, Some(args @ Args::Run { .. })) => {
+                // An edit's shows the exact change, made from the file as it is now.
+                (None, Some(args @ (Args::Run { .. } | Args::Edit { .. }))) => {
                     match self.check_account_by(&inner, &call, &identity, &args, now) {
                         Ok((deadline, late)) => {
                             Ok(inner
@@ -1051,7 +1158,8 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
     /// still holds: runtime connection, server and account, SSH generation, registration,
     /// recipient, settings revision and permission. A content result becomes its card; a metadata
     /// result is answered, within the turn's bytes. What was read for a command is only whether its
-    /// account is root: its card opens with that, and nothing of it is sent.
+    /// account is root: its card opens with that, and nothing of it is sent. For a file edit it is
+    /// also the file, which only the person sees, as the change on the card.
     pub fn complete(
         &self,
         ticket: &ReadTicket,
@@ -1062,6 +1170,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         let known = self
             .host
             .known_secrets(&ticket.identity, ticket.registration.get().copied());
+        let change = runs::change(&ticket.args, &result);
         let mut inner = self.lock();
         let began = Instant::now();
         let Some(record) = inner.records.get(call_id) else {
@@ -1085,9 +1194,17 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
         }
         let call = record.call.clone();
         let args = &ticket.args;
-        if matches!(args, Args::Run { .. }) {
+        if matches!(args, Args::Run { .. } | Args::Edit { .. }) {
             let now = (now + began.elapsed()).max(Instant::now());
-            return self.account_checked(&mut inner, &call, ticket, result, known.is_some(), now);
+            let registered = known.is_some();
+            return self.account_checked(
+                &mut inner,
+                &call,
+                ticket,
+                (result, change),
+                registered,
+                now,
+            );
         }
         let result = match result {
             Ok(result) => result,
@@ -1131,7 +1248,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     return self.answer(&mut inner, call_id, Err(Kind::AmbiguousRange));
                 }
             },
-            ToolClass::Metadata | ToolClass::Draft | ToolClass::Command => redactor.value(&result),
+            ToolClass::Metadata | ToolClass::Draft | ToolClass::Change => redactor.value(&result),
         };
         // Redacted whole, then held to the tool's limits, then said how partial it is: the card
         // previews exactly what the model would get, the report included.
@@ -1143,7 +1260,7 @@ impl<H: ToolHost, S: ResultSink> Executor<H, S> {
                     ToolClass::Content => {
                         args::visible_redactions(args, &result, &fitted, redactions)
                     }
-                    ToolClass::Metadata | ToolClass::Draft | ToolClass::Command => redactions,
+                    ToolClass::Metadata | ToolClass::Draft | ToolClass::Change => redactions,
                 };
                 if class != ToolClass::Draft {
                     args::report(&mut fitted, redactions);
@@ -3107,7 +3224,10 @@ mod tests {
         const STATUS: &str = "arcnix.server.service_status";
         let rig = rig();
         with_session(&rig.executor, |state| {
-            state.tools = super::super::servers::tools(true, false);
+            state.tools = super::super::servers::tools(super::super::servers::Gates {
+                tasks: true,
+                ..Default::default()
+            });
         });
         let answers = |data: Value| rig.host.data.lock().unwrap().insert("web-01".into(), data);
         let sent = || rig.sink.results().last().unwrap()["data"].clone();
@@ -3294,7 +3414,7 @@ mod tests {
             with_session(&rig.executor, |state| {
                 if runs {
                     let tool = super::super::servers::RUN_TOOL.to_owned();
-                    state.tools.insert(tool, ToolClass::Command);
+                    state.tools.insert(tool, ToolClass::Change);
                 }
             });
             let handled = rig.deliver(&frame("S", "arcnix.command.draft", args.clone()));

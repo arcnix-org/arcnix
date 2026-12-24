@@ -1,5 +1,30 @@
 # 0.1 Validation Log
 
+## Copilot File Edits, M2c, Access and Saving as Administrator (2026-12-23)
+
+**Acceptance: passed.** The repository owner ran all seven local acceptance scenarios, with a scripted model and with a live DeepSeek model, including the version token fix below.
+
+**Automated checks** on macOS ARM64, all passed unless said otherwise: 882 core tests, 333 desktop tests in each of five feature sets, 8 edit, 11 read and 34 file tests against a loopback SFTP server (edits and files also under umask 077), 9 command tests, 9 tests against the Ubuntu VM with real sshd and sudo, 6 against the pinned Octos runtime, and the panel end to end for commands, for edits as the account, and for edits through the VM's real sudo. The 19 tests of `save_edit.py` ran in that VM. The model in these tests is scripted.
+
+- **Fixed: no edit reached its card with the pinned runtime.** Octos masks runs of 64 or more hexadecimal digits in what the model gets, and the file's version token was one. The repository owner found it with a scripted provider and with DeepSeek. The token now has the same whole digest in two groups of 32. The panel tests had made the token themselves; in them the scripted model now reads the file through Octos and names the token it received. Without the fix no card opens and they fail.
+- **Fixed: an ordinary save dropped the access control list**, so an account the list kept out could read the file afterwards. Every save now goes through `save_edit.py`, with the account's own rights unless the card said administrator. In the VM, other accounts really open the file over SSH before and after a save: the same ones can. A copy of the program that ignores the list fails 6 of its tests.
+- **Fixed: a finished save could stay `started` in the journal**, and would have come back as an unknown outcome after a restart. This affected saves as root.
+- **Fixed: the edit tests failed under umask 077.** Their files now get permissions of their own.
+- **Fixed: a save that changed the file's permissions was told as saved.** Tests cover permissions, owner or group that differ after the replacement, and ones that cannot be set before it.
+- **Fixed: text such as `⟨U+200B⟩` looked like a hidden character in the diff.** A test compares all combinations of a set of such texts and characters: no two show the same.
+- **Fixed: the edit tests did not build on Windows.** Windows CI passed on `0a33268`.
+- Through the VM's real sudo: no password, a wrong one and the right one on one card; an access control list and an attribute that stay; a hard link, the immutable flag and set-user-ID permissions that are refused, also for root itself; a conflict; a 1 MiB file; and two accounts sudo refuses. A failed save as the account did not turn into one through sudo.
+- `save_edit.py` on real files, as root and as an ordinary account: who can open the file, another owner or group, another writer at the last moment, a folder that was moved, links, a default access control list of the folder, steps that fail or only claim to work, and a file that differs after the replacement.
+- Not covered by the automated checks: a connection lost during a save on a real server, SELinux, real network file systems (their names are simulated), and servers other than Ubuntu 24.04. Lost connections are tested with commands on the VM, which use the same exchange with the server, and with edits on the loopback server.
+
+## Copilot File Edits, M2c, First Increment (2026-12-22)
+
+**Automated checks** on macOS ARM64, all passed: 871 core tests, 330 desktop tests in each of five feature sets, 7 edit, 11 read and 34 file tests against a loopback SFTP server, 9 command tests, 7 tests against the Ubuntu VM with real sshd, 6 against the pinned Octos runtime, and the panel end to end for commands and for edits. The model in these tests is scripted.
+
+- Faults are injected before and after every step of a save: a changed or removed file, a refused replacement, a lost connection before and after the replacement, contradicting reports, a journal that cannot be written, a crash, a panic, repeated calls and simultaneous approvals. The file on the server is compared with what the journal and the model were told.
+- On the VM's real OpenSSH server: an account's own file, a file of another account saved by root, a file the account may read but not replace, and a conflict. Owner, group and mode stayed.
+- Not tested: a live model, a manual run of the graphical interface, access control lists, SELinux, and servers other than Ubuntu 24.04.
+
 ## Copilot Commands and Authorization, M2b (2026-12-22)
 
 **Acceptance (Preview 2): automated integration testing at the level of the panel.** On commit `af4d734`, with a real DeepSeek model, the pinned Octos 2.1.0 runtime and an Ubuntu VM over SSH. All four scenarios passed: a command suggestion, an approved command, a declined command, and approval before a file's content is sent. It was not a manual acceptance of the graphical interface, and the repository owner did not perform one. The simplified permission model and the choice between suggesting and running worked as intended.

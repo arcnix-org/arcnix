@@ -1004,11 +1004,11 @@ impl RemoteSession {
                 && before.uid == after.uid
                 && before.gid == after.gid
                 && before.mtime == after.mtime,
-            "Remote file changed while reading; reopen it."
+            ChangedWhileRead
         );
         ensure!(
             after.is_file() && after.size == Some(bytes.len() as u64),
-            "Remote file changed while reading; reopen it."
+            ChangedWhileRead
         );
         let version = crate::files::text_files::Version {
             hash: Sha256::digest(&bytes).into(),
@@ -3320,6 +3320,16 @@ fn path_string(path: &Path) -> Result<String> {
         .map(str::to_owned)
         .context("Remote path is not valid Unicode")
 }
+/// A file was not the same before and after it was read.
+#[derive(Debug)]
+pub(crate) struct ChangedWhileRead;
+impl std::fmt::Display for ChangedWhileRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Remote file changed while reading; reopen it.")
+    }
+}
+impl std::error::Error for ChangedWhileRead {}
+
 fn remote_partial(path: &str) -> Result<String> {
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
     ensure!(

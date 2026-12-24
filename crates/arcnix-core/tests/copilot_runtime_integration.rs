@@ -18,12 +18,13 @@ use std::{fs, thread};
 use anyhow::{Context, Result, ensure};
 use arcnix_core::automation::copilot::connection::{Connection, Event};
 use arcnix_core::automation::copilot::executor::{
-    Approval, Doubt, Fetch, Identity as Reader, Output, Run, RunCard, RunEnd, ToolHost,
+    Approval, Doubt, Fetch, Identity as Reader, Output, Run, RunCard, RunEnd, ToolHost, Work,
 };
 use arcnix_core::automation::copilot::handshake::{self, Capabilities};
 use arcnix_core::automation::copilot::host::{Command, ConversationView, Done, Refusal};
 use arcnix_core::automation::copilot::journal::Finish;
 use arcnix_core::automation::copilot::runtime::{LOCKED_MARKER, Layout, Owner, child_env, command};
+use arcnix_core::automation::copilot::server_tools::version_token;
 use arcnix_core::automation::copilot::servers;
 use arcnix_core::automation::copilot::settings::{
     self, Account, Committed, Expected, KeyStore, read_committed, save_key, save_settings,
@@ -32,8 +33,10 @@ use arcnix_core::automation::copilot::supervisor::{Package, Supervisor};
 use arcnix_core::automation::copilot::worker::{Item, RunShown};
 use arcnix_core::config::model::ServerProfile;
 use arcnix_core::config::store::ConfigStore;
+use arcnix_core::files::text_files::Version;
 use arcnix_core::software::octos;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 const FAKE_KEY: &str = "fake-key-contract-a";
@@ -924,7 +927,11 @@ impl ToolHost for Runs {
         use std::sync::atomic::Ordering;
         let mut output = Output::default();
         match run.submit() {
-            Ok(command) => self.executed.lock().unwrap().push(command.into_line()),
+            Ok(command) => self
+                .executed
+                .lock()
+                .unwrap()
+                .push(command.into_line().unwrap()),
             Err(kind) => return (RunEnd::Refused(kind), output),
         }
         run.started();
@@ -945,6 +952,59 @@ impl ToolHost for Runs {
         };
         (RunEnd::Finished(finish), output)
     }
+}
+
+type Copilot<H> = Supervisor<H, Package, FakeKey>;
+type Events = Vec<mpsc::Receiver<Event>>;
+fn say<H: ToolHost>(
+    copilot: &mut Copilot<H>,
+    session: Option<String>,
+    text: &str,
+) -> Result<String> {
+    let expected = copilot
+        .destination()
+        .context("running")?
+        .expected("server-1");
+    let sent = copilot.handle(Command::Send {
+        server: "server-1".into(),
+        session,
+        text: text.into(),
+        expected,
+        context: None,
+        attachments: Vec::new(),
+    });
+    match sent {
+        Ok(Done::Shown(session)) => Ok(session),
+        other => anyhow::bail!("not sent: {other:?}"),
+    }
+}
+fn until<H: ToolHost, T>(
+    copilot: &mut Copilot<H>,
+    events: &mut Events,
+    what: &str,
+    find: impl Fn(&ConversationView) -> Option<T>,
+) -> Result<T> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        pump(copilot, events);
+        copilot.on_reads_ready();
+        if let Some(found) = copilot.views().iter().find_map(|(_, view)| find(view)) {
+            return Ok(found);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "{what} did not happen: {:?}",
+            copilot.views()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+fn approve<H: ToolHost>(copilot: &mut Copilot<H>, card: &RunCard) -> Result<Done, Refusal> {
+    copilot.handle(Command::ApproveRun(Approval {
+        call_id: card.call_id.clone(),
+        digest: card.digest.clone(),
+        password: None,
+    }))
 }
 
 /// M2b with the pinned runtime. It accepts the command's declaration and sends its calls to
@@ -987,62 +1047,14 @@ fn a_command_runs_only_on_arcnixs_own_approval() -> Result<()> {
     ensure!(copilot.handle(connected).is_ok());
     let mut events = Vec::new();
 
-    type Copilot = Supervisor<Runs, Package, FakeKey>;
-    type Events = Vec<mpsc::Receiver<Event>>;
-    fn say(copilot: &mut Copilot, session: Option<String>, text: &str) -> Result<String> {
-        let expected = copilot
-            .destination()
-            .context("running")?
-            .expected("server-1");
-        let sent = copilot.handle(Command::Send {
-            server: "server-1".into(),
-            session,
-            text: text.into(),
-            expected,
-            context: None,
-            attachments: Vec::new(),
-        });
-        match sent {
-            Ok(Done::Shown(session)) => Ok(session),
-            other => anyhow::bail!("not sent: {other:?}"),
-        }
-    }
-    fn until<T>(
-        copilot: &mut Copilot,
-        events: &mut Events,
-        what: &str,
-        find: impl Fn(&ConversationView) -> Option<T>,
-    ) -> Result<T> {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            pump(copilot, events);
-            copilot.on_reads_ready();
-            if let Some(found) = copilot.views().iter().find_map(|(_, view)| find(view)) {
-                return Ok(found);
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "{what} did not happen: {:?}",
-                copilot.views()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
     let card = |view: &ConversationView| view.runs.first().cloned();
     let ended = |view: &ConversationView| (!view.running).then_some(());
-    let approve = |copilot: &mut Copilot, card: &RunCard| {
-        copilot.handle(Command::ApproveRun(Approval {
-            call_id: card.call_id.clone(),
-            digest: card.digest.clone(),
-            password: None,
-        }))
-    };
     let count = || runs.executed.lock().unwrap().len();
 
     // Asked, then approved: once, and the model gets the receipt.
     let session = say(&mut copilot, None, "Please run it.")?;
     let first = until(&mut copilot, &mut events, "the first card", card)?;
-    assert_eq!(first.command, "touch marker-command");
+    assert_eq!(first.work, Work::Command("touch marker-command".into()));
     assert_eq!((count(), first.unresolved.len()), (0, 0));
     ensure!(approve(&mut copilot, &first).is_ok());
     until(&mut copilot, &mut events, "the first turn's end", ended)?;
@@ -1125,5 +1137,125 @@ fn a_command_runs_only_on_arcnixs_own_approval() -> Result<()> {
     assert_eq!(count(), 3);
     let journal = fs::read_to_string(layout.journal().join("commands.jsonl"))?;
     assert!(!journal.contains("marker"), "{journal}");
+    Ok(())
+}
+
+/// One file, counting its saves (M2c).
+struct File(Mutex<(String, usize)>);
+impl File {
+    fn version(&self) -> Version {
+        let text = &self.0.lock().unwrap().0;
+        Version {
+            hash: Sha256::digest(text.as_bytes()).into(),
+            size: text.len() as u64,
+            modified: Some(1),
+            mode: 0o600,
+            uid: Some(1000),
+            gid: Some(1000),
+        }
+    }
+}
+impl ToolHost for File {
+    fn fetch(&self, _: &Fetch<'_>) -> Result<Value, String> {
+        let text = self.0.lock().unwrap().0.clone();
+        Ok(json!({"text": text, "version": self.version(), "euid": 1000}))
+    }
+    fn known_secrets(&self, _: &Reader, _: Option<u64>) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    fn current_secrets(&self, _: &Reader) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+    fn run(&self, run: &Run<'_>) -> (RunEnd, Output) {
+        let end = match run.submit() {
+            Ok(submission) => {
+                let change = submission.into_change().unwrap();
+                let mut file = self.0.lock().unwrap();
+                file.0 = String::from_utf8(change.bytes().to_vec()).unwrap();
+                file.1 += 1;
+                RunEnd::Applied {
+                    duration: Duration::from_millis(1),
+                }
+            }
+            Err(kind) => RunEnd::Refused(kind),
+        };
+        (end, Output::default())
+    }
+}
+
+/// M2c with the pinned runtime. It accepts the edit's declaration, with its list of passages, and
+/// sends a call with arguments near its 64 KiB limit whole to Arcnix's own card. Nothing is saved
+/// before that card is approved, and the model gets a receipt without a word of the file. The same
+/// edit again is a conflict: the file is another version now.
+#[test]
+#[ignore = "requires ARCNIX_TEST_OCTOS_BINARY, the pinned Octos runtime"]
+fn an_edit_is_saved_only_on_arcnixs_own_approval() -> Result<()> {
+    let stub = Stub::start()?;
+    let file = Arc::new(File(Mutex::new(("port = 80\nmarker-secret\n".into(), 0))));
+    let path = "/etc/app.conf";
+    let token = version_token(path, &file.version()).map_err(anyhow::Error::msg)?;
+    let long = format!(
+        "port = 8080\n{}",
+        "# a line of the new text\n".repeat(2_400)
+    );
+    let args = json!({
+        "path": path, "version": token, "reason": "A test.",
+        "edits": [{"current": "port = 80\n", "replacement": long}],
+    });
+    let size = args.to_string().len();
+    ensure!((60_000..65_536).contains(&size), "near the limit: {size}");
+    *stub.call.lock().unwrap() = Some(("arcnix_files_edit".into(), args));
+    let root = tempfile::tempdir()?;
+    let layout = Layout::open(&root.path().join("apps").join("octos"))?;
+    let executable = binary(&layout)?;
+    let owner = Owner::acquire(&layout)?.context("the copilot is free")?;
+    settings_for(&stub, root.path())?;
+    let settings = root.path().join("settings").join("config.json");
+    save_server(&settings)?;
+    let config = ConfigStore::at(settings.clone()).load()?;
+    let identity = servers::identity(&config, &config.servers[0]).context("trusted")?;
+    let package = Package {
+        executable,
+        version: "contract".into(),
+    };
+    let mut copilot = Supervisor::new(owner, settings, FakeKey, package, Arc::clone(&file))
+        .with_any_provider()
+        .with_edits(true);
+    assert_eq!(copilot.commands_error(), None);
+    copilot.start().map_err(anyhow::Error::msg)?;
+    let connected = Command::Connected {
+        server: "server-1".into(),
+        generation: Some(1),
+        authenticated: Some(identity),
+    };
+    ensure!(copilot.handle(connected).is_ok());
+    let mut events = Vec::new();
+    let ended = |view: &ConversationView| (!view.running).then_some(());
+    let saves = || file.0.lock().unwrap().1;
+
+    let session = say(&mut copilot, None, "Please change it.")?;
+    let card = until(&mut copilot, &mut events, "the card", |view| {
+        view.runs.first().cloned()
+    })?;
+    let change = card.work.change().context("an edit")?;
+    assert_eq!((change.path(), change.counts()), (path, (2_401, 1)));
+    assert_eq!(saves(), 0);
+    ensure!(approve(&mut copilot, &card).is_ok());
+    until(&mut copilot, &mut events, "the first turn's end", ended)?;
+    assert_eq!(saves(), 1);
+    assert_eq!(file.0.lock().unwrap().0, format!("{long}marker-secret\n"));
+    let told = stub.completions().last().context("a receipt")?.text.clone();
+    assert!(told.contains("saved") && !told.contains("marker-secret"));
+
+    say(&mut copilot, Some(session), "Again.")?;
+    until(&mut copilot, &mut events, "the second turn's end", |view| {
+        assert!(view.runs.is_empty(), "no card for an old version");
+        ended(view)
+    })?;
+    let told = stub.completions().last().context("a refusal")?.text.clone();
+    assert!(told.contains("conflict"));
+    assert_eq!(saves(), 1);
+    let journal = fs::read_to_string(layout.journal().join("commands.jsonl"))?;
+    assert!(!journal.contains("marker") && !journal.contains("app.conf"));
     Ok(())
 }

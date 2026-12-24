@@ -195,6 +195,71 @@ It prepares the VM, prints the password of each account and starts the app with 
 
 When you are done, `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` deletes the VM. Delete `artifacts/m2b-preview` and the keychain entries ending in `(m2b-preview)` too.
 
+### Copilot file edits (M2c)
+
+The `copilot-edits` feature lets the copilot ask to change one text file on a server. It is off in every release, and no other feature enables it. It is a build gate and not a setting: like commands, edits have no per-server switch.
+
+**What the copilot sends.** The path, the version it read, and passages with their replacements. It never sends a whole file. Arcnix reads the real file again. The file must be the version the copilot read, and each passage must be in it exactly once. If not, no card opens, and the copilot is told to read again. A replacement with a `[redacted` mark is refused, so hidden text is never overwritten by its mark.
+
+**Approval.** The card shows the path, the account, the server with its full host and SSH port, and the exact diff of the real file. The diff may contain lines the copilot never saw. It stays in Arcnix. All of it is in the card, and a change too large for that is refused (256 KB or 4,000 lines). Characters a screen would hide are shown by their code, as a marked part of their own. The character that begins a code is itself shown as one, so text such as `⟨U+200B⟩` in the file never looks like the hidden character. **Save change** approves that card once. The card warns when the account is root, or when the server does not tell.
+
+**Saving.** A small fixed program on the server (`save_edit.py`) does every save, with the rights of the account that signed in and no others. It writes a new file beside the old one, gives it everything the old one has, and puts it in its place in one step. The file is compared with the approved version before the approval is used, when the program starts and right before that step. If it differs, nothing is written. Arcnix cannot lock the file: a change by someone else between the last comparison and the replacement would be lost, and the card says so.
+
+**Who can open the file** stays the same, or the file is left alone:
+
+- Kept, and compared before and after the replacement: permissions, owner, group, the access control list, the SELinux label and `user.*` attributes.
+- Refused, with the file as it was: anything of these the account may not set, such as another owner; a file with another hard link; set-user-ID, set-group-ID or sticky permissions; the immutable or append-only flag, or any other inode flag a new file there would not have; any other extended attribute the account can see, such as a capability or a signature; and file systems that may have access rules of their own, such as network shares and FUSE.
+
+Arcnix also reads the file again after the program says it saved. If anything differs then, the card says **Permissions differ** and that the new content is in the file. Arcnix neither repairs this nor tries again, and the same change stays blocked until you press **I checked it**.
+
+**As administrator.** The account's own rights are the default. The copilot can ask to save as administrator, for a file the account may read and not change. That is a request of its own, with its own card: the title and the button say so, and a warning says that this can change any file. A save that failed never turns into one. sudo's password is asked for on that card once sudo wants it, is used once, and goes only to sudo. The same program then runs as root. For an account that is root it runs without sudo, and the card warns of it.
+
+**Result.** The copilot gets a receipt without content. If the server does not confirm the save, the card says **Outcome unknown**. **Look at the file now** tells whether the file currently matches the approved result, the version before the edit, or neither. That never settles the earlier outcome. The same change stays blocked until you press **I checked it**, which approves nothing by itself.
+
+**Limits**
+
+- Saving needs a Linux server with Python 3 in `/usr/bin`, and an account that may run commands. There is no other way to save, because SFTP does not show access control lists. An account that only has SFTP gets no card.
+- The account must be able to read the file itself: Arcnix never reads a file through sudo for the copilot.
+- UTF-8 text of at most 1 MiB with one kind of line ending. No links, and none of the paths the copilot may not read.
+- Creating, deleting, moving and changing permissions are not available.
+- A program that has the file open keeps the old one until it opens the file again, as after a save in most editors.
+- Only root is shown `trusted.*` attributes. A save as the account cannot see that they are lost. They do not decide who can open a file.
+- A save that is killed can leave a `.arcnix-…` folder beside the file that only the account and root can open.
+
+#### How it works
+
+In `crates/arcnix-core/src/automation/copilot/`:
+
+- `server_tools.rs`: `version_token` names a file at one version. Octos masks runs of 64 or more hexadecimal digits before the model sees them, so the digest is in two groups of 32. The model must return the token exactly.
+- `edits.rs`: makes the new content and its diff together from the real file. The approval's digest covers both.
+- `executor/runs.rs`: edits use the same approval, tickets, journal and single sending step as commands.
+- `save_edit.py`: the program that saves. `server_runs.rs` starts it as it starts a command's helper: sign in, wait until it is ready, use up the approval, hand over the change once, and believe only an end that carries the random key. It saves nothing if the card said root and it is not root, or the other way round.
+- `server_edits.rs`: what the program's codes mean, and a second look at the file through SFTP. Anything but a proven end is unknown, also when you stop waiting: the program changes nothing once it sees that nobody waits, but Arcnix cannot know whether it saw that in time.
+- `journal.rs`: the same file as for commands, with the states `applied` and `unchanged`. It holds no path, content or diff.
+
+#### Tests
+
+`executor/edits_tests.rs` injects faults around every step into a simulated server. `copilot_edits_integration` checks what Arcnix makes of the program's reports against `tools/sftp_fixture.py`, where a stand-in for the program (`tools/copilot_edit_fixture.py`) can refuse, lose the connection before or after the replacement, contradict itself, or wait while another writer interferes:
+
+```bash
+python tools/sftp_fixture.py --ready artifacts/sftp-fixture.json
+ARCNIX_TEST_SSH_ADDR=127.0.0.1:<port> ARCNIX_TEST_FIXTURE=$PWD/artifacts/sftp-fixture.json cargo test --locked -p arcnix-core --test copilot_edits_integration -- --ignored --test-threads=1
+```
+
+`copilot_commands_vm` also saves files through the VM's real sshd and sudo, and has other accounts open them before and after. `save_edit.py` has tests of its own on real files, as root and as an ordinary account, with other writers and failures at each step. They need Linux and root, run in CI, and are skipped elsewhere:
+
+```bash
+sudo /usr/bin/python3 -m unittest discover -s tools -p test_copilot_save_edit.py
+```
+
+#### Trying it
+
+`python3 tools/copilot_preview.py` (see [Trying it (M2b Preview 1)](#trying-it-m2b-preview-1)) builds the app with file edits too, and puts these files into `/srv/arcnix-try` on the VM each time it starts:
+
+- `own.conf` and `shared.conf` belong to `deploy`. The access control list of `shared.conf` keeps the account `denied` out, before and after a save.
+- `root.conf` belongs to root. `deploy` can only change it with a save as administrator.
+- `linked.conf` has a hard link, so it is never saved.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.

@@ -4735,3 +4735,60 @@ Copilot 无法在这里运行命令。未运行任何内容。	The copilot canno
 Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。运行命令之前也会询问你。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command.
 Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider.
 内容由 Arcnix 读取并脱敏，尚未发送给服务商。	Read and redacted by Arcnix. Nothing has been sent to the provider yet.
+保存此更改？	Save this change?
+文件编辑	File edit
+正在请求更改文件…	Asking to change a file…
+保存更改	Save change
+以管理员身份保存此更改？	Save this change as administrator?
+以管理员身份保存	Save as administrator
+sudo 未接受该密码。未更改任何内容。	sudo did not accept that password. Nothing was changed.
+仅用于保存此更改一次。不会保存，也绝不会发送给 AI 服务商。	Used once, to save this change. It is not saved and never sent to the AI provider.
+通过 sudo 以管理员（root）身份保存，这可以更改服务器上的任何文件，包括此账户无权更改的文件。	Saves as administrator (root) through sudo, which can change any file on the server, also one this account may not change.
+权限、所有者、所属组、访问控制列表和 SELinux 标签都会保留。如果文件有硬链接，或有 Arcnix 无法保留的其他属性，则不会更改任何内容。	Permissions, owner, group, access control lists and SELinux labels are kept. If the file has hard links or anything else Arcnix cannot keep, nothing is changed.
+此账户无法在服务器上为此使用 sudo。未更改任何内容。	This account cannot use sudo for this on the server. Nothing was changed.
+为 Copilot 保存文件需要 Linux 服务器，并且 /usr/bin 中有 Python 3。未更改任何内容。	Arcnix needs a Linux server with Python 3 in /usr/bin to save files for the copilot. Nothing was changed.
+该文件所在的文件系统（例如网络共享）使 Arcnix 无法确保可打开它的人保持不变。未更改任何内容。	The file is on a file system, such as a network share, where Arcnix cannot make sure that who can open it stays the same. Nothing was changed.
+此服务器的 SSH 连接无法运行命令，而保存文件需要运行命令。未更改任何内容。	This server's SSH connection runs no commands, which saving a file needs. Nothing was changed.
+该文件有另一个名称（硬链接），该名称会保留旧内容。未更改任何内容。	The file has another name (a hard link), which would keep the old content. Nothing was changed.
+该文件具有会丢失的特殊权限、属性或标志。未更改任何内容。	The file has special permissions, attributes or flags that would be lost. Nothing was changed.
+未保存	Not saved
+文件的更改	Changes to the file
+新增行数：{added}。删除行数：{removed}。	Lines added: {added}. Lines removed: {removed}.
+文件末尾没有换行符	No line break at the end of the file
+保存之前，Arcnix 会检查文件是否仍是此处显示的版本。它无法锁定文件，因此同一时刻的其他更改可能会丢失。	Before saving, Arcnix checks that the file is still the version shown here. It cannot lock the file, so a change made at the same moment could be lost.
+正在检查服务器上的文件。尚未更改任何内容。	Checking the file on the server. Nothing was changed yet.
+正在服务器上保存文件。	Saving the file on the server.
+文件已保存，内容与此更改完全一致。	The file was saved with exactly this change.
+Arcnix 在替换文件时停止了等待。更改可能已保存。	Arcnix stopped waiting while the file was being replaced. The change may have been saved.
+服务器未及时确认保存。更改可能已保存，也可能稍后才保存。	The server did not confirm the save in time. The change may have been saved, or may still be.
+连接断开或失败之前，服务器未确认保存。更改可能已保存。	The server did not confirm the save before the connection ended or failed. The change may have been saved.
+保存之后，文件内容与批准的结果不一致。可能同时有其他更改。	After the save, the file was not the approved result. Something else may have changed it at the same time.
+你已拒绝。未更改任何内容。	You declined it. Nothing was changed.
+在替换文件之前已停止。未更改任何内容。	It was stopped before the file was replaced. Nothing was changed.
+请求已超时。未更改任何内容。	The request ran out of time. Nothing was changed.
+文件已不是此处显示的版本，或已不存在。Arcnix 未更改任何内容。	The file is no longer the version shown here, or is gone. Arcnix changed nothing.
+Copilot 无法在这里编辑文件。未更改任何内容。	The copilot cannot edit files here. Nothing was changed.
+连接、设置或 Copilot 已先发生更改。未更改任何内容。	The connection, the settings or the copilot changed first. Nothing was changed.
+服务器或 Copilot 设置已更改。未更改任何内容。	The server or copilot settings changed. Nothing was changed.
+此服务器的 SSH 连接不提供文件访问。未更改任何内容。	This server's SSH connection offers no file access. Nothing was changed.
+无法保存。未更改任何内容。	It could not be saved. Nothing was changed.
+以 root 身份保存：此账户可以更改服务器上的任何文件。	Saves as root: this account can change any file on the server.
+可能以 root 身份保存：Arcnix 无法检查此账户的权限。	May save as root: Arcnix could not check this account's privileges.
+此更改已于 {time} 发送，可能仍在保存。请等待其结束或将其停止，然后再重新保存。	This change was already sent at {time} and may still be saving. Wait for it to end, or stop it, before you save it again.
+此更改已于 {time} 发送，结果未知，可能已经保存。请先检查文件，再重新保存。	This change was already sent at {time}, and its outcome is unknown. It may have been saved. Check the file before you save it again.
+立即查看文件	Look at the file now
+正在查看文件…	Looking at the file…
+文件目前与批准的结果一致。先前的结果仍然未知。	The file currently matches the approved result. The earlier outcome is unknown.
+文件目前具有批准的内容，但其权限、所有者或所属组与编辑前不同。	The file currently has the approved content, but its permissions, owner or group are not what they were before the edit.
+权限不一致	Permissions differ
+新内容已写入文件，但其权限、所有者、所属组或访问控制列表与原来不同。Arcnix 不会尝试修复。请在服务器上检查该文件。	The new content is in the file, but its permissions, owner, group or access control list are not what they were. Arcnix does not try to repair this. Check the file on the server.
+服务器无法保留文件的权限、所有者、所属组或访问控制列表，因此 Arcnix 没有保存。未更改任何内容。	The server could not keep the file's permissions, owner, group or access control list, so Arcnix did not save. Nothing was changed.
+文件目前与编辑前的版本一致。先前的结果仍然未知。	The file currently matches the version before the edit. The earlier outcome is unknown.
+文件已变为其他内容。先前的结果仍然未知。	The file has changed to something else. The earlier outcome is unknown.
+现在无法读取文件。先前的结果仍然未知。	The file could not be read now. The earlier outcome is unknown.
+尚未更改任何内容。Arcnix 会再次显示该更改，由你决定保存或拒绝。	Nothing is changed yet. Arcnix shows you the change again, to save or decline.
+Copilot 无法运行命令或更改文件：Arcnix 无法保存相关记录。	The copilot cannot run commands or change files: Arcnix cannot keep its record of them.
+Copilot 无法更改文件：Arcnix 无法保存更改记录。	The copilot cannot change files: Arcnix cannot keep its record of the changes.
+Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。运行命令或更改文件之前也会询问你。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it runs a command or changes a file.
+Arcnix 可能会先在这台电脑上读取文件夹、文件、日志或终端内容，并遮盖其中识别出的机密。随后 Copilot 会先询问你，再把内容发送给 AI 服务商。更改文件之前也会询问你。	Arcnix may read a folder, file, log or terminal on this computer first and hide the secrets it finds. Copilot then asks before any of it is sent to the AI provider. It also asks before it changes a file.
+更改内容超出此框。滚动可查看全部内容。	The change is longer than this box. Scroll to read all of it.

@@ -195,6 +195,71 @@ python3 tools/copilot_preview.py
 
 完成后，运行 `python tools/copilot_command_vm.py down --ready artifacts/command-vm.json` 删除虚拟机，并删除 `artifacts/m2b-preview` 和以 `(m2b-preview)` 结尾的钥匙串条目。
 
+### Copilot 文件编辑（M2c）
+
+`copilot-edits` 功能让 Copilot 可以请求更改服务器上的一个文本文件。所有正式版本都不启用它，其他功能也不会启用它。它是构建开关，不是设置：与命令一样，文件编辑没有按服务器设置的开关。
+
+**Copilot 发送的内容。**路径、它读取的版本，以及若干原文片段及其替换内容，从不发送整个文件。Arcnix 会重新读取真实文件。文件必须仍是 Copilot 读取的版本，且每个片段必须恰好出现一次；否则不会打开卡片，Copilot 会被告知重新读取。包含 `[redacted` 标记的替换内容会被拒绝，因此被隐藏的文本绝不会被标记覆盖。
+
+**批准。**卡片显示路径、账户、服务器及其完整的主机和 SSH 端口，以及真实文件的确切差异。差异中可能有 Copilot 从未见过的行，这些内容只保留在 Arcnix 中。卡片包含全部差异；过大的更改会被拒绝（256 KB 或 4,000 行）。屏幕上不可见的字符以其编码显示，并单独标记。编码的起始字符本身也以编码显示，因此文件中的 `⟨U+200B⟩` 这类文字绝不会看起来像不可见字符。“保存更改”只批准该卡片一次。账户是 root，或服务器没有说明时，卡片会发出警告。
+
+**保存。**每次保存都由服务器上的一个固定小程序（`save_edit.py`）完成，它只使用登录账户自身的权限。它在原文件旁边写入新文件，把原文件的所有属性赋予新文件，再一步替换。使用批准之前、程序启动时以及替换前的最后一刻，都会将文件与已批准的版本比较。如果不一致，则不写入任何内容。Arcnix 无法锁定文件：他人在最后一次比较与替换之间所做的更改会丢失，卡片会说明这一点。
+
+**可以打开该文件的人**保持不变，否则不会改动文件：
+
+- 保留，并在替换前后核对：权限、所有者、所属组、访问控制列表、SELinux 标签和 `user.*` 属性。
+- 拒绝，文件保持不变：账户无权设置上述某一项的文件（例如所有者是其他账户）；有其他硬链接的文件；带有 setuid、setgid 或 sticky 权限的文件；带有不可更改或仅追加标志，或该处新文件不会具有的其他 inode 标志的文件；带有账户可见的其他扩展属性（例如 capability 或签名）的文件；以及位于可能有自身访问规则的文件系统（例如网络共享和 FUSE）上的文件。
+
+程序报告已保存之后，Arcnix 还会再次读取文件。如果此时有任何不同，卡片显示“权限不一致”，并说明新内容已写入文件。Arcnix 不会修复，也不会重试；在你点击“我已检查”之前，同一更改不能再次批准。
+
+**以管理员身份保存。**默认只使用账户自身的权限。对于账户可读但无权更改的文件，Copilot 可以请求以管理员身份保存。这是单独的请求，有单独的卡片：标题和按钮都会写明，并警告这可以更改任何文件。失败的保存绝不会自动变为管理员保存。sudo 需要密码时，会在该卡片上询问；密码只使用一次，只发送给 sudo。此时同一程序以 root 身份运行。账户本身是 root 时，不经过 sudo，卡片会发出警告。
+
+**结果。**Copilot 得到不含内容的回执。如果服务器没有确认保存，卡片显示“结果未知”。“立即查看文件”会说明文件目前与批准的结果一致、与编辑前的版本一致，还是两者都不是，但这绝不会确定先前的结果。在你点击“我已检查”之前，同一更改不能再次批准；这一步本身不批准任何内容。
+
+**限制**
+
+- 保存需要 Linux 服务器、`/usr/bin` 中的 Python 3，以及可以运行命令的账户。没有其他保存方式，因为 SFTP 不显示访问控制列表。只有 SFTP 的账户不会看到卡片。
+- 账户自身必须能读取该文件：Arcnix 绝不会为 Copilot 通过 sudo 读取文件。
+- 仅限不超过 1 MiB、只使用一种换行符的 UTF-8 文本。不支持链接，也不支持 Copilot 不能读取的路径。
+- 不支持创建、删除、移动文件或更改权限。
+- 已打开该文件的程序在重新打开之前仍使用旧文件，与大多数编辑器保存后相同。
+- 只有 root 能看到 `trusted.*` 属性。以账户身份保存时无法发现它们会丢失。它们不决定谁可以打开文件。
+- 如果保存被强制终止，原文件旁边可能会留下一个 `.arcnix-…` 文件夹，只有该账户和 root 能打开。
+
+#### 工作原理
+
+位于 `crates/arcnix-core/src/automation/copilot/`：
+
+- `server_tools.rs`：`version_token` 标识文件的某一版本。Octos 会在模型看到之前屏蔽连续 64 位或更长的十六进制数字，因此摘要分为两组，每组 32 位。模型必须原样返回该令牌。
+- `edits.rs`：根据真实文件同时生成新内容及其差异。批准的摘要同时涵盖两者。
+- `executor/runs.rs`：文件编辑与命令使用相同的批准、凭据、日志和唯一的发送步骤。
+- `save_edit.py`：执行保存的程序。`server_runs.rs` 启动它的方式与命令的辅助程序相同：先登录，等待其就绪，用掉批准，只交付一次更改，并且只相信带有随机密钥的结果。如果卡片说明以 root 身份保存而它不是 root，或者相反，它不保存任何内容。
+- `server_edits.rs`：解释程序返回的代码，并通过 SFTP 再次查看文件。没有得到证实的结果一律视为未知，你停止等待时也是如此：程序发现无人等待时不会更改任何内容，但 Arcnix 无法知道它是否及时发现。
+- `journal.rs`：与命令共用同一文件，增加 `applied` 和 `unchanged` 状态，不包含路径、内容或差异。
+
+#### 测试
+
+`executor/edits_tests.rs` 在模拟服务器的每个步骤前后注入故障。`copilot_edits_integration` 通过 `tools/sftp_fixture.py` 检查 Arcnix 如何处理程序的报告。其中的替身程序（`tools/copilot_edit_fixture.py`）可以拒绝保存、在替换之前或之后断开连接、给出矛盾的报告，或在其他写入者介入时等待：
+
+```bash
+python tools/sftp_fixture.py --ready artifacts/sftp-fixture.json
+ARCNIX_TEST_SSH_ADDR=127.0.0.1:<port> ARCNIX_TEST_FIXTURE=$PWD/artifacts/sftp-fixture.json cargo test --locked -p arcnix-core --test copilot_edits_integration -- --ignored --test-threads=1
+```
+
+`copilot_commands_vm` 还会通过虚拟机的真实 sshd 和 sudo 保存文件，并让其他账户在保存前后打开这些文件。`save_edit.py` 有自己的测试，以 root 和普通账户身份使用真实文件，并在每个步骤模拟其他写入者和故障。这些测试需要 Linux 和 root，在 CI 中运行，在其他环境中跳过：
+
+```bash
+sudo /usr/bin/python3 -m unittest discover -s tools -p test_copilot_save_edit.py
+```
+
+#### 试用
+
+`python3 tools/copilot_preview.py`（见[试用（M2b Preview 1）](#试用m2b-preview-1)）构建的应用也包含文件编辑，并在每次启动时将以下文件放入虚拟机的 `/srv/arcnix-try`：
+
+- `own.conf` 和 `shared.conf` 属于 `deploy`。`shared.conf` 的访问控制列表在保存前后都不允许账户 `denied` 打开它。
+- `root.conf` 属于 root。`deploy` 只能通过以管理员身份保存来更改它。
+- `linked.conf` 有硬链接，因此绝不会保存。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

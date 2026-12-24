@@ -19,6 +19,10 @@
 //!   given; it only says so, and the person supplies any password in the task dialog. The script
 //!   has no `{{` either: Arcnix's scripts read `{{name}}` as a parameter to fill in, and the task
 //!   dialog shows a proposal exactly as it was written.
+//! - A file edit (M2c) has the file's path and version token, a one-line reason and 1 to
+//!   [`EDITS_MAX`] passages with their replacements, whose texts may hold anything but NUL and
+//!   carriage returns: its card shows hidden characters by their codes. All its arguments together
+//!   are at most [`EDIT_ARGS_MAX_BYTES`], the runtime's own limit.
 //!
 //! [`fit`] then holds each result to its tool's limits, after redaction: the line count asked for,
 //! the tool's byte limit and the result limit with its 1 KiB margin. Logs and terminals keep their
@@ -30,6 +34,7 @@ use std::fmt;
 use serde_json::{Map, Value};
 
 use super::canonical::canonical;
+use super::edits::Edit;
 
 /// `arcnix.server.logs`: lines returned when `lines` is not given, and the most it may ask for.
 pub const LOG_LINES_DEFAULT: u64 = 100;
@@ -63,6 +68,9 @@ pub const SCRIPT_MAX_BYTES: usize = 8_192;
 /// How long a command may run, in seconds, when the call does not say, and at most (M2b).
 pub const RUN_SECS_DEFAULT: u64 = 30;
 pub const RUN_SECS_MAX: u64 = 120;
+/// The passages one file edit may change, and all of its arguments, encoded, at most (M2c).
+pub const EDITS_MAX: usize = 64;
+pub const EDIT_ARGS_MAX_BYTES: usize = 65_536;
 /// A file version token, at most.
 pub const VERSION_MAX_BYTES: usize = 128;
 /// A text field of a service's status, at most.
@@ -134,6 +142,15 @@ pub enum Args {
         administrator: bool,
         timeout_secs: u64,
     },
+    /// Passages of one file to replace once the person approved the exact change (M2c).
+    Edit {
+        path: String,
+        /// The version token of the file as it was read.
+        version: String,
+        edits: Vec<Edit>,
+        reason: String,
+        administrator: bool,
+    },
 }
 
 impl Args {
@@ -152,6 +169,7 @@ impl Args {
             Self::Draft { .. } => "arcnix.command.draft",
             Self::Task { .. } => super::servers::TASK_TOOL,
             Self::Run { .. } => super::servers::RUN_TOOL,
+            Self::Edit { .. } => super::servers::EDIT_TOOL,
         }
     }
 
@@ -165,7 +183,7 @@ impl Args {
             | Self::Disks
             | Self::Logs { .. }
             | Self::Run { .. } => Needs::Commands,
-            Self::List { .. } | Self::Read { .. } => Needs::Files,
+            Self::List { .. } | Self::Read { .. } | Self::Edit { .. } => Needs::Files,
             Self::Context | Self::Terminal { .. } | Self::Draft { .. } | Self::Task { .. } => {
                 Needs::Neither
             }
@@ -232,6 +250,7 @@ fn declared(tool: &str) -> Option<&'static [&'static str]> {
         "arcnix.command.draft" => &["command", "reason"],
         "arcnix.task.propose" => &["name", "purpose", "script", "administrator"],
         "arcnix.server.run" => &["command", "reason", "administrator", "timeout_secs"],
+        "arcnix.files.edit" => &["path", "version", "edits", "reason", "administrator"],
         _ => return None,
     })
 }
@@ -297,6 +316,18 @@ pub fn parse(tool: &str, args: &Value) -> Result<Args, Invalid> {
             administrator: fields.boolean("administrator")?.unwrap_or(false),
             timeout_secs: fields.count("timeout_secs", RUN_SECS_DEFAULT, RUN_SECS_MAX)?,
         },
+        "arcnix.files.edit" => {
+            if canonical(args).len() > EDIT_ARGS_MAX_BYTES {
+                return Err(Invalid::TooLong("edits"));
+            }
+            Args::Edit {
+                path: required(fields.path("path")?, "path")?,
+                version: required(fields.text("version", VERSION_MAX_BYTES)?, "version")?,
+                edits: required(fields.edits("edits")?, "edits")?,
+                reason: required(fields.text("reason", REASON_MAX_BYTES)?, "reason")?,
+                administrator: fields.boolean("administrator")?.unwrap_or(false),
+            }
+        }
         _ => return Err(Invalid::UnknownTool),
     })
 }
@@ -307,7 +338,7 @@ fn required<T>(value: Option<T>, field: &'static str) -> Result<T, Invalid> {
 
 /// Characters no argument may hold: controls (line breaks, tabs, ESC, NUL) and the invisible
 /// formatting characters that can make a line read differently from what it is.
-fn hidden(c: char) -> bool {
+pub(super) fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{200B}'..='\u{200F}'
@@ -364,6 +395,42 @@ impl Fields<'_> {
             Some(Value::Bool(value)) => Ok(Some(*value)),
             Some(_) => Err(Invalid::Type(field)),
         }
+    }
+
+    /// Passages of a file and their replacements: 1 to [`EDITS_MAX`] of them, each a passage that
+    /// is not empty and the text for it, which may be.
+    fn edits(&self, field: &'static str) -> Result<Option<Vec<Edit>>, Invalid> {
+        let Some(value) = self.0.get(field) else {
+            return Ok(None);
+        };
+        let list = value.as_array().ok_or(Invalid::Type(field))?;
+        if list.is_empty() || list.len() > EDITS_MAX {
+            return Err(Invalid::Range(field));
+        }
+        let edits = list.iter().map(|edit| {
+            let edit = edit.as_object().ok_or(Invalid::Type(field))?;
+            let known = |key: &&String| !matches!(key.as_str(), "current" | "replacement");
+            if let Some(other) = edit.keys().find(known) {
+                return Err(Invalid::Unknown(other.clone()));
+            }
+            let text = |key: &'static str| {
+                let text = edit.get(key).ok_or(Invalid::Missing(key))?;
+                let text = text.as_str().ok_or(Invalid::Type(key))?;
+                if text.contains(['\0', '\r']) {
+                    return Err(Invalid::Characters(key));
+                }
+                Ok(text.to_owned())
+            };
+            let (current, replacement) = (text("current")?, text("replacement")?);
+            if current.is_empty() {
+                return Err(Invalid::Empty("current"));
+            }
+            Ok(Edit {
+                current,
+                replacement,
+            })
+        });
+        edits.collect::<Result<_, _>>().map(Some)
     }
 
     /// A systemd unit name: letters, digits and `:_.@\-`, not starting with `-`.
@@ -605,7 +672,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [&str; 12] = super::super::executor::TOOLS;
+    const ALL: [&str; 13] = super::super::executor::TOOLS;
 
     /// F2: every partial view says so, and nothing else does.
     #[test]
@@ -690,6 +757,12 @@ mod tests {
             "arcnix.server.run" => json!({
                 "command": "systemctl restart nginx",
                 "reason": "It stopped after the certificate was renewed.",
+            }),
+            "arcnix.files.edit" => json!({
+                "path": "/etc/nginx/nginx.conf",
+                "version": "v2.00.ff",
+                "edits": [{"current": "listen 80;", "replacement": "listen 8080;"}],
+                "reason": "The port is taken.",
             }),
             _ => json!({}),
         }
@@ -1087,6 +1160,119 @@ mod tests {
                 Err(Invalid::Unknown(field.into())),
                 "{field}"
             );
+        }
+    }
+
+    /// An edit names passages only: no whole content, no other server, nothing it does not declare.
+    /// Its texts may be of any length up to the runtime's limit on all arguments.
+    #[test]
+    fn an_edit_is_a_list_of_passages() {
+        let tool = "arcnix.files.edit";
+        let with = |field: &str, value: Value| {
+            let mut args = valid(tool);
+            args[field] = value;
+            parse(tool, &args)
+        };
+        let one = |current: Value, replacement: Value| {
+            with(
+                "edits",
+                json!([{"current": current, "replacement": replacement}]),
+            )
+        };
+        let Ok(Args::Edit {
+            edits,
+            administrator,
+            ..
+        }) = one(json!("a\n\tb"), json!(""))
+        else {
+            panic!("lines, tabs and deleting are fine")
+        };
+        assert!(!administrator, "only when it says so");
+        let asked = with("administrator", json!(true));
+        assert!(matches!(
+            asked,
+            Ok(Args::Edit {
+                administrator: true,
+                ..
+            })
+        ));
+        assert_eq!(
+            (edits[0].current.as_str(), edits[0].replacement.as_str()),
+            ("a\n\tb", "")
+        );
+        assert!(
+            one(json!("a\u{202E}"), json!("b")).is_ok(),
+            "the card shows it"
+        );
+        for (result, invalid) in [
+            (one(json!(""), json!("x")), Invalid::Empty("current")),
+            (
+                one(json!("a\r\nb"), json!("x")),
+                Invalid::Characters("current"),
+            ),
+            (
+                one(json!("a"), json!("x\0")),
+                Invalid::Characters("replacement"),
+            ),
+            (one(json!(1), json!("x")), Invalid::Type("current")),
+            (one(json!("a"), Value::Null), Invalid::Type("replacement")),
+            (with("edits", json!([])), Invalid::Range("edits")),
+            (with("edits", json!("text")), Invalid::Type("edits")),
+            (with("edits", json!(["text"])), Invalid::Type("edits")),
+            (
+                with("edits", json!([{"current": "a"}])),
+                Invalid::Missing("replacement"),
+            ),
+            (
+                with(
+                    "edits",
+                    json!([{"current": "a", "replacement": "b", "all": true}]),
+                ),
+                Invalid::Unknown("all".into()),
+            ),
+            (
+                with("path", json!("etc/passwd")),
+                Invalid::NotAbsolute("path"),
+            ),
+            (
+                with("path", json!("/etc/a\nb")),
+                Invalid::Characters("path"),
+            ),
+            (
+                with("content", json!("all of it")),
+                Invalid::Unknown("content".into()),
+            ),
+            (
+                with("administrator", json!("yes")),
+                Invalid::Type("administrator"),
+            ),
+            (
+                with("sudo_password", json!("x")),
+                Invalid::Unknown("sudo_password".into()),
+            ),
+        ] {
+            assert_eq!(result, Err(invalid));
+        }
+        let many = |n: usize| {
+            let edit = json!({"current": "a", "replacement": "b"});
+            with("edits", vec![edit; n].into())
+        };
+        assert!(many(EDITS_MAX).is_ok());
+        assert_eq!(many(EDITS_MAX + 1), Err(Invalid::Range("edits")));
+        // To the byte, as the runtime counts them.
+        let empty = canonical(&{
+            let mut args = valid(tool);
+            args["edits"] = json!([{"current": "a", "replacement": ""}]);
+            args
+        });
+        let room = EDIT_ARGS_MAX_BYTES - empty.len();
+        assert!(one(json!("a"), json!("x".repeat(room))).is_ok());
+        let over = one(json!("a"), json!("x".repeat(room + 1)));
+        assert_eq!(over, Err(Invalid::TooLong("edits")));
+        for field in ["path", "version", "edits", "reason"] {
+            let mut args = valid(tool);
+            args.as_object_mut().unwrap().remove(field);
+            assert_eq!(parse(tool, &args), Err(Invalid::Missing(field)));
         }
     }
 

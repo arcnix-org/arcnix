@@ -7,8 +7,8 @@
 //! - **Signing in comes first.** For an administrator the helper runs through sudo: it is ready
 //!   only once sudo accepted the account. A wrong password or a refusal ends before there is a
 //!   command.
-//! - **One step sends it.** The command line exists here only after [`RunGate::submit`] returned
-//!   it, when the helper is ready. That step revalidates everything and writes the journal first.
+//! - **One step sends it.** The command line exists here only after [`Run::submit`] returned it,
+//!   when the helper is ready. That step revalidates everything and writes the journal first.
 //! - **A line cut short does not run.** The helper runs nothing unless it read a whole line.
 //! - **An end must be proven.** The command shares the helper's stderr, and can find the name its
 //!   reports carry in the process list. So with the command line the helper reads a random key,
@@ -32,7 +32,7 @@ use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::executor::{Doubt, Fetch, Kind, Output, Run, RunEnd};
+use super::executor::{Doubt, Fetch, Kind, Output, Run, RunEnd, Submission};
 use super::journal::Finish;
 use crate::automation::administrator::{Access, password_valid, sudo_refusal};
 use crate::automation::remote_tasks::quote;
@@ -56,6 +56,14 @@ const AS_ACCOUNT: &str = r#"exec sh -c "$2" arcnix-copilot-run "$1" "${SHELL:-/b
 /// Starts [`HELPER`] as root, through sudo unless the account is root. sudo speaks English, so its
 /// refusals can be told apart; the command gets the server's own language.
 const AS_ADMINISTRATOR: &str = r#"if [ "$(id -u)" = 0 ]; then exec sh -c "$2" arcnix-copilot-run "$1" /bin/sh; fi; command -v sudo >/dev/null 2>&1 || { printf "<%s nosudo>" "$1" >&2; exit 126; }; LC_ALL=C; export LC_ALL; exec sudo -S -p "<$1 password>" -- sh -c "unset LC_ALL; $2" arcnix-copilot-run "$1" /bin/sh"#;
+
+/// Starts the program that saves a file edit ([`super::server_edits`]) as the account: `$2` is its
+/// loader and `$3` the program. Nothing of the edit is in it. The system's own Python runs it,
+/// which reads nothing of the account's.
+const SAVE_AS_ACCOUNT: &str = r#"[ "$(uname -s)" = Linux ] && [ -x /usr/bin/python3 ] || { printf "<%s nopython>" "$1" >&2; exit 126; }; exec /usr/bin/python3 -I -c "$2" "$1" "$3""#;
+/// Starts it as root, asking sudo as for a command.
+const SAVE_AS_ADMINISTRATOR: &str = r#"[ "$(uname -s)" = Linux ] && [ -x /usr/bin/python3 ] || { printf "<%s nopython>" "$1" >&2; exit 126; }; if [ "$(id -u)" = 0 ]; then exec /usr/bin/python3 -I -c "$2" "$1" "$3"; fi; command -v sudo >/dev/null 2>&1 || { printf "<%s nosudo>" "$1" >&2; exit 126; }; LC_ALL=C; export LC_ALL; exec sudo -S -p "<$1 password>" -- /usr/bin/python3 -I -c "$2" "$1" "$3""#;
+const LOADER: &str = "import base64,sys;exec(base64.b64decode(sys.argv[2]))";
 
 /// Prints the effective user id a command of this account runs with. The system's own `id` comes
 /// first, whatever the account put in its PATH.
@@ -109,11 +117,29 @@ fn launcher(name: &str, administrator: bool) -> String {
     )
 }
 
+fn save_launcher(name: &str, administrator: bool, program: &str) -> String {
+    use base64::Engine as _;
+    let outer = if administrator {
+        SAVE_AS_ADMINISTRATOR
+    } else {
+        SAVE_AS_ACCOUNT
+    };
+    let program = base64::engine::general_purpose::STANDARD.encode(program);
+    format!(
+        "sh -c {} arcnix-copilot-run {} {} {}",
+        quote(outer),
+        quote(name),
+        quote(LOADER),
+        quote(&program)
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Report {
     /// sudo asks for the password.
     Password,
     NoSudo,
+    NoPython,
     Ready,
     Started,
     /// The command ended, proven with the run's key.
@@ -159,6 +185,7 @@ impl Reports {
         Some(match body {
             "password" => Report::Password,
             "nosudo" => Report::NoSudo,
+            "nopython" => Report::NoPython,
             "ready" => Report::Ready,
             "started" => Report::Started,
             _ => return None,
@@ -223,7 +250,7 @@ struct Progress {
     /// Why it ended before the command was sent.
     refused: Option<RunEnd>,
     preamble: Vec<u8>,
-    /// When [`RunGate::submit`] returned the command. From here on it may have run.
+    /// When [`Run::submit`] returned the command. From here on it may have run.
     submitted: Option<Instant>,
     finished: Option<(i32, Instant)>,
     /// Two proven ends that differ.
@@ -241,6 +268,31 @@ fn random() -> Option<String> {
 /// Runs `run` through `session`, which serves nothing else. Returns how it ended and what it
 /// printed, which stays in Arcnix.
 pub(super) fn run(session: &RemoteSession, run: &Run<'_>) -> (RunEnd, Output) {
+    let launch = |name: &str| launcher(name, run.administrator());
+    exchange(session, run, &launch, &Submission::into_line)
+}
+
+/// Has `program` save the file edit `run`, through sudo only for an administrator's. It is started
+/// and proves its end as a command's helper does: [`RunEnd::Finished`] has its own code. `request`
+/// makes the one line it reads, once it is ready.
+pub(super) fn save(
+    session: &RemoteSession,
+    run: &Run<'_>,
+    program: &str,
+    request: &dyn Fn(Submission) -> Option<String>,
+) -> RunEnd {
+    let launch = |name: &str| save_launcher(name, run.administrator(), program);
+    exchange(session, run, &launch, request).0
+}
+
+/// Starts what `launch` makes for the run's name, and gives it the line `request` makes of the
+/// approved work once it is ready.
+fn exchange(
+    session: &RemoteSession,
+    run: &Run<'_>,
+    launch: &dyn Fn(&str) -> String,
+    request: &dyn Fn(Submission) -> Option<String>,
+) -> (RunEnd, Output) {
     let Some((name, key)) = random().zip(random()) else {
         return (RunEnd::Refused(Kind::NotRun), Output::default());
     };
@@ -272,11 +324,20 @@ pub(super) fn run(session: &RemoteSession, run: &Run<'_>) -> (RunEnd, Output) {
     };
     let whole = run.ready_by().saturating_duration_since(Instant::now()) + run.timeout() + DRAIN;
     let ended = session.exec_stream_staged(
-        &launcher(&name, run.administrator()),
+        &launch(&name),
         &input,
         whole + Duration::from_secs(1),
         &check,
-        |stream, bytes| receive(&mut progress.borrow_mut(), run, &input, stream, bytes),
+        |stream, bytes| {
+            receive(
+                &mut progress.borrow_mut(),
+                run,
+                &input,
+                request,
+                stream,
+                bytes,
+            )
+        },
     );
     let mut progress = progress.into_inner();
     if progress.submitted.is_some() {
@@ -360,6 +421,7 @@ fn receive(
     progress: &mut Progress,
     run: &Run<'_>,
     input: &StagedInput,
+    request: &dyn Fn(Submission) -> Option<String>,
     stream: CommandStream,
     bytes: &[u8],
 ) -> Result<()> {
@@ -378,7 +440,7 @@ fn receive(
                 let kept = text.len().min(room);
                 progress.preamble.extend_from_slice(&text[..kept]);
             }
-            Piece::Report(report) => on_report(progress, run, input, report)?,
+            Piece::Report(report) => on_report(progress, run, input, request, report)?,
         }
     }
     Ok(())
@@ -388,6 +450,7 @@ fn on_report(
     progress: &mut Progress,
     run: &Run<'_>,
     input: &StagedInput,
+    request: &dyn Fn(Submission) -> Option<String>,
     report: Report,
 ) -> Result<()> {
     match (report, progress.submitted) {
@@ -414,6 +477,10 @@ fn on_report(
             progress.refused = Some(RunEnd::Refused(Kind::SudoUnavailable));
             bail!("The server has no sudo");
         }
+        (Report::NoPython, None) => {
+            progress.refused = Some(RunEnd::Refused(Kind::NoHelper));
+            bail!("The server has no Python 3");
+        }
         (Report::Ready, None) => {
             // Too late or no longer wanted: the command is never taken.
             if run.cancelled() || Instant::now() >= run.ready_by() {
@@ -423,7 +490,9 @@ fn on_report(
                 Ok(command) => {
                     progress.submitted = Some(Instant::now());
                     // The key first: only the whole of the last line starts anything.
-                    let command = Zeroizing::new(command.into_line());
+                    let Some(command) = request(command).map(Zeroizing::new) else {
+                        bail!("This is not what was approved");
+                    };
                     let key = &progress.reports.key;
                     let mut lines =
                         Zeroizing::new(Vec::with_capacity(key.len() + command.len() + 2));
@@ -588,7 +657,14 @@ mod tests {
     /// command: it is made before there is one.
     #[test]
     fn the_launcher_is_plain_words() {
-        for text in [HELPER, AS_ACCOUNT, AS_ADMINISTRATOR] {
+        for text in [
+            HELPER,
+            AS_ACCOUNT,
+            AS_ADMINISTRATOR,
+            SAVE_AS_ACCOUNT,
+            SAVE_AS_ADMINISTRATOR,
+            LOADER,
+        ] {
             assert!(!text.contains(['\'', '\\', '\n', '!']), "{text}");
         }
         for administrator in [false, true] {
@@ -597,6 +673,69 @@ mod tests {
             assert_eq!(
                 (words[4].as_str(), words[5].as_str()),
                 ("arcnix-0f", HELPER)
+            );
+        }
+    }
+    /// The save's program travels whole in one word, and the launcher stays within what SSH servers
+    /// take.
+    #[test]
+    fn the_save_launcher_is_plain_words() {
+        use base64::Engine as _;
+        let program = "print('a')\n# \\ ! é\n".repeat(700);
+        let line = save_launcher("arcnix-0f", true, &program);
+        let words = shell_words(&line);
+        assert_eq!(words.len(), 7);
+        assert_eq!(words[4..6], ["arcnix-0f", LOADER]);
+        let sent = base64::engine::general_purpose::STANDARD.decode(&words[6]);
+        assert_eq!(sent.unwrap(), program.as_bytes());
+        assert!(line.len() < 30 * 1024, "{}", line.len());
+    }
+    /// The launcher in a real shell, whose `uname`, `id` and `sudo` are the test's: which of its
+    /// ways it takes, and that the program and the run's name arrive as they are. An account's own
+    /// save never gets to sudo, whoever the account is.
+    #[cfg(unix)]
+    #[test]
+    fn the_save_launcher_starts_the_program_or_says_why_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let program = "import sys\nprint('it\\'s', sys.argv[1], sys.flags.isolated)\n";
+        let ran = "it's arcnix-0f 1\n";
+        let sudo = r#"printf "%s %s %s %s|" "$1" "$2" "$3" "$4"; shift 4; exec "$@""#;
+        let through = format!("-S -p <arcnix-0f password> --|{ran}");
+        let (nopython, nosudo) = ("<arcnix-0f nopython>", "<arcnix-0f nosudo>");
+        for (administrator, system, id, sudo, code, out, err) in [
+            (true, "Other", "0", sudo, 126, "", nopython),
+            (true, "Linux", "0", "exit 9", 0, ran, ""),
+            (true, "Linux", "1000", sudo, 0, &through, ""),
+            (true, "Linux", "1000", "", 126, "", nosudo),
+            (false, "Other", "1000", sudo, 126, "", nopython),
+            (false, "Linux", "1000", "exit 9", 0, ran, ""),
+            (false, "Linux", "0", "exit 9", 0, ran, ""),
+        ] {
+            let line = save_launcher("arcnix-0f", administrator, program);
+            let bin = tempfile::tempdir().unwrap();
+            for (name, script) in [
+                ("uname", format!("echo {system}")),
+                ("id", format!("echo {id}")),
+                ("sudo", sudo.to_owned()),
+            ] {
+                if script.is_empty() {
+                    continue;
+                }
+                let path = bin.path().join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).unwrap();
+            let done = std::process::Command::new("/bin/sh")
+                .args(["-c", &line])
+                .env("PATH", bin.path())
+                .output()
+                .unwrap();
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            assert_eq!(
+                (done.status.code(), text(&done.stdout), text(&done.stderr)),
+                (Some(code), out.to_owned(), err.to_owned()),
+                "{administrator} {system} {id}"
             );
         }
     }

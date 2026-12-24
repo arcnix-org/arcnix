@@ -1,5 +1,6 @@
 pub(crate) mod assistant_ui;
 pub(crate) mod copilot_desktop;
+pub(crate) mod copilot_edits;
 pub(crate) mod copilot_panel;
 pub(crate) mod copilot_reads;
 pub(crate) mod copilot_runs;
@@ -29,6 +30,11 @@ pub(crate) const COPILOT_TASKS: bool = cfg!(feature = "copilot-tasks");
 /// then does a session register `arcnix.server.run`. Neither [`COPILOT_PREVIEW`] nor
 /// [`COPILOT_TASKS`] turns it on. Even in a build with it, each command needs its own approval.
 pub(crate) const COPILOT_COMMANDS: bool = cfg!(feature = "copilot-commands");
+
+/// Whether the copilot may ask to change files (Octos M2c, the `copilot-edits` feature): only then
+/// does a session register `arcnix.files.edit`. No other gate turns it on. Even in a build with it,
+/// each change needs its own approval.
+pub(crate) const COPILOT_EDITS: bool = cfg!(feature = "copilot-edits");
 
 #[cfg(test)]
 mod tests {
@@ -62,6 +68,10 @@ mod tests {
                 !workflow.contains("copilot-commands"),
                 "{name} must not build command execution"
             );
+            assert!(
+                !workflow.contains("copilot-edits"),
+                "{name} must not build file edits"
+            );
         }
         let manifest = include_str!("../../Cargo.toml");
         let features = manifest
@@ -75,8 +85,8 @@ mod tests {
                 .all(|line| !line.trim_start().starts_with("default")),
             "the desktop crate has no default features"
         );
-        // No gate implies another: removing the preview gate leaves M2a off, and M2a leaves M2b
-        // off.
+        // No gate implies another: removing the preview gate leaves M2a off, M2a leaves M2b off,
+        // and M2b leaves M2c off.
         let gates: Vec<&str> = features
             .lines()
             .map(str::trim)
@@ -87,7 +97,8 @@ mod tests {
             [
                 "copilot-preview = []",
                 "copilot-tasks = []",
-                "copilot-commands = []"
+                "copilot-commands = []",
+                "copilot-edits = []"
             ]
         );
     }

@@ -73,7 +73,8 @@ pub enum Command {
         question_id: String,
         answers: Value,
     },
-    /// The person approved a command's card, as it was shown to them (M2b). Declining one is
+    /// The person approved the card of a command (M2b) or a file edit (M2c), as it was shown to
+    /// them. Declining one is
     /// [`Command::Decide`].
     ApproveRun(super::executor::Approval),
     /// The person checked what became of earlier commands whose outcome is unknown, by their
@@ -84,6 +85,10 @@ pub enum Command {
     },
     /// Stops waiting for an approved command. One that was sent may go on on the server.
     StopRun {
+        call_id: String,
+    },
+    /// Looks at the file of an edit whose outcome is unknown (M2c). It settles nothing.
+    InspectRun {
         call_id: String,
     },
     /// The person's answer to a re-run card.
@@ -289,11 +294,8 @@ pub struct Host<H: ToolHost> {
     /// What each server's reads may use, as last seen: its account and connected SSH generation,
     /// authenticated as the identity saved; `None` when it may read through nothing.
     transports: HashMap<String, Option<executor::Identity>>,
-    /// Whether this build lets the copilot propose tasks (M2a, the desktop's `copilot-tasks`
-    /// feature). Without it, no server's sessions register the task proposal.
-    changes: bool,
-    /// Whether approved commands may run here (M2b, the desktop's `copilot-commands` feature).
-    commands: bool,
+    /// What this build lets the copilot ask for: no session registers the tools of any other.
+    gates: servers::Gates,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -400,25 +402,35 @@ impl<H: ToolHost> Host<H> {
             bindings: HashMap::new(),
             returned: HashMap::new(),
             transports: HashMap::new(),
-            changes: false,
-            commands: false,
+            gates: servers::Gates::default(),
         }
     }
 
     /// Lets this host register the command tool where a server allows it, and run what the person
     /// approves (M2b). `journal` outlives the host: commands do.
     pub fn with_commands(mut self, journal: Arc<Mutex<Journal>>) -> Self {
+        self.carry_out(journal);
+        self.gates.commands = true;
+        self
+    }
+
+    /// As [`Self::with_commands`], for file edits (M2c). Both use the same journal.
+    pub fn with_edits(mut self, journal: Arc<Mutex<Journal>>) -> Self {
+        self.carry_out(journal);
+        self.gates.edits = true;
+        self
+    }
+
+    fn carry_out(&self, journal: Arc<Mutex<Journal>>) {
         self.worker.enable_commands(executor::Commands {
             journal,
             authority: authority(self.settings.clone(), self.snapshot.clone()),
         });
-        self.commands = true;
-        self
     }
 
     /// Lets this host register task proposals (M2a).
     pub fn with_changes(mut self, changes: bool) -> Self {
-        self.changes = changes;
+        self.gates.tasks = changes;
         self
     }
 
@@ -531,7 +543,7 @@ impl<H: ToolHost> Host<H> {
             .ok_or(Refusal::UnknownServer)?;
         let identity = servers::identity(&config, &profile).ok_or(Refusal::Untrusted)?;
         Ok(Target {
-            tools: servers::tools(self.changes, self.commands),
+            tools: servers::tools(self.gates),
             identity,
             profile,
         })
@@ -911,6 +923,10 @@ impl<H: ToolHost> Host<H> {
             }
             Command::StopRun { call_id } => {
                 self.worker.stop_run(&call_id);
+                Ok(Done::Nothing)
+            }
+            Command::InspectRun { call_id } => {
+                self.worker.inspect_run(&call_id);
                 Ok(Done::Nothing)
             }
             Command::Rerun { approval_id, allow } => {
@@ -1969,7 +1985,8 @@ pub(crate) mod tests {
     }
 
     /// Every server registers the same tools, whatever an earlier version saved for it: only the
-    /// build's gates decide about task proposals (M2a) and commands (M2b), each about its own.
+    /// build's gates decide about task proposals (M2a), commands (M2b) and file edits (M2c), each
+    /// about its own.
     #[test]
     fn only_the_builds_gates_decide_what_registers() {
         let names = |asked: &Asked| -> Vec<String> {
@@ -1989,13 +2006,22 @@ pub(crate) mod tests {
             Some(("ask_before_content", true, true)),
             Some(("ask_before_changes", false, true)),
         ];
-        for (changes, commands) in [(false, false), (true, false), (false, true), (true, true)] {
+        for bits in 0..8u8 {
+            let gates = servers::Gates {
+                tasks: bits & 1 != 0,
+                commands: bits & 2 != 0,
+                edits: bits & 4 != 0,
+            };
             for saved in earlier {
                 let (host, asked, _root) = host();
                 let journal = Journal::open(&host.layout.journal(), 1).unwrap();
-                let mut host = host.with_changes(changes);
-                if commands {
-                    host = host.with_commands(Arc::new(Mutex::new(journal)));
+                let journal = Arc::new(Mutex::new(journal));
+                let mut host = host.with_changes(gates.tasks);
+                if gates.commands {
+                    host = host.with_commands(Arc::clone(&journal));
+                }
+                if gates.edits {
+                    host = host.with_edits(journal);
                 }
                 if let Some((level, names, granted)) = saved {
                     save_earlier_settings(&host.settings, level, names, granted);
@@ -2003,13 +2029,15 @@ pub(crate) mod tests {
                 let Ok(Done::Shown(_)) = host.handle(send(&host, "server-1", None)) else {
                     panic!("a new conversation")
                 };
-                let expected: Vec<_> = servers::tools(changes, commands).into_keys().collect();
+                let expected: Vec<_> = servers::tools(gates).into_keys().collect();
                 assert_eq!(names(&asked), expected, "{saved:?}");
                 let has = |tool: &str| expected.iter().any(|name| name == tool);
-                assert_eq!(
-                    (has(servers::TASK_TOOL), has(servers::RUN_TOOL)),
-                    (changes, commands)
-                );
+                let registered = servers::Gates {
+                    tasks: has(servers::TASK_TOOL),
+                    commands: has(servers::RUN_TOOL),
+                    edits: has(servers::EDIT_TOOL),
+                };
+                assert_eq!(registered, gates);
             }
         }
     }
@@ -2036,7 +2064,11 @@ pub(crate) mod tests {
             }
             let mut output = executor::Output::default();
             match run.submit() {
-                Ok(command) => self.executed.lock().unwrap().push(command.into_line()),
+                Ok(command) => self
+                    .executed
+                    .lock()
+                    .unwrap()
+                    .push(command.into_line().unwrap()),
                 Err(kind) => return (executor::RunEnd::Refused(kind), output),
             }
             output.stdout(b"marker-output");
@@ -2083,7 +2115,7 @@ pub(crate) mod tests {
         let card = host.view("server-1", &session).runs[0].clone();
         (host, asked, root, session, card)
     }
-    fn approve(host: &mut Host<Runs>, card: &RunCard) {
+    fn approve<H: ToolHost>(host: &mut Host<H>, card: &RunCard) {
         let approval = executor::Approval {
             call_id: card.call_id.clone(),
             digest: card.digest.clone(),
@@ -2092,7 +2124,7 @@ pub(crate) mod tests {
         host.handle(Command::ApproveRun(approval)).unwrap();
     }
     /// What the panel shows of the command once it ended.
-    fn shown(host: &mut Host<Runs>, session: &str) -> super::super::worker::RunShown {
+    fn shown<H: ToolHost>(host: &mut Host<H>, session: &str) -> super::super::worker::RunShown {
         use super::super::worker::RunShown;
         let until = Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -2154,6 +2186,130 @@ pub(crate) mod tests {
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0]["data"]["exit_code"], 0);
         assert!(!answers[0].to_string().contains("marker-output"));
+    }
+
+    /// One file, whose save is never confirmed (M2c).
+    struct Unconfirmed(Mutex<String>);
+    impl Unconfirmed {
+        fn version(&self) -> crate::files::text_files::Version {
+            use sha2::Digest;
+            let text = self.0.lock().unwrap();
+            crate::files::text_files::Version {
+                hash: sha2::Sha256::digest(text.as_bytes()).into(),
+                size: text.len() as u64,
+                modified: None,
+                mode: 0o600,
+                uid: Some(1000),
+                gid: Some(1000),
+            }
+        }
+    }
+    impl ToolHost for Unconfirmed {
+        fn fetch(&self, _: &executor::Fetch<'_>) -> Result<Value, String> {
+            let text = self.0.lock().unwrap().clone();
+            Ok(serde_json::json!({"text": text, "version": self.version(), "euid": 1000}))
+        }
+        fn known_secrets(&self, _: &executor::Identity, _: Option<u64>) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn run(&self, run: &executor::Run<'_>) -> (executor::RunEnd, executor::Output) {
+            let change = run.submit().unwrap().into_change().unwrap();
+            *self.0.lock().unwrap() = String::from_utf8(change.bytes().to_vec()).unwrap();
+            let lost = executor::RunEnd::Unknown(executor::Doubt::NoReport);
+            (lost, executor::Output::default())
+        }
+        fn inspect(&self, card: &RunCard) -> Result<crate::files::text_files::Version, Kind> {
+            assert!(card.authenticated.is_some());
+            if self.0.lock().unwrap().is_empty() {
+                return Err(Kind::Failed);
+            }
+            Ok(self.version())
+        }
+    }
+
+    /// The outcome of a save is unknown. The person may look at the file as often as they like:
+    /// the row says what it is now, and the outcome stays unknown until they say they checked it.
+    #[test]
+    fn looking_at_the_file_never_settles_an_unknown_save() {
+        use super::super::edits::Found;
+        use super::super::worker::{Look, RunShown};
+        let (host, asked, _root) = host_with(Unconfirmed(Mutex::new("a\n".into())));
+        let journal = Journal::open(&host.layout.journal(), 1).unwrap();
+        let journal = Arc::new(Mutex::new(journal));
+        let mut host = host.with_edits(Arc::clone(&journal));
+        host.handle(connected(&host, "server-1", 1)).unwrap();
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        let file = Arc::clone(host.worker().pool().host());
+        let token = super::super::server_tools::version_token("/f", &file.version()).unwrap();
+        let args = serde_json::json!({
+            "path": "/f", "version": token, "reason": "A test.",
+            "edits": [{"current": "a", "replacement": "b"}],
+        });
+        host.on_event(Event::Inbound(super::super::connection::Inbound {
+            generation: host.worker().generation(),
+            seq: 0,
+            method: "peer/tool/call".into(),
+            params: serde_json::json!({
+                "call_id": "call-1", "session_id": session, "turn_id": "T",
+                "tool_call_id": "tc-1", "name": servers::EDIT_TOOL,
+                "args_digest": super::super::canonical::args_digest(&args), "args": args,
+                "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
+            }),
+            id: None,
+            received: std::time::Instant::now(),
+        }));
+        host.finish_reads();
+        let card = host.view("server-1", &session).runs[0].clone();
+        let look = |host: &mut Host<Unconfirmed>| {
+            let call_id = "call-1".to_owned();
+            host.handle(Command::InspectRun { call_id }).unwrap();
+        };
+        look(&mut host);
+        assert_eq!(
+            *file.0.lock().unwrap(),
+            "a\n",
+            "only a card that ended is looked at"
+        );
+        approve(&mut host, &card);
+        let unknown = |look, checked| RunShown::Unknown {
+            why: executor::Doubt::NoReport,
+            output: executor::Output::default(),
+            look,
+            checked,
+        };
+        assert_eq!(shown(&mut host, &session), unknown(Look::NotYet, false));
+        assert_eq!(answers(&asked)[0]["error"]["kind"], "outcome_unknown");
+        for (now, found) in [
+            ("b\n", Found::Result),
+            ("a\n", Found::Base),
+            ("c\n", Found::Other),
+            ("", Found::Unread),
+        ] {
+            *file.0.lock().unwrap() = now.to_owned();
+            look(&mut host);
+            look(&mut host);
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while shown(&mut host, &session) == unknown(Look::Looking, false) {
+                assert!(Instant::now() < until, "it was looked at");
+            }
+            let expected = unknown(Look::Found(found), false);
+            assert_eq!(shown(&mut host, &session), expected);
+            let state = journal.lock().unwrap().state(&card.op);
+            assert_eq!(state, Some(super::super::journal::State::Unknown));
+        }
+        let check = Command::CheckRuns {
+            server: "server-1".into(),
+            ops: vec![card.op],
+        };
+        host.handle(check).unwrap();
+        let checked = unknown(Look::Found(Found::Unread), true);
+        assert_eq!(shown(&mut host, &session), checked);
+        assert_eq!(answers(&asked).len(), 1, "the model is told nothing more");
     }
 
     /// A change that was only saved, after the approval and before the server was ready: nothing
