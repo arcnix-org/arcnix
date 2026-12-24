@@ -174,7 +174,8 @@ def read_record(folder):
     except (OSError, ValueError, KeyError, TypeError) as problem:
         raise Stop(f"{folder} has no readable record of the run that made it") from problem
     if not (name == folder.name and NAME.fullmatch(name) and isinstance(run, str)
-            and re.fullmatch("[0-9a-f]{32}", run) and same_place(disk, str(folder / "disk"))
+            and re.fullmatch("[0-9a-f]{32}", run)
+            and isinstance(disk, str) and any(same_place(disk, str(folder / part)) for part in ("disk", "replacement"))
             and (identity is None or isinstance(identity, str) and IDENTITY.fullmatch(identity))):
         raise Stop(f"The record in {folder} does not describe a distribution made there")
     return record
@@ -212,6 +213,10 @@ def unregister(record):
 
 def discard(folder):
     """Deletes a run's folder, its record last, so that a deletion cut off can be done again."""
+    # Reinstallation alternates between two disk directories. Check both before cleanup.
+    for entry in registered():
+        if any(same_place(entry.location, str(folder / part)) for part in ("disk", "replacement")):
+            raise Stop(f"Not removed: {entry.name} is still registered in {folder}")
     try:
         for path in folder.iterdir():
             if path.name != RECORD:
@@ -315,6 +320,9 @@ class Distribution:
     def reinstall(self):
         """Removed and installed again under its name, with the same content."""
         unregister(self.checked())
+        # Windows may still hold the old virtual disk after unregister returns.
+        previous = Path(self.record["disk"]).name
+        self.record["disk"] = str(self.folder / ("replacement" if previous == "disk" else "disk"))
         self.install(self.prepared)
 
     def checked(self):

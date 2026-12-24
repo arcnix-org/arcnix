@@ -242,10 +242,20 @@ class Cleanup(unittest.TestCase):
 
     def test_a_reinstalled_one_is_recorded_anew(self):
         distribution = self.made()
+        previous = distribution.record["disk"]
         distribution.reinstall()
+        self.assertNotEqual(previous, distribution.record["disk"])
         self.assertEqual(acceptance.read_record(distribution.folder)["id"], TWO)
         self.assertIs(self.said(acceptance.removed, distribution)[0], True)
         self.assertEqual(self.windows.entries, [OTHER])
+
+    def test_a_registered_replacement_is_not_discarded(self):
+        distribution = self.made()
+        replacement = Registered(TWO, "Other", str(distribution.folder / "replacement"))
+        self.windows.entries.append(replacement)
+        self.assertIs(self.said(acceptance.removed, distribution)[0], False)
+        self.assertIn(replacement, self.windows.entries)
+        self.assertTrue(distribution.folder.exists())
 
     def test_one_that_is_not_its_own_is_not_reinstalled(self):
         distribution = self.made()
