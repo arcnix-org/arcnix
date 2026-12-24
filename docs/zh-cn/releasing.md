@@ -155,16 +155,24 @@ The example requires first updating the manifests to `0.2.0`. Existing release
 tags retain their original workflow and are not moved by CI configuration changes.
 No release is triggered by editing these workflows.
 
-Before pushing a tag, validate its version locally:
+## 本地发布验证
 
 ```sh
-python tools/check_release.py v0.2.0
+cargo xtask release-check
+cargo xtask matrix
+cargo xtask package
 ```
+
+`release-check` 默认校验工作区版本，也可显式指定待发布标签，例如 `cargo xtask release-check v0.2.0`。它还会运行模拟发布和打包测试。`matrix` 输出 CI 使用的 JSON。`package` 在当前主机上执行 release 构建并打包到 `dist/`，可显式指定 `--target` 和 `--tag`，二者必须与主机及工作区版本一致。Windows 需要 PATH 中的 ISCC.exe，macOS 发布构建需设置 `MACOSX_DEPLOYMENT_TARGET=13.0`。
+
+`cargo xtask smoke` 验证当前平台的安装包。Linux 检查压缩包内的程序权限、许可证和说明文件，macOS 挂载并验证镜像。**Windows 会真实安装和卸载当前用户及所有用户两个范围的应用**，只应在没有安装 Arcnix 的干净管理员测试环境中运行，需要 PowerShell 7。
+
+收齐同一提交的五个平台共六份产物后，在对应提交上运行 `cargo xtask dist`，生成 `dist/release-manifest.json` 和 `dist/SHA256SUMS`。清单记录当前 HEAD，工具无法从包中确认来源提交。这些命令不会上传或发布文件。
 
 Rustfmt uses **nightly-2026-11-04** to honor the project's existing unstable
 formatting settings. Compilation, Clippy and tests use **Rust 1.100.0**.
 
-Arcnix distributes new versions through GitHub Releases. Both workspace crates
+Arcnix distributes new versions through GitHub Releases. All workspace crates
 set `publish = false` in their Cargo manifests.
 
 ## Copilot 候选版本
@@ -228,5 +236,5 @@ The website also checks for new stable releases on a daily schedule.
 - 推送匹配工作区版本的 `v*` tag 后，发布流程在五个平台上运行原生测试、构建和打包。普通 CI 会在 Intel Mac 上构建并验证 DMG，测试产物保留七天。
 - macOS 为 Apple Silicon 和 Intel Mac 分别提供 `.dmg`，打开后将 `Arcnix.app` 拖到「应用程序」。Windows 提供 `-setup.exe` 安装器和便携 ZIP，Linux 提供 x64 和 ARM64 的 tar.gz。全部通过后发布 GitHub Release 附件和 `SHA256SUMS`。
 - macOS 目前仅临时签名，未经公证；Linux 包依赖系统 GTK 3、WebKitGTK 4.1 和 glibc 2.39+。原生文件选择、剪贴板当前仍以 Windows 为实现平台。
-- 新版本通过 GitHub Releases 分发，两个工作区 crate 均已禁用 Cargo 发布。
+- 新版本通过 GitHub Releases 分发，所有工作区 crate 均已禁用 Cargo 发布。
 - 已存在的 tag 不会被移动；本次配置更新不触发发布。新版本先更新版本与锁文件，普通 CI 通过后再推送新 tag。

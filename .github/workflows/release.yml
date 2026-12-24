@@ -19,11 +19,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - run: python3 tools/check_release.py
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.100.0
+      - run: cargo xtask release-check "$GITHUB_REF_NAME"
       - id: targets
-        run: echo "matrix=$(python3 tools/release_targets.py)" >> "$GITHUB_OUTPUT"
-      - run: python3 -m unittest discover -s tools -p test_publish_release.py
-      - run: python3 -m unittest discover -s tools -p test_release_targets.py
+        run: |
+          matrix=$(cargo xtask matrix)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   checks:
     needs: validate
@@ -61,9 +64,7 @@ jobs:
         if: runner.os == 'macOS'
         run: echo 'MACOSX_DEPLOYMENT_TARGET=13.0' >> "$GITHUB_ENV"
       - name: Test native workspace
-        run: cargo test --workspace --locked --target ${{ matrix.target }} --features '${{ matrix.features }}'
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} -p arcnix --bin arcnix --features '${{ matrix.features }}'
+        run: cargo xtask release-test --target ${{ matrix.target }}
       - name: Prepare Windows installer compiler
         if: runner.os == 'Windows'
         shell: pwsh
@@ -82,23 +83,12 @@ jobs:
             throw "Inno Setup compiler installation failed ($($process.ExitCode))."
           }
           $compiler >> $env:GITHUB_PATH
-      - name: Package application
+      - name: Build and package application
         shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            python tools/package_release.py --target '${{ matrix.target }}' --tag "$GITHUB_REF_NAME"
-          else
-            python3 tools/package_release.py --target '${{ matrix.target }}' --tag "$GITHUB_REF_NAME"
-          fi
-      - name: Test macOS disk image
-        if: runner.os == 'macOS'
-        run: bash tools/macos_dmg_smoke.sh "dist/arcnix-$GITHUB_REF_NAME-${{ matrix.platform }}.dmg" "$GITHUB_REF_NAME"
-      - name: Test Windows installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          ./tools/windows_installer_smoke.ps1 -Tag $env:GITHUB_REF_NAME -Scope CurrentUser
-          ./tools/windows_installer_smoke.ps1 -Tag $env:GITHUB_REF_NAME -Scope AllUsers
+        run: cargo xtask package --target "${{ matrix.target }}" --tag "$GITHUB_REF_NAME"
+      - name: Verify native packages
+        shell: bash
+        run: cargo xtask smoke --target "${{ matrix.target }}" --tag "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: arcnix-${{ matrix.platform }}

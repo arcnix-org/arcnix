@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import signal
 import stat
 import sys
 import tempfile
@@ -2088,4 +2089,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Let the shell runner's TERM unwind TemporaryDirectory and remove the fixture keys.
+    if os.name == "posix":
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
     main()

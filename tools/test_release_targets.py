@@ -1,6 +1,5 @@
 """Which features a release is built with, and that nothing but release_targets.py decides it."""
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tomllib
@@ -42,6 +41,8 @@ class ReleaseFeatures(unittest.TestCase):
         self.assertEqual(ask("--features", "macos-arm64"),
                          "arcnix/copilot-key-relay,arcnix/copilot-local,arcnix/copilot-preview")
         self.assertEqual(ask("--features", "linux-amd64"), "")
+        for row in release_targets.TARGETS:
+            self.assertEqual(ask("--features", row.target), row.cargo_features())
         self.assertTrue(ask().startswith('{"include":['))
 
     def test_no_workflow_names_a_feature_itself(self):
@@ -55,10 +56,9 @@ class ReleaseFeatures(unittest.TestCase):
 
     def test_a_release_is_tested_and_built_with_the_matrix_features(self):
         text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        commands = re.findall(r"run: (cargo (?:test|build) .*)", text)
-        self.assertEqual(len(commands), 2)
-        for command in commands:
-            self.assertTrue(command.endswith("--features '${{ matrix.features }}'"), command)
+        self.assertIn("run: cargo xtask release-test --target ${{ matrix.target }}\n", text)
+        self.assertIn('run: cargo xtask package --target "${{ matrix.target }}" --tag "$GITHUB_REF_NAME"\n', text)
+        self.assertNotRegex(text, r"run: cargo (test|build) ")
 
 
 class Packager(unittest.TestCase):

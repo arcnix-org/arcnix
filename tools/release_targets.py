@@ -45,10 +45,10 @@ def matrix():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--features", metavar="PLATFORM", choices=[row.platform for row in TARGETS],
+    parser.add_argument("--features", metavar="PLATFORM", choices=[row.platform for row in TARGETS] + list(BY_TRIPLE),
                         help="print the cargo features of one platform's release, not the matrix")
     platform = parser.parse_args().features
     if platform:
-        print(next(row for row in TARGETS if row.platform == platform).cargo_features())
+        print(next(row for row in TARGETS if platform in (row.platform, row.target)).cargo_features())
     else:
         print(json.dumps(matrix(), separators=(",", ":")))
