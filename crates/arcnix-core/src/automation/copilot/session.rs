@@ -86,7 +86,7 @@ fn declaration(tool: &str, class: ToolClass, runs: bool, place: Place) -> Value 
         && let Some(path) = declaration.pointer_mut("/input_schema/properties/path/description")
     {
         *path = json!(
-            "An absolute path, by its real name and exact case: /private/etc, /private/tmp and /private/var, not /etc, /tmp and /var"
+            "An absolute path, by its real name and exact case: /private/etc, /private/tmp and /private/var, not /etc, /tmp and /var. Files with hard links are refused"
         );
     }
     declaration

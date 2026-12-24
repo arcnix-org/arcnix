@@ -197,6 +197,7 @@ mod computer {
         match unsent {
             Unsent::NeverSent => server_tools::NEVER_READ,
             Unsent::Link => "The path is not the file's own name: ask for the path it leads to.",
+            Unsent::OtherNames => local_files::OTHER_NAMES,
         }
         .into()
     }

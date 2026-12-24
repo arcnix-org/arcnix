@@ -1117,6 +1117,7 @@ mod tests {
     #[test]
     fn file_answers_keep_their_request() {
         use arcnix_core::automation::copilot::host::{NEVER_SENT, PATH_UNCHECKED, THROUGH_A_LINK};
+        use arcnix_core::automation::copilot::local_files::OTHER_NAMES;
         use arcnix_core::automation::copilot::server_tools::Unsent;
         use copilot_panel::{Bound, Reading, file_answer};
         let mut s = state_with_b_parked();
@@ -1159,6 +1160,7 @@ mod tests {
         for (result, reason) in [
             (Ok(Err(Unsent::NeverSent)), NEVER_SENT),
             (Ok(Err(Unsent::Link)), THROUGH_A_LINK),
+            (Ok(Err(Unsent::OtherNames)), OTHER_NAMES),
             (Err("connection lost".to_owned()), PATH_UNCHECKED),
         ] {
             s.copilot_panel.reading = vec![reading(9, Some("DRAFT"))];

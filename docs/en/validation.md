@@ -16,9 +16,10 @@ Behind `copilot-local`. On the Mac that Arcnix runs on, Copilot can now read dis
 
 - With the real runtime and a scripted provider on loopback: exactly the eight read and draft tools are offered; a declined file is never sent; credentials and Arcnix's own files get no card, also under another case or through a link; and leaving the desktop ends a waiting card without sending anything.
 - **Found while building it:** on macOS, resolving a path keeps the case it was asked in and the second name of the data volume, so `~/library/keychains` would have passed a check of the resolved path. Arcnix now checks the name macOS gives the opened file. Tests cover case, links, `..`, the data volume and a Unicode letter the file system treats as K.
+- **Found in review:** a hard link to an excluded file could be read by its other name. Files with more than one name are now refused, for reads and Ask Copilot, also when the link is made during the read.
 - A stopped read ends the programs it started. Pipes, folders, oversized and changed files are refused.
 - This Mac's real disks, process list and system log were read by the tests.
-- On macOS ARM64: 912 core tests, 339 desktop tests without the feature and 344 with it, the integration suites, and the panel tests with the real runtime.
+- On macOS ARM64: 917 core tests, 339 desktop tests without the feature and 344 with it, the integration suites, and the panel tests with the real runtime.
 - Two existing tests failed now and then, about once in 100 runs, and no longer do: one looked for digits that a digest can contain, the other expected a connection to be cut when nothing was left to cut. The app was not at fault.
 - Not tested: macOS's own prompts for Documents, Desktop and Downloads, iCloud files that are not downloaded, and the panel in the running app.
 
@@ -28,8 +29,9 @@ Behind the `copilot-local` feature, which is off by default and in every release
 
 - Tests cover that this computer, a WSL distribution and a server never share an identity, a conversation, a card or a read, also when the same WSL profile is switched between SSH and direct; that a local conversation has no command, edit or task tools whatever the build allows for servers; and that the check before a command or edit refuses a local place.
 - Leaving the desktop, returning to it and closing it: waiting work ends, a read from before is not sent after, and coming back starts anew. Servers stay connected in the background as before.
+- **Root is refused.** A local place opened as user ID 0 has no identity, whatever the account is called, so Copilot does not work there.
 - **SSH is unchanged.** A server's identity is compared with a digest computed separately, so existing conversations stay valid. The suites pass in all five earlier feature sets, and in two with `copilot-local`.
-- On macOS ARM64: 903 core tests, 339 desktop tests without the feature and 343 with it, the runtime, command, edit and read integration suites, and the panel tests with the real runtime.
+- On macOS ARM64: 905 core tests, 339 desktop tests without the feature and 343 with it, the runtime, command, edit and read integration suites, and the panel tests with the real runtime.
 - Not tested: the panel in the running app on a real desktop. WSL is not part of this step.
 
 ## Copilot Logs on More Servers, M2d (2026-12-23)

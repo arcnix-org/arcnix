@@ -303,6 +303,8 @@ On this Mac, and in a WSL distribution opened directly on Windows, the copilot r
 
 **By the file's own name.** macOS opens the same file under many names: any case, `/System/Volumes/Data`, links. Arcnix opens the file, asks macOS what the open file is called, and reads on only if that is the path asked for and not on the list. That is why `/etc/hosts` has to be asked for as `/private/etc/hosts`. A file that is only in iCloud is not downloaded.
 
+**One name only.** A hard link gives a file a second name as real as the first, and the system does not say what the others are. So a file with more than one name is not read or sent, also through **Ask Copilot**, even if all of its names are ordinary ones. Files on servers are not held to this.
+
 **macOS may ask too.** The first time Arcnix opens something in Documents, Desktop or Downloads, macOS asks whether Arcnix may. That can come before the copilot's own card. Allowing it lets Arcnix read the folder, and still sends nothing.
 
 **WSL: a stopped distribution stays stopped.** Any command in a distribution starts it, so before each read Arcnix asks Windows whether this one runs and is still the same installation. One that was removed and installed again under the same name has another ID, and gets conversations of its own. While a distribution is in front, Arcnix also asks every five seconds; when it has stopped, waiting cards and unsent results end, and you open it again yourself. Between the question and the read is a moment in which the distribution could stop, and the read would then start it.

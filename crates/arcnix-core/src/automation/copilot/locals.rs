@@ -81,14 +81,16 @@ pub struct Local {
 }
 
 impl Local {
-    /// `None` without an id or an account to tell it from another.
+    /// `None` without an id or an account to tell it from another, and for root: the copilot works
+    /// in a local place only as an ordinary user. A distribution can open as root without anyone
+    /// having been asked for a password.
     pub fn new(site: Site, unique: &str, uid: u32, account: &str) -> Option<Self> {
         let unique = unique.trim().to_ascii_lowercase();
         // An id of zeros is what a machine without one reports.
         let real = unique
             .chars()
             .any(|c| c.is_ascii_alphanumeric() && c != '0');
-        (real && !account.is_empty()).then(|| Self {
+        (real && uid != 0 && !account.is_empty()).then(|| Self {
             site,
             unique,
             uid,
@@ -307,6 +309,17 @@ mod tests {
             (MACHINE, ""),
         ] {
             assert!(Local::new(Site::Computer, unique, 501, account).is_none());
+        }
+    }
+
+    /// Whatever root is called there. An ordinary account may have any name.
+    #[test]
+    fn root_has_no_identity_in_a_local_place() {
+        for site in [Site::Wsl("Ubuntu".into()), Site::Computer] {
+            for account in ["root", "alice"] {
+                assert!(Local::new(site.clone(), MACHINE, 0, account).is_none());
+            }
+            assert!(Local::new(site, MACHINE, 1000, "root").is_some());
         }
     }
 

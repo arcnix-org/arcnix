@@ -149,6 +149,9 @@ pub enum Unsent {
     NeverSent,
     /// The path goes through a link.
     Link,
+    /// The file has more than one name (hard links), and another may be on the never-sent list.
+    /// Only a local place's files are held to this.
+    OtherNames,
 }
 
 /// Ask Copilot on a file's path (design: Entry points): checked as every server read checks one
