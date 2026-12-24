@@ -81,6 +81,31 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 Copilot 将 Octos 运行时作为本地组件运行。`crates/arcnix-core/src/software/octos.rs` 固定了 octos-build 的正式发布 [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1)：为每个已发布的平台记录发布中 `arcnix-pin.txt` 给出的文件名、大小和 SHA-256。目前只发布了 macOS ARM64。在该平台上，运行时从这个发布下载，按固定值校验后安装到本地数据目录的 `apps/octos` 下。其他平台暂时没有可下载的包；调试构建可以按下文安装本地包。平台的包发布之后才能加入固定。
 
+### Copilot 任务提议（M2a 预览）
+
+`copilot-tasks` 功能让 Copilot 准备服务器任务供你审阅。所有正式版本都不启用它，它也独立于 `copilot-preview`，移除预览门槛不会启用它。同时构建两者即可试用：
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
+```
+
+任务提议不需要单独的权限。在可信服务器上，Copilot 权限为默认的 **读取内容前询问** 时，Copilot 可以调用 `arcnix.task.propose`；**仅元数据** 和 **关** 时不能。提议会显示为标有 **未运行** 的卡片。**审阅任务…** 会为该服务器打开常规的脚本对话框，只允许这一台服务器作为目标，脚本可以编辑。Copilot 不能运行任务：在你检查目标并亲自启动任务之前，什么都不会运行。你的启动只授权这一个任务在这台服务器上运行一次，不授权之后的任何任务。每一步都会重新检查提议：显示的是同一台服务器，连接状态与提议时相同，权限仍允许任务提议。
+
+每张卡片会显示提议的状态：
+
+- **未运行**：可以审阅。
+- **审阅中**：任务对话框已打开。
+- **已检查**：目标已检查，任务等待你启动。
+- **已提交**：你已启动任务。启动会消耗该提议，因此它不会再启动其他任务。**查看任务** 会打开任务记录，记录中显示运行情况。
+- **已忽略**：你已忽略该提议。
+- **已失效**：提议已不再有效。运行时重启或更换提供方、会话被撤销、权限被调低，或连接、账号、主机密钥变化后，提议都会失效。即使撤销这些变化，提议也不会恢复。
+
+当提议的任务将以 root 身份运行时，对话框和启动按钮附近都会注明这一点，并写明服务器和账号。这包括管理员任务（无论 sudo 是否要求密码）和 root 账号。
+
+模型只会得知提议已显示、未运行任何内容。没有该功能时，任何权限级别都不提供任务提议。
+
+早期的 M2a 预览版有一个单独的级别“修改前询问”，保存为 `ask_before_changes`。现在它按“读取内容前询问”读取，下次保存配置时写为 `ask_before_content`。名称开关和其他级别保持不变。M2a 之前的版本仍无法读取含有 `ask_before_changes` 的文件：请先用当前版本保存一次，例如保存任意服务器或设置。
+
 ### Windows x64 上的 Copilot 预览
 
 使用 [octos-build](https://github.com/arcnix-org/octos-build) 构建的可信 Octos 2.1.0 build 1 压缩包（`python -I build.py --build 1 --platform windows-x64`）。构建时请确保进程能从 PATH 找到 Git for Windows 的 `usr/bin/date.exe`，以便版本检查识别构建日期。在 PowerShell 中将下方路径指向该压缩包。

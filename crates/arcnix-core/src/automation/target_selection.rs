@@ -203,6 +203,28 @@ mod tests {
             }),
         )
     }
+    /// A task made for one server (a copilot proposal) offers and accepts only that server.
+    #[test]
+    fn a_single_target_task_offers_and_accepts_only_its_server() {
+        let (config, template) = setup();
+        let only = template.for_only_target("server-1");
+        assert_eq!(only.only_target(), Some("server-1"));
+        let shown: Vec<&str> = Filter::default()
+            .visible(&config, &only, &HashSet::new())
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(shown, ["server-1"]);
+        let one: HashSet<String> = ["server-1".to_owned()].into();
+        assert!(validate(&config, &only, &one).is_ok());
+        for other in [
+            ["server-0".to_owned()].into(),
+            ["server-1".to_owned(), "server-2".to_owned()].into(),
+        ] {
+            assert!(validate(&config, &only, &other).is_err(), "{other:?}");
+        }
+    }
+
     #[test]
     fn filters_find_groups_accounts_and_addresses_without_changing_hidden_selections() {
         let (config, template) = setup();

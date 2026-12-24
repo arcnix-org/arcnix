@@ -3,6 +3,7 @@ pub(crate) mod copilot_desktop;
 pub(crate) mod copilot_panel;
 pub(crate) mod copilot_reads;
 pub(crate) mod copilot_servers_ui;
+pub(crate) mod copilot_tasks;
 pub(crate) mod copilot_thread;
 pub(crate) mod operations;
 pub(crate) mod operations_worker;
@@ -18,6 +19,11 @@ pub(crate) mod task_target_picker;
 /// the M1 acceptance criteria pass on macOS ARM64 (R-2). Only what a person can reach depends on
 /// it: the copilot's code is built and tested in every build.
 pub(crate) const COPILOT_PREVIEW: bool = cfg!(feature = "copilot-preview");
+
+/// Whether the copilot may propose tasks (Octos M2a, the `copilot-tasks` feature): only then does a
+/// server at "Ask before reading content" register `arcnix.task.propose`. It is independent of
+/// [`COPILOT_PREVIEW`]: removing that gate never enables task proposals.
+pub(crate) const COPILOT_TASKS: bool = cfg!(feature = "copilot-tasks");
 
 #[cfg(test)]
 mod tests {
@@ -43,6 +49,10 @@ mod tests {
                 !workflow.contains("copilot-preview") && !workflow.contains("--all-features"),
                 "{name} must not build the copilot preview"
             );
+            assert!(
+                !workflow.contains("copilot-tasks"),
+                "{name} must not build task proposals"
+            );
         }
         let manifest = include_str!("../../Cargo.toml");
         let features = manifest
@@ -56,5 +66,11 @@ mod tests {
                 .all(|line| !line.trim_start().starts_with("default")),
             "the desktop crate has no default features"
         );
+        // Neither gate implies the other: removing the preview gate leaves M2a off.
+        for line in features.lines().map(str::trim) {
+            if line.starts_with("copilot-preview") || line.starts_with("copilot-tasks") {
+                assert!(line.ends_with("= []"), "{line}");
+            }
+        }
     }
 }

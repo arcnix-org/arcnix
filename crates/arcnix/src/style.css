@@ -3952,6 +3952,26 @@ button,
 .copilot-copy.copied { opacity: .6; }
 .copilot-command { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
 .copilot-command-reason { color: var(--muted); font-size: var(--font-small); line-height: 1.6; }
+/* A task proposal (M2a): clearly not run, reviewed in the task dialog. */
+.copilot-task { display: flex; flex-direction: column; gap: 7px; min-width: 0; padding: 10px 12px; border: 1px dashed color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius: 10px; background: var(--raised); }
+.copilot-task.dismissed { opacity: .7; border-style: solid; border-color: var(--line); }
+.copilot-task-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.copilot-task-title { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.copilot-task-badge { flex: none; padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: var(--font-small); line-height: 1.7; white-space: nowrap; }
+.copilot-task-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.copilot-task-purpose { line-height: 1.6; overflow-wrap: anywhere; }
+.copilot-task-meta, .copilot-task-target { color: var(--muted); font-size: var(--font-small); overflow-wrap: anywhere; }
+.copilot-task-script { margin: 0; max-height: 140px; overflow: auto; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--input); white-space: pre; font: 12px/1.6 ui-monospace, Menlo, Consolas, monospace; }
+.copilot-task .subtle { line-height: 1.5; overflow-wrap: anywhere; }
+.copilot-task-review .copilot-task-target { font-weight: 600; color: var(--text); font-size: inherit; }
+.copilot-task.submitted { border-style: solid; }
+.copilot-task.expired { border-style: solid; border-color: var(--line); }
+.copilot-task.submitted .copilot-task-badge { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--text); }
+.copilot-task.expired .copilot-task-badge { border-color: var(--copilot-warn-line); color: var(--copilot-warn-text); }
+/* Administrator work, named in the task dialog and beside the start; used outside the copilot panel too. */
+.copilot-task-admin { --admin-bg: #2f2719; --admin-line: #5d4a2a; --admin-text: #ecd3a6; padding: 7px 10px; border: 1px solid var(--admin-line); border-radius: 8px; background: var(--admin-bg); color: var(--admin-text); font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.theme-light .copilot-task-admin { --admin-bg: #fdf5e7; --admin-line: #edd3a6; --admin-text: #6b4300; }
+.global-toolbar .copilot-task-admin { flex-basis: 100%; }
 .copilot-activity { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
 .copilot-activity-summary { display: inline-flex !important; align-items: center; gap: 7px; max-width: 100%; min-height: 26px !important; padding: 2px 8px 2px 4px !important; border-radius: 6px !important; color: var(--muted) !important; font-size: var(--font-small) !important; text-align: left !important; }
 .copilot-activity-summary:hover:not(:disabled) { background: var(--raised) !important; color: var(--text) !important; }

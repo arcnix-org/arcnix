@@ -305,7 +305,9 @@ fn start_thread(
         let layout = Layout::open(&base).unwrap();
         let owner = Owner::acquire(&layout).unwrap().unwrap();
         let tools = super::super::copilot_reads::tool_host();
-        let supervisor = Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
+        let supervisor = Supervisor::new(owner, settings, Keys, starter, tools)
+            .with_any_provider()
+            .with_changes(super::super::COPILOT_TASKS);
         serve(supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });
@@ -492,6 +494,22 @@ fn blocks_in(received: &str) -> Vec<&str> {
 
 /// Saves the fixture server at Ask before content, with names sent as given.
 fn save_server(path: &Path, profile: &ServerProfile, fingerprint: &str, send_names: bool) {
+    save_server_at(
+        path,
+        profile,
+        fingerprint,
+        send_names,
+        Level::AskBeforeContent,
+    );
+}
+
+fn save_server_at(
+    path: &Path,
+    profile: &ServerProfile,
+    fingerprint: &str,
+    send_names: bool,
+    level: Level,
+) {
     let store = ConfigStore::at(path.to_path_buf());
     let mut config = store.load().unwrap();
     if config
@@ -504,10 +522,7 @@ fn save_server(path: &Path, profile: &ServerProfile, fingerprint: &str, send_nam
     }
     let mut profile = profile.clone();
     let identity = servers::identity(&config, &profile).unwrap();
-    let permission = Permission {
-        level: Level::AskBeforeContent,
-        send_names,
-    };
+    let permission = Permission { level, send_names };
     set_permission(&mut profile, &identity, permission);
     config.servers.retain(|saved| saved.id != profile.id);
     config.servers.push(profile);
@@ -529,6 +544,185 @@ fn ui_state(path: &Path, epoch: u64, authenticated: &Identity) -> State {
     state.metrics.remote_platform = Some(HostOs::Linux);
     state.terminal.add_tab_for_test(1, false);
     state
+}
+
+/// The connected fixture server a proposal is checked on.
+#[cfg(feature = "copilot-tasks")]
+struct Fixture<'a> {
+    settings: &'a Path,
+    root: &'a Path,
+    profile: &'a ServerProfile,
+    fingerprint: &'a str,
+    epoch: u64,
+    authenticated: &'a Identity,
+}
+
+/// The conversation's task proposal, and whether the copilot's thread withdrew it.
+#[cfg(feature = "copilot-tasks")]
+fn proposed(
+    app: &App,
+    session: &str,
+) -> Option<(
+    arcnix_core::automation::copilot::executor::TaskProposal,
+    bool,
+)> {
+    app.views[session].items.iter().find_map(|item| match item {
+        Item::Task {
+            proposal,
+            withdrawn,
+        } => Some(((**proposal).clone(), *withdrawn)),
+        _ => None,
+    })
+}
+
+/// The real proposal through the window's registry, at the default level: offered, reviewed and
+/// checked on its own server by the task worker, which submits only once told to start. The
+/// fixture records each server task launched. Then a reconnect, or a lower level, expires it for
+/// good, and the copilot's thread withdraws it.
+#[cfg(feature = "copilot-tasks")]
+fn proposal_checks(app: &mut App, session: &str, fixture: &Fixture<'_>) {
+    use crate::copilot_tasks::{self as tasks, Key, Shown};
+    use crate::workers::batch_worker::{self, Event, Target};
+
+    let (proposal, withdrawn) = proposed(app, session).expect("the proposal is shown");
+    assert!(!withdrawn && proposal.administrator);
+    assert_eq!(
+        (
+            proposal.identity.server.as_str(),
+            proposal.identity.account.as_str(),
+            proposal.identity.ssh_generation,
+            proposal.identity.authenticated.as_ref(),
+        ),
+        (
+            SERVER,
+            "arcnix",
+            Some(fixture.epoch),
+            Some(fixture.authenticated)
+        )
+    );
+    let mut state = app.state.clone();
+    state.copilot.views = Arc::new(app.views.clone());
+    state.copilot.destination = app.destination.clone();
+    tasks::observe(&mut state);
+    let key = Key::of(&proposal);
+    let live = state.clone();
+    assert_eq!(tasks::shown(&state, &key), Shown::NotRun);
+    let template = tasks::begin_review(&mut state, &key).unwrap();
+    assert_eq!(template.only_target(), Some(SERVER));
+    state.dialog = Some(crate::Dialog::ScriptRun);
+    state.scripts.proposal = Some(key.clone());
+    state.scripts.template = Some(template.clone());
+    let only = HashSet::from([SERVER.to_owned()]);
+    assert_eq!(
+        tasks::check_targets(&state, &key, &only, &proposal.script).unwrap(),
+        SERVER
+    );
+    assert!(tasks::dialog_privilege(&state).contains("administrator"));
+
+    // Check targets, by the worker the task dialog uses: nothing is launched until its start, and
+    // a check ended without one launches nothing.
+    std::fs::write(fixture.root.join("trace-task-queries"), "").unwrap();
+    let launched = || -> Vec<String> {
+        std::fs::read_to_string(fixture.root.join("task-launches.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let launch: Value = serde_json::from_str(line).unwrap();
+                launch["id"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    };
+    let before = launched();
+    for start in [false, true] {
+        let task = arcnix_core::config::model::new_id();
+        let (events, received) = async_channel::unbounded();
+        let controller = batch_worker::start(
+            task.clone(),
+            template.clone(),
+            vec![Target {
+                profile: fixture.profile.clone(),
+                fingerprint: fixture.fingerprint.to_owned(),
+                secret: zeroize::Zeroizing::new(LOGIN.into()),
+                sudo: zeroize::Zeroizing::new("fixture-admin-secret".into()),
+            }],
+            1,
+            events,
+        );
+        let mut runs_as = None;
+        let mut until = |what: &str, done: &dyn Fn(&Event) -> bool| {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                match received.try_recv() {
+                    Ok(Event::Target {
+                        status: arcnix_core::automation::tasks::Status::Failed,
+                        output,
+                        ..
+                    }) => panic!("{what}: {output}"),
+                    Ok(event) => {
+                        if let Event::RunsAs { uid, .. } = &event {
+                            runs_as = Some(*uid);
+                        }
+                        if done(&event) {
+                            break;
+                        }
+                    }
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{what}: {error}"),
+                }
+            }
+        };
+        until("the check", &|event| matches!(event, Event::Prepared(_)));
+        assert_eq!(launched(), before, "checked, nothing was launched");
+        controller.decision.send(start).unwrap();
+        until("the end", &|event| matches!(event, Event::Complete(_)));
+        assert_eq!(runs_as, Some(0), "administrator work is known as root's");
+        let mut expected = before.clone();
+        expected.extend(start.then_some(task));
+        assert_eq!(launched(), expected, "only a start launches it, once");
+    }
+
+    // A reconnect while its dialog is open expires it for good.
+    state.epoch = fixture.epoch + 1;
+    tasks::sweep(&mut state);
+    state.epoch = fixture.epoch;
+    assert!(tasks::check_targets(&state, &key, &only, &proposal.script).is_err());
+    assert_eq!(tasks::shown(&state, &key), Shown::Expired(tasks::STALE));
+
+    // So does a lower level, in the window and in the copilot's thread; restored, neither revives
+    // it.
+    let mut state = live;
+    for level in [Level::MetadataOnly, Level::AskBeforeContent] {
+        save_server_at(
+            fixture.settings,
+            fixture.profile,
+            fixture.fingerprint,
+            true,
+            level,
+        );
+        state.config = ConfigStore::at(fixture.settings.to_path_buf())
+            .load()
+            .unwrap();
+        tasks::sweep(&mut state);
+        assert_eq!(
+            tasks::shown(&state, &key),
+            Shown::Expired(tasks::NOT_ALLOWED)
+        );
+        app.inputs
+            .send(Input::Command(
+                Command::Refresh {
+                    server: SERVER.into(),
+                },
+                0,
+            ))
+            .unwrap();
+        app.until("the withdrawal", |app, _| {
+            proposed(app, session)
+                .is_some_and(|(_, withdrawn)| withdrawn)
+                .then_some(())
+        });
+    }
 }
 
 /// Slice 6 review 6: the whole read path, names sent and then not.
@@ -942,6 +1136,67 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         |item| matches!(item, Item::Command { command, .. } if command == "rm -rf /srv/smoke")
     ));
     assert!(config_file.exists(), "a draft runs nothing");
+
+    // M2a: the default level is enough for a task proposal, in a build with task proposals only.
+    // A configuration an M2a preview saved with its own level for them is read as the default.
+    let saved = std::fs::read_to_string(&settings).unwrap();
+    assert!(saved.contains("ask_before_content"));
+    let legacy = saved.replace("ask_before_content", "ask_before_changes");
+    std::fs::write(&settings, legacy).unwrap();
+    app.state = ui_state(&settings, epoch, &authenticated);
+    let _ = automatic(&mut app, &mut session, "arcnix.context.get", json!({}));
+    let offered = plain(&provider.received());
+    assert!(offered.contains("arcnixcommanddraft"));
+    assert_eq!(
+        offered.contains("arcnixtaskpropose"),
+        super::super::COPILOT_TASKS,
+        "the runtime is offered the tool only in a build with task proposals"
+    );
+    #[cfg(feature = "copilot-tasks")]
+    {
+        let task_mark = format!("SMKTASK{run}");
+        let (id, tool) = next("arcnix.task.propose");
+        let (card, receipt) = turn(
+            &mut app,
+            &provider,
+            &mut session,
+            &id,
+            &tool,
+            json!({
+                "name": "Clean up the smoke files",
+                "purpose": "Remove the smoke folder after marking it.",
+                "script": format!("set -eu\ntouch /srv/smoke/{task_mark}\nrm -rf /srv/smoke"),
+                "administrator": true,
+            }),
+            None,
+        );
+        assert!(
+            card.is_none(),
+            "a proposal asks for no consent: nothing is read"
+        );
+        assert!(
+            receipt.contains(r#""proposed":true"#) && receipt.contains(r#""ran":false"#),
+            "{receipt}"
+        );
+        proposal_checks(
+            &mut app,
+            session.as_ref().unwrap(),
+            &Fixture {
+                settings: &settings,
+                root: &root,
+                profile: &profile,
+                fingerprint: &fingerprint,
+                epoch,
+                authenticated: &authenticated,
+            },
+        );
+        assert!(
+            config_file.exists() && !srv.join("smoke").join(&task_mark).exists(),
+            "a proposal runs nothing"
+        );
+    }
+    save_server(&settings, &profile, &fingerprint, true);
+    app.state = ui_state(&settings, epoch, &authenticated);
     assert!(
         !provider.received().contains(LOGIN),
         "the login secret is never sent"

@@ -13,6 +13,12 @@
 //! - Ranges have the defaults and inclusive bounds below, stated in each declaration as well.
 //! - A command draft is one line of at most 8 KiB with no control or invisible formatting
 //!   character, and so is its reason, at most 1 KiB.
+//! - A task proposal (M2a) has a one-line name and purpose and a script of at most 8 KiB, whose
+//!   only control characters are line feeds and tabs: no carriage return, no other control or
+//!   invisible formatting character. Whether it needs an administrator is a boolean, false unless
+//!   given; it only says so, and the person supplies any password in the task dialog. The script
+//!   has no `{{` either: Arcnix's scripts read `{{name}}` as a parameter to fill in, and the task
+//!   dialog shows a proposal exactly as it was written.
 //!
 //! [`fit`] then holds each result to its tool's limits, after redaction: the line count asked for,
 //! the tool's byte limit and the result limit with its 1 KiB margin. Logs and terminals keep their
@@ -50,6 +56,10 @@ pub const PATH_MAX_BYTES: usize = 4_096;
 pub const TAB_MAX_BYTES: usize = 128;
 pub const COMMAND_MAX_BYTES: usize = 8_192;
 pub const REASON_MAX_BYTES: usize = 1_024;
+/// A task proposal's name, at most.
+pub const TASK_NAME_MAX_BYTES: usize = 200;
+/// A task proposal's script, at most: the task dialog's own limit (`validate_command`).
+pub const SCRIPT_MAX_BYTES: usize = 8_192;
 /// A file version token, at most.
 pub const VERSION_MAX_BYTES: usize = 128;
 /// A text field of a service's status, at most.
@@ -83,13 +93,37 @@ pub enum Args {
     Context,
     Processes,
     Services,
-    ServiceStatus { unit: String },
+    ServiceStatus {
+        unit: String,
+    },
     Disks,
-    List { path: String },
-    Logs { unit: Option<String>, lines: u64 },
-    Read { path: String, start: u64, end: u64 },
-    Terminal { tab: String, lines: u64 },
-    Draft { command: String, reason: String },
+    List {
+        path: String,
+    },
+    Logs {
+        unit: Option<String>,
+        lines: u64,
+    },
+    Read {
+        path: String,
+        start: u64,
+        end: u64,
+    },
+    Terminal {
+        tab: String,
+        lines: u64,
+    },
+    Draft {
+        command: String,
+        reason: String,
+    },
+    /// A task for the person to review in the task dialog (M2a). Nothing runs.
+    Task {
+        name: String,
+        purpose: String,
+        script: String,
+        administrator: bool,
+    },
 }
 
 impl Args {
@@ -106,6 +140,7 @@ impl Args {
             Self::Read { .. } => "arcnix.files.read",
             Self::Terminal { .. } => "arcnix.terminal.read",
             Self::Draft { .. } => "arcnix.command.draft",
+            Self::Task { .. } => super::servers::TASK_TOOL,
         }
     }
 
@@ -119,7 +154,9 @@ impl Args {
             | Self::Disks
             | Self::Logs { .. } => Needs::Commands,
             Self::List { .. } | Self::Read { .. } => Needs::Files,
-            Self::Context | Self::Terminal { .. } | Self::Draft { .. } => Needs::Neither,
+            Self::Context | Self::Terminal { .. } | Self::Draft { .. } | Self::Task { .. } => {
+                Needs::Neither
+            }
         }
     }
 
@@ -154,7 +191,7 @@ pub enum Invalid {
 impl fmt::Display for Invalid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownTool => f.write_str("not an M1 tool"),
+            Self::UnknownTool => f.write_str("not a copilot tool"),
             Self::NotAnObject => f.write_str("the arguments are not an object"),
             Self::Unknown(field) => write!(f, "{field:?} is not an argument of this tool"),
             Self::Missing(field) => write!(f, "{field} is missing"),
@@ -181,6 +218,7 @@ fn declared(tool: &str) -> Option<&'static [&'static str]> {
         "arcnix.files.read" => &["path", "start", "end"],
         "arcnix.terminal.read" => &["tab", "lines"],
         "arcnix.command.draft" => &["command", "reason"],
+        "arcnix.task.propose" => &["name", "purpose", "script", "administrator"],
         _ => return None,
     })
 }
@@ -234,6 +272,12 @@ pub fn parse(tool: &str, args: &Value) -> Result<Args, Invalid> {
             command: required(fields.text("command", COMMAND_MAX_BYTES)?, "command")?,
             reason: required(fields.text("reason", REASON_MAX_BYTES)?, "reason")?,
         },
+        "arcnix.task.propose" => Args::Task {
+            name: required(fields.text("name", TASK_NAME_MAX_BYTES)?, "name")?,
+            purpose: required(fields.text("purpose", REASON_MAX_BYTES)?, "purpose")?,
+            script: required(fields.script("script")?, "script")?,
+            administrator: fields.boolean("administrator")?.unwrap_or(false),
+        },
         _ => return Err(Invalid::UnknownTool),
     })
 }
@@ -273,6 +317,34 @@ impl Fields<'_> {
             return Err(Invalid::Characters(field));
         }
         Ok(Some(text.to_owned()))
+    }
+
+    /// A script: present, a string, not blank, within [`SCRIPT_MAX_BYTES`], and nothing hidden
+    /// but its line feeds and tabs. A carriage return is refused rather than dropped, so the
+    /// dialog shows exactly the text the model sent.
+    fn script(&self, field: &'static str) -> Result<Option<String>, Invalid> {
+        let Some(value) = self.0.get(field) else {
+            return Ok(None);
+        };
+        let script = value.as_str().ok_or(Invalid::Type(field))?;
+        if script.trim().is_empty() {
+            return Err(Invalid::Empty(field));
+        }
+        if script.len() > SCRIPT_MAX_BYTES {
+            return Err(Invalid::TooLong(field));
+        }
+        if script.chars().any(|c| c != '\n' && c != '\t' && hidden(c)) || script.contains("{{") {
+            return Err(Invalid::Characters(field));
+        }
+        Ok(Some(script.to_owned()))
+    }
+
+    fn boolean(&self, field: &'static str) -> Result<Option<bool>, Invalid> {
+        match self.0.get(field) {
+            None => Ok(None),
+            Some(Value::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(Invalid::Type(field)),
+        }
     }
 
     /// A systemd unit name: letters, digits and `:_.@\-`, not starting with `-`.
@@ -514,7 +586,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [&str; 10] = super::super::executor::M1_TOOLS;
+    const ALL: [&str; 11] = super::super::executor::TOOLS;
 
     /// F2: every partial view says so, and nothing else does.
     #[test]
@@ -591,6 +663,11 @@ mod tests {
             "arcnix.command.draft" => {
                 json!({"command": "systemctl status nginx", "reason": "To see why it stopped."})
             }
+            "arcnix.task.propose" => json!({
+                "name": "Archive old logs",
+                "purpose": "Compress application logs older than 30 days.",
+                "script": "set -eu\nfind /var/log/app -name '*.log' -mtime +30 -exec gzip {} +",
+            }),
             _ => json!({}),
         }
     }
@@ -863,6 +940,91 @@ mod tests {
         );
     }
 
+    /// A task proposal: a one-line name and purpose, a multiline script whose only controls are
+    /// line feeds and tabs, and an optional administrator flag that is false unless given.
+    #[test]
+    fn task_proposals_take_a_multiline_script_and_nothing_hidden() {
+        let task = |args: Value| parse("arcnix.task.propose", &args);
+        let with = |field: &str, value: Value| {
+            let mut args = valid("arcnix.task.propose");
+            args[field] = value;
+            task(args)
+        };
+        let script = "#!/bin/sh\nset -eu\n\tfind /var/log/app -mtime +30 \\\n\t  -exec gzip {} +\n";
+        assert_eq!(
+            with("script", json!(script)),
+            Ok(Args::Task {
+                name: "Archive old logs".into(),
+                purpose: "Compress application logs older than 30 days.".into(),
+                script: script.into(),
+                administrator: false,
+            })
+        );
+        assert!(matches!(
+            with("administrator", json!(true)),
+            Ok(Args::Task {
+                administrator: true,
+                ..
+            })
+        ));
+        assert!(with("script", json!("x".repeat(SCRIPT_MAX_BYTES))).is_ok());
+        assert_eq!(
+            with("script", json!("x".repeat(SCRIPT_MAX_BYTES + 1))),
+            Err(Invalid::TooLong("script"))
+        );
+        for hidden in [
+            "ls\r\nrm x",
+            "ls\r",
+            "printf '\u{1b}[2J'",
+            "a\u{0}b",
+            "echo \u{202E}txt.exe",
+            "rm\u{200B} -rf",
+            "\u{FEFF}ls",
+            "a\u{7f}b",
+            "rm -rf {{path}}",
+            "docker inspect --format '{{.State}}' web",
+        ] {
+            assert_eq!(
+                with("script", json!(hidden)),
+                Err(Invalid::Characters("script")),
+                "{hidden:?}"
+            );
+        }
+        for blank in ["", " ", "\n\t\n"] {
+            assert_eq!(with("script", json!(blank)), Err(Invalid::Empty("script")));
+        }
+        assert_eq!(with("script", json!(["ls"])), Err(Invalid::Type("script")));
+        assert_eq!(
+            with("administrator", json!("yes")),
+            Err(Invalid::Type("administrator"))
+        );
+        assert_eq!(
+            with("name", json!("two\nlines")),
+            Err(Invalid::Characters("name"))
+        );
+        assert_eq!(
+            with("name", json!("x".repeat(TASK_NAME_MAX_BYTES + 1))),
+            Err(Invalid::TooLong("name"))
+        );
+        assert_eq!(
+            with("purpose", json!("x".repeat(REASON_MAX_BYTES + 1))),
+            Err(Invalid::TooLong("purpose"))
+        );
+        for field in ["name", "purpose", "script"] {
+            let mut args = valid("arcnix.task.propose");
+            args.as_object_mut().unwrap().remove(field);
+            assert_eq!(task(args), Err(Invalid::Missing(field)), "{field}");
+        }
+        // A proposal takes no credential, schedule or target of any kind.
+        for field in ["password", "sudo_password", "schedule", "targets", "run"] {
+            assert_eq!(
+                with(field, json!("x")),
+                Err(Invalid::Unknown(field.into())),
+                "{field}"
+            );
+        }
+    }
+
     fn lines(n: usize, width: usize) -> Value {
         json!({"lines": (0..n).map(|i| format!("{i:0width$}")).collect::<Vec<_>>()})
     }
@@ -1041,6 +1203,10 @@ mod tests {
             command["maxLength"].as_u64(),
             Some(COMMAND_MAX_BYTES as u64)
         );
+        let script = property("arcnix.task.propose", "script");
+        assert_eq!(script["maxLength"].as_u64(), Some(SCRIPT_MAX_BYTES as u64));
+        let name = property("arcnix.task.propose", "name");
+        assert_eq!(name["maxLength"].as_u64(), Some(TASK_NAME_MAX_BYTES as u64));
         let end = property("arcnix.files.read", "end");
         assert!(
             end["description"]

@@ -136,6 +136,8 @@ pub struct Supervisor<H: ToolHost, S: Starter, K: KeyStore> {
     /// Whether a provider outside [`settings::COPILOT_PRESETS`] may start the runtime: only test
     /// harnesses that send every request to loopback.
     any_provider: bool,
+    /// Whether the hosts it starts register task proposals where a server allows them (M2a).
+    changes: bool,
 }
 
 /// A digest of the configuration file's bytes, or `None` when it cannot be read.
@@ -173,7 +175,17 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             shown: None,
             saved: None,
             any_provider: false,
+            changes: false,
         }
+    }
+
+    /// Lets the copilot propose tasks on servers whose level allows them (M2a, see
+    /// [`super::servers::Permission::proposes_tasks`]). The desktop sets it only in builds with the
+    /// `copilot-tasks` feature.
+    #[must_use]
+    pub fn with_changes(mut self, changes: bool) -> Self {
+        self.changes = changes;
+        self
     }
 
     /// Lets every preset start the runtime, for tests whose providers are loopback stubs (the
@@ -330,7 +342,8 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
             self.layout.clone(),
             self.settings.clone(),
             provider,
-        ))
+        )
+        .with_changes(self.changes))
     }
 
     /// Terminates the runtime at once, keeping its conversations for the next start.

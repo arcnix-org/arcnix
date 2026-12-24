@@ -81,6 +81,31 @@ The UI and state logic are written in Rust, and Glory Wry uses the system WebVie
 
 The copilot runs the Octos runtime as a local component. `crates/arcnix-core/src/software/octos.rs` pins the official release [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1) from octos-build: for each published platform, the file, size and SHA-256 from the release's `arcnix-pin.txt`. Only macOS ARM64 is published so far. There, the runtime is downloaded from that release, checked against the pin and installed under `apps/octos` in the local data folder. Other platforms have no package to download yet; debug builds can install a local one, as below. Pin a platform only after its package is published.
 
+### Copilot task proposals (M2a preview)
+
+The `copilot-tasks` feature lets the copilot prepare a server task for you to review. It is off in every release and independent of `copilot-preview`, so removing the preview gate never enables it. Build both to try it:
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-tasks
+```
+
+Task proposals need no permission of their own. On a trusted server at the default Copilot access, **Ask before reading content**, the copilot can call `arcnix.task.propose`; at **Metadata only** and **Off** it cannot. The proposal appears as a card marked **Not run**. **Review task…** opens the usual script dialog for that server only, with the script editable. The copilot cannot run the task: nothing runs until you check the targets and start the task yourself. Your start authorizes that task once, on that server, and nothing after it. The proposal is checked again at each step: the same server shown, connected as it was when proposed, and still at a level that allows task proposals.
+
+Each card shows the proposal's state:
+
+- **Not run**: it can be reviewed.
+- **Under review**: its task dialog is open.
+- **Checked**: its target was checked, and the task waits for your start.
+- **Submitted**: you started the task. Starting it consumes the proposal, so it never starts another task. **View task** opens the task record, which shows how it ran.
+- **Dismissed**: you dismissed it.
+- **Expired**: it is no longer valid. This happens after a runtime restart or a provider change, a revoked conversation, a lowered level, or a change to the connection, account or host key. Undoing the change does not revive it.
+
+When a proposed task will run as root, the dialog says so with the server and account, and so does the start button's area. This covers an administrator task, whether or not sudo asks for a password, and a root account.
+
+The model is told only that the proposal was shown and that nothing ran. Without the feature, no level offers task proposals.
+
+Earlier M2a previews had a separate level, Ask before changes, saved as `ask_before_changes`. It is now read as Ask before reading content, and the next save of the configuration writes `ask_before_content`. The names switch and the other levels are unchanged. Builds from before M2a still can't read a file that contains `ask_before_changes`: save it once with a current build first, for example by saving any server or setting.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.

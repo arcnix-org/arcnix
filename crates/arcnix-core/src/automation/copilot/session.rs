@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use super::args::{
     COMMAND_MAX_BYTES, FILE_LINES_DEFAULT, FILE_LINES_MAX, LOG_LINES_DEFAULT, LOG_LINES_MAX,
-    PATH_MAX_BYTES, REASON_MAX_BYTES, TAB_MAX_BYTES, TERMINAL_LINES_DEFAULT, TERMINAL_LINES_MAX,
-    UNIT_MAX_BYTES,
+    PATH_MAX_BYTES, REASON_MAX_BYTES, SCRIPT_MAX_BYTES, TAB_MAX_BYTES, TASK_NAME_MAX_BYTES,
+    TERMINAL_LINES_DEFAULT, TERMINAL_LINES_MAX, UNIT_MAX_BYTES,
 };
 use super::connection::{CallError, Connection};
 use super::conversations::{Cursor, Index, Opening, Refused};
@@ -180,6 +180,32 @@ fn schema(tool: &str) -> (&'static str, Value) {
                     "reason": text(REASON_MAX_BYTES, "Why it is suggested, in one line"),
                 }),
                 &["command", "reason"],
+            ),
+        ),
+        "arcnix.task.propose" => (
+            "Prepare a task for the person to review in Arcnix's task dialog, on this server. Nothing runs: the person can edit it, cancel it or start it themselves, and you are not told whether they do or what it printed. Use it for work that takes several commands or should be checked before it runs.",
+            object(
+                json!({
+                    "name": text(TASK_NAME_MAX_BYTES, "A short task name, in one line"),
+                    "purpose": text(
+                        REASON_MAX_BYTES,
+                        "What the task does and why, in one line, shown on the card",
+                    ),
+                    "script": text(
+                        SCRIPT_MAX_BYTES,
+                        "The shell script, shown exactly as written. Lines are separated by \\n; \
+                         tabs are allowed; no carriage returns or other control characters, and no \
+                         {{ (Arcnix would read it as a placeholder). Never include passwords or \
+                         tokens",
+                    ),
+                    "administrator": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Whether the task must run as an administrator (sudo). The \
+                                        person enters any password in the task dialog",
+                    },
+                }),
+                &["name", "purpose", "script"],
             ),
         ),
         _ => ("", none()),
@@ -629,10 +655,44 @@ pub(crate) mod tests {
 
     /// Every tool, with names and paths sent automatically (a server that opted in).
     pub(crate) fn all_tools() -> BTreeMap<String, ToolClass> {
-        servers::tools(Permission {
-            level: servers::Level::AskBeforeContent,
-            send_names: true,
-        })
+        servers::tools(
+            Permission {
+                level: servers::Level::AskBeforeContent,
+                send_names: true,
+            },
+            false,
+        )
+    }
+
+    /// With changes enabled, the default level adds the task proposal, an `act` tool Arcnix answers
+    /// itself: no outward flag and no kernel confirmation, since nothing runs and nothing is sent.
+    #[test]
+    fn task_proposals_are_declared_as_act() {
+        let tools = servers::tools(
+            Permission {
+                level: servers::Level::AskBeforeContent,
+                send_names: false,
+            },
+            true,
+        );
+        let params = register_params(SESSION, &tools);
+        let declared = params["tools"].as_array().unwrap();
+        assert_eq!(declared.len(), M1_TOOLS.len() + 1);
+        let task = declared
+            .iter()
+            .find(|t| t["name"] == "arcnix.task.propose")
+            .unwrap();
+        assert_eq!(task["risk"], "act");
+        assert_eq!(task.get("outward"), None);
+        assert_eq!(task.get("confirm"), None);
+        assert_eq!(
+            task["input_schema"]["required"],
+            json!(["name", "purpose", "script"])
+        );
+        assert_eq!(
+            task["input_schema"]["properties"]["administrator"]["type"],
+            "boolean"
+        );
     }
 
     #[test]
@@ -650,6 +710,10 @@ pub(crate) mod tests {
             (&json!("read"), &json!(true), &json!("app"))
         );
         assert_eq!(find("arcnix.command.draft")["risk"], "act");
+        assert!(
+            tools.iter().all(|t| t["name"] != "arcnix.task.propose"),
+            "without changes enabled, no task is proposed"
+        );
         assert_eq!(find("arcnix.server.disks").get("confirm"), None);
         for tool in tools {
             let schema = &tool["input_schema"];
@@ -661,10 +725,13 @@ pub(crate) mod tests {
         assert!(params.get("peer").is_none(), "a host session, not a peer");
 
         // Without names and paths, listing a folder is declared like content.
-        let quiet = servers::tools(Permission {
-            level: Level::AskBeforeContent,
-            send_names: false,
-        });
+        let quiet = servers::tools(
+            Permission {
+                level: Level::AskBeforeContent,
+                send_names: false,
+            },
+            false,
+        );
         let params = register_params(SESSION, &quiet);
         let listing = params["tools"]
             .as_array()
@@ -831,10 +898,13 @@ pub(crate) mod tests {
         assert!(!methods(&asked).iter().any(|m| m == "peer/tools/register"));
 
         // The registration answers with more than was permitted.
-        let lowered = servers::tools(Permission {
-            level: Level::MetadataOnly,
-            send_names: true,
-        });
+        let lowered = servers::tools(
+            Permission {
+                level: Level::MetadataOnly,
+                send_names: true,
+            },
+            false,
+        );
         let (connection, _) = runtime(Box::new(|method, params| match method {
             "peer/tools/register" => {
                 let mut answer = registered(params, 1);
@@ -973,10 +1043,13 @@ pub(crate) mod tests {
         );
         // The permission was lowered after the send was queued: A must register again first, and
         // the queued send stays refused afterwards.
-        let lowered = servers::tools(Permission {
-            level: Level::MetadataOnly,
-            send_names: true,
-        });
+        let lowered = servers::tools(
+            Permission {
+                level: Level::MetadataOnly,
+                send_names: true,
+            },
+            false,
+        );
         assert_eq!(
             send(&current, &registrations, &lowered),
             Err(SendError::Blocked(Blocked::NotRegistered))

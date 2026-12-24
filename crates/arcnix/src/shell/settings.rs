@@ -259,6 +259,7 @@ impl Ui {
                         s.settings.open_log_feedback.clear();
                     }
                     s.config = config;
+                    crate::copilot_tasks::sweep(s);
                     s.settings.error.clear();
                     if views_changed || previous_hidden != s.config.settings.show_hidden_files {
                         file_browser::prune_selection(s, false);

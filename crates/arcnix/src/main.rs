@@ -1062,6 +1062,8 @@ impl Ui {
                 configuration_backup_ui::forget(s);
             }
             if s.dialog == Some(Dialog::ScriptRun) {
+                // Cancelled before its targets were checked: reviewable again while it holds.
+                crate::copilot_tasks::end_review(s);
                 s.scripts.credentials.clear();
                 s.scripts.values.clear();
                 s.scripts.preset_selected.clear();
@@ -1649,7 +1651,10 @@ impl Ui {
                 .and_then(|()| self.persist_config(&config));
             match result {
                 Ok(()) => {
-                    self.state.revise(|s| s.config = config);
+                    self.state.revise(|s| {
+                        s.config = config;
+                        crate::copilot_tasks::sweep(s);
+                    });
                     trusted = true;
                 }
                 Err(error) => self.error(error.to_string()),

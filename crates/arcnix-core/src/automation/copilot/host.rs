@@ -271,6 +271,9 @@ pub struct Host<H: ToolHost> {
     /// What each server's reads may use, as last seen: its account and connected SSH generation,
     /// authenticated as the identity saved; `None` when it may read through nothing.
     transports: HashMap<String, Option<executor::Identity>>,
+    /// Whether this build lets the copilot propose tasks (M2a, the desktop's `copilot-tasks`
+    /// feature). Without it, no server's sessions register the task proposal.
+    changes: bool,
 }
 
 /// A session's registration binding: the server identity, account and tools it was opened with.
@@ -344,7 +347,14 @@ impl<H: ToolHost> Host<H> {
             bindings: HashMap::new(),
             returned: HashMap::new(),
             transports: HashMap::new(),
+            changes: false,
         }
+    }
+
+    /// Lets this host register task proposals where a server's level allows them (M2a).
+    pub fn with_changes(mut self, changes: bool) -> Self {
+        self.changes = changes;
+        self
     }
 
     /// Retires this host's connection: its registrations, cards and questions end, and nothing more
@@ -410,6 +420,12 @@ impl<H: ToolHost> Host<H> {
         if self.ensure_open(session, &target).is_err() {
             self.bindings.remove(session);
             self.worker.revoke(session);
+            return;
+        }
+        // Its server no longer allows task proposals: the ones it made are withdrawn for good, so
+        // allowing them again later revives none (M2a).
+        if !target.tools.contains_key(servers::TASK_TOOL) {
+            self.worker.withdraw_proposals(session);
         }
     }
 
@@ -460,7 +476,7 @@ impl<H: ToolHost> Host<H> {
             return Err(Refusal::Off);
         }
         Ok(Target {
-            tools: servers::tools(permission),
+            tools: servers::tools(permission, self.changes),
             identity,
             profile,
         })
@@ -1892,6 +1908,115 @@ pub(crate) mod tests {
             Err(Refusal::Off)
         );
         assert_eq!(asked.lock().unwrap().len(), before, "nothing written");
+    }
+
+    /// M2a's gate: the default level registers the task proposal only on a host with changes
+    /// enabled, so a build without the feature never offers it, whatever was saved: also not for a
+    /// configuration an M2a preview saved with `ask_before_changes`. Lowering the level takes the
+    /// tool away before the next turn.
+    #[test]
+    fn task_proposals_register_only_with_changes_enabled() {
+        let proposes = |asked: &Asked| -> Vec<bool> {
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == "peer/tools/register")
+                .map(|(_, params)| {
+                    params["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == "arcnix.task.propose")
+                })
+                .collect()
+        };
+        let legacy = |host: &Host<NoTools>| {
+            let saved = std::fs::read_to_string(&host.settings).unwrap();
+            assert!(saved.contains("ask_before_content"));
+            let legacy = saved.replace("ask_before_content", "ask_before_changes");
+            std::fs::write(&host.settings, legacy).unwrap();
+        };
+        for (changes, saved_by_a_preview) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let (host, asked, _root) = host(Level::AskBeforeContent);
+            let mut host = host.with_changes(changes);
+            if saved_by_a_preview {
+                legacy(&host);
+            }
+            let Ok(Done::Shown(_)) = host.handle(send(&host, "server-1", None)) else {
+                panic!("a new conversation")
+            };
+            assert_eq!(registered_tools(&asked), [10 + usize::from(changes)]);
+            assert_eq!(proposes(&asked), [changes]);
+        }
+
+        let (host, asked, _root) = host(Level::AskBeforeContent);
+        let mut host = host.with_changes(true);
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        save_server(&host.settings.clone(), 42, Level::MetadataOnly);
+        host.handle(send(&host, "server-1", Some(&session)))
+            .unwrap();
+        assert_eq!(proposes(&asked), [true, false]);
+    }
+
+    /// A proposal on a connected server, then its level lowered and raised again: withdrawn when
+    /// lowered, and still withdrawn once raised (M2a review).
+    #[test]
+    fn a_lowered_level_withdraws_task_proposals_for_good() {
+        let (host, _asked, _root) = host_with(Level::AskBeforeContent, Reads);
+        let mut host = host.with_changes(true);
+        host.handle(connected(&host, "server-1", 1)).unwrap();
+        let Ok(Done::Shown(session)) = host.handle(send(&host, "server-1", None)) else {
+            panic!("a new conversation")
+        };
+        let args = serde_json::json!({
+            "name": "Archive old logs", "purpose": "Old logs.", "script": "echo archived",
+        });
+        host.on_event(Event::Inbound(super::super::connection::Inbound {
+            generation: host.worker().generation(),
+            seq: 0,
+            method: "peer/tool/call".into(),
+            params: serde_json::json!({
+                "call_id": "call-1", "session_id": session, "turn_id": "T",
+                "tool_call_id": "tc-1", "name": "arcnix.task.propose",
+                "args_digest": super::super::canonical::args_digest(&args), "args": args,
+                "tools_version": 1, "confirm_required": false, "timeout_ms": 180_000,
+            }),
+            id: None,
+            received: std::time::Instant::now(),
+        }));
+        let withdrawn = |host: &Host<Reads>| -> Vec<bool> {
+            host.worker()
+                .transcript(&session)
+                .unwrap()
+                .items()
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Task { withdrawn, .. } => Some(*withdrawn),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(withdrawn(&host), [false]);
+        let refresh = |host: &mut Host<Reads>| {
+            host.handle(Command::Refresh {
+                server: "server-1".into(),
+            })
+            .unwrap();
+        };
+        refresh(&mut host);
+        assert_eq!(withdrawn(&host), [false], "an unchanged level keeps it");
+        let settings = host.settings.clone();
+        save_server(&settings, 42, Level::MetadataOnly);
+        refresh(&mut host);
+        assert_eq!(withdrawn(&host), [true], "lowered, it is withdrawn");
+        save_server(&settings, 42, Level::AskBeforeContent);
+        refresh(&mut host);
+        assert_eq!(withdrawn(&host), [true], "raised again, it stays withdrawn");
     }
 
     /// A conversation of the server's earlier identity is never opened again: it is read-only.

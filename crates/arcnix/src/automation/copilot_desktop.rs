@@ -288,6 +288,14 @@ fn live<'a>(s: &'a State, server: &str) -> Option<Live<'a>> {
     })
 }
 
+/// The server's saved permission, if it is still connected as `identity` was bound (see
+/// [`holding`]): what a task proposal is checked against again (M2a).
+pub(crate) fn held_permission(s: &State, identity: &Identity) -> Option<servers::Permission> {
+    holding(s, identity)
+        .ok()
+        .map(|(_, _, permission)| permission)
+}
+
 /// The server's session, if it is still connected as `identity` was bound; otherwise why not.
 fn holding<'a>(
     s: &'a State,

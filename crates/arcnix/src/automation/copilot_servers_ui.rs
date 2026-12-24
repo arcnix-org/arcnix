@@ -21,6 +21,13 @@ fn editor_permission(s: &State) -> Option<Permission> {
     editor_identity(s).map(|identity| permission(&s.editor, &identity))
 }
 
+/// The levels, the same in every build: task proposals (M2a) have none of their own.
+const LEVELS: [(Level, &str); 3] = [
+    (Level::Off, "Off"),
+    (Level::MetadataOnly, "Metadata only"),
+    (Level::AskBeforeContent, "Ask before reading content"),
+];
+
 /// Changes the edited profile's copilot settings, for the identity its fields make. Without an
 /// identity nothing changes, and `false` says so.
 fn change_editor_permission(s: &mut State, change: impl FnOnce(&mut Permission)) -> bool {
@@ -34,8 +41,10 @@ fn change_editor_permission(s: &mut State, change: impl FnOnce(&mut Permission))
 }
 
 /// What the copilot may do on the server, as the registered tools say (slice 5 review 3): folder
-/// listings are metadata only while names and paths are sent, and ask first otherwise.
-fn level_note(permission: Permission) -> &'static str {
+/// listings are metadata only while names and paths are sent, and ask first otherwise. `tasks` is
+/// the build's gate for task proposals (M2a).
+fn level_note(permission: Permission, tasks: bool) -> &'static str {
+    let proposes = permission.proposes_tasks(tasks);
     match (permission.level, permission.send_names) {
         (Level::Off, _) => "The copilot has no tools on this server.",
         (Level::MetadataOnly, true) => {
@@ -43,6 +52,12 @@ fn level_note(permission: Permission) -> &'static str {
         }
         (Level::MetadataOnly, false) => {
             "The copilot can look up processes, services and disks, and suggest commands for you to run. It cannot list folders or read logs, files or terminal output."
+        }
+        (Level::AskBeforeContent, true) if proposes => {
+            "The copilot can look up processes, services, disks and folder listings, suggest commands, and ask to read logs, files and terminal output, each shown to you first. It can also prepare tasks for you to review in the task dialog. It cannot run them: nothing runs until you start a task yourself."
+        }
+        (Level::AskBeforeContent, false) if proposes => {
+            "The copilot can look up processes, services and disks, suggest commands, and ask to list folders or read logs, files and terminal output, each shown to you first. It can also prepare tasks for you to review in the task dialog. It cannot run them: nothing runs until you start a task yourself."
         }
         (Level::AskBeforeContent, true) => {
             "The copilot can look up processes, services, disks and folder listings, suggest commands, and ask to read logs, files and terminal output. Each one is shown to you first and sent only if you allow it."
@@ -80,11 +95,7 @@ pub(crate) fn editor_tab(ui: Ui) -> impl Widget {
                         &ui,
                         false,
                         ("Copilot access", settings::ControlStyle::Dropdown),
-                        [
-                            (Level::Off, "Off"),
-                            (Level::MetadataOnly, "Metadata only"),
-                            (Level::AskBeforeContent, "Ask before reading content"),
-                        ],
+                        LEVELS.to_vec(),
                         |s| editor_permission(s).unwrap_or_default().level,
                         |s| editor_identity(s).is_some(),
                         |ui, level| {
@@ -94,7 +105,10 @@ pub(crate) fn editor_tab(ui: Ui) -> impl Widget {
                     ),
                 )),
             text().class("subtle").content(i18n::bind(
-                state.map(|s| level_note(editor_permission(s).unwrap_or_default()).to_owned()),
+                state.map(|s| {
+                    level_note(editor_permission(s).unwrap_or_default(), super::COPILOT_TASKS)
+                        .to_owned()
+                }),
             )),
             sapid::switch()
                 .size(sapid::Size::Small)
@@ -152,10 +166,23 @@ mod tests {
     fn each_levels_note_matches_its_tools() {
         use arcnix_core::automation::copilot::executor::ToolClass;
         use arcnix_core::automation::copilot::servers::tools;
-        for level in [Level::Off, Level::MetadataOnly, Level::AskBeforeContent] {
-            for send_names in [true, false] {
+        use arcnix_core::config::model::Language::SimplifiedChinese;
+        for (level, _) in LEVELS {
+            for (send_names, tasks) in [(true, true), (false, true), (true, false), (false, false)]
+            {
                 let permission = Permission { level, send_names };
-                let (tools, note) = (tools(permission), level_note(permission));
+                let (tools, note) = (tools(permission, tasks), level_note(permission, tasks));
+                assert_ne!(
+                    crate::shared::i18n::translate_for(note, SimplifiedChinese),
+                    note
+                );
+                for promised in ["prepare tasks", "It cannot run them"] {
+                    assert_eq!(
+                        note.contains(promised),
+                        tools.contains_key("arcnix.task.propose"),
+                        "{permission:?} {tasks}"
+                    );
+                }
                 let listing = tools.get("arcnix.files.list");
                 assert_eq!(
                     note.contains("folder listings"),
@@ -168,7 +195,9 @@ mod tests {
                     "{permission:?}"
                 );
                 assert_eq!(
-                    note.contains("read logs") && !note.contains("cannot"),
+                    note.contains("read logs")
+                        && !note.contains("It cannot list")
+                        && !note.contains("It cannot read"),
                     tools.contains_key("arcnix.files.read"),
                     "{permission:?}"
                 );
@@ -178,6 +207,28 @@ mod tests {
                     "{permission:?}"
                 );
             }
+        }
+    }
+
+    /// Task proposals have no level of their own, in any build: a server an M2a preview saved as
+    /// "Ask before changes" shows as "Ask before reading content", and its names switch is kept.
+    #[test]
+    fn a_saved_ask_before_changes_shows_as_ask_before_reading_content() {
+        assert_eq!(LEVELS.last().unwrap().0, Permission::default().level);
+        for send_names in [false, true] {
+            let mut state = trusted_state();
+            assert!(change_editor_permission(&mut state, |p| p.send_names = send_names));
+            let saved = serde_json::to_string(&state.editor).unwrap();
+            assert!(saved.contains("ask_before_content"));
+            let legacy = saved.replace("ask_before_content", "ask_before_changes");
+            state.editor = serde_json::from_str(&legacy).unwrap();
+            assert_eq!(
+                editor_permission(&state),
+                Some(Permission {
+                    level: Level::AskBeforeContent,
+                    send_names,
+                })
+            );
         }
     }
 
