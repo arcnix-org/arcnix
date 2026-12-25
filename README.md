@@ -27,6 +27,7 @@ Traditional server management software (web panels and agent-based dashboards) i
 
 - **Files, editor & media** — Dual-pane SFTP transfers with pause/resume, remote archive tools, code editor with Markdown preview, PDF/image/Office viewing, and remote video playback.
 - **Terminal & port forwarding** — Multi-tab SSH terminals with quick commands, shell history, local/remote/SOCKS5 tunnels, and optional AI command help & read-only server diagnostics.
+- **Copilot (Apple silicon Macs)** — Ask about a server or your Mac. It is read-only, and asks before it sends a file, log or terminal output to your AI provider. [How it works](docs/en/copilot.md).
 - **Monitoring & logs** — Live CPU, memory, disk, network, and process inspection, plus systemd service control and `journalctl` / log viewing.
 - **Containers, web & security** — Manage Docker & Compose, Nginx, Caddy, UFW firewall, Fail2ban, Redis, PostgreSQL, and APT system updates.
 - **Automation & backups** — Run scripts across hosts, manage cron / systemd timers, compare configs, and restore files from restic snapshots.

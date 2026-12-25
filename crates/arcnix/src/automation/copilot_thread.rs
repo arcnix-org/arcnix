@@ -17,6 +17,7 @@ use arcnix_core::automation::copilot::host::{
     Command, ConversationView, Destination, Done, Listed,
 };
 use arcnix_core::automation::copilot::journal::Log;
+use arcnix_core::automation::copilot::locals::Local;
 use arcnix_core::automation::copilot::runtime::{self, Layout, Owner};
 use arcnix_core::automation::copilot::servers::Identity;
 use arcnix_core::automation::copilot::settings::KeyStore;
@@ -37,8 +38,12 @@ pub(crate) enum Input {
     /// Server reads finished: their results wait in the reader pool, bounded, until taken. One
     /// wakeup stands for however many wait.
     ReadsReady,
-    /// The person asked to start again after a stop or failure.
-    Restart,
+    /// The panel was opened: start again after a failure, unless only the person may end it.
+    Open,
+    /// The person pressed Restart, next to the reason it carries.
+    Restart(String),
+    /// The person confirmed Delete all copilot data: ends the loop, for [`run`] to delete it.
+    DeleteAll,
     /// Ends the loop; in the app it runs until the app exits.
     #[cfg(test)]
     Quit,
@@ -88,6 +93,8 @@ pub(super) enum Report {
         server: String,
         attachment: Attachment,
     },
+    /// Deleting everything ended, after the runtime did.
+    Deleted(Result<(), String>),
     /// A command did nothing. A refused send's text and attachments go back to its panel.
     Refused {
         revision: u64,
@@ -121,6 +128,7 @@ fn server_of(command: &Command) -> Option<&str> {
         Command::Send { server, .. }
         | Command::Answer { server, .. }
         | Command::Connected { server, .. }
+        | Command::Local { server, .. }
         | Command::Refresh { server }
         | Command::CheckRuns { server, .. }
         | Command::Open { server, .. }
@@ -187,22 +195,26 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
     };
     let (sender, inputs) = mpsc::channel();
     report(Report::Ready(sender.clone()));
-    let starter = Package {
-        executable: component.executable().to_path_buf(),
-        version: env!("CARGO_PKG_VERSION").into(),
-    };
+    let starter = Package::new(
+        component.executable().to_path_buf(),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .with_key_relay(super::COPILOT_KEY_RELAY);
     let tools = super::copilot_reads::tool_host();
     let supervisor = Supervisor::new(owner, settings, Keychain, starter, tools)
         .with_changes(super::COPILOT_TASKS)
         .with_commands(super::COPILOT_COMMANDS)
-        .with_edits(super::COPILOT_EDITS);
-    serve(supervisor, &sender, &inputs, &report);
+        .with_edits(super::COPILOT_EDITS)
+        .with_locals(super::copilot_local::LOCAL)
+        .with_local_commands(super::copilot_local::commands());
+    serve(base, supervisor, &sender, &inputs, &report);
 }
 
 /// Runs the panel's commands and the runtime's messages one at a time, until the app goes away.
 /// After each, and after each quiet [`IDLE`], it reports what changed: the phase, where messages
 /// go, and the conversations, whatever changed them.
 fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
+    base: &Path,
     mut supervisor: Supervisor<H, S, K>,
     sender: &Sender<Input>,
     inputs: &Receiver<Input>,
@@ -332,15 +344,24 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             Ok(Input::ReadsReady) => {
                 supervisor.on_reads_ready();
             }
-            Ok(Input::Restart) => {
-                let _ = supervisor.restart();
+            Ok(Input::Open) => {
+                let _ = supervisor.open();
+            }
+            Ok(Input::Restart(seen)) => {
+                let _ = supervisor.restart(&seen);
+            }
+            Ok(Input::DeleteAll) => {
+                // Stop the runtime and release its lifecycle lock before deleting.
+                drop(supervisor);
+                report(Report::Deleted(super::copilot_data::delete(base)));
+                return;
             }
             #[cfg(test)]
-            Ok(Input::Quit) => break,
+            Ok(Input::Quit) => return,
             #[cfg(test)]
             Ok(Input::Advance(by)) => skew += by,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => return,
         }
         // After every input, and at least once a second under continuous traffic.
         supervisor.tick(Instant::now() + skew);
@@ -369,7 +390,11 @@ pub(super) fn apply(s: &mut State, report: Report) {
     // What decides whether a task proposal is still offered: its runtime and conversations.
     let proposals = matches!(
         report,
-        Report::Views(_) | Report::Destination(_) | Report::Ready(_) | Report::Exited
+        Report::Views(_)
+            | Report::Destination(_)
+            | Report::Ready(_)
+            | Report::Exited
+            | Report::Deleted(_)
     );
     apply_report(s, report);
     if proposals {
@@ -396,6 +421,7 @@ fn apply_report(s: &mut State, report: Report) {
             s.copilot.commands = None;
             end_selections(s);
         }
+        Report::Deleted(result) => super::copilot_data::deleted(s, result),
         Report::Phase(phase) => s.copilot.phase = phase,
         Report::Destination(destination) => {
             if let Some(destination) = &destination {
@@ -503,31 +529,34 @@ fn apply_report(s: &mut State, report: Report) {
 }
 
 /// A server's SSH connection: its generation (the session's epoch, which every connect advances)
-/// and the server identity it authenticated.
-pub(crate) type Connection = (u64, Option<Identity>);
+/// and the server identity it authenticated. For a local place, also what it is now: its desktop's
+/// mode can change.
+pub(crate) type Connection = (u64, Option<Identity>, Option<Local>);
 
 /// Each connected server's SSH connection.
 fn connections(s: &State) -> HashMap<String, Connection> {
     let mut connections: HashMap<String, Connection> = s
         .parked
         .values()
-        .filter(|session| session.connected)
+        // A local place is connected only while it is shown.
+        .filter(|session| session.connected && session.copilot_local.is_none())
         .filter_map(|session| {
-            let connection = (session.epoch, session.authenticated.clone());
+            let connection = (session.epoch, session.authenticated.clone(), None);
             Some((session.selected.clone()?, connection))
         })
         .collect();
-    if s.connected
+    if super::copilot_local::selected_connected(s)
         && let Some(server) = &s.selected
     {
-        connections.insert(server.clone(), (s.epoch, s.authenticated.clone()));
+        let local = super::copilot_local::shown(s, server);
+        connections.insert(server.clone(), (s.epoch, s.authenticated.clone(), local));
     }
     connections
 }
 
 /// What changed since the thread last heard, as commands, now recorded as heard. A connection
 /// that ended or was replaced voids its server's cards in the executor.
-fn connection_changes(s: &mut State) -> Vec<Command> {
+pub(super) fn connection_changes(s: &mut State) -> Vec<Command> {
     if s.copilot.commands.is_none() {
         return Vec::new();
     }
@@ -544,19 +573,26 @@ fn connection_changes(s: &mut State) -> Vec<Command> {
                 .map(|server| (server.clone(), None)),
         )
         .collect();
-    changes.sort();
+    changes.sort_by(|a, b| a.0.cmp(&b.0));
     changes
         .into_iter()
-        .map(|(server, connection)| {
-            let (generation, authenticated) = match connection {
-                Some((generation, authenticated)) => (Some(generation), authenticated),
-                None => (None, None),
+        .flat_map(|(server, connection)| {
+            let (generation, authenticated, local) = match connection {
+                Some((generation, authenticated, local)) => {
+                    (Some(generation), authenticated, local)
+                }
+                None => (None, None, None),
             };
-            Command::Connected {
+            // What a local place is goes before its connection.
+            let local = local.map(|local| Command::Local {
+                server: server.clone(),
+                local,
+            });
+            local.into_iter().chain([Command::Connected {
                 server,
                 generation,
                 authenticated,
-            }
+            }])
         })
         .collect()
 }
@@ -575,6 +611,7 @@ impl Ui {
     /// Tells the copilot's thread which servers are connected, and on which connection, when that
     /// changed.
     pub(crate) fn sync_copilot_connections(&self) {
+        self.sync_copilot_local();
         let (commands, changes) = self
             .state
             .revise(|s| (s.copilot.commands.clone(), connection_changes(s)));
@@ -586,19 +623,36 @@ impl Ui {
         }
     }
 
-    /// Starts the copilot's thread, or asks it to start the runtime again after a stop. Only the
-    /// preview calls this.
+    /// The person pressed Restart, next to why the copilot stopped. Nothing else calls this: it
+    /// also acknowledges a safety stop.
+    pub(crate) fn restart_copilot(&self) {
+        let (commands, phase) = self
+            .state
+            .with(|s| (s.copilot.commands.clone(), s.copilot.phase.clone()));
+        match (commands, phase) {
+            (Some(commands), Phase::Failed(seen)) => {
+                let _ = commands.send(Input::Restart(seen));
+            }
+            _ => self.start_copilot(),
+        }
+    }
+
+    /// Starts the copilot's thread, or asks it to start the runtime again after a failure, because
+    /// the panel opened. That never ends a safety stop. Only the preview calls this.
     pub(crate) fn start_copilot(&self) {
         let (commands, phase) = self
             .state
             .with(|s| (s.copilot.commands.clone(), s.copilot.phase.clone()));
         if let Some(commands) = commands {
             if matches!(phase, Phase::Failed(_)) {
-                let _ = commands.send(Input::Restart);
+                let _ = commands.send(Input::Open);
             }
             return;
         }
-        if matches!(phase, Phase::Starting) || !runtime::validated_platform() {
+        if matches!(phase, Phase::Starting)
+            || !runtime::validated_platform()
+            || self.state.with(|s| s.copilot.deleting)
+        {
             return;
         }
         let Ok(root) = self.store.local_data_root() else {
@@ -789,6 +843,51 @@ mod tests {
         fn current_secrets(&self, _: &executor::Identity) -> Option<Vec<String>> {
             Some(Vec::new())
         }
+    }
+
+    /// A safety stop ends only by its own button, which says what the person was shown. Opening
+    /// the panel, by itself or with Ask Copilot, asks for a start that acknowledges nothing.
+    #[test]
+    fn only_the_restart_button_acknowledges_why_the_copilot_stopped() {
+        use arcnix_core::automation::copilot::attachments::Source;
+        let bench = copilot_panel::tests::Bench::new();
+        let (commands, inputs) = mpsc::channel();
+        let alarm = "The copilot stopped: a reason.";
+        bench.ui.state.revise(|s| {
+            s.copilot.commands = Some(commands);
+            s.copilot.phase = Phase::Failed(alarm.into());
+        });
+        let sent = || {
+            let sent = inputs.try_iter().filter_map(|input| match input {
+                Input::Open => Some(None),
+                Input::Restart(seen) => Some(Some(seen)),
+                _ => None,
+            });
+            sent.collect::<Vec<_>>()
+        };
+        let opened = if crate::COPILOT_PREVIEW { 1 } else { 0 };
+        for _ in 0..2 {
+            bench.ui.toggle_copilot();
+            assert!(sent().is_empty(), "closed");
+            bench.ui.toggle_copilot();
+            assert_eq!(sent(), vec![None; opened]);
+        }
+        bench.ui.toggle_copilot();
+        bench.ui.ask_copilot(Source::Logs, "Log", Ok("line".into()));
+        assert_eq!(sent(), vec![None; opened]);
+        bench.ui.resume_copilot();
+        bench.ui.start_copilot();
+        assert_eq!(sent(), [None]);
+
+        bench.ui.state.revise(|s| s.copilot_panel.open = true);
+        // What the button does; a platform without the copilot shows another reason, and no button.
+        if bench.offers("Restart") {
+            bench.press("Restart");
+        } else {
+            assert!(!runtime::validated_platform() || !crate::COPILOT_PREVIEW);
+            bench.ui.restart_copilot();
+        }
+        assert_eq!(sent(), [Some(alarm.to_owned())]);
     }
 
     #[test]
@@ -1106,6 +1205,7 @@ mod tests {
     #[test]
     fn file_answers_keep_their_request() {
         use arcnix_core::automation::copilot::host::{NEVER_SENT, PATH_UNCHECKED, THROUGH_A_LINK};
+        use arcnix_core::automation::copilot::local_files::OTHER_NAMES;
         use arcnix_core::automation::copilot::server_tools::Unsent;
         use copilot_panel::{Bound, Reading, file_answer};
         let mut s = state_with_b_parked();
@@ -1148,6 +1248,7 @@ mod tests {
         for (result, reason) in [
             (Ok(Err(Unsent::NeverSent)), NEVER_SENT),
             (Ok(Err(Unsent::Link)), THROUGH_A_LINK),
+            (Ok(Err(Unsent::OtherNames)), OTHER_NAMES),
             (Err("connection lost".to_owned()), PATH_UNCHECKED),
         ] {
             s.copilot_panel.reading = vec![reading(9, Some("DRAFT"))];
@@ -1539,7 +1640,7 @@ mod tests {
             let owner = Owner::acquire(&layout).unwrap().unwrap();
             let supervisor =
                 Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
-            serve(supervisor, &loop_sender, &inputs, &|report| {
+            serve(&base, supervisor, &loop_sender, &inputs, &|report| {
                 let _ = reports.send(report);
             });
         });
@@ -1633,21 +1734,26 @@ mod tests {
         let before = gate.entered();
         gate.hold("server-1");
 
-        // 1. Cancelled while held.
+        // 1. Cancelled while held. The read notices its stop only after its connection was cut: one
+        // that ended by itself first would leave nothing to cut.
+        gate.set_stubborn(true);
         sender.send(read(1)).unwrap();
         until("the read starts", || gate.entered() == before + 1);
         let cancel = json!({"session_id": session, "call_id": "call-1"});
         sender.send(event("peer/tool/cancel", cancel)).unwrap();
-        until("the read stops", || gate.stopped() == 1);
         until("its connection is cut", || gate.closed().len() == 1);
+        gate.set_stubborn(false);
+        until("the read stops", || gate.stopped() == 1);
+        gate.set_stubborn(true);
 
         // 2. Held past its deadline with no input: 12.3 s less 12 s of margins leave 300 ms.
         sender.send(disks(2, 12_300)).unwrap();
         until("the read starts", || gate.entered() == before + 2);
         until("the idle tick answers it", || kind("call-2").is_some());
         assert_eq!(kind("call-2"), Some(json!("timeout")));
-        until("the read stops", || gate.stopped() == 2);
         until("its connection is cut", || gate.closed().len() == 2);
+        gate.set_stubborn(false);
+        until("the read stops", || gate.stopped() == 2);
         assert_eq!(kind("call-1"), None, "a cancelled call is not answered");
 
         // 3. The turn's call limit while the lane is full and held.
@@ -1670,7 +1776,7 @@ mod tests {
 
         // 4. Restart with a read that ignores its stop.
         gate.set_stubborn(true);
-        sender.send(Input::Restart).unwrap();
+        sender.send(Input::Restart(String::new())).unwrap();
         until("restarted", || scripted.starts() == 2);
         let stopped = Identity {
             server: "server-1".into(),
@@ -1738,7 +1844,7 @@ mod tests {
             let owner = Owner::acquire(&layout).unwrap().unwrap();
             let supervisor =
                 Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
-            serve(supervisor, &loop_sender, &inputs, &|report| {
+            serve(&base, supervisor, &loop_sender, &inputs, &|report| {
                 let _ = reports.send(report);
             });
         });
@@ -1956,10 +2062,7 @@ mod tests {
         let save_server = |username: &str| save_server_as(&path, username);
         save_server("deploy");
 
-        let package = Package {
-            executable: component.executable().to_path_buf(),
-            version: "thread-test".into(),
-        };
+        let package = Package::new(component.executable().to_path_buf(), "thread-test");
         let settings = path.clone();
         let (sender, inputs) = mpsc::channel();
         let (reports, received) = mpsc::channel();
@@ -1973,7 +2076,7 @@ mod tests {
             let tools = Arc::new(NoServerReads);
             let supervisor =
                 Supervisor::new(owner, settings, Keys, package, tools).with_any_provider();
-            serve(supervisor, &loop_sender, &inputs, &|report| {
+            serve(&base, supervisor, &loop_sender, &inputs, &|report| {
                 let first_views = matches!(report, Report::Views(_));
                 let _ = reports.send(report);
                 if first_views && let Some(held) = held.lock().unwrap().take() {

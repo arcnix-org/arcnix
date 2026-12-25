@@ -19,7 +19,7 @@ pub(super) fn discover_darwin(remote: &RemoteSession) -> Result<LogCapabilities>
 /// Keeps the newest rows of its input that fit in 900,000 bytes, whole and in order.
 const NEWEST_ROWS: &str = "{ row[NR] = $0; size += length($0) + 1; while (size > 900000) { oldest++; size -= length(row[oldest]) + 1; delete row[oldest] } } END { for (i = oldest + 1; i <= NR; i++) print row[i] }";
 
-pub(super) fn darwin_command(query: &LogQuery) -> Result<String> {
+pub(crate) fn darwin_command(query: &LogQuery) -> Result<String> {
     validate_query(query)?;
     ensure!(
         query.source == LogSource::Unified && query.unit.trim().is_empty(),
@@ -58,7 +58,7 @@ ARCNIX_UNIFIED_LOG
     ))
 }
 
-pub(super) fn parse_darwin(output: &str, query: &LogQuery) -> Result<LogSnapshot> {
+pub(crate) fn parse_darwin(output: &str, query: &LogQuery) -> Result<LogSnapshot> {
     let mut lines = output.lines();
     ensure!(
         lines.next() == Some("ARCNIX_UNIFIED_LOG_V1"),

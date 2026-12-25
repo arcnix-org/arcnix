@@ -34,12 +34,14 @@ use std::time::Duration;
 
 use arcnix_core::automation::copilot::args::Args;
 use arcnix_core::automation::copilot::executor::{Fetch, Identity};
+use arcnix_core::automation::copilot::locals::Place;
 use arcnix_core::automation::copilot::redaction::{CONTEXT_AFTER, CONTEXT_BEFORE};
 use arcnix_core::automation::copilot::servers;
 use arcnix_core::connection::host::HostOs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::copilot_local;
 use crate::*;
 
 /// A read the UI answers.
@@ -264,17 +266,18 @@ struct Live<'a> {
 fn live<'a>(s: &'a State, server: &str) -> Option<Live<'a>> {
     if s.selected.as_deref() == Some(server) {
         return Some(Live {
-            connected: s.connected,
+            connected: copilot_local::selected_connected(s),
             epoch: s.epoch,
             authenticated: s.authenticated.as_ref(),
             terminal: &s.terminal,
-            page: s.workspace_page,
+            page: copilot_local::page(s),
             platform: s.metrics.remote_platform,
         });
     }
     let parked = s.parked.get(&Some(server.to_owned()))?;
     Some(Live {
-        connected: parked.connected,
+        // A local place serves the copilot only while it is shown.
+        connected: parked.connected && parked.copilot_local.is_none(),
         epoch: parked.epoch,
         authenticated: parked.authenticated.as_ref(),
         terminal: &parked.terminal,
@@ -293,24 +296,20 @@ pub(crate) fn held(s: &State, identity: &Identity) -> bool {
 fn holding<'a>(
     s: &'a State,
     identity: &Identity,
-) -> Result<(Live<'a>, &'a arcnix_core::config::model::ServerProfile), String> {
+) -> Result<(Live<'a>, copilot_local::Target), String> {
     const MOVED: &str = "The server is no longer connected as this conversation's account.";
     let live = live(s, &identity.server).ok_or(MOVED)?;
-    let profile = s
-        .config
-        .available_servers()
-        .find(|profile| profile.id == identity.server)
-        .ok_or(MOVED)?;
-    let saved = servers::identity(&s.config, profile).ok_or(MOVED)?;
+    let target = copilot_local::target(s, &identity.server).ok_or(MOVED)?;
+    let saved = &target.identity;
     let held = live.connected
         && Some(live.epoch) == identity.ssh_generation
-        && profile.username == identity.account
-        && live.authenticated == Some(&saved)
-        && identity.authenticated.as_ref() == Some(&saved);
+        && target.account == identity.account
+        && live.authenticated == Some(saved)
+        && identity.authenticated.as_ref() == Some(saved);
     if !held {
         return Err(MOVED.into());
     }
-    Ok((live, profile))
+    Ok((live, target))
 }
 
 fn tabs(live: &Live<'_>) -> Vec<String> {
@@ -319,6 +318,17 @@ fn tabs(live: &Live<'_>) -> Vec<String> {
         .into_iter()
         .map(|id| id.to_string())
         .collect()
+}
+
+/// The system's name: a local place's is known, a server's once a reading told.
+fn system(live: &Live<'_>, place: Place) -> Option<&'static str> {
+    match (place, live.platform) {
+        (Place::Computer, _) if cfg!(target_os = "macos") => Some("macOS"),
+        (Place::Wsl, _) | (_, Some(HostOs::Linux)) => Some("Linux"),
+        (_, Some(HostOs::MacOs)) => Some("macOS"),
+        (_, Some(HostOs::Windows)) => Some("Windows"),
+        (_, Some(HostOs::Unknown) | None) => None,
+    }
 }
 
 /// The focused window's kind, in words that hold no name or path.
@@ -350,22 +360,21 @@ fn window(page: WorkspacePage) -> &'static str {
 
 /// `arcnix.context.get` for a server held as `identity`.
 fn context(s: &State, identity: &Identity) -> Result<Value, String> {
-    let (live, profile) = holding(s, identity)?;
+    let (live, target) = holding(s, identity)?;
     let mut context = serde_json::Map::new();
     // No name, account or folder: the core would conceal them, and they do not even get there.
-    context.insert("server".into(), "this server".into());
-    let account = if profile.username == "root" {
+    let key = match target.place {
+        Place::Server => "server",
+        Place::Computer | Place::Wsl => "place",
+    };
+    context.insert(key.into(), target.place.name().into());
+    let account = if target.account == "root" {
         "root"
     } else {
         "user-1"
     };
     context.insert("account".into(), account.into());
-    let system = match live.platform {
-        Some(HostOs::Linux) => Some("Linux"),
-        Some(HostOs::MacOs) => Some("macOS"),
-        Some(HostOs::Windows) => Some("Windows"),
-        Some(HostOs::Unknown) | None => None,
-    };
+    let system = system(&live, target.place);
     if let Some(system) = system {
         context.insert("system".into(), system.into());
     }
@@ -384,23 +393,14 @@ pub(crate) fn message_context(
     server: &str,
     authenticated: &servers::Identity,
 ) -> Option<MessageContext> {
-    let profile = s
-        .config
-        .available_servers()
-        .find(|profile| profile.id == server)?;
     let identity = Identity {
         server: server.to_owned(),
-        account: profile.username.clone(),
+        account: copilot_local::target(s, server)?.account,
         ssh_generation: live(s, server).map(|live| live.epoch),
         authenticated: Some(authenticated.clone()),
     };
-    let (live, _) = holding(s, &identity).ok()?;
-    let system = match live.platform {
-        Some(HostOs::Linux) => Some("Linux"),
-        Some(HostOs::MacOs) => Some("macOS"),
-        Some(HostOs::Windows) => Some("Windows"),
-        Some(HostOs::Unknown) | None => None,
-    };
+    let (live, target) = holding(s, &identity).ok()?;
+    let system = system(&live, target.place);
     let service = (matches!(live.page, WorkspacePage::Monitor)
         && s.metrics.section == crate::monitoring::monitor_ui::Section::Services)
         .then(|| s.operations.selected_service().map(str::to_owned))
@@ -408,10 +408,11 @@ pub(crate) fn message_context(
     // For the worker, which hides them in the service's name: they are not sent.
     let accounts = s.operations.accounts().map(|accounts| {
         let mut accounts = accounts.to_vec();
-        accounts.push(profile.username.clone());
+        accounts.push(target.account.clone());
         accounts
     });
     Some(MessageContext {
+        place: (target.place != Place::Server).then(|| target.place.name().to_owned()),
         system: system.map(str::to_owned),
         window: Some(window(live.page).to_owned()),
         service,

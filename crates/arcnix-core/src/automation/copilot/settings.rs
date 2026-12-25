@@ -610,6 +610,39 @@ pub(crate) mod tests {
         path
     }
 
+    /// Upgrading from 0.7.4, the last release without the copilot: `config-0.7.4.json` was written
+    /// by that version, with a provider and a key saved in Settings. The copilot uses them as they
+    /// are, and what it saves later keeps the counters going.
+    #[test]
+    fn settings_saved_by_0_7_4_are_used_as_they_are() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("config.json");
+        let written = include_str!("testdata/config-0.7.4.json");
+        fs::write(&path, written).unwrap();
+        let keys = FakeKeys::default();
+        keys.write("deepseek", "fake-key-saved-by-0.7.4").unwrap();
+
+        let settings = current(&path).unwrap();
+        available(&settings).unwrap();
+        let committed = read_committed(&path, &keys).unwrap();
+        assert_eq!(committed.key(), Some("fake-key-saved-by-0.7.4"));
+        assert_eq!(committed.route().family, "deepseek");
+        // No model was chosen there, so the preset's own is used.
+        assert!(!committed.route().model.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), written, "only read");
+
+        save_settings_now(&path, |ai| ai.model = "deepseek-chat".into()).unwrap();
+        let config = ConfigStore::at(path).load().unwrap();
+        assert_eq!(
+            (
+                config.settings.ai.revision,
+                config.settings.ai.key_generation
+            ),
+            (2, 1)
+        );
+        assert_eq!(config.servers[0].host, "server.example.net");
+    }
+
     /// Owner decision 10: the copilot offers DeepSeek, OpenAI, Anthropic and Gemini; every other
     /// preset is refused with its name and the four, and every preset still maps to a route.
     #[test]

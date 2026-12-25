@@ -1,15 +1,131 @@
 # 0.1 Validation Log
 
-## Investigate Removed, M2d (2026-12-23)
+## Terminal assistant in 0.8.0 (2026-12-25)
 
-The terminal assistant's Investigate agent is removed; the Copilot covers its reads (processes, services, one service's status, disks and logs) and its task proposals. Ask and Explain are unchanged and keep every provider.
+Investigate was removed on all platforms. Ask and Explain still use the configured AI provider. Only Macs with Apple silicon receive read-only Copilot in this release. The other platforms have no built-in agent for server diagnosis.
 
-- What differs in the Copilot: log content is sent only after the person allows it, only DeepSeek, OpenAI, Anthropic and Gemini can be used, and one service's status needs a Linux server.
-- Releases are still built without the Copilot, so this must not ship before a release that includes it.
+## First Copilot Release, Preparation (2026-12-24)
+
+The read-only copilot in releases for macOS on Apple silicon: `copilot-preview`, `copilot-local` and `copilot-key-relay`. Checked on macOS ARM64 with development builds, simulated providers and the published runtime (octos-2.1.0-1).
+
+- **With the released features.** `tools/copilot_release_check.sh` passes: Clippy, the core and desktop tests, the runtime's download and digest, all four providers through the key relay, and the panel's reads on an SSH server and on this Mac. The runtime is offered no tool for tasks, commands or edits.
+- **The boundary.** Adding a write feature to the release, giving Copilot to another platform, leaving it out on Apple silicon, skipping the packager's check, making it accept extra features, naming a feature in a workflow, building without the matrix's features and adding a feature nobody classified each fail `tools/test_release_targets.py`. The packager accepted and refused real development builds as it should.
+- **Delete all copilot data. Found while preparing, fixed:** Settings described it, but no build had the button. A test holds a conversation on this Mac, sees that it is on disk, that nothing is deleted while the runtime runs, and that nothing of it is left afterwards. A safety stop stays, because only Restart ends it.
+- **Upgrade.** A configuration written by 0.7.4 loads, keeps its counters, and its saved provider and key are used. The keychain entry of a saved SSH password still has the same name.
+- **The full suites.** Every Copilot feature set passes. One file edit test failed once, because the process number in its text held the digits it replaces. It passed three times when repeated, and #276 fixes it.
+- Not tested: a disk image with these features, macOS's Keychain question after an upgrade, a real provider account with these builds, and the checklist in [Releases](releasing.md#copilot-release-candidate).
+
+## Approved Commands on This Mac, M3b (2026-12-23)
+
+Behind `copilot-local-commands`, macOS only and off in every release. Checked on macOS ARM64 with the pinned runtime (octos-2.1.0-1) and a scripted provider on loopback.
+
+- **From the panel, end to end.** A declined command does not run. An approved one runs once, however often Run is pressed, and its output stays in Arcnix. A command that asks for `sudo` gets no card. A stopped one has an unknown outcome. Leaving the desktop ends a waiting card, and coming back does not revive it. The activity log lists how each ended.
+- **The provider key.** A command that reads this runtime's environment does not find it, and a key it prints from a file is taken out of the output.
+- **Arcnix's data.** A command that writes to the settings file stops the copilot, the panel says what changed, and only Restart starts it again. **Found in review, fixed:** opening the panel again also restarted it and cleared the warning. Now neither that, Ask Copilot, a settings change nor restarting Arcnix does. Changes to conversations, the journal, the runtime and the program are noticed in the same way, also when Arcnix wrote the same file meanwhile. Arcnix's own writes raise no alarm.
+- **The command's surroundings.** Tests cover the environment, no terminal, no input, the time limit, a command that ignores being asked to stop, programs left in the background, one that detaches itself, and one command at a time.
+- **Quitting. Found in review, fixed:** a command went on after Arcnix quit. A test now starts a process that exits while its command runs, once with a command that ignores being asked to stop. Its programs are gone afterwards, the journal's next start reads the outcome as unknown, it ran once, and what it changed still stops the copilot.
+- **Read-only mode. Found in acceptance, fixed:** commands were also offered and run in the local desktop's Read-only mode. Tests now cover that it registers no command tool, that a request for it all the same is refused without a card, that a card from Read-write mode ends with the mode and stays void, and that the conversation, reads and suggestions go on.
+- **WSL and servers.** A build with this feature registers no command tool in WSL. Commands on servers go the same way as before, and their suites pass.
+- On macOS ARM64: 951 core tests, 343 desktop tests without the feature and 350 with it, the integration suites and the panel tests.
+- Not tested: macOS's own prompts during a command, an account that may use `sudo` without a password, and quitting or using the panel in the running app.
+
+## Copilot's Key Relay, Prototype (2026-12-23)
+
+Behind `copilot-key-relay`, macOS only. Checked on macOS ARM64 with the pinned runtime (octos-2.1.0-1), synthetic keys and providers on loopback. **No real provider was contacted.**
+
+- **Credential isolation.** With the relay, the key is not in the runtime's environment as `ps` shows it, nor in any file under the copilot's folder. The same check finds the key in the environment without the relay.
+- **Other local programs.** `curl` with the right address and the token read from the runtime's environment gets an empty reply, and nothing reaches the provider.
+- **Streaming.** The panel's data shows the first part of a reply while the provider still holds back the rest.
+- **Tool calls.** DeepSeek, OpenAI (Responses), Anthropic and Gemini each call a tool, get its result and complete. Except for OpenAI, whose API differs, request settings are identical with and without the relay.
+- **Found by these checks:** on the Responses route with another base URL, Octos adds a temperature, which OpenAI's reasoning models refuse. The relay takes it out.
+- To check with real accounts: each offered provider once, OpenAI with a reasoning model, and a proxy if you use one.
+
+## Copilot in WSL, M3b, Reading (2026-12-23)
+
+Behind `copilot-local`. In a WSL distribution opened directly, Copilot can read what it can on a Mac, and asks in the same cases.
+
+- The scripts were run on a real Linux (Ubuntu in a virtual machine): files by their own name only, odd file names, links, `..`, pipes, folders and oversized files; nothing from the never-read list; and nothing at all as another user than the one the workspace opened with. The same test runs in CI on Linux.
+- **Found in review, fixed:** a distribution that opened as root was accepted; a hard link to an excluded file could be read by its other name; and an allowed card relied on the last periodic check. Root and files with more than one name are now refused, files on Windows drives are not read, and an allowed card is sent only after Windows confirms that the same installation still runs. If anything changes during that question, nothing is sent.
+- Tests cover Arcnix's Windows folders under several mount points, and that a distribution that stopped, or about which Windows does not answer, ends the work there.
+- The initial Windows x64 review covered type checking and linting for finding the distribution's ID and account, asking whether it runs, and the Copilot button in the WSL workspace.
+- On macOS ARM64: 923 core tests, 340 desktop tests without the feature and 346 with it, the integration suites, and the panel tests with the real runtime.
+
+### Acceptance on Windows
+
+**2026-12-24.** All seven automated checks and cleanup passed on Windows x64 (build 26300), WSL 2.7.11 and Ubuntu 24.04.5 with Octos 2.1.0-1. The launcher keeps warnings separate from account names. Reinstallation uses a second disk directory under the same distribution name. The manual UI checks below remain outstanding.
+
+On Windows x64 with WSL 2, with the Octos package from "Copilot preview on Windows x64" in the [development guide](development.md):
+
+```powershell
+python tools/copilot_wsl_acceptance.py --octos .\octos-2.1.0-1-windows-x64.zip
+```
+
+It installs an Ubuntu distribution of its own, runs the tests, removes it, and leaves a report in `artifacts/wsl`. The provider is on loopback, and every key, password and private file is made up. Your other distributions are not touched: the script removes one only if the id, name and place Windows has registered are the ones it recorded when it installed it. If it cannot check that, it leaves the distribution, says so and fails. `--clean` removes what a run that was cut off left, by the same rule. The tests cover:
+
+- ordinary reads, declined reads, and command suggestions that run nothing;
+- protected files, hard links, links, Arcnix's own Windows folder and files on Windows drives;
+- a distribution that opens as root, stops, or is installed again under its name (the second phase fails if the first installation's id is missing or damaged);
+- cards that end when the workspace is left or the distribution stops, and an approval that comes too late;
+- the same distribution opened directly and over SSH: separate identities, tools, conversations and cards;
+- that a stopped read leaves no program running in the distribution.
+
+The tests were rehearsed on macOS with an Ubuntu virtual machine in place of `wsl.exe`. All passed there except the last, which only Windows can answer: Arcnix ends `wsl.exe`, and whether the program inside ends with it is not known yet.
+
+### Copilot in WSL: checks by hand
+
+Add `--manual` to the command. It opens Arcnix with the distribution saved twice, "Direct" and "Over SSH", and a provider that does what you write.
+
+1. In Settings, choose DeepSeek, enter `fake-key` as the key and save. Do not use Test connection: it would contact DeepSeek.
+2. Open "Direct" and its Copilot. `disks` is answered at once. `processes`, `terminal 1` and `read /home/tester/docs/note.txt` each ask first and show what would be sent. Decline one: the model is told, and nothing else is sent.
+3. `suggest` shows a command marked as not run and not waiting for approval.
+4. `read /home/tester/.aws/credentials` and `read /home/tester/docs/hard-link.txt` are refused without a card.
+5. Ask for a read and leave the card open. Connect to "Over SSH" with the password shown, then go back: the card is gone. Each has its own conversation.
+6. Ask for a read, type `stop` in the console, then press Allow. Nothing is sent, the panel says that the distribution stopped, and `running` does not list it.
+7. Type `reinstall`, and open "Direct" again. The earlier conversation is not offered.
+8. Close Arcnix during a reply. `octos.exe` ends too.
+9. Remove the key in Settings before you type `quit`.
+
+## Copilot on This Computer, M3b, Reading (2026-12-23)
+
+Behind `copilot-local`. On the Mac that Arcnix runs on, Copilot can now read disks by itself and, after asking each time, folders, files, logs, terminals and the process list.
+
+- With the real runtime and a scripted provider on loopback: exactly the eight read and draft tools are offered; a declined file is never sent; credentials and Arcnix's own files get no card, also under another case or through a link; and leaving the desktop ends a waiting card without sending anything.
+- **Found while building it:** on macOS, resolving a path keeps the case it was asked in and the second name of the data volume, so `~/library/keychains` would have passed a check of the resolved path. Arcnix now checks the name macOS gives the opened file. Tests cover case, links, `..`, the data volume and a Unicode letter the file system treats as K.
+- **Found in review:** a hard link to an excluded file could be read by its other name. Files with more than one name are now refused, for reads and Ask Copilot, also when the link is made during the read.
+- A stopped read ends the programs it started. Pipes, folders, oversized and changed files are refused.
+- This Mac's real disks, process list and system log were read by the tests.
+- On macOS ARM64: 917 core tests, 339 desktop tests without the feature and 344 with it, the integration suites, and the panel tests with the real runtime.
+- Two existing tests failed now and then, about once in 100 runs, and no longer do: one looked for digits that a digest can contain, the other expected a connection to be cut when nothing was left to cut. The app was not at fault.
+- Not tested: macOS's own prompts for Documents, Desktop and Downloads, iCloud files that are not downloaded, and the panel in the running app.
+
+## Copilot on This Computer, M3b, Groundwork (2026-12-23)
+
+Behind the `copilot-local` feature, which is off by default and in every release. Copilot has a conversation of its own for the Mac that Arcnix runs on, with message context and suggested commands. It reads no files or logs there yet.
+
+- Tests cover that this computer, a WSL distribution and a server never share an identity, a conversation, a card or a read, also when the same WSL profile is switched between SSH and direct; that a local conversation has no command, edit or task tools whatever the build allows for servers; and that the check before a command or edit refuses a local place.
+- Leaving the desktop, returning to it and closing it: waiting work ends, a read from before is not sent after, and coming back starts anew. Servers stay connected in the background as before.
+- **Root is refused.** A local place opened as user ID 0 has no identity, whatever the account is called, so Copilot does not work there.
+- **SSH is unchanged.** A server's identity is compared with a digest computed separately, so existing conversations stay valid. The suites pass in all five earlier feature sets, and in two with `copilot-local`.
+- On macOS ARM64: 905 core tests, 339 desktop tests without the feature and 343 with it, the runtime, command, edit and read integration suites, and the panel tests with the real runtime.
+- Not tested: the panel in the running app on a real desktop. WSL is not part of this step.
+
+## Octoscode on a Server, M3a (2026-12-23)
+
+**Automated checks** on macOS ARM64, all passed: 901 core tests, 352 desktop tests in each of six feature sets, the search and the command over real SSH to the Ubuntu 24.04 VM, and the unchanged Copilot suites.
+
+- **By hand in that VM,** with the published Octoscode 0.3.1 and Octos 2.0.3 and no provider key: the exact command opened Octoscode's first setup screen in a terminal. Without Octos it stopped with a clear error and downloaded nothing.
+- **Found there:** the Octos server Octoscode starts was still running almost seven minutes after the terminal was closed. The dialog says so.
+- **Installation,** in the same VM as an account without sudo: the reviewed script downloaded both published packages, checked them and put them in place, and Arcnix then found both. A second run refused. The VM was left as it was before. With stand-ins, a wrong digest or too little space left nothing behind, and an existing file was not replaced.
+- **Found there:** the published Octos 2.0.3 needs glibc 2.38. Ubuntu 22.04, Debian 12 and RHEL 9 are too old, and Arcnix says so instead of downloading it. The x86-64 packages were checked by digest, contents and required symbols, but not run.
+- **Changed after the owner's review:** finding Octoscode only finds paths. A test with programs that note every run shows that the search runs none of them, and that **Check versions** runs each one once, at the path shown and with `--version` only.
+- **Fixed after the owner's review of the installation:** a file that appeared during the download was overwritten, Octos stayed when Octoscode could not be put in place, and the typed line returned 0 whatever the script returned. Tests now cover a file that appears during the download and one that appears right before its own link is made; taking back only what the run itself placed; ending the script while it downloads; a script that exits with 17; and a script file changed after it was read, which is not run. The rollback and the changed file were also checked over SSH in the VM.
+- **Fixed after the owner's acceptance test:** at startup Octoscode put `10;rgb:…11;rgb:…` into its composer when the terminal's answer to its colour question came late. Arcnix now answers as soon as the question arrives (see the Terminal section of development.md). A stand-in that waits 100 ms like Octoscode 0.3.1, with a page that answers after 400 ms, shows that text without the change and only what was typed with it. The published Octoscode 0.3.1 does the same over SSH in the VM (`octoscode_starts_with_an_empty_composer`).
+- **Accepted by the owner** on Ubuntu 24.04 ARM64 over real SSH with Octoscode 0.3.1: installation, version detection, opening only after Enter, working directories, Copilot beside it, and the colour fix. The text no longer appears, typing is preserved, and the first setup screen starts cleanly.
+- Not tested: a real macOS server, and Octoscode with a provider key.
 
 ## Copilot Logs on More Servers, M2d (2026-12-23)
 
-Copilot can now read only the errors of a server's log, and the system logs of macOS and Windows servers, as Investigate can. Each read still asks first and shows the exact redacted lines.
+Copilot can now read only the errors of a server's log, and the system logs of macOS and Windows servers. Each read still asks first and shows the exact redacted lines.
 
 - Tests cover the query for each system, a unit filter that only Linux accepts, the severity filter over SSH against the loopback server, and redaction when entries were left out: Arcnix then doesn't assume that a secret starts or ends within the lines.
 - **Fixed after the owner's review:** calls for 301 to 500 lines were refused. The 200 older entries read for redaction counted towards the readers' limit of 500. They now have a limit of their own, so every call keeps its whole context. Tests cover 300, 301 and 500 lines for the three query builders and over SSH, and a private key that starts in the context. On macOS, the oldest rows are left out when all would exceed the 1 MiB a command may return.

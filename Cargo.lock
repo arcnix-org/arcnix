@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "arcnix"
-version = "0.7.4"
+version = "0.8.0-rc.1"
 dependencies = [
  "anyhow",
  "arcnix-core",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "arcnix-core"
-version = "0.7.4"
+version = "0.8.0-rc.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5541,6 +5541,13 @@ checksum = "ec1cdab258fb55c0da61328dc52c8764709b249011b2cad0454c72f0bf10a1f6"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "xtask"
+version = "0.8.0-rc.1"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

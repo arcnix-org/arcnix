@@ -1431,7 +1431,11 @@ mod tests {
                 )
             })
             .collect();
-        let params = super::super::session::register_params("S", &tools);
+        let params = super::super::session::register_params(
+            "S",
+            &tools,
+            super::super::locals::Place::Server,
+        );
         for declaration in params["tools"].as_array().unwrap() {
             let tool = declaration["name"].as_str().unwrap();
             let schema = &declaration["input_schema"];

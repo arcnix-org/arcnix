@@ -1,29 +1,49 @@
-//! The activity log (Octos M2d): what the copilot asked to do on this server in the last days and
-//! how each ended, from Arcnix's own execution journal.
+//! The activity log (Octos M2d): what the copilot asked to do on this server, or this computer
+//! (M3b), in the last days and how each ended, from Arcnix's own execution journal.
 //!
 //! The journal keeps no command, path, content, output, reason or password, so none can show here.
 //! The log follows the server's identity, needs no connection, and offers nothing to approve, run
 //! or repeat.
 use arcnix_core::automation::copilot::executor::Privilege;
 use arcnix_core::automation::copilot::journal::{Logged, State as Journaled, Work};
-use arcnix_core::automation::copilot::servers;
+use arcnix_core::automation::copilot::locals::Place;
 
+use super::copilot_local::place;
 use super::copilot_runs::finish_text;
 use crate::i18n::desktop as i18n;
 use crate::*;
 
 const ABOUT: &str = "What the copilot asked to do on this server in the last 7 days. Arcnix keeps when it asked, when you approved it and how it ended, never the command, file, content or output.";
 const EMPTY: &str = "Nothing in the last 7 days. If this server's address, account or host key changed, what came before is not shown.";
+const SENT: &str = "Sent to the server. No result yet.";
 const NOT_YET: &str = "The activity log shows once the copilot has started.";
 
-/// Whether this build lets the copilot ask for anything the journal records.
-pub(super) const AVAILABLE: bool = super::COPILOT_COMMANDS || super::COPILOT_EDITS;
+/// Whether this build lets the copilot ask for anything the journal records at `place`. In a WSL
+/// distribution nothing ever is.
+pub(super) const fn available(place: Place) -> bool {
+    match place {
+        Place::Server => super::COPILOT_COMMANDS || super::COPILOT_EDITS,
+        Place::Computer => super::COPILOT_LOCAL_COMMANDS,
+        Place::Wsl => false,
+    }
+}
+
+/// `text`, written about a server, for `place` (an English source string or template).
+fn about(place: Place, text: &str) -> String {
+    match (place, text) {
+        (Place::Server, _) => text.to_owned(),
+        // This computer has no address or host key that could change.
+        (_, EMPTY) => "Nothing in the last 7 days.".to_owned(),
+        (_, SENT) => "Running, or about to. No result yet.".to_owned(),
+        _ => place.says(text),
+    }
+}
 
 /// The selected server's operations, newest first; `None` before the copilot's thread reported any
 /// log.
 fn logged(s: &State) -> Option<Vec<Logged>> {
     let log = s.copilot.log.as_ref()?;
-    let identity = selected_profile(s).and_then(|profile| servers::identity(&s.config, profile));
+    let identity = super::copilot_local::selected(s).map(|target| target.identity);
     Some(
         identity
             .and_then(|identity| log.get(identity.as_str()).cloned())
@@ -85,7 +105,7 @@ fn outcome(logged: &Logged) -> String {
     match logged.state {
         Journaled::Prepared => "Waiting for your approval.",
         Journaled::Approved => "Approved. Nothing was sent yet.",
-        Journaled::Dispatching | Journaled::Started => "Sent to the server. No result yet.",
+        Journaled::Dispatching | Journaled::Started => SENT,
         Journaled::Finished(finish) => return finish_text(&finish),
         Journaled::Applied => "Saved.",
         Journaled::Unchanged => "Not saved. The file was not changed.",
@@ -103,7 +123,7 @@ fn outcome(logged: &Logged) -> String {
     .to_owned()
 }
 
-fn row_of(logged: &Logged) -> impl Widget + use<> {
+fn row_of(logged: &Logged, place: Place) -> impl Widget + use<> {
     let class = if logged.state.unresolved() {
         "copilot-log-item unknown"
     } else {
@@ -111,7 +131,7 @@ fn row_of(logged: &Logged) -> impl Widget + use<> {
     };
     col().class(class).fill((
         text().class("copilot-log-title").content(title(logged)),
-        text().content(i18n::translate(&outcome(logged))),
+        text().content(i18n::translate(&about(place, &outcome(logged)))),
         text()
             .class("copilot-log-times subtle")
             .content(times(logged)),
@@ -144,16 +164,25 @@ pub(super) fn log_widget(ui: Ui) -> impl Widget {
                     .class("icon-button")
                     .on_press(move || ui.copilot_log()),
             )),
-            text().class("subtle").content(i18n::bind(ABOUT)),
+            text()
+                .class("subtle")
+                .content(i18n::bind(state.map(|s| about(place(s), ABOUT)))),
             when(state.map(|s| placeholder(s).is_some()), move || {
                 text().class("subtle").content(i18n::bind(
-                    state.map(|s| placeholder(s).unwrap_or_default().to_owned()),
+                    state.map(|s| about(place(s), placeholder(s).unwrap_or_default())),
                 ))
             }),
-            each(state.map(|s| logged(s).unwrap_or_default()))
-                // A row is made anew when what it says changes.
-                .key(|logged| format!("{logged:?}"))
-                .children(|item| row_of(&item.value.get())),
+            each(state.map(|s| {
+                let place = place(s);
+                let logged = logged(s).unwrap_or_default().into_iter();
+                logged.map(|logged| (logged, place)).collect::<Vec<_>>()
+            }))
+            // A row is made anew when what it says changes.
+            .key(|row| format!("{row:?}"))
+            .children(|item| {
+                let (logged, place) = item.value.get();
+                row_of(&logged, place)
+            }),
         ))
 }
 
@@ -188,9 +217,26 @@ mod tests {
 
     fn identity(bench: &Bench) -> String {
         bench.ui.state.with(|s| {
-            let identity = servers::identity(&s.config, &s.config.servers[0]);
+            let identity = arcnix_core::automation::copilot::servers::identity(
+                &s.config,
+                &s.config.servers[0],
+            );
             identity.unwrap().as_str().to_owned()
         })
+    }
+
+    /// M3b: the button is there where the build lets the copilot ask for something the log records,
+    /// and never in WSL.
+    #[test]
+    fn the_log_is_offered_where_something_can_be_recorded() {
+        assert_eq!(
+            [Place::Server, Place::Computer, Place::Wsl].map(available),
+            [
+                super::super::COPILOT_COMMANDS || super::super::COPILOT_EDITS,
+                super::super::COPILOT_LOCAL_COMMANDS,
+                false
+            ]
+        );
     }
 
     /// The log shows this server's operations only, follows each as it goes on, and offers nothing
@@ -293,7 +339,7 @@ mod tests {
             .state
             .revise(|s| s.copilot_panel.new_conversation());
         bench.ui.state.with(|s| assert!(!s.copilot_panel.log));
-        assert_eq!(bench.offers("Activity log"), AVAILABLE);
+        assert_eq!(bench.offers("Activity log"), available(Place::Server));
     }
 
     /// History's answer may come after the person opened the log instead, or closed that again: it
@@ -358,15 +404,24 @@ mod tests {
                     let mut logged = entry("1", work, state);
                     logged.approved = approved;
                     let said = outcome(&logged);
-                    let chinese = crate::i18n::translate_for(&said, Language::SimplifiedChinese);
-                    assert_ne!(chinese, said, "not translated");
+                    for place in [Place::Server, Place::Computer] {
+                        let said = about(place, &said);
+                        let chinese =
+                            crate::i18n::translate_for(&said, Language::SimplifiedChinese);
+                        assert_ne!(chinese, said, "not translated");
+                        assert!(place == Place::Server || !said.contains("server"), "{said}");
+                    }
                     if let Some(earlier) = seen.insert(said.clone(), state) {
                         assert_eq!(earlier, state, "{said}");
                     }
                 }
             }
         }
+        let here = [ABOUT, EMPTY].map(|text| about(Place::Computer, text));
+        assert!(here.iter().all(|text| !text.contains("server")));
         for text in [
+            &here[0],
+            &here[1],
             ABOUT,
             EMPTY,
             NOT_YET,

@@ -1,6 +1,8 @@
 pub(crate) mod assistant_ui;
+pub(crate) mod copilot_data;
 pub(crate) mod copilot_desktop;
 pub(crate) mod copilot_edits;
+pub(crate) mod copilot_local;
 pub(crate) mod copilot_log;
 pub(crate) mod copilot_panel;
 pub(crate) mod copilot_reads;
@@ -17,9 +19,9 @@ pub(crate) mod task_records_ui;
 pub(crate) mod task_refresh_ui;
 pub(crate) mod task_target_picker;
 
-/// Whether this build shows the copilot (the `copilot-preview` feature). Off in every release until
-/// the M1 acceptance criteria pass on macOS ARM64 (R-2). Only what a person can reach depends on
-/// it: the copilot's code is built and tested in every build.
+/// Whether this build shows the copilot (the `copilot-preview` feature). On in releases for macOS
+/// on Apple silicon only. Only what a person can reach depends on it: the copilot's code is built
+/// and tested in every build.
 pub(crate) const COPILOT_PREVIEW: bool = cfg!(feature = "copilot-preview");
 
 /// Whether the copilot may propose tasks (Octos M2a, the `copilot-tasks` feature): only then does a
@@ -36,71 +38,123 @@ pub(crate) const COPILOT_COMMANDS: bool = cfg!(feature = "copilot-commands");
 /// does a session register `arcnix.files.edit`. No other gate turns it on. Even in a build with it,
 /// each change needs its own approval.
 pub(crate) const COPILOT_EDITS: bool = cfg!(feature = "copilot-edits");
+/// Keeps the provider key in Arcnix instead of the copilot runtime's environment. On macOS only so
+/// far: elsewhere the feature changes nothing. A build that runs commands on this computer always
+/// does it, whatever it was built with: a command could read the key there.
+pub(crate) const COPILOT_KEY_RELAY: bool = COPILOT_LOCAL_COMMANDS
+    || (cfg!(feature = "copilot-key-relay") && arcnix_core::automation::copilot::relay::SUPPORTED);
+
+/// Whether the copilot may ask to run commands on this computer (Octos M3b, the
+/// `copilot-local-commands` feature): only then does its session register `arcnix.server.run`. No
+/// other gate turns it on, and it does nothing without [`COPILOT_LOCAL`]. On macOS only, never in
+/// WSL. Each command needs its own approval.
+pub(crate) const COPILOT_LOCAL_COMMANDS: bool = cfg!(feature = "copilot-local-commands")
+    && COPILOT_LOCAL
+    && arcnix_core::automation::copilot::local_runs::SUPPORTED;
+
+/// Whether the copilot works on this computer and in WSL distributions opened directly (Octos M3b,
+/// the `copilot-local` feature), and not only on servers over SSH. No other gate turns it on, and
+/// none but [`COPILOT_LOCAL_COMMANDS`] lets it change anything there.
+pub(crate) const COPILOT_LOCAL: bool = cfg!(feature = "copilot-local");
+
+/// The features this build was made with, sorted, and `test-support` if the core has it. The
+/// packager compares them with what the platform's release has (`tools/release_targets.py`).
+pub(crate) fn build_features() -> Vec<&'static str> {
+    let mut features = vec![
+        ("copilot-commands", COPILOT_COMMANDS),
+        ("copilot-edits", COPILOT_EDITS),
+        // As asked for, also where the platform makes them do nothing.
+        ("copilot-key-relay", cfg!(feature = "copilot-key-relay")),
+        ("copilot-local", COPILOT_LOCAL),
+        (
+            "copilot-local-commands",
+            cfg!(feature = "copilot-local-commands"),
+        ),
+        ("copilot-preview", COPILOT_PREVIEW),
+        ("copilot-tasks", COPILOT_TASKS),
+        ("octoscode", cfg!(feature = "octoscode")),
+        (
+            "test-support",
+            arcnix_core::automation::copilot::TEST_SUPPORT,
+        ),
+    ];
+    features.retain(|(_, enabled)| *enabled);
+    features.into_iter().map(|(name, _)| name).collect()
+}
 
 #[cfg(test)]
 mod tests {
-    /// R-2: no build the workflows make, released or not, shows the copilot before the M1 criteria
-    /// pass, and nothing turns the preview on by default.
-    #[test]
-    fn no_workflow_or_default_enables_the_copilot_preview() {
-        for (name, workflow) in [
-            (
-                "ci.yml",
-                include_str!("../../../../.github/workflows/ci.yml"),
-            ),
-            (
-                "release.yml",
-                include_str!("../../../../.github/workflows/release.yml"),
-            ),
-            (
-                "workbench.yml",
-                include_str!("../../../../.github/workflows/workbench.yml"),
-            ),
-        ] {
-            assert!(
-                !workflow.contains("copilot-preview") && !workflow.contains("--all-features"),
-                "{name} must not build the copilot preview"
-            );
-            assert!(
-                !workflow.contains("copilot-tasks"),
-                "{name} must not build task proposals"
-            );
-            assert!(
-                !workflow.contains("copilot-commands"),
-                "{name} must not build command execution"
-            );
-            assert!(
-                !workflow.contains("copilot-edits"),
-                "{name} must not build file edits"
-            );
-        }
-        let manifest = include_str!("../../Cargo.toml");
-        let features = manifest
+    /// The features of the desktop crate's manifest, with what each turns on.
+    fn manifest() -> Vec<(&'static str, &'static str)> {
+        let features = include_str!("../../Cargo.toml")
             .split("[features]")
             .nth(1)
             .and_then(|rest| rest.split("\n[").next())
             .unwrap_or_default();
-        assert!(
-            features
-                .lines()
-                .all(|line| !line.trim_start().starts_with("default")),
-            "the desktop crate has no default features"
-        );
-        // No gate implies another: removing the preview gate leaves M2a off, M2a leaves M2b off,
-        // and M2b leaves M2c off.
-        let gates: Vec<&str> = features
+        features
             .lines()
-            .map(str::trim)
-            .filter(|line| line.starts_with("copilot-"))
-            .collect();
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .filter_map(|line| line.split_once(" = "))
+            .collect()
+    }
+
+    /// Nothing is on by default, and no feature brings another: a release has exactly the ones
+    /// `tools/release_targets.py` names for its platform. `tools/test_release_targets.py` checks
+    /// that list, and that the workflows take their features only from it.
+    #[test]
+    fn no_feature_is_on_by_default_or_brings_another() {
         assert_eq!(
-            gates,
+            manifest(),
             [
-                "copilot-preview = []",
-                "copilot-tasks = []",
-                "copilot-commands = []",
-                "copilot-edits = []"
+                ("copilot-preview", "[]"),
+                ("copilot-tasks", "[]"),
+                ("copilot-commands", "[]"),
+                ("copilot-edits", "[]"),
+                ("copilot-local", "[]"),
+                ("copilot-key-relay", "[]"),
+                ("copilot-local-commands", "[]"),
+                ("octoscode", "[]"),
             ]
         );
+    }
+
+    /// The packager trusts this list, so it must name every feature that is on. In a build of the
+    /// tests that includes the core's `test-support`.
+    #[test]
+    fn a_build_names_every_feature_it_has() {
+        let named = super::build_features();
+        assert!(named.is_sorted() && named.contains(&"test-support"));
+        let source = include_str!("mod.rs").split("fn build_features").nth(1);
+        let source = source.and_then(|rest| rest.split("retain").next()).unwrap();
+        for (feature, _) in manifest() {
+            assert!(source.contains(&format!("\"{feature}\"")), "{feature}");
+        }
+        assert_eq!(
+            named.contains(&"copilot-commands"),
+            cfg!(feature = "copilot-commands")
+        );
+    }
+
+    /// What the first public release has can change nothing: no task, command or file edit, on a
+    /// server or on this Mac. CI runs this with the release's own features.
+    #[test]
+    fn the_released_copilot_changes_nothing() {
+        let released = ["copilot-key-relay", "copilot-local", "copilot-preview"];
+        let named: Vec<_> = super::build_features()
+            .into_iter()
+            .filter(|feature| *feature != "test-support")
+            .collect();
+        if named != released {
+            return;
+        }
+        let changes = [
+            super::COPILOT_TASKS,
+            super::COPILOT_COMMANDS,
+            super::COPILOT_EDITS,
+            super::COPILOT_LOCAL_COMMANDS,
+        ];
+        assert_eq!(changes, [false; 4]);
+        assert!(super::copilot_local::commands().is_none());
+        assert_eq!(super::COPILOT_KEY_RELAY, cfg!(target_os = "macos"));
     }
 }

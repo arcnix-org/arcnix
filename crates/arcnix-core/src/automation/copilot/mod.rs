@@ -26,6 +26,8 @@
 //! - [`settings`]: the provider route, the recipient, and the counters that keep the runtime
 //!   current, with one writer for keys.
 //! - [`servers`]: the server identity digest and the tools every session registers.
+//! - [`locals`]: the same for this computer and WSL distributions opened without SSH (M3b).
+//! - [`local_reads`]: the reads of those, bound to one opening of their workspace.
 //! - [`conversations`]: the conversation index, with each conversation's identity and recipient.
 //! - [`session`]: opening a conversation's session with its tools, and the checkpoint before every
 //!   send.
@@ -35,22 +37,34 @@
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
+/// Whether this build has the test doubles, which can send what goes to a provider elsewhere. No
+/// release may.
+pub const TEST_SUPPORT: bool = cfg!(feature = "test-support");
+
 pub mod args;
 pub mod attachments;
 pub mod canonical;
 pub mod connection;
 pub mod context_block;
 pub mod conversations;
+#[cfg(any(windows, test))]
+mod distribution;
 pub mod drafts;
 pub mod edits;
 pub mod executor;
 pub mod handshake;
 pub mod host;
 pub mod journal;
+pub mod local_files;
+pub mod local_reads;
+pub mod local_runs;
+pub mod locals;
 pub mod names;
+pub mod protected;
 pub mod protocol;
 pub mod reader;
 pub mod redaction;
+pub mod relay;
 pub mod runtime;
 mod server_edits;
 pub mod server_reads;
@@ -65,3 +79,7 @@ pub mod testing;
 pub mod text_policy;
 pub mod tool_list;
 pub mod worker;
+#[cfg(any(test, feature = "test-support"))]
+pub mod wsl_phases;
+#[cfg(all(windows, any(test, feature = "test-support")))]
+pub mod wsl_testing;

@@ -50,6 +50,12 @@ pub enum Action {
         query: Option<String>,
     },
     ComposeList,
+    /// Whether the server has Octoscode, and where. Runs nothing it finds, and changes nothing.
+    Octoscode,
+    /// Puts the reviewed installation script in a file for the person to run. Installs nothing.
+    OctoscodeInstaller(Box<arcnix_core::software::octoscode_install::Installation>),
+    /// Runs `--version` of the programs that were found and shown.
+    OctoscodeVersions(Box<arcnix_core::software::octoscode::Found>),
     ReadPreferences,
     #[cfg(windows)]
     ReadCookies(String),
@@ -175,6 +181,9 @@ pub enum Reply {
     ),
     Processes(Vec<arcnix_core::observability::processes::Process>),
     ShellHistory(Vec<String>),
+    Octoscode(Box<arcnix_core::software::octoscode::Found>),
+    /// The line that runs the installation script.
+    OctoscodeInstaller(String),
     ProcessDetails(Box<arcnix_core::observability::process_actions::Details>),
     ProcessSignal(arcnix_core::observability::process_actions::Outcome),
     SoftwarePackages(Vec<arcnix_core::software::packages::Package>),
@@ -318,6 +327,15 @@ pub fn handle(
         Action::DeviceInfo => Reply::DeviceInfo(
             arcnix_core::desktop::device_info::DeviceInfo::read_remote(session)?,
         ),
+        Action::Octoscode => {
+            Reply::Octoscode(Box::new(arcnix_core::software::octoscode::find(session)?))
+        }
+        Action::OctoscodeInstaller(installation) => Reply::OctoscodeInstaller(
+            arcnix_core::software::octoscode_install::stage(session, &installation)?,
+        ),
+        Action::OctoscodeVersions(found) => Reply::Octoscode(Box::new(
+            arcnix_core::software::octoscode::check(session, &found)?,
+        )),
         Action::SystemUpdate => {
             Reply::SystemUpdate(arcnix_core::software::system_update::read(session)?)
         }

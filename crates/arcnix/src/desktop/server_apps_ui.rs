@@ -446,6 +446,7 @@ pub(crate) enum SessionFollowUp {
     RefreshClock,
     RefreshProcesses,
     RefreshAfterProcessSignal,
+    RunOctoscodeInstaller,
     RememberImageOpen(String),
     PickerReadDirectory(String),
     #[cfg(windows)]
@@ -489,6 +490,7 @@ impl Ui {
             Ok(SessionFollowUp::RefreshAfterProcessSignal) => {
                 processes_ui::refresh_after_signal(self);
             }
+            Ok(SessionFollowUp::RunOctoscodeInstaller) => self.show_octoscode_installer(),
             Ok(SessionFollowUp::RememberImageOpen(path)) => {
                 file_open::remember(
                     self,
@@ -659,6 +661,11 @@ impl State {
             Ok(true) => return Ok(SessionFollowUp::RefreshAfterProcessSignal),
             Ok(false) => return Ok(SessionFollowUp::None),
             Err(remaining) => *remaining,
+        };
+        let result = match octoscode_ui::apply(&mut session, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::RunOctoscodeInstaller),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(result) => *result,
         };
         let Some(result) = compose_ui::apply(&mut session, serial, result) else {
             return Ok(SessionFollowUp::None);

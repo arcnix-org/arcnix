@@ -25,7 +25,8 @@ pub fn profile_host(name: &str) -> Result<String> {
 
 #[cfg(windows)]
 pub use windows::{
-    copy_file, create_entry, distributions, files_in, launcher_path, preview, username,
+    account, copy_file, create_entry, distributions, files_in, launcher_path, preview, running,
+    unique_id, username,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,6 +198,109 @@ mod windows {
                 (name, active)
             })
             .collect())
+    }
+
+    /// Whether the distribution runs now. Asking does not start it.
+    pub fn running(name: &str) -> Result<bool> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let running = names(&output(&["--list", "--running", "--quiet"], deadline)?)?;
+        Ok(running.iter().any(|found| found == name))
+    }
+
+    /// The user id and name commands in the distribution run as. Starts it if it is stopped.
+    pub fn account(name: &str) -> Result<(u32, String)> {
+        profile_host(name)?;
+        let bytes = output(
+            &[
+                "--distribution",
+                name,
+                "--cd",
+                "/",
+                "--exec",
+                "/bin/sh",
+                "-c",
+                "id -u && id -un",
+            ],
+            Instant::now() + Duration::from_secs(30),
+        )?;
+        let text = std::str::from_utf8(&bytes)?;
+        let (uid, account) = text
+            .trim_end()
+            .split_once('\n')
+            .context("Missing account")?;
+        ensure!(
+            !account.is_empty() && !account.chars().any(char::is_control),
+            "Invalid WSL username"
+        );
+        Ok((uid.trim_end().parse()?, account.to_owned()))
+    }
+
+    /// The id Windows gave the distribution when it was installed: another one than before if it
+    /// was removed and installed again under the same name.
+    pub fn unique_id(name: &str) -> Result<String> {
+        use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
+            RegGetValueW, RegOpenKeyExW,
+        };
+        struct Key(HKEY);
+        impl Drop for Key {
+            fn drop(&mut self) {
+                // SAFETY: the key was opened here and is closed once.
+                unsafe { RegCloseKey(self.0) };
+            }
+        }
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let path = wide(r"Software\Microsoft\Windows\CurrentVersion\Lxss");
+        let mut key: HKEY = std::ptr::null_mut();
+        // SAFETY: `path` ends in a zero and `key` outlives the call.
+        let opened =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) };
+        ensure!(opened == ERROR_SUCCESS, "Cannot read the WSL registrations");
+        let key = Key(key);
+        let value = wide("DistributionName");
+        for index in 0.. {
+            // A key's name has at most 255 characters.
+            let mut id = [0u16; 256];
+            let mut length = id.len() as u32;
+            // SAFETY: `length` is the length of `id`, and the unused outputs may be null.
+            let found = unsafe {
+                RegEnumKeyExW(
+                    key.0,
+                    index,
+                    id.as_mut_ptr(),
+                    &mut length,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if found == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            ensure!(found == ERROR_SUCCESS, "Cannot read the WSL registrations");
+            let mut text = [0u16; 512];
+            let mut size = std::mem::size_of_val(&text) as u32;
+            // SAFETY: `id` and `value` end in a zero, and `size` is the size of `text` in bytes.
+            let read = unsafe {
+                RegGetValueW(
+                    key.0,
+                    id.as_ptr(),
+                    value.as_ptr(),
+                    RRF_RT_REG_SZ,
+                    std::ptr::null_mut(),
+                    text.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            // Keys that are no distribution's have no such value.
+            let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+            if read == ERROR_SUCCESS && String::from_utf16_lossy(&text[..end]) == name {
+                return Ok(String::from_utf16_lossy(&id[..length as usize]));
+            }
+        }
+        bail!("This WSL distribution is not registered")
     }
 
     fn file_command(name: &str, directory: &str, script: &str, args: &[&str]) -> Result<Vec<u8>> {

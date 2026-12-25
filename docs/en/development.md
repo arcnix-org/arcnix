@@ -77,6 +77,12 @@ Debug builds can run `python tools/ubuntu_browser_smoke.py --exe target/debug/ar
 
 The UI and state logic are written in Rust, and Glory Wry uses the system WebView as the desktop rendering host; no web server or remote Agent is needed. Glory tracks `main` in `glory-rs/glory` and SSH2 tracks `master` in `glory-rs/ssh2-rs`. Cargo records both commits in `Cargo.lock`. The build uses Sapid and Kartis `0.13.0`. No separate checkouts are needed.
 
+### Copilot in releases
+
+Releases for macOS on Apple silicon are built with `copilot-preview`, `copilot-local` and `copilot-key-relay`, and all other releases without any Copilot feature. `tools/release_targets.py` is the only place that decides this. The release workflow takes the features from there, and the packager asks the finished program for its own (`arcnix --build-features`) and refuses one with others. `tools/test_release_targets.py` fails if a feature that can change something is released, or a new one is not classified.
+
+`bash tools/copilot_release_check.sh` runs what CI runs on Apple silicon: Clippy and the tests with the released features, then the published runtime with simulated providers. It needs a Python 3 with `paramiko`, which `PYTHON` can name. What users read is in [Copilot](copilot.md), and the checks for a release candidate are in [Releases](releasing.md#copilot-release-candidate).
+
 ### Copilot runtime package
 
 The copilot runs the Octos runtime as a local component. `crates/arcnix-core/src/software/octos.rs` pins the official release [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1) from octos-build: for each published platform, the file, size and SHA-256 from the release's `arcnix-pin.txt`. Only macOS ARM64 is published so far. There, the runtime is downloaded from that release, checked against the pin and installed under `apps/octos` in the local data folder. Other platforms have no package to download yet; debug builds can install a local one, as below. Pin a platform only after its package is published.
@@ -283,6 +289,128 @@ What limits a turn today: 24 tool calls, 512 KiB of results and 20 minutes. Each
 
 `a_spending_limit_stops_a_turn_without_a_word` in `copilot_runtime_integration.rs` checks this with the real runtime. If it fails with a new version, spending limits are worth another look. What Arcnix needs from Octos: limits and balances over stdio, and an event when one is reached.
 
+### Octoscode on a server (M3a)
+
+The `octoscode` feature adds an **Octoscode** button to the terminal of a connected Linux or macOS server. It is off in every release. It is not part of Copilot: no Copilot feature turns it on, and it turns none of them on.
+
+Octoscode is a separate coding agent with a terminal interface. Arcnix finds it and opens it, and does nothing else:
+
+| | Copilot | Octoscode on a server |
+| --- | --- | --- |
+| Runs | on this computer | on the server, as the signed-in account |
+| Asks before it acts | Arcnix, for every command and edit | Octoscode, by its own `/permissions`; Full Access does not ask |
+| Redaction, activity log | yes | no |
+| Provider key | this computer's credential store | entered in Octoscode, kept on the server |
+| After closing | stops with Arcnix | its Octos server keeps running in the background |
+
+- **Finding it.** The search (`software/octoscode.rs`) asks the account's login shell for `octoscode` and `octos`, then looks in the usual install folders. It finds paths only: it runs nothing it finds, and changes nothing.
+- **Checking versions.** **Check versions** in the dialog runs `--version` of exactly the paths shown, once each. Nothing does this by itself, and opening Octoscode does not need it. An Octos that is too old is only known after the check.
+- **Opening it.** The dialog shows the account, whether it is root, the versions and paths, an optional folder, and the exact command. **Open in terminal** types that command into a new tab. Only the person presses Enter.
+- **No download.** Octoscode downloads and runs an Octos server when it finds none. The command sets `OCTOSCODE_NO_AUTO_INSTALL=1`, so it stops with an error instead. The dialog says so before it opens.
+- **No credentials.** Arcnix sends the command line and nothing else: no key, no provider setting and no environment of this computer.
+- **The background server.** Octos 2.0.3 runs as `octos serve --shared`, listens on 127.0.0.1 and outlives the terminal. End the `octos` process to stop it.
+
+#### Installing it
+
+When Octoscode or Octos is missing, the dialog offers **Review installation** (`software/octoscode_install.rs`) on Linux servers with an x86-64 or ARM64 processor.
+
+- **Fixed packages.** Octoscode 0.3.1 and Octos 2.0.3, from the publisher's GitHub releases, with their SHA-256 digests in the script. To move to new versions, change the constants and the digests together, and check the glibc each needs.
+- **Read first.** The dialog shows the whole script. **Put in terminal** saves exactly that text in a private file in the home folder and types a line into a new tab. That line reads the file once, checks its SHA-256 digest against the script that was shown, and runs what it checked. It removes the file, and ends with the script's own exit status. A file that was changed is not run and stays for inspection. Only the person presses Enter. If they never do, the file `~/.arcnix-octoscode.*` stays there.
+- **For one account.** Programs go to `~/.local/bin/octoscode` and `~/.octos/bin`. The script uses no sudo, starts no service, changes no shell profile, sets up no provider key and replaces nothing. It does not use a server task, because those start through sudo.
+- **All or nothing.** Everything is downloaded, checked and tried in a temporary folder before anything is put in place. If one program can't be put in place, what this run already placed is taken back. A file is removed only while it is still the one this run made, and a folder only if this run made it and it is empty. `kill -9` or a power loss in that last moment can still leave part of it.
+- **Nothing is overwritten.** Files are put in place as hard links, which the system refuses to make where something exists, even if it appeared a moment before. `~/.octos` and `~/.local` must therefore be on the same file system as the home folder; otherwise the installation fails and changes nothing.
+- **Requirements.** glibc 2.38 for Octos (Ubuntu 24.04, Debian 13) or 2.35 when only Octoscode is missing, 600 MB of free space, curl or wget, and xz. Older systems, musl and other processors get an explanation instead.
+- **Removing it.** End the `octos` process, then delete the two paths above. `~/.octos` also holds Octos's profiles, sessions and provider key.
+
+### Copilot on this computer (M3b)
+
+The `copilot-local` feature lets the copilot read from the computer Arcnix runs on, from its local desktop. Releases for macOS on Apple silicon have it. No other feature enables it, and it needs `copilot-preview`:
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-local
+```
+
+On this Mac, and in a WSL distribution opened directly on Windows, the copilot reads disks and message context by itself. It asks each time before anything of a folder, file, log, terminal or the process list is sent. The process list asks here, unlike on a server, because it shows which apps you use. Suggested commands are yours to run. Native Windows and Linux desktops are not planned for now.
+
+**Never mixed.** This computer has an identity of its own: a digest of the desktop session, the machine's unique ID, the user ID and the account. It is made differently from a server's, so the two can never be equal. Conversations, consent cards and reads all belong to one identity. A WSL profile set to connect over SSH is a server, and the same profile opened directly is not: neither uses the other's conversations, and neither falls back to the other.
+
+**Ends when you leave.** The copilot works with this computer, or a distribution, only while its workspace is in front. When you switch to a server or close the desktop, waiting cards end and results that were not sent yet are dropped. Coming back starts anew. Servers keep their connection when you switch, as before.
+
+**Fewer tools.** A local conversation registers its own list of tools, whatever else the build allows for servers. It never includes file edits or task proposals, and commands only on this Mac, in a build with the separate feature below.
+
+**Never read.** Arcnix refuses some files before anything of them is shown or sent, also through **Ask Copilot**: its own folders (settings, conversations, the journal, the runtime, its log), wherever this window keeps them; keychains and password managers; browser profiles; mail and messages; SSH keys; and the usual credential files of cloud, Git, container, package and database tools. The list is in `copilot/local_files.rs`. It is a list of known places and cannot name every secret, so what is read is also redacted and shown to you first.
+
+**By the file's own name.** macOS opens the same file under many names: any case, `/System/Volumes/Data`, links. Arcnix opens the file, asks macOS what the open file is called, and reads on only if that is the path asked for and not on the list. That is why `/etc/hosts` has to be asked for as `/private/etc/hosts`. A file that is only in iCloud is not downloaded.
+
+**One name only.** A hard link gives a file a second name as real as the first, and the system does not say what the others are. So a file with more than one name is not read or sent, also through **Ask Copilot**, even if all of its names are ordinary ones. Files on servers are not held to this.
+
+**macOS may ask too.** The first time Arcnix opens something in Documents, Desktop or Downloads, macOS asks whether Arcnix may. That can come before the copilot's own card. Allowing it lets Arcnix read the folder, and still sends nothing.
+
+**WSL: a stopped distribution stays stopped.** Any command in a distribution starts it, so before each read Arcnix asks Windows whether this one runs and is still the same installation. One that was removed and installed again under the same name has another ID, and gets conversations of its own. When you allow a card, Arcnix asks again before it sends anything, and refuses if the distribution stopped, was installed again or Windows does not answer. While a distribution is in front, Arcnix also asks every five seconds; when it has stopped, waiting cards and unsent results end, and you open it again yourself. Between the question and the read is a moment in which the distribution could stop, and the read would then start it.
+
+**WSL: as you, and never as root.** Reads run as the account the workspace opened with, and only with the distribution's own programs. In a distribution that opens as root (user ID 0, whatever the account is called), Copilot does not work, and the panel says why. The script opens a file, asks Linux what the open file is called, and prints it only if that is the path asked for.
+
+**WSL: Windows files.** A distribution sees the Windows drives, so the never-read list also covers Windows' places for credentials, browser profiles and mail, and Arcnix's own Windows folders wherever the drives are mounted. Short names such as `APPDAT~1` are refused, because the path does not tell what they stand for. Folders on Windows drives can be listed, but their files are not read: whether such a file has other names (hard links) cannot be told reliably yet. Files are read only from Linux file systems known to count names. A folder that an administrator of the distribution mounted a second time under another name is not recognized.
+
+`copilot/locals.rs` makes the identities, words and tool lists, `copilot/local_reads.rs` is the reads' side of the connection, `copilot/distribution.rs` reads inside WSL, and `copilot_local.rs` in the app follows which place is in front.
+
+### Approved commands on this Mac (M3b, in progress)
+
+The `copilot-local-commands` feature lets the copilot ask to run a command on the Mac Arcnix runs on. It is off in every release, no other feature enables it, and it does nothing without `copilot-local`. **In WSL no command ever runs**, whatever the build:
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-local-commands
+```
+
+**Only in Read-write mode.** The local desktop's own mode decides. In Read-only mode the copilot keeps its conversations, reads and command suggestions, but the command tool is not registered, and the code that runs commands has nothing to run one with. Changing the mode ends waiting cards, and going back does not revive them.
+
+**One approval, one run.** It goes the way of a command on a server: the card shows the exact command, the approval holds for that command, this computer and account, and the journal is written before anything runs. Leaving the desktop ends a waiting card. Nothing is tried again by itself. One command runs at a time, and an approval given while another runs is used up without running anything.
+
+**No sandbox.** A command runs as your user account and can do whatever that account can, with the macOS permissions Arcnix has. It can read, change, delete or send your files, Arcnix's own data and saved keys, also the files the copilot's reads refuse. The card says so each time.
+
+**No administrator commands.** The tool has no such option, and a command that names `sudo`, `doas`, `su` or AppleScript's "with administrator privileges" gets no card: the copilot can only suggest it. This reads words and is no barrier: a script or program the command starts can still become administrator, for example where your account may use `sudo` without a password. The card says so, and tells you to refuse any request for a password or Touch ID. There is no terminal that could ask for one.
+
+**How it runs.** In `zsh` without startup files, in your home folder, with a small environment that Arcnix makes, and no input. When the command ends, everything still in its process group is ended too. Something that detaches itself into its own session goes on.
+
+**Its end is known or unknown, nothing between.** Arcnix is the parent, so macOS says how the command ended. When you stop it, or its time is up, Arcnix ends the group and the outcome is unknown, because part of it may have taken effect. The panel's activity log lists how each command here ended, never the command itself.
+
+**Quitting Arcnix ends the command.** That covers Quit, logging out, closing the window and the exit for an update. Nothing new runs from then on, and the running command's group is asked to end and killed after two seconds. Arcnix waits for that for at most five seconds. The next start shows the outcome as unknown and runs nothing again. If Arcnix crashes, is force-quit or is ended by a signal, such as Ctrl-C under `cargo run`, the command goes on. Its outcome is then unknown too, and what it changed is not noticed.
+
+**Output stays here.** The copilot gets the exit code, the duration and the sizes. You can attach the output to a message. The provider keys used since Arcnix started are taken out of it first, but only as they are written: a command could print one in another form.
+
+**The key relay is always on in such a build**, because a command could read the key from the runtime's environment.
+
+**Arcnix's own data is compared** before and after each command:
+
+- settings, servers and trusted host keys;
+- the list of conversations and the activity log;
+- the runtime with its configuration, and the Arcnix program.
+
+Arcnix notes what it writes itself, so its own changes meanwhile are expected. Any other change stops the copilot. The panel says what changed, and the copilot starts again only when you press **Restart** there. Opening the panel, Ask Copilot, changed settings and restarting Arcnix do not end this stop, and neither does deleting all copilot data: it is kept in `safety-stop.json` in the copilot's folder. This notices a change, it does not prevent or undo one, and it has limits:
+
+- A second Arcnix window that saves settings meanwhile counts as another program.
+- Changes to the conversations' texts, which are the runtime's own files, and to the Keychain are not noticed.
+- Neither is a change made later by something the command left behind.
+
+The code is in `copilot/local_runs.rs` and `copilot/protected.rs`.
+
+### Copilot's key relay
+
+Without this, the copilot runtime gets your provider key in its environment, and every program of your account can read the environment of another. That matters more once approved commands run on this Mac. The `copilot-key-relay` feature keeps the key in Arcnix. Releases for macOS on Apple silicon have it. It works on macOS only; elsewhere it changes nothing:
+
+```sh
+cargo run --locked -p arcnix --features copilot-preview,copilot-key-relay
+```
+
+Arcnix opens a relay on a loopback address. The runtime gets that address in place of the provider's, and a random token in place of the key. The relay puts the key in and sends the request to the one provider it was opened for.
+
+- **Only the runtime is answered.** Other programs can read the token too, so it is not enough. For every connection, Arcnix asks macOS whether the other end belongs to the runtime's process, and closes it unread if not.
+- **Only the provider's address.** Paths outside the provider's base URL, redirects, and methods other than GET and POST are refused. The key goes over HTTPS, or to this computer. If an error answer quotes the key, it is taken out.
+- **It ends with the runtime.** Each start gets a new token. Stopping a turn or the runtime cuts off the request to the provider. If the relay cannot open, the copilot does not start; it never falls back to handing over the key.
+- **Requests stay the same.** Octos treats two providers differently by their URL. DeepSeek's name stays in the address, so its reasoning settings stay on. OpenAI's models still use the Responses API, and the relay removes the settings that Octos leaves out for OpenAI itself, such as the temperature. Both follow the pinned version and have to be looked at again with a new one: `every_offered_preset_through_the_key_relay` compares the requests.
+
+The proxy and certificate variables Arcnix was started with now apply to the relay. Programs that can control Arcnix itself, or that macOS lets read its Keychain items, are not held off by this. The code is in `copilot/relay.rs`.
+
 ### Copilot preview on Windows x64
 
 Use a trusted local Octos 2.1.0 build 1 zip from [octos-build](https://github.com/arcnix-org/octos-build) (`python -I build.py --build 1 --platform windows-x64`). Make sure Git for Windows’ `usr/bin/date.exe` is on the build process’s PATH so the version check recognizes the build date. In PowerShell, point the following path at that archive.
@@ -391,7 +519,7 @@ The "＋" to the right of the Terminal tab bar creates a new tab directly. Right
 
 Ctrl+C copies when text is selected, and otherwise sends an interrupt to the remote program; Ctrl+Shift+C copies and Ctrl+Shift+V pastes. Clear only clears the current display; closing the terminal does not affect file management or the global SSH connection, and disconnecting the server closes the terminal and clears the display at the same time.
 
-The terminal requests an `xterm-256color` PTY through the built-in SSH library and establishes an independent transport connection by reusing the current connection's authentication information and verified host fingerprint, so it is not blocked by file uploads and downloads. Authentication information is kept only in the current connection's process memory, cleared after disconnect, and not written to the configuration; terminal input and output are not written to the application operation log. Remote OSC 52 clipboard writes and link activation are disabled.
+The terminal requests an `xterm-256color` PTY through the built-in SSH library and establishes an independent transport connection by reusing the current connection's authentication information and verified host fingerprint, so it is not blocked by file uploads and downloads. Authentication information is kept only in the current connection's process memory, cleared after disconnect, and not written to the configuration; terminal input and output are not written to the application operation log. Remote OSC 52 clipboard writes and link activation are disabled. Programs that ask for the text or background colour (OSC 10 and 11) are answered by the session's own thread (`terminal_colors.rs`), not by xterm.js: an answer that passes through the page can come after the program stopped waiting (100 ms for Octoscode 0.3.1), which then takes it for typing. An answered question is removed from the output, so there is one answer. xterm.js still answers other questions, and all of them once a program has set either colour. Input is never filtered. If the connection itself is slower than the program waits, the answer is still late, as in any terminal.
 
 The terminal's Commands panel (`terminal_commands.rs`) types a command through the same staged paste as the context menu. **Run in terminal** sets the paste's `submit` flag, and `terminal.js` queues a carriage return after the pasted text, so the shell receives it after the command. A saved command is a script for `sh -c`, as in Scripts, so it is typed as `sh -c '…'` and can't close or change the interactive shell. Administrator commands get `sudo` unless the SSH account is root or the tab is Git Bash on Windows. A script with several lines, or with `!` (which csh expands even in quotes), or `\` (an escape inside fish's single quotes) is typed as `sh -c 's=<base64>; c=$(… | base64 -d) && … ; eval "$c"'` (the script first unsets `s` and `c`, and a failed decode exits 1), so it stays one line that bash, zsh, fish, csh and tcsh read alike, and its commands still read from the terminal. It falls back to `base64 -D` for macOS before 13. Commands over 4000 bytes as typed are left to Scripts, because a shell without a line editor, such as dash, reads at most 4095 bytes per line. Quick commands aren't offered in cmd, PowerShell, Nushell, Elvish or xonsh tabs; Git Bash tabs have them. A multi-line history entry can only be run, because typing it into a shell without bracketed paste would run its first lines. History is read on demand by `arcnix-core::shell_history`. Over SSH, the login shell only runs `exec /bin/sh -s`, which reads the script from standard input, so fish and csh accounts work too; Windows servers are reported as unsupported, and a failed read is shown as an error, not as an empty history. The script prints the last 256 KiB of `~/.bash_history`, `~/.zsh_history`, `~/.zhistory`, `~/.histfile` and fish's `fish_history`, most recently written first (`ls -tL`), each after a marker line with a random part (20-second limit, about 1.3 MiB of output at most). The local desktop reads the same files and PSReadLine's `ConsoleHost_history.txt`. A file read from the middle drops its first, partial line. bash `#<seconds>` lines, zsh extended-history prefixes, continuation lines and zsh's metafied bytes are decoded. Fish's `\n`/`\\` escapes are decoded too. The result is newest first by file, without duplicates, control characters or entries over 8 KiB, and at most 1000 commands. It is kept only in the terminal state of the current session.
 
@@ -403,7 +531,7 @@ The assistant (`arcnix-core::ai`, `assistant_ui.rs`, `terminal_assistant.rs`) ta
 
 In the terminal, the AI assistant button or Ctrl+Shift+I (⌘I on macOS, configurable as **AI assistant** in keyboard shortcuts) opens a bar under the terminal. A description of up to 2048 characters is sent with the operating system, shell name and reply language; nothing from the terminal screen is included. The model must reply with a JSON object holding one command and a short explanation (the first single answer in the reply, also when wrapped in another object or a one-item list; a reply with only lists of several commands is refused), and the command passes the same validation as saved scripts. **Insert** pastes a single-line command without pressing Enter, and only into the tab the command was written for. A multi-line command can only be copied. **Explain** on a suggestion, or **Explain with AI** in the terminal's context menu sends that command or the selected text (up to 16 KiB).
 
-Questions about the connected server are answered by the Copilot, which replaced the bar's earlier Investigate agent. The bar itself never reads the server.
+The terminal assistant offers Ask and Explain on all platforms. It never reads the server. On Macs with Apple silicon, Copilot can answer questions about the connected server.
 
 ## System software
 
@@ -464,12 +592,17 @@ The pgAdmin windows on macOS and Windows run pgAdmin's desktop-mode backend. The
 
 ## Development and verification
 
+The workspace builds `xtask` on demand. Ordinary Cargo commands still default to the application and core library. Use `--workspace` to include the task runner. From the repository root, run one of the following commands.
+
 ```powershell
-cargo metadata --no-deps --format-version 1
-cargo +nightly-2026-11-04 fmt --all -- --check
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo xtask --help
+cargo xtask check
+cargo xtask ci
 ```
+
+`check` runs `fmt`, `clippy`, `test` and `doc` in order and stops on failure. Rerun any step individually, for example with `cargo xtask test`. Install the formatter with `rustup toolchain install nightly-2026-11-04 --profile minimal --component rustfmt`. Use `cargo xtask build` for a debug desktop build.
+
+`ci` runs `tools` before `check` and requires Python 3.11+ and Node.js. Linux also checks Redis, file helpers and APT mirror scripts. Run the Linux loopback SFTP and Copilot read tests separately with `cargo xtask e2e` using Bash, jq and Paramiko for `/usr/bin/python3`. Privileged integration tests, platform-specific checks, workflow lint and spelling checks run in their own CI steps. See the [release guide](releasing.md) for packaging.
 
 Navigation, theme, and local SSH end-to-end verification (uses an isolated configuration and does not access real servers):
 

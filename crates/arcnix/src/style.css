@@ -3823,6 +3823,11 @@ button,
 .assistant-field { display: flex; flex-direction: column; gap: 4px; }
 .assistant-models { display: flex; flex-wrap: wrap; gap: 6px; max-height: 160px; overflow: auto; }
 .assistant-model { font-family: 'Cascadia Code', Consolas, monospace; font-size: var(--font-small); padding: 2px 8px !important; }
+.octoscode-program, .octoscode-facts { user-select: text; overflow-wrap: anywhere; }
+.octoscode-problem { color: var(--danger); line-height: 1.6; }
+.octoscode-facts { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; font-size: var(--font-label); line-height: 1.6; }
+.octoscode-command { overflow-wrap: anywhere; }
+.octoscode-script { max-height: 320px; overflow: auto; white-space: pre-wrap; user-select: text; flex: none; }
 .terminal-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
 .terminal-body > .terminal-surface { flex: 1; }
 .terminal-commands { display: flex; flex-direction: column; gap: 8px; width: 300px; min-width: 220px; max-width: 45%; padding: 10px; border-left: 1px solid var(--line); background: var(--surface); overflow: hidden; }
@@ -3906,7 +3911,7 @@ button,
 .copilot-history-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 0 4px 4px; }
 .copilot-history-heading { font-weight: 600; }
 .copilot-history > .subtle { padding: 4px; }
-.copilot-history-item { display: flex !important; flex-direction: column; align-items: stretch !important; gap: 1px; padding: 7px 10px !important; border: 1px solid transparent !important; border-radius: 8px !important; background: transparent !important; text-align: left !important; }
+.copilot-history-item { display: flex !important; flex-shrink: 0; flex-direction: column; align-items: stretch !important; gap: 1px; padding: 7px 10px !important; border: 1px solid transparent !important; border-radius: 8px !important; background: transparent !important; text-align: left !important; }
 .copilot-history-item:hover { background: var(--raised) !important; }
 .copilot-history-item[aria-pressed="true"] { border-color: color-mix(in srgb, var(--accent) 35%, var(--line)) !important; background: var(--accent-bg) !important; }
 .copilot-log-item { display: flex; flex-direction: column; gap: 2px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }

@@ -11,5 +11,5 @@ pub mod shell_history;
 pub mod ssh_config;
 pub mod terminal;
 pub mod transport_error;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod wsl;
