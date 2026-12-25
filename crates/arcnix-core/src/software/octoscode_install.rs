@@ -167,7 +167,11 @@ fn script(package: &Package, octoscode: bool, octos: bool) -> String {
         (true, false) => format!("Octoscode {OCTOSCODE_VERSION}"),
         _ => format!("Octos {OCTOS_VERSION}"),
     };
-    let space = if octos { OCTOS_SPACE } else { OCTOSCODE_SPACE };
+    let space = match (octoscode, octos) {
+        (true, true) => OCTOSCODE_SPACE + OCTOS_SPACE,
+        (true, false) => OCTOSCODE_SPACE,
+        _ => OCTOS_SPACE,
+    };
     let mut out = format!(
         "#!/bin/sh\n# Installs {what} for this account only. No sudo, no service, no change to a\n# shell profile, and nothing that is already there is replaced.\n{START}"
     );
@@ -188,8 +192,7 @@ fn script(package: &Package, octoscode: bool, octos: bool) -> String {
         out += "command -v xz >/dev/null || fail \"xz is needed\"\n";
     }
     out += &format!(
-        "free=$(df -Pk \"$HOME\" | awk 'NR == 2 {{ print $4 }}')\n[ \"$free\" -ge {space} ] || fail \"{} MB of free space is needed\"\n",
-        space / 1000
+        "free=$(df -Pk \"$HOME\" | awk 'NR == 2 {{ print $4 }}')\n[ \"$free\" -ge {space} ] || fail \"{space} KiB of free space is needed\"\n",
     );
     // Each is tried before either is put in place.
     if octos {
@@ -294,6 +297,7 @@ mod tests {
     fn only_what_is_missing_and_what_can_run_here() {
         let new = Some((2, 39));
         let all = found("x86_64", new).installation().unwrap();
+        assert!(all.script.contains(" -ge 700000 ]"));
         assert!(all.octoscode && all.octos);
         let only = |octoscode, octos, glibc| {
             Found {
@@ -304,9 +308,11 @@ mod tests {
             .installation()
         };
         let octoscode = only(None, program(), Some((2, 35))).unwrap();
+        assert!(octoscode.script.contains(" -ge 100000 ]"));
         assert!(octoscode.octoscode && !octoscode.octos);
         assert!(!octoscode.script.contains("octos-bundle"));
         let octos = only(program(), None, new).unwrap();
+        assert!(octos.script.contains(" -ge 600000 ]"));
         assert!(!octos.octoscode && octos.octos);
         assert!(!octos.script.contains("octoscode-aarch64"));
 
