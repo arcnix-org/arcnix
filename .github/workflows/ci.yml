@@ -107,7 +107,7 @@ jobs:
           done
           address=$(jq -er '.address' "$ready")
           # A default build authenticates, registers nothing for the copilot and reads nothing.
-          # No workflow builds the preview (R-2), so its reads through this test run locally.
+          # The Apple silicon job below tests the build with the copilot.
           ARCNIX_TEST_SSH_ADDR="$address" ARCNIX_TEST_FIXTURE="$ready" \
             cargo test --locked -p arcnix --bin arcnix \
             worker_bridge_authenticates_browses_and_rejects_wrong_server \
@@ -291,6 +291,39 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  copilot:
+    name: Copilot release build (Apple silicon)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+      # Use the action's toolchain as installed. Directory overrides otherwise
+      # try to add rustfmt again on the ARM runner. Formatting has its own job.
+      RUSTUP_TOOLCHAIN: '1.100.0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          targets: aarch64-apple-darwin
+          components: clippy
+      - uses: ./.github/actions/cargo-cache
+        with:
+          target: aarch64-apple-darwin
+      - name: Install the SSH fixture's library
+        run: |
+          python3 -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/pip" install --only-binary=:all: paramiko==5.1.0
+      - name: Check the released features and test them with the published runtime
+        run: PYTHON="$RUNNER_TEMP/python/bin/python" bash tools/copilot_release_check.sh
+      # A release packages its own build. This one is checked and thrown away: it is no preview.
+      - name: Package and verify the Apple silicon disk image
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          cargo xtask package
+          cargo xtask smoke
 
   windows:
     name: Desktop (Windows, Rust 1.100)

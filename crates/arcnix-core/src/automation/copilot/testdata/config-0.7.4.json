@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "config": {
+    "groups": [],
+    "servers": [
+      {
+        "id": "server-1",
+        "name": "Example",
+        "group_id": null,
+        "host": "server.example.net",
+        "port": 2222,
+        "username": "deploy",
+        "auth": "Password",
+        "private_key": null,
+        "initial_remote_path": ".",
+        "file_columns": {
+          "local": {
+            "size": true,
+            "kind": false,
+            "modified": true,
+            "permissions": false
+          },
+          "remote": {
+            "size": true,
+            "kind": false,
+            "modified": true,
+            "permissions": false
+          }
+        },
+        "locations": {
+          "local_directory": null,
+          "remember_paths": true,
+          "last_local": null,
+          "last_remote": null
+        },
+        "connection": null
+      }
+    ],
+    "trusted_hosts": [],
+    "local_directory": null,
+    "settings": {
+      "language": "English",
+      "theme": "System",
+      "show_hidden_files": true,
+      "folder_defaults": {},
+      "capture_desktop_shortcuts": true,
+      "shortcut_scheme": "auto",
+      "resource_interval_seconds": 3,
+      "connection": {
+        "timeout_seconds": 15,
+        "keepalive_seconds": 30
+      },
+      "display": {
+        "units": "Decimal",
+        "decimals": 1,
+        "group_digits": false,
+        "dates": "Relative",
+        "timezone": "Local"
+      },
+      "logging": {
+        "timestamps": true,
+        "write_file": false,
+        "directory": null,
+        "max_size_mib": 10,
+        "retained_files": 3
+      },
+      "updates": {
+        "automatic_checks": true,
+        "automatic_download": true,
+        "install_when_idle": false,
+        "interval_hours": 6,
+        "last_check": null
+      },
+      "upload_conflict": null,
+      "download_conflict": null,
+      "transfer_concurrency": 5,
+      "ai": {
+        "provider": "deepseek",
+        "revision": 1,
+        "key_generation": 1
+      }
+    }
+  }
+}

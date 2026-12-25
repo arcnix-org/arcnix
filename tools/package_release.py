@@ -68,6 +68,14 @@ def macos_bundle(binary, directory, version):
     return bundle
 
 
+def check_features(binary, row):
+    """The binary itself says what it was built with, so a wrong build is never packaged."""
+    found = subprocess.run([str(binary), "--build-features"], check=True, stdout=subprocess.PIPE, text=True)
+    if found.stdout.split() != sorted(row.features):
+        raise SystemExit(f"{row.platform} releases are built with {sorted(row.features)}, "
+                         f"not with {found.stdout.split()}")
+
+
 def archive_permissions(info):
     info.mode = 0o755 if info.isdir() or info.name.endswith("/arcnix") else 0o644
     return info
@@ -102,6 +110,7 @@ def windows_installer(staging, output, installer, version):
 
 def package(binary, target, tag, output, version):
     row = BY_TRIPLE[target]
+    check_features(binary, row)
     platform = row.platform
     stem = f"arcnix-{tag}-{platform}"
     output.mkdir(parents=True, exist_ok=True)

@@ -322,7 +322,7 @@ fn start_thread(
             .with_edits(super::super::COPILOT_EDITS)
             .with_locals(super::super::copilot_local::LOCAL)
             .with_local_commands(super::super::copilot_local::commands());
-        serve(supervisor, &loop_inputs, &received, &|report| {
+        serve(&base, supervisor, &loop_inputs, &received, &|report| {
             let _ = reports.send(report);
         });
     });
@@ -757,9 +757,35 @@ fn this_mac_is_read_through_the_runtime_with_consent() {
     for mark in [&declined, &private, &left] {
         assert!(!received.contains(mark.as_str()), "{mark} was sent");
     }
-    app.inputs.send(Input::Quit).unwrap();
-    while app.reports.recv_timeout(WAIT).is_ok() {}
+
+    // Delete all copilot data: with the runtime running it is refused, and afterwards nothing of
+    // the conversation is left on disk.
+    let kept = || {
+        let found = std::process::Command::new("/usr/bin/grep")
+            .args(["-rlF", &allowed])
+            .arg(&base)
+            .output()
+            .unwrap();
+        !found.stdout.is_empty()
+    };
+    assert!(kept(), "the conversation is on disk");
+    assert!(super::super::copilot_data::delete(&base).is_err());
+    assert!(kept());
+    app.inputs.send(Input::DeleteAll).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let report = app
+            .reports
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("the deletion result");
+        if let Report::Deleted(result) = report {
+            result.expect("the copilot thread deletes the data");
+            break;
+        }
+    }
     thread.join().unwrap();
+    assert!(!kept());
+    assert!(octos::installed(&base).is_some(), "the runtime stays");
 }
 
 /// M3b, step 4, from end to end but for the WebView: the scripted model asks to run commands on
@@ -1713,6 +1739,12 @@ fn the_preview_reads_through_the_runtime_with_consent() {
         super::super::COPILOT_TASKS,
         "the runtime is offered the tool only in a build with task proposals"
     );
+    for (tool, built) in [
+        ("arcnixserverrun", super::super::COPILOT_COMMANDS),
+        ("arcnixfilesedit", super::super::COPILOT_EDITS),
+    ] {
+        assert_eq!(offered.contains(tool), built, "{tool}");
+    }
     #[cfg(feature = "copilot-tasks")]
     {
         let task_mark = format!("SMKTASK{run}");

@@ -77,6 +77,12 @@ cargo run --locked -p arcnix --bin arcnix -- --config ./my-config.json
 
 界面和状态逻辑由 Rust 编写，Glory Wry 使用系统 WebView 作为桌面渲染宿主；无需 Web 服务器或远程 Agent。Glory 来自 `glory-rs/glory` 的 `main` 分支，SSH2 来自 `glory-rs/ssh2-rs` 的 `master` 分支，具体提交由 `Cargo.lock` 锁定。Sapid 和 Kartis 使用 `0.13.0`。无需另外检出这两个仓库。
 
+### 发布版本中的 Copilot
+
+适用于 Apple 芯片的 macOS 发布版本使用 `copilot-preview`、`copilot-local` 和 `copilot-key-relay` 构建，其他发布版本不含任何 Copilot 功能。这只由 `tools/release_targets.py` 决定。发布流程从中读取功能，打包工具会询问构建出的程序包含哪些功能（`arcnix --build-features`），不一致时拒绝打包。如果发布了可以更改内容的功能，或新功能尚未归类，`tools/test_release_targets.py` 会失败。
+
+`bash tools/copilot_release_check.sh` 运行 CI 在 Apple 芯片上执行的检查：使用发布的功能运行 Clippy 和测试，然后用模拟服务商测试已发布的运行时。它需要带有 `paramiko` 的 Python 3，可用 `PYTHON` 指定。面向用户的说明见 [Copilot](copilot.md)，候选版本的检查见[发布说明](releasing.md#copilot-候选版本)。
+
 ### Copilot 运行时包
 
 Copilot 将 Octos 运行时作为本地组件运行。`crates/arcnix-core/src/software/octos.rs` 固定了 octos-build 的正式发布 [`octos-2.1.0-1`](https://github.com/arcnix-org/octos-build/releases/tag/octos-2.1.0-1)：为每个已发布的平台记录发布中 `arcnix-pin.txt` 给出的文件名、大小和 SHA-256。目前只发布了 macOS ARM64。在该平台上，运行时从这个发布下载，按固定值校验后安装到本地数据目录的 `apps/octos` 下。其他平台暂时没有可下载的包；调试构建可以按下文安装本地包。平台的包发布之后才能加入固定。
@@ -283,9 +289,9 @@ Arcnix 没有为 Copilot 提供花费限额，因为固定版本的运行时（O
 
 `copilot_runtime_integration.rs` 中的 `a_spending_limit_stops_a_turn_without_a_word` 使用真实运行时检查上述行为。如果它在新版本上失败，就值得重新考虑花费限额。Arcnix 需要 Octos 提供：通过 stdio 读取和设置限额及余额，以及达到限额时的事件。
 
-### 在这台电脑上使用 Copilot（M3b，开发中）
+### 在这台电脑上使用 Copilot（M3b）
 
-`copilot-local` 功能让 Copilot 可以从本地桌面读取运行 Arcnix 的这台电脑。它在所有发布版本中都关闭，其他功能不会启用它，并且需要 `copilot-preview`：
+`copilot-local` 功能让 Copilot 可以从本地桌面读取运行 Arcnix 的这台电脑。适用于 Apple 芯片的 macOS 发布版本包含它。其他功能不会启用它，并且需要 `copilot-preview`：
 
 ```sh
 cargo run --locked -p arcnix --features copilot-preview,copilot-local
@@ -347,7 +353,7 @@ cargo run --locked -p arcnix --features copilot-preview,copilot-local,copilot-lo
 - 对话列表和活动记录；
 - 运行时及其配置，以及 Arcnix 程序。
 
-Arcnix 会记录自己写入的内容，因此它在此期间的更改属于预期。任何其他更改都会停止 Copilot。面板会说明更改了什么，只有在你按下面板中的**重启**后 Copilot 才会再次运行。打开面板、询问 Copilot、更改设置和重新启动 Arcnix 都不会解除此停止状态：它保存在 Copilot 文件夹的 `safety-stop.json` 中。这只能发现更改，不能阻止或撤销，并且有以下限制：
+Arcnix 会记录自己写入的内容，因此它在此期间的更改属于预期。任何其他更改都会停止 Copilot。面板会说明更改了什么，只有在你按下面板中的**重启**后 Copilot 才会再次运行。打开面板、询问 Copilot、更改设置、重新启动 Arcnix 和删除全部 Copilot 数据都不会解除此停止状态：它保存在 Copilot 文件夹的 `safety-stop.json` 中。这只能发现更改，不能阻止或撤销，并且有以下限制：
 
 - 另一个 Arcnix 窗口在此期间保存设置，会被视为其他程序。
 - 对话内容是运行时自己的文件，对它们以及钥匙串的更改无法发现。
@@ -355,9 +361,9 @@ Arcnix 会记录自己写入的内容，因此它在此期间的更改属于预�
 
 代码位于 `copilot/local_runs.rs` 和 `copilot/protected.rs`。
 
-### Copilot 的密钥中转（原型）
+### Copilot 的密钥中转
 
-没有它时，Copilot 运行时会在环境变量中得到你的服务商密钥，而你账号下的任何程序都能读取其他程序的环境变量。当获准的命令可以在这台 Mac 上运行后，这一点会更重要。`copilot-key-relay` 功能将密钥保留在 Arcnix 中。它在所有发布版本中都关闭，目前只适用于 macOS；在其他系统上不会改变任何行为：
+没有它时，Copilot 运行时会在环境变量中得到你的服务商密钥，而你账号下的任何程序都能读取其他程序的环境变量。当获准的命令可以在这台 Mac 上运行后，这一点会更重要。`copilot-key-relay` 功能将密钥保留在 Arcnix 中。适用于 Apple 芯片的 macOS 发布版本包含它。目前只适用于 macOS；在其他系统上不会改变任何行为：
 
 ```sh
 cargo run --locked -p arcnix --features copilot-preview,copilot-key-relay

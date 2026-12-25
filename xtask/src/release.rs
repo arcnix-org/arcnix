@@ -19,7 +19,7 @@ pub fn tests() -> Result<()> {
         "-s",
         "tools",
         "-p",
-        "test_*release.py",
+        "test_*release*.py",
     ])
 }
 
@@ -54,6 +54,20 @@ fn options<'a>(host: &'a str, args: &[&'a str]) -> Result<(&'a str, &'a str)> {
     Ok((target, tag.unwrap_or(TAG)))
 }
 
+/// Both native builds and release tests use the same feature selection as the packager.
+pub fn cargo(command: &[&str], target: &str) -> Result<()> {
+    let features = read_line(
+        if cfg!(windows) { "python" } else { "python3" },
+        &["tools/release_targets.py", "--features", target],
+    )?;
+    let mut args = command.to_vec();
+    args.extend(["--locked", "--target", target]);
+    if !features.is_empty() {
+        args.extend(["--features", &features]);
+    }
+    run("cargo", &args)
+}
+
 pub fn native(action: &str, args: &[&str]) -> Result<()> {
     let host = read_line("rustc", &["--print", "host-tuple"])?;
     let (target, tag) = options(&host, args)?;
@@ -62,19 +76,9 @@ pub fn native(action: &str, args: &[&str]) -> Result<()> {
         return python(&["tools/release_artifacts.py", "smoke", target, tag]);
     }
     python(&["tools/release_artifacts.py", "preflight", target])?;
-    run(
-        "cargo",
-        &[
-            "build",
-            "--release",
-            "--locked",
-            "--target",
-            target,
-            "-p",
-            "arcnix",
-            "--bin",
-            "arcnix",
-        ],
+    cargo(
+        &["build", "--release", "-p", "arcnix", "--bin", "arcnix"],
+        target,
     )?;
     python(&["tools/package_release.py", "--target", target, "--tag", tag])
 }

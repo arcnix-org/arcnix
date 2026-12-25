@@ -35,12 +35,14 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(len((self.directory / "SHA256SUMS").read_text().splitlines()), 7)
         gh.assert_not_called()
 
-    def test_linux_packager_and_smoke_agree(self):
+    @patch("package_release.check_features")
+    def test_linux_packager_and_smoke_agree(self, check_features):
         binary = self.directory / "arcnix"
         binary.write_bytes(b"fixture")
         for row in BY_TRIPLE.values():
             if "tarball" in row.kinds:
                 package(binary, row.target, self.tag, self.directory, "1.2.3")
+                check_features.assert_called_with(binary, row)
                 smoke(row, self.tag, self.directory)
 
     def test_linux_rejects_non_executable(self):

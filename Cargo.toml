@@ -4,7 +4,7 @@ default-members = ["crates/arcnix-core", "crates/arcnix"]
 resolver = "3"
 
 [workspace.package]
-version = "0.7.4"
+version = "0.8.0-rc.1"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.100"
@@ -13,7 +13,7 @@ homepage = "https://arcnix.org"
 
 [workspace.dependencies]
 anyhow = "1"
-arcnix-core = { version = "0.7.4", path = "crates/arcnix-core" }
+arcnix-core = { version = "0.8.0-rc.1", path = "crates/arcnix-core" }
 async-channel = "2"
 base64 = "0.22"
 block2 = "0.6"

@@ -42,6 +42,8 @@ pub(crate) enum Input {
     Open,
     /// The person pressed Restart, next to the reason it carries.
     Restart(String),
+    /// The person confirmed Delete all copilot data: ends the loop, for [`run`] to delete it.
+    DeleteAll,
     /// Ends the loop; in the app it runs until the app exits.
     #[cfg(test)]
     Quit,
@@ -91,6 +93,8 @@ pub(super) enum Report {
         server: String,
         attachment: Attachment,
     },
+    /// Deleting everything ended, after the runtime did.
+    Deleted(Result<(), String>),
     /// A command did nothing. A refused send's text and attachments go back to its panel.
     Refused {
         revision: u64,
@@ -203,13 +207,14 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
         .with_edits(super::COPILOT_EDITS)
         .with_locals(super::copilot_local::LOCAL)
         .with_local_commands(super::copilot_local::commands());
-    serve(supervisor, &sender, &inputs, &report);
+    serve(base, supervisor, &sender, &inputs, &report);
 }
 
 /// Runs the panel's commands and the runtime's messages one at a time, until the app goes away.
 /// After each, and after each quiet [`IDLE`], it reports what changed: the phase, where messages
 /// go, and the conversations, whatever changed them.
 fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
+    base: &Path,
     mut supervisor: Supervisor<H, S, K>,
     sender: &Sender<Input>,
     inputs: &Receiver<Input>,
@@ -345,12 +350,18 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
             Ok(Input::Restart(seen)) => {
                 let _ = supervisor.restart(&seen);
             }
+            Ok(Input::DeleteAll) => {
+                // Stop the runtime and release its lifecycle lock before deleting.
+                drop(supervisor);
+                report(Report::Deleted(super::copilot_data::delete(base)));
+                return;
+            }
             #[cfg(test)]
-            Ok(Input::Quit) => break,
+            Ok(Input::Quit) => return,
             #[cfg(test)]
             Ok(Input::Advance(by)) => skew += by,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => return,
         }
         // After every input, and at least once a second under continuous traffic.
         supervisor.tick(Instant::now() + skew);
@@ -379,7 +390,11 @@ pub(super) fn apply(s: &mut State, report: Report) {
     // What decides whether a task proposal is still offered: its runtime and conversations.
     let proposals = matches!(
         report,
-        Report::Views(_) | Report::Destination(_) | Report::Ready(_) | Report::Exited
+        Report::Views(_)
+            | Report::Destination(_)
+            | Report::Ready(_)
+            | Report::Exited
+            | Report::Deleted(_)
     );
     apply_report(s, report);
     if proposals {
@@ -406,6 +421,7 @@ fn apply_report(s: &mut State, report: Report) {
             s.copilot.commands = None;
             end_selections(s);
         }
+        Report::Deleted(result) => super::copilot_data::deleted(s, result),
         Report::Phase(phase) => s.copilot.phase = phase,
         Report::Destination(destination) => {
             if let Some(destination) = &destination {
@@ -633,7 +649,10 @@ impl Ui {
             }
             return;
         }
-        if matches!(phase, Phase::Starting) || !runtime::validated_platform() {
+        if matches!(phase, Phase::Starting)
+            || !runtime::validated_platform()
+            || self.state.with(|s| s.copilot.deleting)
+        {
             return;
         }
         let Ok(root) = self.store.local_data_root() else {
@@ -1621,7 +1640,7 @@ mod tests {
             let owner = Owner::acquire(&layout).unwrap().unwrap();
             let supervisor =
                 Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
-            serve(supervisor, &loop_sender, &inputs, &|report| {
+            serve(&base, supervisor, &loop_sender, &inputs, &|report| {
                 let _ = reports.send(report);
             });
         });
@@ -1825,7 +1844,7 @@ mod tests {
             let owner = Owner::acquire(&layout).unwrap().unwrap();
             let supervisor =
                 Supervisor::new(owner, settings, Keys, starter, tools).with_any_provider();
-            serve(supervisor, &loop_sender, &inputs, &|report| {
+            serve(&base, supervisor, &loop_sender, &inputs, &|report| {
                 let _ = reports.send(report);
             });
         });
@@ -2057,7 +2076,7 @@ mod tests {
             let tools = Arc::new(NoServerReads);
             let supervisor =
                 Supervisor::new(owner, settings, Keys, package, tools).with_any_provider();
-            serve(supervisor, &loop_sender, &inputs, &|report| {
+            serve(&base, supervisor, &loop_sender, &inputs, &|report| {
                 let first_views = matches!(report, Report::Views(_));
                 let _ = reports.send(report);
                 if first_views && let Some(held) = held.lock().unwrap().take() {

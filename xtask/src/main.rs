@@ -19,6 +19,8 @@ Usage: cargo xtask <task>
   e2e                    Run the Linux loopback SFTP scenarios (requires Paramiko and jq)
   build                  Build the debug desktop binary
   release-check [TAG]    Validate a release tag and run publisher tests
+  release-test --target TRIPLE
+                         Test the workspace with the release features
   matrix                 Print the release matrix as JSON
   package [--target TRIPLE] [--tag TAG]
                          Build and package the native release into dist/
@@ -117,6 +119,7 @@ fn task(args: &[&str]) -> Result<()> {
             release::validate(tags.first().copied().unwrap_or(release::TAG))?;
             release::tests()?;
         }
+        ["release-test", "--target", target] => release::cargo(&["test", "--workspace"], target)?,
         ["matrix"] => python(&["tools/release_targets.py"])?,
         [action @ ("package" | "smoke"), opts @ ..] => release::native(action, opts)?,
         ["dist"] => release::dist()?,

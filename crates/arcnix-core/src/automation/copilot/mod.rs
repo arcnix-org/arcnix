@@ -37,6 +37,10 @@
 //!
 //! The rules come from the Octos integration design (Revision 4.6). Each module's tests port the M0
 //! safety schedules that cover it.
+/// Whether this build has the test doubles, which can send what goes to a provider elsewhere. No
+/// release may.
+pub const TEST_SUPPORT: bool = cfg!(feature = "test-support");
+
 pub mod args;
 pub mod attachments;
 pub mod canonical;
