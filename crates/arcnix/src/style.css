@@ -3820,6 +3820,7 @@ button,
 .terminal-assistant-subject { font: var(--font-small)/1.5 'Cascadia Code', Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-assistant-busy, .terminal-assistant-error { font-size: var(--font-small); }
 .terminal-assistant-toggle.active { background: var(--accent-bg) !important; }
+.assistant-settings .settings-select-field { width: min(100%, 21rem); }
 .assistant-field { display: flex; flex-direction: column; gap: 4px; }
 .assistant-models { display: flex; flex-wrap: wrap; gap: 6px; max-height: 160px; overflow: auto; }
 .assistant-model { font-family: 'Cascadia Code', Consolas, monospace; font-size: var(--font-small); padding: 2px 8px !important; }
