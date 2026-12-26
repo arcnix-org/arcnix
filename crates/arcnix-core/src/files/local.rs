@@ -236,12 +236,6 @@ pub fn rename(from: &Path, to: &Path) -> Result<()> {
     }
     // std::fs::rename replaces destinations on Windows too. Use the native
     // no-replace operation so the final publication cannot race another writer.
-    #[cfg(not(windows))]
-    if fs::symlink_metadata(from)?.is_file() {
-        fs::hard_link(from, to).context("Cannot publish renamed file without overwriting")?;
-        fs::remove_file(from)?;
-        return Ok(());
-    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -249,7 +243,7 @@ pub fn rename(from: &Path, to: &Path) -> Result<()> {
             .context("Cannot rename local entry without overwrite")
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    bail!("Directory rename without overwrite is unavailable on this platform");
+    bail!("Atomic rename without overwrite is unavailable on this platform");
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -509,6 +503,56 @@ mod tests {
         assert!(not_directory.downcast_ref::<std::io::Error>().is_some());
         Ok(())
     }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn an_unremovable_source_never_leaves_a_second_name() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = Sandbox::new()?;
+        let folder = root.0.join("source");
+        fs::create_dir(&folder)?;
+        let from = folder.join("file");
+        let to = root.0.join("renamed");
+        fs::write(&from, b"original")?;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500))?;
+        let result = rename(&from, &to);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))?;
+        if result.is_err() {
+            assert!(!to.exists());
+            assert_eq!(fs::read(&from)?, b"original");
+        } else {
+            // A privileged process may rename despite the directory mode.
+            assert!(!from.exists());
+            assert_eq!(fs::read(&to)?, b"original");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn competing_renames_publish_one_complete_file_and_keep_the_loser() -> Result<()> {
+        let root = Sandbox::new()?;
+        let sources = [root.0.join("a"), root.0.join("b")];
+        let destination = root.0.join("destination");
+        for (i, source) in sources.iter().enumerate() {
+            fs::write(source, [i as u8])?;
+        }
+        let start = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let attempt = |i: usize| {
+                start.wait();
+                rename(&sources[i], &destination).is_ok()
+            };
+            let other = scope.spawn(move || attempt(1));
+            [attempt(0), other.join().unwrap()]
+        });
+        let winner = usize::from(results[1]);
+        assert_ne!(results[0], results[1]);
+        assert_eq!(fs::read(&destination)?, [winner as u8]);
+        assert!(!sources[winner].exists());
+        assert_eq!(fs::read(&sources[1 - winner])?, [(1 - winner) as u8]);
+        Ok(())
+    }
+
     #[test]
     fn unicode_listing_and_no_overwrite() -> Result<()> {
         let root =
