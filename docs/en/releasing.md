@@ -181,6 +181,8 @@ set `publish = false` in their Cargo manifests.
 
 ## Release verification record
 
+See the [v0.8.0 package checks](releases/0.8.0.md) for the final tag.
+
 Keep a separate record in the release PR for each tag. Copy the relevant checks below and record the tag, source commit, platform, package checksum, tester, date and evidence for each result. Mark checks that were skipped or could not run. A candidate's results do not certify the final packages.
 
 For new releases each package in `release-manifest.json` includes a `features` array of Arcnix feature names from the packaging matrix. An empty array means that no optional Arcnix features were selected. For older manifests without this field, check `tools/release_targets.py` at the tagged commit where available. Compare the supported platforms and actions in both website translations with the actual builds before merging the sync PR. Merged PR titles can describe experiments that shipped disabled.
