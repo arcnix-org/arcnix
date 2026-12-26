@@ -755,24 +755,6 @@ impl Transcript {
                     }
                 }
             }
-            // If history omits a tool, its next text is the only remaining
-            // evidence of the tool's position. Notices and cards do not
-            // break that association. Never extend it across a known row.
-            let mut after_omitted_tool = HashSet::new();
-            let mut missing = false;
-            for &i in &live {
-                match &current.items[i] {
-                    Item::Tool { tool_call_id, .. } => missing = !calls.contains_key(tool_call_id),
-                    Item::Thinking { .. } | Item::Reply { .. } => {
-                        if missing {
-                            after_omitted_tool.insert(i);
-                            missing = false;
-                        }
-                    }
-                    Item::User { .. } | Item::Ended { .. } => missing = false,
-                    _ => {}
-                }
-            }
             // Text matches cannot cross a durable id or a tool boundary.
             let text = |i: usize, j: usize| {
                 if j < links.earliest[i]
@@ -791,6 +773,37 @@ impl Transcript {
                     _ => None,
                 }
             };
+            // When a turn is truncated, text immediately after a missing
+            // call can establish that the call preceded the first retained
+            // tool. An exact match *after* that retained tool proves no such
+            // thing. Do not let it displace a longer ordered alignment.
+            let first_call = calls.values().copied().min();
+            let mut tool_anchors = HashSet::new();
+            if let Some(limit) = first_call {
+                let mut missing = false;
+                for &i in &live {
+                    if links.anchors[i].is_some() || links.durable.contains_key(&i) {
+                        missing = false;
+                    } else if matches!(current.items[i], Item::Tool { .. }) {
+                        missing = true;
+                    } else if missing
+                        && matches!(current.items[i], Item::Thinking { .. } | Item::Reply { .. })
+                    {
+                        // An omitted persisted id or other unmatchable row
+                        // provides no ordering information.
+                        for &j in saved.iter().take_while(|&&j| j < limit) {
+                            if let Some((part, full, done)) = text(i, j) {
+                                if part == full {
+                                    tool_anchors.insert((i, j));
+                                    missing = false;
+                                } else if !done && !part.trim().is_empty() && full.contains(part) {
+                                    missing = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let score = |i, j| {
                 let (part, full, complete) = text(i, j)?;
                 let exact = part == full;
@@ -798,7 +811,7 @@ impl Transcript {
                     return None;
                 }
                 Some(Alignment {
-                    tool_anchors: usize::from(exact && after_omitted_tool.contains(&i)),
+                    tool_anchors: usize::from(tool_anchors.contains(&(i, j))),
                     count: 1,
                     exact: usize::from(exact),
                     position: std::cmp::Reverse(j as u128),
@@ -3174,6 +3187,64 @@ mod tests {
             Item::Notice(_), Item::User {text:prompt,..}, Item::Context {..},
             Item::User {text:first,..}, Item::User {text:second,..}, Item::Reply {..}
         ] if prompt == "Prompt" && first == "Steer" && second == "Steer"));
+    }
+
+    #[test]
+    fn a_missing_persisted_id_is_not_a_position_for_an_omitted_tool() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        for (seq, (kind, data)) in [
+            ("reasoning_delta",json!({"text":"Checking"})),
+            ("tool_start",json!({"tool_call_id":"c1","name":"first"})),
+            ("assistant_persisted",json!({"assistant_segment_id":"s1","text":"Earlier","meta":{"message_id":"omitted"}})),
+            ("reasoning_delta",json!({"text":"Checking logs"})),
+        ].into_iter().enumerate() {
+            live.apply(&envelope("S","T",seq as u64+1,kind,data));
+        }
+        let history = json!({"messages":[
+            {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":2}},
+            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs again"}
+        ]});
+        let restored = live.recover(&history, None).unwrap();
+        assert!(matches!(restored.items(),[
+            Item::Notice(_), Item::Thinking {text:a,..}, Item::Tool {tool_call_id:first,..},
+            Item::Reply {text:earlier,..}, Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..},
+            Item::Thinking {text:c,..}
+        ] if a == "Checking" && earlier == "Earlier" && b == "Checking logs" && c == "Checking logs again" && first == "c1" && second == "c2"));
+    }
+
+    #[test]
+    fn a_later_exact_match_cannot_pull_an_omitted_tool_past_a_retained_call() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        for (seq, (kind, data)) in [
+            ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+            ("reasoning_delta", json!({"text":"Checking logs"})),
+            (
+                "assistant_delta",
+                json!({"assistant_segment_id":"s","text":"nginx"}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            live.apply(&envelope("S", "T", seq as u64 + 1, kind, data));
+        }
+        let saved = json!({"messages":[
+            {"role":"assistant","thread_id":"T","message_id":"m1","reasoning_content":"Checking logs now","content":"nginx",
+                "tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+            {"role":"assistant","thread_id":"T","message_id":"m2","reasoning_content":"Checking logs","content":"Done"}
+        ]});
+        let restored = live.recover(&saved, None).unwrap();
+        assert!(matches!(restored.items(),[
+            Item::Tool {tool_call_id:first,..}, Item::Thinking {text:a,..}, Item::Reply {text:answer,..},
+            Item::Tool {tool_call_id:second,..}, Item::Thinking {text:b,..}, Item::Reply {text:last,..}
+        ] if first == "c1" && a == "Checking logs now" && answer == "nginx" && second == "c2" && b == "Checking logs" && last == "Done"));
     }
 
     #[test]
