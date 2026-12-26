@@ -690,24 +690,23 @@ impl<H: ToolHost> Host<H> {
             .into_iter()
             .find(|listed| listed.session == session)
             .ok_or_else(|| Refusal::Open(Refused::Unknown.message().into()))?;
-        if !self.worker.shows(&session) {
-            if listed.read_only.is_none() {
-                self.ensure_open(&session, &target)?;
-            } else if self.worker.server_of(&session).is_none() {
-                // Read from the runtime's local transcript: the session is not opened, and no
-                // tool is registered for it.
-                let bound = Bound {
-                    conversation: session.clone(),
-                    server: server.to_owned(),
-                    account: target.account.clone(),
-                    place: target.place,
-                };
-                self.worker
-                    .show_to_read(&session, bound)
-                    .map_err(|error| Refusal::Open(format!("{error:?}")))?;
-            }
-            self.worker.restore(&session);
+        // Cached messages say nothing about the registration on this connection.
+        if listed.read_only.is_none() {
+            self.ensure_open(&session, &target)?;
+        } else if self.worker.server_of(&session).is_none() {
+            // Read from the runtime's local transcript: the session is not opened, and no
+            // tool is registered for it.
+            let bound = Bound {
+                conversation: session.clone(),
+                server: server.to_owned(),
+                account: target.account.clone(),
+                place: target.place,
+            };
+            self.worker
+                .show_to_read(&session, bound)
+                .map_err(|error| Refusal::Open(format!("{error:?}")))?;
         }
+        self.worker.restore(&session);
         Ok(Done::Shown(session))
     }
 
@@ -1664,6 +1663,31 @@ pub(crate) mod tests {
         );
         assert_eq!(count(&asked, "session/tool_list/get"), 0);
         assert_eq!(count(&asked, "turn/start"), 0, "nothing sent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_cached_transcript_registers_it_again_after_a_flush_recovers() {
+        use crate::config::store::FAIL_NEXT_DIRECTORY_SYNC;
+        let (mut host, _, _root) = host();
+        let Done::Shown(session) = host
+            .handle(send_text(&host, None, "First question"))
+            .unwrap()
+        else {
+            panic!("expected a conversation")
+        };
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        host.index = Index::load(host.layout.base()).unwrap();
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        host.refresh_session(&session);
+        let view = host.view("server-1", &session);
+        assert!(!view.items.is_empty() && !view.registered && view.read_only.is_none());
+        host.handle(Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        })
+        .unwrap();
+        assert!(host.view("server-1", &session).registered);
     }
 
     #[cfg(unix)]

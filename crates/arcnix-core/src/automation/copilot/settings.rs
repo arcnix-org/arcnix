@@ -918,6 +918,29 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_replaced_marker_never_authorizes_a_keychain_write_even_if_the_folder_syncs() {
+        use crate::config::store::{BEFORE_DIRECTORY_SYNC, FAIL_NEXT_DIRECTORY_SYNC};
+        for fail_flush in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let path = config_with(folder.path(), "custom", "m1", "https://llm.example.net/v1");
+            let keys = FakeKeys::default();
+            FAIL_NEXT_DIRECTORY_SYNC.set(fail_flush);
+            BEFORE_DIRECTORY_SYNC.set(Some(|parent| {
+                let path = parent.join("config.json");
+                let bytes = fs::read(&path).unwrap();
+                // Even a byte-identical replacement belongs to another writer.
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, bytes).unwrap();
+            }));
+            let error = save_key_now(&path, &keys, "fake-key", Account::Same).unwrap_err();
+            assert!(error.is::<PublicationLost>());
+            assert!(keys.changes.borrow().is_empty());
+            assert!(freshness(&path).unwrap().key_update_pending);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_pending_marker_must_be_synced_before_changing_the_keychain() {
         let folder = tempfile::tempdir().unwrap();
         let path = config_with(folder.path(), "custom", "m1", "https://llm.example.net/v1");

@@ -428,7 +428,7 @@ impl Publication {
 
 #[cfg(all(unix, test))]
 thread_local! {
-    static BEFORE_DIRECTORY_SYNC: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_DIRECTORY_SYNC: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     pub(crate) static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -507,6 +507,8 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
         file.write_all(bytes).context("写入配置失败")?;
         file.write_all(b"\n")?;
         file.sync_all().context("刷新配置文件失败")?;
+        // On Unix keep this inode pinned through the post-rename identity check.
+        #[cfg(not(unix))]
         drop(file);
         let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
         // Read before it takes the document's place: from then on, others may write it.
@@ -523,17 +525,21 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
         return Err(error);
     }
     #[cfg(unix)]
-    if let Err(error) = sync_directory(&directory, parent) {
+    {
         use std::os::unix::fs::MetadataExt;
-        // A flush failure is only a warning if the file we published is still
-        // visible. A moved parent or a retargeted symlink can hide it entirely.
-        if !fs::symlink_metadata(path)
-            .is_ok_and(|active| (active.dev(), active.ino()) == (published.dev(), published.ino()))
-        {
+        let flushed = sync_directory(&directory, parent);
+        // Even a successful directory flush can persist a deletion or a different
+        // writer's replacement. Confirm the destination before adopting the save.
+        if !fs::symlink_metadata(path).is_ok_and(|active| {
+            (active.dev(), active.ino()) == (published.dev(), published.ino())
+                && active.len() == bytes.len() as u64 + 1
+        }) {
             return Err(PublicationLost.into());
         }
-        DURABILITY_WARNING.store(true, Ordering::Relaxed);
-        return Ok(Publication(Err(error)));
+        if let Err(error) = flushed {
+            DURABILITY_WARNING.store(true, Ordering::Relaxed);
+            return Ok(Publication(Err(error)));
+        }
     }
     Ok(Publication(Ok(())))
 }

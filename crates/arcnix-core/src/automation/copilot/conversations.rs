@@ -21,7 +21,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::servers::Identity;
-use crate::config::store::{Publication, commit_document, sync_document_parent};
+use crate::config::store::{Publication, PublicationLost, commit_document, sync_document_parent};
 
 pub const FILE: &str = "conversations.json";
 const VERSION: u32 = 1;
@@ -90,6 +90,7 @@ pub enum Standing {
 /// Why a conversation's session is not opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenRefused {
+    ReloadRequired,
     Unknown,
     /// Its first open did not finish, so its kernel list cannot be checked.
     Interrupted,
@@ -98,6 +99,7 @@ pub enum OpenRefused {
 impl OpenRefused {
     pub fn message(&self) -> &'static str {
         match self {
+            Self::ReloadRequired => Refused::ReloadRequired.message(),
             Self::Unknown => Refused::Unknown.message(),
             Self::Interrupted => {
                 "This conversation's first opening did not finish, so it cannot be resumed. Start a new conversation."
@@ -109,6 +111,7 @@ impl OpenRefused {
 /// Why a send or tool call on a session is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
+    ReloadRequired,
     Unknown,
     Probe,
     UnconfirmedBinding,
@@ -119,6 +122,9 @@ pub enum Refused {
 impl Refused {
     pub fn message(&self) -> &'static str {
         match self {
+            Self::ReloadRequired => {
+                "The conversation index changed on disk. Restart the copilot to reload it."
+            }
             Self::Unknown => "This conversation is not in the copilot's index.",
             Self::Probe => "A connection test is not a conversation.",
             Self::UnconfirmedBinding => {
@@ -166,6 +172,7 @@ pub struct Index {
     // A failed Continue may already have published its new recipient, but the
     // host has no registration. Keep the previous label and explicit retry action.
     retry_continue: HashMap<String, String>,
+    reload_required: bool,
 }
 
 impl Index {
@@ -184,6 +191,7 @@ impl Index {
             probes: document.probes,
             fresh: HashSet::new(),
             retry_continue: HashMap::new(),
+            reload_required: false,
         };
         index.validate()?;
         Ok(index)
@@ -253,7 +261,8 @@ impl Index {
 
     /// Writes the index, unless the file would be larger than `load` accepts: an index that saves
     /// must load again (slice 5 review 2, finding 3).
-    fn save(&self) -> Result<Publication> {
+    fn save(&mut self) -> Result<Publication> {
+        ensure!(!self.reload_required, Refused::ReloadRequired.message());
         let bytes = self.encoded()?;
         // `commit_document` ends the file with a newline.
         let file_size = bytes.len() as u64 + 1;
@@ -261,7 +270,15 @@ impl Index {
             file_size <= MAX_BYTES,
             "The conversation index is full. Delete all copilot data to start again."
         );
-        commit_document(&self.path, &bytes).context("Cannot save the conversation index")
+        commit_document(&self.path, &bytes)
+            .inspect_err(|error| {
+                if error.is::<PublicationLost>() {
+                    // The active path no longer contains our index. Only a new load
+                    // can authorize further sends or overwriting that document.
+                    self.reload_required = true;
+                }
+            })
+            .context("Cannot save the conversation index")
     }
 
     /// Records a new conversation and returns it.
@@ -342,6 +359,9 @@ impl Index {
     /// How to open `session_id`'s session. A saved conversation without a checked kernel list
     /// version is refused rather than opened as new.
     pub fn opening(&self, session_id: &str) -> Result<Opening, OpenRefused> {
+        if self.reload_required {
+            return Err(OpenRefused::ReloadRequired);
+        }
         let conversation = self
             .conversations
             .iter()
@@ -464,6 +484,9 @@ impl Index {
         identity: &Identity,
         recipient: &str,
     ) -> Result<&Conversation, Refused> {
+        if self.reload_required {
+            return Err(Refused::ReloadRequired);
+        }
         let Some(conversation) = self
             .conversations
             .iter()
@@ -501,6 +524,9 @@ impl Index {
     /// The conversation opening the panel resumes: the most recently used one of this identity and
     /// recipient. `None` starts a new conversation.
     pub fn resume(&self, identity: &Identity, recipient: &str) -> Option<&Conversation> {
+        if self.reload_required {
+            return None;
+        }
         self.conversations
             .iter()
             .filter(|c| !self.retry_continue.contains_key(&c.session_id))
@@ -878,6 +904,44 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), bytes);
         let reloaded = Index::load(folder.path()).unwrap();
         assert_eq!(reloaded.conversations, conversations);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_publication_disables_the_old_index_until_reload() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut index = Index::load(folder.path()).unwrap();
+        let web = identity("web");
+        let session = index
+            .start("server", &web, "a", "First", 1)
+            .unwrap()
+            .session_id;
+        index.opened(&session, 1, None).unwrap();
+        crate::config::store::BEFORE_DIRECTORY_SYNC.set(Some(|parent| {
+            let path = parent.join(FILE);
+            fs::remove_file(&path).unwrap();
+            fs::write(path, r#"{"version":1,"conversations":[]}"#).unwrap();
+        }));
+        assert!(
+            index
+                .set_title(&session, "changed")
+                .unwrap_err()
+                .is::<PublicationLost>()
+        );
+        let replacement = fs::read(folder.path().join(FILE)).unwrap();
+        assert_eq!(
+            index.check(&session, &web, "a"),
+            Err(Refused::ReloadRequired)
+        );
+        assert_eq!(index.opening(&session), Err(OpenRefused::ReloadRequired));
+        assert!(index.resume(&web, "a").is_none());
+        assert!(index.touch(&session, 2).is_err());
+        assert!(index.start_probe(2).is_err());
+        assert!(index.start("server", &web, "a", "First", 2).is_err());
+        assert_eq!(fs::read(folder.path().join(FILE)).unwrap(), replacement);
+        let mut reloaded = Index::load(folder.path()).unwrap();
+        assert!(reloaded.conversation(&session).is_none());
+        reloaded.start("server", &web, "a", "First", 3).unwrap();
     }
 
     #[cfg(unix)]
