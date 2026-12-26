@@ -243,12 +243,14 @@ struct ReplayLinks {
     insert_at: HashMap<usize, usize>,
 }
 
-/// Each reconciled row counts once. An exact tool-boundary match
-/// accounts for one additional row (the located tool), never an
-/// unbounded preference over a longer sequence of matched replies.
+/// Prefer ordered coverage, then exact matches. When a missing tool
+/// has an exact anchor before the next retained call, compare whole
+/// exact subsequences first. A single anchor cannot displace several
+/// exact replies, and partial-only alternatives cannot hide the anchor.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Alignment {
     // Derived ordering follows declaration order.
+    exact_in_anchored_gap: usize,
     count: usize,
     exact: usize,
     position: std::cmp::Reverse<u128>,
@@ -259,6 +261,7 @@ struct Alignment {
 impl Alignment {
     fn plus(self, other: Self) -> Self {
         Self {
+            exact_in_anchored_gap: self.exact_in_anchored_gap + other.exact_in_anchored_gap,
             after_tool: self.after_tool + other.after_tool,
             count: self.count + other.count,
             exact: self.exact + other.exact,
@@ -869,35 +872,39 @@ impl Transcript {
                         .collect();
                     let mut after_tool = HashMap::new();
                     let mut pending = None;
+                    let mut anchored = false;
                     for &i in &live[start..boundary] {
-                        if links.durable.contains_key(&i)
-                            || omitted.is_some_and(|(at, ..)| links.earliest[i] <= at)
+                        if omitted.is_some_and(|(at, ..)| links.earliest[i] <= at)
+                            || links.durable.contains_key(&i)
                         {
-                            pending = None;
-                        } else if matches!(current.items[i], Item::Tool { .. }) {
+                            continue;
+                        }
+                        if matches!(current.items[i], Item::Tool { .. }) {
                             pending = Some(i);
-                        } else if let Some(tool) = pending {
-                            if links.earliest[tool] != links.earliest[i] {
-                                pending = None;
-                            } else if answers.iter().any(|&j| candidate(i, j).is_some()) {
-                                after_tool.insert(i, tool);
-                                pending = None;
+                        } else if let Some(tool) = pending
+                            && answers.iter().any(|&j| candidate(i, j).is_some())
+                        {
+                            after_tool.insert(i, tool);
+                            pending = None;
+                            let next =
+                                calls_in_gap.partition_point(|&call| call < links.earliest[i]);
+                            if let Some(&call) = calls_in_gap.get(next) {
+                                anchored |= answers
+                                    .iter()
+                                    .take_while(|&&j| j < call)
+                                    .any(|&j| candidate(i, j).is_some_and(|pair| pair.exact == 1));
                             }
                         }
                     }
                     let score = |i, j| {
                         let mut value = candidate(i, j)?;
+                        if anchored {
+                            value.exact_in_anchored_gap = value.exact;
+                        }
                         if let Some(&tool) = after_tool.get(&i) {
-                            // If identical fragments surround missing calls,
-                            // prefer the one following the latest such call.
+                            // A tool end bounds the saved candidates via
+                            // earliest, without cancelling this live tie.
                             value.after_tool = tool as u128 + 1;
-                            let next =
-                                calls_in_gap.partition_point(|&call| call < links.earliest[i]);
-                            if value.exact == 1
-                                && calls_in_gap.get(next).is_some_and(|&call| j < call)
-                            {
-                                value.count += 1;
-                            }
                         }
                         Some(value)
                     };
@@ -909,7 +916,6 @@ impl Transcript {
                         let mut through = last;
                         for &i in live[start..boundary].iter().skip_while(|&&i| i <= last) {
                             if links.anchors[i].is_some()
-                                || links.durable.contains_key(&i)
                                 || links.earliest[i] > at
                                 || matches!(current.items[i], Item::Ended { .. } | Item::Notice(_))
                             {
@@ -3842,6 +3848,118 @@ mod tests {
             Item::Notice(_), Item::Thinking {text:a,..}, Item::Tool {tool_call_id:first,..},
             Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..}
         ] if a == "logs" && b == "Checking logs now" && first == "c1" && second == "c2"));
+    }
+
+    fn interrupted(live: Vec<(&str, Value)>, rows: Value) -> Transcript {
+        let mut transcript = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        for (seq, (kind, data)) in live.into_iter().enumerate() {
+            transcript.apply(&envelope("S", "T", seq as u64 + 1, kind, data));
+        }
+        transcript.recover(&json!({"messages":rows}), None).unwrap()
+    }
+
+    #[test]
+    fn an_intervening_end_does_not_cancel_the_live_tie() {
+        let t = interrupted(
+            vec![
+                ("reasoning_delta", json!({"text":"Checking"})),
+                ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                ("tool_end", json!({"tool_call_id":"c0","status":"ok"})),
+                ("reasoning_delta", json!({"text":"Checking"})),
+            ],
+            json!([
+                {"role":"assistant","thread_id":"T","tool_calls":[{"tool_call_id":"c0","tool_name":"known"}]},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Done"}
+            ]),
+        );
+        assert!(
+            matches!(t.items(),[..,Item::Tool{tool_call_id,..},Item::Thinking{text,..},Item::Reply{..}] if tool_call_id=="c1" && text=="Checking logs")
+        );
+    }
+
+    #[test]
+    fn three_partial_matches_cannot_displace_an_exact_tool_boundary() {
+        let t = interrupted(
+            vec![
+                ("reasoning_delta", json!({"text":"Checking"})),
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s1","text":"Inspect"}),
+                ),
+                ("reasoning_delta", json!({"text":"Reviewing"})),
+                ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                ("reasoning_delta", json!({"text":"Checking logs"})),
+            ],
+            json!([
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Inspecting","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Reviewing output","content":"Done"}
+            ]),
+        );
+        assert!(
+            matches!(t.items(),[..,Item::Tool{tool_call_id,..},Item::Thinking{..},Item::Reply{..},Item::Tool{..},Item::Thinking{..},Item::Reply{..}] if tool_call_id=="c1")
+        );
+    }
+
+    #[test]
+    fn two_tool_anchors_cannot_displace_three_exact_matches() {
+        let t = interrupted(
+            vec![
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s1","text":"Starting"}),
+                ),
+                ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                ("reasoning_delta", json!({"text":"Checking logs"})),
+                ("tool_start", json!({"tool_call_id":"c3","name":"third"})),
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s2","text":"Inspecting"}),
+                ),
+            ],
+            json!([
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Inspecting","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                {"role":"assistant","thread_id":"T","content":"Starting"},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Inspecting"}
+            ]),
+        );
+        assert_eq!(t.items().len(), 8);
+        assert_eq!(
+            t.items()
+                .iter()
+                .filter(|item| matches!(item,Item::Reply{text,..} if text=="Starting"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_late_persisted_identity_does_not_end_the_omitted_group() {
+        let t = interrupted(
+            vec![
+                ("tool_start", json!({"tool_call_id":"c0","name":"known"})),
+                ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                (
+                    "assistant_persisted",
+                    json!({"assistant_segment_id":"s0","text":"Known","meta":{"message_id":"m0"}}),
+                ),
+                (
+                    "assistant_persisted",
+                    json!({"assistant_segment_id":"s1","text":"Earlier","meta":{"message_id":"missing"}}),
+                ),
+            ],
+            json!([
+                {"role":"assistant","thread_id":"T","content":"Known","message_id":"m0","tool_calls":[{"tool_call_id":"c0","tool_name":"known"}]},
+                {"__octos_preview_omitted__":{"count":2,"head_kept":1,"tail_kept":2}},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                {"role":"assistant","thread_id":"T","content":"Done"}
+            ]),
+        );
+        assert!(
+            matches!(t.items(),[Item::Reply{..},Item::Tool{..},Item::Notice(_),Item::Tool{..},Item::Reply{text,..},Item::Thinking{..},Item::Tool{..},Item::Reply{..}] if text=="Earlier")
+        );
     }
 
     #[test]
