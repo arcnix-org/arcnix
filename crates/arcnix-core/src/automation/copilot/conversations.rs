@@ -11,7 +11,7 @@
 //!   from History.
 //!
 //! One process owns the copilot (`lifecycle.lock`), and it alone writes the index.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -163,6 +163,9 @@ pub struct Index {
     fresh: HashSet<String>,
     // One writer owns the entire index. A directory flush covers all published bindings.
     binding_sync_pending: AtomicBool,
+    // A failed Continue may already have published its new recipient, but the
+    // host has no registration. Keep the previous label and explicit retry action.
+    retry_continue: HashMap<String, String>,
 }
 
 impl Index {
@@ -180,6 +183,7 @@ impl Index {
             conversations: document.conversations,
             probes: document.probes,
             fresh: HashSet::new(),
+            retry_continue: HashMap::new(),
         };
         index.validate()?;
         Ok(index)
@@ -282,9 +286,11 @@ impl Index {
             cursor: None,
         };
         self.conversations.push(conversation.clone());
-        self.save_or_undo(|index| {
+        let publication = self.save_or_undo(|index| {
             index.conversations.pop();
         })?;
+        self.binding_sync_pending
+            .store(publication.require_sync().is_err(), Ordering::Relaxed);
         self.fresh.insert(conversation.session_id.clone());
         Ok(conversation)
     }
@@ -367,12 +373,17 @@ impl Index {
             known.is_none_or(|known| known == tool_list_version),
             "The session's kernel tool list changed version"
         );
-        self.update(session_id, |c| {
+        let publication = self.publish_update(session_id, |c| {
             c.tool_list_version = Some(tool_list_version);
             if cursor.is_some() {
                 c.cursor = cursor;
             }
         })?;
+        if known.is_none() {
+            // The first checked kernel list must survive a crash before any turn starts.
+            self.binding_sync_pending
+                .store(publication.require_sync().is_err(), Ordering::Relaxed);
+        }
         self.fresh.remove(session_id);
         Ok(())
     }
@@ -423,16 +434,26 @@ impl Index {
             Ok(_) => return Ok(()),
             Err(refused) => bail!(refused.message()),
         }
+        let previous = self.conversation(session_id).unwrap().provider.clone();
         let publication = self.publish_update(session_id, |c| {
             c.recipient = recipient.to_owned();
             c.provider = provider.to_owned();
         })?;
         // Never undo a visible rename. The send gate must confirm persistence first,
         // or a crash could expose the next provider's messages to the previous one.
-        let synced = publication.require_sync();
-        self.binding_sync_pending
-            .store(synced.is_err(), Ordering::Relaxed);
-        synced
+        if let Err(error) = publication.require_sync() {
+            self.retry_continue
+                .entry(session_id.to_owned())
+                .or_insert(previous);
+            return Err(error);
+        }
+        self.retry_continue.remove(session_id);
+        self.binding_sync_pending.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(super) fn previous_provider(&self, session_id: &str) -> Option<&str> {
+        self.retry_continue.get(session_id).map(String::as_str)
     }
 
     /// The binding check for every send and tool call: the session is a conversation of this
@@ -455,6 +476,9 @@ impl Index {
             });
         };
         match standing(conversation, Some(identity), recipient) {
+            Standing::Current if self.retry_continue.contains_key(session_id) => {
+                Err(Refused::OtherRecipient)
+            }
             Standing::Current => {
                 if self.binding_sync_pending.load(Ordering::Relaxed) {
                     // Retry the flush before reading the index again. A folder replacement
@@ -479,6 +503,7 @@ impl Index {
     pub fn resume(&self, identity: &Identity, recipient: &str) -> Option<&Conversation> {
         self.conversations
             .iter()
+            .filter(|c| !self.retry_continue.contains_key(&c.session_id))
             .filter(|c| standing(c, Some(identity), recipient) == Standing::Current)
             .max_by_key(|c| (c.last_used, c.created))
     }
@@ -495,7 +520,13 @@ impl Index {
             .conversations
             .iter()
             .filter(|c| c.server == server || identity == Some(&c.identity))
-            .map(|c| (c.clone(), standing(c, identity, recipient)))
+            .map(|c| {
+                let mut status = standing(c, identity, recipient);
+                if status == Standing::Current && self.retry_continue.contains_key(&c.session_id) {
+                    status = Standing::OtherRecipient;
+                }
+                (c.clone(), status)
+            })
             .collect();
         listed.sort_by_key(|(c, _)| std::cmp::Reverse((c.last_used, c.created)));
         listed
@@ -871,13 +902,52 @@ mod tests {
         FAIL_NEXT_DIRECTORY_SYNC.set(true);
         let reloaded = Index::load(folder.path()).unwrap();
         assert_eq!(index.conversations, reloaded.conversations);
-        for current in [&index, &reloaded] {
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert_eq!(
+            reloaded.check(&session, &web, "b"),
+            Err(Refused::UnconfirmedBinding)
+        );
+        assert!(reloaded.check(&session, &web, "b").is_ok());
+        // Neither a view refresh nor a successful unrelated save completes Continue.
+        index.set_title(&session, "updated").unwrap();
+        assert_eq!(
+            index.check(&session, &web, "b"),
+            Err(Refused::OtherRecipient)
+        );
+        assert_eq!(index.previous_provider(&session), Some("First"));
+        assert!(index.resume(&web, "b").is_none());
+        index.rebind(&session, &web, "b", "Second").unwrap();
+        assert!(index.check(&session, &web, "b").is_ok());
+        assert_eq!(index.previous_provider(&session), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_conversation_and_first_tool_list_require_a_flush_before_sending() {
+        use crate::config::store::FAIL_NEXT_DIRECTORY_SYNC;
+        let folder = tempfile::tempdir().unwrap();
+        let mut index = Index::load(folder.path()).unwrap();
+        let web = identity("web");
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        let session = index
+            .start("server", &web, "a", "First", 1)
+            .unwrap()
+            .session_id;
+        for opened in [false, true] {
+            if opened {
+                FAIL_NEXT_DIRECTORY_SYNC.set(true);
+                index.opened(&session, 1, None).unwrap();
+                assert!(matches!(
+                    index.opening(&session),
+                    Ok(Opening::Existing { .. })
+                ));
+            }
             FAIL_NEXT_DIRECTORY_SYNC.set(true);
             assert_eq!(
-                current.check(&session, &web, "b"),
+                index.check(&session, &web, "a"),
                 Err(Refused::UnconfirmedBinding)
             );
-            assert!(current.check(&session, &web, "b").is_ok());
+            assert!(index.check(&session, &web, "a").is_ok());
         }
     }
 

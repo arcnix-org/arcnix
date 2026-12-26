@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 use super::runtime::Route;
 use crate::automation::ai::AiSettings;
 use crate::config::model::AppConfig;
-use crate::config::store::{ConfigStore, Publication};
+use crate::config::store::{ConfigStore, Publication, PublicationLost};
 
 /// The lock that serializes key updates, and their recovery, across Arcnix processes.
 pub const CREDENTIAL_LOCK: &str = "credential-update.lock";
@@ -201,7 +201,7 @@ fn update(
         match store.save_with_status(&config) {
             // A published change must never be retried as a competing edit.
             Ok(publication) => return Ok((config, publication)),
-            Err(_) if attempts < 3 => attempts += 1,
+            Err(error) if attempts < 3 && !error.is::<PublicationLost>() => attempts += 1,
             Err(error) => return Err(error),
         }
     }

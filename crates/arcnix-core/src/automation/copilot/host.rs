@@ -1298,9 +1298,13 @@ impl<H: ToolHost> Host<H> {
             other_provider: self
                 .index
                 .conversation(session)
-                .filter(|conversation| conversation.recipient != self.snapshot.recipient())
                 .filter(|_| read_only == Some(Refused::OtherRecipient.message()))
-                .map(|conversation| conversation.provider.clone()),
+                .map(|conversation| {
+                    self.index
+                        .previous_provider(session)
+                        .unwrap_or(&conversation.provider)
+                        .to_owned()
+                }),
         }
     }
 }
@@ -1660,6 +1664,49 @@ pub(crate) mod tests {
         );
         assert_eq!(count(&asked, "session/tool_list/get"), 0);
         assert_eq!(count(&asked, "turn/start"), 0, "nothing sent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_published_but_unconfirmed_continue_keeps_the_retry_action_until_registration() {
+        let (mut host, asked, _root) = host();
+        let identity = host.target("server-1").unwrap().identity;
+        let session = host
+            .index
+            .start("server-1", &identity, "recipient-b", "Other AI", now())
+            .unwrap()
+            .session_id;
+        host.index.opened(&session, 3, None).unwrap();
+        host.handle(Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        })
+        .unwrap();
+        let recipient = host.snapshot.recipient().to_owned();
+        crate::config::store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert!(
+            host.index
+                .rebind(&session, &identity, &recipient, "Custom")
+                .is_err()
+        );
+        for _ in 0..2 {
+            let view = host.view("server-1", &session);
+            assert!(view.read_only.is_some() && !view.registered);
+            assert_eq!(view.other_provider.as_deref(), Some("Other AI"));
+        }
+        assert!(
+            host.handle(send_text(&host, Some(&session), "blocked"))
+                .is_err()
+        );
+        assert_eq!(count(&asked, "turn/start"), 0);
+        host.handle(Command::Continue {
+            server: "server-1".into(),
+            session: session.clone(),
+            expected: host.destination("").expected("server-1"),
+        })
+        .unwrap();
+        let view = host.view("server-1", &session);
+        assert!(view.registered && view.read_only.is_none() && view.other_provider.is_none());
     }
 
     /// Continue with this provider (design: Recipient binding): a conversation bound to another

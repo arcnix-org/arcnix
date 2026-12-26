@@ -350,7 +350,11 @@ impl ConfigStore {
     }
 
     fn replace(&self, bytes: &[u8], revision: &mut Revision) -> Result<Publication> {
-        let publication = commit_document(&self.path, bytes)?;
+        let publication = commit_document(&self.path, bytes).inspect_err(|error| {
+            if error.is::<PublicationLost>() {
+                *revision = Revision::Unreadable;
+            }
+        })?;
         *revision = Revision::Loaded(
             Sha256::new()
                 .chain_update(bytes)
@@ -399,6 +403,18 @@ pub fn take_durability_warning() -> bool {
     DURABILITY_WARNING.swap(false, Ordering::Relaxed)
 }
 
+/// The rename succeeded but that file can no longer be confirmed at the configured path.
+#[derive(Debug)]
+pub(crate) struct PublicationLost;
+
+impl std::fmt::Display for PublicationLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The document location changed during saving. Reload before making changes.")
+    }
+}
+
+impl std::error::Error for PublicationLost {}
+
 /// The new document is visible. A caller about to perform a dependent operation (such
 /// as writing the keychain) may also need confirmation that the rename was flushed.
 pub(crate) struct Publication(std::io::Result<()>);
@@ -412,12 +428,17 @@ impl Publication {
 
 #[cfg(all(unix, test))]
 thread_local! {
+    static BEFORE_DIRECTORY_SYNC: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
     pub(crate) static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(unix)]
 fn sync_directory(directory: &fs::File, parent: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    if let Some(change) = BEFORE_DIRECTORY_SYNC.take() {
+        change(parent);
+    }
     #[cfg(test)]
     if FAIL_NEXT_DIRECTORY_SYNC.replace(false) {
         return Err(std::io::Error::other("simulated directory sync failure"));
@@ -460,7 +481,8 @@ pub(crate) fn replace_document(path: &Path, bytes: &[u8]) -> Result<()> {
     commit_document(path, bytes)?.require_sync()
 }
 
-/// Only return an error while the caller can still discard its candidate.
+/// Only adopt a replacement visible at the configured path. Losing track of a
+/// destination after the rename requires reloading, even if the old folder synced.
 pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> {
     let parent = document_parent(path);
     fs::create_dir_all(parent).context("创建配置目录失败")?;
@@ -477,6 +499,10 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
     }
     // Only clean up a temporary file that this call actually created.
     let mut file = options.open(&temporary).context("创建临时配置文件失败")?;
+    #[cfg(unix)]
+    let published = file.metadata().inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })?;
     let result = (|| -> Result<()> {
         file.write_all(bytes).context("写入配置失败")?;
         file.write_all(b"\n")?;
@@ -498,6 +524,14 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
     }
     #[cfg(unix)]
     if let Err(error) = sync_directory(&directory, parent) {
+        use std::os::unix::fs::MetadataExt;
+        // A flush failure is only a warning if the file we published is still
+        // visible. A moved parent or a retargeted symlink can hide it entirely.
+        if !fs::symlink_metadata(path)
+            .is_ok_and(|active| (active.dev(), active.ino()) == (published.dev(), published.ino()))
+        {
+            return Err(PublicationLost.into());
+        }
         DURABILITY_WARNING.store(true, Ordering::Relaxed);
         return Ok(Publication(Err(error)));
     }
@@ -1008,6 +1042,29 @@ mod tests {
             username: "chris".into(),
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_folder_after_rename_requires_reload_before_another_save() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ConfigStore::at(root.path().join("active/config.json"));
+        let mut config = store.load()?;
+        config.settings.debug_mode = true;
+        BEFORE_DIRECTORY_SYNC.set(Some(|parent| {
+            fs::rename(parent, parent.with_extension("moved")).unwrap();
+            fs::create_dir(parent).unwrap();
+        }));
+        assert!(store.save(&config).unwrap_err().is::<PublicationLost>());
+        assert!(!store.path().exists());
+        assert!(
+            store.save(&config).is_err(),
+            "even the original missing revision must reload"
+        );
+        assert_ne!(store.load()?, config);
+        store.save(&config)?;
+        assert_eq!(store.load()?, config);
+        Ok(())
     }
 
     #[cfg(unix)]
