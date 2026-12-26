@@ -2359,8 +2359,7 @@ Podman 无需后台守护进程即可运行 OCI 容器，也可以以普通用�
 创建替身	Make alias
 打开替身	Open alias
 压缩	Compress
-压缩为 ZIP	Compress as ZIP
-压缩为 tar.gz	Compress as tar.gz
+压缩为	Compress to
 解压	Extract
 文件操作已完成	File operation completed
 自定义文件夹…	Customize folder…

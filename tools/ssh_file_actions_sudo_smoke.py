@@ -67,7 +67,8 @@ def exercise(out):
             authorize()
             expect(app.file('tree alias')).to_be_visible()
             assert sftp.readlink(folder + '/tree alias') == folder + '/tree'
-            action('tree', 'Compress')
+            action('tree', 'Compress to')
+            app.action('ZIP')
             authorize()
             expect(app.file('tree.zip')).to_be_visible()
             with zipfile.ZipFile(io.BytesIO(sftp.open(folder + '/tree.zip').read())) as archive:

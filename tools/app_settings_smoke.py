@@ -158,7 +158,7 @@ def main():
                 menu = page.locator('.file-context-menu:visible')
                 expect(menu.get_by_role('button', name='Open folder', exact=True)).to_have_count(0)
                 menu.get_by_role('button', name='Open in', exact=True).hover()
-                expect(menu.locator('.file-open-submenu button')).to_have_text(
+                expect(menu.locator('.file-open-submenu:visible button')).to_have_text(
                     ['New tab', 'New window', 'New Terminal tab', 'New Terminal window'])
                 app.open_in(destination)
                 active = page.locator('.desktop-window.app-terminal.active')

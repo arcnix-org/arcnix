@@ -556,79 +556,61 @@ fn open_actions(ui: Ui, remote: bool) -> impl Widget {
     )
 }
 
-fn edit_actions(ui: Ui, remote: bool) -> impl Widget {
+fn edit_actions(ui: Ui) -> impl Widget {
     let state = ui.state;
     let rename = ui.clone();
+    let selected = state.map(file_actions::has_selection);
+    let writable = state.map(|s| file_actions::available(s) && file_actions::has_selection(s));
+    let command = |label, enabled: Bond<bool>, run: fn(&Ui)| {
+        let changed = ui.clone();
+        menu_button(
+            state,
+            label,
+            (label == "复制").then_some(Shortcut::FilesCopy),
+        )
+        .enabled(enabled)
+        .on_press(move || {
+            close(&changed);
+            run(&changed);
+        })
+    };
     menu_group((
-        when(state.map(move |s| remote && s.workspace_page.is_files()), {
-            let ui = ui.clone();
-            move || {
-                fragment(
-                    [
-                        ("复制", file_actions::copy as fn(&Ui), false),
-                        ("Duplicate", file_actions::duplicate, true),
-                        ("Make alias", file_actions::make_alias, true),
-                        ("Compress as ZIP", file_actions::compress_zip, true),
-                        ("Compress as tar.gz", file_actions::compress_tar_gz, true),
-                    ]
-                    .into_iter()
-                    .map(|(label, run, writes)| {
-                        let changed = ui.clone();
-                        let enabled = state.map(move |s| {
-                            file_actions::has_selection(s)
-                                && (!writes || file_actions::available(s))
-                        });
-                        menu_button(
-                            state,
-                            label,
-                            (label == "复制").then_some(Shortcut::FilesCopy),
-                        )
-                        .enabled(enabled)
-                        .on_press(move || {
-                            close(&changed);
-                            run(&changed);
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-                )
-            }
-        }),
-        when(state.map(move |s| remote && s.workspace_page.is_files()), {
+        command("复制", selected, file_actions::copy),
+        command("Duplicate", writable, file_actions::duplicate),
+        command("Make alias", writable, file_actions::make_alias),
+        file_open::submenu(
+            state,
+            "Compress to",
+            writable,
+            (
+                command("ZIP", writable, file_actions::compress_zip),
+                command("tar.gz", writable, file_actions::compress_tar_gz),
+            ),
+        ),
+        when(state.map(|s| file_actions::extractable(s).is_some()), {
             let ui = ui.clone();
             move || {
                 let extract = ui.clone();
                 menu_button(state, "Extract", None)
-                    .enabled(state.map(|s| {
-                        file_actions::available(s) && file_actions::extractable(s).is_some()
-                    }))
+                    .enabled(state.map(file_actions::available))
                     .on_press(move || {
                         close(&extract);
                         file_actions::extract(&extract);
                     })
             }
         }),
-        when(state.map(move |s| remote && s.workspace_page.is_files()), {
-            let ui = ui.clone();
-            move || paste_action(ui.clone())
-        }),
-        when(state.map(move |s| remote && s.workspace_page.is_files()), {
-            let ui = ui.clone();
-            move || {
-                let send = ui.clone();
-                menu_button(state, "Send to server…", None)
-                    .enabled(state.map(file_actions::can_send_to_server))
-                    .on_press(move || {
-                        close(&send);
-                        file_actions::send_to_server(&send);
-                    })
-            }
-        }),
+        paste_action(ui.clone()),
+        command(
+            "Send to server…",
+            state.map(file_actions::can_send_to_server),
+            file_actions::send_to_server,
+        ),
         action(
             &ui,
-            remote,
+            true,
             "重命名",
             file_browser::can_rename,
-            move || file_browser::begin_rename(&rename, remote),
+            move || file_browser::begin_rename(&rename, true),
         ),
     ))
 }
@@ -876,7 +858,7 @@ fn context_actions(ui: Ui, remote: bool) -> impl Widget {
             state.map(move |s| remote && s.workspace_page.is_files() && has_item(s, remote)),
             {
                 let ui = ui.clone();
-                move || edit_actions(ui.clone(), remote)
+                move || edit_actions(ui.clone())
             },
         ),
         when(item, {
