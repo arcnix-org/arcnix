@@ -242,13 +242,15 @@ struct ReplayLinks {
 }
 
 /// Score text matches across a whole gap between identified rows. Prefer
-/// the most matches, then complete texts, earlier saved rows and finally
+/// complete texts, then the most matches, earlier saved rows and finally
 /// matches at a text boundary. A short fragment cannot claim a later
 /// answer at the expense of two compatible matches in their original order.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Alignment {
-    count: usize,
+    // Derived ordering follows declaration order. A pair of substrings
+    // must never displace a complete match across an omitted tool.
     exact: usize,
+    count: usize,
     position: std::cmp::Reverse<u128>,
     edges: usize,
 }
@@ -3153,6 +3155,46 @@ mod tests {
             Item::Notice(_), Item::User {text:prompt,..}, Item::Context {..},
             Item::User {text:first,..}, Item::User {text:second,..}, Item::Reply {..}
         ] if prompt == "Prompt" && first == "Steer" && second == "Steer"));
+    }
+
+    #[test]
+    fn interrupted_replay_keeps_exact_reasoning_instead_of_two_partial_matches() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        live.apply(&envelope(
+            "S",
+            "T",
+            1,
+            "reasoning_delta",
+            json!({"text":"Checking"}),
+        ));
+        live.apply(&envelope(
+            "S",
+            "T",
+            2,
+            "tool_start",
+            json!({"tool_call_id":"c1","name":"first"}),
+        ));
+        live.apply(&envelope(
+            "S",
+            "T",
+            3,
+            "reasoning_delta",
+            json!({"text":"Checking logs"}),
+        ));
+        let history = json!({"messages":[
+            {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":2}},
+            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs again"}
+        ]});
+        let restored = live.recover(&history, None).unwrap();
+        assert!(matches!(restored.items(),[
+            Item::Notice(_), Item::Thinking {text:a,..}, Item::Tool {tool_call_id:first,..},
+            Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..},
+            Item::Thinking {text:c,..}
+        ] if a == "Checking" && b == "Checking logs" && c == "Checking logs again" && first == "c1" && second == "c2"));
     }
 
     #[test]
