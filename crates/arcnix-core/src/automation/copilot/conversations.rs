@@ -452,6 +452,9 @@ impl Index {
         let mut listed: Vec<(Conversation, Standing)> = self
             .conversations
             .iter()
+            // The stable sort keeps the last insertion first on same-second ties,
+            // just as resume's max_by_key chooses the last maximum.
+            .rev()
             .filter(|c| c.server == server || identity == Some(&c.identity))
             .map(|c| (c.clone(), standing(c, identity, recipient)))
             .collect();

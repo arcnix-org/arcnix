@@ -177,7 +177,7 @@ const OMITTED: &str = "__octos_preview_omitted__";
 pub const HYDRATE_OMITTED: &str =
     "Some earlier messages of this conversation are too long to show again.";
 /// Said when a saved conversation's transcript could not be read.
-pub const HYDRATE_FAILED: &str = "The earlier messages of this conversation could not be loaded.";
+pub const HYDRATE_FAILED: &str = "The earlier messages of this conversation could not be loaded. Reopen the conversation to try again.";
 /// A restored tool call whose outcome the runtime did not keep.
 pub const RESTORED: &str = "restored";
 
@@ -197,6 +197,15 @@ pub enum Applied {
 pub struct Transcript {
     items: Vec<Item>,
     applied: HashMap<String, u64>,
+    hydration: Hydration,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Hydration {
+    #[default]
+    Unrequested,
+    Failed,
+    Loaded,
 }
 
 /// Why a task proposal can no longer be reviewed.
@@ -346,6 +355,11 @@ impl Transcript {
     /// shown. The threads' sequences in the answer count as applied, so the same events replayed
     /// live are not shown twice.
     pub fn hydrated(answer: &Value) -> Result<Self, String> {
+        Self::history_before_live_turns(answer, &HashSet::new())
+    }
+
+    fn history_before_live_turns(answer: &Value, live: &HashSet<&str>) -> Result<Self, String> {
+        let mut live_threads = HashSet::new();
         let messages = match answer.get("messages") {
             Some(Value::Array(messages)) => messages,
             Some(_) => return Err("its messages are not a list".into()),
@@ -362,6 +376,14 @@ impl Transcript {
             let turn_id = field(row, "turn_id")
                 .or_else(|| field(row, "thread_id"))
                 .unwrap_or_default();
+            // On retry the runtime may already include turns started since the failure.
+            // Keep those turns live, including pending cards and in-flight replies.
+            if live.contains(turn_id.as_str()) {
+                if let Some(thread) = field(row, "thread_id") {
+                    live_threads.insert(thread);
+                }
+                continue;
+            }
             let content = field(row, "content").unwrap_or_default();
             match row.get("role").and_then(Value::as_str) {
                 Some("user") => transcript.read_back(&turn_id, &content),
@@ -423,7 +445,10 @@ impl Transcript {
         }
         if let Some(Value::Object(threads)) = answer.get("projection_thread_sequences") {
             for (thread, seq) in threads {
-                if let Some(seq) = seq.as_u64() {
+                if !live_threads.contains(thread)
+                    && !live.contains(thread.as_str())
+                    && let Some(seq) = seq.as_u64()
+                {
                     transcript.applied.insert(thread.clone(), seq);
                 }
             }
@@ -861,11 +886,15 @@ impl<H: ToolHost> Worker<H> {
         self.bound.insert(carried.session, carried.bound);
     }
 
-    /// Whether this worker shows `session_id` with anything in it yet.
+    /// A successful empty history is cached too. A failure notice is retryable.
     pub fn shows(&self, session_id: &str) -> bool {
         self.transcripts
             .get(session_id)
-            .is_some_and(|transcript| !transcript.items().is_empty())
+            .is_some_and(|transcript| match transcript.hydration {
+                Hydration::Loaded => true,
+                Hydration::Failed => false,
+                Hydration::Unrequested => !transcript.items().is_empty(),
+            })
     }
 
     /// Shows a saved conversation only to read it: one of an earlier identity, bound to another
@@ -888,6 +917,7 @@ impl<H: ToolHost> Worker<H> {
         if self.shows(session_id) {
             return;
         }
+        let current = self.transcripts.entry(session_id.to_owned()).or_default();
         let rebuilt = self
             .connection
             .call(
@@ -896,16 +926,36 @@ impl<H: ToolHost> Worker<H> {
                 CALL_TIMEOUT,
             )
             .map_err(|error| error.to_string())
-            .and_then(|answer| Transcript::hydrated(&answer));
-        let transcript = match rebuilt {
-            Ok(transcript) => transcript,
-            Err(_) => {
-                let mut transcript = Transcript::default();
-                transcript.notice(HYDRATE_FAILED);
-                transcript
+            .and_then(|answer| {
+                if current.hydration != Hydration::Failed {
+                    return Transcript::hydrated(&answer);
+                }
+                let live = current
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::User { turn_id, .. } => Some(turn_id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                Transcript::history_before_live_turns(&answer, &live)
+            });
+        match rebuilt {
+            Ok(mut history) => {
+                current
+                    .items
+                    .retain(|item| !matches!(item, Item::Notice(text) if text == HYDRATE_FAILED));
+                history.items.append(&mut current.items);
+                history.applied.extend(current.applied.drain());
+                history.hydration = Hydration::Loaded;
+                *current = history;
             }
-        };
-        self.transcripts.insert(session_id.to_owned(), transcript);
+            Err(_) if current.hydration != Hydration::Failed => {
+                current.hydration = Hydration::Failed;
+                current.notice(HYDRATE_FAILED);
+            }
+            Err(_) => {}
+        }
     }
 
     /// What a send captures when the person presses Send.
