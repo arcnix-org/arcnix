@@ -11,7 +11,7 @@
 //! Every write that reaches the model goes through [`session::start_turn`] or the same checkpoint:
 //! sends, steers and question answers. A message from another connection is ignored. When the
 //! connection ends, every registration, card and question goes with it.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -781,12 +781,12 @@ impl Transcript {
                 }
             }
             let mut ends = boundaries.into_iter().rev().peekable();
-            let mut stop = usize::MAX;
+            let mut stops = BTreeSet::new();
             for &i in live.iter().rev() {
                 while let Some((_, after)) = ends.next_if(|&(next, _)| next > i) {
-                    stop = stop.min(after - 1);
+                    stops.insert(after - 1);
                 }
-                if stop != usize::MAX && stop >= links.earliest[i] {
+                if let Some(&stop) = stops.range(links.earliest[i]..).next() {
                     upper.insert(i, stop);
                     let before = call_replies
                         .get(&stop)
@@ -805,6 +805,17 @@ impl Transcript {
                     ) && !links.durable.contains_key(&i)
                     {
                         links.insert_at.insert(i, before);
+                    } else if matches!(
+                        current.items[i],
+                        Item::Tool { .. }
+                            | Item::Command { .. }
+                            | Item::Run { .. }
+                            | Item::Task { .. }
+                    ) && !links.durable.contains_key(&i)
+                    {
+                        // Overlapping calls can start in either order. Keep
+                        // them and their cards before the post-end answer.
+                        links.insert_at.insert(i, stop + 1);
                     }
                 }
             }
@@ -941,7 +952,12 @@ impl Transcript {
                             pending = None;
                             let next =
                                 calls_in_gap.partition_point(|&call| call < links.earliest[i]);
-                            if let Some(&call) = calls_in_gap.get(next) {
+                            if let Some(&call) = calls_in_gap.get(next)
+                                && answers
+                                    .iter()
+                                    .take_while(|&&j| j < call)
+                                    .any(|&j| candidate(i, j).is_some_and(|pair| pair.exact == 1))
+                            {
                                 tool_limits.insert(i, call);
                             }
                         }
@@ -970,21 +986,22 @@ impl Transcript {
                         Alignment::link(&fragments, &answers, &exact, &mut links.anchors);
                         for &i in &fragments {
                             if let Some(j) = links.anchors[i].take()
-                                && exact(i, j).is_some_and(|pair| pair.tool_anchors == 1)
+                                && tool_limits.contains_key(&i)
+                                && exact(i, j).is_some_and(|pair| pair.exact == 1)
                             {
+                                // Retain the actual decision, including a
+                                // match on the far side of the call.
                                 chosen.insert((i, j));
                             }
                         }
                     }
                     let coverage = |i, j| {
                         let mut value = score(i, j)?;
-                        // Do not reintroduce a boundary the exact sequence
-                        // rejected, even if it permits more partial matches.
-                        if value.exact == 1 && tool_limits.get(&i).is_some_and(|&call| j < call) {
-                            if !chosen.contains(&(i, j)) {
-                                return None;
-                            }
+                        if chosen.contains(&(i, j)) {
                             value.tool_anchors = 1;
+                        } else if tool_limits.get(&i).is_some_and(|&call| j < call) {
+                            // A partial variant cannot reopen a rejected boundary.
+                            return None;
                         }
                         Some(value)
                     };
@@ -4189,40 +4206,118 @@ mod tests {
 
     #[test]
     fn a_rejected_boundary_cannot_return_via_partial_coverage() {
+        for partial in [false, true] {
+            let mut rows = json!([
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Inspecting","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                {"role":"assistant","thread_id":"T","content":"Starting"},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Done"}]);
+            if partial {
+                rows.as_array_mut().unwrap().insert(0,json!({"role":"assistant","thread_id":"T","reasoning_content":"Checking logs now"}));
+            }
+            let t = interrupted(
+                vec![
+                    (
+                        "assistant_delta",
+                        json!({"assistant_segment_id":"s1","text":"Starting"}),
+                    ),
+                    ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                    ("reasoning_delta", json!({"text":"Checking logs"})),
+                    (
+                        "assistant_delta",
+                        json!({"assistant_segment_id":"s2","text":"Inspect"}),
+                    ),
+                    ("reasoning_delta", json!({"text":"Checking"})),
+                    (
+                        "assistant_delta",
+                        json!({"assistant_segment_id":"s3","text":"Done"}),
+                    ),
+                ],
+                rows,
+            );
+            assert_eq!(
+                t.items()
+                    .iter()
+                    .filter(|row| matches!(row,Item::Reply{text,..} if text=="Starting"))
+                    .count(),
+                1
+            );
+            assert!(
+                matches!(&t.items()[usize::from(partial)..],[_,_,Item::Tool{tool_call_id,..},Item::Reply{text,..},Item::Tool{..},..] if tool_call_id=="c2" && text=="Starting")
+            );
+        }
+    }
+
+    #[test]
+    fn unmatched_concurrent_calls_and_cards_precede_the_final_reply() {
+        let mut t = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        t.apply(&envelope(
+            "S",
+            "T",
+            1,
+            "tool_start",
+            json!({"tool_call_id":"c1","name":"later"}),
+        ));
+        t.push_row(
+            Some("T".into()),
+            Item::Command {
+                command: "pwd".into(),
+                reason: "Inspect".into(),
+            },
+        );
+        t.apply(&envelope(
+            "S",
+            "T",
+            2,
+            "tool_end",
+            json!({"tool_call_id":"c0","status":"ok"}),
+        ));
+        let t=t.recover(&json!({"messages":[
+            {"role":"assistant","thread_id":"T","tool_calls":[{"tool_call_id":"c0","tool_name":"known"}]},
+            {"role":"assistant","thread_id":"T","content":"Done"}
+        ]}),None).unwrap();
+        assert!(
+            matches!(t.items(),[Item::Tool{..},Item::Tool{tool_call_id,..},Item::Command{..},Item::Reply{..}] if tool_call_id=="c1")
+        );
+    }
+
+    #[test]
+    fn out_of_order_ends_preserve_the_next_compatible_boundary() {
         let t = interrupted(
             vec![
+                ("tool_end", json!({"tool_call_id":"c1","status":"ok"})),
+                ("user_message", json!({"text":"Steer"})),
+                ("reasoning_delta", json!({"text":"Before"})),
+                ("tool_end", json!({"tool_call_id":"c0","status":"ok"})),
+                ("tool_end", json!({"tool_call_id":"c2","status":"ok"})),
+                ("user_message", json!({"text":"Steer"})),
                 (
                     "assistant_delta",
-                    json!({"assistant_segment_id":"s1","text":"Starting"}),
-                ),
-                ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
-                ("reasoning_delta", json!({"text":"Checking logs"})),
-                (
-                    "assistant_delta",
-                    json!({"assistant_segment_id":"s2","text":"Inspect"}),
-                ),
-                ("reasoning_delta", json!({"text":"Checking"})),
-                (
-                    "assistant_delta",
-                    json!({"assistant_segment_id":"s3","text":"Done"}),
+                    json!({"assistant_segment_id":"s0","text":"Done"}),
                 ),
             ],
             json!([
-                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Inspecting","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
-                {"role":"assistant","thread_id":"T","content":"Starting"},
-                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Done"}
+                {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":3}},
+                {"role":"assistant","thread_id":"T","tool_calls":[{"tool_call_id":"c0","tool_name":"known"},{"tool_call_id":"c1","tool_name":"later"},{"tool_call_id":"c2","tool_name":"next"}]},
+                {"role":"user","thread_id":"T","content":"Steer"},
+                {"role":"assistant","thread_id":"T","content":"Done"}
             ]),
         );
-        assert_eq!(
-            t.items()
-                .iter()
-                .filter(|row| matches!(row,Item::Reply{text,..} if text=="Starting"))
-                .count(),
-            1
-        );
-        assert!(
-            matches!(t.items(),[_,_,Item::Tool{tool_call_id,..},Item::Reply{text,..},Item::Tool{..},..] if tool_call_id=="c2" && text=="Starting")
-        );
+        assert!(matches!(
+            t.items(),
+            [
+                Item::Notice(_),
+                Item::Tool { .. },
+                Item::Tool { .. },
+                Item::User { .. },
+                Item::Thinking { .. },
+                Item::Tool { .. },
+                Item::User { .. },
+                Item::Reply { .. }
+            ]
+        ));
     }
 
     #[test]
