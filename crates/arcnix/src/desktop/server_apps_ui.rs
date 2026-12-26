@@ -447,6 +447,7 @@ pub(crate) enum SessionFollowUp {
     RefreshProcesses,
     RefreshAfterProcessSignal,
     AgentThink,
+    RunOctoscodeInstaller,
     RememberImageOpen(String),
     PickerReadDirectory(String),
     #[cfg(windows)]
@@ -490,6 +491,7 @@ impl Ui {
             Ok(SessionFollowUp::RefreshAfterProcessSignal) => {
                 processes_ui::refresh_after_signal(self);
             }
+            Ok(SessionFollowUp::RunOctoscodeInstaller) => self.show_octoscode_installer(),
             Ok(SessionFollowUp::AgentThink) => {
                 self.agent_think();
             }
@@ -669,8 +671,10 @@ impl State {
             Ok(false) => return Ok(SessionFollowUp::None),
             Err(remaining) => *remaining,
         };
-        let Some(result) = octoscode_ui::apply(&mut session, serial, result) else {
-            return Ok(SessionFollowUp::None);
+        let result = match octoscode_ui::apply(&mut session, serial, result) {
+            Ok(true) => return Ok(SessionFollowUp::RunOctoscodeInstaller),
+            Ok(false) => return Ok(SessionFollowUp::None),
+            Err(result) => *result,
         };
         let Some(result) = compose_ui::apply(&mut session, serial, result) else {
             return Ok(SessionFollowUp::None);

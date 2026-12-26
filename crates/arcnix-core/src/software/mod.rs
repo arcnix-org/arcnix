@@ -16,6 +16,7 @@ pub mod nginx_config;
 pub mod nginx_site;
 pub mod octos;
 pub mod octoscode;
+pub mod octoscode_install;
 pub mod packages;
 pub mod pgadmin;
 pub mod redis;

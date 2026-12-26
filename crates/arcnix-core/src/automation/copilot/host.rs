@@ -3686,13 +3686,14 @@ pub(crate) mod tests {
         let mut calls = 0;
         let mut call = |host: &mut Host<Runs>, session: &str| {
             calls += 1;
+            let call_id = format!("call-{calls}");
             let args = serde_json::json!({"command": format!("true {calls}"), "reason": "Why."});
             host.on_event(Event::Inbound(super::super::connection::Inbound {
                 generation: host.worker().generation(),
                 seq: 0,
                 method: "peer/tool/call".into(),
                 params: serde_json::json!({
-                    "call_id": format!("call-{calls}"), "session_id": session, "turn_id": "T",
+                    "call_id": call_id, "session_id": session, "turn_id": "T",
                     "tool_call_id": format!("tc-{calls}"), "name": servers::RUN_TOOL,
                     "args_digest": super::super::canonical::args_digest(&args), "args": args,
                     "tools_version": 1, "confirm_required": true, "timeout_ms": 180_000,
@@ -3701,6 +3702,23 @@ pub(crate) mod tests {
                 received: Instant::now(),
             }));
             host.finish_reads();
+            call_id
+        };
+        // The mock runtime records results on a separate thread. A previous call's
+        // cancellation may still be the last result when a new call is refused.
+        let result_for = |id: &str| {
+            let until = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(result) = answers(&asked).into_iter().find(|r| r["call_id"] == id) {
+                    return result;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "missing result for {id}: {:?}",
+                    answers(&asked)
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         };
         let cards = |host: &Host<Runs>, session: &str| host.view(COMPUTER, session).runs.clone();
         let executed =
@@ -3718,6 +3736,7 @@ pub(crate) mod tests {
         // Read-only: the card is gone, and its approval, however late, runs nothing.
         show(&mut host, false);
         assert!(cards(&host, &session).is_empty());
+        result_for(&card.call_id);
         assert_eq!(answers(&asked).len(), 1, "the card was answered");
         approve(&mut host, card);
         let reads = locals::tools(Place::Computer, false).unwrap();
@@ -3725,15 +3744,15 @@ pub(crate) mod tests {
         assert!(host.view(COMPUTER, &session).registered, "it goes on");
         host.handle(send(&host, COMPUTER, Some(&session))).unwrap();
         // The runtime asks for the tool all the same.
-        call(&mut host, &session);
+        let id = call(&mut host, &session);
         assert!(cards(&host, &session).is_empty());
-        let refused = answers(&asked).pop().unwrap().to_string();
-        assert!(refused.contains("not_permitted"), "{refused}");
+        assert_eq!(result_for(&id)["error"]["kind"], "not_permitted");
         // Straight to what is new there: a conversation started in Read-only mode.
         let other = started(&mut host, COMPUTER);
         assert!(!registered(&asked).contains(&run));
-        call(&mut host, &other);
+        let id = call(&mut host, &other);
         assert!(cards(&host, &other).is_empty());
+        assert_eq!(result_for(&id)["error"]["kind"], "not_permitted");
 
         // Read-write again: the old approval is still void, and a new request asks anew.
         show(&mut host, true);

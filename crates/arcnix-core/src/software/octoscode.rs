@@ -26,7 +26,7 @@ const NO_DOWNLOAD: &str = "OCTOSCODE_NO_AUTO_INSTALL=1";
 
 const HEADER: &str = "ARCNIX_OCTOSCODE_V1";
 const FOOTER: &str = "ARCNIX_OCTOSCODE_END";
-const PATH_MAX_BYTES: usize = 4096;
+pub(super) const PATH_MAX_BYTES: usize = 4096;
 
 /// Finds paths only: nothing it finds is run. The login shell is given a few seconds where the
 /// server has `timeout`; the read as a whole ends with the SSH command's own limit. Octoscode
@@ -50,6 +50,8 @@ report() {
 }
 printf 'ARCNIX_OCTOSCODE_V1\n'
 printf 'user\t%s\n' "$(id -u)"
+printf 'system\t%s\nmachine\t%s\n' "$(uname -s)" "$(uname -m)"
+printf 'libc\t%s\n' "$(getconf GNU_LIBC_VERSION 2>/dev/null)"
 report octoscode "$HOME/.local/bin/octoscode" "$HOME/.cargo/bin/octoscode" /usr/local/bin/octoscode \
     /opt/homebrew/bin/octoscode /home/linuxbrew/.linuxbrew/bin/octoscode "$HOME"/.nvm/versions/node/*/bin/octoscode
 report octos "$HOME/.octos/bin/octos"
@@ -97,6 +99,11 @@ pub enum Backend {
 pub struct Found {
     /// Whether the account is root, by its user id; `None` when the server did not say.
     pub root: Option<bool>,
+    /// As `uname -s` and `uname -m` say them, such as `Linux` and `x86_64`.
+    pub system: String,
+    pub machine: String,
+    /// `None` when the system does not use glibc, or did not say.
+    pub glibc: Option<(u32, u32)>,
     /// Whether the versions were checked: until then, nothing found here has been run.
     pub checked: bool,
     pub octoscode: Option<Program>,
@@ -127,7 +134,7 @@ impl Found {
     }
 }
 
-fn valid_path(path: &str) -> bool {
+pub(super) fn valid_path(path: &str) -> bool {
     path.starts_with('/') && path.len() <= PATH_MAX_BYTES && !path.chars().any(char::is_control)
 }
 
@@ -135,6 +142,13 @@ fn valid_path(path: &str) -> bool {
 fn version(line: &str) -> Option<Version> {
     line.split_whitespace()
         .find_map(|word| Version::parse(word.trim_start_matches('v')).ok())
+}
+
+/// The version in `getconf GNU_LIBC_VERSION`, such as `glibc 2.39`.
+fn glibc(text: &str) -> Option<(u32, u32)> {
+    let (major, minor) = text.strip_prefix("glibc ")?.split_once('.')?;
+    let minor = minor.split('.').next()?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 /// The tab-separated names and values a script printed. A login shell's profile may print anything
@@ -152,6 +166,9 @@ fn fields(output: &str) -> Result<impl Iterator<Item = (&str, &str)>> {
 fn parse(output: &str) -> Result<Found> {
     let mut found = Found {
         root: None,
+        system: String::new(),
+        machine: String::new(),
+        glibc: None,
         checked: false,
         octoscode: None,
         octos: None,
@@ -165,6 +182,9 @@ fn parse(output: &str) -> Result<Found> {
         };
         match name {
             "user" => found.root = value.parse::<u32>().ok().map(|id| id == 0),
+            "system" => found.system = value.to_owned(),
+            "machine" => found.machine = value.to_owned(),
+            "libc" => found.glibc = glibc(value),
             "octoscode" => found.octoscode = program(),
             "octos" => found.octos = program(),
             _ => {}
@@ -233,11 +253,15 @@ mod tests {
     #[test]
     fn reads_what_was_found() {
         let found = parse(
-            "Welcome!\nARCNIX_OCTOSCODE_V1\nuser\t1000\noctoscode\t/home/a b/.cargo/bin/octoscode\n\
-             octos\t/home/a b/.octos/bin/octos\nARCNIX_OCTOSCODE_END\n",
+            "Welcome!\nARCNIX_OCTOSCODE_V1\nuser\t1000\nsystem\tLinux\nmachine\tx86_64\nlibc\tglibc 2.39\n\
+             octoscode\t/home/a b/.cargo/bin/octoscode\noctos\t/home/a b/.octos/bin/octos\nARCNIX_OCTOSCODE_END\n",
         )
         .unwrap();
         assert_eq!((found.root, found.checked), (Some(false), false));
+        assert_eq!((&*found.system, &*found.machine), ("Linux", "x86_64"));
+        assert_eq!(found.glibc, Some((2, 39)));
+        assert_eq!(glibc("glibc 2.35.1"), Some((2, 35)));
+        assert_eq!((glibc(""), glibc("musl 1.2")), (None, None));
         assert_eq!(
             found.octoscode,
             program("/home/a b/.cargo/bin/octoscode", None)
@@ -279,10 +303,8 @@ mod tests {
     fn the_command_is_the_program_and_nothing_downloaded() {
         let command = |path: &str| {
             Found {
-                root: None,
-                checked: false,
                 octoscode: program(path, None),
-                octos: None,
+                ..parse("ARCNIX_OCTOSCODE_V1\nARCNIX_OCTOSCODE_END\n").unwrap()
             }
             .command()
         };

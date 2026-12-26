@@ -310,6 +310,18 @@ Octoscode is a separate coding agent with a terminal interface. Arcnix finds it 
 - **No credentials.** Arcnix sends the command line and nothing else: no key, no provider setting and no environment of this computer.
 - **The background server.** Octos 2.0.3 runs as `octos serve --shared`, listens on 127.0.0.1 and outlives the terminal. End the `octos` process to stop it.
 
+#### Installing it
+
+When Octoscode or Octos is missing, the dialog offers **Review installation** (`software/octoscode_install.rs`) on Linux servers with an x86-64 or ARM64 processor.
+
+- **Fixed packages.** Octoscode 0.3.1 and Octos 2.0.3, from the publisher's GitHub releases, with their SHA-256 digests in the script. To move to new versions, change the constants and the digests together, and check the glibc each needs.
+- **Read first.** The dialog shows the whole script. **Put in terminal** saves exactly that text in a private file in the home folder and types a line into a new tab. That line reads the file once, checks its SHA-256 digest against the script that was shown, and runs what it checked. It removes the file, and ends with the script's own exit status. A file that was changed is not run and stays for inspection. Only the person presses Enter. If they never do, the file `~/.arcnix-octoscode.*` stays there.
+- **For one account.** Programs go to `~/.local/bin/octoscode` and `~/.octos/bin`. The script uses no sudo, starts no service, changes no shell profile, sets up no provider key and replaces nothing. It does not use a server task, because those start through sudo.
+- **All or nothing.** Everything is downloaded, checked and tried in a temporary folder before anything is put in place. If one program can't be put in place, what this run already placed is taken back. A file is removed only while it is still the one this run made, and a folder only if this run made it and it is empty. `kill -9` or a power loss in that last moment can still leave part of it.
+- **Nothing is overwritten.** Files are put in place as hard links, which the system refuses to make where something exists, even if it appeared a moment before. `~/.octos` and `~/.local` must therefore be on the same file system as the home folder; otherwise the installation fails and changes nothing.
+- **Requirements.** glibc 2.38 for Octos (Ubuntu 24.04, Debian 13) or 2.35 when only Octoscode is missing, 100,000 KiB for Octoscode plus 600,000 KiB for Octos (only for missing programs), curl or wget, and xz. Older systems, musl and other processors get an explanation instead.
+- **Removing it.** End the `octos` process, then delete the two paths above. `~/.octos` also holds Octos's profiles, sessions and provider key.
+
 ### Copilot on this computer (M3b)
 
 The `copilot-local` feature lets the copilot read from the computer Arcnix runs on, from its local desktop. Releases for macOS on Apple silicon have it. No other feature enables it, and it needs `copilot-preview`:

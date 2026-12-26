@@ -4885,6 +4885,13 @@ Arcnix 会将此命令输入新的终端标签页。在其中按 Enter 键即可
 起始文件夹（留空则使用主文件夹）	Folder to start in (empty for the home folder)
 请输入以 / 开头的完整文件夹路径	Enter the folder's full path, starting with /
 Octoscode 响应无效	Invalid Octoscode response
+Arcnix 可以在此账号的主文件夹中为其安装缺少的程序。它们是发布者在 GitHub 上发布的固定版本，并会与脚本中的 SHA-256 摘要核对。此服务器最多下载 110 MB。	Arcnix can install the missing programs for this account, in its home folder. They are fixed versions from the publisher's releases on GitHub, checked against the SHA-256 digests in the script. This server downloads up to 110 MB.
+该脚本不需要管理员权限，不启动服务，不更改 shell 配置文件，也不替换任何内容。它不会设置 AI 服务商密钥。	The script needs no administrator access, starts no service, changes no shell profile and replaces nothing. It does not set up an AI provider key.
+请先阅读脚本。Arcnix 会将其保存为主文件夹中的私有文件，并在新的终端标签页中输入一行命令。该命令会先检查文件是否仍为此脚本，然后运行它。在其中按 Enter 键进行安装，然后重新打开此对话框。	Read the script first. Arcnix saves it as a private file in the home folder and types a line into a new terminal tab. The line checks that the file is still this script, then runs it. Press Enter there to install, then open this dialog again.
+Arcnix 没有适用于此系统的 Octoscode 安装方式。请按照发布者的说明在服务器上安装。	Arcnix has no Octoscode installation for this system. Install it on the server as its publisher describes.
+Arcnix 无法在此安装缺少的程序：已发布的软件包需要更新的系统，例如 Ubuntu 24.04 或 Debian 13。	Arcnix cannot install the missing programs here: the published packages need a newer system, such as Ubuntu 24.04 or Debian 13.
+查看安装脚本	Review installation
+放入终端	Put in terminal
 正在检查版本…	Checking the versions…
 Arcnix 尚未运行这些程序。“检查版本”会将它们各运行一次，且只使用 --version。	Arcnix has not run these programs. Check versions runs each of them once, with --version only.
 检查版本	Check versions
