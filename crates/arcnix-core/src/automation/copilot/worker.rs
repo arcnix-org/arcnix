@@ -239,22 +239,29 @@ struct ReplayLinks {
     anchors: Vec<Option<usize>>,
     durable: HashMap<usize, usize>,
     earliest: Vec<usize>,
+    // Position of a missing call even if replay stops before a tail match.
+    insert_at: HashMap<usize, usize>,
 }
 
-/// Score a whole gap between known rows. Prefer the most matches,
-/// then exact, earlier and edge matches, in that order.
+/// Score a whole gap between known rows. Only an exact match that anchors
+/// a missing tool takes precedence over the number of compatible texts.
+/// Otherwise prefer the most matches, then exact, earlier and edge matches.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Alignment {
     // Derived ordering follows declaration order.
+    tool_anchors: usize,
     count: usize,
     exact: usize,
     position: std::cmp::Reverse<u128>,
     edges: usize,
+    after_tool: usize,
 }
 
 impl Alignment {
     fn plus(self, other: Self) -> Self {
         Self {
+            tool_anchors: self.tool_anchors + other.tool_anchors,
+            after_tool: self.after_tool + other.after_tool,
             count: self.count + other.count,
             exact: self.exact + other.exact,
             position: std::cmp::Reverse(self.position.0 + other.position.0),
@@ -675,6 +682,7 @@ impl Transcript {
             anchors: vec![None; current.items.len()],
             durable: HashMap::new(),
             earliest: vec![0; current.items.len()],
+            insert_at: HashMap::new(),
         };
         let Hydration::Failed(recovery) = &current.hydration else {
             return links;
@@ -791,6 +799,7 @@ impl Transcript {
                     exact: usize::from(exact),
                     position: std::cmp::Reverse(j as u128),
                     edges: usize::from(full.starts_with(part) || full.ends_with(part)),
+                    ..Alignment::default()
                 })
             };
             let (mut start, mut cursor) = (0, 0);
@@ -802,7 +811,7 @@ impl Transcript {
                     }
                     None => saved.len(),
                 };
-                if start < boundary && cursor < end {
+                if start < boundary && cursor <= end {
                     let is_text =
                         |item: &Item| matches!(item, Item::Thinking { .. } | Item::Reply { .. });
                     let fragments: Vec<_> = live[start..boundary]
@@ -835,22 +844,70 @@ impl Transcript {
                         .iter()
                         .copied()
                         .find(|&j| (left..=right).contains(&j));
-                    let mut missing = live[start..boundary].iter().copied().filter(|&i| {
-                        matches!(current.items[i], Item::Tool { .. })
-                            && !links.durable.contains_key(&i)
+                    let omitted = marker.and_then(|at| {
+                        let mut missing = live[start..boundary].iter().copied().filter(|&i| {
+                            links.earliest[i] <= at
+                                && matches!(current.items[i], Item::Tool { .. })
+                                && !links.durable.contains_key(&i)
+                        });
+                        let first = missing.next()?;
+                        Some((at, first, missing.next_back().unwrap_or(first)))
                     });
-                    let omitted = marker
-                        .zip(missing.next())
-                        .map(|(at, first)| (at, first, missing.next_back().unwrap_or(first)));
-                    let score = |i, j| {
-                        if let Some((at, first, last)) = omitted
-                            && ((j < at && i >= first) || (j > at && i <= last))
-                        {
-                            return None;
+                    if let Some((at, first, last)) = omitted {
+                        // A virtual insertion boundary is independent of whether
+                        // the stream has already reached the first retained text.
+                        links
+                            .insert_at
+                            .insert(last, (at + 1).min(saved.last().unwrap() + 1));
+                        let score = |i, j| {
+                            if (j < at && i >= first) || (j > at && i <= last) {
+                                return None;
+                            }
+                            quality(i, j)
+                        };
+                        Alignment::link(&fragments, &answers, &score, &mut links.anchors);
+                    } else {
+                        // Without an applicable marker, resolve ambiguous text
+                        // matches using the next retained call and the live order.
+                        // A matched closing call bounds this gap too. Calls
+                        // preceding a replayed tool_end do not constrain it.
+                        let calls_in_gap: Vec<_> = saved[cursor..(end + 1).min(saved.len())]
+                            .iter()
+                            .copied()
+                            .filter(|&j| matches!(self.items[j], Item::Tool { .. }))
+                            .collect();
+                        let mut after_tool = HashSet::new();
+                        let mut missing = false;
+                        for &i in &live[start..boundary] {
+                            if links.durable.contains_key(&i) {
+                                missing = false;
+                            } else if matches!(current.items[i], Item::Tool { .. }) {
+                                missing = true;
+                            } else if missing && answers.iter().any(|&j| quality(i, j).is_some()) {
+                                // Any eligible text consumes the association, even
+                                // if its match falls after the first retained call.
+                                after_tool.insert(i);
+                                missing = false;
+                            }
                         }
-                        quality(i, j)
-                    };
-                    Alignment::link(&fragments, &answers, &score, &mut links.anchors);
+                        let score = |i, j| {
+                            let mut value = quality(i, j)?;
+                            if after_tool.contains(&i) {
+                                // Without a later call to protect, prefer this
+                                // occurrence only when the two alignments tie.
+                                value.after_tool = 1;
+                                let next =
+                                    calls_in_gap.partition_point(|&call| call < links.earliest[i]);
+                                if value.exact == 1
+                                    && calls_in_gap.get(next).is_some_and(|&call| j < call)
+                                {
+                                    value.tool_anchors = 1;
+                                }
+                            }
+                            Some(value)
+                        };
+                        Alignment::link(&fragments, &answers, &score, &mut links.anchors);
+                    }
                 }
                 start = boundary + 1;
                 cursor = end + 1;
@@ -882,7 +939,7 @@ impl Transcript {
                 continue;
             };
             next_turn = saved[0];
-            if let Some(j) = links.anchors[i] {
+            if let Some(j) = links.anchors[i].or_else(|| links.insert_at.get(&i).copied()) {
                 next_row.insert(turn.clone(), j);
             }
             let end = saved.last().unwrap() + 1;
@@ -3267,7 +3324,7 @@ mod tests {
 
     #[test]
     fn the_last_of_several_missing_calls_starts_the_retained_tail() {
-        for closing in [false, true] {
+        for (closing, interrupted) in [(false, true), (false, false), (true, false)] {
             let mut live = Transcript {
                 hydration: Hydration::Failed(Box::default()),
                 ..Transcript::default()
@@ -3303,13 +3360,15 @@ mod tests {
                 "tool_start",
                 json!({"tool_call_id":"c1","name":"second"}),
             ));
-            live.apply(&envelope(
-                "S",
-                "T",
-                4,
-                "reasoning_delta",
-                json!({"text":"Checking"}),
-            ));
+            if !interrupted {
+                live.apply(&envelope(
+                    "S",
+                    "T",
+                    4,
+                    "reasoning_delta",
+                    json!({"text":"Checking"}),
+                ));
+            }
             let mut answer = json!({"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Done"});
             if closing {
                 live.apply(&envelope(
@@ -3472,29 +3531,35 @@ mod tests {
 
     #[test]
     fn the_final_answer_stays_last_when_identical_reasoning_surrounds_an_omitted_call() {
-        for fragment in ["Checking logs", "Checking"] {
-            let mut live = Transcript {
-                hydration: Hydration::Failed(Box::default()),
-                ..Transcript::default()
-            };
-            for (seq, (kind, data)) in [
-                ("reasoning_delta", json!({"text":fragment})),
-                ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
-                ("reasoning_delta", json!({"text":fragment})),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                live.apply(&envelope("S", "T", seq as u64 + 1, kind, data));
+        for marker in [true, false] {
+            for fragment in ["Checking logs", "Checking"] {
+                let mut live = Transcript {
+                    hydration: Hydration::Failed(Box::default()),
+                    ..Transcript::default()
+                };
+                for (seq, (kind, data)) in [
+                    ("reasoning_delta", json!({"text":fragment})),
+                    ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                    ("reasoning_delta", json!({"text":fragment})),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    live.apply(&envelope("S", "T", seq as u64 + 1, kind, data));
+                }
+                let mut history = json!({"messages":[
+                    {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":1}},
+                    {"role":"assistant","thread_id":"T","message_id":"a","reasoning_content":"Checking logs","content":"Done"}
+                ]});
+                if !marker {
+                    history["messages"].as_array_mut().unwrap().remove(0);
+                }
+                let restored = live.recover(&history, None).unwrap();
+                assert!(
+                    matches!(&restored.items()[usize::from(marker)..],[ Item::Thinking {..}, Item::Tool {..}, Item::Thinking {..}, Item::Reply {text,..}
+        ] if text == "Done")
+                );
             }
-            let history = json!({"messages":[
-                {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":1}},
-                {"role":"assistant","thread_id":"T","message_id":"a","reasoning_content":"Checking logs","content":"Done"}
-            ]});
-            let restored = live.recover(&history, None).unwrap();
-            assert!(matches!(restored.items(),[
-            Item::Notice(_), Item::Thinking {..}, Item::Tool {..}, Item::Thinking {..}, Item::Reply {text,..}
-        ] if text == "Done"));
         }
     }
 
@@ -3558,42 +3623,48 @@ mod tests {
 
     #[test]
     fn interrupted_replay_keeps_exact_reasoning_instead_of_two_partial_matches() {
-        let mut live = Transcript {
-            hydration: Hydration::Failed(Box::default()),
-            ..Transcript::default()
-        };
-        live.apply(&envelope(
-            "S",
-            "T",
-            1,
-            "reasoning_delta",
-            json!({"text":"Checking"}),
-        ));
-        live.apply(&envelope(
-            "S",
-            "T",
-            2,
-            "tool_start",
-            json!({"tool_call_id":"c1","name":"first"}),
-        ));
-        live.apply(&envelope(
-            "S",
-            "T",
-            3,
-            "reasoning_delta",
-            json!({"text":"Checking logs"}),
-        ));
-        let history = json!({"messages":[
-            {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":2}},
-            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
-            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs again"}
-        ]});
-        let restored = live.recover(&history, None).unwrap();
-        assert!(matches!(restored.items(),[
-            Item::Notice(_), Item::Thinking {text:a,..}, Item::Tool {tool_call_id:first,..},
+        for marker in [true, false] {
+            let mut live = Transcript {
+                hydration: Hydration::Failed(Box::default()),
+                ..Transcript::default()
+            };
+            live.apply(&envelope(
+                "S",
+                "T",
+                1,
+                "reasoning_delta",
+                json!({"text":"Checking"}),
+            ));
+            live.apply(&envelope(
+                "S",
+                "T",
+                2,
+                "tool_start",
+                json!({"tool_call_id":"c1","name":"first"}),
+            ));
+            live.apply(&envelope(
+                "S",
+                "T",
+                3,
+                "reasoning_delta",
+                json!({"text":"Checking logs"}),
+            ));
+            let mut history = json!({"messages":[
+                {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":2}},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs again"}
+            ]});
+            if !marker {
+                history["messages"].as_array_mut().unwrap().remove(0);
+            }
+            let restored = live.recover(&history, None).unwrap();
+            assert!(
+                matches!(&restored.items()[usize::from(marker)..],[ Item::Thinking {text:a,..}, Item::Tool {tool_call_id:first,..},
             Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..},
             Item::Thinking {text:c,..}
-        ] if a == "Checking" && b == "Checking logs" && c == "Checking logs again" && first == "c1" && second == "c2"));
+        ] if a == "Checking" && b == "Checking logs" && c == "Checking logs again" && first == "c1" && second == "c2")
+            );
+        }
     }
 
     #[test]
@@ -3756,6 +3827,37 @@ mod tests {
             Item::Notice(_), Item::Thinking {text:a,..}, Item::Tool {tool_call_id:first,..},
             Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..}
         ] if a == "logs" && b == "Checking logs now" && first == "c1" && second == "c2"));
+    }
+
+    #[test]
+    fn a_tool_end_in_the_retained_tail_excludes_the_earlier_omission() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        for (seq, (kind, data)) in [
+            ("tool_end", json!({"tool_call_id":"c0","status":"ok"})),
+            ("reasoning_delta", json!({"text":"Checking logs"})),
+            (
+                "assistant_delta",
+                json!({"assistant_segment_id":"s","text":"Inspecting"}),
+            ),
+            ("tool_start", json!({"tool_call_id":"c1","name":"later"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            live.apply(&envelope("S", "T", seq as u64 + 1, kind, data));
+        }
+        let history = json!({"messages":[
+            {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":2}},
+            {"role":"assistant","thread_id":"T","tool_calls":[{"tool_call_id":"c0","tool_name":"first"}]},
+            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Inspecting"}
+        ]});
+        let restored = live.recover(&history, None).unwrap();
+        assert!(
+            matches!(restored.items(),[Item::Notice(_),Item::Tool{..},Item::Thinking{..},Item::Reply{..},Item::Tool{tool_call_id,..}] if tool_call_id=="c1")
+        );
     }
 
     #[test]
