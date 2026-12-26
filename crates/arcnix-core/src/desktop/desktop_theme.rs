@@ -253,8 +253,8 @@ impl Preset {
             ),
             Self::Seaside => (
                 Wallpaper::Seaside,
-                [178, 92, 66],
-                [222, 138, 108],
+                [8, 111, 152],
+                [96, 207, 237],
                 IconStyle::Filled,
             ),
         };
@@ -449,7 +449,7 @@ impl Theme {
         use ColorRole::*;
         let (base, surface, input, border, text, muted, error) = if dark {
             match self.preset {
-                Preset::Tide | Preset::Clay | Preset::Seaside => (
+                Preset::Tide | Preset::Clay => (
                     [23, 21, 20],
                     [31, 28, 27],
                     [24, 22, 21],
@@ -476,7 +476,7 @@ impl Theme {
                     [152, 168, 157],
                     [240, 148, 148],
                 ),
-                Preset::Prism | Preset::Fjord | Preset::Aurora => (
+                Preset::Prism | Preset::Fjord | Preset::Aurora | Preset::Seaside => (
                     [17, 25, 35],
                     [23, 33, 46],
                     [17, 27, 40],
@@ -497,7 +497,7 @@ impl Theme {
                     [83, 97, 108],
                     [163, 62, 70],
                 ),
-                Preset::Tide | Preset::Clay | Preset::Seaside => (
+                Preset::Tide | Preset::Clay => (
                     [246, 242, 236],
                     [253, 251, 248],
                     [255, 254, 252],
@@ -524,7 +524,7 @@ impl Theme {
                     [98, 116, 100],
                     [178, 66, 75],
                 ),
-                Preset::Fjord | Preset::Aurora => (
+                Preset::Fjord | Preset::Aurora | Preset::Seaside => (
                     [241, 246, 248],
                     [252, 254, 255],
                     [255, 255, 255],

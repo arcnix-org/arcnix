@@ -670,10 +670,10 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
   background: #080e2b url("/wallpapers/prism-dark.webp") center / cover no-repeat;
 }
 .wallpaper-valley, .wallpaper-valley-light {
-  background: #807bce url("/wallpapers/valley-light.webp") center / cover no-repeat;
+  background: #ada9c4 url("/wallpapers/valley-light.webp") center 18% / cover no-repeat;
 }
 .desktop-dark .wallpaper-valley, .wallpaper-valley-dark {
-  background: #130a32 url("/wallpapers/valley-dark.webp") center / cover no-repeat;
+  background: #1b2443 url("/wallpapers/valley-dark.webp") center 18% / cover no-repeat;
 }
 .wallpaper-tide, .wallpaper-tide-light {
   background: #dca15b url("/wallpapers/tide-light.webp") center / cover no-repeat;
@@ -694,10 +694,10 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
   background: #243243 url("/wallpapers/meadow-dark.webp") center / cover no-repeat;
 }
 .wallpaper-seaside, .wallpaper-seaside-sunrise {
-  background: #dfb99e url("/wallpapers/seaside-sunrise.webp") center / cover no-repeat;
+  background: #91bdd5 url("/wallpapers/seaside-sunrise.webp") 40% 30% / cover no-repeat;
 }
 .desktop-dark .wallpaper-seaside, .wallpaper-seaside-moonrise {
-  background: #222d42 url("/wallpapers/seaside-moonrise.webp") center / cover no-repeat;
+  background: #102841 url("/wallpapers/seaside-moonrise.webp") 40% 30% / cover no-repeat;
 }
 .wallpaper-aurora, .wallpaper-aurora-light {
   background: #8594ae url("/wallpapers/aurora-twilight.webp") center / cover no-repeat;
