@@ -218,6 +218,8 @@ enum Hydration {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Recovery {
     threads: HashMap<String, String>,
+    // An assistant segment names the stream. Only meta.message_id names its saved row.
+    messages: HashMap<usize, String>,
     tool_ends: HashMap<(String, String), (String, Option<u64>)>,
 }
 
@@ -524,39 +526,44 @@ impl Transcript {
         Ok(transcript)
     }
 
-    /// Match projections only inside their original turn. Terminals and any
-    /// unpersisted tail belong before the next saved turn, including its user.
-    fn merge_replay(&mut self, current: &mut Self, turns: &HashMap<String, Vec<usize>>) {
-        // For an omitted turn, the next retained turn in replay order anchors
-        // its position. In particular an earlier terminal must precede the next user.
-        let mut before = self.items.len();
-        let mut anchors = vec![before; current.items.len()];
-        for (i, anchor) in anchors.iter_mut().enumerate().rev() {
-            if let Some(saved) = current.owners.get(&i).and_then(|id| turns.get(id)) {
-                before = saved[0];
-            }
-            *anchor = before;
-        }
-        let mut insertions = BTreeMap::<usize, Vec<(Option<String>, Item)>>::new();
-        let mut matched = HashSet::new();
-        for (position, item) in current.items.drain(..).enumerate() {
-            if matches!(&item, Item::Notice(text) if text == HYDRATE_FAILED) {
-                continue;
-            }
-            let owner = current.owners.remove(&position);
-            let Some(saved) = owner.as_ref().and_then(|id| turns.get(id)) else {
-                insertions
-                    .entry(anchors[position])
-                    .or_default()
-                    .push((owner, item));
+    /// A prompt and its chips form a single user message. The same turn can
+    /// also hold steers, including several with identical text.
+    fn chips(&self, user: usize) -> &[Item] {
+        let after = &self.items[user + 1..];
+        let n = after
+            .iter()
+            .take_while(|item| matches!(item, Item::Attached { .. } | Item::Context { .. }))
+            .count();
+        &after[..n]
+    }
+
+    /// Pair occurrences one to one, in turn order. A user row only accounts
+    /// for its own attachments and context, never the next message's.
+    fn replay_links(
+        &self,
+        current: &Self,
+        turns: &HashMap<String, Vec<usize>>,
+    ) -> Vec<Option<usize>> {
+        let mut links = vec![None; current.items.len()];
+        let Hydration::Failed(recovery) = &current.hydration else {
+            return links;
+        };
+        let mut used = HashSet::new();
+        for (i, item) in current.items.iter().enumerate() {
+            let Some(saved) = current.owners.get(&i).and_then(|id| turns.get(id)) else {
                 continue;
             };
-            let same = |row: &Item| match (&item, row) {
-                (Item::User { .. }, Item::User { .. })
-                | (Item::Attached { .. }, Item::Attached { .. })
-                | (Item::Context { .. }, Item::Context { .. })
-                | (Item::Thinking { .. }, Item::Thinking { .. }) => true,
-                (Item::Reply { segment: a, .. }, Item::Reply { segment: b, .. }) => a == b,
+            let same = |j: usize| match (item, &self.items[j]) {
+                (Item::User { text: a, .. }, Item::User { text: b, .. }) => {
+                    a == b && current.chips(i) == self.chips(j)
+                }
+                (Item::Thinking { .. }, Item::Thinking { .. }) => true,
+                (
+                    Item::Reply { segment, .. },
+                    Item::Reply {
+                        segment: message, ..
+                    },
+                ) => recovery.messages.get(&i).unwrap_or(segment) == message,
                 (
                     Item::Tool {
                         tool_call_id: a, ..
@@ -567,27 +574,88 @@ impl Transcript {
                 ) => a == b,
                 _ => false,
             };
-            if let Some(&index) = saved
-                .iter()
-                .find(|&&i| !matched.contains(&i) && same(&self.items[i]))
-            {
-                matched.insert(index);
-                if let Item::Tool { ended, .. } = &item
-                    && (ended.is_some()
-                        || matches!(&self.items[index], Item::Tool { ended: Some(status), .. } if status == RESTORED))
-                {
+            if let Some(&j) = saved.iter().find(|&&j| !used.contains(&j) && same(j)) {
+                used.insert(j);
+                links[i] = Some(j);
+                if matches!(item, Item::User { .. }) {
+                    for chip in 1..=current.chips(i).len() {
+                        links[i + chip] = Some(j + chip);
+                    }
+                }
+            }
+        }
+        links
+    }
+
+    /// Keep saved rows in order. Live-only rows go before the next matched
+    /// row of their turn, or before the next retained turn when history
+    /// omitted theirs. Trailing notices and terminals stay at the turn end.
+    fn merge_replay(&mut self, current: &mut Self, turns: &HashMap<String, Vec<usize>>) {
+        let links = self.replay_links(current, turns);
+        let mut next_turn = self.items.len();
+        let mut next_row = HashMap::new();
+        let mut anchors = vec![next_turn; current.items.len()];
+        for (i, anchor) in anchors.iter_mut().enumerate().rev() {
+            let Some(turn) = current.owners.get(&i) else {
+                *anchor = next_turn;
+                continue;
+            };
+            let Some(saved) = turns.get(turn) else {
+                *anchor = next_turn;
+                continue;
+            };
+            next_turn = saved[0];
+            if let Some(j) = links[i] {
+                next_row.insert(turn.clone(), j);
+            }
+            let end = saved.last().unwrap() + 1;
+            *anchor = if matches!(current.items[i], Item::Ended { .. }) {
+                end
+            } else {
+                next_row.get(turn).copied().unwrap_or(end)
+            };
+        }
+        let mut insertions = BTreeMap::<usize, Vec<(Option<String>, Item)>>::new();
+        let mut prior = HashMap::new();
+        for (position, item) in current.items.drain(..).enumerate() {
+            if matches!(&item, Item::Notice(text) if text == HYDRATE_FAILED) {
+                continue;
+            }
+            let owner = current.owners.remove(&position);
+            if let Some(index) = links[position] {
+                if let Some(turn) = owner {
+                    prior.insert(turn, index);
+                }
+                // A start alone is no proof the tool is still running.
+                if let Item::Tool { ended: Some(_), .. } = &item {
                     self.items[index] = item;
                 }
                 continue;
             }
-            let before = match item {
-                Item::User { .. } => saved[0],
-                Item::Attached { .. } | Item::Context { .. } => saved
-                    .iter()
-                    .find(|&&i| matches!(self.items[i], Item::User { .. }))
-                    .map_or(saved[0], |i| i + 1),
-                _ => saved.last().unwrap() + 1,
-            };
+            let mut before = anchors[position];
+            if let Some(turn) = &owner {
+                // A card follows its tool even if the next saved reply never
+                // reached the projection stream.
+                if matches!(
+                    item,
+                    Item::Command { .. } | Item::Run { .. } | Item::Task { .. }
+                ) && let Some(&index) = prior.get(turn)
+                    && matches!(self.items[index], Item::Tool { .. })
+                {
+                    before = before.min(index + 1);
+                }
+                // The original prompt may have been omitted while a subsequent
+                // steer is retained. Keep the prompt and its chips together.
+                if matches!(
+                    item,
+                    Item::User { .. } | Item::Attached { .. } | Item::Context { .. }
+                ) && !prior.contains_key(turn)
+                    && let Some(saved) = turns.get(turn)
+                    && matches!(self.items[..saved[0]].last(), Some(Item::Notice(text)) if text == HYDRATE_OMITTED)
+                {
+                    before = saved[0];
+                }
+            }
             insertions.entry(before).or_default().push((owner, item));
         }
         // Rebuild ownership as positions change, including for future deltas.
@@ -650,11 +718,20 @@ impl Transcript {
                     return Applied::Ignored;
                 };
                 let persisted = kind == "assistant_persisted";
-                let existing = self.items.iter_mut().enumerate().find_map(|(i, item)| {
-                    (matches!(item, Item::Reply { segment: s, .. } if *s == segment) && in_turn(i))
-                        .then_some(item)
+                let message = data.pointer("/meta/message_id").and_then(Value::as_str);
+                let existing = self.items.iter().enumerate().position(|(i, item)| {
+                    matches!(item, Item::Reply {segment:s, ..} if *s == segment || Some(s.as_str()) == message)
+                        && in_turn(i)
                 });
-                match existing {
+                if persisted
+                    && let Some(message) = message
+                    && let Hydration::Failed(recovery) = &mut self.hydration
+                {
+                    recovery
+                        .messages
+                        .insert(existing.unwrap_or(start), message.to_owned());
+                }
+                match existing.and_then(|i| self.items.get_mut(i)) {
                     Some(Item::Reply { done: true, .. }) => {}
                     Some(Item::Reply { text, done, .. }) => {
                         if persisted {
@@ -1545,7 +1622,7 @@ impl<H: ToolHost> Worker<H> {
             self.transcripts
                 .entry(session_id.to_owned())
                 .or_default()
-                .notice(notice);
+                .push_row(Some(turn_id.to_owned()), Item::Notice(notice.to_owned()));
         }
     }
 
@@ -2719,6 +2796,92 @@ mod tests {
     }
 
     #[test]
+    fn persisted_message_identity_and_live_cards_survive_recovery_in_order() {
+        let mut transcript = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        let frame = |seq, kind: &str, data| {
+            let mut event = envelope("S", "turn", seq, kind, data);
+            event["thread_id"] = json!("parent");
+            event
+        };
+        transcript.apply(&frame(1, "user_message", json!({"text":"Inspect"})));
+        transcript.apply(&frame(
+            2,
+            "tool_start",
+            json!({"tool_call_id":"c1", "name":"inspect"}),
+        ));
+        transcript.push_row(
+            Some("turn".into()),
+            Item::Command {
+                command: "pwd".into(),
+                reason: "Inspect".into(),
+            },
+        );
+        transcript.apply(&frame(
+            3,
+            "assistant_delta",
+            json!({
+                "text":"An", "assistant_segment_id":"parent:assistant:iteration:2"
+            }),
+        ));
+        transcript.apply(&frame(
+            4,
+            "assistant_persisted",
+            json!({
+                "text":"Answer", "assistant_segment_id":"parent:assistant:iteration:2",
+                "meta":{"message_id":"m-77","persisted_at":"2026-12-18T00:00:02Z"}
+            }),
+        ));
+        let history = json!({
+            "messages":[
+                {"seq":5, "thread_id":"parent", "turn_id":"turn", "role":"user", "content":"Inspect"},
+                {"seq":6, "thread_id":"parent", "role":"assistant", "message_id":"m-76",
+                 "tool_calls":[{"tool_call_id":"c1","tool_name":"inspect"}]},
+                {"seq":7, "thread_id":"parent", "role":"assistant", "message_id":"m-77","content":"Answer"}
+            ],
+            "projection_thread_sequences":{"parent":4}
+        });
+        let restored = transcript.recover(&history, None).unwrap();
+        assert!(matches!(restored.items(), [
+            Item::User {..}, Item::Tool {ended:Some(status),..}, Item::Command {..},
+            Item::Reply {segment,text,done:true}
+        ] if status == RESTORED && segment == "m-77" && text == "Answer"));
+    }
+
+    #[test]
+    fn omitted_prompt_keeps_its_chips_and_repeated_steers_keep_their_occurrences() {
+        let mut transcript = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        let context = super::super::context_block::Context::default();
+        transcript.sent("T", "Prompt", &[], Some(&context));
+        for seq in 1..=3 {
+            let text = if seq == 1 { "Prompt" } else { "Steer" };
+            transcript.apply(&envelope(
+                "S",
+                "T",
+                seq,
+                "user_message",
+                json!({"text":text}),
+            ));
+        }
+        let history = json!({"messages":[
+            {"__octos_preview_omitted__":{"head_kept":0, "tail_kept":3,"count":1}},
+            {"seq":1, "role":"user", "thread_id":"T", "content":"Steer"},
+            {"seq":2, "role":"user", "thread_id":"T", "content":"Steer"},
+            {"seq":3, "role":"assistant", "thread_id":"T", "content":"Answer", "message_id":"m"}
+        ]});
+        let restored = transcript.recover(&history, None).unwrap();
+        assert!(matches!(restored.items(), [
+            Item::Notice(_), Item::User {text:prompt,..}, Item::Context {..},
+            Item::User {text:first,..}, Item::User {text:second,..}, Item::Reply {..}
+        ] if prompt == "Prompt" && first == "Steer" && second == "Steer"));
+    }
+
+    #[test]
     fn only_a_running_turn_uses_live_projections_instead_of_saved_text() {
         let mut live = Transcript {
             hydration: Hydration::Failed(Box::default()),
@@ -2912,6 +3075,42 @@ mod tests {
             Item::User { .. }, Item::Tool { ended:Some(old), duration_ms:None, .. },
             Item::User { confirmed:false, .. }, Item::Tool { ended:Some(new), duration_ms:Some(42), .. }
         ] if old == "complete" && new == "error"));
+    }
+
+    #[test]
+    fn a_limit_notice_precedes_its_terminal_after_recovery() {
+        let mut world = World::new();
+        let first = std::cell::Cell::new(true);
+        let (mut worker, _) = opened(
+            &mut world,
+            Box::new(move |method, params| {
+                if method != "session/hydrate" {
+                    return faithful(method, params);
+                }
+                if first.replace(false) {
+                    return json!({});
+                }
+                json!({"messages":[{"role":"user","thread_id":"T","content":"Inspect"}]})
+            }),
+        );
+        let session = &world.a;
+        worker.restore(session);
+        worker.limit_reached(session, "T", TIME_LIMIT_NOTICE);
+        let ended = envelope(
+            session,
+            "T",
+            5,
+            "turn_terminal",
+            json!({"outcome":"interrupted"}),
+        );
+        worker.on_event(
+            &mut world.index,
+            inbound(worker.generation(), "projection/envelope", ended),
+        );
+        worker.restore(session);
+        assert!(matches!(worker.transcript(session).unwrap().items(), [
+            Item::User {..}, Item::Notice(text), Item::Ended {..}
+        ] if text == TIME_LIMIT_NOTICE));
     }
 
     #[test]
