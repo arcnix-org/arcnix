@@ -203,12 +203,21 @@ pub struct Transcript {
     hydration: Hydration,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Hydration {
     #[default]
     Unrequested,
-    Failed,
+    Failed(Box<Recovery>),
     Loaded,
+}
+
+/// Needed only while a read is retryable. The transcript is append-only until
+/// recovery. Remember which rows came from replay, without retaining raw RPCs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Recovery {
+    sent: HashSet<String>,
+    threads: HashMap<String, String>,
+    replay: HashMap<usize, String>,
 }
 
 /// Why a task proposal can no longer be reviewed.
@@ -303,6 +312,9 @@ impl Transcript {
         attachments: &[super::attachments::Attachment],
         context: Option<&super::context_block::Context>,
     ) {
+        if let Hydration::Failed(recovery) = &mut self.hydration {
+            recovery.sent.insert(turn_id.to_owned());
+        }
         self.items.push(Item::User {
             turn_id: turn_id.to_owned(),
             text: text.to_owned(),
@@ -358,10 +370,10 @@ impl Transcript {
     /// shown. The threads' sequences in the answer count as applied, so the same events replayed
     /// live are not shown twice.
     pub fn hydrated(answer: &Value) -> Result<Self, String> {
-        Self::history_before_live_turns(answer, &HashSet::new())
+        Self::default().recover(answer)
     }
 
-    fn history_before_live_turns(answer: &Value, live: &HashSet<&str>) -> Result<Self, String> {
+    fn recover(&mut self, answer: &Value) -> Result<Self, String> {
         let messages = match answer.get("messages") {
             Some(Value::Array(messages)) => messages,
             Some(_) => return Err("its messages are not a list".into()),
@@ -370,41 +382,48 @@ impl Transcript {
         let mut transcript = Self::default();
         let field =
             |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
-        // Some rows carry only the thread id, even when their user row also
-        // names a different turn id. Resolve the mapping before filtering.
-        let mut live_threads = HashSet::new();
-        if !live.is_empty() {
+        let recovery = match &self.hydration {
+            Hydration::Failed(recovery) => Some(recovery),
+            _ => None,
+        };
+        let mut turns = HashMap::<String, Vec<usize>>::new();
+        // A row can identify its turn by thread alone. The mapping may be in
+        // another row or an envelope already received since the failed read.
+        let mut threads = HashMap::new();
+        if let Some(recovery) = recovery {
+            threads.clone_from(&recovery.threads);
             for row in messages {
-                if let Some(turn) = row.get("turn_id").and_then(Value::as_str)
-                    && live.contains(turn)
-                    && let Some(thread) = row.get("thread_id").and_then(Value::as_str)
+                if let (Some(thread), Some(turn)) = (field(row, "thread_id"), field(row, "turn_id"))
                 {
-                    live_threads.insert(thread);
+                    threads.insert(thread, turn);
                 }
             }
         }
+        let local = |turn: &str| recovery.is_some_and(|r| r.sent.contains(turn));
         for row in messages {
             if row.get(OMITTED).is_some() {
                 transcript.notice(HYDRATE_OMITTED);
                 continue;
             }
+            let role = row
+                .get("role")
+                .and_then(Value::as_str)
+                .ok_or("a message has no role")?;
             let turn_id = field(row, "turn_id")
-                .or_else(|| field(row, "thread_id"))
+                .or_else(|| {
+                    field(row, "thread_id").map(|id| threads.get(&id).cloned().unwrap_or(id))
+                })
                 .unwrap_or_default();
-            // On retry the runtime may already include turns started since the failure.
-            // Keep those turns live, including pending cards and in-flight replies.
-            if live.contains(turn_id.as_str())
-                || row
-                    .get("thread_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| live_threads.contains(id))
-            {
+            // Only sent() proves a local start. Replayed user messages can be
+            // followed by an incomplete tail, so recover their entire saved turn.
+            if local(&turn_id) {
                 continue;
             }
+            let start = transcript.items.len();
             let content = field(row, "content").unwrap_or_default();
-            match row.get("role").and_then(Value::as_str) {
-                Some("user") => transcript.read_back(&turn_id, &content),
-                Some("assistant") => {
+            match role {
+                "user" => transcript.read_back(&turn_id, &content),
+                "assistant" => {
                     if let Some(reasoning) = field(row, "reasoning_content")
                         .filter(|reasoning| !reasoning.trim().is_empty())
                     {
@@ -441,7 +460,7 @@ impl Transcript {
                         }
                     }
                 }
-                Some("tool") => {
+                "tool" => {
                     let id = field(row, "tool_call_id");
                     let outcome = match row.get("is_error").and_then(Value::as_bool) {
                         Some(true) => "error",
@@ -456,74 +475,104 @@ impl Transcript {
                         *ended = Some(outcome.into());
                     }
                 }
-                Some(_) => {}
-                None => return Err("a message has no role".into()),
+                _ => {}
+            }
+            if recovery.is_some() && transcript.items.len() > start {
+                turns
+                    .entry(turn_id)
+                    .or_default()
+                    .extend(start..transcript.items.len());
             }
         }
-        if let Some(Value::Object(threads)) = answer.get("projection_thread_sequences") {
-            for (thread, seq) in threads {
-                if !live_threads.contains(thread.as_str())
-                    && !live.contains(thread.as_str())
+        if let Some(Value::Object(sequences)) = answer.get("projection_thread_sequences") {
+            for (thread, seq) in sequences {
+                if !local(threads.get(thread).unwrap_or(thread))
                     && let Some(seq) = seq.as_u64()
                 {
                     transcript.applied.insert(thread.clone(), seq);
                 }
             }
         }
+        // No mutation before validation succeeds: a malformed retry leaves
+        // every live item and its origin available for another attempt.
+        if let Some(recovery) = recovery {
+            transcript.merge_replay(&mut self.items, recovery, &turns);
+            for (thread, seq) in self.applied.drain() {
+                let last = transcript.applied.entry(thread).or_default();
+                *last = (*last).max(seq);
+            }
+        }
         Ok(transcript)
     }
 
-    /// A reopen can replay only the tail of a saved turn, without its user row.
-    /// Keep the hydrated order and complete reply, and retain live tool outcomes.
-    fn merge_replay(&mut self, current: &mut Self) {
-        let mut replies = HashSet::new();
-        let mut thoughts = HashSet::new();
-        let mut tools = HashMap::new();
-        for item in &mut self.items {
-            match item {
-                Item::Reply { segment, .. } => {
-                    replies.insert(segment.as_str());
-                }
-                Item::Thinking { turn_id, .. } => {
-                    thoughts.insert(turn_id.as_str());
-                }
-                Item::Tool {
-                    tool_call_id,
-                    ended,
-                    duration_ms,
-                    ..
-                } => {
-                    tools.insert(tool_call_id.as_str(), (ended, duration_ms));
-                }
-                _ => {}
+    /// Match projections only inside their original turn. Terminals and any
+    /// unpersisted tail belong before the next saved turn, including its user.
+    fn merge_replay(
+        &mut self,
+        current: &mut Vec<Item>,
+        recovery: &Recovery,
+        turns: &HashMap<String, Vec<usize>>,
+    ) {
+        let mut insertions = BTreeMap::<usize, Vec<Item>>::new();
+        let mut matched = HashSet::new();
+        for (position, item) in current.drain(..).enumerate() {
+            if matches!(&item, Item::Notice(text) if text == HYDRATE_FAILED) {
+                continue;
             }
-        }
-        current.items.retain_mut(|item| match item {
-            Item::Notice(text) => text != HYDRATE_FAILED,
-            Item::Reply { segment, .. } => !replies.contains(segment.as_str()),
-            Item::Thinking { turn_id, .. } => !thoughts.contains(turn_id.as_str()),
-            Item::Tool {
-                tool_call_id,
-                ended,
-                duration_ms,
-                ..
-            } => {
-                let Some((saved, duration)) = tools.remove(tool_call_id.as_str()) else {
-                    return true;
-                };
-                if ended.is_some() || saved.as_deref() == Some(RESTORED) {
-                    *saved = ended.take();
-                    *duration = *duration_ms;
+            let Some(saved) = recovery.replay.get(&position).and_then(|id| turns.get(id)) else {
+                // Local turns, their cards, and rows absent from history remain in order.
+                insertions.entry(self.items.len()).or_default().push(item);
+                continue;
+            };
+            let same = |row: &Item| match (&item, row) {
+                (Item::User { .. }, Item::User { .. })
+                | (Item::Attached { .. }, Item::Attached { .. })
+                | (Item::Context { .. }, Item::Context { .. })
+                | (Item::Thinking { .. }, Item::Thinking { .. }) => true,
+                (Item::Reply { segment: a, .. }, Item::Reply { segment: b, .. }) => a == b,
+                (
+                    Item::Tool {
+                        tool_call_id: a, ..
+                    },
+                    Item::Tool {
+                        tool_call_id: b, ..
+                    },
+                ) => a == b,
+                _ => false,
+            };
+            if let Some(&index) = saved
+                .iter()
+                .find(|&&i| !matched.contains(&i) && same(&self.items[i]))
+            {
+                matched.insert(index);
+                if let Item::Tool { ended, .. } = &item
+                    && (ended.is_some()
+                        || matches!(&self.items[index], Item::Tool { ended: Some(status), .. } if status == RESTORED))
+                {
+                    self.items[index] = item;
                 }
-                false
+                continue;
             }
-            _ => true,
-        });
-        self.items.append(&mut current.items);
-        for (thread, seq) in current.applied.drain() {
-            let last = self.applied.entry(thread).or_default();
-            *last = (*last).max(seq);
+            let before = if matches!(
+                item,
+                Item::User { .. } | Item::Attached { .. } | Item::Context { .. }
+            ) {
+                saved[0]
+            } else {
+                saved.last().unwrap() + 1
+            };
+            insertions.entry(before).or_default().push(item);
         }
+        // Splice in a single pass so many completed turns don't repeatedly
+        // shift the rest of the transcript.
+        let mut history = std::mem::take(&mut self.items).into_iter();
+        let mut offset = 0;
+        for (at, extra) in insertions {
+            self.items.extend(history.by_ref().take(at - offset));
+            self.items.extend(extra);
+            offset = at;
+        }
+        self.items.extend(history);
     }
 
     /// Applies one `projection/envelope` notification.
@@ -541,6 +590,11 @@ impl Transcript {
         }
         let data = payload.get("data").unwrap_or(&Value::Null);
         let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::to_owned);
+        let start = self.items.len();
+        let in_turn = |index: usize| match &self.hydration {
+            Hydration::Failed(r) => r.replay.get(&index).is_some_and(|turn| turn == turn_id),
+            _ => true,
+        };
         let shown = match payload.get("type").and_then(Value::as_str) {
             Some("user_message") => {
                 let text = text("text").unwrap_or_default();
@@ -559,10 +613,10 @@ impl Transcript {
                     return Applied::Ignored;
                 };
                 let persisted = kind == "assistant_persisted";
-                let existing = self
-                    .items
-                    .iter_mut()
-                    .find(|item| matches!(item, Item::Reply { segment: s, .. } if *s == segment));
+                let existing = self.items.iter_mut().enumerate().find_map(|(i, item)| {
+                    (in_turn(i) && matches!(item, Item::Reply { segment: s, .. } if *s == segment))
+                        .then_some(item)
+                });
                 match existing {
                     Some(Item::Reply { done: true, .. }) => {}
                     Some(Item::Reply { text, done, .. }) => {
@@ -608,8 +662,8 @@ impl Transcript {
             },
             Some("tool_end") => {
                 let id = text("tool_call_id");
-                let tool = self.items.iter_mut().rev().find(|item| {
-                    matches!(item, Item::Tool { tool_call_id, ended: None, .. } if Some(tool_call_id) == id.as_ref())
+                let tool = self.items.iter_mut().enumerate().rev().find_map(|(i, item)| {
+                    (in_turn(i) && matches!(item, Item::Tool { tool_call_id, ended: None, .. } if Some(&*tool_call_id) == id.as_ref())).then_some(item)
                 });
                 if let Some(Item::Tool {
                     ended, duration_ms, ..
@@ -643,6 +697,15 @@ impl Transcript {
         };
         if !shown {
             return Applied::Ignored;
+        }
+        if let Hydration::Failed(recovery) = &mut self.hydration {
+            recovery
+                .threads
+                .entry(thread.to_owned())
+                .or_insert_with(|| turn_id.to_owned());
+            for i in start..self.items.len() {
+                recovery.replay.insert(i, turn_id.to_owned());
+            }
         }
         self.applied.insert(thread.to_owned(), seq);
         Applied::Applied(
@@ -966,7 +1029,7 @@ impl<H: ToolHost> Worker<H> {
             .get(session_id)
             .is_some_and(|transcript| match transcript.hydration {
                 Hydration::Loaded => true,
-                Hydration::Failed => false,
+                Hydration::Failed(_) => false,
                 Hydration::Unrequested => !transcript.items().is_empty(),
             })
     }
@@ -1000,30 +1063,14 @@ impl<H: ToolHost> Worker<H> {
                 CALL_TIMEOUT,
             )
             .map_err(|error| error.to_string())
-            .and_then(|answer| {
-                if current.hydration != Hydration::Failed {
-                    return Transcript::hydrated(&answer);
-                }
-                let live = current
-                    .items
-                    .iter()
-                    .filter_map(|item| match item {
-                        Item::User { turn_id, .. } => Some(turn_id.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                Transcript::history_before_live_turns(&answer, &live)
-            });
+            .and_then(|answer| current.recover(&answer));
         match rebuilt {
             Ok(mut history) => {
-                if current.hydration == Hydration::Failed {
-                    history.merge_replay(current);
-                }
                 history.hydration = Hydration::Loaded;
                 *current = history;
             }
-            Err(_) if current.hydration != Hydration::Failed => {
-                current.hydration = Hydration::Failed;
+            Err(_) if !matches!(current.hydration, Hydration::Failed(_)) => {
+                current.hydration = Hydration::Failed(Box::default());
                 current.notice(HYDRATE_FAILED);
             }
             Err(_) => {}
@@ -2613,6 +2660,87 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         written(asked, method)
+    }
+
+    #[test]
+    fn a_replayed_user_does_not_hide_the_reply_and_the_terminal_stays_with_its_turn() {
+        let mut transcript = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        for event in [
+            envelope("S", "one", 1, "user_message", json!({"text":"First"})),
+            envelope(
+                "S",
+                "one",
+                2,
+                "assistant_delta",
+                json!({"text":"Part", "assistant_segment_id":"m"}),
+            ),
+            envelope(
+                "S",
+                "one",
+                3,
+                "turn_terminal",
+                json!({"outcome":"errored", "error":{"message":"failed"}, "token_usage":{"input_tokens":4, "output_tokens":7}}),
+            ),
+        ] {
+            transcript.apply(&event);
+        }
+        let restored = transcript.recover(&json!({"messages":[
+            {"thread_id":"one", "role":"user", "content":"First"},
+            {"thread_id":"one", "role":"assistant", "content":"Part and rest", "reasoning_content":"Thought", "message_id":"m",
+                "tool_calls":[{"tool_call_id":"call_0", "tool_name":"inspect"}]},
+            {"thread_id":"two", "role":"user", "content":"Second"},
+            {"thread_id":"two", "role":"assistant", "content":"Later reply", "message_id":"n"}
+        ]})).unwrap();
+        assert!(matches!(restored.items(), [
+            Item::User { .. }, Item::Thinking { .. }, Item::Reply { text, done:true, .. }, Item::Tool { .. },
+            Item::Ended {turn_id, error: Some(error), tokens:Some((4,7)), ..},
+            Item::User {text:second, ..}, Item::Reply {..}
+        ] if text == "Part and rest" && turn_id == "one" && error == "failed" && second == "Second"));
+    }
+
+    #[test]
+    fn a_local_call_reusing_a_saved_id_survives_an_invalid_then_valid_retry() {
+        let mut transcript = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        transcript.notice(HYDRATE_FAILED);
+        transcript.sent("new", "Current", &[], None);
+        transcript.apply(&envelope(
+            "S",
+            "new",
+            1,
+            "tool_start",
+            json!({"tool_call_id":"call_0", "name":"inspect"}),
+        ));
+        transcript.apply(&envelope(
+            "S",
+            "new",
+            2,
+            "tool_end",
+            json!({"tool_call_id":"call_0", "status":"error", "duration_ms":42}),
+        ));
+        let before = transcript.clone();
+        assert!(
+            transcript
+                .recover(&json!({"messages":[{"thread_id":"new"}]}))
+                .is_err()
+        );
+        assert_eq!(transcript, before);
+        let restored = transcript.recover(&json!({"messages":[
+            {"thread_id":"old", "role":"user", "content":"Earlier"},
+            {"thread_id":"old", "role":"assistant", "tool_calls":[{"tool_call_id":"call_0", "tool_name":"inspect"}]},
+            {"thread_id":"old", "role":"tool", "tool_call_id":"call_0", "is_error":false},
+            {"thread_id":"new", "role":"user", "content":"Current"},
+            {"thread_id":"new", "role":"assistant", "tool_calls":[{"tool_call_id":"call_0", "tool_name":"inspect"}]}
+        ]})).unwrap();
+        assert!(matches!(restored.items(), [
+            Item::User { .. }, Item::Tool { ended:Some(old), duration_ms:None, .. },
+            Item::User { confirmed:false, .. }, Item::Tool { ended:Some(new), duration_ms:Some(42), .. }
+        ] if old == "complete" && new == "error"));
     }
 
     #[test]
