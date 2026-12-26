@@ -241,16 +241,15 @@ struct ReplayLinks {
     earliest: Vec<usize>,
 }
 
-/// Score text matches across a whole gap between identified rows. Prefer
-/// complete texts, then the most matches, earlier saved rows and finally
-/// matches at a text boundary. A short fragment cannot claim a later
-/// answer at the expense of two compatible matches in their original order.
+/// Score a whole gap between known rows. Only an exact match that anchors
+/// a missing tool takes precedence over the number of compatible texts.
+/// Otherwise prefer the most matches, then exact, earlier and edge matches.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Alignment {
-    // Derived ordering follows declaration order. A pair of substrings
-    // must never displace a complete match across an omitted tool.
-    exact: usize,
+    // Derived ordering follows declaration order.
+    tool_anchors: usize,
     count: usize,
+    exact: usize,
     position: std::cmp::Reverse<u128>,
     edges: usize,
 }
@@ -258,6 +257,7 @@ struct Alignment {
 impl Alignment {
     fn plus(self, other: Self) -> Self {
         Self {
+            tool_anchors: self.tool_anchors + other.tool_anchors,
             count: self.count + other.count,
             exact: self.exact + other.exact,
             position: std::cmp::Reverse(self.position.0 + other.position.0),
@@ -755,6 +755,24 @@ impl Transcript {
                     }
                 }
             }
+            // If history omits a tool, its next text is the only remaining
+            // evidence of the tool's position. Notices and cards do not
+            // break that association. Never extend it across a known row.
+            let mut after_omitted_tool = HashSet::new();
+            let mut missing = false;
+            for &i in &live {
+                match &current.items[i] {
+                    Item::Tool { tool_call_id, .. } => missing = !calls.contains_key(tool_call_id),
+                    Item::Thinking { .. } | Item::Reply { .. } => {
+                        if missing {
+                            after_omitted_tool.insert(i);
+                            missing = false;
+                        }
+                    }
+                    Item::User { .. } | Item::Ended { .. } => missing = false,
+                    _ => {}
+                }
+            }
             // Text matches cannot cross a durable id or a tool boundary.
             let text = |i: usize, j: usize| {
                 if j < links.earliest[i]
@@ -780,6 +798,7 @@ impl Transcript {
                     return None;
                 }
                 Some(Alignment {
+                    tool_anchors: usize::from(exact && after_omitted_tool.contains(&i)),
                     count: 1,
                     exact: usize::from(exact),
                     position: std::cmp::Reverse(j as u128),
@@ -3246,16 +3265,20 @@ mod tests {
             "assistant_delta",
             json!({"assistant_segment_id":"s","text":"nginx"}),
         ));
-        let saved = json!({"messages":[
-            {"role":"assistant","thread_id":"T","message_id":"m1","content":"nginx needs inspection",
-                "tool_calls":[{"tool_call_id":"c1","tool_name":"inspect"}]},
-            {"role":"assistant","thread_id":"T","message_id":"m2","reasoning_content":"Checking logs","content":"nginx is running"}
-        ]});
-        let restored = live.recover(&saved, None).unwrap();
-        assert!(matches!(restored.items(), [
+        // The earlier reply can even be an exact text match. No tool
+        // occurs in replay, so both ordered fragments should win.
+        for earlier in ["nginx needs inspection", "nginx"] {
+            let saved = json!({"messages":[
+                {"role":"assistant","thread_id":"T","message_id":"m1","content":earlier,
+                    "tool_calls":[{"tool_call_id":"c1","tool_name":"inspect"}]},
+                {"role":"assistant","thread_id":"T","message_id":"m2","reasoning_content":"Checking logs","content":"nginx is running"}
+            ]});
+            let restored = live.clone().recover(&saved, None).unwrap();
+            assert!(matches!(restored.items(), [
             Item::Reply {segment:a,..}, Item::Tool {..},
             Item::Thinking {text,..}, Item::Reply {segment:b,..}
         ] if a == "m1" && text == "Checking logs" && b == "m2"));
+        }
     }
 
     #[test]
