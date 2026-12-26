@@ -803,7 +803,7 @@ pub fn complete(
     complete_checked(connection, system, messages, max_tokens, &|| Ok(()))
 }
 
-pub(super) fn complete_checked(
+fn complete_checked(
     connection: &Connection,
     system: &str,
     messages: &[Message],

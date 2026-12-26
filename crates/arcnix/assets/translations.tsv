@@ -4299,7 +4299,7 @@ systemd 无法启动定时器，因此没有保留任何内容：{}	systemd coul
 这台电脑上已找不到 Shell {id}。	The shell {id} is no longer available on this computer.
 命令提示符	Command Prompt
 AI 助手	AI assistant
-为整个主程序选择一个 AI 服务商，所有服务器共用。生成命令时会发送你的请求、操作系统和 shell 名称；解释时会发送你选择的文本。调查还会发送所显示的服务器结果，包括进程、服务、磁盘使用情况和最近的日志。只有在你提问时才会向所选服务商发送请求。	Choose one AI provider for the whole application, shared by all servers. Command generation sends your request, operating system and shell names; Explain sends the text you select. Investigate also sends the displayed server results, including processes, services, disk usage and recent logs. Requests go to your selected provider only when you ask.
+为整个主程序选择一个 AI 服务商，所有服务器共用。生成命令时会发送你的请求、操作系统和 shell 名称；解释时会发送你选择的文本。只有在你提问时才会向所选服务商发送请求。	Choose one AI provider for the whole application, shared by all servers. Command generation sends your request, operating system and shell names; Explain sends the text you select. Requests go to your selected provider only when you ask.
 服务商	Provider
 模型	Model
 接口地址	Endpoint
@@ -4386,32 +4386,16 @@ Ollama（本机）	Ollama (local)
 解释	Explain
 接口地址会重定向到其他地址（HTTP {}）；请在设置中输入最终地址	The endpoint redirects to another address (HTTP {}); enter the final address in Settings
 此命令是为另一个终端标签页生成的。	This command was written for another terminal tab.
-调查	Investigate
-调查此服务器	Investigate this server
-正在调查…	Investigating…
 助手正忙，请重试。	The assistant is busy. Try again.
-无输出。	No output.
 审核任务…	Review task…
-在任务对话框中启动前不会运行任何内容。	Nothing runs until you start it in the task dialog.
 已停止。	Stopped.
-服务器已更换，请重新提问。	The server changed; ask again.
-助手未能在工具调用次数内完成，请缩小问题范围。	The assistant didn't finish within its tool calls; ask a narrower question.
 无效的工具响应	Invalid tool response
-读取进程列表	Read the process list
-读取服务列表	Read the service list
 读取 {} 的状态	Read the status of {}
-读取磁盘使用情况	Read disk usage
 读取最近 {} 行系统日志	Read the last {} system log lines
-读取最近 {} 条系统日志错误	Read the last {} system log errors
 读取最近 {} 行日志（{}）	Read the last {} log lines of {}
-读取最近 {} 条日志错误（{}）	Read the last {} log errors of {}
-提议任务：{}	Propose a task: {}
 以管理员身份	As administrator
 助手请求了无效的服务名称	The assistant asked for an invalid service name
 提议的脚本超过 8 KiB	The proposed script is longer than 8 KiB
-提议的任务由用户审核，不会直接运行	A proposed task is reviewed by the person, not run
-此任务是为另一台服务器提议的。	This task was proposed for another server.
-连接已断开，请重新提问。	The connection was lost; ask again.
 回复中包含多个答案，请一次只请求一个步骤	The reply holds several answers; ask for one step at a time
 快捷命令	Quick commands
 历史	History
@@ -4487,7 +4471,6 @@ Nice 值	Nice
 颁发者	Issued by
 仍然继续	Continue anyway
 只有在信任此服务器且指纹与预期一致时才继续。阿牛桌面会在关闭前允许此站点使用这张证书；证书不同时会再次询问。	Continue only if you trust this server and the fingerprint is the one you expect. Arcnix allows this certificate for this site until it closes; a different certificate asks again.
-调查会向你选择的 AI 服务商发送所显示的服务器结果，包括最近的日志。	Investigate sends the displayed server results, including recent logs, to your selected AI provider.
 Copilot	Copilot
 这个密钥属于同一个账号吗？	Does this key belong to the same account?
 同一账号	Same account
@@ -4504,11 +4487,11 @@ Copilot 保存的内容	What the copilot keeps
 Copilot 的数据正在使用，可能是另一个 Arcnix 窗口。请关闭该窗口后重试。	The copilot's data is in use, probably by another Arcnix window. Close that window and try again.
 没有全部删除，请重试：{error}	Not everything was deleted. Try again: {error}
 正在删除…	Deleting…
-提问、解释和调查照常工作，Copilot 的发送规则不适用于它们。	Ask, Explain and Investigate keep working as before. The copilot's rules for what is sent don't apply to them.
+提问和解释照常工作，Copilot 的发送规则不适用于它们。	Ask and Explain keep working as before. The copilot's rules for what is sent don't apply to them.
 服务商列表	Providers
-Copilot 目前支持 DeepSeek、OpenAI、Anthropic 和 Gemini。其他服务商在提问、解释和调查中照常可用。	The copilot works with DeepSeek, OpenAI, Anthropic and Gemini for now. Other providers keep working in Ask, Explain and Investigate.
-Copilot 暂不支持 {label}。请在设置中选择 DeepSeek、OpenAI、Anthropic 或 Gemini 后使用。提问、解释和调查仍可使用 {label}。	The copilot does not work with {label} yet. Choose DeepSeek, OpenAI, Anthropic or Gemini in Settings to use it. Ask, Explain and Investigate still work with {label}.
-为整个主程序选择一个 AI 服务商，所有服务器和 Copilot 共用。提问、解释和调查只在你提问时发送请求：生成命令时会发送你的请求、操作系统和 shell 名称；解释时会发送你选择的文本；调查还会发送所显示的服务器结果，包括进程、服务、磁盘使用情况和最近的日志。	Choose one AI provider for the whole application, shared by all servers and by the copilot. Ask, Explain and Investigate send their requests only when you ask: command generation sends your request, operating system and shell names; Explain sends the text you select; Investigate also sends the displayed server results, including processes, services, disk usage and recent logs.
+Copilot 目前支持 DeepSeek、OpenAI、Anthropic 和 Gemini。其他服务商在提问和解释中照常可用。	The copilot works with DeepSeek, OpenAI, Anthropic and Gemini for now. Other providers keep working in Ask and Explain.
+Copilot 暂不支持 {label}。请在设置中选择 DeepSeek、OpenAI、Anthropic 或 Gemini 后使用。提问和解释仍可使用 {label}。	The copilot does not work with {label} yet. Choose DeepSeek, OpenAI, Anthropic or Gemini in Settings to use it. Ask and Explain still work with {label}.
+为整个主程序选择一个 AI 服务商，所有服务器和 Copilot 共用。提问和解释只在你提问时发送请求：生成命令时会发送你的请求、操作系统和 shell 名称；解释时会发送你选择的文本。	Choose one AI provider for the whole application, shared by all servers and by the copilot. Ask and Explain send their requests only when you ask: command generation sends your request, operating system and shell names; Explain sends the text you select.
 Copilot 启动时，会在发送任何消息之前使用你的 API 密钥向这个端点读取模型列表和服务器信息。这些请求不包含对话内容。	When the copilot starts, it asks this endpoint for its model list and server details, with your API key, before any message is sent. These requests carry no conversation content.
 测试连接会发送一个简短请求，服务商可能会对此计费。列出模型会使用你的 API 密钥读取服务商的模型列表。	Test connection sends one short request, which the provider may bill. List models reads the provider's model list with your API key.
 Copilot 只联系这里选择的服务商。它在启动时以及首次打开对话时，可能会向服务商读取模型列表和服务器信息。这些请求带有你的 API 密钥，不包含对话内容。	The copilot contacts only the provider chosen here. When it starts, and when a conversation is first opened, it may ask the provider for its model list and server details. Those requests carry your API key and no conversation content.

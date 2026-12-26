@@ -2,7 +2,7 @@
 
 Copilot answers questions about a server, or about your Mac, and can look things up to do it. It is read-only: it changes no file, runs no command and starts no task. A command it suggests is text for you to copy.
 
-**Available on Macs with Apple silicon.** Arcnix for Intel Macs, Windows and Linux does not include it. Ask, Explain and Investigate stay as they are on every platform.
+**Available on Macs with Apple silicon.** Arcnix for Intel Macs, Windows and Linux does not include it. The terminal assistant still offers Ask and Explain on every platform. Investigate has been removed.
 
 ## Set it up
 

@@ -2,7 +2,7 @@
 
 Copilot 可以回答有关服务器或这台 Mac 的问题，并为此自行查询信息。它是只读的：不会更改文件、运行命令或启动任务。它建议的命令只是供你复制的文本。
 
-**适用于配备 Apple 芯片的 Mac。**Intel Mac、Windows 和 Linux 版的 Arcnix 不包含它。提问、解释和调查在所有平台上保持不变。
+**适用于配备 Apple 芯片的 Mac。**Intel Mac、Windows 和 Linux 版的 Arcnix 不包含它。所有平台的终端助手均保留“提问”和“解释”，移除“调查”。
 
 ## 设置
 

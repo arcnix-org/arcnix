@@ -1,5 +1,9 @@
 # 0.1 Validation Log
 
+## Terminal assistant in 0.8.0 (2026-12-25)
+
+Investigate was removed on all platforms. Ask and Explain still use the configured AI provider. Only Macs with Apple silicon receive read-only Copilot in this release. The other platforms have no built-in agent for server diagnosis.
+
 ## First Copilot Release, Preparation (2026-12-24)
 
 The read-only copilot in releases for macOS on Apple silicon: `copilot-preview`, `copilot-local` and `copilot-key-relay`. Checked on macOS ARM64 with development builds, simulated providers and the published runtime (octos-2.1.0-1).
@@ -121,7 +125,7 @@ Behind the `copilot-local` feature, which is off by default and in every release
 
 ## Copilot Logs on More Servers, M2d (2026-12-23)
 
-Copilot can now read only the errors of a server's log, and the system logs of macOS and Windows servers, as Investigate can. Each read still asks first and shows the exact redacted lines.
+Copilot can now read only the errors of a server's log, and the system logs of macOS and Windows servers. Each read still asks first and shows the exact redacted lines.
 
 - Tests cover the query for each system, a unit filter that only Linux accepts, the severity filter over SSH against the loopback server, and redaction when entries were left out: Arcnix then doesn't assume that a secret starts or ends within the lines.
 - **Fixed after the owner's review:** calls for 301 to 500 lines were refused. The 200 older entries read for redaction counted towards the readers' limit of 500. They now have a limit of their own, so every call keeps its whole context. Tests cover 300, 301 and 500 lines for the three query builders and over SSH, and a private key that starts in the context. On macOS, the oldest rows are left out when all would exceed the 1 MiB a command may return.

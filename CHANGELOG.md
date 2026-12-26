@@ -7,7 +7,7 @@
 - 使用 Copilot 时，API 密钥保留在 Arcnix 中，不会交给运行时。设置中可以删除全部 Copilot 数据。
 - macOS 应用启用强化运行时，其他程序无法将代码载入 Arcnix。
 - 从 0.7.4 升级后，已保存的服务器、密码和 API 密钥继续使用；macOS 可能会再次询问是否允许 Arcnix 访问钥匙串。
-- 提问、解释和调查保持不变。Intel Mac、Windows 和 Linux 版不包含 Copilot。
+- 所有平台的终端 AI 助手均移除“调查”，保留“提问”和“解释”。Intel Mac、Windows 和 Linux 版暂不提供 Copilot。
 
 ## 0.7.4 — 2026-12-17
 

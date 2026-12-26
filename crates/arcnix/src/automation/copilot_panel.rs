@@ -2989,7 +2989,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             crate::shared::i18n::translate_for(&reason, SimplifiedChinese),
-            "Copilot 暂不支持 Ollama（本机）。请在设置中选择 DeepSeek、OpenAI、Anthropic 或 Gemini 后使用。提问、解释和调查仍可使用 Ollama（本机）。"
+            "Copilot 暂不支持 Ollama（本机）。请在设置中选择 DeepSeek、OpenAI、Anthropic 或 Gemini 后使用。提问和解释仍可使用 Ollama（本机）。"
         );
         assert_eq!(ai.provider, "ollama", "not switched");
         let phase = Phase::Running;
