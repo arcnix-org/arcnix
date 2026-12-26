@@ -4614,6 +4614,8 @@ Copilot 运行时还可能在内容发送给服务商之前隐藏较长的十六
 此对话属于该服务器之前的身份，作为只读记录保留。	This conversation belongs to the server's previous identity. It is kept as read-only history.
 此对话绑定到另一个服务商。请先选择继续使用此服务商。	This conversation is bound to another provider. Continue with this provider first.
 磁盘上的对话索引已变化。请重启 Copilot 以重新加载。	The conversation index changed on disk. Restart the copilot to reload it.
+此对话为只读。请从历史记录中重新打开以重试。	This conversation is read-only. Reopen it from History to retry.
+无法同步此对话。请从历史记录中重新打开以重试。	The conversation could not be synced. Reopen it from History to retry.
 无法确认此对话的服务商已保存。请重试后再发送。	The conversation provider could not be saved reliably. Try again before sending.
 此对话不在 Copilot 的索引中。	This conversation is not in the copilot's index.
 继续使用此服务商	Continue with this provider

@@ -221,7 +221,18 @@ impl Index {
         Ok(())
     }
 
-    pub(super) fn confirm_bindings(&self) -> Result<(), Refused> {
+    /// Snapshot and history rendering must not flush or reread the index.
+    pub(super) fn pending_refusal(&self) -> Option<Refused> {
+        if self.reload_required() {
+            Some(Refused::ReloadRequired)
+        } else if self.binding_sync_pending.load(Ordering::Relaxed) {
+            Some(Refused::UnconfirmedBinding)
+        } else {
+            None
+        }
+    }
+
+    fn confirm_bindings(&self) -> Result<(), Refused> {
         if self.reload_required() {
             return Err(Refused::ReloadRequired);
         }
@@ -230,6 +241,9 @@ impl Index {
             self.verify_current()?;
             flushed.map_err(|_| Refused::UnconfirmedBinding)?;
             self.binding_sync_pending.store(false, Ordering::Relaxed);
+        } else if !self.retry_continue.is_empty() {
+            // An unrelated session still depends on that same published snapshot.
+            self.verify_current()?;
         }
         Ok(())
     }
@@ -529,6 +543,18 @@ impl Index {
         identity: &Identity,
         recipient: &str,
     ) -> Result<&Conversation, Refused> {
+        let conversation = self.binding(session_id, identity, recipient)?;
+        self.confirm_bindings()?;
+        Ok(conversation)
+    }
+
+    /// The in-memory binding for display. Only `check` authorizes a send or tool.
+    pub(super) fn binding(
+        &self,
+        session_id: &str,
+        identity: &Identity,
+        recipient: &str,
+    ) -> Result<&Conversation, Refused> {
         if self.reload_required() {
             return Err(Refused::ReloadRequired);
         }
@@ -547,10 +573,7 @@ impl Index {
             Standing::Current if self.retry_continue.contains_key(session_id) => {
                 Err(Refused::OtherRecipient)
             }
-            Standing::Current => {
-                self.confirm_bindings()?;
-                Ok(conversation)
-            }
+            Standing::Current => Ok(conversation),
             Standing::PreviousIdentity => Err(Refused::PreviousIdentity),
             Standing::OtherRecipient => Err(Refused::OtherRecipient),
         }
@@ -1012,6 +1035,29 @@ mod tests {
         let mut reloaded = Index::load(folder.path()).unwrap();
         assert!(reloaded.conversation(&session).is_none());
         reloaded.start("server", &web, "a", "First", 3).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unrelated_session_cannot_send_after_a_pending_continue_snapshot_disappears() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut index = Index::load(folder.path()).unwrap();
+        let web = identity("web");
+        let first = index
+            .start("server", &web, "a", "First", 1)
+            .unwrap()
+            .session_id;
+        let other = index
+            .start("server", &web, "b", "Second", 2)
+            .unwrap()
+            .session_id;
+        index.opened(&other, 1, None).unwrap();
+        crate::config::store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert!(index.rebind(&first, &web, "b", "Second").is_err());
+        fs::remove_file(folder.path().join(FILE)).unwrap();
+        assert_eq!(index.check(&other, &web, "b"), Err(Refused::ReloadRequired));
+        assert!(index.touch(&other, 3).is_err());
+        assert!(!folder.path().join(FILE).exists());
     }
 
     #[cfg(unix)]
