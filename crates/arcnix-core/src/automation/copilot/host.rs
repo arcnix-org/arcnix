@@ -1767,6 +1767,86 @@ pub(crate) mod tests {
         ));
     }
 
+    /// Drop the host without a tick, terminal or shutdown flush. The new
+    /// runtime replays the missing delta even though hydrate already saw it.
+    #[test]
+    fn restart_before_a_stream_checkpoint_does_not_duplicate_the_reply_or_resend() {
+        use serde_json::json;
+
+        use super::super::connection::Inbound;
+
+        let (mut host, asked, _root) = host();
+        let Ok(Done::Shown(session)) = host.handle(send_text(&host, None, "Status?")) else {
+            panic!("a conversation")
+        };
+        let turn = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "turn/start")
+            .unwrap()
+            .1["turn_id"]
+            .clone();
+        let delta = |generation| {
+            Event::Inbound(Inbound {
+                generation,
+                seq: 1,
+                method: "projection/envelope".into(),
+                params: json!({
+                    "session_id":session,"turn_id":turn,"thread_id":"T1","seq":5,
+                    "cursor":{"stream":"s1","seq":5},
+                    "payload":{"type":"assistant_delta","data":{"assistant_segment_id":"s","text":"nginx is stopped."}}
+                }),
+                id: None,
+                received: Instant::now(),
+            })
+        };
+        let saved = |host: &Host<NoTools>| {
+            Index::load(host.layout.base())
+                .unwrap()
+                .conversation(&session)
+                .unwrap()
+                .cursor
+                .clone()
+                .unwrap()
+        };
+        let before = saved(&host);
+        assert_eq!(before.seq, 4);
+        host.on_event(delta(host.worker.generation()));
+        assert!(matches!(host.view("server-1",&session).items.last(),
+            Some(Item::Reply{text,done:false,..}) if text=="nginx is stopped."));
+        assert_eq!(saved(&host), before);
+
+        let mut history = kept("Status?");
+        history["session_id"] = json!(session);
+        history["cursor"] = json!({"stream":"s1","seq":5});
+        history["messages"][0]["turn_id"] = turn.clone();
+        history["messages"][1]["turn_id"] = turn.clone();
+        let (mut host, asked) = restarted(host, history);
+        host.handle(Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        })
+        .unwrap();
+        let after = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "session/open")
+            .unwrap()
+            .1["after"]
+            .clone();
+        assert_eq!(after, json!(before));
+        host.on_event(delta(host.worker.generation()));
+        let view = host.view("server-1", &session);
+        assert!(
+            matches!(&view.items[..], [Item::User{text:question,..},Item::Reply{text,done:true,..}]
+            if question=="Status?" && text=="nginx is stopped.")
+        );
+        assert_eq!(count(&asked, "turn/start"), 0);
+        assert_eq!(count(&asked, "turn/steer"), 0);
+    }
+
     #[test]
     fn reopening_retries_failed_history_and_keeps_live_turns_once() {
         use serde_json::json;
