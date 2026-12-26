@@ -38,6 +38,9 @@ use super::session::{
 };
 use super::text_policy::{SlashPolicy, guard_text};
 
+/// Only replay positions of streaming text may wait for another frame.
+const CURSOR_INTERVAL: Duration = Duration::from_millis(250);
+
 /// How long the worker waits for an answer to a request it makes during a turn.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a turn may run, waiting for the person included (design: Limits enforced by Arcnix).
@@ -672,6 +675,8 @@ pub struct Worker<H: ToolHost> {
     questions: BTreeMap<String, Question>,
     /// Re-run intents, by approval id.
     reruns: BTreeMap<String, RerunCard>,
+    // First deferred frame and furthest cursor, by known session.
+    pending_cursors: HashMap<String, (Instant, Cursor)>,
     closed: Option<CloseReason>,
     /// Where admitted reads run. Shared with later runtimes, so its thread bound holds across
     /// restarts.
@@ -712,6 +717,7 @@ impl<H: ToolHost> Worker<H> {
             runs: BTreeMap::new(),
             questions: BTreeMap::new(),
             reruns: BTreeMap::new(),
+            pending_cursors: HashMap::new(),
             closed: None,
             pool,
         }
@@ -765,6 +771,7 @@ impl<H: ToolHost> Worker<H> {
         if self.closed.is_some() || self.connection.is_retired() {
             return Err(OpenFailed::Retired);
         }
+        self.flush_cursor(index, session_id);
         let opening = index.opening(session_id).map_err(OpenFailed::Refused)?;
         let opened = session::open(
             &self.connection,
@@ -1448,6 +1455,7 @@ impl<H: ToolHost> Worker<H> {
         let inbound = match event {
             Event::Closed { generation, reason } => {
                 if generation == self.generation() {
+                    self.flush_cursors(index, None);
                     self.closed = Some(reason);
                     self.retire();
                 }
@@ -1470,7 +1478,7 @@ impl<H: ToolHost> Worker<H> {
             .and_then(Value::as_str)
             .map(str::to_owned)?;
         match method.as_str() {
-            "projection/envelope" => self.on_envelope(index, &session_id, &params),
+            "projection/envelope" => self.on_envelope(index, &session_id, &params, now),
             "turn/steer_dropped" => {
                 if let Some(dropped) = SteerDropped::parse(&params) {
                     let view = ConnectionView {
@@ -1523,11 +1531,48 @@ impl<H: ToolHost> Worker<H> {
         Some(session_id)
     }
 
-    fn on_envelope(&mut self, index: &mut Index, session_id: &str, params: &Value) {
+    fn flush_cursor(&mut self, index: &mut Index, session: &str) {
+        if let Some((_, cursor)) = self.pending_cursors.remove(session) {
+            // Failure only increases the amount replayed on the next open.
+            let _ = index.advance(session, cursor);
+        }
+    }
+
+    /// Checkpoint streaming progress on ticks. Retirement flushes even the newest frames.
+    pub(super) fn flush_cursors(&mut self, index: &mut Index, now: Option<Instant>) {
+        self.pending_cursors.retain(|session, (first, cursor)| {
+            if now.is_some_and(|at| at.saturating_duration_since(*first) < CURSOR_INTERVAL) {
+                return true;
+            }
+            let _ = index.advance(session, cursor.clone());
+            false
+        });
+    }
+
+    fn on_envelope(&mut self, index: &mut Index, session_id: &str, params: &Value, now: Instant) {
         let transcript = self.transcripts.entry(session_id.to_owned()).or_default();
-        if let Applied::Applied(Some(cursor)) = transcript.apply(params) {
-            // The cursor only says where replay resumes; failing to save it replays more.
-            let _ = index.advance(session_id, cursor);
+        let applied = transcript.apply(params);
+        if let Applied::Applied(Some(cursor)) = applied
+            && index.conversation(session_id).is_some()
+        {
+            match self.pending_cursors.get_mut(session_id) {
+                Some((_, last)) => {
+                    if last.stream != cursor.stream || last.seq < cursor.seq {
+                        *last = cursor;
+                    }
+                }
+                None => {
+                    self.pending_cursors
+                        .insert(session_id.to_owned(), (now, cursor));
+                }
+            }
+        }
+        // A persisted reply or turn boundary can arrive without its own cursor.
+        if !matches!(
+            params.pointer("/payload/type").and_then(Value::as_str),
+            Some("assistant_delta" | "reasoning_delta")
+        ) {
+            self.flush_cursor(index, session_id);
         }
         let Some(terminal) = TurnTerminal::from_envelope(params) else {
             return;
@@ -2597,6 +2642,51 @@ mod tests {
                 }),
             })
         );
+    }
+
+    #[test]
+    fn streaming_checkpoints_coalesce_until_a_tick_or_turn_boundary() {
+        let mut world = World::new();
+        let (mut worker, _asked) = opened(&mut world, Box::new(faithful));
+        let session = world.a.clone();
+        let before = world.index.conversation(&session).unwrap().cursor.clone();
+        let now = Instant::now();
+        let frame = |seq| envelope(&session, "t", seq, "reasoning_delta", json!({"text": "a"}));
+        for seq in 1..=100 {
+            worker.on_envelope(&mut world.index, &session, &frame(seq), now);
+        }
+        worker.flush_cursors(&mut world.index, Some(now + CURSOR_INTERVAL / 2));
+        assert_eq!(world.index.conversation(&session).unwrap().cursor, before);
+        // A later event with an earlier resume position must not regress it.
+        let mut late = frame(101);
+        late["cursor"]["seq"] = json!(150);
+        worker.on_envelope(&mut world.index, &session, &late, now);
+        worker.flush_cursors(&mut world.index, Some(now + CURSOR_INTERVAL));
+        let saved = || {
+            Index::load(world.layout.base())
+                .unwrap()
+                .conversation(&session)
+                .unwrap()
+                .cursor
+                .clone()
+                .unwrap()
+                .seq
+        };
+        assert_eq!(saved(), 200);
+        worker.on_envelope(&mut world.index, &session, &frame(102), now);
+        let mut end = envelope(
+            &session,
+            "t",
+            103,
+            "turn_terminal",
+            json!({"outcome": "completed"}),
+        );
+        end["cursor"] = Value::Null;
+        worker.on_envelope(&mut world.index, &session, &end, now);
+        assert_eq!(saved(), 202);
+        worker.on_envelope(&mut world.index, &session, &frame(104), now);
+        worker.flush_cursors(&mut world.index, None);
+        assert_eq!(saved(), 204);
     }
 
     /// Text sent while a turn runs steers it, after the same checks as a send. A refused steer is a

@@ -486,6 +486,7 @@ impl<H: ToolHost> Host<H> {
     /// Retires this host's connection: its registrations, cards and questions end, and nothing more
     /// is written on it. Its conversations are handed to the next host.
     pub fn retire(mut self) -> Handover {
+        self.worker.flush_cursors(&mut self.index, None);
         let carried = self.worker.carry();
         self.worker.retire();
         Handover {
@@ -1135,18 +1136,58 @@ impl<H: ToolHost> Host<H> {
     /// Answers the consent cards whose time ran out.
     pub fn tick(&mut self, now: Instant) {
         self.worker.expire_due(now);
+        self.worker.flush_cursors(&mut self.index, Some(now));
     }
 
     /// Every opened conversation as the panel shows it, by session.
     pub fn views(&self) -> Vec<(String, ConversationView)> {
-        self.worker
-            .sessions()
+        self.snapshot_views(None).unwrap_or_default()
+    }
+
+    /// Compare with the sorted panel snapshot before copying any transcript. Read the
+    /// configuration once for this snapshot only. Sends and tool calls still check it afresh.
+    pub(super) fn snapshot_views(
+        &self,
+        previous: Option<&mut [(String, ConversationView)]>,
+    ) -> Option<Vec<(String, ConversationView)>> {
+        let mut sessions = self.worker.sessions();
+        sessions.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let config = (!sessions.is_empty())
+            .then(|| ConfigStore::at(self.settings.clone()).load().ok())
+            .flatten();
+        let mut views: Vec<_> = sessions
             .into_iter()
             .map(|(session, server)| {
-                let view = self.view(&server, &session);
+                let target = config
+                    .as_ref()
+                    .and_then(|config| self.find(config, &server).ok());
+                let view = self.view_details(&session, target);
                 (session, view)
             })
-            .collect()
+            .collect();
+        if let Some(previous) = previous
+            && previous.len() == views.len()
+            && previous
+                .iter_mut()
+                .zip(&views)
+                .all(|((id, old), (session, details))| {
+                    if id != session || old.items != self.items(session) {
+                        return false;
+                    }
+                    // Compare all remaining fields with derived equality, without cloning the
+                    // items.
+                    let items = std::mem::take(&mut old.items);
+                    let same = old == details;
+                    old.items = items;
+                    same
+                })
+        {
+            return None;
+        }
+        for (session, view) in &mut views {
+            view.items = self.items(session).to_vec();
+        }
+        Some(views)
     }
 
     /// Applies what the runtime sent. A tool call is answered only after its session's binding
@@ -1192,21 +1233,30 @@ impl<H: ToolHost> Host<H> {
     /// A conversation as the panel shows it, read-only when it is not the server's current
     /// identity's or not bound to the runtime's recipient.
     pub fn view(&self, server: &str, session: &str) -> ConversationView {
-        let read_only = match self.target(server) {
-            Ok(target) => self
+        let mut view = self.view_details(session, self.target(server).ok());
+        view.items = self.items(session).to_vec();
+        view
+    }
+
+    fn items(&self, session: &str) -> &[Item] {
+        self.worker
+            .transcript(session)
+            .map(|transcript| transcript.items())
+            .unwrap_or_default()
+    }
+
+    fn view_details(&self, session: &str, target: Option<Target>) -> ConversationView {
+        let read_only = match target {
+            Some(target) => self
                 .index
                 .check(session, &target.identity, self.snapshot.recipient())
                 .err()
                 .map(|refused| refused.message())
                 .or_else(|| self.index.opening(session).err().map(|e| e.message())),
-            Err(_) => Some("Read-only"),
+            None => Some("Read-only"),
         };
         ConversationView {
-            items: self
-                .worker
-                .transcript(session)
-                .map(|transcript| transcript.items().to_vec())
-                .unwrap_or_default(),
+            items: Vec::new(),
             cards: self
                 .worker
                 .cards()
@@ -1439,6 +1489,27 @@ pub(crate) mod tests {
 
     fn count(asked: &Asked, method: &str) -> usize {
         methods(asked).iter().filter(|m| *m == method).count()
+    }
+
+    #[test]
+    fn snapshots_recheck_saved_identity_and_keep_unchanged_transcripts() {
+        let (mut host, _, _root) = host();
+        for text in ["one", "two"] {
+            host.handle(send_text(&host, None, text)).unwrap();
+        }
+        let mut views = host.views();
+        assert_eq!(views.len(), 2);
+        assert!(
+            views
+                .iter()
+                .all(|(_, v)| v.read_only.is_none() && !v.items.is_empty())
+        );
+        assert!(host.snapshot_views(Some(&mut views)).is_none());
+        assert_eq!(views, host.views());
+        std::fs::write(&host.settings, "{").unwrap();
+        let mut locked = host.snapshot_views(Some(&mut views)).unwrap();
+        assert!(locked.iter().all(|(_, v)| v.read_only == Some("Read-only")));
+        assert!(host.snapshot_views(Some(&mut locked)).is_none());
     }
 
     /// History (design: Conversations, Default): after a restart, opening the panel resumes the
