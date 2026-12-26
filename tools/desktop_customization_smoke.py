@@ -11,8 +11,11 @@ from server_apps_fixture import desktop_settings_dir, read_desktop_settings
 from desktop_fixture import Desktop, Peer, ROOT, close_dialog, expect, eventually
 
 
-def check_wallpaper(surface, name):
-    expect(surface).to_have_css('background-image', re.compile(re.escape(f'/wallpapers/{name}.webp')))
+def check_wallpaper(surface, name, *, preview=False):
+    directory = '/wallpapers/thumbnails/' if preview else '/wallpapers/'
+    expected_path = f'{directory}{name}.webp'
+    expected_size = (320, 180) if preview else (3840, 2160)
+    expect(surface).to_have_css('background-image', re.compile(re.escape(expected_path)))
     path, width, height = surface.evaluate("""async el => {
         const url = getComputedStyle(el).backgroundImage.slice(5, -2);
         const image = new Image();
@@ -20,14 +23,33 @@ def check_wallpaper(surface, name):
         await image.decode();
         return [new URL(url).pathname, image.naturalWidth, image.naturalHeight];
     }""")
-    assert (path, width, height) == (f'/wallpapers/{name}.webp', 3840, 2160)
+    assert (path, width, height) == (expected_path, *expected_size), (path, width, height)
+
+
+def check_wallpaper_pair(panel, preset, light, dark):
+    choice = panel.get_by_role('button', name=preset, exact=True)
+    expect(choice).to_have_attribute('aria-pressed', 'true')
+    swatches = choice.locator('..').locator('.theme-wallpaper-swatch')
+    expect(swatches).to_have_count(2)
+    scheme = panel.get_by_role('radiogroup', name='Color scheme', exact=True)
+    gallery = panel.locator(f'.wallpaper-swatch.wallpaper-{preset.lower()}')
+    art = panel.page.locator(f'.desktop-wallpaper-art.wallpaper-{preset.lower()}')
+    expect(art).to_be_visible()
+    for mode, name in [('Light', light), ('Dark', dark)]:
+        scheme.get_by_role('radio', name=mode, exact=True).check()
+        expect(scheme.get_by_role('radio', checked=True)).to_have_accessible_name(mode)
+        check_wallpaper(art, name)
+        check_wallpaper(gallery, name, preview=True)
+        check_wallpaper(swatches.first, light, preview=True)
+        check_wallpaper(swatches.last, dark, preview=True)
 
 
 def check_terminal_ink(page, button):
     # The layout boxes can be centered even when the rasterized mint frame is not.
     cdp = page.context.new_cdp_session(page)
     colors = page.add_style_tag(content="""
-        .desktop-dock { background: black !important; }
+        /* The first sample needs a black backdrop, even during the Dock color transition. */
+        .desktop-dock { background: black !important; transition: none !important; }
         .desktop-dock-app.app-terminal .desktop-app-icon {
             background: red !important; border-color: red !important;
             box-shadow: none !important; color: white !important;
@@ -135,15 +157,22 @@ def main():
                 link.click()
                 dialog = p.get_by_role('dialog', name=title, exact=True)
                 expect(dialog).to_be_visible()
-                assert dialog.evaluate('''el => {
-                    const rect = selector => el.querySelector(selector).getBoundingClientRect();
-                    const check = rect('.desktop-shortcut-option input[type=checkbox]');
-                    const close = rect('.modal-header .icon-button');
-                    const title = rect('.modal-header .dialog-title');
-                    const icon = rect('.desktop-shortcut-option > .action-glyph');
-                    return Math.abs((check.left + check.right - close.left - close.right) / 2) < 1
-                        && Math.abs(title.left - icon.left) < 1;
+                offsets = dialog.evaluate('''el => {
+                    const close = el.querySelector('.modal-header .sapid-close-button').getBoundingClientRect();
+                    const title = el.querySelector('.modal-header .dialog-title').getBoundingClientRect();
+                    return Array.from(el.querySelectorAll('.desktop-shortcut-option'), row => {
+                        const check = row.querySelector('input[type=checkbox]').getBoundingClientRect();
+                        const icon = row.querySelector(':scope > .action-glyph').getBoundingClientRect();
+                        return {
+                            label: row.innerText,
+                            checkbox: (check.left + check.right - close.left - close.right) / 2,
+                            icon: icon.left - title.left,
+                        };
+                    });
                 }''')
+                assert offsets
+                for offset in offsets:
+                    assert abs(offset['checkbox']) < 1 and abs(offset['icon']) < 1, offset
                 return dialog
 
             def check_dock_corners():
@@ -391,17 +420,9 @@ def main():
             for preset in new_presets:
                 choice = settings().get_by_role('button', name=preset, exact=True)
                 choice.click()
-                expect(choice).to_have_attribute('aria-pressed', 'true')
                 expect(scheme.get_by_role('radio', checked=True)).to_have_accessible_name('Auto')
-                swatches = choice.locator('..').locator('.theme-wallpaper-swatch')
                 slug = preset.lower()
-                check_wallpaper(swatches.first, f'{slug}-light')
-                check_wallpaper(swatches.last, f'{slug}-dark')
-                gallery_swatch = settings().locator(f'.wallpaper-swatch.wallpaper-{slug}')
-                for mode in ('Light', 'Dark'):
-                    scheme.get_by_role('radio', name=mode, exact=True).check()
-                    check_wallpaper(art, f'{slug}-{mode.lower()}')
-                    check_wallpaper(gallery_swatch, f'{slug}-{mode.lower()}')
+                check_wallpaper_pair(settings(), preset, f'{slug}-light', f'{slug}-dark')
             themes = settings().locator('.desktop-settings-group').filter(
                 has=p.get_by_role('group', name='Themes', exact=True),
             )
@@ -420,38 +441,20 @@ def main():
             seaside.click()
             eventually(lambda: p.evaluate('window.wallpaperFades') > 0)
             saved()
-            art = p.locator('.desktop-wallpaper-art.wallpaper-seaside')
-            expect(art).to_be_visible()
-            swatches = seaside.locator('..').locator('.theme-wallpaper-swatch')
-            expect(swatches).to_have_count(2)
-            gallery_swatch = settings().locator('.wallpaper-swatch.wallpaper-seaside')
-            for mode, picture in [('Light', 'seaside-sunrise'), ('Dark', 'seaside-moonrise')]:
-                scheme = settings().get_by_role('radiogroup', name='Color scheme', exact=True)
-                scheme.get_by_role('radio', name=mode, exact=True).check()
-                expect(scheme.get_by_role('radio', checked=True)).to_have_accessible_name(mode)
-                check_wallpaper(art, picture)
-                check_wallpaper(gallery_swatch, picture)
-                check_wallpaper(swatches.first, 'seaside-sunrise')
-                check_wallpaper(swatches.last, 'seaside-moonrise')
+            check_wallpaper_pair(settings(), 'Seaside', 'seaside-sunrise', 'seaside-moonrise')
             settings().get_by_role('button', name='Aurora', exact=True).click()
             saved()
             expect(scheme.get_by_role('radio', checked=True)).to_have_accessible_name('Auto')
             expect(p.locator('.desktop-wallpaper-art')).to_have_class('desktop-wallpaper-art wallpaper-aurora')
+            check_wallpaper_pair(settings(), 'Aurora', 'aurora-twilight', 'aurora-night')
             fjord = settings().get_by_role('button', name='Fjord', exact=True)
             fjord.click()
             eventually(lambda: preferences().get('theme') == 'fjord')
             expect(p.locator('.desktop-wallpaper-art')).to_have_class('desktop-wallpaper-art wallpaper-fjord')
-            fjord_swatches = fjord.locator('..').locator('.theme-wallpaper-swatch')
-            expect(fjord_swatches).to_have_count(2)
-            check_wallpaper(fjord_swatches.first, 'fjord-daylight')
-            check_wallpaper(fjord_swatches.last, 'fjord')
+            check_wallpaper_pair(settings(), 'Fjord', 'fjord-daylight', 'fjord')
+            scheme.get_by_role('radio', name='Light', exact=True).check()
+            check_wallpaper(art, 'fjord-daylight')
             gallery = settings().get_by_role('group', name='Wallpaper', exact=True)
-            for mode, picture in [('Dark', 'fjord'), ('Light', 'fjord-daylight')]:
-                scheme = settings().get_by_role('radiogroup', name='Color scheme', exact=True)
-                scheme.get_by_role('radio', name=mode, exact=True).check()
-                expect(scheme.get_by_role('radio', checked=True)).to_have_accessible_name(mode)
-                check_wallpaper(p.locator('.desktop-wallpaper-art'), picture)
-                check_wallpaper(gallery.locator('.wallpaper-swatch.wallpaper-fjord'), picture)
             expect(gallery.get_by_role('button', name='Add Picture', exact=True)).to_have_count(0)
             p.emulate_media(reduced_motion='reduce')
             fades = p.evaluate('window.wallpaperFades')
