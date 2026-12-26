@@ -81,6 +81,7 @@ def release_files(tag, commit, directory):
         "schema": 1, "version": tag.removeprefix("v"), "commit": commit,
         "packages": [
             dict(name=name, platform=target.platform, target=target.target, kind=kind,
+                 features=list(target.features),
                  size=expected[name][0], sha256=expected[name][1])
             for name, (target, kind) in builds.items()
         ],

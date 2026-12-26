@@ -179,9 +179,15 @@ formatting settings. Compilation, Clippy and tests use **Rust 1.100.0**.
 Arcnix distributes new versions through GitHub Releases. All workspace crates
 set `publish = false` in their Cargo manifests.
 
-## Copilot release candidate
+## Release verification record
 
-The candidate is `0.8.0-rc.1`. The manual checks below still need the packaged application.
+Keep a separate record in the release PR for each tag. Copy the relevant checks below and record the tag, source commit, platform, package checksum, tester, date and evidence for each result. Mark checks that were skipped or could not run. A candidate's results do not certify the final packages.
+
+For new releases each package in `release-manifest.json` includes a `features` array of Arcnix feature names from the packaging matrix. An empty array means that no optional Arcnix features were selected. For older manifests without this field, check `tools/release_targets.py` at the tagged commit where available. Compare the supported platforms and actions in both website translations with the actual builds before merging the sync PR. Merged PR titles can describe experiments that shipped disabled.
+
+## Copilot 0.8.0 verification checklist
+
+The candidate was `0.8.0-rc.1`. These checks describe how to test the upgrade and packaged app. Unchecked items have no result recorded here.
 
 ### Before the tag
 
