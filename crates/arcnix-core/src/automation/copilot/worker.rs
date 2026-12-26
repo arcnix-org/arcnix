@@ -504,6 +504,7 @@ impl Transcript {
             _ => None,
         };
         let mut turns = HashMap::<String, Vec<usize>>::new();
+        let mut call_replies = HashMap::new();
         // A row can identify its turn by thread alone. The mapping may be in
         // another row or an envelope already received since the failed read.
         let mut threads = recovery.map(|r| r.threads.clone()).unwrap_or_default();
@@ -544,7 +545,8 @@ impl Transcript {
                             text: reasoning,
                         });
                     }
-                    if !content.trim().is_empty() {
+                    let reply = (!content.trim().is_empty()).then_some(transcript.items.len());
+                    if reply.is_some() {
                         let segment = field(row, "message_id").unwrap_or_else(|| {
                             format!("hydrated-{}", row.get("seq").unwrap_or(&Value::Null))
                         });
@@ -563,6 +565,9 @@ impl Transcript {
                         if let (Some(tool_call_id), Some(name)) =
                             (field(call, "tool_call_id"), field(call, "tool_name"))
                         {
+                            if let Some(index) = reply {
+                                call_replies.insert(transcript.items.len(), index);
+                            }
                             transcript.items.push(Item::Tool {
                                 tool_call_id,
                                 name,
@@ -626,7 +631,7 @@ impl Transcript {
                     *duration_ms = end.duration;
                 }
             }
-            transcript.merge_replay(self, &turns, active);
+            transcript.merge_replay(self, &turns, &call_replies, active);
             for (thread, seq) in self.applied.drain() {
                 let last = transcript.applied.entry(thread).or_default();
                 *last = (*last).max(seq);
@@ -678,7 +683,12 @@ impl Transcript {
     /// Identify saved rows independently of display order. In particular a
     /// tool start can precede the persisted notification for the same reply,
     /// while history displays the reply before the tool.
-    fn replay_links(&self, current: &Self, turns: &HashMap<String, Vec<usize>>) -> ReplayLinks {
+    fn replay_links(
+        &self,
+        current: &Self,
+        turns: &HashMap<String, Vec<usize>>,
+        call_replies: &HashMap<usize, usize>,
+    ) -> ReplayLinks {
         let mut links = ReplayLinks {
             anchors: vec![None; current.items.len()],
             durable: HashMap::new(),
@@ -761,14 +771,13 @@ impl Transcript {
             // A receipt for an earlier reply is not an ordered anchor, but
             // the reply and its call still precede the post-end suffix.
             let mut upper = HashMap::new();
-            let mut receipts = HashMap::new();
+            let mut receipts = HashSet::new();
             for &i in &live {
                 if let Some(&j) = links.durable.get(&i)
                     && j < links.earliest[i]
                     && matches!(current.items[i], Item::Reply { .. })
                 {
-                    let first = receipts.entry(links.earliest[i]).or_insert(j);
-                    *first = (*first).min(j);
+                    receipts.insert(j);
                 }
             }
             let mut ends = boundaries.into_iter().rev().peekable();
@@ -779,18 +788,30 @@ impl Transcript {
                 }
                 if stop != usize::MAX && stop >= links.earliest[i] {
                     upper.insert(i, stop);
-                    let before = receipts
-                        .get(&(stop + 1))
+                    let before = call_replies
+                        .get(&stop)
                         .copied()
-                        .filter(|&j| j >= links.earliest[i])
+                        .filter(|&j| j >= links.earliest[i] && receipts.contains(&j))
                         .unwrap_or(stop);
-                    links.insert_at.insert(i, before);
+                    // A concurrent tool can start before the earlier call
+                    // finishes. Bound text, not the order of those calls.
+                    if matches!(
+                        current.items[i],
+                        Item::Thinking { .. }
+                            | Item::Reply { .. }
+                            | Item::User { .. }
+                            | Item::Context { .. }
+                            | Item::Attached { .. }
+                    ) && !links.durable.contains_key(&i)
+                    {
+                        links.insert_at.insert(i, before);
+                    }
                 }
             }
             Self::align(&live, saved, &mut links.anchors, |i, j| {
                 matches!((&current.items[i], &self.items[j]),
                     (Item::User {text:a,..}, Item::User {text:b,..})
-                        if j >= links.earliest[i] && a.trim() == b.trim() && current.chips(i) == self.chips(j))
+                        if j >= links.earliest[i] && upper.get(&i).is_none_or(|&stop| j < stop) && a.trim() == b.trim() && current.chips(i) == self.chips(j))
             });
             for &i in &live {
                 if matches!(current.items[i], Item::User { .. })
@@ -957,7 +978,14 @@ impl Transcript {
                     }
                     let coverage = |i, j| {
                         let mut value = score(i, j)?;
-                        value.tool_anchors = usize::from(chosen.contains(&(i, j)));
+                        // Do not reintroduce a boundary the exact sequence
+                        // rejected, even if it permits more partial matches.
+                        if value.exact == 1 && tool_limits.get(&i).is_some_and(|&call| j < call) {
+                            if !chosen.contains(&(i, j)) {
+                                return None;
+                            }
+                            value.tool_anchors = 1;
+                        }
                         Some(value)
                     };
                     Alignment::link(&fragments, &answers, &coverage, &mut links.anchors);
@@ -994,9 +1022,10 @@ impl Transcript {
         &mut self,
         current: &mut Self,
         turns: &HashMap<String, Vec<usize>>,
+        call_replies: &HashMap<usize, usize>,
         active: Option<&str>,
     ) {
-        let links = self.replay_links(current, turns);
+        let links = self.replay_links(current, turns, call_replies);
         let mut next_turn = self.items.len();
         let mut next_row = HashMap::new();
         let mut anchors = vec![next_turn; current.items.len()];
@@ -1078,6 +1107,9 @@ impl Transcript {
                 // A card or prompt must never jump ahead of an earlier
                 // live-only row belonging to the same turn.
                 let last = last_position.entry(turn.clone()).or_insert(0);
+                if let Some(&index) = prior.get(turn) {
+                    before = before.max(index + 1);
+                }
                 before = before.max(*last).max(links.earliest[position]);
                 *last = before;
             }
@@ -4153,6 +4185,143 @@ mod tests {
         assert!(
             matches!(t.items(),[Item::Notice(_), Item::Thinking{..},Item::Reply{..},Item::Tool{..},Item::Thinking{..},Item::Reply{text,..}] if text=="Done")
         );
+    }
+
+    #[test]
+    fn a_rejected_boundary_cannot_return_via_partial_coverage() {
+        let t = interrupted(
+            vec![
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s1","text":"Starting"}),
+                ),
+                ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                ("reasoning_delta", json!({"text":"Checking logs"})),
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s2","text":"Inspect"}),
+                ),
+                ("reasoning_delta", json!({"text":"Checking"})),
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s3","text":"Done"}),
+                ),
+            ],
+            json!([
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Inspecting","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                {"role":"assistant","thread_id":"T","content":"Starting"},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Done"}
+            ]),
+        );
+        assert_eq!(
+            t.items()
+                .iter()
+                .filter(|row| matches!(row,Item::Reply{text,..} if text=="Starting"))
+                .count(),
+            1
+        );
+        assert!(
+            matches!(t.items(),[_,_,Item::Tool{tool_call_id,..},Item::Reply{text,..},Item::Tool{..},..] if tool_call_id=="c2" && text=="Starting")
+        );
+    }
+
+    #[test]
+    fn several_calls_share_the_same_late_receipt() {
+        let t = interrupted(
+            vec![
+                ("reasoning_delta", json!({"text":"Checking logs"})),
+                ("tool_end", json!({"tool_call_id":"c0","status":"ok"})),
+                ("tool_end", json!({"tool_call_id":"c1","status":"ok"})),
+                (
+                    "assistant_persisted",
+                    json!({"assistant_segment_id":"s0","text":"Known","meta":{"message_id":"m0"}}),
+                ),
+                ("reasoning_delta", json!({"text":"Checking"})),
+            ],
+            json!([
+                {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":2}},
+                {"role":"assistant","thread_id":"T","content":"Known","message_id":"m0","tool_calls":[{"tool_call_id":"c0","tool_name":"known"},{"tool_call_id":"c1","tool_name":"other"}]},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Done"}
+            ]),
+        );
+        assert!(
+            matches!(t.items(),[Item::Notice(_), Item::Thinking{..},Item::Reply{..},Item::Tool{..},Item::Tool{..},Item::Thinking{..},Item::Reply{text,..}] if text=="Done")
+        );
+    }
+
+    #[test]
+    fn a_parallel_end_cannot_move_a_command_before_its_call() {
+        let mut t = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        t.apply(&envelope(
+            "S",
+            "T",
+            1,
+            "tool_start",
+            json!({"tool_call_id":"c1","name":"later"}),
+        ));
+        t.push_row(
+            Some("T".into()),
+            Item::Command {
+                command: "pwd".into(),
+                reason: "Inspect".into(),
+            },
+        );
+        t.apply(&envelope(
+            "S",
+            "T",
+            2,
+            "tool_end",
+            json!({"tool_call_id":"c0","status":"ok"}),
+        ));
+        let t=t.recover(&json!({"messages":[
+            {"role":"assistant","thread_id":"T","tool_calls":[{"tool_call_id":"c0","tool_name":"known"},{"tool_call_id":"c1","tool_name":"later"}]},
+            {"role":"assistant","thread_id":"T","content":"Done"}
+        ]}),None).unwrap();
+        assert!(matches!(
+            t.items(),
+            [
+                Item::Tool { .. },
+                Item::Tool { .. },
+                Item::Command { .. },
+                Item::Reply { .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_replayed_end_separates_identical_steers() {
+        let t = interrupted(
+            vec![
+                ("user_message", json!({"text":"Steer"})),
+                ("reasoning_delta", json!({"text":"Before"})),
+                ("tool_end", json!({"tool_call_id":"c0","status":"ok"})),
+                ("user_message", json!({"text":"Steer"})),
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s0","text":"Done"}),
+                ),
+            ],
+            json!([
+                {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":3}},
+                {"role":"assistant","thread_id":"T","tool_calls":[{"tool_call_id":"c0","tool_name":"known"}]},
+                {"role":"user","thread_id":"T","content":"Steer"},
+                {"role":"assistant","thread_id":"T","content":"Done"}
+            ]),
+        );
+        assert!(matches!(
+            t.items(),
+            [
+                Item::Notice(_),
+                Item::User { .. },
+                Item::Thinking { .. },
+                Item::Tool { .. },
+                Item::User { .. },
+                Item::Reply { .. }
+            ]
+        ));
     }
 
     #[test]
