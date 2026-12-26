@@ -1,5 +1,6 @@
 """Exercise Files mutations and real drag/drop between desktop windows."""
 import json
+import tarfile
 import time
 from zipfile import ZipFile
 
@@ -110,14 +111,25 @@ def main():
             action('Inbox', 'Duplicate')
             expect(app.file('Inbox copy')).to_be_visible()
             assert (root / 'Inbox copy/empty').is_dir()
-            action('Inbox', 'Compress')
+            action('Inbox', 'Compress to')
+            app.action('ZIP')
             expect(app.file('Inbox.zip')).to_be_visible()
             with ZipFile(root / 'Inbox.zip') as archive:
                 assert archive.namelist() == ['Inbox/', 'Inbox/empty/']
-            action('notes.txt', 'Compress')
+            action('notes.txt', 'Compress to')
+            app.action('ZIP')
             expect(app.file('notes.txt.zip')).to_be_visible()
             with ZipFile(root / 'notes.txt.zip') as archive:
                 assert archive.read('notes.txt') == notes.read_bytes()
+
+            action('notes.txt', 'Compress to')
+            app.action('tar.gz')
+            expect(app.file('notes.txt.tar.gz')).to_be_visible()
+            with tarfile.open(root / 'notes.txt.tar.gz') as archive:
+                assert archive.extractfile('notes.txt').read() == notes.read_bytes()
+            app.file('notes.txt.zip').click(button='right')
+            expect(page.locator('.file-context-menu:visible').get_by_role('button', name='Extract', exact=True)).to_be_enabled()
+            page.keyboard.press('Escape')
 
             action('Inbox', 'Make alias')
             expect(app.file('Inbox alias')).to_be_visible()

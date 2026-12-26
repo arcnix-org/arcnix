@@ -405,12 +405,16 @@
         document.querySelector('.menu-dismiss:not(.hidden)')?.click();
         scheduleMenu();
     }
+    function fileMenuBounds(menu) {
+        // The window layer excludes the Dock, which paints above Files windows.
+        return menu.closest('.desktop-window-layer')?.getBoundingClientRect() ?? desktopFrame.boundsFor(menu);
+    }
     function placeFileSubmenu(branch) {
         const menu = branch.closest('.pane-menu');
         if (!menu) return;
         const trigger = branch.querySelector('.file-open-trigger');
         const submenu = branch.querySelector('.file-open-submenu');
-        const frame = desktopFrame.boundsFor(menu);
+        const frame = fileMenuBounds(menu);
         submenu.style.setProperty('--file-submenu-max-width', `${frame.right - frame.left - 16}px`);
         submenu.style.setProperty('--file-submenu-max-height', `${frame.bottom - frame.top - 16}px`);
         const parent = menu.getBoundingClientRect();
@@ -425,6 +429,13 @@
     function setFileSubmenu(branch, open, focus = false) {
         const trigger = branch.querySelector('.file-open-trigger');
         if (open && trigger.disabled) return;
+        if (open) {
+            const previous = branch.closest('.pane-menu').querySelector('.file-open-branch[data-submenu-open]');
+            if (previous && previous !== branch) {
+                if (previous.contains(document.activeElement)) trigger.focus({preventScroll: true});
+                setFileSubmenu(previous, false);
+            }
+        }
         branch.toggleAttribute('data-submenu-open', open);
         trigger.setAttribute('aria-expanded', String(open));
         if (open) {
@@ -526,6 +537,10 @@
             event.stopImmediatePropagation();
         }
     },true);
+    function updateScrollHints(menu) {
+        menu.toggleAttribute('data-scroll-up', menu.scrollTop > 1);
+        menu.toggleAttribute('data-scroll-down', menu.scrollHeight - menu.clientHeight - menu.scrollTop > 1);
+    }
     function placeFileMenu(){
         menuScheduled=false;
         if(!fileMenu?.pane.isConnected){fileMenu=null;return;}
@@ -537,24 +552,39 @@
             }
             return;
         }
+        if (menu.matches('.file-context-menu')) {
+            if (!fileMenu.opened) {
+                menu.removeAttribute('data-compact');
+                menu.scrollTop = 0;
+            }
+            if (menu.scrollHeight > menu.clientHeight) menu.toggleAttribute('data-compact', true);
+            updateScrollHints(menu);
+        }
         fileMenu.opened=true;
-        const frame=desktopFrame.boundsFor(menu);
+        const frame=fileMenuBounds(menu);
         const box=menu.getBoundingClientRect();
         let x=fileMenu.x-(fileMenu.toolbar?box.width:0), y=fileMenu.y;
         if(fileMenu.toolbar&&y+box.height>frame.bottom-8)y=fileMenu.origin.getBoundingClientRect().top-box.height;
         menu.style.left=`${Math.max(frame.left+8,Math.min(x,frame.right-box.width-8))}px`;
         menu.style.top=`${Math.max(frame.top+8,Math.min(y,frame.bottom-box.height-8))}px`;
-        const trigger = menu.querySelector('.file-open-trigger');
-        if (trigger && !trigger.hasAttribute('aria-expanded')) {
+        for (const trigger of menu.querySelectorAll('.file-open-trigger:not([aria-expanded])')) {
             trigger.setAttribute('aria-expanded', 'false');
         }
-        const submenu = trigger?.closest('.file-open-branch[data-submenu-open]');
+        const submenu = menu.querySelector('.file-open-branch[data-submenu-open]');
         if (submenu) placeFileSubmenu(submenu);
         if(fileMenu.focus){const first=menu.querySelector('button:not(:disabled)');if(first)first.focus();else menu.focus();fileMenu.focus=false;}
     }
     function scheduleMenu(){if(!menuScheduled){menuScheduled=true;requestAnimationFrame(placeFileMenu);}}
     new MutationObserver(scheduleMenu).observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['class']});
     document.addEventListener('scroll',event=>{
+        if (event.target instanceof Element && event.target.matches('.file-context-menu')) {
+            updateScrollHints(event.target);
+            const branch = event.target.querySelector('.file-open-branch[data-submenu-open]');
+            if (branch) {
+                if (branch.contains(document.activeElement)) event.target.focus({preventScroll: true});
+                setFileSubmenu(branch, false);
+            }
+        }
         if(fileMenu?.opened&&!fileMenu.toolbar&&event.target instanceof Element&&!event.target.closest('.pane-menu')&&fileMenu.pane.contains(event.target))dismissMenu(false);
     },true);
     window.addEventListener('resize',()=>{if(fileMenu?.opened)dismissMenu(false);});

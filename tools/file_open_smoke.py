@@ -38,7 +38,7 @@ def main():
             app.connect()
             chooser = page.get_by_role('dialog', name='Open with', exact=True)
             menu = page.locator('.file-context-menu:visible')
-            submenu = menu.locator('.file-open-submenu')
+            submenu = menu.locator('.file-open-submenu:visible')
             player = page.locator('.desktop-window.app-player')
 
             def associations():
@@ -251,7 +251,7 @@ def main():
                 expect(buttons).to_have_count(len(labels))
                 for position, label in enumerate(labels):
                     expect(buttons.nth(position)).to_have_accessible_name(label)
-            check_group(1, ['Copy', 'Duplicate', 'Make alias', 'Compress', 'Paste', 'Rename'])
+            check_group(1, ['Copy', 'Duplicate', 'Make alias', 'Compress to', 'Paste', 'Send to server…', 'Rename'])
             check_group(2, ['Copy selected paths', 'Properties', 'Terminal here'])
             expect(groups.nth(3).locator('.file-color-swatch')).to_have_count(8)
             expect(groups.nth(3).get_by_role('button', name='Customize folder…', exact=True)).to_have_count(0)
@@ -271,6 +271,20 @@ def main():
             page.keyboard.press('ArrowLeft')
             expect(trigger).to_be_focused()
             expect(submenu).to_be_hidden()
+            compress = menu.get_by_role('button', name='Compress to', exact=True)
+            compress.press('ArrowRight')
+            expect(submenu.get_by_role('button', name='ZIP', exact=True)).to_be_focused()
+            page.keyboard.press('ArrowDown')
+            expect(submenu.get_by_role('button', name='tar.gz', exact=True)).to_be_focused()
+            page.keyboard.press('Escape')
+            expect(compress).to_be_focused()
+            trigger.hover()
+            expect(submenu.get_by_role('button', name='Code Editor', exact=True)).to_be_visible()
+            compress.hover()
+            expect(submenu).to_have_count(1)
+            expect(submenu.get_by_role('button')).to_have_text(['ZIP', 'tar.gz'])
+            page.keyboard.press('Escape')
+            expect(submenu).to_have_count(0)
             page.keyboard.press('Escape')
             expect(html_file).to_be_focused()
             page.locator('.app-files.active .window-maximize').click()
@@ -281,6 +295,19 @@ def main():
             sub_box = submenu.bounding_box()
             parent_box = menu.bounding_box()
             assert sub_box['x'] + sub_box['width'] <= parent_box['x'] + 2
+            page.keyboard.press('Escape')
+
+            page.set_viewport_size({'width': 1080, 'height': 450})
+            html_file.press('Shift+F10')
+            expect(trigger).to_be_focused()
+            expect(menu).to_have_attribute('data-scroll-down', '')
+            assert menu.evaluate('''m => m.getBoundingClientRect().bottom <=
+                m.closest('.desktop-window-layer').getBoundingClientRect().bottom''')
+            page.keyboard.press('End')
+            last = menu.get_by_role('button', name='Delete permanently', exact=True)
+            expect(last).to_be_focused()
+            expect(menu).to_have_attribute('data-scroll-up', '')
+            last.click(trial=True)
             page.keyboard.press('Escape')
 
             app.stop()

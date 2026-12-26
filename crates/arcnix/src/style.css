@@ -576,9 +576,32 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
   max-width: calc(var(--desktop-frame-width) - 16px);
   max-height: calc(var(--desktop-frame-height) - 16px);
 }
+.desktop-window-layer :is(.file-context-menu, .file-actions-menu) {
+  --file-menu-width: calc(var(--desktop-work-width, var(--desktop-frame-width)) - 16px);
+  min-width: min(205px, var(--file-menu-width)); max-width: var(--file-menu-width);
+  max-height: calc(var(--desktop-frame-height) - var(--desktop-work-bottom, 0px) - 16px);
+}
 .desktop-canvas .terminal-context-menu { --desktop-menu-min: 248px; }
 .terminal-context-menu:not([data-positioned]) { visibility: hidden; }
+/* Keep file actions aligned without shrinking the hit area or clipping larger fonts. */
+.file-context-menu, :is(.file-context-menu, .file-actions-menu) > .file-menu-group,
+.file-open-submenu { gap: 0; }
 :is(.file-context-menu, .file-actions-menu) > .file-menu-group { flex: none; }
+:is(.file-context-menu, .file-actions-menu, .file-open-submenu) .menu-item {
+  flex: none; min-height: 32px !important; padding-block: 4px !important;
+}
+.file-context-menu[data-compact] .menu-item {
+  min-height: 28px !important; padding-block: 3px !important;
+}
+.file-context-menu[data-scroll-up]::before, .file-context-menu[data-scroll-down]::after {
+  content: ""; position: sticky; z-index: 1; flex: 0 0 8px; pointer-events: none;
+}
+.file-context-menu[data-scroll-up]::before {
+  top: -5px; margin-bottom: -8px; background: linear-gradient(to bottom, #0003, transparent);
+}
+.file-context-menu[data-scroll-down]::after {
+  bottom: -5px; margin-top: -8px; background: linear-gradient(to top, #0003, transparent);
+}
 :is(.file-context-menu, .file-actions-menu) > .file-menu-group + .file-menu-group {
   border-block-start: 1px solid var(--line);
   margin-block-start: 2px;
