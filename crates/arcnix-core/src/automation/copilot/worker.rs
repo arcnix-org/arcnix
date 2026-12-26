@@ -245,12 +245,13 @@ struct ReplayLinks {
 
 /// Prefer ordered coverage, then exact matches. When a missing tool
 /// has an exact anchor before the next retained call, compare whole
-/// exact subsequences first. A single anchor cannot displace several
-/// exact replies, and partial-only alternatives cannot hide the anchor.
+/// exact subsequences only where the matches compete with that anchor.
+/// If exact coverage ties, keep the actual anchor.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Alignment {
     // Derived ordering follows declaration order.
-    exact_in_anchored_gap: usize,
+    competing_exact: usize,
+    tool_anchors: usize,
     count: usize,
     exact: usize,
     position: std::cmp::Reverse<u128>,
@@ -261,7 +262,8 @@ struct Alignment {
 impl Alignment {
     fn plus(self, other: Self) -> Self {
         Self {
-            exact_in_anchored_gap: self.exact_in_anchored_gap + other.exact_in_anchored_gap,
+            competing_exact: self.competing_exact + other.competing_exact,
+            tool_anchors: self.tool_anchors + other.tool_anchors,
             after_tool: self.after_tool + other.after_tool,
             count: self.count + other.count,
             exact: self.exact + other.exact,
@@ -751,7 +753,7 @@ impl Transcript {
                     links.durable.insert(i, j);
                     reserved.insert(j);
                     // Only the ordered subset bounds later alignment.
-                    if j >= cursor {
+                    if j >= cursor.max(links.earliest[i]) {
                         links.anchors[i] = Some(j);
                         cursor = j + 1;
                     }
@@ -760,7 +762,7 @@ impl Transcript {
             Self::align(&live, saved, &mut links.anchors, |i, j| {
                 matches!((&current.items[i], &self.items[j]),
                     (Item::User {text:a,..}, Item::User {text:b,..})
-                        if a.trim() == b.trim() && current.chips(i) == self.chips(j))
+                        if j >= links.earliest[i] && a.trim() == b.trim() && current.chips(i) == self.chips(j))
             });
             for &i in &live {
                 if matches!(current.items[i], Item::User { .. })
@@ -872,7 +874,7 @@ impl Transcript {
                         .collect();
                     let mut after_tool = HashMap::new();
                     let mut pending = None;
-                    let mut anchored = false;
+                    let mut tool_limits = HashMap::new();
                     for &i in &live[start..boundary] {
                         if omitted.is_some_and(|(at, ..)| links.earliest[i] <= at)
                             || links.durable.contains_key(&i)
@@ -889,17 +891,40 @@ impl Transcript {
                             let next =
                                 calls_in_gap.partition_point(|&call| call < links.earliest[i]);
                             if let Some(&call) = calls_in_gap.get(next) {
-                                anchored |= answers
-                                    .iter()
-                                    .take_while(|&&j| j < call)
-                                    .any(|&j| candidate(i, j).is_some_and(|pair| pair.exact == 1));
+                                tool_limits.insert(i, call);
                             }
                         }
                     }
+                    // A pair competes with an anchor if they share a row or
+                    // cross in display order. Prefix maxima and suffix minima
+                    // describe that region without storing a quadratic matrix.
+                    let mut limits = HashMap::new();
+                    let mut high = None;
+                    for &i in &fragments {
+                        let mut first = usize::MAX;
+                        if let Some(&call) = tool_limits.get(&i) {
+                            for &j in answers.iter().take_while(|&&j| j < call) {
+                                if candidate(i, j).is_some_and(|pair| pair.exact == 1) {
+                                    first = first.min(j);
+                                    high = high.max(Some(j));
+                                }
+                            }
+                        }
+                        limits.insert(i, (first, high));
+                    }
+                    let mut low = usize::MAX;
+                    for i in fragments.iter().rev() {
+                        let (first, _) = limits.get_mut(i).unwrap();
+                        low = low.min(*first);
+                        *first = low;
+                    }
                     let score = |i, j| {
                         let mut value = candidate(i, j)?;
-                        if anchored {
-                            value.exact_in_anchored_gap = value.exact;
+                        if value.exact == 1 {
+                            let (low, high) = limits[&i];
+                            value.competing_exact = usize::from(j >= low || Some(j) <= high);
+                            value.tool_anchors =
+                                usize::from(tool_limits.get(&i).is_some_and(|&call| j < call));
                         }
                         if let Some(&tool) = after_tool.get(&i) {
                             // A tool end bounds the saved candidates via
@@ -3937,28 +3962,81 @@ mod tests {
 
     #[test]
     fn a_late_persisted_identity_does_not_end_the_omitted_group() {
+        for event in [
+            ("tool_start", json!({"tool_call_id":"c0","name":"known"})),
+            ("tool_end", json!({"tool_call_id":"c0","status":"ok"})),
+        ] {
+            let t = interrupted(
+                vec![
+                    event,
+                    ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                    (
+                        "assistant_persisted",
+                        json!({"assistant_segment_id":"s0","text":"Known","meta":{"message_id":"m0"}}),
+                    ),
+                    (
+                        "assistant_persisted",
+                        json!({"assistant_segment_id":"s1","text":"Earlier","meta":{"message_id":"missing"}}),
+                    ),
+                ],
+                json!([
+                    {"role":"assistant","thread_id":"T","content":"Known","message_id":"m0","tool_calls":[{"tool_call_id":"c0","tool_name":"known"}]},
+                    {"__octos_preview_omitted__":{"count":2,"head_kept":1,"tail_kept":2}},
+                    {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                    {"role":"assistant","thread_id":"T","content":"Done"}
+                ]),
+            );
+            assert!(
+                matches!(t.items(),[Item::Reply{..},Item::Tool{..},Item::Notice(_),Item::Tool{..},Item::Reply{text,..},Item::Thinking{..},Item::Tool{..},Item::Reply{..}] if text=="Earlier")
+            );
+        }
+    }
+
+    #[test]
+    fn an_exact_anchor_does_not_change_subsequent_partial_alignment() {
         let t = interrupted(
             vec![
-                ("tool_start", json!({"tool_call_id":"c0","name":"known"})),
                 ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
                 (
-                    "assistant_persisted",
-                    json!({"assistant_segment_id":"s0","text":"Known","meta":{"message_id":"m0"}}),
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s1","text":"Starting"}),
                 ),
+                ("tool_end", json!({"tool_call_id":"c2","status":"ok"})),
+                ("reasoning_delta", json!({"text":"logs"})),
                 (
-                    "assistant_persisted",
-                    json!({"assistant_segment_id":"s1","text":"Earlier","meta":{"message_id":"missing"}}),
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s2","text":"nginx"}),
                 ),
             ],
             json!([
-                {"role":"assistant","thread_id":"T","content":"Known","message_id":"m0","tool_calls":[{"tool_call_id":"c0","tool_name":"known"}]},
-                {"__octos_preview_omitted__":{"count":2,"head_kept":1,"tail_kept":2}},
-                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                {"role":"assistant","thread_id":"T","content":"Starting","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                {"role":"assistant","thread_id":"T","content":"nginx","tool_calls":[{"tool_call_id":"c3","tool_name":"third"}]},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"nginx is running"}
+            ]),
+        );
+        assert_eq!(t.items().len(), 7);
+        assert!(matches!(t.items(),[Item::Tool{tool_call_id,..},..] if tool_call_id=="c1"));
+    }
+
+    #[test]
+    fn tied_exact_coverage_preserves_the_tool_boundary() {
+        let t = interrupted(
+            vec![
+                ("reasoning_delta", json!({"text":"Checking logs"})),
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s1","text":"Inspect"}),
+                ),
+                ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                ("reasoning_delta", json!({"text":"Checking logs"})),
+            ],
+            json!([
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Inspecting","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
                 {"role":"assistant","thread_id":"T","content":"Done"}
             ]),
         );
         assert!(
-            matches!(t.items(),[Item::Reply{..},Item::Tool{..},Item::Notice(_),Item::Tool{..},Item::Reply{text,..},Item::Thinking{..},Item::Tool{..},Item::Reply{..}] if text=="Earlier")
+            matches!(t.items(),[..,Item::Tool{tool_call_id,..},Item::Thinking{..},Item::Reply{..},Item::Tool{..},Item::Reply{..}] if tool_call_id=="c1")
         );
     }
 
