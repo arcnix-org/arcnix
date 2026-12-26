@@ -456,6 +456,22 @@ fn sync_directory(directory: &fs::File, parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn matches_document(file: &fs::File, expected: &[u8]) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let mut buffer = [0_u8; 8192];
+    let mut offset = 0;
+    for chunk in expected.chunks(buffer.len()) {
+        file.read_exact_at(&mut buffer[..chunk.len()], offset)?;
+        if &buffer[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+        offset += chunk.len() as u64;
+    }
+    file.read_exact_at(&mut buffer[..1], offset)?;
+    Ok(buffer[0] == b'\n')
+}
+
 /// A process may have exited after publishing the index but before flushing its
 /// directory. Check it again before relying on a saved recipient binding.
 pub(crate) fn sync_document_parent(path: &Path) -> Result<()> {
@@ -495,7 +511,7 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.read(true).mode(0o600);
     }
     // Only clean up a temporary file that this call actually created.
     let mut file = options.open(&temporary).context("创建临时配置文件失败")?;
@@ -530,10 +546,12 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
         let flushed = sync_directory(&directory, parent);
         // Even a successful directory flush can persist a deletion or a different
         // writer's replacement. Confirm the destination before adopting the save.
-        if !fs::symlink_metadata(path).is_ok_and(|active| {
-            (active.dev(), active.ino()) == (published.dev(), published.ino())
-                && active.len() == bytes.len() as u64 + 1
-        }) {
+        if !matches_document(&file, bytes).unwrap_or(false)
+            || !fs::symlink_metadata(path).is_ok_and(|active| {
+                (active.dev(), active.ino()) == (published.dev(), published.ino())
+                    && active.len() == bytes.len() as u64 + 1
+            })
+        {
             return Err(PublicationLost.into());
         }
         if let Err(error) = flushed {

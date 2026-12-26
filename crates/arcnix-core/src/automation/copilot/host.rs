@@ -550,6 +550,10 @@ impl<H: ToolHost> Host<H> {
         }
     }
 
+    pub(super) fn index_requires_reload(&self) -> bool {
+        self.index.reload_required()
+    }
+
     pub fn worker(&self) -> &Worker<H> {
         &self.worker
     }
@@ -646,6 +650,12 @@ impl<H: ToolHost> Host<H> {
     /// The server's conversations for History, with what each allows now. Readable whatever the
     /// server allows now: without an identity, every one is read-only.
     fn listed(&self, server: &str) -> Vec<Listed> {
+        // Keep history accessible without opening a session for an unconfirmed binding.
+        let binding_error = self
+            .index
+            .confirm_bindings()
+            .err()
+            .map(|refused| refused.message());
         let identity = self.target(server).ok().map(|target| target.identity);
         self.index
             .history(server, identity.as_ref(), self.snapshot.recipient())
@@ -657,7 +667,8 @@ impl<H: ToolHost> Host<H> {
                         .index
                         .opening(&conversation.session_id)
                         .err()
-                        .map(|refused| refused.message()),
+                        .map(|refused| refused.message())
+                        .or(binding_error),
                     Standing::PreviousIdentity => Some(Refused::PreviousIdentity.message()),
                     Standing::OtherRecipient => Some(Refused::OtherRecipient.message()),
                 },
@@ -676,11 +687,10 @@ impl<H: ToolHost> Host<H> {
             Some(session) => session,
             // The most recent one that can continue: an interrupted first open must not hide the
             // previous usable conversation.
-            None => match self
-                .listed(server)
-                .into_iter()
-                .find(|listed| listed.read_only.is_none())
-            {
+            None => match self.listed(server).into_iter().find(|listed| {
+                listed.read_only.is_none()
+                    || listed.read_only == Some(Refused::UnconfirmedBinding.message())
+            }) {
                 Some(listed) => listed.session,
                 None => return Ok(Done::Nothing),
             },
@@ -689,6 +699,12 @@ impl<H: ToolHost> Host<H> {
             .listed(server)
             .into_iter()
             .find(|listed| listed.session == session)
+            .inspect(|listed| {
+                if listed.read_only == Some(Refused::UnconfirmedBinding.message()) {
+                    self.worker.revoke(&session);
+                    self.bindings.remove(&session);
+                }
+            })
             .ok_or_else(|| Refusal::Open(Refused::Unknown.message().into()))?;
         // Cached messages say nothing about the registration on this connection.
         if listed.read_only.is_none() {
@@ -1663,6 +1679,38 @@ pub(crate) mod tests {
         );
         assert_eq!(count(&asked, "session/tool_list/get"), 0);
         assert_eq!(count(&asked, "turn/start"), 0, "nothing sent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_history_stays_readable_without_authorizing_sends_during_a_flush_failure() {
+        use crate::config::store::FAIL_NEXT_DIRECTORY_SYNC;
+        let (mut host, _, _root) = host();
+        let Done::Shown(session) = host
+            .handle(send_text(&host, None, "First question"))
+            .unwrap()
+        else {
+            panic!("expected a conversation")
+        };
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        host.index = Index::load(host.layout.base()).unwrap();
+        let open = Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        };
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert_eq!(host.handle(open.clone()), Ok(Done::Shown(session.clone())));
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        let view = host.view("server-1", &session);
+        assert!(!view.items.is_empty() && !view.registered);
+        assert_eq!(view.read_only, Some(Refused::UnconfirmedBinding.message()));
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert!(
+            host.handle(send_text(&host, Some(&session), "blocked"))
+                .is_err()
+        );
+        host.handle(open).unwrap();
+        assert!(host.view("server-1", &session).registered);
     }
 
     #[cfg(unix)]
