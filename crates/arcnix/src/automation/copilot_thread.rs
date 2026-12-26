@@ -210,9 +210,34 @@ fn run(base: &Path, settings: PathBuf, report: impl Fn(Report)) {
     serve(base, supervisor, &sender, &inputs, &report);
 }
 
+/// Only streamed text can share a panel refresh. Other inputs must see the snapshot
+/// preceding them, including the last text of a turn before its terminal event.
+fn streams_text(event: &Event) -> bool {
+    matches!(event, Event::Inbound(frame)
+        if frame.method == "projection/envelope"
+            && matches!(frame.params.pointer("/payload/type").and_then(|kind| kind.as_str()),
+                Some("assistant_delta" | "reasoning_delta")))
+}
+
+/// Wait at most one display frame for further text. Wake immediately for any other input,
+/// returning it for the next iteration without putting it behind newer inputs.
+fn stream_frame(
+    inputs: &Receiver<Input>,
+    until: Instant,
+    mut apply: impl FnMut(Event),
+) -> Option<Input> {
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        match inputs.recv_timeout(left).ok()? {
+            Input::Event(event) if streams_text(&event) => apply(event),
+            other => return Some(other),
+        }
+    }
+    None
+}
+
 /// Runs the panel's commands and the runtime's messages one at a time, until the app goes away.
-/// After each, and after each quiet [`IDLE`], it reports what changed: the phase, where messages
-/// go, and the conversations, whatever changed them.
+/// After each input or frame of text, and after each quiet [`IDLE`], it reports what changed: the
+/// phase, where messages go, and the conversations, whatever changed them.
 fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
     base: &Path,
     mut supervisor: Supervisor<H, S, K>,
@@ -242,6 +267,7 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
     // Only tests move it, with `Input::Advance`.
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut skew = Duration::ZERO;
+    let mut next = None;
     loop {
         if let Some(events) = supervisor.take_events() {
             forward(events);
@@ -269,7 +295,7 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
                     .collect(),
             ));
         }
-        match inputs.recv_timeout(IDLE) {
+        match next.take().map_or_else(|| inputs.recv_timeout(IDLE), Ok) {
             Ok(Input::Command(command, revision)) => {
                 let opening = matches!(command, Command::Open { .. });
                 let server = server_of(&command).map(str::to_owned);
@@ -337,6 +363,15 @@ fn serve<H: ToolHost + 'static, S: Starter, K: KeyStore>(
                         }
                     }
                 }
+            }
+            Ok(Input::Event(event)) if streams_text(&event) => {
+                let until = Instant::now() + Duration::from_millis(16);
+                supervisor.on_event(event);
+                next = stream_frame(inputs, until, |event| {
+                    // Keep every deadline check between inputs, even within a frame.
+                    supervisor.tick(Instant::now() + skew);
+                    supervisor.on_event(event);
+                });
             }
             Ok(Input::Event(event)) => {
                 supervisor.on_event(event);
@@ -830,6 +865,41 @@ mod tests {
 
     use super::*;
     use crate::{AppConfig, ServerSession};
+
+    #[test]
+    fn frames_preserve_every_delta_and_stop_at_the_first_other_input() {
+        use arcnix_core::automation::copilot::connection::Inbound;
+
+        let event = |kind: &str| {
+            Event::Inbound(Inbound {
+                generation: 1,
+                seq: 0,
+                method: "projection/envelope".into(),
+                params: serde_json::json!({"payload": {"type": kind}}),
+                id: None,
+                received: Instant::now(),
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        let deltas = [event("assistant_delta"), event("reasoning_delta")];
+        let end = event("turn_terminal");
+        for input in deltas.iter().chain([&end]) {
+            tx.send(Input::Event(input.clone())).unwrap();
+        }
+        tx.send(Input::ReadsReady).unwrap();
+        tx.send(Input::Event(event("assistant_delta"))).unwrap();
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let next = stream_frame(&rx, deadline, |event| seen.push(event));
+        assert_eq!(seen, deltas);
+        assert!(matches!(next, Some(Input::Event(event)) if event == end));
+        assert!(matches!(
+            stream_frame(&rx, deadline, |_| panic!()),
+            Some(Input::ReadsReady)
+        ));
+        assert!(stream_frame(&rx, Instant::now() - IDLE, |_| panic!()).is_none());
+        assert!(matches!(rx.try_recv(), Ok(Input::Event(_))));
+    }
 
     /// A host that reads nothing, for tests: every read fails.
     struct NoServerReads;
