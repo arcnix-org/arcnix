@@ -976,6 +976,32 @@ pub(crate) mod tests {
         assert_eq!(keys.changes.borrow().len(), 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_flush_warning_after_clearing_the_marker_does_not_repeat_the_key_change() {
+        use crate::config::store::{BEFORE_DIRECTORY_SYNC, FAIL_NEXT_DIRECTORY_SYNC};
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://llm.example.net/v1");
+        let keys = FakeKeys::default();
+        let before = freshness(&path).unwrap();
+        BEFORE_DIRECTORY_SYNC.set(Some(|_| {
+            BEFORE_DIRECTORY_SYNC.set(Some(|_| FAIL_NEXT_DIRECTORY_SYNC.set(true)));
+        }));
+        let saved = save_key_now(&path, &keys, "fake-key", Account::Other).unwrap();
+        assert!(BEFORE_DIRECTORY_SYNC.take().is_none());
+        assert_eq!(&*keys.changes.borrow(), &["write custom"]);
+        assert_eq!(saved.settings.ai, current(&path).unwrap());
+        let committed = read_committed(&path, &keys).unwrap();
+        assert_eq!(committed.key(), Some("fake-key"));
+        assert_eq!(committed.freshness().revision, before.revision + 1);
+        assert_eq!(
+            committed.freshness().key_generation,
+            before.key_generation + 1
+        );
+        assert!(!committed.freshness().key_update_pending);
+    }
+
     #[test]
     fn an_unfinished_key_update_blocks_until_the_key_is_entered_again() {
         let folder = tempfile::tempdir().unwrap();
