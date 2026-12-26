@@ -368,11 +368,16 @@ impl<H: ToolHost, S: Starter, K: KeyStore> Supervisor<H, S, K> {
     /// tick, so what periodic work changed (an expired card, a saved server change, a restart)
     /// reaches the panel without waiting for another input.
     pub fn views_changed(&mut self) -> Option<Vec<(String, ConversationView)>> {
-        let mut views = self.views();
-        views.sort_by(|a, b| a.0.cmp(&b.0));
-        if self.shown.as_ref() == Some(&views) {
-            return None;
-        }
+        let views = if let Some(host) = &self.host {
+            host.snapshot_views(self.shown.as_deref_mut())?
+        } else {
+            let mut views = self.views();
+            views.sort_by(|a, b| a.0.cmp(&b.0));
+            if self.shown.as_ref() == Some(&views) {
+                return None;
+            }
+            views
+        };
         self.shown = Some(views.clone());
         Some(views)
     }
